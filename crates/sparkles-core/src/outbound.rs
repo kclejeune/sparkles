@@ -31,6 +31,22 @@
 
 pub(crate) mod service;
 
+#[doc(hidden)]
+#[cfg(feature = "sparkles-tls")]
+pub use sparkles_tls::{fallback_der, fallback_roots};
+
+#[doc(hidden)]
+#[cfg(not(feature = "sparkles-tls"))]
+pub fn fallback_der() -> io::Result<impl Iterator<Item = &'static [u8]>> {
+    Ok(std::iter::empty())
+}
+
+#[doc(hidden)]
+#[cfg(not(feature = "sparkles-tls"))]
+pub fn fallback_roots() -> io::Result<impl Iterator<Item = reqwest::Certificate>> {
+    Ok(std::iter::empty())
+}
+
 use ipnet::IpNet;
 use parking_lot::Mutex;
 use reqwest::Url;
@@ -1027,7 +1043,7 @@ impl OutboundPolicy {
         redirected: Arc<AtomicBool>,
         abort: Option<AbortCheck>,
         deadline: Instant,
-    ) -> reqwest::Result<reqwest::blocking::Client> {
+    ) -> io::Result<reqwest::blocking::Client> {
         let redirect = self.redirect_policy(failed, redirected.clone(), false);
         let mut b = reqwest::blocking::Client::builder()
             .connect_timeout(self.connect_timeout)
@@ -1045,13 +1061,21 @@ impl OutboundPolicy {
                 deadline,
             }))
             .user_agent(concat!("sparkles/", env!("CARGO_PKG_VERSION")));
+        #[cfg(feature = "sparkles-tls")]
+        if let Some(config) = sparkles_tls::fallback_config()?
+            && !self.tls.is_custom()
+        {
+            b = b.tls_backend_preconfigured(config.clone());
+        }
         if let Some(pem) = &self.tls.extra_roots_pem {
-            b = b.tls_certs_merge(reqwest::Certificate::from_pem_bundle(pem)?);
+            b = b.tls_certs_merge(
+                reqwest::Certificate::from_pem_bundle(pem).map_err(io::Error::other)?,
+            );
         }
         if self.tls.insecure_skip_verify {
             b = b.tls_danger_accept_invalid_certs(true);
         }
-        b.build()
+        b.build().map_err(io::Error::other)
     }
     fn redirect_policy(
         &self,
@@ -1133,6 +1157,12 @@ impl OutboundPolicy {
         let build_error = |e: reqwest::Error| {
             crate::Error::Invalid(hidden(url, "the HTTP client could not be built", &e))
         };
+        #[cfg(feature = "sparkles-tls")]
+        if let Some(config) = sparkles_tls::fallback_config()?
+            && !self.tls.is_custom()
+        {
+            builder = builder.tls_backend_preconfigured(config.clone());
+        }
         if let Some(pem) = &self.tls.extra_roots_pem {
             builder = builder
                 .tls_certs_merge(reqwest::Certificate::from_pem_bundle(pem).map_err(build_error)?);

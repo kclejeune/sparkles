@@ -40,6 +40,7 @@ sparkles-graph = { path = "crates/sparkles-graph" }
 sparkles-incremental = { path = "crates/sparkles-incremental" }
 sparkles-backup = { path = "crates/sparkles-backup" }
 sparkles-fmt = { path = "crates/sparkles-fmt" }
+sparkles-tls = { path = "crates/sparkles-tls" }
 sparkles-client = { path = "crates/sparkles-client", default-features = false }
 sparkles-graphql = { path = "crates/sparkles-graphql" }
 sparkles-memory-import = { path = "crates/sparkles-memory-import" }

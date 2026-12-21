@@ -1,6 +1,6 @@
 # X12: Distribution and format compatibility
 
-> **Status:** implemented in part (Phase 3 and Phase 4a)
+> **Status:** implemented in part. Server distribution workflows cover Phases 1 and 2. Phase 3 and Phase 4a are implemented.
 >
 > **Phases:** Phase 3 shipped: the on-disk format policy with older-format fixtures,
 > in-place upgrades and `sparkles migrate`. Phase 1 is one release workflow for every
@@ -636,20 +636,38 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
-Phase 1 has an unpublished GNU x86_64 candidate pipeline. A candidate archive built
-successfully and passed local and hosted installed runtime checks on the pinned
-Debian 11 and Rocky Linux 8 images. Unified release versions, publishing,
-attestations, the other Phase 1 server targets and verbose build information remain
-open. Phase 2 is not built. Phase 4a supplies HTTP and standard CLI development-baseline
-guards, and the rest of Phase 4 remains incomplete. See [ROADMAP](../ROADMAP.md) items 58–60.
+### Server distributions and provenance
 
-The bare Debian smoke fixture uses a declared, pinned public CA bundle copied from
-the pinned Rocky image without starting the donor container. The client needs CA data
-at initialization, including for the HTTP ping used by the smoke. The data is mounted
-read-only and does not add runtime libraries. The same candidate passed local two-generation
-smokes on Debian with that fixture and Rocky with startup connection-reset retry.
-The hosted jobs passed both runtimes with the same controller. The fixture is not
-Debian's default trust policy.
+Item 59 adds the seven server targets in section 3.1 to the candidate workflow.
+Each distribution includes the production UI, formatter Wasm, generated documentation,
+notices and an unsigned build record. The collector checks the source identity,
+platform, executable, debug symbols and checksums before signing. GNU binaries must
+meet the glibc 2.28 floor and musl binaries must be static. The native Windows job
+runs storage, catalog and backup tests before packaging. Its restart test exercises
+recovery after process termination. The other platforms check graceful shutdown.
+
+The server and CLI use bundled Mozilla certificates when the default Unix CA
+store is absent or empty. This includes OTLP HTTP and S3. Outbound clients reuse
+parsed trust anchors. Explicit `SSL_CERT_FILE` or `SSL_CERT_DIR` settings disable
+fallback, even when the paths are unreadable or contain no usable certificates.
+Outbound `extra_roots_pem` and replication `ca_file` also skip the bundle.
+Caller-supplied Rust client builders retain their own policy. The Debian and
+Alpine install tests hide the system store without configuring private paths.
+
+The release workflow checks the tag, source branch, manifest versions and changelog.
+Publication requires the server release environment and repository configuration
+in [Development](../DEVELOPMENT.md#server-artifact-candidates). Docker Hub is primary
+under the configured repository name. GHCR mirrors both variants and hosts the OCI
+chart. Both images reuse the audited GNU archive. GitHub signs SLSA provenance for
+the release files and image indexes. Retries accept a version tag only if both
+native manifest digests match the tested images. A maintainer publishes the draft.
+Both architectures verify and run the public images by digest before the publisher
+moves rolling tags. Weekly checks repeat the installed tests without moving tags.
+
+Hosted acceptance of the expanded matrix and the first registry publication remain
+under item 59. Binding publication remains under item 58. The workflows do not add
+crates.io publication, platform signing certificates, verbose build reporting or a
+new database format. Phase 4a supplies HTTP and standard CLI development guards.
 
 ### Phase 1 candidate packaging
 
@@ -659,10 +677,8 @@ both third-party notices, debug symbols and checksums. It rejects incompatible E
 requirements and verifies archive contents before extraction. Build records are
 unsigned metadata and do not provide artifact attestations.
 
-`server-artifacts.yml` defines a pinned manylinux 2.28 build and separate installed
-smoke jobs on pinned Rocky Linux 8 and Debian 11 images. The smoke controller checks
-readiness, exact SELECT and ASK answers, writes and reopening a persistent dataset,
-using the extracted distribution, a new data directory and the declared Debian CA fixture.
+The original GNU x86_64 smoke used pinned Rocky Linux 8 and Debian 11 images.
+It mounted a pinned CA bundle from Rocky on Debian to initialize the HTTP client.
 The first baseline
 attempt at `b8dd824c` built the formatter and UI and compiled the default-feature
 server, but its final link failed because embedding-worker priority used the
@@ -673,9 +689,7 @@ thread identity and per-thread priority behavior. A later default-feature baseli
 produced the candidate archive. Local replay of the repaired smoke controller passed
 both pinned runtimes. The repaired build and both hosted installed-runtime jobs passed
 [run 40940609152](https://github.com/kclejeune/sparkles/actions/runs/40940609152)
-at `d6e05127`. The remaining Linux,
-macOS and Windows targets, container images, registry installation and release
-orchestration remain open. The candidate workflow publishes no release or image.
+at `d6e05127`.
 
 Item 800 (`45bef3bf1`) extended the Linux packaging pipelines in
 `.github/workflows/server-artifacts.yml`, `.github/workflows/jvm-bindings.yml` and

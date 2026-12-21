@@ -1664,13 +1664,15 @@ changed or deleted, so check a deployment in the Portal before you release it.
 
 ### Server artifact candidates
 
-The build-only `server-artifacts.yml` workflow defines one unpublished GNU x86_64
-candidate. It runs UI, formatter Wasm and the default-feature Rust release build
-sequentially in one pinned manylinux 2.28 job container. Boxington manages the
-workspace target and routes child Cargo calls through its shims. Separate smoke jobs
-download the archive and start its extracted binary in pinned Rocky Linux 8 and
-Debian 11 images, without the checkout or host libraries. No release, image, registry
-package or cryptographic attestation is published.
+The read-only `server-artifacts.yml` workflow runs on demand, weekly and for
+packaging changes. Its seven archives cover GNU and static musl on x86_64 and arm64
+Linux, Intel and Apple silicon macOS, and Windows x64. The manylinux x86_64 job
+builds the UI and formatter Wasm once. Native builders package the same UI, generate
+documentation and separate debug symbols. The collector rejects missing targets,
+wrong executable architectures, mismatched commits or lockfiles and invalid checksums.
+Each installed server answers SELECT and ASK queries and reopens a persistent dataset.
+The Docker jobs exercise health checks and queries in both variants on both Linux
+architectures. The OCR image also ingests a one-page PDF without model inference.
 
 The candidate build runs Boxington in local mode and saves no store. A saved store took
 about 3.4 GB of the 10 GB repository cache and pushed the CI test build's caches out. It
@@ -1731,14 +1733,50 @@ mise run server:artifact:smoke -- \
   .artifacts/server-candidate/SHA256SUMS 0.1.0 rocky8 .artifacts/server-smoke-rocky8
 ```
 
-Repeat with `debian11` and a separate output directory. Bare Debian also needs public
-CA data for the installed HTTP client. Pull the pinned Rocky image as the declared
-fixture donor before the Debian run. The controller copies its pinned CA bundle from a
-never-started donor, checks the file and mounts it read-only; it installs no runtime
-libraries. The receipt records the donor, package, digest and archive identity. This
-fixture is not Debian's default trust policy. Each smoke container has a 1 GiB memory
-limit, no extra swap, a 256-process limit and one CPU. The wider platform matrix, signed
-provenance and published artifacts remain open ([ROADMAP.md](ROADMAP.md), item 59).
+Repeat with `debian11` and a separate output directory. The Debian and Alpine
+checks mask `/etc/ssl` without setting private CA paths. Rocky Linux uses its
+native store. Each container has a 1 GiB memory limit, no extra swap, a
+256-process limit and one CPU.
+
+### Publishing the server
+
+A manual `release.yml` run defaults to a dry run. A stable `vX.Y.Z` tag must name
+a commit on `main`. The workspace, binding manifests and chart must agree with the
+tag. The matching `CHANGELOG.md` entry needs `Format` and `Compatibility` sections.
+The [server release preflight](../scripts/server_preflight.py) checks these inputs
+before the builds. Binding publication still uses its own workflows.
+
+Set the repository variables `SERVER_PUBLISH=true`, `DOCKERHUB_IMAGE` to the
+Docker Hub namespace and image name, and `DOCKERHUB_USERNAME` to the publisher.
+Store `DOCKERHUB_TOKEN` in the protected `server-release` environment. The GitHub
+token publishes the mirror under `ghcr.io/kclejeune/sparkles` and the Helm chart
+under `oci://ghcr.io/kclejeune/charts/sparkles`. Grant the workflow package write
+access to both repositories. Configure immutable patch tags and a 30-day cleanup
+rule for `sha-*` test images. Clearing the dry-run input on `main` publishes only
+commit-tagged test images.
+
+Both standard and `-ocr` variants use the audited GNU binary and run as uid 10001.
+The publisher pushes each tested manifest by digest and verifies the immutable
+version index. Retry failed jobs with the original candidate artifacts. An
+existing index must contain exactly the two tested platform digests. An existing
+chart must match the packaged bytes. The draft contains server archives, debug
+companions, the chart, `SHA256SUMS` and a Sigstore bundle.
+
+The maintainer publishes the draft after checking the workflow results.
+The publication event triggers the installed checks. Both architectures must
+verify the attestations and run the same image digests before the publisher
+advances the minor and `latest` tags. Only published stable releases count
+towards those tags. Weekly and manual install checks leave tags unchanged.
+
+Verify a downloaded archive against the signed checksums and GitHub provenance.
+Replace the example version and target with the selected release.
+
+```sh
+gh attestation verify SHA256SUMS --bundle SHA256SUMS.sigstore.json --repo kclejeune/sparkles
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify sparkles-0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo kclejeune/sparkles
+gh attestation verify oci://ghcr.io/kclejeune/sparkles:0.1.0 --repo kclejeune/sparkles
+```
 
 ## Engineering invariants
 

@@ -140,6 +140,8 @@ binding-deps = [
   "crates/sparkles-shex/src/**",
   "crates/sparkles-text/*.toml",
   "crates/sparkles-text/src/**",
+  "crates/sparkles-tls/*.toml",
+  "crates/sparkles-tls/src/**",
   "crates/sparkles-client/*.toml",
   "crates/sparkles-client/src/**",
   "crates/sparkles-embed/*.toml",
@@ -934,7 +936,12 @@ run = 'python3 scripts/server-installed-smoke.py --archive "$usage_archive" --ch
 
 [tasks."test:server-artifact"]
 description = "Server archive, baseline audit and smoke cleanup regressions without compilation or containers"
-sources = ["scripts/server-artifact*", "scripts/server-installed-smoke.py", "scripts/bench-tests/test_server_artifact.py", ".github/workflows/server-artifacts.yml"]
+sources = [
+  "scripts/server-artifact*", "scripts/server-installed-smoke.py", "scripts/server_*.py",
+  "scripts/ci-linux-artifact.sh", "scripts/bench-tests/test_server_artifact.py",
+  ".github/workflows/server-artifacts.yml", ".github/workflows/release*.yml",
+  "Cargo.toml", "Cargo.lock", "deploy/helm/sparkles/Chart.yaml", "mise.toml",
+]
 outputs = []
 run = "python3 -m unittest discover -s scripts/bench-tests -p test_server_artifact.py"
 

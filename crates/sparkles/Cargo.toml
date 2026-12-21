@@ -84,6 +84,7 @@ tempfile.workspace = true
 
 # The engine's features under the same names. The default is empty, as the engine's is.
 [features]
+bundled-roots = ["sparkles-core/sparkles-tls"]
 text = ["sparkles-core/text"]
 text-cjk-dict = ["text", "sparkles-core/text-cjk-dict"]
 geo = ["sparkles-core/geo"]

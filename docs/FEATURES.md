@@ -263,7 +263,9 @@ create-only object-store conformance probes, [S3 Object Lock recovery](USAGE.md#
 and optional encryption, while live data files require host storage encryption.
 
 [Deployment options](operations/README.md#deployment) include NixOS, Docker
-and Helm. Local embeddings, OCR and backup encryption require runtime configuration.
+and Helm. [Server candidates](DEVELOPMENT.md#server-artifact-candidates) cover
+Linux with glibc or static musl, macOS and Windows. Local embeddings, OCR and
+backup encryption require runtime configuration.
 [Shared resource limits](operations/README.md#memory-and-resource-limits)
 cover query work, retained caches and disk reservations on each filesystem.
 Check

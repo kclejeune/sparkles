@@ -15,7 +15,7 @@ use object_store::client::{
     CredentialProvider, HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest,
     HttpRequestBody, HttpResponse, HttpService, ReqwestConnector,
 };
-use object_store::{ClientOptions, GetOptions, PutOptions, PutPayload};
+use object_store::{ClientConfigKey, ClientOptions, GetOptions, PutOptions, PutPayload};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -61,9 +61,33 @@ struct Connector {
     signing: Arc<Signing>,
 }
 
+fn use_default_trust(options: &ClientOptions) -> bool {
+    options
+        .get_config_value(&ClientConfigKey::NoSystemCertificates)
+        .as_deref()
+        == Some("false")
+        && options
+            .get_config_value(&ClientConfigKey::ProxyCaCertificate)
+            .is_none()
+}
+
 impl HttpConnector for Connector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        let network = ReqwestConnector::default().connect(options)?;
+        // Preserve the SDK's proxy, metadata and timeout options, including an
+        // explicit opt-out of the system trust policy.
+        let mut options = options.clone();
+        let roots = sparkles_core::outbound::fallback_der().map_err(|source| {
+            object_store::Error::Generic {
+                store: "S3",
+                source: Box::new(source),
+            }
+        })?;
+        if use_default_trust(&options) {
+            for der in roots {
+                options = options.with_root_certificate(object_store::Certificate::from_der(der)?);
+            }
+        }
+        let network = ReqwestConnector::default().connect(&options)?;
         Ok(HttpClient::new(Transport {
             signing: self.signing.clone(),
             network,
@@ -479,6 +503,15 @@ mod tests {
             .with_bucket_name("test-s3")
             .with_access_key_id("test-access")
             .with_secret_access_key("test-secret")
+    }
+
+    #[test]
+    fn s3_client_uses_default_trust_and_respects_opt_out() {
+        Controls::build(builder(), 1).unwrap();
+        assert!(use_default_trust(&ClientOptions::new()));
+        assert!(!use_default_trust(
+            &ClientOptions::new().with_no_system_certificates(true)
+        ));
     }
 
     #[tokio::test]

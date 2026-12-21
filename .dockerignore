@@ -12,6 +12,7 @@
 !scripts/docker-healthcheck.sh
 !LICENSE
 !THIRD_PARTY_LICENSES.md
+!THIRD_PARTY_LICENSES-UI.md
 
 **/target
 # the Python bindings are their own workspace, outside the root one

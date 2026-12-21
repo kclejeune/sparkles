@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+sparkles-tls.workspace = true
 # declared here rather than from the workspace so that the client does not pull in
 # reqwest's own blocking client, which the CLI enables
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "multipart"] }

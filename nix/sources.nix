@@ -156,6 +156,7 @@ let
   # (`codegen-units = 1`), `sparkles-ontology`, `sparkles-geometry`, `sparkles-text`,
   # `sparkles-graph`, `sparkles-fmt`, `sparkles-embed`, `sparkles-office`, etc.
   foundationCrates = [
+    "sparkles-tls"
     "sparkles-budget"
     "sparkles-alloc"
     "sparkles-shaclc"
@@ -207,6 +208,7 @@ let
   # `cargo test --locked -p sparkles-io -p sparkles-evidence -p sparkles-core -p sparkles --lib`
   # (`checks.sparkles-tests`).
   unitTestCrates = [
+    "sparkles-tls"
     "sparkles-alloc"
     "sparkles-budget"
     "sparkles-ontology"
@@ -225,6 +227,13 @@ let
   # Transitive workspace dependency closure shared by the language bindings
   # (`sparkles-py`, `sparkles-ffi`, `sparkles-node`), mirroring `binding-deps` in mise.toml.
   bindingDepCrates = [
+    "sparkles-http"
+    "sparkles-mcp"
+    "sparkles-memory-import"
+    "sparkles-modelstore"
+    "sparkles-openapi"
+    "sparkles-runtime"
+    "sparkles-tls"
     "sparkles-alloc"
     "sparkles-budget"
     "sparkles-shaclc"

@@ -32,6 +32,9 @@ def module(name, filename):
 
 
 artifact = module("artifact_test", "server-artifact.py")
+publish = module("publish_test", "server_publish.py")
+images = module("image_test", "server_image.py")
+preflight = module("preflight_test", "server_preflight.py")
 smoke = module("installed_test", "server-installed-smoke.py")
 
 
@@ -421,24 +424,6 @@ class ArchiveContracts(unittest.TestCase):
         self.assertFalse(receipt["passed"])
         self.assertEqual(receipt["container_user"], {"uid": 1500, "gid": 1600})
 
-    def test_debian_receipt_records_trust_and_refusal_precedes_server(self):
-        self.fixture()
-        output = self.work / "debian-evidence"
-        fixture = {"version": 1, "sha256": "fixed"}
-        with patch.object(smoke, "debian_trust_fixture", return_value=(self.work / "ca.pem", fixture)), \
-             patch.object(smoke.Runtime, "start", side_effect=RuntimeError("stop before server")), \
-             patch.object(smoke.Runtime, "cleanup"):
-            with self.assertRaisesRegex(RuntimeError, "stop before server"):
-                smoke.smoke(self.archive, self.sums, self.version, "debian11", output)
-        receipt = json.loads((output / "receipt.json").read_text())
-        self.assertEqual(receipt["trust_fixture"], fixture)
-        self.assertFalse(receipt["passed"])
-        output = self.work / "bad-debian-evidence"
-        with patch.object(smoke, "debian_trust_fixture", side_effect=ValueError("bad trust")), \
-             patch.object(smoke, "Runtime", side_effect=AssertionError("server must not start")):
-            with self.assertRaisesRegex(ValueError, "bad trust"):
-                smoke.smoke(self.archive, self.sums, self.version, "debian11", output)
-
     def test_create_timeout_also_cleans_container(self):
         calls = []
 
@@ -548,50 +533,6 @@ class RuntimeTrustAndReadiness(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exited during startup"):
                 runtime.start()
 
-    def test_donor_cleanup_even_when_create_or_copy_times_out(self):
-        for step in ("create", "cp"):
-            calls = []
-            def execute(command, **kwargs):
-                calls.append(command)
-                if command[1] == step: raise subprocess.TimeoutExpired(command, 45)
-                return subprocess.CompletedProcess(command, 0, "", "")
-            with self.subTest(step=step), self.assertRaises(subprocess.TimeoutExpired):
-                smoke.debian_trust_fixture(self.root, execute)
-            self.assertEqual(calls[-1][1:3], ["rm", "--force"])
-            self.assertIn("--pull=never", calls[0])
-            self.assertEqual(calls[0][-1], artifact.IMAGES["runtimes"]["rocky8"])
-
-    def test_invalid_digest_and_pem_are_refused(self):
-        def execute(command, **kwargs):
-            if command[1] == "cp":
-                self.assertTrue(command[2].endswith(":/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"))
-                Path(command[3]).write_bytes(b"invalid")
-            return subprocess.CompletedProcess(command, 0, "", "")
-        with self.assertRaisesRegex(ValueError, "size or digest"):
-            smoke.debian_trust_fixture(self.root, execute)
-        fixture = dict(artifact.IMAGES["debian_trust_fixture"], size=7, sha256=hashlib.sha256(b"invalid").hexdigest())
-        with patch.dict(smoke.artifact.IMAGES, {"debian_trust_fixture": fixture}):
-            with self.assertRaises(smoke.ssl.SSLError):
-                smoke.debian_trust_fixture(self.root, execute)
-
-    def test_fixture_pin_and_refuse_nonregular_or_empty(self):
-        fixture = smoke.artifact.IMAGES["debian_trust_fixture"]
-        self.assertEqual(fixture["version"], 1)
-        self.assertEqual(fixture["donor_runtime"], "rocky8")
-        self.assertEqual(fixture["path"], "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem")
-        self.assertEqual(fixture["size"], 222082)
-        self.assertEqual(fixture["sha256"], "a0a9885edfce047620854ee7bb4214dfc2a19d666b7fc2c9def6f439c69e7739")
-        for kind in ("empty", "symlink"):
-            target = self.root / "debian-ca-bundle.pem"
-            target.unlink(missing_ok=True)
-            def execute(command, **kwargs):
-                if command[1] == "cp":
-                    if kind == "empty": target.write_bytes(b"")
-                    else: target.symlink_to(self.root / "missing")
-                return subprocess.CompletedProcess(command, 0, "", "")
-            with self.subTest(kind=kind), self.assertRaises(ValueError):
-                smoke.debian_trust_fixture(self.root, execute)
-
     def test_data_requests_do_not_retry_connection_errors(self):
         runtime = self.runtime(lambda *args, **kwargs: None)
         runtime.base = "http://127.0.0.1:1"
@@ -599,28 +540,20 @@ class RuntimeTrustAndReadiness(unittest.TestCase):
             with self.assertRaises(ConnectionResetError): runtime.request("/ds/sparql")
             self.assertEqual(call.call_count, 1)
 
-    def test_rocky_runtime_does_not_mount_trust_fixture(self):
+    def test_smoke_masks_default_store_without_setting_private_trust(self):
         calls = []
         def execute(command, **kwargs):
             calls.append(command)
             return subprocess.CompletedProcess(command, 0, "127.0.0.1:3030", "")
-        runtime = self.runtime(execute)
-        with patch.object(runtime, "request", return_value=(b"", "")), patch.object(runtime, "binary", return_value=""):
-            runtime.start()
-        self.assertFalse(any("SSL_CERT_FILE" in arg or "sparkles-trust" in arg for arg in calls[0]))
-
-    def test_runtime_trust_is_single_read_only_mount(self):
-        calls = []
-        def execute(command, **kwargs):
-            calls.append(command)
-            return subprocess.CompletedProcess(command, 0, "127.0.0.1:3030", "")
-        runtime = smoke.Runtime("image", self.root, self.root, self.root / "logs", execute, user=(1000,100), trust_file=self.root / "ca.pem")
-        with patch.object(runtime, "request", return_value=(b"", "")), patch.object(runtime, "binary", return_value=""):
-            runtime.start()
-        command = calls[0]
-        self.assertIn(f"type=bind,source={self.root / 'ca.pem'},target=/opt/sparkles-trust/ca.pem,readonly", command)
-        self.assertIn("SSL_CERT_FILE=/opt/sparkles-trust/ca.pem", command)
-        self.assertNotIn(str(ROOT), " ".join(command))
+        for name in ("debian11", "alpine", "rocky8"):
+            runtime = self.runtime(execute)
+            runtime.image = artifact.IMAGES["runtimes"][name]
+            calls.clear()
+            with patch.object(runtime, "request", return_value=(b"", "")), patch.object(runtime, "binary", return_value=""):
+                runtime.start()
+            self.assertEqual("/etc/ssl:ro,nosuid,nodev" in calls[0], name != "rocky8")
+            self.assertEqual("--otel-logs" in calls[0], name != "rocky8")
+            self.assertFalse(any("SSL_CERT_" in arg or "sparkles-trust" in arg for arg in calls[0]))
 
 
 class ElfContracts(unittest.TestCase):
@@ -666,6 +599,238 @@ class ElfContracts(unittest.TestCase):
                 patch.object(artifact, "audit_elf", side_effect=ValueError("requires GLIBC outside 2.28 baseline")), \
                 self.assertRaises(ValueError):
             artifact.main()
+
+
+class ReleasePreflight(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        self.dist = self.work / "dist"
+        self.version = "0.1.0"
+        self.commit = "f" * 40
+        self.lock = hashlib.sha256(b"locked").hexdigest()
+
+    def pack(self, target):
+        """Use real assembly, archive extraction, debug hashes and checksums on every target."""
+        source = self.work / "source"
+        source.mkdir()
+        (source / "docs").mkdir()
+        (source / "Cargo.toml").write_text('[workspace.package]\nversion="0.1.0"\n')
+        (source / "Cargo.lock").write_bytes(b"locked")
+        (source / "docs/openapi.json").write_text('{"openapi":"3.1.0","info":{"version":"0.0.0"}}')
+        for name in ("LICENSE", "THIRD_PARTY_LICENSES.md", "THIRD_PARTY_LICENSES-UI.md"):
+            (source / name).write_text("notice")
+        binary = self.work / "sparkles"
+        if target == artifact.WINDOWS:
+            binary = binary.with_suffix(".exe")
+            binary.write_bytes(b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0\x64\x86")
+            binary.with_suffix(".pdb").write_bytes(b"debug")
+        elif target.endswith("darwin"):
+            cpu = 0x01000007 if target.startswith("x86") else 0x0100000C
+            binary.write_bytes(struct.pack("<II", 0xFEEDFACF, cpu))
+            debug = binary.with_suffix(".dSYM") / "Contents/Resources/DWARF/sparkles"
+            debug.parent.mkdir(parents=True)
+            debug.write_bytes(b"debug")
+        else:
+            binary.write_bytes(b"linux")
+
+        def fake_run(args, **kwargs):
+            if "status" in args:
+                return ""
+            if "rev-parse" in args:
+                return self.commit
+            if "show" in args:
+                return "1000"
+            if "--section-headers" in args:
+                return "[12] .debug_line PROGBITS"
+            if args[-1] == "openapi":
+                return b'{"openapi":"3.1.0","info":{"version":"0.1.0"}}'
+            if "man" in args:
+                args[-1].mkdir(parents=True)
+                for page in ("sparkles.1", "sparkles-serve.1"):
+                    (args[-1] / page).write_text(".TH")
+                return b""
+            if "completions" in args:
+                return b"completion"
+            if args[-1] == "--version":
+                return "sparkles 0.1.0"
+            if args[0] in ("strip", "codesign"):
+                return b""
+            raise AssertionError(args)
+
+        def fake_split(installed, debug, diagnostics, sections):
+            debug.write_bytes(b"debug")
+
+        with patch.object(preflight.artifact, "run", fake_run), \
+                patch.object(preflight.artifact, "ui_inputs", return_value={}), \
+                patch.object(preflight.artifact, "split_debug", fake_split):
+            preflight.artifact.pack(binary, source, self.dist, artifact.BUILDERS[target], target)
+
+    def check(self, target, commit=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            return preflight.verify_candidate(self.dist, target, self.version, commit or self.commit,
+                                               self.lock, Path(tmp) / "installed")
+
+    def test_zip_pe_and_untrusted_provenance(self):
+        self.pack(artifact.WINDOWS)
+        archive, debug = self.check(artifact.WINDOWS)
+        self.assertEqual(archive.suffix, ".zip")
+        self.assertTrue(debug.name.endswith(".debug.tar.gz"))
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            self.check(artifact.WINDOWS, "a" * 40)
+        (self.dist / "unexpected").touch()
+        with self.assertRaisesRegex(ValueError, "artifact set"):
+            self.check(artifact.WINDOWS)
+
+    def test_apple_symbols_and_machine(self):
+        target = "aarch64-apple-darwin"
+        self.pack(target)
+        _, debug = self.check(target)
+        with self.assertRaisesRegex(ValueError, "Mach-O"):
+            artifact.audit_binary(self.work / "sparkles", "x86_64-apple-darwin")
+        debug.write_bytes(b"replaced")
+        with self.assertRaisesRegex(ValueError, "invalid artifact"):
+            self.check(target)
+
+    def test_collector_rechecks_glibc_versions_in_supplied_reports(self):
+        target = artifact.TARGET
+        reports = dict(header="ELF64 Advanced Micro Devices X86-64",
+                       program="[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]",
+                       dynamic="(NEEDED) [libc.so.6]", versions="GLIBC_2.28")
+        with patch.object(preflight.artifact, "audit_elf", return_value=(artifact.parse_elf(**reports), reports)):
+            self.pack(target)
+            self.check(target)
+            reports["versions"] = "GLIBC_2.29"
+            audit = self.dist / "elf-audit.json"
+            audit.write_text(json.dumps(reports))
+            sums = self.dist / "SHA256SUMS"
+            sums.write_text(re.sub(r"\w+  elf-audit.json", artifact.sha256(audit) + "  elf-audit.json",
+                                   sums.read_text()))
+            with self.assertRaisesRegex(ValueError, "baseline"):
+                self.check(target)
+
+    def test_matrix_and_workflow_contracts(self):
+        workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
+        self.assertEqual(len(artifact.BUILDERS), 7)
+        for target in artifact.BUILDERS:
+            self.assertIn(target, workflow)
+        for trigger in ("workflow_dispatch:", "workflow_call:", "schedule:", "pull_request:", "Dockerfile"):
+            self.assertIn(trigger, workflow)
+        with self.assertRaisesRegex(ValueError, "platform matrix"):
+            preflight.collect(self.work, self.dist, self.commit)
+        with self.assertRaisesRegex(ValueError, "platform"):
+            self.check("other")
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        for required in ("--draft", "--verify-tag", "merge-base --is-ancestor", "actions/attest@",
+                         "push-to-registry: true", "gh attestation verify", "--source-digest",
+                         "vars.SERVER_PUBLISH", "needs: [preflight, candidates]"):
+            self.assertIn(required, release)
+
+    def test_release_refuses_version_drift_and_missing_notes(self):
+        for relative in ("Cargo.toml", "deploy/helm/sparkles/Chart.yaml", "jvm/gradle.properties",
+                         "crates/sparkles-ffi/Cargo.toml", "crates/sparkles-py/Cargo.toml",
+                         "crates/sparkles-node/Cargo.toml", "js/engine/package.json"):
+            path = self.work / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / relative, path)
+        version = preflight.workspace_version(self.work)
+        tag = "v" + version
+        log = self.work / "CHANGELOG.md"
+        log.write_text(f"## {version}\n### Format\nNo changes.\n## Older\n### Compatibility\n")
+        with self.assertRaisesRegex(ValueError, "Compatibility"):
+            preflight.release_notes(self.work, tag)
+        log.write_text(log.read_text().replace("## Older", "### Compatibility\nCompatible.\n## Older"))
+        self.assertIn("Compatible.", preflight.release_notes(self.work, tag))
+        (self.work / "jvm/gradle.properties").write_text("version=9.9.9")
+        with self.assertRaisesRegex(ValueError, "Gradle"):
+            preflight.release_notes(self.work, tag)
+
+    def test_rolling_image_tags_never_move_backwards(self):
+        self.assertEqual(publish.tags("1.9.2", "-ocr", ["v1.10.0"]), ["1.9.2-ocr", "1.9-ocr"])
+        self.assertEqual(publish.tags("1.9.2", "", ["v1.9.10"]), ["1.9.2"])
+        self.assertEqual(publish.tags("1.10.0", "", ["v1.9.9"]), ["1.10.0", "1.10", "latest"])
+        self.assertEqual(publish.tags("sha-0123456789ab", "", []), ["sha-0123456789ab"])
+        with self.assertRaises(ValueError):
+            publish.tags("latest", "", [])
+        self.assertIn(b"/Count 1", images.pdf())
+
+    def test_rolling_tags_wait_for_published_release_and_installed_smokes(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        early, promote = workflow.split("\n  promote:\n")
+        self.assertNotIn("--promote", early)
+        self.assertIn("--publish images", early)
+        self.assertIn("needs: [preflight, images]", early)
+        self.assertLess(early.index('gh attestation verify "oci://'), early.index("  draft:"))
+        self.assertLess(early.index("scripts/helm-smoke.sh"), early.index("gh release create"))
+        self.assertIn("types: [published]", early)
+        self.assertIn("github.event_name == 'release'", early)
+        self.assertIn("uses: ./.github/workflows/release-smoke.yml", early)
+        self.assertIn("needs: installed", promote)
+        self.assertLess(promote.index("cmp tested/"), promote.index("--promote"))
+        smoke = (ROOT / ".github/workflows/release-smoke.yml").read_text()
+        self.assertLess(smoke.index('gh attestation verify "oci://'), smoke.index("scripts/server_image.py"))
+        self.assertLess(smoke.index("scripts/server_image.py"), smoke.index(">> indexes.txt"))
+
+    def test_retry_and_initial_publish_check_both_architectures_and_only_use_immutable_tags(self):
+        ids = {"amd64": "sha256:" + "a" * 64, "arm64": "sha256:" + "b" * 64}
+        info = [json.dumps({"Os": "linux", "Architecture": arch, "Digest": digest})
+                for arch, digest in ids.items()]
+        manifests = [{"platform": {"os": "linux", "architecture": arch}, "digest": digest}
+                     for arch, digest in ids.items()]
+        args = ("example/server", "1.2.3", "-ocr", self.work)
+        for existing in (True, False):
+            for index in (manifests[:1], [manifests[0], dict(manifests[1], digest=ids["amd64"])], manifests):
+                raw = json.dumps({"manifests": index}).encode()
+                result = SimpleNamespace(returncode=0 if existing else 1, stdout=raw, stderr=b"manifest unknown")
+                with self.subTest(existing=existing, index=index), patch.object(publish, "run", side_effect=info), \
+                        patch.object(subprocess, "check_output", return_value=raw), \
+                        patch.object(subprocess, "run", return_value=result) as command:
+                    if index == manifests:
+                        self.assertEqual(publish.publish(*args), "sha256:" + hashlib.sha256(raw).hexdigest())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "published index"):
+                            publish.publish(*args)
+                    calls = [call.args[0] for call in command.call_args_list]
+                    self.assertIn("inspect", calls[0])
+                    self.assertEqual(len(calls), 1 if existing else 4)
+                    if not existing:
+                        for call, (arch, expected) in zip(calls[1:3], ids.items()):
+                            self.assertIn("--preserve-digests", call)
+                            self.assertTrue(call[-2].endswith(f"image-{arch}-ocr.tar"))
+                            self.assertEqual(call[-1], f"docker://example/server@{expected}")
+                        self.assertIn("example/server:1.2.3-ocr", calls[3])
+
+    def test_publisher_fails_before_writes_on_wrong_platform_or_registry_error(self):
+        amd = json.dumps({"Os": "linux", "Architecture": "amd64", "Digest": "sha256:" + "a" * 64})
+        with patch.object(publish, "run", side_effect=[amd, amd]), patch.object(subprocess, "run") as command:
+            with self.assertRaisesRegex(ValueError, "platform"):
+                publish.publish("example/server", "1.2.3", "", self.work)
+            command.assert_not_called()
+        with patch.object(publish, "run", side_effect=[amd, amd.replace("amd64", "arm64")]), \
+                patch.object(subprocess, "run", return_value=SimpleNamespace(
+                    returncode=1, stderr=b"access denied")) as command:
+            with self.assertRaisesRegex(RuntimeError, "access denied"):
+                publish.publish("example/server", "1.2.3", "", self.work)
+            command.assert_called_once()
+            self.assertIn("inspect", command.call_args.args[0])
+
+    def test_promote_uses_verified_digest_and_refuses_unreleased_or_changed_indexes(self):
+        digest = "sha256:" + hashlib.sha256(b"tested").hexdigest()
+        record = self.work / "indexes.txt"
+        args = ("example/server", "1.2.3", "-ocr", record)
+        record.write_text(f"example/server:1.2.3-ocr {digest}\n")
+        with patch.object(publish, "run", side_effect=["v1.2.2", "v1.2.3", "v1.2.3"]), \
+                patch.object(subprocess, "check_output", side_effect=[b"changed", b"tested"]), \
+                patch.object(subprocess, "run") as command:
+            with self.assertRaisesRegex(ValueError, "not public"):
+                publish.promote(*args)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                publish.promote(*args)
+            command.assert_not_called()
+            publish.promote(*args)
+            self.assertEqual([call.args[0][-2:] for call in command.call_args_list], [
+                [f"example/server:{tag}-ocr", f"example/server@{digest}"] for tag in ("1.2", "latest")])
 
 
 class WorkflowContracts(unittest.TestCase):
@@ -753,10 +918,6 @@ esac
 
     def preflight(self, total=15 * 1024**3, available=14 * 1024**3,
                   free=24 * 1024**3, cpus=4, missing=(), machine="x86_64"):
-        workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
-        code = textwrap.dedent(workflow.split("# BEGIN SERVER ARTIFACT PREFLIGHT", 1)[1]
-                               .split("# END SERVER ARTIFACT PREFLIGHT", 1)[0])
-
         def read_text(path, *args, **kwargs):
             if str(path) == "/proc/meminfo":
                 return f"MemTotal: {total // 1024} kB\nMemAvailable: {available // 1024} kB\n"
@@ -774,7 +935,7 @@ esac
                 patch.object(shutil, "which", side_effect=lambda tool: None if tool in missing else f"/bin/{tool}"), \
                 contextlib.redirect_stdout(output):
             try:
-                exec(compile(code, "workflow-capacity-preflight", "exec"), {})
+                preflight.capacity()
             except SystemExit as error:
                 failure = str(error)
         return json.loads(output.getvalue()), failure
@@ -820,6 +981,10 @@ print(json.dumps(sys.argv[1:]))
 for arg in sys.argv:
     if arg.endswith(":/out"):
         out = Path(arg.removesuffix(":/out"))
+        if "kind=server" in sys.argv:
+            assert "--out /out/dist" in sys.stdin.read()
+            (out / "dist").mkdir()
+            (out / "dist/SHA256SUMS").touch()
         (out / "sparkles").touch()
         (out / "libsparkles_ffi.so").touch()
         (out / "uniffi").mkdir()
@@ -854,9 +1019,8 @@ for arg in sys.argv:
             self.assertEqual(len(targets), 3)
             for arch, abi in targets:
                 archive = path.replace("${{ matrix.arch }}", arch).replace("${{ matrix.abi }}", abi)
-                self.assertEqual(Path(archive).name, f"sparkles-{arch}-unknown-linux-{abi}.tar.gz")
-                with tarfile.open(Path(temp) / archive) as bundle:
-                    self.assertEqual(bundle.getnames(), ["sparkles"])
+                self.assertEqual(list(Path(temp).glob(archive)), [
+                    Path(temp) / f".artifacts/server-{arch}-unknown-linux-{abi}/dist/SHA256SUMS"])
         self.assertEqual(len(rocky), 2)
 
     def test_main_ref_and_resource_limits_are_exact_and_precede_builds(self):
@@ -870,10 +1034,10 @@ for arg in sys.argv:
         self.assertIn("|| '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048'", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}", workflow)
-        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["120", "120", "10"])
-        self.assertLess(workflow.index("# BEGIN SERVER ARTIFACT PREFLIGHT"),
+        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["120", "120", "10", "180", "20", "30", "150"])
+        self.assertLess(workflow.index("scripts/server_preflight.py capacity"),
                         workflow.index("actions-rust-lang/setup-rust-toolchain"))
-        self.assertLess(workflow.index("# BEGIN SERVER ARTIFACT PREFLIGHT"),
+        self.assertLess(workflow.index("scripts/server_preflight.py capacity"),
                         workflow.index("mise run server:artifact"))
 
     def test_outer_artifact_task_activates_the_locked_formatter_tool(self):

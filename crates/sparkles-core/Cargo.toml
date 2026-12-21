@@ -48,6 +48,7 @@ percent-encoding.workspace = true
 # fn:normalize-unicode (already built for URL handling)
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 reqwest.workspace = true
+sparkles-tls = { workspace = true, optional = true }
 # the outbound policy: CIDR allowlists, DNS lookups off reqwest's runtime thread
 ipnet.workspace = true
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
@@ -89,6 +90,8 @@ proptest.workspace = true
 tracing-subscriber.workspace = true
 
 [features]
+# The cached outbound TLS configuration advertises h2 and HTTP/1.1.
+sparkles-tls = ["dep:sparkles-tls", "reqwest/http2"]
 # Full-text search over string literals (Tantivy), `text:query` in SPARQL
 text = ["dep:tantivy", "sparkles-text/text"]
 # GeoSPARQL: `geof:` functions, `spatial:` property functions and a spatial index

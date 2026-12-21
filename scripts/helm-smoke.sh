@@ -54,7 +54,7 @@ kubectl --context "$kctx" create namespace "$ns" --dry-run=client -o yaml |
 
 repo=${image%:*}
 tag=${image##*:}
-helm --kube-context "$kctx" upgrade --install "$release" "$root/deploy/helm/sparkles" \
+helm --kube-context "$kctx" upgrade --install "$release" "${SPARKLES_CHART:-$root/deploy/helm/sparkles}" \
   --namespace "$ns" \
   --set image.repository="$repo" --set image.tag="$tag" --set image.pullPolicy=Never \
   --set server.allowOpenNetwork=true \

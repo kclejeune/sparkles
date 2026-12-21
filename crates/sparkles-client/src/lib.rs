@@ -69,6 +69,8 @@ mod client;
 mod cursor;
 pub use cursor::{BoundedCursor, CursorError, CursorLimits, CursorStep, Detached};
 pub mod credentials;
+#[doc(hidden)]
+pub use sparkles_tls::fallback_roots;
 mod dataset;
 mod endpoint;
 mod error;

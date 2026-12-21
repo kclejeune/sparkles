@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble and verify unpublished Linux GNU server candidates; never publish."""
+"""Assemble and verify unpublished server candidates; never publish."""
 import argparse
 import copy
 import gzip
@@ -9,11 +9,13 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import tarfile
 import tempfile
 import tomllib
+import zipfile
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +33,44 @@ REQUIRED = {
     )],
 }
 IMAGES = json.loads((ROOT / "scripts/server-artifact-images.json").read_text())
+
+
+WINDOWS = "x86_64-pc-windows-msvc"
+BUILDERS = {
+    TARGET: IMAGES["builder"],
+    "aarch64-unknown-linux-gnu": IMAGES["builders"]["aarch64-unknown-linux-gnu"],
+    "x86_64-unknown-linux-musl": IMAGES["builders"]["musl"],
+    "aarch64-unknown-linux-musl": IMAGES["builders"]["musl"],
+    "aarch64-apple-darwin": "macos-15",
+    "x86_64-apple-darwin": "macos-15-intel",
+    WINDOWS: "windows-2025",
+}
+
+
+def executable(target):
+    return "bin/sparkles.exe" if target == WINDOWS else "bin/sparkles"
+
+
+def extension(target):
+    return ".zip" if target == WINDOWS else ".tar.gz"
+
+
+def audit_binary(binary, target):
+    """Read the machine type from the file, including when collecting on Linux."""
+    arch, *_, abi = target.split("-")
+    if abi in ("gnu", "musl"):
+        return audit_elf(binary, arch, abi)
+    with Path(binary).open("rb") as stream:
+        if target == WINDOWS:
+            require(stream.read(2) == b"MZ", "missing Windows executable header")
+            stream.seek(60)
+            stream.seek(int.from_bytes(stream.read(4), "little"))
+            require(stream.read(6) == b"PE\0\0\x64\x86", "expected x64 PE executable")
+        else:
+            cpu = {"x86_64": 0x01000007, "aarch64": 0x0100000C}[arch]
+            require(stream.read(8) == struct.pack("<II", 0xFEEDFACF, cpu),
+                    f"expected {arch} Mach-O executable")
+    return None, None
 
 
 def run(args, **kwargs):
@@ -234,52 +274,65 @@ def checksum_entries(path):
     return entries
 
 
+def members(source):
+    """Normalize zip and tar metadata. Never let an archive choose an extraction API."""
+    if isinstance(source, zipfile.ZipFile):
+        for item in source.infolist():
+            mode = item.external_attr >> 16
+            require(stat.S_IFMT(mode) in (0, stat.S_IFREG) and not item.is_dir(),
+                    "archive links or special files are forbidden")
+            yield item.filename, item.file_size, mode, False, item
+    else:
+        for item in source:
+            require(item.isfile() or item.isdir(), "archive links or special files are forbidden")
+            yield item.name, item.size, item.mode, item.isdir(), item
+
+
 def verify(archive_path, checksums, destination, version, target=TARGET):
-    require(target == TARGET, "unsupported candidate target")
+    require(target in BUILDERS, "unsupported candidate target")
     require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version),
             "invalid package version")
     expected_root = f"sparkles-{version}-{target}"
-    require(Path(archive_path).name == expected_root + ".tar.gz", "unexpected archive name")
+    require(Path(archive_path).name == expected_root + extension(target), "unexpected archive name")
     entries = checksum_entries(checksums)
     require(entries.get(Path(archive_path).name) == sha256(archive_path), "archive checksum mismatch")
     destination = Path(destination)
     require(not destination.exists(), "extraction destination already exists")
-    with tarfile.open(archive_path, "r:gz") as source:
-        members = []
+    windows = target == WINDOWS
+    with (zipfile.ZipFile(archive_path) if windows else tarfile.open(archive_path, "r:gz")) as source:
+        files = {}
         names = set()
         total = 0
-        for member in source:
-            require(len(members) < 10000, "archive exceeds candidate member limit")
-            members.append(member)
-            path = PurePosixPath(member.name)
+        for name, size, mode, directory, member in members(source):
+            require(len(names) < 10000, "archive exceeds candidate member limit")
+            path = PurePosixPath(name)
             require(not path.is_absolute() and ".." not in path.parts and
                     path.parts and path.parts[0] == expected_root and
-                    member.name == path.as_posix(), "unsafe archive path")
-            require(member.name not in names, "duplicate archive member")
-            require(member.isfile() or member.isdir(), "archive links or special files are forbidden")
-            require(not member.mode & 0o7000, "unsafe archive permissions")
-            names.add(member.name)
-            total += member.size
+                    name == path.as_posix() and "\\" not in name and ":" not in name and
+                    all(not part.endswith((" ", ".")) for part in path.parts), "unsafe archive path")
+            key = name.casefold() if windows else name
+            require(key not in names, "duplicate archive member")
+            require(not mode & 0o7000, "unsafe archive permissions")
+            names.add(key)
+            total += size
             require(total <= 4 * 1024**3, "archive exceeds candidate size limit")
-        require({f"{expected_root}/{name}" for name in REQUIRED} <= names, "missing required archive files")
-        files = {member.name: member for member in members if member.isfile()}
-        require(all(f"{expected_root}/{name}" in files and
-                    files[f"{expected_root}/{name}"].size > 0 for name in REQUIRED),
-                "required member must be a nonempty file")
-        require(files[f"{expected_root}/bin/sparkles"].mode & 0o111,
+            if not directory:
+                files[name] = size, mode, member
+        binary = executable(target)
+        for name in (REQUIRED - {"bin/sparkles"}) | {binary}:
+            require(files.get(f"{expected_root}/{name}", (0,))[0] > 0,
+                    "required member must be a nonempty file")
+        require(windows or files[f"{expected_root}/{binary}"][1] & 0o111,
                 "installed binary is not executable")
-        # No extractall: parents are constructed only after the complete manifest passes.
         destination.mkdir(parents=True)
         try:
-            for member in members:
-                output = destination / member.name
-                if member.isdir():
-                    output.mkdir(parents=True, exist_ok=True)
-                else:
-                    output.parent.mkdir(parents=True, exist_ok=True)
-                    with source.extractfile(member) as content, output.open("xb") as stream:
-                        shutil.copyfileobj(content, stream)
-                    output.chmod(member.mode & 0o777)
+            for name, (_, mode, member) in files.items():
+                output = destination / name
+                output.parent.mkdir(parents=True, exist_ok=True)
+                with (source.open(member) if windows else source.extractfile(member)) as content, \
+                        output.open("xb") as stream:
+                    shutil.copyfileobj(content, stream)
+                output.chmod(0o644 if windows else mode & 0o777)
             root = destination / expected_root
             record = json.loads((root / DOC / "build-record.json").read_text())
             require(isinstance(record, dict) and record.get("schema_version") == 1,
@@ -288,7 +341,7 @@ def verify(archive_path, checksums, destination, version, target=TARGET):
                     "build record identity mismatch")
             require(record.get("candidate") is True and record.get("attested") is False,
                     "unsupported provenance claim")
-            require(record.get("binary_sha256") == sha256(root / "bin/sparkles"),
+            require(record.get("binary_sha256") == sha256(root / binary),
                     "build record binary hash mismatch")
             document = json.loads((root / DOC / "openapi.json").read_text())
             require(isinstance(document, dict) and document.get("openapi") == "3.1.0",
@@ -299,9 +352,9 @@ def verify(archive_path, checksums, destination, version, target=TARGET):
             raise
 
 
-def pack(binary, source, destination, builder):
+def pack(binary, source, destination, builder, target=TARGET):
     source, binary, destination = Path(source).resolve(), Path(binary).resolve(), Path(destination).resolve()
-    require(builder == IMAGES["builder"], "unrecognized builder image")
+    require(target in BUILDERS and builder == BUILDERS[target], "unrecognized builder image")
     require(not destination.exists(), "output directory already exists")
     require(not destination.is_relative_to((source / "target").resolve()),
             "artifact output must be outside the managed compiler target")
@@ -312,24 +365,29 @@ def pack(binary, source, destination, builder):
     epoch = int(run(["git", "-C", source, "show", "-s", "--format=%ct", "HEAD"], text=True))
     require(run([binary, "--version"], text=True).strip() == f"sparkles {version}", "binary version mismatch")
     ui = ui_inputs(source)
-    elf, reports = audit_elf(binary)
-    sections = run(["readelf", "--wide", "--section-headers", binary], text=True)
-    require(re.search(r"\]\s+\.debug_line\s", sections), "release line-table debug information is required")
-    record = {"schema_version": 1, "candidate": True, "attested": False, "version": version, "target": TARGET,
+    elf, reports = audit_binary(binary, target)
+    tools = ["rustc", "mbx"]
+    if target == TARGET:
+        tools += ["node", "pnpm", "wasm-bindgen"]
+    if elf:
+        tools.append("objcopy")
+        sections = run(["readelf", "--wide", "--section-headers", binary], text=True)
+        require(re.search(r"\]\s+\.debug_line\s", sections), "release line-table debug information is required")
+    record = {"schema_version": 1, "candidate": True, "attested": False, "version": version, "target": target,
               "commit": commit, "profile_requested": "release", "default_features_requested": True,
               "effective_features_reported": False, "builder": builder, "elf": elf,
               "cargo_lock_sha256": sha256(source / "Cargo.lock"), "ui": ui,
               "tools": {tool: run([tool, "--version"], text=True).splitlines()[0]
-                        for tool in ("rustc", "mbx", "node", "pnpm", "wasm-bindgen", "objcopy")}}
+                        for tool in tools}}
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".server-artifact-", dir=destination.parent) as work:
         work = Path(work)
         out = work / "out"
         out.mkdir()
-        name = f"sparkles-{version}-{TARGET}"
+        name = f"sparkles-{version}-{target}"
         tree = work / name
         (tree / "bin").mkdir(parents=True)
-        installed = tree / "bin/sparkles"
+        installed = tree / executable(target)
         shutil.copy2(binary, installed)
         doc = tree / DOC
         doc.mkdir(parents=True)
@@ -352,19 +410,37 @@ def pack(binary, source, destination, builder):
                                for p in sorted(tree.rglob("*")) if p.is_file() and p != installed}
         debug_tree = work / (name + ".debug")
         debug_tree.mkdir()
-        debug = debug_tree / "sparkles.debug"
-        diagnostics = Path(tempfile.mkdtemp(prefix=f".{destination.name}.diagnostics-", dir=destination.parent))
-        # mkdtemp creates the directory, so use a fresh child for the persistent reports.
-        split_debug(installed, debug, diagnostics / "elf", sections)
+        if elf:
+            debug = debug_tree / "sparkles.debug"
+            diagnostics = Path(tempfile.mkdtemp(prefix=f".{destination.name}.diagnostics-", dir=destination.parent))
+            split_debug(installed, debug, diagnostics / "elf", sections)
+            (out / "elf-audit.json").write_text(json.dumps(reports, indent=2, sort_keys=True) + "\n")
+        elif target == WINDOWS:
+            debug = debug_tree / "sparkles.pdb"
+            shutil.copyfile(binary.with_suffix(".pdb"), debug)
+        else:
+            # Cargo's packed split-debuginfo produces the dSYM beside the executable.
+            bundle = debug_tree / "sparkles.dSYM"
+            shutil.copytree(binary.with_suffix(".dSYM"), bundle)
+            debug = bundle / "Contents/Resources/DWARF/sparkles"
+            run(["strip", "-S", installed])
+            run(["codesign", "--force", "--sign", "-", installed])
+        require(debug.stat().st_size, "missing debug symbols")
         record["binary_sha256"] = sha256(installed)
         record["debug_sha256"] = sha256(debug)
         (doc / "build-record.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
-        archive(tree, out / (name + ".tar.gz"), epoch)
+        distribution = out / (name + extension(target))
+        if target == WINDOWS:
+            with zipfile.ZipFile(distribution, "w", zipfile.ZIP_DEFLATED) as output:
+                for path in sorted(tree.rglob("*")):
+                    if path.is_file():
+                        output.write(path, path.relative_to(work).as_posix())
+        else:
+            archive(tree, distribution, epoch)
         archive(debug_tree, out / (name + ".debug.tar.gz"), epoch)
-        (out / "elf-audit.json").write_text(json.dumps(reports, indent=2, sort_keys=True) + "\n")
         (out / "candidate.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
         (out / "SHA256SUMS").write_text("".join(f"{sha256(p)}  {p.name}\n" for p in sorted(out.iterdir())))
-        verify(out / (name + ".tar.gz"), out / "SHA256SUMS", work / "verified", version)
+        verify(distribution, out / "SHA256SUMS", work / "verified", version, target)
         out.rename(destination)
 
 
@@ -386,13 +462,15 @@ def main():
     checking.add_argument("--checksums", type=Path, required=True)
     checking.add_argument("--out", type=Path, required=True)
     checking.add_argument("--version", required=True)
+    for command in (assembly, checking):
+        command.add_argument("--target", choices=BUILDERS, default=TARGET)
     args = parser.parse_args()
     if args.command == "pack":
-        pack(args.binary, args.source, args.out, args.builder)
+        pack(args.binary, args.source, args.out, args.builder, args.target)
     elif args.command == "audit":
         print(json.dumps(audit_elf(args.binary, args.arch, args.kind)[0], sort_keys=True))
     else:
-        verify(args.archive, args.checksums, args.out, args.version)
+        verify(args.archive, args.checksums, args.out, args.version, args.target)
 
 
 if __name__ == "__main__":

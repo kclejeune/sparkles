@@ -573,3 +573,41 @@ fn deployment_limits_reach_the_running_server() {
         .unwrap();
     assert_eq!(oversized.status(), 413);
 }
+
+#[cfg(feature = "auth")]
+#[test]
+fn serve_and_ping_without_system_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut serve = common::serve();
+    serve
+        .arg("--data")
+        .arg(dir.path().join("data"))
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("SSL_CERT_DIR");
+    #[cfg(feature = "otel")]
+    serve
+        .args(["--otel", "--otel-logs"])
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+        .env("OTEL_EXPORTER_OTLP_TIMEOUT", "100");
+    let (_child, port) = common::ServerProcess::start(&mut serve, &dir.path().join("serve.log"));
+    common::wait_ready(port);
+    let ping = || {
+        let mut cmd = common::cli();
+        cmd.args(["ping", &format!("http://127.0.0.1:{port}")])
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR");
+        cmd
+    };
+    let ready = ping().output().unwrap();
+    assert!(ready.status.success(), "{ready:?}");
+    #[cfg(target_os = "linux")]
+    for empty in [false, true] {
+        let file = dir.path().join("private.pem");
+        if empty {
+            std::fs::write(&file, []).unwrap();
+        }
+        let failed = ping().env("SSL_CERT_FILE", &file).output().unwrap();
+        assert!(!failed.status.success(), "{failed:?}");
+    }
+}

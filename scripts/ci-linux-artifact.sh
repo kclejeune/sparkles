@@ -33,7 +33,7 @@ mkdir -p .artifacts
 mkdir "$out"
 docker run --rm -i --memory 13g --memory-swap 15g --pids-limit 2048 \
   -v "$PWD:/src:ro" -v "$out:/out" -w /build -e kind="$kind" -e abi="$abi" -e target="$target" -e JVM_PROFILE \
-  -e CARGO_BUILD_JOBS="$jobs" -e CARGO_INCREMENTAL=0 \
+  -e builder="$image" -e CARGO_BUILD_JOBS="$jobs" -e CARGO_INCREMENTAL=0 \
   "$image" sh -ec '
     if [ "$abi" = musl ]; then
       apk add --no-cache bash build-base cmake perl curl git linux-headers python3
@@ -54,6 +54,9 @@ case $kind in
     cp -r /src/ui/build ui/build
     mbx sparkles-task -- bash -ec '
       mbx build --locked --release -p sparkles-server --bin sparkles --target "$target"
+      git config --global --add safe.directory /src
+      python3 scripts/server-artifact.py pack --target "$target" --source /src \
+        --binary "target/$target/release/sparkles" --builder "$builder" --out /out/dist
       cp "target/$target/release/sparkles" /out/
     '
     ;;
@@ -77,5 +80,4 @@ if [ "$kind" = jvm ]; then
 else
   python3 scripts/server-artifact.py audit --arch "$arch" --kind "$abi" --binary "$out/sparkles"
   docker run --rm -v "$out:/candidate:ro" "$runtime" /candidate/sparkles --version
-  (cd "$out" && tar -czf "sparkles-$target.tar.gz" sparkles)
 fi
