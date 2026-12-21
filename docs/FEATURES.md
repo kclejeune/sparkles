@@ -206,10 +206,11 @@ edit class axioms in the [ontology editor](visualization/ontology-workbench.md#o
 or curate labels and mappings in the [SKOS editor](visualization/ontology-workbench.md#thesaurus-editor).
 Review a proposed merge through a [change request](API.md#change-requests).
 The [Review tab](visualization/ontology-workbench.md#ontology-review) converts
-Manchester documents, previews refactorings and compares classified revisions.
+Manchester documents, previews refactorings and compares classified revisions
+across branches. It displays observed counts on a read-only schema diagram and offers external
+DL classification and checked native explanations.
 Frames display checked supports within the server's byte and time budgets.
-It displays observed counts on a read-only schema diagram and offers external
-DL classification and checked native explanations. Editors use branch grants
+Editors use branch grants
 and reserve catalog IRIs on main. Browse searches retained revisions and
 reports the freshness of materialized inferences.
 

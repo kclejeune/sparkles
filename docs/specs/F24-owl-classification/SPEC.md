@@ -85,7 +85,11 @@ selects native or external classification at the displayed commit. External
 runs return a taxonomy without publishing it. A functional or JSON axiom
 can request one checked native support. The semantic diff displays the
 classifier's verdict for each changed axiom and flags incomplete hierarchy
-comparisons. Verification with an installed DL reasoner remains under item 457.
+comparisons. The external adapter round trip passed on Wally with Konclude
+0.7.0 build 1138 and Bubblewrap. A temporary adapter translated functional
+syntax input and the classified OWL/XML hierarchy. The HTTP test checked
+consistency, the Professor to Person relationship and a write receipt for
+the selected graph.
 
 Wave D8 (`ffc36d281`: `ae022f2db`, `9bf121efe`, `f39eb7155`) closed items 1264, 1299,
 1309, 1496, 1498, 1598 and 1746 and delivered the off-writer publication path of item

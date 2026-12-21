@@ -4746,3 +4746,55 @@ fn native_fetch_refuses_a_competing_writer_during_the_second_download() {
     );
     assert_eq!(contacts, 2);
 }
+
+#[test]
+fn diffs_across_branches_require_both_policies_even_for_a_one_sided_import() {
+    let (_dir, ds) = on_disk("GRAPH :pub { :o a owl:Ontology }");
+    ds.create_branch("draft", &Default::default()).unwrap();
+    let draft = ds.branch("draft").unwrap();
+    draft
+        .update(&format!(
+            "{PREFIXES} INSERT DATA {{
+        GRAPH :pub {{ :o owl:imports :secret }}
+        GRAPH :secret {{ :Private a owl:Class }}
+    }}"
+        ))
+        .unwrap();
+    let req = OntologyRequest {
+        graphs: vec![GraphRef::Named(ex("pub"))],
+        imports: ImportMode::Dataset,
+        ..Default::default()
+    };
+    let limited = QueryOptions {
+        graphs: Some(only(&[&ex("pub")])),
+        ..Default::default()
+    };
+    let all = QueryOptions::default();
+    let main = ds.ontology();
+    let other = draft.ontology();
+    for (left, right, a, b) in [
+        (&main, &other, &limited, &all),
+        (&other, &main, &all, &limited),
+    ] {
+        assert!(matches!(
+            right.diff_from(&req, (left, &At::Head, a), &At::Head, false, b),
+            Err(crate::Error::NotFound(_))
+        ));
+    }
+    let d = other
+        .diff_from(&req, (&main, &At::Head, &all), &At::Head, false, &all)
+        .unwrap();
+    assert!(rendered(&d.added).iter().any(|a| a.contains("Private")));
+    let (_dir2, unrelated) = on_disk("");
+    assert!(
+        other
+            .diff_from(
+                &req,
+                (&unrelated.ontology(), &At::Head, &all),
+                &At::Head,
+                false,
+                &all
+            )
+            .is_err()
+    );
+}

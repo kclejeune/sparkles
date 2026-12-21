@@ -68,7 +68,7 @@ Large ontologies run as durable `classify` server jobs with lease renewal, and `
 
 ## DL Query and ROBOT commands
 
-The [ontology review API](../API.md#ontology-review-and-refactoring) formats whole Manchester documents, checks axiom supports and compares classified hierarchies. An operator-installed sandbox can run an external DL adapter.
+The [ontology review API](../API.md#ontology-review-and-refactoring) formats whole Manchester documents, checks axiom supports and compares classified hierarchies across commits and branches. An operator-installed sandbox can run an external DL adapter.
 
 DL Query can retain one private RL base per eligible shared ontology and assertion mode. This trades up to 256 MiB of estimated retained memory per mapping for reuse at one commit. The query definition rolls back after each read.
 

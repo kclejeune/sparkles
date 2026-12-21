@@ -24699,6 +24699,10 @@ export interface operations {
                 imports?: boolean;
                 /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
                 mode?: "lenient" | "strict";
+                /** @description Branch containing from. Defaults to the request branch. Both branches must allow diff reads of the selected graphs. */
+                fromBranch?: string;
+                /** @description Branch containing to. Defaults to the request branch. */
+                toBranch?: string;
                 /** @description Classify both revisions and include hierarchy changes, Manchester text and clause effects in JSON. Unsupported effects are unknown. */
                 semantic?: boolean;
                 /** @description The earlier state: a commit number, a timestamp or a named snapshot, as `at` takes them. */

@@ -392,6 +392,8 @@ pub(super) fn ontology(p: &mut Paths) {
     routes! { p, tag = "Ontology", see = "ontology", wrap = read => {
         GET "/$/ontology/{ds}/diff" => "diffOntology", "Diff the axioms of two commits"
             .doc("The axioms that differ between the commits `from` and `to` (the head by default), with the graph of each. The terminology of each state is read as the summary reads it, and the two sets of axioms are compared. With `assertions=true`, the assertions that the triples changed between the two commits carry are added and removed too. When no triple of the graphs read changed, the diff is empty. `format=text` answers `+ axiom` and `- axiom` lines in functional-style syntax. With `entity`, only the axioms that mention that IRI are kept, which is how the entity frame's history reads one commit. A caller whose grants limit endpoints needs the `diff` endpoint.")
+            .q_str("fromBranch", "Branch containing from. Defaults to the request branch. Both branches must allow diff reads of the selected graphs.")
+            .q_str("toBranch", "Branch containing to. Defaults to the request branch.")
             .q_bool("semantic", "Classify both revisions and include hierarchy changes, Manchester text and clause effects in JSON. Unsupported effects are unknown.")
             .q_str("from", "The earlier state: a commit number, a timestamp or a named snapshot, as `at` takes them.")
             .q_str("to", "The later state (the head by default).")

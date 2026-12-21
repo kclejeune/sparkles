@@ -7,6 +7,8 @@
 - RDFS on read covers repeated type and negated paths, Graph Store exports
   and DESCRIBE. Materialization accepts Jena ontology policies, skipped
   imports and a configurable traversal limit.
+- Ontology review compares classified commits across branches under both
+  sets of grants.
 - Workbench frames display supports beyond 256 axioms and report server
   byte limits and timeouts.
 

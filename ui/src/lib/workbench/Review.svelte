@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
+  import { splitTarget } from '$lib/branches';
   import { supportError } from '$lib/classification-read';
   import * as api from '$lib/api';
   import type { AxiomJson, Selection } from '$lib/ontology';
@@ -52,6 +53,32 @@
   let goal = $state('');
   let from = $state(untrack(() => Math.max(0, commit - 1)));
   let to = $state(untrack(() => commit));
+  const current = $derived(splitTarget(target));
+  let fromBranch = $state(untrack(() => current.branch));
+  let toBranch = $state(untrack(() => current.branch));
+  let branches = $state.raw<api.Branch[]>([]);
+  $effect(() => {
+    if (tool !== 'Semantic diff') return;
+    const abort = new AbortController();
+    branches = [];
+    fromBranch = toBranch = current.branch;
+    from = Math.max(0, commit - 1);
+    to = commit;
+    void api.branches(current.name, abort.signal).then(
+      (list) => {
+        if (!abort.signal.aborted) branches = list.branches.filter((b) => !b.broken);
+      },
+      () => {},
+    ); // Branch discovery can be unavailable to a reader of the current branch.
+    return () => abort.abort();
+  });
+  const choices = $derived([
+    { name: current.branch, head: commit },
+    ...branches.filter((b) => b.name !== current.branch),
+  ]);
+  function head(branch: string) {
+    return choices.find((b) => b.name === branch)?.head;
+  }
   let engine = $state('native');
   let busy = $state(false);
   let problem = $state('');
@@ -94,12 +121,21 @@
       } else if (tool === 'Semantic diff') {
         const params = new URLSearchParams({
           ...selector(sel),
+          fromBranch,
+          toBranch,
           from: String(from),
           to: String(to),
           semantic: 'true',
           assertions: 'true',
         });
         const answer = await api.json<SemanticDiff>(base + '/diff?' + params, { signal });
+        if (
+          answer.from !== from ||
+          answer.to !== to ||
+          answer.fromBranch !== fromBranch ||
+          answer.toBranch !== toBranch
+        )
+          throw new Error('The comparison returned different branches or commits.');
         if (!signal.aborted) diff = answer;
       } else if (tool === 'Schema diagram') {
         const params = new URLSearchParams({ ...selector(sel), view: 'diagram', at });
@@ -171,14 +207,38 @@
           >
         {:else if tool === 'Semantic diff'}
           <label
+            >From branch <select
+              class="select"
+              bind:value={fromBranch}
+              onchange={(e) => {
+                from = head(e.currentTarget.value) ?? 0;
+                clear();
+              }}
+            >
+              {#each choices as b (b.name)}<option value={b.name}>{b.name}</option>{/each}
+            </select></label
+          >
+          <label
             >From commit <input
               class="input"
               required
               type="number"
               min="0"
-              max={commit}
+              max={head(fromBranch)}
               bind:value={from}
             /></label
+          >
+          <label
+            >To branch <select
+              class="select"
+              bind:value={toBranch}
+              onchange={(e) => {
+                to = head(e.currentTarget.value) ?? 0;
+                clear();
+              }}
+            >
+              {#each choices as b (b.name)}<option value={b.name}>{b.name}</option>{/each}
+            </select></label
           >
           <label
             >To commit <input
@@ -186,7 +246,7 @@
               required
               type="number"
               min="0"
-              max={commit}
+              max={head(toBranch)}
               bind:value={to}
             /></label
           >
@@ -244,7 +304,7 @@
         >
       {/if}
     {:else if diff}
-      <h2>Commit {diff.from} → {diff.to}</h2>
+      <h2>{diff.fromBranch} · {diff.from} → {diff.toBranch} · {diff.to}</h2>
       {#if !diff.hierarchy.complete}<p class="warn-text">
           Classification was incomplete or inconsistent. Some effects are unknown.
         </p>{/if}

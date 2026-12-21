@@ -2497,7 +2497,14 @@ a distinct target and the axioms that must be present in the source.
 ```
 
 `GET /diff?from=1&to=2&semantic=true` compares two revisions of the selected
-branch. JSON rows include Manchester text and an `effect` of `effectual`,
+branch. Each selector also accepts a branch name in `fromBranch` or `toBranch`.
+For example, `?fromBranch=main&from=7&toBranch=draft&to=7&semantic=true`
+compares two distinct states even when their commit numbers coincide.
+Each omitted branch defaults to the request branch. The response identifies
+both branches and commits. The caller needs diff access to both branches and
+read access on both sides to the selected graphs and their resolved imports.
+Each classification observes its own branch's triple protections.
+JSON rows include Manchester text and an `effect` of `effectual`,
 `ineffectual` or `unknown`. Named hierarchy consequences are checked against
 the opposite classification. `hierarchy` reports added and removed direct
 relationships, truncation and whether both classifications were complete.

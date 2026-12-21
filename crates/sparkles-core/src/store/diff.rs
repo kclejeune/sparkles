@@ -148,6 +148,43 @@ pub struct Diff {
 }
 
 impl Diff {
+    /// Compare two already authorized snapshot views, including views of different
+    /// branches. The caller supplies the masked snapshots and their own selectors.
+    pub fn between_views(
+        from: (&Snapshot, Resolved),
+        to: (&Snapshot, Resolved),
+        opts: &DiffOptions,
+        admit: &dyn Fn(u64) -> Result<()>,
+    ) -> Result<Self> {
+        let mut net = Net {
+            admission: Some(admit),
+            map: FxHashMap::default(),
+            opts,
+            readable: FxHashMap::default(),
+        };
+        let compared = compare_states(from.0, to.0, &mut net)?;
+        opts.over(net.map.len() as u64)?;
+        net.grow(net.map.len().saturating_mul(size_of::<(QuadKey, DiffOp)>()))?;
+        let mut changes: Vec<_> = net
+            .map
+            .into_iter()
+            .map(|(k, added)| (k, if added { DiffOp::Add } else { DiffOp::Remove }))
+            .collect();
+        changes
+            .sort_unstable_by(|x, y| (x.1 == DiffOp::Add, &x.0).cmp(&(y.1 == DiffOp::Add, &y.0)));
+        let added = changes.iter().filter(|c| c.1 == DiffOp::Add).count() as u64;
+        Ok(Self {
+            from: from.1,
+            to: to.1,
+            added,
+            removed: changes.len() as u64 - added,
+            method: DiffMethod::Compare,
+            log_changes: 0,
+            compared,
+            changes,
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.changes.len()
     }

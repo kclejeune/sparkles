@@ -30,12 +30,28 @@ test('document conversion, semantic verdicts, DL results and checked support', a
       },
     });
   });
+  await page.route('**/$/branches/uni', (route) =>
+    route.fulfill({
+      json: {
+        branches: [
+          { name: 'main', head: commit },
+          { name: 'comparison', head: commit + 10 },
+        ],
+      },
+    }),
+  );
   await page.route('**/$/ontology/uni/diff?*', (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get('fromBranch')).toBe('comparison');
+    expect(params.get('toBranch')).toBe('main');
+    expect(params.get('from')).toBe(String(commit + 10));
     expect(new URL(route.request().url()).searchParams.get('semantic')).toBe('true');
     const side = { edges: [], truncated: false };
     return route.fulfill({
       json: {
-        from: 0,
+        fromBranch: 'comparison',
+        toBranch: 'main',
+        from: commit + 10,
         to: commit,
         added: [{ manchester: 'A SubClassOf B', effect: 'ineffectual' }],
         removed: [],
@@ -60,6 +76,7 @@ test('document conversion, semantic verdicts, DL results and checked support', a
   await page.getByRole('button', { name: 'Convert document' }).click();
   await expect(page.getByText('Canonical Manchester')).toBeVisible();
   await tool.selectOption('Semantic diff');
+  await page.getByLabel('From branch').selectOption('comparison');
   await page.getByText('Compare commits').click();
   await expect(page.getByText('ineffectual', { exact: true })).toBeVisible();
   await tool.selectOption('Classification');

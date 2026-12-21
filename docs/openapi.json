@@ -56901,6 +56901,22 @@
             }
           },
           {
+            "description": "Branch containing from. Defaults to the request branch. Both branches must allow diff reads of the selected graphs.",
+            "in": "query",
+            "name": "fromBranch",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Branch containing to. Defaults to the request branch.",
+            "in": "query",
+            "name": "toBranch",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Classify both revisions and include hierarchy changes, Manchester text and clause effects in JSON. Unsupported effects are unknown.",
             "in": "query",
             "name": "semantic",
