@@ -74,6 +74,10 @@ export interface NativeProbes {
   close(): void;
 }
 export interface NativeDataset {
+  live(
+    query: string,
+    after?: string,
+  ): Promise<{ nextEvent(): Promise<string | null>; close(): void }>;
   identity(): string;
   contextIdentity(): string;
   close(): Promise<void>;

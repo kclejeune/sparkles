@@ -48,7 +48,7 @@ Install an SDL schema with `@rdf`, `@prefix`, `@lang`, and `@single` at `/$/grap
 
 ### Stored queries
 
-Manage versioned definitions at `/$/queries/{ds}` (`If-Match` on edits) and invoke them at `/{ds}/queries/{name}`. Parameters bind RDF terms directly under caller grants and budgets; `queries.json` survives backups/clones and exposes definitions as MCP tools ([USAGE.md](../USAGE.md#stored-queries), [API.md](../API.md#stored-queries)).
+The [stored query CLI](../USAGE.md#stored-queries) accepts `--server` and `--dataset` for remote execution and management. Manage versioned definitions at `/$/queries/{ds}` (`If-Match` on edits) and invoke them at `/{ds}/queries/{name}`. Parameters bind RDF terms directly under caller grants and budgets; `queries.json` survives backups/clones and exposes definitions as MCP tools ([USAGE.md](../USAGE.md#stored-queries), [API.md](../API.md#stored-queries)).
 
 ### Resource catalog
 

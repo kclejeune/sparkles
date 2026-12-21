@@ -880,6 +880,8 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+Node.js and JVM expose view management, counted table reads and live queries. MCP associates each watch with a session and rechecks access on each resource read. Its view tools check read and administration rights separately.
+
 ### Parallel maintenance, branch state and query transports
 
 The runtime shares a configurable pass pool and partitions large ordinary join

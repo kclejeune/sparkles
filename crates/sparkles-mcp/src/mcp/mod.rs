@@ -33,6 +33,8 @@ mod graphql;
 mod input;
 #[cfg(feature = "fmt")]
 mod lint;
+mod live;
+mod services;
 #[cfg(feature = "shacl")]
 mod template;
 #[cfg(feature = "graphql")]
@@ -326,6 +328,7 @@ pub struct Shared {
 /// The transport-neutral MCP server.
 #[derive(Clone)]
 pub struct McpServer {
+    live: live::Watches,
     pub state: Arc<AppState>,
     pub shared: Arc<Shared>,
     embedded: Option<Arc<Dataset>>,
@@ -541,6 +544,7 @@ impl McpServer {
             .filter(|t| t.name != "share_query" || cfg.http || cfg.ui_url.is_some())
             .collect();
         McpServer {
+            live: Default::default(),
             state,
             embedded: None,
             ask_read: None,

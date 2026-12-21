@@ -2872,3 +2872,32 @@ fn bounded_ambiguity_skips_oversized_candidate_and_caps_long_iri_kind() {
     );
     assert_eq!(fkept[0]["iri"], "http://ex.org/p");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_selectors_read_without_starting_a_classification() {
+    let mut c = Client::start(server_with(&[("t", &[ONTO])], McpConfig::default()));
+    let missing = c
+        .structured("ontology_axioms", json!({"classification":"kept"}))
+        .await;
+    assert_eq!(missing["status"], "unavailable", "{missing}");
+    assert!(missing["axioms"].is_null());
+    let entity = c
+        .structured(
+            "ontology_entity",
+            json!({
+                "classification":"kept", "iri":"http://ex.org/Professor", "at":missing["commit"]
+            }),
+        )
+        .await;
+    assert_eq!(
+        entity["classification"]["status"], "unavailable",
+        "{entity}"
+    );
+    c.error("ontology_axioms", json!({"resultId":"not-an-id"}))
+        .await;
+    c.error(
+        "ontology_entity",
+        json!({"classification":"kept","iri":"http://ex.org/Professor","inferences":true}),
+    )
+    .await;
+}

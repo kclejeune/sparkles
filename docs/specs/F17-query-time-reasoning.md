@@ -590,6 +590,8 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The Python, Node.js and JVM reasoning handles expose the dataset query setting. The MCP tools `get_query_reasoning` and `set_query_reasoning` read and change the same setting. A locked server setting refuses changes.
+
 With reasoning off, a union default graph excludes `urn:x-sparkles:inferred`.
 The query reuses the caller’s visible graph list when available. Otherwise a
 snapshot containing the inferred IRI needs a temporary list of named graph IDs.

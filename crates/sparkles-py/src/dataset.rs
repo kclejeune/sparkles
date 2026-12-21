@@ -1867,7 +1867,7 @@ impl PyDataset {
     }
 
     /// Run an R2RML, RML or YARRRML mapping and load its quads in one commit.
-    #[pyo3(signature=(text,*,kind=None,sources=None,connections=None,directory=None,base=None,graph=None))]
+    #[pyo3(signature=(text,*,kind=None,sources=None,connections=None,directory=None,base=None,graph=None,cancel=None,timeout=None))]
     #[allow(clippy::too_many_arguments)]
     fn run_mapping<'py>(
         &self,
@@ -1879,6 +1879,8 @@ impl PyDataset {
         directory: Option<std::path::PathBuf>,
         base: Option<String>,
         graph: Option<String>,
+        cancel: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.ds_for_write(py)?;
         crate::mappings::run_text(
@@ -1891,7 +1893,18 @@ impl PyDataset {
             directory,
             base,
             graph,
+            cancel,
+            timeout,
         )
+    }
+
+    #[getter]
+    fn jobs(slf: Py<Self>) -> crate::operations::PyJobs {
+        crate::operations::PyJobs { owner: slf }
+    }
+    #[getter]
+    fn gate(slf: Py<Self>) -> crate::operations::PyGate {
+        crate::operations::PyGate { owner: slf }
     }
 
     #[getter]

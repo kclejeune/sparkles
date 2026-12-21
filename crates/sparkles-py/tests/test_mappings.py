@@ -63,3 +63,19 @@ def test_stored_mappings(tmp_path: Path) -> None:
     assert ds.mappings.get("people") is None
     with pytest.raises(InvalidInputError):
         ds.mappings.put("bad", "mappings: [nope", kind="yarrrml")
+
+
+def test_cancelled_mapping_runs_publish_nothing(tmp_path: Path) -> None:
+    from sparkles import CancelToken, CancelledError, QueryTimeoutError
+
+    ds = Dataset.memory()
+    ds.mappings.put("people", YARRRML)
+    sources = {"people.csv": people(tmp_path)}
+    token = CancelToken()
+    token.cancel()
+    for run, arg in [(ds.run_mapping, YARRRML), (ds.mappings.run, "people")]:
+        with pytest.raises(CancelledError):
+            run(arg, sources=sources, cancel=token)
+        with pytest.raises(QueryTimeoutError):
+            run(arg, sources=sources, timeout=0)
+    assert count(ds) == 0

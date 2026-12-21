@@ -522,19 +522,19 @@ jvm = "DatasetGraphSparkles.evidence().settings"
 node = "Dataset.evidence.settings"
 
 ["jobs.settings"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.settings"
+jvm = "DatasetGraphSparkles.jobs().settings"
+node = "Dataset.jobs.settings"
 
 ["jobs.configure"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.configure"
+jvm = "DatasetGraphSparkles.jobs().configure"
+node = "Dataset.jobs.configure"
 
 ["jobs.submit"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.submit"
+jvm = "DatasetGraphSparkles.jobs().submit"
+node = "Dataset.jobs.submit"
 
 ["jobs.claim"]
 python = "planned: job handles in the bindings under roadmap item 901"
@@ -557,24 +557,24 @@ jvm = "planned: job handles in the bindings under roadmap item 901"
 node = "planned: job handles in the bindings under roadmap item 901"
 
 ["jobs.cancel"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.cancel"
+jvm = "DatasetGraphSparkles.jobs().cancel"
+node = "Dataset.jobs.cancel"
 
 ["jobs.retry"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.retry"
+jvm = "DatasetGraphSparkles.jobs().retry"
+node = "Dataset.jobs.retry"
 
 ["jobs.get"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.get"
+jvm = "DatasetGraphSparkles.jobs().get"
+node = "Dataset.jobs.get"
 
 ["jobs.list"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.list"
+jvm = "DatasetGraphSparkles.jobs().list"
+node = "Dataset.jobs.list"
 
 ["jobs.resume"]
 python = "planned: job handles in the bindings under roadmap item 901"
@@ -582,9 +582,9 @@ jvm = "planned: job handles in the bindings under roadmap item 901"
 node = "planned: job handles in the bindings under roadmap item 901"
 
 ["jobs.deliveries"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.deliveries"
+jvm = "DatasetGraphSparkles.jobs().deliveries"
+node = "Dataset.jobs.deliveries"
 
 ["jobs.resolve_delivery"]
 python = "planned: job handles in the bindings under roadmap item 901"
@@ -592,24 +592,24 @@ jvm = "planned: job handles in the bindings under roadmap item 901"
 node = "planned: job handles in the bindings under roadmap item 901"
 
 ["jobs.recurring"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.recurring"
+jvm = "DatasetGraphSparkles.jobs().recurring"
+node = "Dataset.jobs.recurring"
 
 ["jobs.put_recurring"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.put_recurring"
+jvm = "DatasetGraphSparkles.jobs().putRecurring"
+node = "Dataset.jobs.putRecurring"
 
 ["jobs.pause_recurring"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.pause_recurring"
+jvm = "DatasetGraphSparkles.jobs().pauseRecurring"
+node = "Dataset.jobs.pauseRecurring"
 
 ["jobs.delete_recurring"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.delete_recurring"
+jvm = "DatasetGraphSparkles.jobs().deleteRecurring"
+node = "Dataset.jobs.deleteRecurring"
 
 ["evidence.withdraw"]
 python = "Dataset.evidence.withdraw"
@@ -642,19 +642,19 @@ jvm = "planned: DatasetGraphSparkles.forms().save, after the Python and Node.js 
 node = "planned: Dataset.forms.save, after the form editor settles"
 
 ["gate.get"]
-python = "planned: gate management in the bindings, roadmap item 1376"
-jvm = "planned: gate management in the bindings, roadmap item 1376"
-node = "planned: gate management in the bindings, roadmap item 1376"
+python = "Dataset.gate.get"
+jvm = "DatasetGraphSparkles.gate().get"
+node = "Dataset.gate.get"
 
 ["gate.runs"]
-python = "planned: gate management in the bindings, roadmap item 1376"
-jvm = "planned: gate management in the bindings, roadmap item 1376"
-node = "planned: gate management in the bindings, roadmap item 1376"
+python = "Dataset.gate.runs"
+jvm = "DatasetGraphSparkles.gate().runs"
+node = "Dataset.gate.runs"
 
 ["gate.set"]
-python = "planned: gate management in the bindings, roadmap item 1376"
-jvm = "planned: gate management in the bindings, roadmap item 1376"
-node = "planned: gate management in the bindings, roadmap item 1376"
+python = "Dataset.gate.set"
+jvm = "DatasetGraphSparkles.gate().set"
+node = "Dataset.gate.set"
 
 ["geo.convert"]
 python = "convert_geometries"
@@ -1288,33 +1288,33 @@ node = "Dataset.validation.shex"
 
 ["views.delete"]
 python = "Dataset.views.delete"
-jvm = "planned: F13 Phase 2 adds the JVM API"
-node = "planned: F13 Phase 2 adds the Node.js API"
+jvm = "DatasetGraphSparkles.views().delete"
+node = "Dataset.views.delete"
 
 ["views.get"]
 python = "Dataset.views.get"
-jvm = "planned: F13 Phase 2 adds the JVM API"
-node = "planned: F13 Phase 2 adds the Node.js API"
+jvm = "DatasetGraphSparkles.views().get"
+node = "Dataset.views.get"
 
 ["views.list"]
 python = "Dataset.views.list"
-jvm = "planned: F13 Phase 2 adds the JVM API"
-node = "planned: F13 Phase 2 adds the Node.js API"
+jvm = "DatasetGraphSparkles.views().list"
+node = "Dataset.views.list"
 
 ["views.put"]
 python = "Dataset.views.put"
-jvm = "planned: F13 Phase 2 adds the JVM API"
-node = "planned: F13 Phase 2 adds the Node.js API"
+jvm = "DatasetGraphSparkles.views().put"
+node = "Dataset.views.put"
 
 ["views.rebuild"]
 python = "Dataset.views.rebuild"
-jvm = "planned: F13 Phase 2 adds the JVM API"
-node = "planned: F13 Phase 2 adds the Node.js API"
+jvm = "DatasetGraphSparkles.views().rebuild"
+node = "Dataset.views.rebuild"
 
 ["live"]
 python = "Dataset.live"
-jvm = "planned: F13 Phase 2 adds a LiveQuery with a listener"
-node = "planned: F13 Phase 2 adds an async iterator with an AbortSignal"
+jvm = "DatasetGraphSparkles.live"
+node = "Dataset.live"
 
 ["backup.repository.protected_versions"]
 python = "planned: export S3 Object Lock inventories"

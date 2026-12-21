@@ -336,7 +336,12 @@ export interface OntologySummary extends OntologyState {
   diagnostics: Configuration;
   cached: boolean;
 }
-export interface OntologyAxiomQuery extends OntologyRead {
+export interface KeptSelector {
+  classification?: 'kept';
+  elOnly?: boolean;
+  resultId?: string;
+}
+export interface OntologyAxiomQuery extends OntologyRead, KeptSelector {
   /** axiom types such as `SubClassOf`, or a list such as `SubClassOf,ClassAssertion` */
   type?: string | string[];
   /** keep the axioms that mention this IRI */
@@ -347,6 +352,15 @@ export interface OntologyAxiomQuery extends OntologyRead {
 export interface OntologyAxiomPage extends OntologyState {
   axioms: OntologyAxiom[];
   total: number;
+  offset: number;
+  next: bigint | null;
+}
+/** A miss reports its classification status and has no inferred page. */
+export interface KeptAxiomPage extends Omit<KeptClassification, 'page'>, OntologyFetchReport {
+  source: 'keptClassification';
+  axioms: OntologyAxiom[] | null;
+  total: number | null;
+  limit: number;
   offset: number;
   next: bigint | null;
 }
@@ -501,6 +515,7 @@ export interface OntologyExpression {
 }
 /** What the ontology says about one entity, by kind (see "Ontology" in API.md). */
 export interface OntologyEntity extends OntologyState {
+  classification?: Omit<KeptClassification, 'page'>;
   iri: string;
   kinds: string[];
   labels: Configuration[];
@@ -1116,6 +1131,9 @@ export class Administration {
   readonly history;
   readonly settings;
   readonly prefixes;
+  readonly jobs;
+  readonly views;
+  readonly gate;
   readonly queries;
   readonly mappings;
   readonly ontology;
@@ -1263,6 +1281,9 @@ export class Administration {
       mode: o.mode,
       at: o.at === undefined || typeof o.at === 'string' ? o.at : unsigned(o.at),
       inferences: o.inferences,
+      classification: o.classification,
+      elOnly: o.elOnly,
+      resultId: o.resultId,
       type: Array.isArray(o.type) ? o.type.join(',') : o.type,
       about: o.about,
       assertions: o.assertions,
@@ -1334,9 +1355,16 @@ export class Administration {
       summary: (o: OntologyRead & OperationOptions = {}) =>
         readOntology<OntologySummary>('ontology.summary', ontologyArgs(o), o),
       /** One page of the axioms (`limit` and `offset`), as `GET /$/ontology/{ds}/axioms` lists them. */
-      axiomPage: (
-        o: OntologyAxiomQuery & OperationOptions & { limit?: number; offset?: number } = {},
-      ) => readOntology<OntologyAxiomPage>('ontology.axioms', ontologyArgs(o), o),
+      axiomPage: <
+        T extends OntologyAxiomQuery & OperationOptions & { limit?: number; offset?: number } = {},
+      >(
+        o: T = {} as T,
+      ) =>
+        readOntology<T extends { classification: 'kept' } ? KeptAxiomPage : OntologyAxiomPage>(
+          'ontology.axioms',
+          ontologyArgs(o),
+          o,
+        ),
       /**
        * The axioms, read in batches of `batch` (1,000 by default) from the commit of the first
        * batch, so that a commit made meanwhile does not mix into the listing. `timeout`
@@ -1355,7 +1383,7 @@ export class Administration {
             for (;;) {
               const left = end === undefined ? undefined : end - Date.now();
               if (left !== undefined && left <= 0) throw new QueryTimeoutError();
-              const page = await readOntology<OntologyAxiomPage>(
+              const page = await readOntology<OntologyAxiomPage | KeptAxiomPage>(
                 'ontology.axioms',
                 ontologyArgs({ ...rest, imports, at, limit: batch, offset }),
                 { ...rest, timeout: left },
@@ -1363,7 +1391,12 @@ export class Administration {
               // the later batches read the commit the first one read, whatever `at` named
               at = 'commit:' + page.commit.toString();
               if (imports === 'fetch') imports = true;
-              yield* page.axioms;
+              if ('source' in page) {
+                if (page.status !== 'available' || !page.result || !page.axioms)
+                  throw new Error('Kept classification is ' + page.status);
+                rest.resultId = page.result.resultId;
+              }
+              if (page.axioms) yield* page.axioms;
               if (page.next === null || page.next === undefined) return;
               offset = Number(page.next);
             }
@@ -1395,12 +1428,16 @@ export class Administration {
       entity: (
         iri: string | { termType: 'NamedNode'; value: string },
         o: OntologyRead &
+          KeptSelector &
           OperationOptions & { kind?: string; assertions?: boolean; limit?: number } = {},
       ) =>
         readOntology<OntologyEntity>(
           'ontology.entity',
           {
             ...readSelection(o),
+            classification: o.classification,
+            elOnly: o.elOnly,
+            resultId: o.resultId,
             iri: typeof iri === 'string' ? iri : iri.value,
             kind: o.kind,
             assertions: o.assertions,
@@ -1756,7 +1793,110 @@ export class Administration {
           true,
         ),
     };
+    this.jobs = {
+      settings: (o?: OperationOptions) => call<Configuration>('jobs.settings', {}, o, false),
+      configure: (settings: Configuration, o?: OperationOptions) =>
+        call<Configuration>('jobs.configure', { settings }, o, true),
+      submit: (
+        definition: string,
+        payload: unknown,
+        idempotencyKey: string,
+        o?: OperationOptions & {
+          checkpoint?: string;
+          inputs?: { branchId: string; seq: number }[];
+          message?: string;
+        },
+      ) =>
+        call<{ run: string; version: bigint; commit: bigint; replayed: boolean; state: string }>(
+          'jobs.submit',
+          {
+            definition,
+            payload,
+            idempotencyKey,
+            checkpoint: o?.checkpoint,
+            inputs: o?.inputs,
+            message: o?.message,
+          },
+          o,
+          true,
+        ),
+      list: (
+        filter: {
+          definition?: string;
+          state?: string;
+          limit?: number;
+          cursor?: number | bigint;
+        } = {},
+        o?: OperationOptions,
+      ) => call<{ runs: Configuration[]; nextCursor?: bigint }>('jobs.list', filter, o, false),
+      get: (run: string, o?: OperationOptions) =>
+        call<Configuration | null>('jobs.get', { run }, o, false),
+      cancel: (run: string, o?: OperationOptions) =>
+        call<Configuration>('jobs.cancel', { run }, o, true),
+      retry: (run: string, idempotencyKey: string, o?: OperationOptions) =>
+        call<Configuration>('jobs.retry', { run, idempotencyKey }, o, true),
+      deliveries: (page: { after?: string; limit?: number } = {}, o?: OperationOptions) =>
+        call<Configuration[]>('jobs.deliveries', page, o, false),
+      recurring: (o?: OperationOptions) => call<Configuration[]>('jobs.recurring', {}, o, false),
+      putRecurring: (name: string, definition: Configuration, o?: OperationOptions) =>
+        call<Configuration>('jobs.putRecurring', { name, definition }, o, true),
+      pauseRecurring: (name: string, paused: boolean, o?: OperationOptions) =>
+        call<Configuration>('jobs.pauseRecurring', { name, paused }, o, true),
+      deleteRecurring: (name: string, o?: OperationOptions) =>
+        call<void>('jobs.deleteRecurring', { name }, o, true),
+    };
+    this.gate = {
+      get: (branch: string, o?: OperationOptions) =>
+        call<Configuration[]>('gate.get', { branch }, o, false),
+      set: (branch: string, suites: string[], o?: OperationOptions) =>
+        call<Configuration[]>('gate.set', { branch, suites }, o, true),
+      runs: (
+        branch: string,
+        page: { after?: number | bigint; limit?: number } = {},
+        o?: OperationOptions,
+      ) =>
+        call<{ branch: string; runs: Configuration[]; next: bigint | null }>(
+          'gate.runs',
+          { ...page, branch },
+          o,
+          false,
+        ),
+      merge: (override: Configuration, o?: OperationOptions) =>
+        call<Configuration>('gate.merge', override, o, true),
+    };
+    this.views = {
+      list: (o?: OperationOptions) => call<Configuration[]>('views.list', {}, o, false),
+      get: (name: string, o?: OperationOptions) =>
+        call<Configuration | null>('views.get', { name }, o, false),
+      put: (name: string, definition: Configuration | string, o?: OperationOptions) =>
+        call<Configuration>(
+          'views.put',
+          { name, definition: typeof definition === 'string' ? { query: definition } : definition },
+          o,
+          true,
+        ),
+      delete: (name: string, o?: OperationOptions) =>
+        call<boolean>('views.delete', { name }, o, true),
+      rebuild: (name: string, o?: OperationOptions) =>
+        call<void>('views.rebuild', { name }, o, true),
+      waitBuilt: (name: string, timeoutMs = 60000, o?: OperationOptions) =>
+        call<Configuration>('views.waitBuilt', { name, timeoutMs }, o, false),
+      explain: (query: string, o?: OperationOptions) =>
+        call<Configuration>('views.explain', { query }, o, false),
+      read: (name: string, o?: OperationOptions) =>
+        call<{ columns: string[]; commit: bigint; rows: ViewRow[] }>(
+          'views.read',
+          { name },
+          o,
+          false,
+        ),
+    };
     this.queries = {
+      update: (
+        name: string,
+        params: Configuration = {},
+        o: OperationOptions & { version?: number | bigint } = {},
+      ) => call<Configuration>('queries.update', { name, params, version: o.version }, o, true),
       run: (
         name: string,
         params: Configuration = {},
@@ -2292,6 +2432,7 @@ const counts = new Set([
   'removed',
   'commit',
   'servedBy',
+  'nextCursor',
   'firstCommit',
   'classifiedCommit',
   'producerCommit',
@@ -2451,3 +2592,21 @@ export function adminResult(v: any, key = ''): any {
 export function evidenceResult(v: any, key = ''): any {
   return decodeAdmin(v, key, evidenceCounts);
 }
+
+/** RDF terms in N-Triples syntax, with null for an unbound column. */
+export interface ViewRow {
+  terms: (string | null)[];
+  count: number;
+  position?: number | null;
+}
+export type LiveEvent =
+  | {
+      event: 'snapshot' | 'reset';
+      commit: bigint;
+      vars: string[];
+      rows: ViewRow[];
+      value: boolean | null;
+    }
+  | { event: 'diff'; commit: bigint; from: bigint; added: ViewRow[]; removed: ViewRow[] }
+  | { event: 'diff'; commit: bigint; from: bigint; value: boolean }
+  | { event: 'error'; code: string; message: string };

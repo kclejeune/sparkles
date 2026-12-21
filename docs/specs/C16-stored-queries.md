@@ -479,12 +479,10 @@ parameters ([C11](C11-mcp-server.md#outcome)).
   whose current version is private moves under its owner when the file is read.
 - **Local CLI and bindings.** `sparkles queries` keeps `kind` on a JSON put, collects a
   repeated `--set` into a list and runs a stored update through the update engine. The
-  Python binding binds list parameters as list values of `bindings`, and refuses to run
-  a stored update. Both work on dataset-visible queries. The JVM binding's
-  `queries_bind` refuses list parameters and stored updates.
-- **Not built.** A `--server` mode for `sparkles queries`, the UI's private query list
-  and list parameters and stored updates in the JVM binding ([ROADMAP](../ROADMAP.md)
-  item 1355).
+  remote CLI resolves private definitions through the server and streams run results.
+  Python also accepts an explicit owner. Python, Node.js and JVM expose separate
+  update calls. The JVM builds a VALUES element per list parameter before evaluating
+  the stored query. The UI's private query list remains under item 1355.
 
 ### Scope changes
 

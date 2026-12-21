@@ -83,6 +83,11 @@ def test_kept_classification_reads_pages_without_computing(ds: sparkles.Dataset)
     status = onto.kept_classification(about=EX + "Professor")
     assert status["status"] == "available" and status["entity"]["present"]
     pin = {"at": status["commit"], "result_id": status["result"]["resultId"]}
+    inferred = onto.axioms(classification="kept", **pin)
+    assert inferred["source"] == "keptClassification"
+    assert inferred["result"]["resultId"] == pin["result_id"]
+    entity = onto.entity(EX + "Professor", classification="kept", **pin)
+    assert entity["classification"]["status"] == "available"
     first = onto.kept_classification(part="equivalents", about=EX + "Professor", limit=1, **pin)
     last = onto.kept_classification(part="equivalents", about=EX + "Professor", limit=1, offset=first["page"]["nextOffset"], **pin)
     assert [first["page"]["items"][0]["iri"], last["page"]["items"][0]["iri"]] == [EX + "AliasA", EX + "AliasB"]

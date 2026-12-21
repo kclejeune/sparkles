@@ -141,7 +141,7 @@ impl PyStoredMappings {
         let ds = self.write(py)?;
         py.detach(|| ds.mappings().delete(name, if_version)).py(py)
     }
-    #[pyo3(signature=(name,*,version=None,sources=None,connections=None,directory=None,base=None,replace=false,author=None,message=None))]
+    #[pyo3(signature=(name,*,version=None,sources=None,connections=None,directory=None,base=None,replace=false,author=None,message=None,cancel=None,timeout=None))]
     #[allow(clippy::too_many_arguments)]
     fn run<'py>(
         &self,
@@ -155,18 +155,26 @@ impl PyStoredMappings {
         replace: bool,
         author: Option<String>,
         message: Option<String>,
+        cancel: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.write(py)?;
         let ins = inputs(sources, connections, directory)?;
         let opts = run_options(base);
-        let o = sparkles::guard::WriteOptions {
-            author: author.map(Into::into),
-            message: message.map(Into::into),
-            ..Default::default()
-        };
-        let r = py
-            .detach(|| ds.mappings().run(name, version, &ins, &opts, replace, &o))
-            .py(py)?;
+        let name = name.to_owned();
+        let cancellation = crate::interrupt::additional(cancel)?;
+        let r = crate::interrupt::controlled_write(py, cancel, None, timeout, move |ctl| {
+            ctl.check()?;
+            let o = sparkles::guard::WriteOptions {
+                author: author.map(Into::into),
+                message: message.map(Into::into),
+                cancel: Some(ctl.cancel.flag()),
+                cancellation,
+                deadline: ctl.deadline,
+                ..Default::default()
+            };
+            ds.mappings().run(&name, version, &ins, &opts, replace, &o)
+        })?;
         run_json(py, &r)
     }
 }
@@ -183,13 +191,24 @@ pub(crate) fn run_text<'py>(
     directory: Option<PathBuf>,
     base: Option<String>,
     graph: Option<String>,
+    cancel: Option<&Bound<'py, PyAny>>,
+    timeout: Option<f64>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let kind = kind_of(kind)?;
     let ins = inputs(sources, connections, directory)?;
     let opts = run_options(base);
-    let r = py
-        .detach(|| ds.run_mapping(text, kind, &ins, &opts, graph.as_deref()))
-        .py(py)?;
+    let text = text.to_owned();
+    let cancellation = crate::interrupt::additional(cancel)?;
+    let r = crate::interrupt::controlled_write(py, cancel, None, timeout, move |ctl| {
+        ctl.check()?;
+        let write = sparkles::guard::WriteOptions {
+            cancel: Some(ctl.cancel.flag()),
+            cancellation,
+            deadline: ctl.deadline,
+            ..Default::default()
+        };
+        ds.run_mapping_with(&text, kind, &ins, &opts, graph.as_deref(), &write)
+    })?;
     run_json(py, &r)
 }
 

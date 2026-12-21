@@ -12,10 +12,9 @@ pub struct Resources {
 }
 thread_local! {
     // Keys identify environments only; they are never reused as Node-API handles.
-    // Usually one environment per thread. Keep the inline map small enough
-    // for the Linux addon's PT_TLS limit, including the embedded memory tools.
-    static ENVIRONMENTS: RefCell<BTreeMap<usize, Arc<Resources>>> =
-        const { RefCell::new(BTreeMap::new()) };
+    // Allocate the map on first use so only a pointer and the initialization
+    // state count against the Linux addon's PT_TLS limit.
+    static ENVIRONMENTS: Box<RefCell<BTreeMap<usize, Arc<Resources>>>> = Box::default();
 }
 pub fn resources(env: Env) -> napi::Result<Arc<Resources>> {
     let key = env.raw() as usize;

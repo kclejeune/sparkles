@@ -329,7 +329,7 @@ impl PyOntologies {
     /// One page of the axioms with a type in `type` and mentioning `about`, with the
     /// assertions the store holds when `assertions` is true. Each entry's `axiom` is an
     /// `Axiom`, and `next` is the offset of the next page.
-    #[pyo3(signature=(graph=None, *, r#type=None, about=None, assertions=false, limit=100, offset=0, imports=ReadImports::Follow(true), mode="lenient", at=None, inferences=false, cancel=None, timeout=None), text_signature="($self, /, graph=None, *, type=None, about=None, assertions=False, limit=100, offset=0, imports=True, mode='lenient', at=None, inferences=False, cancel=None, timeout=None)")]
+    #[pyo3(signature=(graph=None, *, r#type=None, about=None, assertions=false, limit=100, offset=0, imports=ReadImports::Follow(true), mode="lenient", at=None, inferences=false, classification=None, el_only=false, result_id=None, cancel=None, timeout=None), text_signature="($self, /, graph=None, *, type=None, about=None, assertions=False, limit=100, offset=0, imports=True, mode='lenient', at=None, inferences=False, classification=None, el_only=False, result_id=None, cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn axioms<'py>(
         &self,
@@ -344,10 +344,22 @@ impl PyOntologies {
         mode: &str,
         at: Option<&Bound<'py, PyAny>>,
         inferences: bool,
+        classification: Option<String>,
+        el_only: bool,
+        result_id: Option<String>,
         cancel: Option<&Bound<'py, PyAny>>,
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut a = base(graph, imports, mode, inferences)?;
+        if let Some(c) = classification {
+            a.insert("classification".into(), json!(c));
+        }
+        if el_only {
+            a.insert("elOnly".into(), json!(true));
+        }
+        if let Some(id) = result_id {
+            a.insert("resultId".into(), json!(id));
+        }
         a.insert("at".into(), at_json(at)?);
         let types = match r#type.filter(|t| !t.is_none()) {
             None => J::Null,
@@ -593,7 +605,7 @@ impl PyOntologies {
     /// the instances of a class and the types and property assertions of an individual
     /// also come from the store, at most `limit` of each. An IRI the ontology does not
     /// have as an entity, or as `kind`, raises `NotFoundError`.
-    #[pyo3(signature=(iri, graph=None, *, kind=None, assertions=false, limit=100, imports=ReadImports::Follow(true), mode="lenient", at=None, inferences=false, cancel=None, timeout=None), text_signature="($self, /, iri, graph=None, *, kind=None, assertions=False, limit=100, imports=True, mode='lenient', at=None, inferences=False, cancel=None, timeout=None)")]
+    #[pyo3(signature=(iri, graph=None, *, kind=None, assertions=false, limit=100, imports=ReadImports::Follow(true), mode="lenient", at=None, inferences=false, classification=None, el_only=false, result_id=None, cancel=None, timeout=None), text_signature="($self, /, iri, graph=None, *, kind=None, assertions=False, limit=100, imports=True, mode='lenient', at=None, inferences=False, classification=None, el_only=False, result_id=None, cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn entity<'py>(
         &self,
@@ -607,10 +619,22 @@ impl PyOntologies {
         mode: &str,
         at: Option<&Bound<'py, PyAny>>,
         inferences: bool,
+        classification: Option<String>,
+        el_only: bool,
+        result_id: Option<String>,
         cancel: Option<&Bound<'py, PyAny>>,
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut a = base(graph, imports, mode, inferences)?;
+        if let Some(c) = classification {
+            a.insert("classification".into(), json!(c));
+        }
+        if el_only {
+            a.insert("elOnly".into(), json!(true));
+        }
+        if let Some(id) = result_id {
+            a.insert("resultId".into(), json!(id));
+        }
         a.insert("at".into(), at_json(at)?);
         a.insert(
             "iri".into(),

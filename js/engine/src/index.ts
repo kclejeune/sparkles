@@ -670,6 +670,82 @@ export class Dataset extends Queryable implements QueryAdministration {
       true,
     );
   }
+  get jobs() {
+    return this.administration.jobs;
+  }
+  get gate() {
+    return this.administration.gate;
+  }
+  get views() {
+    return this.administration.views;
+  }
+  /** Follow the snapshot and subsequent changes until abort, return or dataset close. */
+  live(
+    query: string,
+    options: { after?: number | bigint; signal?: AbortSignal } = {},
+  ): AsyncIterableIterator<import('./admin.js').LiveEvent> {
+    const { signal, after } = options;
+    let stopped = false;
+    let handle: Awaited<ReturnType<NativeDataset['live']>> | undefined;
+    const close = () => {
+      stopped = true;
+      handle?.close();
+      signal?.removeEventListener('abort', close);
+      this.results.delete(owner);
+    };
+    const owner = { close: async () => close() };
+    const open = () =>
+      this.run({ signal }, () =>
+        this.handle.live(query, after === undefined ? undefined : unsigned(after)),
+      );
+    const register = () => {
+      this.check();
+      this.results.add(owner);
+      signal?.addEventListener('abort', close, { once: true });
+    };
+    let pending = false;
+    return {
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      async next() {
+        if (pending) throw new InvalidInputError('A live read is already pending');
+        pending = true;
+        try {
+          signal?.throwIfAborted();
+          if (stopped) return { done: true, value: undefined };
+          if (!handle) {
+            handle = await open();
+            if (stopped) {
+              close();
+              return { done: true, value: undefined };
+            }
+            register();
+            signal?.throwIfAborted();
+          }
+          const raw = await handle.nextEvent();
+          signal?.throwIfAborted();
+          if (raw == null || stopped) {
+            close();
+            return { done: true, value: undefined };
+          }
+          const event = adminResult(JSON.parse(raw));
+          if (event.from !== undefined) event.from = BigInt(event.from);
+          return { done: false, value: event };
+        } catch (e) {
+          close();
+          if (signal?.aborted) throw signal.reason;
+          throw nativeError(e);
+        } finally {
+          pending = false;
+        }
+      },
+      async return() {
+        close();
+        return { done: true, value: undefined };
+      },
+    };
+  }
   get queries() {
     return this.administration.queries;
   }
@@ -761,7 +837,12 @@ export class Dataset extends Queryable implements QueryAdministration {
       ].includes(op);
     // Native compaction flushes final progress after publishing. That callback
     // can abort the signal or close the dataset before the promise settles.
-    const runOptions = { ...options, answersWhenStopped, publishedWins: op === 'compact' };
+    const runOptions = {
+      ...options,
+      answersWhenStopped,
+      publishedWins:
+        op === 'compact' || (lock && /^(jobs|gate|views)\.|^queries\.update$/.test(op)),
+    };
     const encode = (v: unknown) =>
       JSON.stringify(v, (_, value) => (typeof value === 'bigint' ? value.toString() : value));
     const progress = makeProgress(options.onProgress);

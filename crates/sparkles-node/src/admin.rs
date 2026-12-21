@@ -191,6 +191,7 @@ fn u64_field(k: &str) -> bool {
             | "removed"
             | "commit"
             | "servedBy"
+            | "nextCursor"
             | "firstCommit"
             | "classifiedCommit"
             | "producerCommit"
@@ -351,7 +352,16 @@ fn optional_number(a: &Value, key: &str) -> sparkles::Result<Option<u64>> {
         number(a, key).map(Some)
     }
 }
+fn service(op: &str) -> bool {
+    op.starts_with("jobs.")
+        || op.starts_with("gate.")
+        || op.starts_with("views.")
+        || op == "queries.update"
+}
 fn writes(op: &str) -> bool {
+    if service(op) {
+        return crate::services::writes(op);
+    }
     !matches!(
         op,
         "info"
@@ -484,7 +494,7 @@ impl NativeDataset {
             )?;
             if stored.definition.kind == sparkles::stored::DefKind::Update {
                 return Err(EngineError::invalid(format!(
-                    "'{name}' is a stored update: run it with update_version"
+                    "'{name}' is a stored update: run it with queries.update"
                 )));
             }
             let mut opts = read_options(&shared.ds, &v, flag.clone(), false, deadline)?;
@@ -654,7 +664,7 @@ impl NativeDataset {
                 .check_transaction_caller(Some(store.branch_id()))
                 .map_err(err)?;
         }
-        if op.starts_with("branches.") {
+        if op.starts_with("branches.") || service(&op) && write {
             let store = shared.ds.store();
             // Capture logical ownership on the JS thread, before dispatch
             // changes thread identity or the main writer permit can block.
@@ -735,6 +745,7 @@ fn run_admin(
     ctl: &sparkles::task::Control,
 ) -> sparkles::Result<Value> {
     Ok(match op {
+        op if service(op) => crate::services::run(ds,op,a,ctl)?,
         "info" => json!({
             "id": ds.dataset_id(),
             "branch": ds.store().branch_name(),
@@ -1995,4 +2006,56 @@ fn run_evidence(
         }
     };
     Ok((result, None))
+}
+
+#[napi]
+pub struct NativeLive {
+    live: Arc<sparkles::incr::LiveQuery>,
+}
+#[napi]
+impl NativeLive {
+    #[napi]
+    pub async fn next_event(&self) -> napi::Result<Option<String>> {
+        // An idle watcher must not occupy a blocking worker needed by the next write.
+        let Some(queued) = self.live.recv_leased().await else {
+            return Ok(None);
+        };
+        blocking(move || {
+            let mut result = crate::live_wire::event(queued.event);
+            if let Some(from) = result.get_mut("from") {
+                *from = Value::String(from.to_string());
+            }
+            Ok(Some(meta(result, "").to_string()))
+        })
+        .await
+    }
+    #[napi]
+    pub fn close(&self) {
+        self.live.close();
+    }
+}
+#[napi]
+impl NativeDataset {
+    #[napi]
+    pub async fn live(&self, query: String, after: Option<String>) -> napi::Result<NativeLive> {
+        let shared = self.get(false)?;
+        let after = after
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|_| invalid("invalid resume commit"))
+            })
+            .transpose()?;
+        blocking(move || {
+            Ok(NativeLive {
+                live: Arc::new(shared.ds.live(
+                    &query,
+                    &sparkles::incr::LiveOptions {
+                        after,
+                        ..Default::default()
+                    },
+                )?),
+            })
+        })
+        .await
+    }
 }

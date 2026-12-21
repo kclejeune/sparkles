@@ -854,6 +854,8 @@ implementation status. This spec's status and Outcome describe its delivery.
 
 ## Outcome
 
+Embedded Python, Node.js and JVM handles submit and cancel jobs, inspect runs and deliveries and manage recurring definitions. MCP routes the corresponding operations through the authenticated caller. Worker leases and publication remain separate operations.
+
 Item 339 delivered the generic durable ledger, transactional delivery outbox
 and recurring definitions. [Ontology classification](../API.md#automatic-classification)
 and [Git sync](F25-git-sync-and-remotes/SPEC.md#outcome) are built-in consumers.

@@ -427,6 +427,12 @@ impl ServerHandler for Adapter {
             }
         };
         let (kind, text) = read.map_err(context_error)?;
+        // Live events are consumed by each read and must never be replayed from cache.
+        let ttl_ms = if kind == crate::mcp::context::Kind::Live {
+            0
+        } else {
+            RESOURCE_TTL_MS
+        };
         let modern = modern(&ctx);
         if let Some(slot) = response_slot(&ctx)
             && let Some(prep) = prep.as_ref()
@@ -445,7 +451,7 @@ impl ServerHandler for Adapter {
                 mime_type: kind.mime_type(),
                 text: owned,
                 modern,
-                ttl_ms: RESOURCE_TTL_MS,
+                ttl_ms,
                 cache_scope: CacheScope::Private,
                 budget,
                 preparation: prep.clone(),
@@ -456,7 +462,7 @@ impl ServerHandler for Adapter {
                 result: retained,
             });
             return Ok(ReadResourceResult::new(Vec::new())
-                .with_ttl_ms(RESOURCE_TTL_MS)
+                .with_ttl_ms(ttl_ms)
                 .with_cache_scope(CacheScope::Private)
                 .into());
         }
@@ -465,7 +471,7 @@ impl ServerHandler for Adapter {
         ];
         // resources hold data: fresh for 30 s, and only for this caller
         Ok(ReadResourceResult::new(contents)
-            .with_ttl_ms(RESOURCE_TTL_MS)
+            .with_ttl_ms(ttl_ms)
             .with_cache_scope(CacheScope::Private)
             .into())
     }

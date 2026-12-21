@@ -17,6 +17,10 @@ mod admin;
 mod algorithms;
 pub mod encode;
 mod error;
+#[path = "../../sparkles-py/src/live_wire.rs"]
+mod live_wire;
+#[path = "../../sparkles-py/src/services.rs"]
+mod services;
 // Shared binding code lives under sparkles-py so it ships in the Python sdist.
 #[path = "../../sparkles-py/src/export.rs"]
 mod export;

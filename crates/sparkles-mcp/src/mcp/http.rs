@@ -343,7 +343,15 @@ fn route_inner(
         .disable_allowed_hosts()
         .disable_allowed_origins();
     let sse_keep_alive = config.sse_keep_alive;
-    let service = StreamableHttpService::new(move || Ok(adapter.clone()), sessions.clone(), config);
+    let service = StreamableHttpService::new(
+        move || {
+            let mut connection = adapter.clone();
+            connection.new_session();
+            Ok(connection)
+        },
+        sessions.clone(),
+        config,
+    );
     let ep = Arc::new(Endpoint {
         limits: RequestLimits::new(conf.cfg.max_concurrent),
         state: state.clone(),

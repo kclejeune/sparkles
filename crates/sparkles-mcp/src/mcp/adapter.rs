@@ -117,6 +117,10 @@ fn set_server_info(meta: &mut MetaObject) {
 }
 
 impl Adapter {
+    pub(super) fn new_session(&mut self) {
+        self.server.live = Default::default();
+    }
+
     pub fn new(server: McpServer) -> Adapter {
         Adapter::with_transport(server, Transport::Stdio)
     }

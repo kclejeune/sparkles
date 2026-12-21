@@ -73,6 +73,8 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+The Python, Node.js and JVM gate handles manage required suites and read run history. MCP checks target administrator access for overrides. An override pins both branch IDs and both heads.
+
 Items 1236 and 1238 extend checked planning admission to the outer group that
 collects simple GRAPH patterns and to OPTIONAL joins. The source allowance
 covers the plan during construction, including the projection of a negated
