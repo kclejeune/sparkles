@@ -2962,6 +2962,9 @@ async fn ontology_policy_resolves_imports_and_keeps_skips_on_rerun() {
     ] {
         let r = post_json(&app, "/$/reason/t", bad).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad} {}", r.text());
+    }
+}
+
 /// Both header and body waits must release a stalled LOAD when the
 /// reason task is cancelled. A remote socket still waiting for EOF would leave
 /// the writer occupied until the outbound deadline.
