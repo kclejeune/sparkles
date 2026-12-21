@@ -74,6 +74,38 @@ pub trait CancelCheck: Send + Sync {
     fn is_cancelled(&self) -> bool;
 }
 
+impl CancelCheck for AtomicBool {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.load(Ordering::Relaxed)
+    }
+}
+
+struct CombinedCancel {
+    flag: Arc<AtomicBool>,
+    other: Arc<dyn CancelCheck>,
+}
+
+impl CancelCheck for CombinedCancel {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed) || self.other.is_cancelled()
+    }
+}
+
+fn combine_cancel<C: CancelCheck + 'static>(
+    flag: Arc<AtomicBool>,
+    cancellation: Option<C>,
+) -> Option<Arc<dyn CancelCheck>> {
+    match cancellation {
+        None => Some(flag),
+        Some(other) => Some(Arc::new(CombinedCancel {
+            flag,
+            other: Arc::new(other),
+        })),
+    }
+}
+
 /// External service-memory accounting hook attached to a [`Control`] for query execution.
 #[doc(hidden)]
 pub trait MemoryHook: Send + Sync {
@@ -96,8 +128,7 @@ pub struct Control {
 }
 
 struct Inner {
-    cancel: Arc<AtomicBool>,
-    cancellation: Option<Arc<dyn CancelCheck>>,
+    cancel: Option<Arc<dyn CancelCheck>>,
     deadline: Option<Instant>,
     limit: u64,
     used: AtomicU64,
@@ -196,8 +227,26 @@ impl Control {
     pub fn new(cancel: Arc<AtomicBool>, deadline: Option<Instant>, mem_limit: u64) -> Control {
         Control {
             inner: Arc::new(Inner {
-                cancel,
-                cancellation: None,
+                cancel: Some(cancel),
+                deadline,
+                limit: mem_limit,
+                used: AtomicU64::new(0),
+                peak: AtomicU64::new(0),
+                query: None,
+            }),
+        }
+    }
+
+    /// A call stopped by a single unified [`CancelCheck`] handle or deadline, bounded by
+    /// `mem_limit` bytes of estimated memory (`u64::MAX`: no limit).
+    pub fn with_cancel<C: CancelCheck + 'static>(
+        cancel: Option<C>,
+        deadline: Option<Instant>,
+        mem_limit: u64,
+    ) -> Control {
+        Control {
+            inner: Arc::new(Inner {
+                cancel: cancel.map(|c| Arc::new(c) as Arc<dyn CancelCheck>),
                 deadline,
                 limit: mem_limit,
                 used: AtomicU64::new(0),
@@ -216,8 +265,7 @@ impl Control {
     ) -> Control {
         Control {
             inner: Arc::new(Inner {
-                cancel,
-                cancellation: cancellation.map(|c| Arc::new(c) as Arc<dyn CancelCheck>),
+                cancel: combine_cancel(cancel, cancellation),
                 deadline,
                 limit: mem_limit,
                 used: AtomicU64::new(0),
@@ -237,8 +285,26 @@ impl Control {
     ) -> Control {
         Control {
             inner: Arc::new(Inner {
-                cancel,
-                cancellation: cancellation.map(|c| Arc::new(c) as Arc<dyn CancelCheck>),
+                cancel: combine_cancel(cancel, cancellation),
+                deadline,
+                limit: mem_limit,
+                used: AtomicU64::new(0),
+                peak: AtomicU64::new(0),
+                query: Some(hook),
+            }),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn with_cancel_and_memory_hook<C: CancelCheck + 'static>(
+        cancel: Option<C>,
+        deadline: Option<Instant>,
+        mem_limit: u64,
+        hook: Arc<dyn MemoryHook>,
+    ) -> Control {
+        Control {
+            inner: Arc::new(Inner {
+                cancel: cancel.map(|c| Arc::new(c) as Arc<dyn CancelCheck>),
                 deadline,
                 limit: mem_limit,
                 used: AtomicU64::new(0),
@@ -270,7 +336,6 @@ impl Control {
         Ok(Self {
             inner: Arc::new(Inner {
                 cancel: self.inner.cancel.clone(),
-                cancellation: self.inner.cancellation.clone(),
                 deadline: self.inner.deadline,
                 limit: query.limit(),
                 used: AtomicU64::new(0),
@@ -282,7 +347,16 @@ impl Control {
 
     /// A call without a deadline, cancel flag or memory limit.
     pub fn unlimited() -> Control {
-        Control::new(Arc::new(AtomicBool::new(false)), None, u64::MAX)
+        Control {
+            inner: Arc::new(Inner {
+                cancel: None,
+                deadline: None,
+                limit: u64::MAX,
+                used: AtomicU64::new(0),
+                peak: AtomicU64::new(0),
+                query: None,
+            }),
+        }
     }
 
     /// Fail when the call is cancelled or past its deadline.
@@ -293,13 +367,7 @@ impl Control {
         let at = std::panic::Location::caller();
         #[cfg(feature = "failpoints")]
         observe_check(at, CheckOutcome::Before, self.inner.deadline);
-        if self.inner.cancel.load(Ordering::Relaxed)
-            || self
-                .inner
-                .cancellation
-                .as_ref()
-                .is_some_and(|c| c.is_cancelled())
-        {
+        if self.inner.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             #[cfg(feature = "failpoints")]
             observe_check(at, CheckOutcome::Cancelled, self.inner.deadline);
             return Err(Error::Cancelled);
@@ -520,5 +588,36 @@ pub(crate) mod testutil {
             }
         }
         e
+    }
+
+    #[test]
+    fn unified_control_cancellation_handles_flag_and_trait() {
+        struct Custom(Arc<AtomicBool>);
+        impl CancelCheck for Custom {
+            fn is_cancelled(&self) -> bool {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        assert!(Control::unlimited().check().is_ok());
+
+        let custom_flag = Arc::new(AtomicBool::new(false));
+        let ctl = Control::with_cancel(Some(Custom(custom_flag.clone())), None, u64::MAX);
+        assert!(ctl.check().is_ok());
+        custom_flag.store(true, Ordering::Relaxed);
+        assert!(matches!(ctl.check(), Err(Error::Cancelled)));
+
+        let raw = Arc::new(AtomicBool::new(false));
+        let other = Arc::new(AtomicBool::new(false));
+        let combined =
+            Control::with_cancellation(raw.clone(), Some(Custom(other.clone())), None, u64::MAX);
+        assert!(combined.check().is_ok());
+        other.store(true, Ordering::Relaxed);
+        assert!(matches!(combined.check(), Err(Error::Cancelled)));
+
+        let raw2 = Arc::new(AtomicBool::new(true));
+        let other2 = Arc::new(AtomicBool::new(false));
+        let combined2 = Control::with_cancellation(raw2, Some(Custom(other2)), None, u64::MAX);
+        assert!(matches!(combined2.check(), Err(Error::Cancelled)));
     }
 }
