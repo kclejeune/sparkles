@@ -89,7 +89,9 @@ use crate::ioacct;
 use crate::store::Snapshot;
 use crate::validation::GraphSel;
 pub use aggerrors::AggregateErrors;
-pub use ctx::{Ctx, DatasetSpec, Optimizations};
+#[doc(hidden)]
+pub use ctx::Optimizations;
+pub use ctx::{Ctx, DatasetSpec};
 pub use cursor::{
     AskResult, CursorOptions, CursorPlan, CursorStats, CursorStatus, ExecutionMode, FallbackPolicy,
     GraphBatch, GraphCursor, MaterializedResult, MemoryMeter, QueryBatch, QueryCursor,
@@ -204,6 +206,7 @@ pub struct QueryOptions {
     /// prefixes made available to the query (Fuseki doesn't do this; the CLI does)
     pub prefixes: Vec<(String, String)>,
     /// Executor optimizations in effect (all on by default; see [`Optimizations`]).
+    #[doc(hidden)]
     pub optimizations: Option<Optimizations>,
     /// The graphs the request may read (and, in an update, write); `None` is every
     /// graph. See [`crate::access`].
@@ -262,6 +265,7 @@ pub struct QueryOptions {
     /// `sparkles::Dataset` then uses every field as given. When it is false, the
     /// dataset fills each of those fields that the caller left unset. The engine itself
     /// does not read it.
+    #[doc(hidden)]
     pub defaults_applied: bool,
     /// The query endpoints of the process that runs the query. A SERVICE whose IRI one
     /// of them names exactly runs in this process instead of over HTTP (see
@@ -269,6 +273,7 @@ pub struct QueryOptions {
     pub local_endpoints: Option<Arc<dyn LocalEndpoints>>,
     /// How many in-process SERVICE calls this query runs inside (0 for a request's own
     /// query). A call deeper than [`MAX_SERVICE_DEPTH`] fails.
+    #[doc(hidden)]
     pub service_depth: u32,
 }
 
@@ -299,6 +304,55 @@ pub struct LocalTarget {
 }
 
 impl QueryOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    pub fn with_max_rows(mut self, max_rows: usize) -> Self {
+        self.max_rows = Some(max_rows);
+        self
+    }
+
+    pub fn with_max_memory_bytes(mut self, bytes: u64) -> Self {
+        self.max_memory_bytes = Some(bytes);
+        self
+    }
+
+    pub fn with_allow_service(mut self, allow: bool) -> Self {
+        self.allow_service = allow;
+        self
+    }
+
+    pub fn with_outbound(mut self, outbound: crate::outbound::OutboundPolicy) -> Self {
+        self.outbound = outbound;
+        self
+    }
+
+    pub fn with_no_cache(mut self, no_cache: bool) -> Self {
+        self.no_cache = no_cache;
+        self
+    }
+
+    pub fn with_initial_bindings(mut self, bindings: Vec<(String, Term)>) -> Self {
+        self.initial_bindings = bindings;
+        self
+    }
+
+    pub fn with_union_default_graph(mut self, union: bool) -> Self {
+        self.union_default_graph = Some(union);
+        self
+    }
+
     /// Whether this request supplies a resource limit or stop condition for
     /// read-view preparation, independently of result row limits.
     pub fn has_preparation_controls(&self) -> bool {

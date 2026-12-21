@@ -773,6 +773,7 @@ impl FloorMap<'_> {
 /// Executor optimizations that can be switched off for diagnosis (every one of them has
 /// a generic fallback with the same results). `SPARKLES_DISABLE_OPTIMIZATIONS` holds a
 /// comma-separated list of names that are off by default in a process.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Optimizations {
     /// numeric range FILTERs on a scan's sorted column read only the matching id ranges

@@ -635,17 +635,50 @@ pub struct CompactOptions {
     /// whether it may rewrite only the blocks the delta touches (`None`: the dataset's
     /// own setting, else [`PartialMode::Auto`])
     pub partial: Option<PartialMode>,
-    /// build the spatial index base under the writer lock at the switch, as before it
-    /// was built with the generation (for measurements)
-    #[doc(hidden)]
-    pub geo_at_switch: bool,
     /// force full compaction through the reference bulk-builder path instead of the
-    /// streaming remapped path (for differential tests and measurements)
+    /// streaming remapped path (for differential tests)
+    #[cfg(any(test, feature = "failpoints"))]
     #[doc(hidden)]
     pub force_reference_full: bool,
     /// Binding working-set memory ceiling in bytes. Selects the admitted full builder.
     #[doc(hidden)]
     pub max_memory_bytes: Option<u64>,
+}
+
+impl CompactOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_format6(mut self, format6: bool) -> Self {
+        self.format6 = format6;
+        self
+    }
+
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = Some(threads);
+        self
+    }
+
+    pub fn with_low_priority(mut self, low_priority: bool) -> Self {
+        self.low_priority = low_priority;
+        self
+    }
+
+    pub fn with_partial(mut self, partial: PartialMode) -> Self {
+        self.partial = Some(partial);
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    pub fn with_progress(mut self, progress: crate::builder::MessageFn) -> Self {
+        self.progress = Some(progress);
+        self
+    }
 }
 
 /// What a compaction did.
@@ -1624,7 +1657,7 @@ impl Store {
             }
         };
         let tg = Instant::now();
-        let geo = if o.geo_at_switch { None } else { prepare_geo() };
+        let geo = prepare_geo();
         build += tg.elapsed();
         // the vector indexes too: carried over from the old generation's, so searches
         // after the switch use a graph at once
@@ -1651,8 +1684,7 @@ impl Store {
         // the old base and its lease first. The switch still checks the owner
         // and epoch under the lock, so another race cannot publish a stale base.
         #[cfg(feature = "geo")]
-        let geo = if !o.geo_at_switch
-            && self.geo.load().is_some()
+        let geo = if self.geo.load().is_some()
             && geo
                 .as_ref()
                 .is_none_or(|pre| !self.geo_prebuild_current(pre))
@@ -2240,7 +2272,11 @@ impl Store {
         let on_pacing_enter = None;
         let interrupt =
             self.compaction_interrupt_with_hooks(o, dir, Some(peer_stop.clone()), on_pacing_enter);
-        if !o.force_reference_full && !o.format6 {
+        #[cfg(any(test, feature = "failpoints"))]
+        let force_reference_full = o.force_reference_full;
+        #[cfg(not(any(test, feature = "failpoints")))]
+        let force_reference_full = false;
+        if !force_reference_full && !o.format6 {
             match streaming_full::try_build(
                 self,
                 snap,

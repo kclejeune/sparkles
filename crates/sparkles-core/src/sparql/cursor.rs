@@ -86,6 +86,27 @@ pub struct CursorOptions {
     pub fallback: FallbackPolicy,
 }
 
+impl CursorOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_batch_rows(mut self, rows: usize) -> Self {
+        self.batch_rows = rows;
+        self
+    }
+
+    pub fn with_batch_bytes(mut self, bytes: usize) -> Self {
+        self.batch_bytes = bytes;
+        self
+    }
+
+    pub fn with_fallback(mut self, fallback: FallbackPolicy) -> Self {
+        self.fallback = fallback;
+        self
+    }
+}
+
 impl Default for CursorOptions {
     fn default() -> Self {
         Self {

@@ -1703,10 +1703,9 @@ fn compaction_lock_with_a_spatial_index() {
         "{:<28} {:>9} {:>9} {:>9} {:>8}",
         "case", "lock ms", "build ms", "total ms", "carried"
     );
-    for (label, with_geo, at_switch) in [
-        ("no spatial index", false, false),
-        ("spatial base at the switch", true, true),
-        ("spatial base with the build", true, false),
+    for (label, with_geo) in [
+        ("no spatial index", false),
+        ("spatial base with the build", true),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
@@ -1738,12 +1737,7 @@ fn compaction_lock_with_a_spatial_index() {
                     }
                 })),
             );
-            let r = s
-                .compact_with(&CompactOptions {
-                    geo_at_switch: at_switch,
-                    ..Default::default()
-                })
-                .unwrap();
+            let r = s.compact_with(&CompactOptions::default()).unwrap();
             s.set_failpoint("compact-built", None);
             assert!(r.abandoned.is_none());
             if with_geo {

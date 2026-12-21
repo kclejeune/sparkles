@@ -29,8 +29,8 @@ pub struct Consumer {
     /// reads. A query that asked for no mode runs eagerly, and one that asked for a
     /// cursor or for automatic execution is refused.
     pub in_transaction: bool,
-    /// The query has initial bindings, such as a stored query's parameter values, and
-    /// automatic execution runs it eagerly.
+    /// The query has initial bindings, such as a stored query's parameter values.
+    /// Streaming cursors apply initial bindings directly, so this does not force eager execution.
     pub initial_bindings: bool,
 }
 
@@ -123,8 +123,8 @@ impl ExecutionMode {
 ///
 /// A requested mode wins over the default and over the needs that only steer the
 /// default. Inside a write transaction a requested cursor or automatic execution is
-/// refused. Automatic execution, which otherwise streams every query, then runs eagerly
-/// when the query has initial bindings.
+/// refused. Automatic execution streams every query, including queries with initial
+/// bindings.
 pub fn choose_execution(consumer: &Consumer) -> Result<ExecutionMode, PolicyError> {
     let mode = match consumer.requested {
         Some(ExecutionMode::Eager) => return Ok(ExecutionMode::Eager),
@@ -139,9 +139,6 @@ pub fn choose_execution(consumer: &Consumer) -> Result<ExecutionMode, PolicyErro
         }
         None => consumer.default,
     };
-    if mode == ExecutionMode::Auto && consumer.initial_bindings {
-        return Ok(ExecutionMode::Eager);
-    }
     Ok(mode)
 }
 
@@ -152,20 +149,11 @@ mod tests {
 
     const MODES: [Option<ExecutionMode>; 4] = [None, Some(Eager), Some(Streaming), Some(Auto)];
 
-    /// The HTTP rules: the parameter, or the server's default, and automatic execution
-    /// kept eager for initial bindings. SPARQL Results Thrift has a cursor writer, so the
-    /// answer's format plays no part.
-    fn http_rule(
-        requested: Option<ExecutionMode>,
-        default: ExecutionMode,
-        bindings: bool,
-    ) -> ExecutionMode {
-        let execution = requested.unwrap_or(default);
-        if execution == Streaming {
-            return Streaming;
-        }
-        let auto = execution == Auto && !bindings;
-        if auto { Auto } else { Eager }
+    /// The HTTP rules: the parameter, or the server's default. Automatic execution
+    /// stays automatic even when the query carries initial bindings. SPARQL Results
+    /// Thrift has a cursor writer, so the answer's format plays no part.
+    fn http_rule(requested: Option<ExecutionMode>, default: ExecutionMode) -> ExecutionMode {
+        requested.unwrap_or(default)
     }
 
     #[test]
@@ -181,7 +169,7 @@ mod tests {
                     };
                     assert_eq!(
                         choose_execution(&consumer),
-                        Ok(http_rule(requested, default, bindings)),
+                        Ok(http_rule(requested, default)),
                         "{consumer:?}"
                     );
                 }
