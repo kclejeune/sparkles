@@ -171,6 +171,22 @@ const VIEW_HISTORY_COMMITS: usize = 16;
 /// The upper bounds of the pass-time histogram, in seconds.
 pub const PASS_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 30.0];
 
+/// Fallback aggregate views-memory ceiling when host/cgroup capacity cannot be queried (512 MiB).
+pub const DEFAULT_VIEWS_MEMORY_FALLBACK_BYTES: u64 = 512 << 20;
+
+/// Compute the default aggregate memory ceiling for materialized views:
+/// 25% of visible host or cgroup memory capacity (at least 64 MiB and at most total capacity),
+/// or [`DEFAULT_VIEWS_MEMORY_FALLBACK_BYTES`] when capacity is unknown.
+pub fn default_views_memory() -> u64 {
+    default_views_memory_from(sparkles_core::builder::memory_capacity())
+}
+
+fn default_views_memory_from(capacity: Option<u64>) -> u64 {
+    capacity.map_or(DEFAULT_VIEWS_MEMORY_FALLBACK_BYTES, |cap| {
+        (cap / 4).max(64 << 20).min(cap)
+    })
+}
+
 /// The runtime's settings (spec F13 §2.3, §3.4, §8.2, §8.4).
 #[derive(Clone, Debug)]
 pub struct RuntimeOptions {
@@ -187,7 +203,8 @@ pub struct RuntimeOptions {
     pub live_admission: super::live::LiveAdmission,
     pub max_live: usize,
     pub max_live_per_principal: usize,
-    /// the budget of all views' state together (`--views-memory`, `None`: none)
+    /// The aggregate budget of all views' state together (`--views-memory`).
+    /// Defaults to `Some(default_views_memory())`; `None` opts out of an aggregate ceiling.
     pub views_memory: Option<u64>,
     /// a re-evaluation whose change has more rows reaches live queries as a `reset`
     pub reset_rows: usize,
@@ -207,7 +224,7 @@ impl Default for RuntimeOptions {
             live_admission: Default::default(),
             max_live: 1000,
             max_live_per_principal: 20,
-            views_memory: None,
+            views_memory: Some(default_views_memory()),
             reset_rows: 100_000,
             live_memory_bytes: views::DEFAULT_MEMORY_BYTES,
             history_commits: 256,
@@ -575,5 +592,23 @@ impl Runtime {
         if s.is_none() && !self.is_closed() {
             *s = Some(store.subscribe_deltas());
         }
+    }
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_options_views_memory_defaults_bounded() {
+        let opts = RuntimeOptions::default();
+        assert!(opts.views_memory.is_some());
+        assert_eq!(
+            default_views_memory_from(None),
+            DEFAULT_VIEWS_MEMORY_FALLBACK_BYTES
+        );
+        assert_eq!(default_views_memory_from(Some(16 << 30)), 4 << 30);
+        assert_eq!(default_views_memory_from(Some(128 << 20)), 64 << 20);
+        assert_eq!(default_views_memory_from(Some(32 << 20)), 32 << 20);
     }
 }
