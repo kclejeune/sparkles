@@ -1196,6 +1196,26 @@ fn cache_admission_accounts_for_graph_iri_metadata_and_shacl_blocked() {
     ));
     assert!(roomy_cache.has_shacl_entry());
     assert!(pool.domain_stats().retained_reserved >= 16 * 1024);
-    roomy_cache.clear();
+    assert!(matches!(
+        take_shacl(&store, Some(&roomy_cache), &snap, snap.commit, 42, &graph_refs, true),
+        ShaclTaken::Blocked(ref msg) if msg == "cannot maintain"
+    ));
+    // Lowering max_bytes to 0 must cause `take_shacl` (even with `preserve_on_mismatch = true`,
+    // as in `IncrementalOnly`) to evict the pinned `ShaclState::Blocked` entry and release its
+    // retained-pool charge instead of returning `ShaclTaken::Blocked`.
+    roomy_cache.set_max_bytes(0);
+    assert!(matches!(
+        take_shacl(
+            &store,
+            Some(&roomy_cache),
+            &snap,
+            snap.commit,
+            42,
+            &graph_refs,
+            true
+        ),
+        ShaclTaken::None
+    ));
+    assert!(!roomy_cache.has_shacl_entry());
     assert_eq!(pool.domain_stats().retained_reserved, 0);
 }

@@ -560,7 +560,14 @@ impl Cache {
             } else if e.inputs != want.inputs {
                 Some(ShaclTaken::InputsChanged)
             } else if let ShaclState::Blocked(r) = &e.state {
-                return ShaclTaken::Blocked(r.clone());
+                if self.fits_bytes(shacl_entry_bytes(&e.inputs, &e.state)) {
+                    return ShaclTaken::Blocked(r.clone());
+                }
+                slot.generation = slot.generation.wrapping_add(1);
+                let evicted = slot.shacl.take();
+                drop(slot);
+                drop(evicted);
+                return ShaclTaken::None;
             } else {
                 None
             };
