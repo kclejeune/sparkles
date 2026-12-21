@@ -258,7 +258,7 @@ cover the inference settings exposed by the server.
 | **F6** | Item `60` covers HTTP and CLI contracts, Rust and binding source checks and verbose build reports. Release comparisons depend on first publication in `F7`. | `crates/sparkles-server/src/`, `crates/sparkles-openapi/src/`, `scripts/` | `F1`, `F2`, `E2`, `E6` | `CG-HTTP-API`, `CG-CI-SCRIPTS` |
 | **F7** | Verify the seven server archives, image indexes and OCI chart on hosted runners and publish the first attested release (`59`). Verify public PyPI, Maven Central and npm installations on hosted runners (`58`). | `.github/workflows/`, `Dockerfile`, `deploy/`, `nix/`, `js/package.json`, `jvm/build.gradle.kts`, `crates/sparkles-py/` | `D9`, `E11`, `E12`, `F1`, `F6` | `CG-CI-SCRIPTS`, `CG-BINDINGS` |
 | **F8** | Rerun [catalog recovery and Demo 2.1](#catalog-recovery-check) on installed F7 releases after 58 and 59. Complete [Demo 2.4](#demo-24-public-health-outbreak-surveillance-wave-f-f8) and qualify Cell 12 and 657, 707 and 736 on quiet Intel hardware. | `testsuite/`, `scripts/`, `docs/benchmarks/` | `F7`, `E4`, `E10`, `E11`, `E12`, `F4` | `CG-RELEASE-GATE` |
-| **F9** | `742` and **v1 Docs & Release Refresh** — Refresh `docs/CAPABILITIES.md`, `docs/FEATURES.md`, `docs/ROADMAP.md`, `docs/ROADMAP-DETAILS.md`, `CHANGELOG.md`, `docs/BENCHMARKS.md`, feature guides, spec Outcomes and pinned UI screenshots (`742`). | `docs/`, `CHANGELOG.md`, `README.md` | `F8` | `CG-DOCS` |
+| **F9** | **v1 Docs & Release Refresh** — Refresh `docs/CAPABILITIES.md`, `docs/FEATURES.md`, `docs/ROADMAP.md`, `docs/ROADMAP-DETAILS.md`, `CHANGELOG.md`, `docs/BENCHMARKS.md`, feature guides and spec outcomes. | `docs/`, `CHANGELOG.md`, `README.md` | `F8` | `CG-DOCS` |
 
 ### Wave G. Evidence-gated breadth and distributed operation
 
@@ -380,7 +380,7 @@ flowchart TD
         F6["F6: Cgroup Headroom + Defaults + API Compat"]
         F7["F7: PyPI + Maven + npm + Server Releases"]
         F8["F8: Multi-Dataset Restore + Demo 2.4 + Gate"]
-        F9["F9: Public Docs + Screenshots + Release Notes"]
+        F9["F9: Public Docs + Release Notes"]
     end
 
     D10 -. "vocab/ serialization" .-> D3
@@ -444,7 +444,7 @@ flowchart TD
 | **Batch 6** | Wave E storage scale, Wave F bindings and API freeze (3 workstreams) | `E11`, `F1`, `F6` | `E11` serial WAL recovery, X16 partitioned vocabularies and X17 tiered hot/cold segments, `F1` Python/Node/JVM/FFI bindings and MCP tools, `F6` runtime startup/settings/memory, OpenAPI and compatibility scripts. Zero overlap. |
 | **Batch 7** | Wave F release packaging (1 workstream) | `F7` | Publish-ready PyPI, Maven Central, npm and server binary/container candidates verified against the manylinux_2_28 glibc floor and static musl checks. |
 | **Batch 8** | Wave F installed-artifact exit gate (1 workstream) | `F8` | Multi-dataset restore on installed artifacts with branches, C25 evidence, paused C26 jobs, search indexes and changed grants, plus Demos 2.1 and 2.4 and Cell 12. |
-| **Batch 9** | Documentation and release refresh (1 workstream) | `F9` | Final refresh of capability matrix, feature guides, roadmap, changelog, benchmark reports and `742` screenshots. |
+| **Batch 9** | Documentation and release refresh (1 workstream) | `F9` | Refresh the capability matrix, feature guides, roadmap, changelog, benchmark reports and spec outcomes for v1. |
 
 The release critical path spans eight engineering batches to exit sign-off
 (`D10` -> `D3` -> `E1` -> `E10` -> `E11` -> `F7` -> `F8`, alongside
@@ -1696,7 +1696,6 @@ Rows that need backend work name it first.
 | 738 | **The WebGL view's badges and time slider.** The WebGL view draws the validation badges but does not take clicks on them, and it colours the nodes the time slider adds or removes where the Cytoscape view fades them. Make the badges clickable and fade the colours over a frame budget. | [Web UI](visualization/explore-and-query.md#explore) | S |
 | 739 | **The cost of an Explore expansion at 16,000 to 100,000 held nodes.** Each expansion rebuilds the drawn graph, the facets and the lens inputs from the held graph, which took about 1.1 s of main-thread work for each of 183 expansions at 16,303 held nodes, and the held graph costs about 5 KB of heap a node. Update the drawn graph by the nodes that an expansion adds, keep the facets as counters, and measure 50,000 and 100,000 held nodes. | [Web UI](visualization/explore-and-query.md#explore) | M |
 | 740 | **Explore's WebGL view on a graphics card.** The pan and zoom of 5,000 drawn nodes took 350 ms a frame at the median, but only in software WebGL in headless Chromium, where the force layout and the drawing share the processor. That figure needs a measurement on a host with a graphics card before it is treated as real. Measure the view there, stop the layout while the camera moves if it still stalls, and choose the default budget of drawn nodes from the frame times. | [Web UI](visualization/explore-and-query.md#explore) | S |
-| 742 | **Screenshots of the changed views.** After the ontology reasoning UI is qualified, use the shared screenshot pipeline with pinned state for Explore's filter panel, group node and WebGL view and the Workbench trees. Publish them in the visualization guide. | [Web UI](visualization/explore-and-query.md#explore) | S |
 | 640 | **SKOS-XL label relations.** The thesaurus editor edits SKOS-XL labels and their literal forms but not `skosxl:labelRelation` links between labels, such as acronyms and their expansions. | [U12](specs/U12-ontology-workbench/SPEC.md#thesaurus-editor) | S |
 | 641 | **SKOS rules beside a dataset's own shapes.** Installing the SKOS shapes as a write guard replaces the dataset's guard, so a dataset cannot enforce its own shapes and the SKOS rules together. Let a guard combine several shapes sources, such as stored shapes and the built-in SKOS shapes. | [U12](specs/U12-ontology-workbench/SPEC.md#thesaurus-editor), [C10](specs/C10-write-time-validation.md) | M |
 

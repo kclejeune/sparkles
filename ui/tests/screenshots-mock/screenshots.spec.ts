@@ -16,6 +16,7 @@
 
 import { test as base, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { encodeHandoff } from '../../src/lib/handoff';
+import { ontologyUrl } from '../helpers/workbench';
 import { OUT, settle, shoot } from '../shoot';
 import { worldFlights } from '../../mock/world.mjs';
 import { join } from 'node:path';
@@ -1370,8 +1371,16 @@ test('reasoning-support-preview', async ({ page }) => {
 // keeps its ontology.
 const UNI = 'http://example.org/uni#';
 
+async function openTree(page: Page, kind: string, entity: string) {
+  // The university has no IRI policies. Its mock server predates policy discovery.
+  await page.route('**/$/ontology/uni/iri-policy?*', (route) =>
+    route.fulfill({ json: { policies: [] } }),
+  );
+  await page.goto(ontologyUrl({ ds: 'uni', kind, iri: UNI + entity }));
+}
+
 test('ontology-editor', async ({ page }) => {
-  await page.goto(`/ui/workbench/ontology?ds=uni&iri=${encodeURIComponent(`${UNI}Professor`)}`);
+  await openTree(page, 'Class', 'Professor');
   const classes = page.getByRole('tree', { name: 'Classes (asserted)' });
   await expect(classes.getByRole('button', { name: 'Agent', exact: true })).toBeVisible({
     timeout: 30_000,
@@ -1384,14 +1393,26 @@ test('ontology-editor', async ({ page }) => {
   await shoot(page, 'ontology-editor');
 });
 
+test('ontology-properties', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 886 });
+  await openTree(page, 'ObjectProperty', 'headOf');
+  const properties = page.getByRole('tree', { name: 'Object properties (asserted)' });
+  await expect(properties.getByRole('treeitem', { name: 'head of' })).toBeVisible({
+    timeout: 30_000,
+  });
+  await expect(page.locator('.frame [data-section="superProperties"]')).toContainText('works for');
+  await shoot(page, 'ontology-properties');
+});
+
 test('ontology-individuals', async ({ page }) => {
-  await page.goto(
-    `/ui/workbench/ontology?ds=uni&kind=NamedIndividual&iri=${encodeURIComponent(UNI + 'ada')}`,
-  );
+  await openTree(page, 'NamedIndividual', 'ada');
   const individuals = page.getByRole('tree', { name: 'Individuals (asserted)' });
   await expect(individuals.getByRole('button', { name: 'Ada Lovelace', exact: true })).toBeVisible({
     timeout: 30_000,
   });
+  for (const n of ['Course', 'Department', 'Graduate student', 'University'])
+    await individuals.getByRole('button', { name: `Expand ${n}` }).click();
+  await expect(page.locator('.frame [data-section="objectAssertions"]')).toContainText('Logic 101');
   await shoot(page, 'ontology-individuals');
 });
 

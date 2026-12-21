@@ -6,7 +6,7 @@
 import { test as base, expect, type Locator, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { settle, shoot } from '../shoot';
+import { seedLayout, settle, shoot } from '../shoot';
 import { DATASET, DEMO } from './global-setup';
 import { BROWSE_DATASET, BROWSE_TURTLE, CELLO } from '../browse-fixture';
 
@@ -23,15 +23,8 @@ const test = base.extend({
     await page.addInitScript((ds) => {
       localStorage.setItem('sparkles.theme', 'dark');
       localStorage.setItem('sparkles.dataset', ds);
-      // a seeded Math.random, so that the graph layouts come out the same on every run
-      let seed = 0x5eed;
-      Math.random = () => {
-        seed = (seed + 0x6d2b79f5) | 0;
-        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-      };
     }, DATASET);
+    await page.addInitScript(seedLayout);
     await use(page);
   },
 });
