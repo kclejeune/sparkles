@@ -76,8 +76,14 @@ impl HttpConnector for Connector {
         // Preserve the SDK's proxy, metadata and timeout options, including an
         // explicit opt-out of the system trust policy.
         let mut options = options.clone();
+        let roots = sparkles_core::outbound::fallback_der().map_err(|source| {
+            object_store::Error::Generic {
+                store: "S3",
+                source: Box::new(source),
+            }
+        })?;
         if use_default_trust(&options) {
-            for der in sparkles_core::outbound::fallback_der() {
+            for der in roots {
                 options = options.with_root_certificate(object_store::Certificate::from_der(der)?);
             }
         }

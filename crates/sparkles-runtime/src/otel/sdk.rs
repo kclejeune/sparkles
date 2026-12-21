@@ -107,7 +107,7 @@ fn http_exporter<T: opentelemetry_otlp::WithHttpConfig>(
     signal_timeout: &str,
 ) -> anyhow::Result<T> {
     use opentelemetry_otlp::{OTEL_EXPORTER_OTLP_TIMEOUT, OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT};
-    let roots = sparkles::outbound::fallback_roots().collect::<Vec<_>>();
+    let roots = sparkles::outbound::fallback_roots()?.collect::<Vec<_>>();
     if roots.is_empty() {
         return Ok(exporter);
     }

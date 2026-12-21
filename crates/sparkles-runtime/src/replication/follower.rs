@@ -98,6 +98,7 @@ pub fn build_client(
         builder = builder.no_proxy().dns_resolver(policy.dns_resolver());
     }
 
+    let roots = sparkles::outbound::fallback_roots()?;
     if let Some(ca_path) = &spec.ca_file {
         let pem = std::fs::read(ca_path)
             .with_context(|| format!("reading replication CA {}", ca_path.display()))?;
@@ -105,7 +106,7 @@ pub fn build_client(
             .with_context(|| format!("parsing replication CA {}", ca_path.display()))?;
         builder = builder.add_root_certificate(cert);
     } else {
-        builder = builder.tls_certs_merge(sparkles::outbound::fallback_roots());
+        builder = builder.tls_certs_merge(roots);
     }
 
     if let (Some(cert_path), Some(key_path)) = (&spec.client_cert_file, &spec.client_key_file) {

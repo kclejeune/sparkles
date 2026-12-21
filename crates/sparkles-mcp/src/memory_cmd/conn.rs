@@ -201,7 +201,7 @@ impl Conn {
         let r = crate::remote::Remote::open(server.as_deref(), common.insecure_http)
             .map_err(|e| CmdError::usage(format!("{e:#}")))?;
         let probe = reqwest::blocking::Client::builder()
-            .tls_certs_merge(sparkles::outbound::fallback_roots())
+            .tls_certs_merge(sparkles::outbound::fallback_roots()?)
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(2))
             .build()
@@ -214,7 +214,7 @@ impl Conn {
             ));
         }
         let http = reqwest::blocking::Client::builder()
-            .tls_certs_merge(sparkles::outbound::fallback_roots())
+            .tls_certs_merge(sparkles::outbound::fallback_roots()?)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(300))
             .user_agent(concat!("sparkles/", env!("CARGO_PKG_VERSION")))

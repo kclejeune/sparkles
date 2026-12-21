@@ -1,21 +1,31 @@
 //! Trust roots shared by the CLI, server and Rust client.
 
+use std::io;
 use std::sync::LazyLock;
 
 /// An explicit store belongs to the operator, even if it is unreadable or empty.
 /// Leave it to the platform verifier, which fails construction without usable
 /// roots. Only probe the unconfigured system store once per process.
-fn use_bundle() -> bool {
+fn use_bundle() -> io::Result<bool> {
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     {
         static MISSING: LazyLock<bool> =
             LazyLock::new(|| rustls_native_certs::load_native_certs().certs.is_empty());
-        std::env::var_os("SSL_CERT_FILE").is_none()
-            && std::env::var_os("SSL_CERT_DIR").is_none()
-            && *MISSING
+        if let Some(dirs) = std::env::var_os("SSL_CERT_DIR") {
+            // rustls-native-certs discards empty entries. Without a remaining
+            // path it can silently select the system store instead.
+            if std::env::split_paths(&dirs).all(|path| path.as_os_str().is_empty()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SSL_CERT_DIR must contain at least one nonempty directory path",
+                ));
+            }
+            return Ok(false);
+        }
+        Ok(std::env::var_os("SSL_CERT_FILE").is_none() && *MISSING)
     }
     #[cfg(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
-    false
+    Ok(false)
 }
 
 fn bundle() -> &'static [rustls::pki_types::CertificateDer<'static>] {
@@ -26,13 +36,13 @@ fn bundle() -> &'static [rustls::pki_types::CertificateDer<'static>] {
 }
 
 /// DER for adapters such as object_store that wrap their own certificate type.
-pub fn fallback_der() -> impl Iterator<Item = &'static [u8]> {
-    let roots = if use_bundle() { bundle() } else { &[] };
-    roots.iter().map(AsRef::as_ref)
+pub fn fallback_der() -> io::Result<impl Iterator<Item = &'static [u8]>> {
+    let roots = if use_bundle()? { bundle() } else { &[] };
+    Ok(roots.iter().map(AsRef::as_ref))
 }
 
 /// Extra certificates for clients that manage their own TLS configuration.
-pub fn fallback_roots() -> impl Iterator<Item = reqwest::Certificate> {
+pub fn fallback_roots() -> io::Result<impl Iterator<Item = reqwest::Certificate>> {
     static ROOTS: LazyLock<Vec<reqwest::Certificate>> = LazyLock::new(|| {
         bundle()
             .iter()
@@ -41,14 +51,14 @@ pub fn fallback_roots() -> impl Iterator<Item = reqwest::Certificate> {
             })
             .collect()
     });
-    let roots = if use_bundle() { ROOTS.as_slice() } else { &[] };
-    roots.iter().cloned()
+    let roots = if use_bundle()? { ROOTS.as_slice() } else { &[] };
+    Ok(roots.iter().cloned())
 }
 
 /// OutboundPolicy builds a client per request. Cache rustls's parsed anchors,
 /// since reqwest's Certificate only holds the original DER bytes. Use this
 /// config only for default verification, without client identities or extra CAs.
-pub fn fallback_config() -> Option<&'static rustls::ClientConfig> {
+pub fn fallback_config() -> io::Result<Option<&'static rustls::ClientConfig>> {
     static CONFIG: LazyLock<rustls::ClientConfig> = LazyLock::new(|| {
         let mut store = rustls::RootCertStore::empty();
         for der in bundle() {
@@ -67,5 +77,5 @@ pub fn fallback_config() -> Option<&'static rustls::ClientConfig> {
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         config
     });
-    use_bundle().then(|| LazyLock::force(&CONFIG))
+    Ok(use_bundle()?.then(|| LazyLock::force(&CONFIG)))
 }

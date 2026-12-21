@@ -8,17 +8,30 @@ use std::process::Command;
 fn trust_store_selection() {
     // The parent never changes its environment or relies on test execution order.
     if let Ok(mode) = std::env::var("SPARKLES_TEST_TRUST_MODE") {
-        let roots: Vec<_> = sparkles_tls::fallback_roots().collect();
+        if mode == "empty directory list" {
+            for error in [
+                sparkles_tls::fallback_roots().err(),
+                sparkles_tls::fallback_der().err(),
+                sparkles_tls::fallback_config().err(),
+            ] {
+                let error =
+                    error.expect("empty SSL_CERT_DIR must be rejected before client construction");
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+                assert!(error.to_string().contains("SSL_CERT_DIR"));
+            }
+            return;
+        }
+        let roots: Vec<_> = sparkles_tls::fallback_roots().unwrap().collect();
         let expected =
             mode == "default" && rustls_native_certs::load_native_certs().certs.is_empty();
         assert_eq!(!roots.is_empty(), expected, "{mode}");
-        assert_eq!(sparkles_tls::fallback_der().count(), roots.len());
-        let config = sparkles_tls::fallback_config();
+        assert_eq!(sparkles_tls::fallback_der().unwrap().count(), roots.len());
+        let config = sparkles_tls::fallback_config().unwrap();
         assert_eq!(config.is_some(), expected);
         if let Some(config) = config {
             assert!(std::ptr::eq(
                 config,
-                sparkles_tls::fallback_config().unwrap()
+                sparkles_tls::fallback_config().unwrap().unwrap()
             ));
         }
         let result = reqwest::Client::builder().tls_certs_merge(roots).build();
@@ -66,9 +79,36 @@ fn trust_store_selection() {
     check("empty", "SSL_CERT_FILE", &empty);
     check("empty directory", "SSL_CERT_DIR", &certs);
     check("missing directory", "SSL_CERT_DIR", &missing);
+    std::fs::copy(&fixture, certs.join("ca.pem")).unwrap();
+    let mixed = std::env::join_paths([Path::new(""), &certs, Path::new("")]).unwrap();
+    check("private", "SSL_CERT_DIR", Path::new(&mixed));
     // A directory is an unreadable certificate file even for a privileged test user.
     check("not a file", "SSL_CERT_FILE", &certs);
     if std::fs::File::open(&unreadable).is_err() {
         check("unreadable", "SSL_CERT_FILE", &unreadable);
     }
+}
+
+fn reject_empty_directory_list(value: &str) {
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "trust_store_selection", "--nocapture"])
+        .env("SPARKLES_TEST_TRUST_MODE", "empty directory list")
+        .env_remove("SSL_CERT_FILE")
+        .env("SSL_CERT_DIR", value)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "SSL_CERT_DIR={value:?}: {result:?}"
+    );
+}
+
+#[test]
+fn empty_directory_list() {
+    reject_empty_directory_list("");
+}
+
+#[test]
+fn separator_only_directory_list() {
+    reject_empty_directory_list(":");
 }

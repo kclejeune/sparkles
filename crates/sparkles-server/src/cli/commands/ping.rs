@@ -66,7 +66,7 @@ pub fn run(a: PingArgs) -> Result<()> {
     for u in &urls {
         let url = reqwest::Url::parse(u).map_err(|e| anyhow::anyhow!("{u}: {e}"))?;
         let client = reqwest::blocking::Client::builder()
-            .tls_certs_merge(sparkles::outbound::fallback_roots())
+            .tls_certs_merge(sparkles::outbound::fallback_roots()?)
             .timeout(per_try)
             .connect_timeout(per_try)
             .danger_accept_invalid_certs(url.scheme() == "https" && loopback(&url))

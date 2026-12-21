@@ -397,7 +397,9 @@ impl ClientBuilder {
                     );
                 }
                 let builder = reqwest::Client::builder()
-                    .tls_certs_merge(sparkles_tls::fallback_roots())
+                    .tls_certs_merge(
+                        sparkles_tls::fallback_roots().map_err(|e| Error::config(e.to_string()))?,
+                    )
                     .connect_timeout(self.connect_timeout.unwrap_or(Duration::from_secs(30)))
                     .user_agent(self.user_agent.unwrap_or_else(|| {
                         concat!("sparkles-client/", env!("CARGO_PKG_VERSION")).into()

@@ -141,7 +141,7 @@ fn read(src: &ServerSource) -> anyhow::Result<BTreeMap<String, String>> {
                 .and_then(|c| c.servers.get(&base).map(|c| c.token.clone()))
         });
     let http = reqwest::blocking::Client::builder()
-        .tls_certs_merge(sparkles_client::fallback_roots())
+        .tls_certs_merge(sparkles_client::fallback_roots()?)
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("sparkles-lsp/", env!("CARGO_PKG_VERSION")))

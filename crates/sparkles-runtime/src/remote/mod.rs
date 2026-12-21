@@ -120,7 +120,7 @@ impl Remote {
 /// A blocking client: 30 s to connect, no overall timeout (queries may run long).
 pub fn client() -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
-        .tls_certs_merge(sparkles::outbound::fallback_roots())
+        .tls_certs_merge(sparkles::outbound::fallback_roots()?)
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(None)
         .redirect(reqwest::redirect::Policy::none())
