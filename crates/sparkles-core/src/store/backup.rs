@@ -1667,6 +1667,26 @@ impl Store {
         }
     }
 
+    // The family shares its registry, but only main owns the control keyspace.
+    // Remove both the jobs owner and its settings from a standalone branch.
+    // Original-family captures keep the source registry for authentication.
+    fn backup_managed_files(
+        &self,
+        state: Option<&crate::managed::ManagedState>,
+        standalone: bool,
+    ) -> Result<Vec<(&'static str, Vec<u8>)>> {
+        use crate::managed::{ManagedState, OwnerKind};
+        if standalone
+            && self.is_branch()
+            && let Some(ManagedState::Installed(installed)) = state
+            && installed.graphs.owners.contains_key(&OwnerKind::Jobs)
+        {
+            let branch = ManagedState::Installed(installed.standalone_branch()?);
+            return self.managed_files_at(Some(&branch));
+        }
+        self.managed_files_at(state)
+    }
+
     /// Capture the current commit for a backup labelled `label` (the backup name, shown
     /// as `backup:<label>` in the history status while the lease is held).
     ///
@@ -1914,7 +1934,7 @@ impl Store {
             let managed = if history {
                 Vec::new()
             } else {
-                self.managed_files_at(state.as_deref())?
+                self.backup_managed_files(state.as_deref(), preparation.is_none())?
             };
             let snap = self.snapshot().asserted().without_cache_fill();
             snapshot_sources = capture_snapshot_sources(self, &snap, true, &control)?;
@@ -2505,7 +2525,7 @@ impl Store {
         let managed = if history_installed.is_some() {
             Vec::new()
         } else {
-            self.managed_files_at(managed_state.as_deref())?
+            self.backup_managed_files(managed_state.as_deref(), preparation.is_none())?
         };
         let original = preparation
             .map(|preparation| {

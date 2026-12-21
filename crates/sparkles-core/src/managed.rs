@@ -710,6 +710,22 @@ impl Installed {
         })
     }
 
+    /// A standalone branch starts a new registry without main's job owner.
+    /// Leave the shared family and any authenticated source history intact.
+    pub(crate) fn standalone_branch(&self) -> Result<Self> {
+        let mut graphs = self.graphs.clone();
+        if let Some(jobs) = graphs.owners.remove(&OwnerKind::Jobs)
+            && !jobs.graphs.is_empty()
+        {
+            return Err(Error::Corrupt(
+                "the jobs owner cannot protect branch graphs".into(),
+            ));
+        }
+        let mut settings = self.settings.clone();
+        settings.remove(&OwnerKind::Jobs);
+        Self::new(graphs, settings)
+    }
+
     /// Whether a raw history read may reach evidence writes. A pristine registry
     /// can have configuration history, but installing any owner advances its
     /// revision. Later revisions may have exported or removed evidence graphs.

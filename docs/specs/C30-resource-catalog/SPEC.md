@@ -378,6 +378,11 @@ settings documentation. The curated records link their publisher sources.
 
 ## Outcome
 
+The [surveillance replay](../../benchmarks/recovery/README.md#application-replays)
+checks a credentialed range retry, manifest retention through compaction and
+restart, and licence refusals in search and OLS4. It proposes a new import lock
+and checks the separate review and merge receipt for the case definition.
+
 [Catalog model and vocabulary policies](#phase-1-catalog-model-licences-and-vocabularies)
 and [verified source loads](#phase-2-verified-source-loads-and-vocabulary-policies)
 are available. [Item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) keeps the source store, mirrors and

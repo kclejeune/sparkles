@@ -854,6 +854,11 @@ implementation status. This spec's status and Outcome describe its delivery.
 
 ## Outcome
 
+Main owns the control checkpoint. A standalone branch backup carries no active
+job settings or pending external effects. The [catalog recovery check](../benchmarks/recovery/README.md#catalog-recovery)
+restores the notification configuration while a retry remains paused.
+Only explicit release sends the retry after its deadline.
+
 Dataset administrators can page through jobs and deliveries, inspect status,
 cancel work and retry a job or delivery. The UI derives the retry key from the
 failed or cancelled run ID. Retrying that run after a lost response or page reload

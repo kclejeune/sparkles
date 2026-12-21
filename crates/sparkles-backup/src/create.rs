@@ -620,7 +620,13 @@ impl Repository {
             branches_omitted,
             requires,
         };
-        crate::history::validate(&manifest)?;
+        // A newly built manifest must satisfy the same closure checks as a
+        // restore, even when no incremental parent was selected.
+        crate::manifest::validate_for_repo(
+            &manifest,
+            &self.marker,
+            sparkles_core::formats::READABLE_INDEX_FORMATS,
+        )?;
         if manifest.index_format == 6 || !manifest.retained.is_empty() {
             for generation in crate::manifest::index_generations(&manifest) {
                 let path = format!("{generation}/meta.json");

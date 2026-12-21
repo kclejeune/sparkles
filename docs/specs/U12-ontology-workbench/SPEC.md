@@ -218,6 +218,10 @@ validation reuse Sparkles' own F09, F10, C15 and SHACL implementations.
 
 ## Outcome
 
+The [startup driver](../../benchmarks/recovery/README.md#quiet-intel-measurements)
+checks first and repeated branch searches, ontology summaries and dry-run edits
+in separate processes. Items 657, 707 and 736 still require quiet Intel measurements.
+
 The [Review tab](../../visualization/ontology-workbench.md#ontology-review)
 connects the v1 tools of item 457. Document conversion displays canonical
 Manchester and functional syntax and previews adding the parsed axioms.

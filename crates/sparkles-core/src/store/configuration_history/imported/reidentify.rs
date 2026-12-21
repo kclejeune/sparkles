@@ -1776,7 +1776,7 @@ pub(in crate::store) fn build_branch_standalone_provenance(
     drop(staged_node_dir);
 
     // Establish fresh destination lineage for `branch_id` as a standalone dataset.
-    let mut dest_installed = Installed::new(installed.graphs.clone(), installed.settings.clone())?;
+    let mut dest_installed = installed.standalone_branch()?;
     let genesis = managed_history::prepare(
         branch_id,
         Uuid::new_v4(),

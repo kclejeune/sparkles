@@ -46,6 +46,9 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 | Natural-language questions | Offline and model-assisted SPARQL generation accuracy and latency. | [Methodology](natural-language/README.md) | [Results](natural-language/RESULTS.md) |
 | Memory and disk | Server RSS, index sizes, block-cache tradeoffs, and spill records. | [Methodology](memory/README.md) | [Results](memory/RESULTS.md) |
 
+[Recovery and startup checks](recovery/README.md) cover an installed catalog,
+the application replays, embedded and HTTP startup and ontology previews.
+
 ## Evidence and generated reports
 
 | Artifact | Role and verification contract |

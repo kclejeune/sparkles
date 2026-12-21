@@ -638,6 +638,11 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The [recovery and startup drivers](../benchmarks/recovery/README.md) accept
+staged executables and installed wheels. Hosted installation evidence and
+publication of attested packages, archives, images and charts remain under
+items 58 and 59.
+
 ### Language distributions and provenance
 
 Item 58 keeps each trusted publisher in its own workflow. All three respond

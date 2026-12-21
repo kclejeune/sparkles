@@ -129,6 +129,11 @@ async fn cancel_then_reuse() {
                     noise(64 << 10, i as u64),
                 )
             })
+            .chain(std::iter::once((
+                "CURRENT",
+                FileKind::Meta,
+                b"gen-0001\n".to_vec(),
+            )))
             .collect::<Vec<_>>()
     };
     let mut cfg = memory_config("slow");
@@ -176,7 +181,7 @@ async fn cancel_then_reuse() {
     let s = fast.create(again, &opts("b3", "ds")).await.unwrap();
     let m = fast.manifest("b3").await.unwrap();
     assert_eq!(m.stats.reused_blobs, uploaded as u64);
-    assert_eq!(m.stats.new_blobs, 8 - uploaded as u64);
+    assert_eq!(m.stats.new_blobs, 9 - uploaded as u64);
     assert_eq!(s.name, "b3");
 }
 
@@ -508,29 +513,27 @@ async fn repository_markers() {
 async fn large_pieces_are_checked_before_sending() {
     let big = noise((32 << 20) + 1000, 7);
     let (repo, _) = memory_repo().await;
-    repo.create(
-        synthetic(vec![("gen-0001/spo.dat", FileKind::Immutable, big.clone())]),
-        &opts("x1", "x"),
-    )
-    .await
-    .unwrap();
+    let source = |bytes| {
+        synthetic(vec![
+            ("gen-0001/spo.dat", FileKind::Immutable, bytes),
+            ("CURRENT", FileKind::Meta, b"gen-0001\n".to_vec()),
+        ])
+    };
+    repo.create(source(big.clone()), &opts("x1", "x"))
+        .await
+        .unwrap();
     let m = repo.manifest("x1").await.unwrap();
     let sizes: Vec<u64> = m.files[0].blobs.iter().map(|b| b.size).collect();
     assert_eq!(sizes, [32 << 20, 1000]);
-    assert_eq!(m.stats.new_blobs, 2);
-    // incompressible: stored raw
-    assert_eq!(m.stats.added_bytes, big.len() as u64 + 32);
+    assert_eq!(m.stats.new_blobs, 3);
+    // The two raw data pieces and CURRENT each have a 16-byte header.
+    assert_eq!(m.stats.added_bytes, big.len() as u64 + 32 + 9 + 16);
     let before = repo.requests();
-    repo.create(
-        synthetic(vec![("gen-0001/spo.dat", FileKind::Immutable, big)]),
-        &opts("y1", "y"),
-    )
-    .await
-    .unwrap();
+    repo.create(source(big), &opts("y1", "y")).await.unwrap();
     let after = repo.requests();
     let m = repo.manifest("y1").await.unwrap();
     assert_eq!(m.stats.new_blobs, 0);
-    assert_eq!(m.stats.reused_blobs, 2);
+    assert_eq!(m.stats.reused_blobs, 3);
     assert_eq!(m.parent, None);
     // The big piece, the early name check and the final lease check each use HEAD.
     // The small piece uses a conditional create.

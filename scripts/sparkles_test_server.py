@@ -3,8 +3,8 @@
 import re
 import subprocess
 import time
+import urllib.error
 import urllib.request
-
 
 DIRECT_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 LISTENING = re.compile(
@@ -15,7 +15,7 @@ LISTENING = re.compile(
 )
 
 
-def wait_for_listener(process, log, deadline):
+def wait_for_listener(process, log, deadline, *, poll_interval=0.05):
     """Return the loopback URL after the child reports the bound address."""
     while True:
         output = log.read_text(errors="replace")
@@ -27,22 +27,26 @@ def wait_for_listener(process, log, deadline):
                 return listening[1]
         if time.monotonic() >= deadline:
             raise RuntimeError(f"sparkles serve did not report its listener; see {log}")
-        time.sleep(0.05)
+        time.sleep(poll_interval)
 
 
-def wait_for_ready(process, base, log, deadline):
+def wait_for_ready(process, base, log, deadline, *, poll_interval=0.2):
     """Poll the local child until it answers readiness or reaches the deadline."""
     while process.poll() is None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError(f"sparkles serve did not become ready; see {log}")
         try:
-            with DIRECT_HTTP.open(f"{base}/$/ready", timeout=min(remaining, 1)) as response:
+            with DIRECT_HTTP.open(
+                f"{base}/$/ready", timeout=min(remaining, 1)
+            ) as response:
                 if response.status == 200 and process.poll() is None:
                     return
+        except urllib.error.HTTPError as error:
+            error.close()
         except OSError:
             pass
-        time.sleep(min(remaining, 0.2))
+        time.sleep(min(remaining, poll_interval))
     raise RuntimeError(f"sparkles serve exited; see {log}")
 
 

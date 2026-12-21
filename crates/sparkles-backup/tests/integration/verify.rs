@@ -1764,3 +1764,115 @@ async fn restore_refuses_format_1_origin_under_v2_manifest_feature() {
         "failed restore must not publish target directory (err: {err})"
     );
 }
+
+#[tokio::test]
+async fn branch_backup_excludes_main_jobs_and_restores_after_verify() {
+    use sparkles_core::managed::{OwnerEntry, OwnerKind};
+    for history in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("src");
+        let main = if history {
+            configuration_store(&root)
+        } else {
+            Store::open(&root, StoreOptions::default()).unwrap()
+        };
+        main.create_branch("review", &Default::default()).unwrap();
+        let branch = main.branch("review").unwrap();
+        upd(&branch, "INSERT DATA { <urn:review> <urn:p> 1 }");
+        main.enable_control().unwrap();
+        let settings = sparkles_core::jobs::Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        let bytes = settings.canonical();
+        main.enable_managed(
+            OwnerKind::Jobs,
+            OwnerEntry::for_settings(settings.profile, vec![], &bytes),
+            &bytes,
+        )
+        .unwrap();
+        let (repo, _) = memory_repo().await;
+        for name in ["materialized", "direct"] {
+            let capture = if name == "direct" {
+                branch.compact().unwrap();
+                branch.backup_capture(name).unwrap()
+            } else {
+                branch
+                    .materialized_backup_capture(
+                        name,
+                        &sparkles_core::store::MemoryCaptureOptions {
+                            tmp_dir: tmp.path().join("scratch"),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+            };
+            repo.create(capture.into(), &opts(name, "ds"))
+                .await
+                .unwrap();
+            let report = repo
+                .verify(
+                    &[name.to_owned()],
+                    &VerifyOptions {
+                        level: VerifyLevel::Restore,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(report.status, VerifyStatus::Ok, "{report:?}");
+            let dest = tmp.path().join(name);
+            repo.restore(
+                name,
+                &dest,
+                &RestoreOptions {
+                    identity: sparkles_backup::Identity::New,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let restored = Store::open(&dest, StoreOptions::default()).unwrap();
+            assert!(!restored.control_enabled());
+            assert!(
+                restored
+                    .managed_settings(OwnerKind::Jobs)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(restored.snapshot().len(), branch.snapshot().len());
+        }
+        assert!(main.control_enabled());
+        assert_eq!(
+            main.managed_settings(OwnerKind::Jobs)
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            bytes.as_slice()
+        );
+    }
+}
+
+#[tokio::test]
+async fn incomplete_jobs_backup_is_rejected_before_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("source");
+    make_db(&db);
+    let mut source = closed_source(&db);
+    source.files.extend(
+        synthetic(vec![(
+            "jobs.json",
+            sparkles_core::store::FileKind::Meta,
+            b"{}".to_vec(),
+        )])
+        .files,
+    );
+    let (repo, _) = memory_repo().await;
+    let error = repo
+        .create(source, &opts("broken", "ds"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidBackup);
+    assert!(error.to_string().contains("control.bin"));
+    assert!(repo.list(&Default::default()).await.unwrap().is_empty());
+}

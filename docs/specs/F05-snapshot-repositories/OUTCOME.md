@@ -310,6 +310,18 @@ work in `4966529a1` (`3a86e00a5`, `fea5b3bce`, `4b7cbe728`, `ac36330d8`, `fea43c
   GC parses it and preserves its blobs while their validation refuses
   `retained-history/1` before extracting any files.
 
+### Catalog recovery check
+
+The [F8 replay](../../benchmarks/recovery/README.md#catalog-recovery) verifies
+both main histories, the evidence pins, changed access and paused delivery.
+It restores two standalone branch copies and replays the archived changes on
+new branches at the retained forks. Standalone captures omit the jobs owner
+and its settings from the active registry. Authenticated configuration history
+retains its source records. Only main captures the control checkpoint.
+Creation validates the complete manifest before publication. Restore-level
+verification assigns standalone branches fresh identities just as automatic
+restore does. Operators should run `backup verify --level restore` on each copy.
+
 ### Object Lock version visibility
 
 Object Lock protects specific versions. A principal allowed to write a key
