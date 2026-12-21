@@ -984,6 +984,7 @@ run = "mbx doc --workspace --no-deps --exclude sparkles-server"
 description = "Check HTTP, CLI baselines, Rust facade exports and binding parity without compiling Rust"
 sources = [
   "scripts/api-compat.py", "scripts/api-compat-tests/**", "scripts/check-python-parity.py",
+  "scripts/binding_sources.py", "js/engine/src/**/*.ts", "jvm/sparkles-jena/src/main/kotlin/**/*.kt",
   "crates/sparkles/src/lib.rs", "crates/sparkles-client/src/lib.rs",
   "crates/sparkles/bindings.toml", "crates/sparkles/tests/integration/parity.rs",
   "crates/sparkles-py/tests/test_parity.py", "crates/sparkles-py/python/sparkles/_sparkles.pyi",

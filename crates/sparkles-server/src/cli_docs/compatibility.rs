@@ -67,6 +67,31 @@ fn walk_command(command: &Command, depth: usize, budget: &mut WalkBudget) -> Val
             "arity": [range.min_values(), range.max_values()],
             "choices": choices,
         });
+        // clap exposes the parsed value type but not custom validator bounds.
+        // Exercise the latter through real command lines below.
+        let id = arg.get_value_parser().type_id();
+        macro_rules! numeric_types {
+            ($($ty:ty),*) => {
+                [$( (std::any::TypeId::of::<$ty>(), stringify!($ty)) ),*]
+            }
+        }
+        let numeric = numeric_types!(
+            u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64
+        )
+        .into_iter()
+        .find(|(ty, _)| id == *ty)
+        .map(|(_, name)| name);
+        contract["parser"] = json!({
+            "numeric": numeric,
+            "delimiter": arg.get_value_delimiter(),
+            "equals": arg.is_require_equals_set(),
+            "negative": arg.is_allow_negative_numbers_set(),
+            "hyphen": arg.is_allow_hyphen_values_set(),
+            "exclusive": arg.is_exclusive_set(),
+            "ignore_case": arg.is_ignore_case_set(),
+            "last": arg.is_last_set(),
+            "trailing": arg.is_trailing_var_arg_set(),
+        });
         if let Some(index) = arg.get_index() {
             if arg.is_hide_set() {
                 continue;
@@ -358,7 +383,11 @@ fn command_walk_refuses_excessive_width_instead_of_truncating() {
 #[test]
 fn client_facade_signatures() {
     use sparkles_client::{Client, Dataset, QueryResults, Receipt, Result};
+    fn generic(base: impl Into<String>, name: impl Into<String>) -> Result<Dataset> {
+        Ok(Client::new(base)?.dataset(name))
+    }
     async fn calls(base: &str) -> Result<()> {
+        let _: Dataset = generic(String::from(base), String::from("demo"))?;
         let client: Client = Client::new(base)?;
         let dataset: Dataset = client.dataset("demo");
         let _: QueryResults = dataset.query("SELECT * WHERE {}").await?;
@@ -367,4 +396,62 @@ fn client_facade_signatures() {
         Ok(())
     }
     drop(calls("http://localhost"));
+}
+
+#[test]
+fn port_boundaries_and_conditional_targets() {
+    std::thread::Builder::new()
+        .stack_size(crate::THREAD_STACK)
+        .spawn(|| {
+            // Use the in-place map so the built command's argument indices stay valid.
+            // Isolate required-unless from a developer's SPARKLES_SERVER.
+            let command = crate::cli::command().mut_subcommands(|cmd| {
+                if cmd.get_name() != "dump" {
+                    return cmd;
+                }
+                cmd.mut_args(|arg| {
+                    if arg.get_id() == "server" {
+                        arg.env(None::<&str>)
+                    } else {
+                        arg
+                    }
+                })
+            });
+            for (args, valid) in [
+                (&["serve", "--port", "0"][..], true),
+                (&["serve", "--port", "65535"], true),
+                (&["serve", "--port", "65536"], false),
+                (&["dump", "--loc", "db"], true),
+                (
+                    &["dump", "--server", "http://localhost", "--dataset", "db"],
+                    true,
+                ),
+                (&["dump"], false),
+                (&["dump", "--loc", "db", "--dataset", "db"], false),
+                (
+                    &["queries", "get", "q", "--loc", "db", "--version", "1"],
+                    true,
+                ),
+                (
+                    &[
+                        "queries",
+                        "get",
+                        "q",
+                        "--loc",
+                        "db",
+                        "--server",
+                        "http://localhost",
+                    ],
+                    false,
+                ),
+            ] {
+                let result = command
+                    .clone()
+                    .try_get_matches_from(std::iter::once("sparkles").chain(args.iter().copied()));
+                assert_eq!(result.is_ok(), valid, "{args:?}: {:?}", result.err());
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

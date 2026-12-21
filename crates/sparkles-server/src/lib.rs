@@ -58,7 +58,7 @@ mod http {
         let extra = extra
             .merge(sparkles_mcp::routes(&state))
             .merge(sparkles_assist::routes(&state));
-        sparkles_http::router_with_extra(state, extra)
+        sparkles_http::router_with_build(state, extra, crate::version::BUILD)
     }
 
     #[cfg(test)]
@@ -104,15 +104,26 @@ pub unsafe fn main() -> Result<ExitCode> {
 
 fn run() -> Result<ExitCode> {
     let mut command = cli::command();
-    // clap exits immediately on --version. Parse the verbose spelling as
-    // the version subcommand so extra options are still validated.
+    // Only retry a real clap version request. Nested commands such as
+    // queries get have their own --version argument, which consumes a number.
     let mut args: Vec<_> = std::env::args_os().collect();
-    if args.len() >= 3 && args[1] == "--version" && args[2] == "--verbose" {
-        args[1] = "version".into();
-    }
     let mut matches = command
-        .try_get_matches_from_mut(args)
-        .unwrap_or_else(|err| err.exit());
+        .try_get_matches_from_mut(&args)
+        .unwrap_or_else(|err| {
+            if err.kind() == clap::error::ErrorKind::DisplayVersion
+                && let Some(i) = args
+                    .iter()
+                    .position(|arg| arg == "--version" || arg == "-V")
+                && i + 1 < args.len()
+            {
+                args[i] = "version".into();
+                command = cli::command();
+                return command
+                    .try_get_matches_from_mut(args)
+                    .unwrap_or_else(|err| err.exit());
+            }
+            err.exit()
+        });
     #[cfg(any(feature = "shacl", feature = "shex"))]
     let settings_server_explicit = {
         use clap::parser::ValueSource;

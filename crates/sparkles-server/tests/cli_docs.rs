@@ -377,17 +377,32 @@ fn version_output_and_exit_status() {
     }
     let verbose = success(&["version", "--verbose"]);
     assert_eq!(verbose, success(&["--version", "--verbose"]));
+    assert_eq!(verbose, success(&["-V", "--verbose"]));
+    assert_eq!(
+        verbose,
+        success(&["--log-format", "json", "--version", "--verbose"])
+    );
     assert!(verbose.starts_with(&concise));
     let json = success(&["version", "--format", "json"]);
     assert_eq!(
         json,
         success(&["--version", "--verbose", "--format", "json"])
     );
+    for version in ["--version", "-V"] {
+        assert_eq!(json, success(&[version, "--format", "json"]));
+        let bad = run(&[version, "--format", "invalid"]);
+        assert_eq!(bad.status.code(), Some(2));
+        assert!(bad.stdout.is_empty() && !bad.stderr.is_empty());
+    }
     let info: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(info["target"], sparkles_http::BUILD_TARGET);
-    assert!(!sparkles_http::BUILD_TARGET.is_empty());
-    assert_eq!(info["commit"], sparkles_http::BUILD_COMMIT);
+    assert_eq!(info["target"], env!("SPARKLES_TARGET"));
+    assert!(
+        info["target"]
+            .as_str()
+            .is_some_and(|target| !target.is_empty())
+    );
+    assert_eq!(info["commit"], env!("SPARKLES_BUILD_COMMIT"));
     assert_eq!(info["formats"], sparkles::formats::report());
     let allocator = if cfg!(feature = "mimalloc") {
         "mimalloc"

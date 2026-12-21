@@ -945,8 +945,8 @@ The generator follows the selected models' references and records a digest of th
 schemas in its output. Unsupported schema shapes fail generation. Response models
 keep unknown object members, open JSON maps and extensible strings for enums.
 The additive methods preserve the existing JSON methods and `call_json`. Their
-public models and method signatures are part of the Rust client API to assess under
-release engineering's remaining library compatibility work.
+public models and method signatures belong to the Rust client API covered by
+the published-crate checks in [item 60](ROADMAP-DETAILS.md#tier-1-now).
 
 ## Benchmark scripts
 
@@ -2093,27 +2093,33 @@ that source in the current history, and a trusted base on the same ancestor chai
 Shallow or missing history fails proof. The checker never fetches missing Git objects. Missing files, bad versions and an unavailable source commit fail.
 The second development baseline at `513dc1c37706` protects additions since
 the original bootstrap. The checker reads that commit's HTTP description,
-Rust facade exports, parity mappings, binding names and Python stub from Git.
-It verifies the digest of the compressed standard CLI capture and checks
+Rust facade exports, parity mappings, binding names and binding sources from Git.
+The checker pins the path and digest of the compressed standard CLI capture
+and the digest of its parser supplement. It checks
 the original CLI exceptions against it. The Rust tests compare the live
 command tree to both captures. An exception against the older baseline
 cannot waive a change to the newer one.
 
 The source check reads the public modules and reexports in the two Rust
-facade roots. It matches each OpenAPI operation ID to the literal P06 macros
+facade roots and rejects new feature requirements for an existing export.
+It matches each OpenAPI operation ID to the literal P06 macros
 in `crates/sparkles/tests/integration/parity.rs` and protects each library key
 and concrete language name in `crates/sparkles/bindings.toml`. A planned
 binding may gain a name. Removing a shipped name or marking it as planned
 fails. The checker follows Python handle properties to compare the mapped
-stub signatures and checks the exemptions in the native parity test.
+stub signatures and checks the exemptions in the native parity test. Optional
+parameters may extend a Python signature if existing calls remain valid.
 
-Rust tests compile the mapped calls under their features, check core embedded
-and client signatures and look for the declared JVM and Node names in source.
-The Python suite resolves the same names on the native extension. The JVM and
-Node source checks look for declarations by identifier and cannot prove member
-ownership or binary compatibility.
+Rust tests compile the mapped calls under their features and check core
+embedded and client signatures with borrowed, owned and generic inputs.
+The Python suite resolves the mapped names on the native extension. The
+source checker follows Node getters, nested administration objects and
+Kotlin return types to their declaring types. It compares explicit source
+signatures. Inferred types and binary compatibility need the release checks.
+Repository tests require the binding sources. Only packaged standalone
+crates omit the source check.
 
-The checker rejects removed operations, statuses, content types, parameters and members,
+The checker rejects removed schema names, operations, statuses, content types, parameters and members,
 newly required inputs, narrowed input types or enums, widened response types or enums, and
 removed documented response values or guarantees. Optional input and response-member
 additions pass. Local references, array items, nullable types and combined object schemas
@@ -2134,14 +2140,17 @@ and literal values:
 * Ambiguous reference-shaped structures under unknown keywords, dynamic references,
   schema resource identifiers and other schema dialects fail explicitly rather than
   passing silently.
-* The CLI contract records positional argument identities and indices, so swapping two
-  equally shaped arguments fails the check. Existing protocol, response and authorization
-  tests remain required alongside schema comparison.
+* The CLI contract records positional identities, indices, numeric types, delimiters
+  and parsing flags. The parser supplement stores defaults by argument name and
+  overrides by command path. Process and parser tests cover status codes, the
+  port range and conditional local and remote target requirements.
 
 ### Reviewing differences and capturing baselines
 
 `docs/api-breaks.toml` accepts exact diagnostic identities with a baseline, target
-version, reason and Compatibility changelog anchor; wildcards, stale entries and
+version, reason and Compatibility changelog anchor. The baseline
+`bootstrap-513dc1c37706` accepts HTTP, CLI, Rust and binding entries.
+Each baseline requires its own review. Wildcards, stale entries and
 unmatched diagnostics fail. Bootstrap changes use the `development` disposition and
 `unreleased-compatibility` anchor (forbidden against a released baseline). A pre-1.0 minor
 break may use `break` with its release heading; a proven break cannot be relabeled
@@ -2158,8 +2167,9 @@ profile). Review the source diff and captured file before installing it into the
 inventory, and hold the managed-target lease if a capture launches compiled binaries
 outside `mbx test`.
 
-The development baselines precede the first published artifacts. Release
-comparisons against published Rust crates, declarations and JARs need those
-artifacts. Items 58 and 59 cover publication and installed artifacts. Item 60
-retains deprecation signals and MCP and metrics compatibility checks in
+Item 60 owns the Python `build_info()` and JVM and Node `buildInfo()` reports.
+First publication by items 58 and 59 supplies its baselines for
+`cargo semver-checks`, released `.pyi` and `.d.ts` comparisons, JVM binary
+compatibility and the `release-install` checks. Item 60 retains deprecation
+signals and MCP and metrics compatibility checks in
 [Wave G](ROADMAP-DETAILS.md#wave-g-evidence-gated-breadth-and-distributed-operation).

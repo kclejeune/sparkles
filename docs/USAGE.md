@@ -993,7 +993,8 @@ show the Git commit, target triple, build profile, server features, allocator an
 available parallelism. The format list gives the reader and writer versions for
 each file kind and the version range for each settings file.
 
-`sparkles version --format json` prints the build details and the complete
+`sparkles version --format json`, `sparkles --version --format json` and
+`sparkles -V --format json` print the build details and the complete
 `formats` registry used by [migration checks](#upgrading-databases). It needs
 no database. A source archive without Git metadata reports `unknown` for
 `commit` unless the builder sets `SPARKLES_BUILD_COMMIT` to the full commit ID.

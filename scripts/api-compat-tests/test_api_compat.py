@@ -1035,6 +1035,18 @@ class ExceptionPolicy(unittest.TestCase):
     def apply(self, target='0.2.0'):
         return api.apply_entries([self.d], self.data, {'schema_version': 1, 'entry': [self.entry]}, target, self.log)
 
+    def test_exact_development_entries_are_scoped_to_the_core_baseline(self):
+        log = '## Unreleased\n\n### Compatibility\n'
+        for surface in ('http', 'cli', 'rust', 'bindings'):
+            d = api.Diagnostic(surface, 'name', '/path', 'removed')
+            entry = dict(self.entry, surface=surface, identity='name', pointer='/path', rule='removed',
+                         baseline=api.CORE_ID, disposition='development', changelog='unreleased-compatibility')
+            breaks = {'schema_version': 1, 'entry': [entry]}
+            self.assertFalse(api.review_entries([d], api.CORE_BASELINE, breaks, '0.2.0', log, {surface}))
+            self.assertEqual(api.review_entries([d], self.data['baseline'], breaks, '0.2.0', log, {surface}), [d])
+            with self.assertRaisesRegex(api.InputError, 'stale'):
+                api.review_entries([], api.CORE_BASELINE, breaks, '0.2.0', log, {surface})
+
     def test_declared_preone_minor_break(self):
         self.assertEqual(self.apply(), [])
 
@@ -1103,6 +1115,126 @@ class ExceptionPolicy(unittest.TestCase):
 
 
 class CoreContracts(unittest.TestCase):
+    def test_nested_binding_handles_do_not_share_leaf_names(self):
+        for language, source in [
+            ('jvm', '''
+public class Dataset { public fun jobs(): Jobs = Jobs() }
+public class Jobs { public fun get(name: String): Int = 1 }
+public class Other { public fun get(name: String): Int = 2 }
+'''),
+            ('node', '''
+export class Dataset {
+  get jobs() {
+    return {
+      get: (name: string) => 1,
+    };
+  }
+  get other() {
+    return {
+      get: (name: string) => 2,
+    };
+  }
+}
+'''),
+        ]:
+            with self.subTest(language=language):
+                name = 'Dataset.jobs.get'
+                def lookup(code):
+                    return api.binding_sources.signatures(language, [code], {name})[name]
+                self.assertTrue(lookup(source))
+                self.assertFalse(lookup(source.replace('get', 'other', 1) if language == 'jvm'
+                                        else source.replace('get:', 'other:', 1)))
+                self.assertNotEqual(lookup(source), lookup(source.replace('name:', 'identifier:', 1)))
+
+    def test_binding_alternatives_and_external_jena_calls(self):
+        paths = api.binding_sources.paths
+        self.assertEqual(list(paths('DatasetGraphSparkles.backups(repository).create')),
+                         ['DatasetGraphSparkles.backups.create'])
+        self.assertEqual(list(paths('Jena UpdateAction.parseExecute / UpdateExec.dataset(ds)')), [])
+        self.assertEqual(list(paths('DatasetGraphSparkles.getGraph(graph).find + Jena RDFDataMgr.write')),
+                         ['DatasetGraphSparkles.getGraph.find'])
+        self.assertEqual(list(paths('Dataset.indexes.vector.embedUntilIdle (bounded waitMs)')),
+                         ['Dataset.indexes.vector.embedUntilIdle'])
+        self.assertEqual(list(paths('Dataset.branches.rename/protect/note')),
+                         ['Dataset.branches.rename', 'Dataset.branches.protect', 'Dataset.branches.note'])
+        self.assertEqual(list(paths('Dataset.guard.setShacl / setShex')),
+                         ['Dataset.guard.setShacl', 'Dataset.guard.setShex'])
+
+    def test_v1_port_parser_and_exception_share_the_same_identity(self):
+        tree = api.core_cli()
+        port = tree['command']['commands']['serve']['flags']['--port']
+        self.assertEqual(port['parser']['numeric'], 'u16')
+        current = copy.deepcopy(tree)
+        current['command']['commands']['serve']['flags']['--port']['parser']['numeric'] = 'u8'
+        d, = api.compare_cli(tree, current)
+        self.assertEqual((d.identity, d.pointer, d.rule), ('sparkles serve', '/flags/--port', 'argument-changed'))
+        entry = dict(zip(('surface', 'identity', 'pointer', 'rule', 'severity'), d.key()))
+        entry.update(baseline=api.CORE_ID, target='0.1.0', reason='Fixture for exact exception routing',
+                     disposition='development', changelog='unreleased-compatibility')
+        remaining = api.review_entries([d], api.CORE_BASELINE, {'schema_version': 1, 'entry': [entry]},
+                                       '0.1.0', '## Unreleased\n\n### Compatibility\n', {'cli'})
+        self.assertEqual(remaining, [])
+
+    def test_public_component_name_survives_rewriting_all_references(self):
+        before = document()
+        after = json.loads(json.dumps(before).replace('DatasetInfo', 'Renamed'))
+        change, = api.compare_http(before, after)
+        self.assertEqual((change.pointer, change.rule), ('/components/schemas/DatasetInfo', 'schema-removed'))
+
+    def test_new_feature_gate_loses_the_minimal_profile(self):
+        for declaration in ['pub use foo::Dataset;', 'pub mod dataset;']:
+            old = api.rust_exports(declaration)
+            new = api.rust_exports('#[cfg(feature = "backup")]\n' + declaration)
+            self.assertNotEqual(old, new)
+            self.assertTrue(api.compare_exports('sparkles', old, new))
+            self.assertFalse(api.compare_exports('sparkles', new, old))
+        for declaration in ['pub struct Example;', 'pub fn f() {}', 'pub trait T {}']:
+            with self.assertRaisesRegex(api.InputError, 'facade'):
+                api.rust_exports(declaration)
+
+    def test_parser_constraints_are_protected_when_captured(self):
+        old = cli()
+        old['command']['flags']['--port'] = {'parser': {'numeric': 'u16', 'equals': False}}
+        for field, value in [('numeric', 'u32'), ('equals', True)]:
+            new = copy.deepcopy(old)
+            new['command']['flags']['--port']['parser'][field] = value
+            self.assertEqual(api.compare_cli(old, new)[0].rule, 'argument-changed')
+
+    def test_intermediate_accessors_and_optional_parameters(self):
+        source = """
+class Dataset:
+    @property
+    def jobs(self) -> Jobs: ...
+class Jobs:
+    def run(self, id: int, name: str = ...) -> bool: ...
+"""
+        def changes(modified):
+            names = {'Dataset.jobs.run'}
+            return api.python_changes(api.python_signatures(source, names),
+                                      api.python_signatures(modified, names))
+        for addition in [', *, timeout: float | None = None', ', extra: int = ...']:
+            self.assertFalse(changes(source.replace('...)', '...' + addition + ')')))
+        for old, new in [('@property', ''), ('jobs(self)', 'jobs(self, arg: int)'),
+                         ('id: int', 'id: str'), ('id: int', 'key: int'),
+                         ('id: int', '*, id: int'), (' = ...', ''), ('...)', '..., *, extra: int)')]:
+            with self.subTest(old=old, new=new):
+                self.assertTrue(changes(source.replace(old, new)))
+
+    def test_binding_owners_and_parameter_types(self):
+        for language, source in [
+            ('node', 'export class Dataset { stats(o: string | number) {} }\nexport class Other { stats() {} }'),
+            ('jvm', 'public class Dataset { public fun stats(o: Long): Int = 0 }\npublic class Other { public fun stats(): Int = 1 }'),
+        ]:
+            with self.subTest(language=language):
+                def signatures(code):
+                    return api.binding_sources.signatures(language, [code], {'Dataset.stats'})
+                before = signatures(source)
+                self.assertTrue(before['Dataset.stats'])
+                self.assertFalse(signatures(source.replace('stats(', 'old(', 1)).get('Dataset.stats'))
+                self.assertNotEqual(before, signatures(source.replace('string | number', 'number').replace('Long', 'Int')))
+                with self.assertRaisesRegex(ValueError, 'sources'):
+                    signatures('')
+
     def test_operation_id_is_a_generated_client_contract(self):
         before, after = document(), document()
         before['paths']['/books']['post']['operationId'] = 'createBook'
@@ -1116,7 +1248,7 @@ pub use another::thing as Thing;
 // pub use hidden::Private;
 pub(crate) use foo::NotPublic;
 '''
-        self.assertEqual(api.rust_exports(source), {'query', 'Dataset', 'Report', 'Thing'})
+        self.assertEqual(set(api.rust_exports(source)), {'query', 'Dataset', 'Report', 'Thing'})
 
     def test_parity_macros_include_feature_gated_and_library_only_keys(self):
         source = '''
@@ -1177,8 +1309,8 @@ class InventoryIntegrity(unittest.TestCase):
         for surface, value in [('http', document()), ('cli', cli())]:
             (self.root / f'docs/{surface}.json').write_text(json.dumps(value))
         self.text = '''schema_version = 1
-enforced = ["http", "cli", "rust", "bindings", "cli-json-exit"]
-pending = ["mcp", "metrics", "deprecation", "release-install"]
+enforced = ["http", "cli", "rust-source", "binding-source", "cli-json-exit"]
+pending = ["mcp", "metrics", "deprecation", "release-install", "rust-semver", "published-pyi", "published-dts", "jvm-binary", "binding-build-info"]
 [baseline]
 id = "bootstrap-abcdef"
 kind = "bootstrap"
@@ -1191,7 +1323,10 @@ features = ["auth", "mcp"]
         for surface in ('http', 'cli'):
             digest = hashlib.sha256((self.root / f'docs/{surface}.json').read_bytes()).hexdigest()
             self.text += f'\n[{surface}]\npath = "docs/{surface}.json"\nsha256 = "{digest}"\n'
-        self.text += f'\n[core]\nsource = "{api.CORE_SOURCE}"\ncli_path = "docs/cli.json"\ncli_sha256 = "{digest}"\n'
+        capture = self.root / api.CORE_CLI
+        capture.parent.mkdir(parents=True)
+        capture.write_bytes((api.ROOT / api.CORE_CLI).read_bytes())
+        self.text += f'\n[core]\nsource = "{api.CORE_SOURCE}"\ncli_path = "{api.CORE_CLI}"\ncli_sha256 = "{api.CORE_SHA}"\n'
         self.path.write_text(self.text)
 
     def check(self):
@@ -1206,6 +1341,21 @@ features = ["auth", "mcp"]
             self.path.write_text(replacement)
             with self.assertRaisesRegex(api.InputError, 'v1'):
                 self.check()
+
+    def test_substituted_capture_and_matching_manifest_digest_are_refused(self):
+        import hashlib
+        payload = json.dumps(cli()).encode()
+        path = self.root / 'docs/substitute.json'
+        path.write_bytes(payload)
+        self.path.write_text(self.text.replace(api.CORE_CLI, 'docs/substitute.json').replace(
+            api.CORE_SHA, hashlib.sha256(payload).hexdigest()))
+        with self.assertRaisesRegex(api.InputError, 'v1'):
+            self.check()
+        path = self.root / api.CORE_CLI
+        path.write_bytes(payload)
+        self.path.write_text(self.text.replace(api.CORE_SHA, hashlib.sha256(payload).hexdigest()))
+        with self.assertRaisesRegex(api.InputError, 'v1'):
+            self.check()
 
     def test_inventory_missing_digest_or_file_fails(self):
         (self.root / 'docs/http.json').unlink()
@@ -1230,7 +1380,7 @@ features = ["auth", "mcp"]
             self.check()
 
     def test_path_traversal_and_unknown_schema_and_no_surface_fail(self):
-        for old, new in [('docs/http.json', '../http.json'), ('schema_version = 1', 'schema_version = 9'), ('["http", "cli", "rust", "bindings", "cli-json-exit"]', '[]')]:
+        for old, new in [('docs/http.json', '../http.json'), ('schema_version = 1', 'schema_version = 9'), ('["http", "cli", "rust-source", "binding-source", "cli-json-exit"]', '[]')]:
             with self.subTest(new=new):
                 self.path.write_text(self.text.replace(old, new))
                 with self.assertRaises(api.InputError):
@@ -1344,6 +1494,7 @@ class BootstrapTrust(unittest.TestCase):
         self.source = self.commit('approved source')
         self.tip = self.commit('current source')
         self.data = {'baseline': {'kind': 'bootstrap', 'source': self.source}, 'http': {'sha256': api.LEGACY_RENAME_SHA}}
+        self.data['core'] = api.CORE_CAPTURE.copy()
         self.patch = patch.object(api, 'BOOTSTRAP_SOURCE', self.source)
         self.patch.start()
         self.addCleanup(self.patch.stop)
@@ -1356,6 +1507,13 @@ class BootstrapTrust(unittest.TestCase):
         self.git('add', 'marker')
         self.git('-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', text)
         return self.git('rev-parse', 'HEAD')
+
+    def test_untrusted_initial_core_capture_is_rejected_before_comparing_inventories(self):
+        for field, value in [('cli_path', 'new.json'), ('cli_sha256', 'a' * 64)]:
+            changed = copy.deepcopy(self.data)
+            changed['core'][field] = value
+            with self.assertRaisesRegex(api.InputError, 'v1 core enrollment'):
+                api.check_base_inventory(changed, self.base, self.root)
 
     def test_initial_batch_base_can_precede_approved_source(self):
         api.check_base_inventory(self.data, self.base, self.root)

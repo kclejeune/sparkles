@@ -21,11 +21,14 @@ schema_version = 1
 #   DegradedIndex::index and the index argument of Snapshot::check_index_config
 #   now use sparkles::store::AuxiliaryIndex. Its as_str method preserves the
 #   existing lower-case names (CHANGELOG).
-enforced = ["http", "cli", "rust", "bindings", "cli-json-exit"]
-pending = ["mcp", "metrics", "deprecation", "release-install"]
+# Rust and binding checks cover source declarations. Item 60 also owns binding
+# build reports and the release comparisons that depend on items 58 and 59.
+enforced = ["http", "cli", "rust-source", "binding-source", "cli-json-exit"]
+pending = ["mcp", "metrics", "deprecation", "release-install", "rust-semver", "published-pyi", "published-dts", "jvm-binary", "binding-build-info"]
 
 # Compare the newer source as well. The original bootstrap exceptions do not
-# waive changes to this contract.
+# waive changes to this contract. The checker also pins cli-parsers.json.
+# The exception identity for this source is bootstrap-513dc1c37706.
 [core]
 source = "513dc1c377067b6dead335db34b4037f1c0ae22a"
 cli_path = "testsuite/api/bootstrap-513dc1c37706/cli-standard.json.gz"

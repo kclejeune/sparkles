@@ -4422,8 +4422,7 @@ for callers who can see the version.
 
 The API checks protect the current HTTP and CLI contracts alongside the
 earlier development baseline. They also check Rust facade exports, library
-operation mappings, binding names and Python signatures.
-
+operation mappings and mapped Python, Node and JVM signatures.
 
 DESCRIBE status can return `query:NAME` for a registered handler. Clients that
 match a closed set of modes must accept those names. The Rust `DescribeMode`

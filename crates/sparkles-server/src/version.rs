@@ -2,8 +2,12 @@
 use crate::cli_docs::write_stdout;
 use anyhow::Result;
 use sparkles::formats;
-use sparkles_http::{BUILD_COMMIT, BUILD_TARGET};
 use std::fmt::Write;
+
+pub(crate) const BUILD: sparkles_http::BuildInfo = sparkles_http::BuildInfo {
+    commit: env!("SPARKLES_BUILD_COMMIT"),
+    target: env!("SPARKLES_TARGET"),
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROFILE: &str = env!("SPARKLES_PROFILE");
@@ -21,8 +25,8 @@ pub(crate) fn print(verbose: bool, json: bool) -> Result<()> {
         if json {
             let report = serde_json::json!({
                 "version": VERSION,
-                "commit": BUILD_COMMIT,
-                "target": BUILD_TARGET,
+                "commit": BUILD.commit,
+                "target": BUILD.target,
                 "profile": PROFILE,
                 "features": FEATURES.split_terminator(',').collect::<Vec<_>>(),
                 "allocator": ALLOCATOR,
@@ -31,8 +35,8 @@ pub(crate) fn print(verbose: bool, json: bool) -> Result<()> {
             });
             return write_stdout(format!("{report}\n").as_bytes());
         }
-        writeln!(text, "commit: {BUILD_COMMIT}")?;
-        writeln!(text, "target: {BUILD_TARGET}")?;
+        writeln!(text, "commit: {}", BUILD.commit)?;
+        writeln!(text, "target: {}", BUILD.target)?;
         writeln!(text, "profile: {PROFILE}")?;
         writeln!(text, "features: {FEATURES}")?;
         writeln!(text, "allocator: {ALLOCATOR}")?;

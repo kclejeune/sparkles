@@ -125,7 +125,11 @@ pub fn redact_dataset_info(info: &mut J) {
 }
 
 /// `GET /$/server`; anonymous callers (with auth) do not get the version and limits.
-pub(super) async fn server_info(State(st): St, Extension(p): Extension<Principal>) -> Json<J> {
+pub(super) async fn server_info(
+    State(st): St,
+    Extension(p): Extension<Principal>,
+    Extension(build): Extension<crate::BuildInfo>,
+) -> Json<J> {
     let mut doc = json!({
         "startedAt": st.started_at,
         "uptimeSeconds": uptime_secs(&st),
@@ -156,8 +160,8 @@ pub(super) async fn server_info(State(st): St, Extension(p): Extension<Principal
     });
     if !p.is_anonymous() {
         doc["version"] = env!("CARGO_PKG_VERSION").into();
-        doc["commit"] = crate::BUILD_COMMIT.into();
-        doc["target"] = crate::BUILD_TARGET.into();
+        doc["commit"] = build.commit.into();
+        doc["target"] = build.target.into();
         doc["limits"] = st.limits.json(st.default_timeout);
         // the file versions this build writes and reads, so an operator can see which
         // databases it opens

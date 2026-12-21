@@ -1162,8 +1162,8 @@ async fn anonymous_callers_get_no_version_or_limits() {
     assert_eq!(names(&anon), ["public"]);
     let bob = get_as(&s.app, "/$/server", Some(&b("bob"))).await.json();
     assert_eq!(bob["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(bob["commit"], sparkles_http::BUILD_COMMIT);
-    assert_eq!(bob["target"], sparkles_http::BUILD_TARGET);
+    assert_eq!(bob["commit"], env!("SPARKLES_BUILD_COMMIT"));
+    assert_eq!(bob["target"], env!("SPARKLES_TARGET"));
     assert_eq!(bob["formats"], sparkles::formats::report());
     assert!(bob["limits"].is_object(), "{bob}");
 }
