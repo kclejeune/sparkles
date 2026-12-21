@@ -532,15 +532,20 @@ pub enum Slot<'a> {
 
 /// The same optional history allowance applies to staged loads and recovery,
 /// where a reference builder need not exist. No headroom means no detail.
-pub(crate) fn change_log_bytes() -> usize {
-    BuildPlan::new(&mut BuildOptions::default()).map_or(0, BuildPlan::change_tap_bytes)
+pub(crate) fn change_log_bytes_for(opts: &BuildOptions) -> usize {
+    BuildPlan::new(&mut opts.clone()).map_or(0, BuildPlan::change_tap_bytes)
 }
 
 /// Streaming compaction never allocates a bulk sort. Give its concurrent
 /// working sets the corresponding build-plan phase allowance, respecting any
 /// explicit [`BuildOptions::memory_budget`].
+pub(crate) fn merge_memory_bytes_checked(opts: &BuildOptions) -> Result<u64> {
+    BuildPlan::new(&mut opts.clone()).map(|plan| plan.share(1792) as u64)
+}
+
+#[cfg(test)]
 pub(crate) fn merge_memory_bytes_for(opts: &BuildOptions) -> u64 {
-    BuildPlan::new(&mut opts.clone()).map_or(0, |plan| plan.share(1792) as u64)
+    merge_memory_bytes_checked(opts).unwrap_or(0)
 }
 
 /// Bound the simultaneous row and key buffers of an incremental merge by

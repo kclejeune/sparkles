@@ -1149,9 +1149,11 @@ impl Store {
             .building(&dir);
             // The partial and streaming compaction plans own independent
             // budgets. In particular their base vocabulary remap can dwarf
-            // this stage's rows. When a process pool is bound, use its
-            // admitted builder before either merge can allocate scratch.
+            // this stage's rows. When a process pool or explicit build
+            // `memory_budget` is configured, use the admitted builder before
+            // either merge can allocate scratch.
             if self.bulk_pool().is_none()
+                && self.opts.build.memory_budget.is_none()
                 && let Some((meta, how)) =
                     self.build_merged(&view, &dir, stage.end_bnode, &interrupt)?
             {
@@ -1401,7 +1403,8 @@ impl Store {
         // In that case only the distinct new state supplies evidence.
         let mut extra_over_cap = false;
         let history_cap = self.bulk_change_cap();
-        let history_byte_limit = history_cap.map_or(0, |_| changelog::change_bytes());
+        let history_byte_limit =
+            history_cap.map_or(0, |_| changelog::change_bytes_for(&self.opts.build));
         if let Some(cap) = history_cap {
             built.change_bytes = history_byte_limit;
             let held = stage.rows.capacity().saturating_mul(size_of::<[Id; 4]>());

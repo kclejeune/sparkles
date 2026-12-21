@@ -442,7 +442,7 @@ pub(in crate::store) fn compact(
     snap: &Snapshot,
     dir: &Path,
     next_bnode: u64,
-    patterns: bool,
+    bopts: &crate::builder::BuildOptions,
     interrupt: &crate::builder::InterruptFn,
 ) -> Result<std::result::Result<(IndexMeta, u64, u64), String>> {
     let g = &snap.generation;
@@ -523,7 +523,7 @@ pub(in crate::store) fn compact(
         *out = ranges;
     }
     scratch.close()?;
-    let stats = update_stats(snap, &v, &incremental_pool()?)?;
+    let stats = update_stats(snap, &v, &incremental_pool_for(bopts)?)?;
     if stats.value.quads != quads || terms != v.len() {
         return Err(bad("partial build counts"));
     }
@@ -534,7 +534,7 @@ pub(in crate::store) fn compact(
         .then(|| Descriptor::read(&binary, &**interrupt))
         .transpose()?;
     d.stats = Descriptor::read(&dir.join("stats.json"), &**interrupt)?;
-    let patterns = if patterns {
+    let patterns = if bopts.patterns {
         crate::patterns::rewrite(snap, dir, &|| interrupt())?
     } else {
         crate::patterns::PatternInfo::skipped(crate::patterns::DISABLED_FOR_BUILD)

@@ -475,7 +475,9 @@ impl<'a> Service<'a> {
     /// Send the request, or open the in-process call or the cache entry.
     fn open(&mut self, ctx: &Arc<Ctx>, options: &CursorOptions) -> Result<()> {
         let id = check_service_endpoint(ctx, &self.endpoint)?;
-        let url = service_endpoint_url(ctx.term(id))?;
+        let term = ctx.term(id);
+        ctx.check()?;
+        let url = service_endpoint_url(term)?;
         if let Some(target) = ctx
             .local_endpoints
             .as_ref()
@@ -1663,6 +1665,69 @@ mod tests {
             EagerServiceOutput::Fast(..) => {
                 panic!("expected direct lease transfer for drained SILENT buffer")
             }
+        }
+    }
+
+    #[test]
+    fn shared_eager_service_preserves_decode_memory_refusal() {
+        let store = Store::in_memory(StoreOptions::default());
+        let long_iri = format!("http://example.invalid/{}", "a".repeat(8_192));
+        let ttl = format!("<http://example.invalid/s> <http://example.invalid/p> <{long_iri}> .\n");
+        store
+            .load(&[crate::io::Source::from_bytes(
+                ttl.into_bytes(),
+                oxrdfio::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let endpoint_id = snap.lookup_iri(&long_iri).unwrap();
+        assert!(
+            matches!(
+                endpoint_id.tag(),
+                crate::id::Tag::Vocab | crate::id::Tag::Delta
+            ),
+            "expected Vocab or Delta id, got {:?}",
+            endpoint_id.tag()
+        );
+
+        for (silent, eager) in [(false, true), (false, false), (true, true)] {
+            let node = Node::leaf(
+                Kind::Service {
+                    endpoint: PathEnd::Const(endpoint_id),
+                    query: "SELECT ?s { ?s ?p ?o }".into(),
+                    silent,
+                    cache: CacheMode::Default,
+                    key: None,
+                    bound: None,
+                },
+                Vec::new(),
+                1.0,
+                "service".into(),
+            );
+            let mut raw = Ctx::new(snap.clone());
+            raw.allow_service = true;
+            raw.mem_limit = 1 << 20;
+            raw.enable_cursor_accounting().unwrap();
+            let ctx = Arc::new(raw);
+            ctx.attach_owner();
+            // Do NOT warm `ctx.term(endpoint_id)`: leave only 1 KiB of headroom so
+            // cold endpoint decoding trips the query memory budget.
+            let _hold =
+                OwnedCharge::new(&ctx, ctx.memory_remaining().saturating_sub(1_024)).unwrap();
+            let err = if eager {
+                Service::collect_eager(&ctx, &ctx, &node).err()
+            } else {
+                let mut svc = Service::new(&ctx, &node, FallbackPolicy::RejectMaterialization);
+                svc.next(&ctx, &CursorOptions::default(), 16).err()
+            };
+            assert!(
+                matches!(
+                    err,
+                    Some(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory
+                ),
+                "cold endpoint decode refusal (silent={silent}, eager={eager}) must surface BudgetExceeded(Memory), got {err:?}"
+            );
         }
     }
 }

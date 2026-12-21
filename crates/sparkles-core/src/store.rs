@@ -11035,7 +11035,8 @@ impl Store {
         // the change log's limit, so the log need not compare the two states.
         let history_cap = dry.is_none().then(|| self.bulk_change_cap()).flatten();
         let change_cap = history_cap.filter(|_| !prior.is_empty());
-        let history_byte_limit = history_cap.map_or(0, |_| changelog::change_bytes());
+        let history_byte_limit =
+            history_cap.map_or(0, |_| changelog::change_bytes_for(&self.opts.build));
         let mut change_bytes = history_byte_limit;
         let has_extra_runs = !extra_runs.is_empty();
         let runs_min_len: u64 = extra_runs.iter().fold(0u64, |acc, r| {

@@ -4259,7 +4259,7 @@ impl Store {
         let o = crate::history::HistoryOptions::default();
         let (sa, _) = self.snapshot_at(&crate::history::At::Commit(a), &o).ok()?;
         let (sb, _) = self.snapshot_at(&crate::history::At::Commit(b), &o).ok()?;
-        state_change_keys(&sa, &sb, max, change_bytes())
+        state_change_keys(&sa, &sb, max, change_bytes_for(&self.opts.build))
     }
 
     /// The most quads a bulk build is to collect for the change log (`None` when the log
@@ -4399,12 +4399,12 @@ pub(super) fn with_change_bytes<T>(bytes: usize, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-pub(super) fn change_bytes() -> usize {
+pub(super) fn change_bytes_for(opts: &crate::builder::BuildOptions) -> usize {
     #[cfg(test)]
     if let Some(bytes) = TEST_CHANGE_BYTES.get() {
         return bytes;
     }
-    crate::builder::change_log_bytes()
+    crate::builder::change_log_bytes_for(opts)
 }
 
 // The pending vector and the writer's reordered vector can overlap.

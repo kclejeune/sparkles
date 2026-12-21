@@ -2060,8 +2060,12 @@ impl Store {
                 "conversion to Format 6 requires a full build".into()
             }
             PartialMode::Off => "partial compaction is off".to_string(),
-            // The streaming full path admits its allocations under both caps.
-            _ if o.max_memory_bytes.is_some() || self.private_memory.is_some() => {
+            // The partial path owns independent working sets; require a full
+            // build under any explicit or binding memory cap.
+            _ if o.max_memory_bytes.is_some()
+                || self.private_memory.is_some()
+                || build.memory_budget.is_some() =>
+            {
                 "a memory limit requires an admitted full build".into()
             }
             _ if build.vocab_codec != Some(codec) => format!(
@@ -2078,8 +2082,7 @@ impl Store {
             }
             _ if o.format6 => {
                 let interrupt = self.compaction_interrupt(o, dir);
-                match partial::compact_six(self, snap, dir, next_bnode, build.patterns, &interrupt)?
-                {
+                match partial::compact_six(self, snap, dir, next_bnode, &build, &interrupt)? {
                     Ok((meta, rewritten, copied)) => {
                         interrupt()?;
                         return Ok((meta, How::Partial { rewritten, copied }));
@@ -2110,7 +2113,7 @@ impl Store {
                         dir,
                         next_bnode,
                         self.prefixes(),
-                        build.patterns,
+                        &build,
                         &interrupt,
                     )?;
                     interrupt()?;
@@ -2276,7 +2279,13 @@ impl Store {
         let force_reference_full = o.force_reference_full;
         #[cfg(not(any(test, feature = "failpoints")))]
         let force_reference_full = false;
-        if !force_reference_full && !o.format6 {
+        // When an explicit `BuildOptions::memory_budget` is set without a compaction-level
+        // binding cap (`max_memory_bytes` / `private_memory`), route through `Builder` so the
+        // explicit budget is enforced end-to-end across every build phase.
+        let bypass_streaming_for_budget = bopts.memory_budget.is_some()
+            && o.max_memory_bytes.is_none()
+            && self.private_memory.is_none();
+        if !force_reference_full && !o.format6 && !bypass_streaming_for_budget {
             match streaming_full::try_build(
                 self,
                 snap,
@@ -2318,6 +2327,9 @@ impl Store {
         interrupt: &crate::builder::InterruptFn,
     ) -> Result<Option<(IndexMeta, &'static str)>> {
         let bopts = self.build_options(&snap.generation);
+        if bopts.memory_budget.is_some() {
+            return Ok(None);
+        }
         let mode = self.compaction.settings.lock().partial.unwrap_or_default();
         let codec = snap.generation.vocab_codec();
         let patterns_ok = !(bopts.patterns
@@ -2337,7 +2349,7 @@ impl Store {
                 dir,
                 next_bnode,
                 self.prefixes(),
-                bopts.patterns,
+                &bopts,
                 interrupt,
             )?;
             interrupt()?;
@@ -3144,7 +3156,7 @@ mod streaming_full {
     /// Separates the non-binding merge ceiling (which may fall
     /// back to `Builder`) from binding limits (`store.opts.max_memory_bytes` and
     /// `store.private_memory`, whose refusals return `Error::BudgetExceeded`).
-    struct StreamingMemory {
+    pub(super) struct StreamingMemory {
         heuristic_limit: u64,
         binding_limit: Option<u64>,
         used: u64,
@@ -3152,7 +3164,7 @@ mod streaming_full {
     }
 
     impl StreamingMemory {
-        fn new(
+        pub(super) fn new(
             heuristic_limit: u64,
             binding_limit: Option<u64>,
             private_memory: Option<&Mutex<sparkles_budget::LiveCredit>>,
@@ -3244,9 +3256,10 @@ mod streaming_full {
             }
         }
 
-        /// Charge `bytes` against binding memory limits only (`CompactOptions::max_memory_bytes`
-        /// and `private_memory`), returning `Ok(false)` when no binding limit is active.
-        fn try_admit_binding_only(&mut self, bytes: u64) -> Result<bool> {
+        /// Charge `bytes` against binding memory limits only (`CompactOptions::max_memory_bytes`,
+        /// explicit `BuildOptions::memory_budget`, and `private_memory`), returning `Ok(false)`
+        /// when no binding limit is active.
+        pub(super) fn try_admit_binding_only(&mut self, bytes: u64) -> Result<bool> {
             if bytes == 0 || !self.has_binding() {
                 return Ok(false);
             }
@@ -3919,10 +3932,18 @@ mod streaming_full {
             return Ok(Outcome::Fallback("base vocabulary exceeds 60-bit payload"));
         }
 
-        let heuristic_limit = crate::builder::merge_memory_bytes_for(bopts);
+        let heuristic_limit = if bopts.memory_budget.is_some() {
+            crate::builder::merge_memory_bytes_checked(bopts)?
+        } else {
+            crate::builder::merge_memory_bytes_checked(bopts).unwrap_or(0)
+        };
+        let binding_limit = match (o.max_memory_bytes, bopts.memory_budget) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let mem = Mutex::new(StreamingMemory::new(
             heuristic_limit,
-            o.max_memory_bytes,
+            binding_limit,
             store.private_memory.as_ref(),
         )?);
         if g.perm(Perm::Spo).blocks.is_empty() && !mem.lock().has_binding() {
@@ -5110,6 +5131,7 @@ mod streaming_full {
                 node_sets_threads,
                 node_sets_seen,
                 &stats.predicates,
+                bopts,
                 &|| interrupt(),
             )?;
             // Account for the exact physical capacities of returned vectors (including `keep_top`'s
@@ -6307,5 +6329,215 @@ mod tests {
             "{}",
             check.to_text()
         );
+    }
+
+    #[test]
+    fn explicit_memory_budget_skips_partial_and_streaming_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let opts = StoreOptions {
+            bulk_threshold: 0,
+            build: crate::builder::BuildOptions::default().with_memory_budget(128 << 20),
+            ..Default::default()
+        };
+        let store = Store::open(&root, opts).unwrap();
+        let mut nt = String::new();
+        for i in 0..40 {
+            nt.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
+        }
+        store
+            .load(&[crate::io::Source::from_bytes(
+                nt.into_bytes(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        // Deleting an existing triple adds no new terms, so partial rewrite would
+        // normally qualify under `PartialMode::Always`.
+        crate::sparql::update::update(
+            &store,
+            "DELETE DATA { <urn:s0> <urn:p> \"v0\" }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+
+        let snap = store.snapshot();
+        let merge_dir = dir.path().join("merge-out");
+        let interrupt: crate::builder::InterruptFn = Arc::new(|| Ok(()));
+        assert!(
+            store
+                .build_merged(&snap, &merge_dir, 0, &interrupt)
+                .unwrap()
+                .is_none(),
+            "build_merged must decline partial/streaming merges when memory_budget is explicitly set"
+        );
+
+        let msgs: Arc<Mutex<Vec<String>>> = Default::default();
+        let report = store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Always),
+                progress: Some(Arc::new({
+                    let msgs = msgs.clone();
+                    move |m: &str| msgs.lock().push(m.to_string())
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        let collected = msgs.lock().clone();
+        assert_eq!(report.mode, "full");
+        assert!(
+            report
+                .full_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("memory limit")),
+            "expected memory-limit reason for skipping partial compaction, got {:?}",
+            report.full_reason
+        );
+        assert!(
+            !collected
+                .iter()
+                .any(|m| m == streaming_full::STREAMING_FULL_COMPLETE),
+            "explicit build memory_budget must route through Builder instead of streaming_full, saw {collected:?}"
+        );
+        assert_eq!(report.quads, 39);
+        let check = crate::check::check(&root, &Default::default()).unwrap();
+        assert_eq!(
+            check.status,
+            crate::check::Status::Ok,
+            "{}",
+            check.to_text()
+        );
+    }
+
+    #[test]
+    fn explicit_memory_budget_is_binding_in_streaming_full_and_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let store = Store::open(
+            &root,
+            StoreOptions {
+                bulk_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut nt = String::new();
+        for i in 0..40 {
+            nt.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
+        }
+        store
+            .load(&[crate::io::Source::from_bytes(
+                nt.into_bytes(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:new> <urn:p> \"delta\" }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+
+        // When streaming_full runs with an explicit `bopts.memory_budget` (e.g., alongside
+        // a generous `CompactOptions::max_memory_bytes`), `bopts.memory_budget` must act as
+        // a binding limit rather than falling back or bypassing finalization checks.
+        let snap = store.snapshot();
+        let out_dir = dir.path().join("streaming-bound");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let peer_stop = AtomicBool::new(false);
+        let interrupt: crate::builder::InterruptFn = Arc::new(|| Ok(()));
+        let tight_bopts = crate::builder::BuildOptions::default().with_memory_budget(1024);
+        let err = match streaming_full::try_build(
+            &store,
+            &snap,
+            &out_dir,
+            0,
+            &CompactOptions {
+                partial: Some(PartialMode::Off),
+                max_memory_bytes: Some(1 << 30),
+                ..Default::default()
+            },
+            &tight_bopts,
+            &peer_stop,
+            &interrupt,
+            None,
+        ) {
+            Err(err) => err,
+            Ok(streaming_full::Outcome::Built(_)) => {
+                panic!("streaming_full must not succeed under a 1024-byte explicit memory_budget")
+            }
+            Ok(streaming_full::Outcome::Fallback(reason)) => {
+                panic!("streaming_full must fail with BudgetExceeded, not fallback ({reason})")
+            }
+        };
+        assert!(
+            matches!(
+                err,
+                Error::BudgetExceeded(b)
+                    if b.kind == crate::BudgetKind::Memory && b.limit == 1024
+            ),
+            "streaming_full must enforce explicit bopts.memory_budget as a binding limit, got {err}"
+        );
+
+        // `StreamingMemory::try_admit_binding_only` must strictly enforce an explicit
+        // `bopts.memory_budget` during finalization rather than treating it as heuristic-only.
+        let mut mem =
+            streaming_full::StreamingMemory::new(112 << 20, Some(128 << 20), None).unwrap();
+        assert!(mem.try_admit_binding_only(64 << 20).unwrap());
+        assert!(matches!(
+            mem.try_admit_binding_only(65 << 20),
+            Err(Error::BudgetExceeded(b))
+                if b.kind == crate::BudgetKind::Memory && b.limit == (128 << 20)
+        ));
+
+        // `correlations::node_sets_with_links` must derive its budget from `bopts` instead
+        // of host defaults.
+        let gen_dir = snap.generation.dir.as_deref().unwrap();
+        let err = crate::builder::correlations::node_sets_with_links(
+            gen_dir,
+            None,
+            1,
+            crate::builder::correlations::MAX_NODE_SETS_SEEN,
+            &[],
+            &tight_bopts,
+            &|| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::Memory),
+            "node_sets_with_links must enforce explicit BuildOptions::memory_budget, got {err}"
+        );
+
+        // `stats_collector::incremental_pool_for` must scale its grant from `bopts` instead
+        // of host defaults.
+        let small_pool = crate::builder::stats_collector::incremental_pool_for(
+            &crate::builder::BuildOptions::default().with_memory_budget(128 << 20),
+        )
+        .unwrap();
+        let large_pool = crate::builder::stats_collector::incremental_pool_for(
+            &crate::builder::BuildOptions::default().with_memory_budget(4 << 30),
+        )
+        .unwrap();
+        let Err(sparkles_budget::ParentRefused::Limit {
+            limit: small_limit, ..
+        }) = small_pool.reserve(u64::MAX)
+        else {
+            panic!("expected finite grant for 128 MiB incremental pool");
+        };
+        let Err(sparkles_budget::ParentRefused::Limit {
+            limit: large_limit, ..
+        }) = large_pool.reserve(u64::MAX)
+        else {
+            panic!("expected finite grant for 4 GiB incremental pool");
+        };
+        assert!(
+            small_limit < large_limit && small_limit <= (64 << 20),
+            "incremental_pool_for must scale with memory_budget (small={small_limit}, large={large_limit})"
+        );
+        assert!(matches!(
+            crate::builder::stats_collector::incremental_pool_for(&tight_bopts),
+            Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory
+        ));
     }
 }

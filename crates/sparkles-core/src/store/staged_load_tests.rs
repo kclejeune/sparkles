@@ -1739,4 +1739,37 @@ fn explicit_build_memory_budget_caps_staged_load_and_merge_allowances() {
         stage_row_limit(&snap, &tight) < stage_row_limit(&snap, &large),
         "stage_row_limit must reflect explicit build memory_budget"
     );
+    assert!(
+        crate::builder::change_log_bytes_for(&tight) < crate::builder::change_log_bytes_for(&large),
+        "change_log_bytes_for must reflect explicit build memory_budget"
+    );
+}
+
+#[test]
+fn explicit_build_memory_budget_staged_load_uses_reference_builder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options();
+    opts.build = opts.build.with_memory_budget(128 << 20);
+    let store = Store::open(dir.path(), opts).unwrap();
+    let mut base = String::new();
+    for i in 0..400 {
+        base.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
+    }
+    store.load(&[source(&base)]).unwrap();
+    // Force PartialMode::Always to prove explicit memory_budget still bypasses
+    // partial and streaming merges in favor of the admitted reference Builder.
+    store.compaction.settings.lock().partial = Some(PartialMode::Always);
+    let mut delta = String::new();
+    for i in 0..20 {
+        delta.push_str(&format!("<urn:s{i}> <urn:p> \"v{}\" .\n", i + 1));
+    }
+    last_staged();
+    store.load(&[source(&delta)]).unwrap();
+    let (kinds, _, _) = last_staged().expect("expected staged load on nonempty store");
+    assert_eq!(
+        kinds,
+        ["reference"],
+        "explicit build memory_budget must route staged merge through Builder"
+    );
+    assert_eq!(store.snapshot().len(), 420);
 }
