@@ -224,7 +224,14 @@ WORKFLOWS = [
     (wf, group, load_workflow_push_paths(wf))
     for wf, group in WORKFLOW_GROUPS
 ]
-WORKFLOW_UNMAPPED = {"ci.yml", "server-artifacts.yml", "nix.yml", "codeql.yml"}
+WORKFLOW_UNMAPPED = {
+    "ci.yml",
+    "server-artifacts.yml",
+    "release.yml",
+    "release-smoke.yml",
+    "nix.yml",
+    "codeql.yml",
+}
 
 
 def workflow_glob(pattern):
