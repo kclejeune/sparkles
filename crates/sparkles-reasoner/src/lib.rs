@@ -22,6 +22,7 @@ mod budget;
 mod builtins;
 pub mod chasebench;
 mod closure;
+#[cfg(any(test, feature = "bench-internals"))]
 #[doc(hidden)]
 pub use closure::set_batch as set_closure_batch;
 pub mod contract;
@@ -42,7 +43,9 @@ pub mod inputs;
 mod ir;
 mod layer;
 mod lookups;
-pub use layer::{Equality, Storage};
+#[doc(hidden)]
+pub use layer::Equality;
+pub use layer::Storage;
 mod maintain;
 pub mod parser;
 mod pool;
@@ -67,8 +70,8 @@ pub use inputs::{
     Fetched, GraphRef, Import, ImportMode, Inputs, LocationMapping, Resolved, fetch_imports,
 };
 pub use maintain::{
-    Cache, DEFAULT_CACHE_TRIPLES, FactDerivation, FactWitnesses, literal_typings,
-    literal_typings_controlled, literal_typings_controlled_guarded,
+    Cache, DEFAULT_CACHE_BYTES, DEFAULT_CACHE_TRIPLES, FactDerivation, FactWitnesses,
+    literal_typings, literal_typings_controlled, literal_typings_controlled_guarded,
 };
 pub use parser::{
     BuiltinCall, Clause, Direction, Node, RelationAtom, Rule, RuleParseError, TriplePattern,
@@ -123,6 +126,8 @@ pub enum Profile {
     Rdfs,
     RdfsSimple,
     OwlRl,
+    /// OWL 2 RL subset with reflexive `owl:sameAs` for every RDF resource.
+    OwlRlReflexive,
     /// OWL 2 QL query rewriting (spec F17 §7): queries are rewritten against the OWL 2 QL
     /// axioms of the input graphs, and a pattern the rewriting does not cover is derived
     /// with the rules of [`Profile::OwlRl`]. Only query-time reasoning takes it; a
@@ -135,22 +140,24 @@ pub enum Profile {
     ShaclAf(shacl_af::ShaclAf),
 }
 
-const EQ_REF: &str = "
+const OWL_RL_REFLEXIVE_RULES: &str = concat!(
+    include_str!("../rules/owl-rl.rules"),
+    "
 [eq-ref-s: (?s ?p ?o) -> (?s owl:sameAs ?s)]
 [eq-ref-p: (?s ?p ?o) -> (?p owl:sameAs ?p)]
 [eq-ref-o: (?s ?p ?o), notLiteral(?o) -> (?o owl:sameAs ?o)]
-";
+"
+);
 
 impl Profile {
     /// The RL rules with reflexive equality for every RDF resource.
     /// The ordinary profile retains the historical sparse diagonal.
     pub fn owl_rl_reflexive() -> Self {
-        Self::Rules(format!("{OWL_RL_RULES}{EQ_REF}"))
+        Self::OwlRlReflexive
     }
 
     fn representative_rules(&self) -> bool {
-        matches!(self, Self::OwlRl)
-            || matches!(self,Self::Rules(text) if text.strip_prefix(OWL_RL_RULES)==Some(EQ_REF))
+        matches!(self, Self::OwlRl | Self::OwlRlReflexive)
     }
 
     pub fn name(&self) -> &str {
@@ -158,6 +165,7 @@ impl Profile {
             Profile::Rdfs => "rdfs",
             Profile::RdfsSimple => "rdfs-simple",
             Profile::OwlRl => "owl-rl",
+            Profile::OwlRlReflexive => "owl-rl-reflexive",
             Profile::OwlQl => "owl-ql",
             Profile::Rules(_) => "rules",
             Profile::ShaclAf(_) => "shacl-af",
@@ -170,6 +178,7 @@ impl Profile {
             Profile::Rdfs => RDFS_RULES,
             Profile::RdfsSimple => RDFS_SIMPLE_RULES,
             Profile::OwlRl | Profile::OwlQl => OWL_RL_RULES,
+            Profile::OwlRlReflexive => OWL_RL_REFLEXIVE_RULES,
             Profile::Rules(t) => t,
             Profile::ShaclAf(_) => "",
         }
@@ -324,6 +333,7 @@ pub struct ReasonOptions {
     /// when [`closure_operators`](Self::closure_operators) is `true` and no custom rules,
     /// extras, demand, or witnesses are active). `false` falls back to explicit Wave C
     /// equivalence closure, for differential tests and measurements.
+    #[cfg(any(test, feature = "bench-internals"))]
     #[doc(hidden)]
     pub compact_sym_trans: bool,
     /// Order the bodies of rules with three or more atoms from sampled bindings where
@@ -331,6 +341,7 @@ pub struct ReasonOptions {
     /// (spec F23, roadmap item 939). `true` by default. `false` keeps the greedy
     /// planner's order of every body, for differential tests and measurements. A run
     /// derives the same facts either way.
+    #[cfg(any(test, feature = "bench-internals"))]
     #[doc(hidden)]
     pub sampled_planning: bool,
     /// Evaluate stratifiable Jena `noValue` against complete lower strata.
@@ -399,7 +410,9 @@ impl Default for ReasonOptions {
             pool: None,
             closure_operators: true,
             same_as_compression: true,
+            #[cfg(any(test, feature = "bench-internals"))]
             compact_sym_trans: true,
+            #[cfg(any(test, feature = "bench-internals"))]
             sampled_planning: true,
             stratified_negation: false,
             witnesses: None,
@@ -409,6 +422,32 @@ impl Default for ReasonOptions {
             promotion_ceiling: None,
             chase_mode: ChaseMode::Restricted,
             require_weakly_acyclic: true,
+        }
+    }
+}
+
+impl ReasonOptions {
+    #[inline]
+    fn compact_sym_trans_enabled(&self) -> bool {
+        #[cfg(any(test, feature = "bench-internals"))]
+        {
+            self.compact_sym_trans
+        }
+        #[cfg(not(any(test, feature = "bench-internals")))]
+        {
+            true
+        }
+    }
+
+    #[inline]
+    fn sampled_planning_enabled(&self) -> bool {
+        #[cfg(any(test, feature = "bench-internals"))]
+        {
+            self.sampled_planning
+        }
+        #[cfg(not(any(test, feature = "bench-internals")))]
+        {
+            true
         }
     }
 }
@@ -428,8 +467,8 @@ impl fmt::Debug for ReasonOptions {
             .field("pool", &self.pool.as_ref().map(|p| p.threads()))
             .field("closure_operators", &self.closure_operators)
             .field("same_as_compression", &self.same_as_compression)
-            .field("compact_sym_trans", &self.compact_sym_trans)
-            .field("sampled_planning", &self.sampled_planning)
+            .field("compact_sym_trans", &self.compact_sym_trans_enabled())
+            .field("sampled_planning", &self.sampled_planning_enabled())
             .field("stratified_negation", &self.stratified_negation)
             .field("witnesses", &self.witnesses)
             .field("inspect", &self.inspect.as_ref().map(|_| "…"))
@@ -617,6 +656,7 @@ pub use pool::ReasoningPool;
 /// Test hook: the threads of the own pools of reasoning runs that are working now. It
 /// drops before a run gives its workers back, so it never exceeds the capacity of the
 /// reasoning pool the runs are admitted to.
+#[cfg(any(test, feature = "bench-internals"))]
 #[doc(hidden)]
 pub fn run_pool_threads() -> usize {
     pool::run_pool_threads()
@@ -727,7 +767,7 @@ fn derive_here(
             budget: budget.clone(),
             closures: false,
             magic: None,
-            sampled_planning: opts.sampled_planning,
+            sampled_planning: opts.sampled_planning_enabled(),
             relations: crate::engine::RelationRows::Bounded,
             chase_mode: opts.chase_mode,
         };
@@ -762,7 +802,7 @@ fn derive_here(
         layer::omit_replacement(&mut compiled)?;
     }
     let keep_records = keep_records && compiled.blocker(&terms).is_none();
-    let relations = matches!(compiled, RunRules::Program { .. });
+    let relations = compiled.has_relations();
     if relations {
         g.set_relations();
     }
@@ -778,7 +818,7 @@ fn derive_here(
         budget: budget.clone(),
         closures: opts.closure_operators && opts.analysis.is_none(),
         magic: None,
-        sampled_planning: opts.sampled_planning,
+        sampled_planning: opts.sampled_planning_enabled(),
         relations: crate::engine::RelationRows::Bounded,
         chase_mode: opts.chase_mode,
     };
@@ -787,7 +827,7 @@ fn derive_here(
         && extras.is_empty()
         && limits.closures
         && opts.storage == Storage::Graph
-        && opts.compact_sym_trans
+        && opts.compact_sym_trans_enabled()
         && opts.analysis.is_none()
         && opts.witnesses.is_none();
     let mut disabled_compact_preds: FxHashSet<u64> = FxHashSet::default();
@@ -883,10 +923,7 @@ fn derive_here(
     drop(compact_restart_held);
     budget.check_peak()?;
     let rules = compiled.len();
-    let relation_part = match compiled {
-        RunRules::Program { part, .. } => part,
-        RunRules::Jena(_) => None,
-    };
+    let relation_part = compiled.into_part();
     Ok(Derivation {
         graph: g,
         terms,
@@ -2573,28 +2610,24 @@ pub(crate) fn profile_rules(profile: &Profile, extras: &Extras) -> anyhow::Resul
     Ok(rules)
 }
 
-/// The rules that an incremental run or a witness pass evaluates: Jena rules as
-/// [`engine::compile`] gives them, or the lowered rules of a rule program (item 839) of
-/// every stratum, with its relation part, which an update rebuilds when the closure
-/// lacks its relation facts.
-enum RunRules {
-    Jena(engine::CompiledRules),
-    Program {
-        rules: Vec<engine::CRule>,
-        part: Option<Box<ir::Program>>,
-        /// Exclusive ends in the flattened rules for stratified negation.
-        ends: Vec<usize>,
-        _held: Box<(Held, ir::lower::Lowered, engine::frontend::ProgramInfo)>,
-    },
+/// The compiled rules that a materialization, incremental update, or witness pass evaluates,
+/// unifying plain Jena rules and lowered IR rule programs (item 839) behind one representation.
+pub(crate) struct RunRules {
+    rules: Vec<engine::CRule>,
+    /// Whether the compiled program uses n-ary relations and needs relation storage on `Graph`.
+    uses_relations: bool,
+    /// The relation part of a rule program, rebuilt when a persisted closure lacks relation facts.
+    part: Option<Box<ir::Program>>,
+    /// Exclusive ends in the flattened rules for stratified negation (empty for single-stratum).
+    ends: Vec<usize>,
+    _held: Held,
+    _program: Option<Box<(ir::lower::Lowered, engine::frontend::ProgramInfo)>>,
 }
 
 impl std::ops::Deref for RunRules {
     type Target = [engine::CRule];
     fn deref(&self) -> &[engine::CRule] {
-        match self {
-            RunRules::Jena(c) => c,
-            RunRules::Program { rules, .. } => rules,
-        }
+        &self.rules
     }
 }
 
@@ -2629,7 +2662,15 @@ impl RunRules {
     ) -> anyhow::Result<RunRules> {
         let stratify = stratify_jena(rules, stratified);
         if !stratify && !parser::uses_program(rules) {
-            return Ok(RunRules::Jena(engine::compile(rules, terms, warnings)?));
+            let (compiled, held) = engine::compile(rules, terms, warnings)?.into_parts();
+            return Ok(RunRules {
+                rules: compiled,
+                uses_relations: false,
+                part: None,
+                ends: Vec::new(),
+                _held: held,
+                _program: None,
+            });
         }
         let budget = terms.budget();
         let mut info = engine::frontend::compile(rules, terms, warnings, false)?;
@@ -2658,27 +2699,40 @@ impl RunRules {
             })?;
         let (flat, _infos) =
             explain::flat_rules(&info.program, &mut lowered, &mut held, &info.lines)?;
-        Ok(RunRules::Program {
+        Ok(RunRules {
             rules: flat,
+            uses_relations: true,
             part: part.map(Box::new),
             ends,
-            _held: Box::new((held, lowered, info)),
+            _held: held,
+            _program: Some(Box::new((lowered, info))),
         })
+    }
+
+    fn has_relations(&self) -> bool {
+        self.uses_relations
     }
 
     /// The relation part of a rule program.
     fn part(&self) -> Option<&ir::Program> {
-        match self {
-            RunRules::Jena(_) => None,
-            RunRules::Program { part, .. } => part.as_deref(),
-        }
+        self.part.as_deref()
+    }
+
+    fn into_part(self) -> Option<Box<ir::Program>> {
+        self.part
+    }
+
+    fn strata_ends(&self) -> Option<&[usize]> {
+        (!self.ends.is_empty()).then_some(self.ends.as_slice())
+    }
+
+    pub(crate) fn rules_mut(&mut self) -> &mut Vec<engine::CRule> {
+        &mut self.rules
     }
 
     /// Why the closure of these rules is not maintained incrementally, if it is not.
     fn blocker(&self, terms: &Terms) -> Option<String> {
-        if let RunRules::Program { ends, .. } = self
-            && !ends.is_empty()
-        {
+        if !self.ends.is_empty() {
             return self
                 .iter()
                 .find_map(|r| engine::maintenance_blocker(r, terms, true));
@@ -5889,7 +5943,7 @@ fn update_closure(
     if independent.is_some() {
         layer::omit_replacement(&mut compiled)?;
     }
-    let stratified = matches!(&compiled, RunRules::Program { ends, .. } if !ends.is_empty());
+    let stratified = compiled.strata_ends().is_some();
     if stratified && extras.geo_default_geometry {
         return Err(Fallback(contract::FallbackReason::RuleBlocker {
             detail: "stratified negation with synthetic default geometries".into(),
@@ -5907,7 +5961,7 @@ fn update_closure(
         budget: budget.clone(),
         closures: !stratified,
         magic: None,
-        sampled_planning: opts.sampled_planning,
+        sampled_planning: opts.sampled_planning_enabled(),
         relations: crate::engine::RelationRows::Bounded,
         chase_mode: opts.chase_mode,
     };
@@ -5925,9 +5979,7 @@ fn update_closure(
     laps.lap("compile");
     progress(opts, 0.1, "updating the closure");
     let (up, threads) = exec.install(|| {
-        if let RunRules::Program { ends, .. } = &compiled
-            && !ends.is_empty()
-        {
+        if let Some(ends) = compiled.strata_ends() {
             // A negated premise can invalidate witnesses without removing any
             // positive premise. Rebuild requested antichains after saturation.
             prior = None;
@@ -6574,6 +6626,7 @@ pub fn clear_prepared<T>(store: &Store, prepare: impl FnOnce() -> T) -> anyhow::
 /// the triples `removed` were removed from it: the facts with a derivation that uses one
 /// of them, transitively. Backward/forward deletes only those without another proof. For
 /// measurements.
+#[cfg(any(test, feature = "bench-internals"))]
 #[doc(hidden)]
 pub fn dred_overdeletion(
     snap: Arc<Snapshot>,
@@ -6861,14 +6914,16 @@ pub(crate) fn infer_set_with_exec(
 
 /// The rule plans of this process that took an order from sampled bindings
 /// ([`ReasonOptions::sampled_planning`]) so far. For tests.
+#[cfg(any(test, feature = "bench-internals"))]
 #[doc(hidden)]
 pub fn bench_sampled_plans() -> u64 {
     engine::sampled::changed_plans()
 }
 
 /// Sample and search every rule body of three atoms or more in the runs of this process
-/// ([`ReasonOptions::sampled_planning`]), whatever its plan costs. Tests on small inputs
+/// (`ReasonOptions::sampled_planning`), whatever its plan costs. Tests on small inputs
 /// set it, since small plans keep the greedy planner's order without a sample.
+#[cfg(any(test, feature = "bench-internals"))]
 #[doc(hidden)]
 pub fn bench_sampled_search_all(on: bool) {
     engine::sampled::search_all(on);
@@ -7028,6 +7083,7 @@ pub fn infer_compressed_request_with(
 /// not depend on their order or ids, and one that depends on their order but not their
 /// ids. `derived` is called when the rules are done, before the digests are worked out.
 /// For benchmarks.
+#[cfg(any(test, feature = "bench-internals"))]
 #[doc(hidden)]
 pub fn bench_derive(
     snap: Arc<Snapshot>,
@@ -10694,6 +10750,73 @@ mod default_geometry_changes_tests {
         assert!(
             cached.is_none(),
             "optional caching must decline when derived count exceeds u32 row space"
+        );
+    }
+
+    #[test]
+    fn owl_rl_reflexive_profile_round_trips_and_uses_enum_variant() {
+        let p = Profile::owl_rl_reflexive();
+        assert_eq!(p, Profile::OwlRlReflexive);
+        assert_eq!(p.name(), "owl-rl-reflexive");
+        assert_eq!(
+            "owl-rl-reflexive".parse::<Profile>().unwrap(),
+            Profile::OwlRlReflexive
+        );
+        assert!(p.representative_rules());
+        assert!(p.text().starts_with(OWL_RL_RULES));
+        assert!(p.text().contains("eq-ref-s"));
+        assert!(p.rules().is_ok());
+    }
+
+    #[test]
+    fn maintain_cache_enforces_byte_ceiling() {
+        let store = Store::in_memory(StoreOptions::default());
+        {
+            let mut txn = store.write();
+            let a = intern(&mut txn, "urn:a");
+            let b = intern(&mut txn, "urn:b");
+            let x = intern(&mut txn, "urn:x");
+            let sub = intern(&mut txn, "http://www.w3.org/2000/01/rdf-schema#subClassOf");
+            let rdf_type = intern(&mut txn, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+            txn.insert([a, sub, b, Id::DEFAULT_GRAPH]).unwrap();
+            txn.insert([x, rdf_type, a, Id::DEFAULT_GRAPH]).unwrap();
+            txn.commit().unwrap();
+        }
+        let tiny = Cache::default().with_max_bytes(1);
+        assert_eq!(tiny.max_bytes(), 1);
+        let rep = materialize_incremental(
+            &store,
+            &Profile::Rdfs,
+            &Extras::default(),
+            Incremental {
+                since: None,
+                cache: Some(&tiny),
+            },
+            &ReasonOptions::default(),
+        )
+        .unwrap();
+        assert!(rep.inferred > 0);
+        assert!(
+            tiny.kept().is_none(),
+            "1-byte cache ceiling must decline retaining the closure"
+        );
+
+        let default_cache = Cache::default();
+        assert_eq!(default_cache.max_bytes(), DEFAULT_CACHE_BYTES);
+        materialize_incremental(
+            &store,
+            &Profile::Rdfs,
+            &Extras::default(),
+            Incremental {
+                since: None,
+                cache: Some(&default_cache),
+            },
+            &ReasonOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            default_cache.kept().is_some(),
+            "default byte budget must retain a small closure"
         );
     }
 }

@@ -2507,3 +2507,79 @@ fn materialized_inference_views_follow_geometry_edits_of_computed_geo_predicates
     assert_ne!(after, before, "the view follows the geometry's new length");
     assert_eq!(enumerated(&c.root), 0, "{q} evaluates again");
 }
+
+/// A wide BGP with a non-matching changed triple must not eagerly allocate or charge its
+/// traversal `rest` vector, and must poll cancellation/controls during pivot enumeration.
+#[test]
+fn materialized_inference_views_lazy_traversal_and_control_polling_on_wide_bgp() {
+    let inf = super::Inference::new(None, vec![INFERRED.into()]).expect("inference");
+    let width = 256usize;
+    let s = store();
+    // Intern all 256 predicates so `Bgp::resolve` resolves them instead of short-circuiting
+    // on `RPat::never`, exercising the full pivot enumeration loop.
+    let mut seed = String::new();
+    for i in 0..width {
+        seed.push_str(&format!(":seed :p{i} :seed . "));
+    }
+    upd(&s, &format!("{PREFIX} INSERT DATA {{ {seed} }}")).unwrap();
+
+    // Repeated-variable patterns `?x :p{i} ?x` have 1 variable slot (`b_bytes = 8`) and
+    // `width - 1` remaining patterns (`rest_bytes = 255 * 8 = 2040`), while a triple
+    // `:u :p0 :v` with `:u != :v` passes the outer data footprint check and enters
+    // `delta_merged_bounded` without matching any pivot binding.
+    let mut body = String::new();
+    for i in 0..width {
+        body.push_str(&format!("?x :p{i} ?x . "));
+    }
+    let q = format!("SELECT ?x WHERE {{ {body} }}");
+    let mut c = inferred_circuit(&s, &q, &inf);
+    assert_eq!(result(&c), inferred_oracle(&s, &q, &c, &inf));
+
+    // Give 512 bytes of scratch headroom above current circuit state: strictly smaller than
+    // `rest_bytes` (2040 bytes), so eager `rest` allocation would fail the scratch budget,
+    // while lazy allocation succeeds for a non-matching changed triple.
+    c.max_memory_bytes = Some(c.bytes() + 512);
+    upd(&s, &format!("{PREFIX} INSERT DATA {{ :u :p0 :v }}")).unwrap();
+    step(&s, &mut c);
+    assert_eq!(result(&c), inferred_oracle(&s, &q, &c, &inf));
+    assert_eq!(
+        enumerated(&c.root),
+        1,
+        "non-matching changed triple must enumerate lazily without allocating `rest` scratch"
+    );
+
+    // A matching triple triggers lazy `rest` allocation (2040 bytes > 512 headroom) and
+    // cleanly falls back to re-evaluation without panicking.
+    upd(&s, &format!("{PREFIX} INSERT DATA {{ :other :p0 :other }}")).unwrap();
+    let d_match = DeltaSet::read(&s, c.applied, &Control::none());
+    match c.advance(&d_match, &Control::none()) {
+        Ok(a) => {
+            assert!(!matches!(a, Advance::Reset(_)));
+            assert_eq!(result(&c), inferred_oracle(&s, &q, &c, &inf));
+        }
+        Err(e) => assert!(
+            matches!(e, sparkles_core::error::Error::BudgetExceeded(_)),
+            "expected BudgetExceeded on tight fallback, got {e:?}"
+        ),
+    }
+    assert_eq!(
+        enumerated(&c.root),
+        1,
+        "matching triple whose traversal scratch exceeds budget must fall back"
+    );
+
+    // A cancelled control must stop pivot enumeration promptly with `Error::Cancelled`.
+    c.max_memory_bytes = None;
+    upd(&s, &format!("{PREFIX} INSERT DATA {{ :u2 :p0 :v2 }}")).unwrap();
+    let d = DeltaSet::read(&s, c.applied, &Control::none());
+    let ctl = Control::none();
+    ctl.cancel.cancel();
+    let err = match c.advance(&d, &ctl) {
+        Err(e) => e,
+        Ok(_) => panic!("cancelled control must stop pivot enumeration"),
+    };
+    assert!(
+        matches!(err, sparkles_core::error::Error::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+}

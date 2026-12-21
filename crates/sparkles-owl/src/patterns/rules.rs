@@ -442,7 +442,7 @@ pub(crate) fn evaluate_rules(
                 let (items, truncated) = split_values_bounded(
                     cell,
                     decl.split.as_deref(),
-                    limits.max_split_values_per_cell,
+                    limits.max_split_values_per_cell(),
                 );
                 if truncated {
                     decls_ok = false;
@@ -503,7 +503,7 @@ pub(crate) fn evaluate_rules(
                 let (items, truncated) = split_values_bounded(
                     cell,
                     decl.split.as_deref(),
-                    limits.max_split_values_per_cell,
+                    limits.max_split_values_per_cell(),
                 );
                 if truncated {
                     row_has_error = true;
@@ -514,7 +514,7 @@ pub(crate) fn evaluate_rules(
                         code: "expansion-limit".to_string(),
                         message: format!(
                             "declaration column '{diag_col}' split exceeds the limit of {} values",
-                            limits.max_split_values_per_cell
+                            limits.max_split_values_per_cell()
                         ),
                     });
                     continue;
@@ -589,7 +589,7 @@ pub(crate) fn evaluate_rules(
                     let (vals, truncated) = split_values_bounded(
                         raw,
                         cr.rule.split.get(col_name).map(String::as_str),
-                        limits.max_split_values_per_cell,
+                        limits.max_split_values_per_cell(),
                     );
                     if truncated {
                         row_has_error = true;
@@ -600,7 +600,7 @@ pub(crate) fn evaluate_rules(
                             code: "expansion-limit".to_string(),
                             message: format!(
                                 "column '{col_diag}' split exceeds the limit of {} values",
-                                limits.max_split_values_per_cell
+                                limits.max_split_values_per_cell()
                             ),
                         });
                         skip = true;
@@ -633,7 +633,7 @@ pub(crate) fn evaluate_rules(
                 let total_combos = col_lists
                     .iter()
                     .try_fold(1usize, |acc, (_, v)| acc.checked_mul(v.len()));
-                if total_combos.is_none_or(|n| n > limits.max_rule_expansion_per_row) {
+                if total_combos.is_none_or(|n| n > limits.max_rule_expansion_per_row()) {
                     row_has_error = true;
                     emitter.diag(RowDiagnostic {
                         row: row.line,
@@ -642,7 +642,7 @@ pub(crate) fn evaluate_rules(
                         code: "expansion-limit".to_string(),
                         message: format!(
                             "multi-valued split expansion on this row exceeds the limit of {} axioms per rule",
-                            limits.max_rule_expansion_per_row
+                            limits.max_rule_expansion_per_row()
                         ),
                     });
                     continue;
@@ -677,7 +677,7 @@ pub(crate) fn evaluate_rules(
                         &header_idx,
                         &ctx,
                         cr.rule.syntax,
-                        limits.max_expanded_bytes_per_template,
+                        limits.max_expanded_bytes_per_template(),
                         emitter,
                         row.line,
                         rule_col,
@@ -732,7 +732,7 @@ pub(crate) fn evaluate_rules(
 
                     // Enforce per-axiom annotation cap on inline OFN/Manchester annotations
                     // even when the rule defines no separate `annotations` entries.
-                    if count_annotations(&ax.annotations) > limits.max_annotations_per_axiom {
+                    if count_annotations(&ax.annotations) > limits.max_annotations_per_axiom() {
                         row_has_error = true;
                         emitter.diag(RowDiagnostic {
                             row: row.line,
@@ -741,7 +741,7 @@ pub(crate) fn evaluate_rules(
                             code: "annotation-limit".to_string(),
                             message: format!(
                                 "axiom annotations exceed the limit of {} per axiom",
-                                limits.max_annotations_per_axiom
+                                limits.max_annotations_per_axiom()
                             ),
                         });
                         continue;
@@ -773,7 +773,7 @@ pub(crate) fn evaluate_rules(
                             let (vals, truncated) = split_values_bounded(
                                 raw,
                                 cr.rule.split.get(col_name).map(String::as_str),
-                                limits.max_split_values_per_cell,
+                                limits.max_split_values_per_cell(),
                             );
                             if truncated {
                                 ann_failed = true;
@@ -785,7 +785,7 @@ pub(crate) fn evaluate_rules(
                                     code: "expansion-limit".to_string(),
                                     message: format!(
                                         "annotation column '{col_diag}' split exceeds the limit of {} values",
-                                        limits.max_split_values_per_cell
+                                        limits.max_split_values_per_cell()
                                     ),
                                 });
                                 ann_skip = true;
@@ -806,7 +806,7 @@ pub(crate) fn evaluate_rules(
                             .try_fold(1usize, |acc, (_, v)| acc.checked_mul(v.len()));
                         let existing_anns = count_annotations(&ax.annotations);
                         let Some(ann_combo_count) = ann_combo_count.filter(|&n| {
-                            existing_anns.saturating_add(n) <= limits.max_annotations_per_axiom
+                            existing_anns.saturating_add(n) <= limits.max_annotations_per_axiom()
                         }) else {
                             ann_failed = true;
                             row_has_error = true;
@@ -817,7 +817,7 @@ pub(crate) fn evaluate_rules(
                                 code: "annotation-limit".to_string(),
                                 message: format!(
                                     "rule annotations exceed the limit of {} per axiom",
-                                    limits.max_annotations_per_axiom
+                                    limits.max_annotations_per_axiom()
                                 ),
                             });
                             continue;
@@ -880,7 +880,7 @@ pub(crate) fn evaluate_rules(
                                 &header_idx,
                                 &ctx,
                                 cr.rule.syntax,
-                                limits.max_expanded_bytes_per_template,
+                                limits.max_expanded_bytes_per_template(),
                                 emitter,
                                 row.line,
                                 rule_col,

@@ -230,7 +230,7 @@ fn materialization_rank(profile: &Profile) -> Option<u8> {
         Profile::RdfsSimple => Some(1),
         Profile::Rdfs => Some(2),
         Profile::OwlRl => Some(3),
-        Profile::OwlQl | Profile::Rules(_) | Profile::ShaclAf(_) => None,
+        Profile::OwlRlReflexive | Profile::OwlQl | Profile::Rules(_) | Profile::ShaclAf(_) => None,
     }
 }
 
@@ -254,7 +254,7 @@ pub(crate) fn route_request(
         ProfileRequest::Explicit(profile) => {
             let matched_row = match profile {
                 Profile::OwlQl => RouteRow::OwlQl,
-                Profile::OwlRl => RouteRow::OwlRl,
+                Profile::OwlRl | Profile::OwlRlReflexive => RouteRow::OwlRl,
                 Profile::Rdfs => RouteRow::Rdfs,
                 Profile::RdfsSimple => RouteRow::RdfsSimple,
                 Profile::Rules(_) | Profile::ShaclAf(_) => RouteRow::RdfsSimple,

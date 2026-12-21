@@ -99,6 +99,15 @@ impl From<CancelReason> for EvalError {
     }
 }
 
+const DEFAULT_MAX_DIAGNOSTICS: usize = 1_000;
+const DEFAULT_MAX_RULE_EXPANSION_PER_ROW: usize = 256;
+const DEFAULT_MAX_SPLIT_VALUES_PER_CELL: usize = 256;
+const DEFAULT_MAX_ANNOTATIONS_PER_AXIOM: usize = 64;
+const DEFAULT_MAX_EXPANDED_BYTES_PER_TEMPLATE: usize = 64 * 1024;
+const DEFAULT_MAX_AXIOM_ATTEMPTS: usize = 100_000;
+const DEFAULT_MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 1_024;
+const DEFAULT_MAX_VOCAB_ENTRIES_ADDED: usize = 100_000;
+
 /// Resource bounds enforced while parsing and evaluating spreadsheet patterns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -106,40 +115,145 @@ pub struct Limits {
     pub max_input_bytes: usize,
     /// Maximum number of data rows (default: 5,000).
     pub max_rows: usize,
-    /// Maximum number of columns (default: 128).
-    pub max_cols: usize,
     /// Maximum number of unique generated axioms (default: 50,000).
     pub max_axioms: usize,
-    /// Maximum number of recorded row diagnostics (default: 1,000).
-    pub max_diagnostics: usize,
-    /// Maximum Cartesian expansion combinations per rule per row (default: 256).
-    pub max_rule_expansion_per_row: usize,
-    /// Maximum number of rules in a pattern spec (default: 128).
-    pub max_rules: usize,
-    /// Maximum number of declarations in a pattern spec (default: 128).
-    pub max_declarations: usize,
-    /// Maximum number of explicit column directives in a ROBOT spec (default: 256).
-    pub max_columns_spec: usize,
-    /// Maximum number of annotations per rule spec (default: 64).
-    pub max_annotations_per_rule: usize,
-    /// Maximum number of extra prefix bindings in a spec (default: 256).
-    pub max_prefixes: usize,
-    /// Maximum number of split tokens extracted from one cell (default: 256).
-    pub max_split_values_per_cell: usize,
-    /// Maximum number of axiom annotations attached to one axiom (default: 64).
-    pub max_annotations_per_axiom: usize,
-    /// Maximum expanded template text length in bytes per evaluation (default: 64 KiB).
-    pub max_expanded_bytes_per_template: usize,
     /// Maximum cumulative expanded text bytes across one evaluation (default: 32 MiB).
     pub max_total_expanded_bytes: usize,
-    /// Maximum total axiom/annotation evaluation attempts across a request (default: 100,000).
-    pub max_axiom_attempts: usize,
     /// Maximum projected RDF triples (default: 250,000).
     pub max_triples: usize,
-    /// Maximum byte length of each recorded diagnostic message (default: 1,024).
-    pub max_diagnostic_message_bytes: usize,
-    /// Maximum vocabulary entries (entities + labels) added during Pass 1 (default: 100,000).
-    pub max_vocab_entries_added: usize,
+    /// Maximum number of columns (default: 128). Kept hidden for HTTP spec validation.
+    #[doc(hidden)]
+    pub max_cols: usize,
+    /// Maximum number of rules in a pattern spec (default: 128). Kept hidden for HTTP spec validation.
+    #[doc(hidden)]
+    pub max_rules: usize,
+    /// Maximum number of declarations in a pattern spec (default: 128). Kept hidden for HTTP spec validation.
+    #[doc(hidden)]
+    pub max_declarations: usize,
+    /// Maximum number of explicit column directives in a ROBOT spec (default: 256). Kept hidden for HTTP spec validation.
+    #[doc(hidden)]
+    pub max_columns_spec: usize,
+    /// Maximum number of annotations per rule spec (default: 64). Kept hidden for HTTP spec validation.
+    #[doc(hidden)]
+    pub max_annotations_per_rule: usize,
+    /// Maximum number of extra prefix bindings in a spec (default: 256). Kept hidden for HTTP spec validation.
+    #[doc(hidden)]
+    pub max_prefixes: usize,
+    // Internal per-cell/per-rule/per-template safety guards; overridable only in unit tests.
+    #[cfg(test)]
+    pub(crate) max_diagnostics: usize,
+    #[cfg(test)]
+    pub(crate) max_rule_expansion_per_row: usize,
+    #[cfg(test)]
+    pub(crate) max_split_values_per_cell: usize,
+    #[cfg(test)]
+    pub(crate) max_annotations_per_axiom: usize,
+    #[cfg(test)]
+    pub(crate) max_expanded_bytes_per_template: usize,
+    #[cfg(test)]
+    pub(crate) max_axiom_attempts: usize,
+    #[cfg(test)]
+    pub(crate) max_diagnostic_message_bytes: usize,
+    #[cfg(test)]
+    pub(crate) max_vocab_entries_added: usize,
+}
+
+impl Limits {
+    #[inline]
+    pub(crate) fn max_diagnostics(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.max_diagnostics
+        }
+        #[cfg(not(test))]
+        {
+            DEFAULT_MAX_DIAGNOSTICS
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_rule_expansion_per_row(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.max_rule_expansion_per_row
+        }
+        #[cfg(not(test))]
+        {
+            DEFAULT_MAX_RULE_EXPANSION_PER_ROW
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_split_values_per_cell(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.max_split_values_per_cell
+        }
+        #[cfg(not(test))]
+        {
+            DEFAULT_MAX_SPLIT_VALUES_PER_CELL
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_annotations_per_axiom(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.max_annotations_per_axiom
+        }
+        #[cfg(not(test))]
+        {
+            DEFAULT_MAX_ANNOTATIONS_PER_AXIOM
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_expanded_bytes_per_template(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.max_expanded_bytes_per_template
+        }
+        #[cfg(not(test))]
+        {
+            DEFAULT_MAX_EXPANDED_BYTES_PER_TEMPLATE
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_axiom_attempts(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.max_axiom_attempts
+        }
+        #[cfg(not(test))]
+        {
+            DEFAULT_MAX_AXIOM_ATTEMPTS
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_diagnostic_message_bytes(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.max_diagnostic_message_bytes
+        }
+        #[cfg(not(test))]
+        {
+            DEFAULT_MAX_DIAGNOSTIC_MESSAGE_BYTES
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_vocab_entries_added(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.max_vocab_entries_added
+        }
+        #[cfg(not(test))]
+        {
+            DEFAULT_MAX_VOCAB_ENTRIES_ADDED
+        }
+    }
 }
 
 impl Default for Limits {
@@ -147,23 +261,31 @@ impl Default for Limits {
         Self {
             max_input_bytes: 2 * 1024 * 1024,
             max_rows: 5_000,
-            max_cols: 128,
             max_axioms: 50_000,
-            max_diagnostics: 1_000,
-            max_rule_expansion_per_row: 256,
+            max_total_expanded_bytes: 32 * 1024 * 1024,
+            max_triples: 250_000,
+            max_cols: 128,
             max_rules: 128,
             max_declarations: 128,
             max_columns_spec: 256,
             max_annotations_per_rule: 64,
             max_prefixes: 256,
-            max_split_values_per_cell: 256,
-            max_annotations_per_axiom: 64,
-            max_expanded_bytes_per_template: 64 * 1024,
-            max_total_expanded_bytes: 32 * 1024 * 1024,
-            max_axiom_attempts: 100_000,
-            max_triples: 250_000,
-            max_diagnostic_message_bytes: 1_024,
-            max_vocab_entries_added: 100_000,
+            #[cfg(test)]
+            max_diagnostics: DEFAULT_MAX_DIAGNOSTICS,
+            #[cfg(test)]
+            max_rule_expansion_per_row: DEFAULT_MAX_RULE_EXPANSION_PER_ROW,
+            #[cfg(test)]
+            max_split_values_per_cell: DEFAULT_MAX_SPLIT_VALUES_PER_CELL,
+            #[cfg(test)]
+            max_annotations_per_axiom: DEFAULT_MAX_ANNOTATIONS_PER_AXIOM,
+            #[cfg(test)]
+            max_expanded_bytes_per_template: DEFAULT_MAX_EXPANDED_BYTES_PER_TEMPLATE,
+            #[cfg(test)]
+            max_axiom_attempts: DEFAULT_MAX_AXIOM_ATTEMPTS,
+            #[cfg(test)]
+            max_diagnostic_message_bytes: DEFAULT_MAX_DIAGNOSTIC_MESSAGE_BYTES,
+            #[cfg(test)]
+            max_vocab_entries_added: DEFAULT_MAX_VOCAB_ENTRIES_ADDED,
         }
     }
 }
@@ -452,11 +574,14 @@ impl Emitter {
         if diag.severity == Severity::Error {
             self.total_errors = self.total_errors.saturating_add(1);
         }
-        if self.diagnostics.len() < self.limits.max_diagnostics {
+        if self.diagnostics.len() < self.limits.max_diagnostics() {
             if let Some(col) = diag.column.as_mut() {
                 truncate_utf8(col, MAX_DIAGNOSTIC_COLUMN_BYTES);
             }
-            truncate_utf8(&mut diag.message, self.limits.max_diagnostic_message_bytes);
+            truncate_utf8(
+                &mut diag.message,
+                self.limits.max_diagnostic_message_bytes(),
+            );
             self.diagnostics.push(diag);
         } else {
             self.diagnostics_truncated = true;
@@ -503,14 +628,14 @@ impl Emitter {
         column: Option<&str>,
     ) -> bool {
         self.attempts = self.attempts.saturating_add(count);
-        if self.attempts > self.limits.max_axiom_attempts {
+        if self.attempts > self.limits.max_axiom_attempts() {
             self.budget_error(
                 row,
                 column,
                 "work-limit",
                 format!(
                     "pattern evaluation work exceeded the limit of {} attempts",
-                    self.limits.max_axiom_attempts
+                    self.limits.max_axiom_attempts()
                 ),
             );
             return false;
@@ -548,14 +673,14 @@ impl Emitter {
 
     pub(crate) fn charge_vocab_bytes(&mut self, row: usize, bytes: usize) -> bool {
         self.vocab_entries_added = self.vocab_entries_added.saturating_add(1);
-        if self.vocab_entries_added > self.limits.max_vocab_entries_added {
+        if self.vocab_entries_added > self.limits.max_vocab_entries_added() {
             self.budget_error(
                 row,
                 None,
                 "vocab-limit",
                 format!(
                     "vocabulary additions exceeded the limit of {} entries",
-                    self.limits.max_vocab_entries_added
+                    self.limits.max_vocab_entries_added()
                 ),
             );
             return false;
@@ -579,7 +704,7 @@ impl Emitter {
     ) -> RowCommit {
         let mut any_invalid = false;
         for (ax, col) in &axioms {
-            if count_annotations(&ax.annotations) > self.limits.max_annotations_per_axiom {
+            if count_annotations(&ax.annotations) > self.limits.max_annotations_per_axiom() {
                 any_invalid = true;
                 self.mark_row_error(row);
                 self.diag(RowDiagnostic {
@@ -589,7 +714,7 @@ impl Emitter {
                     code: "annotation-limit".to_string(),
                     message: format!(
                         "axiom carries more than {} annotations",
-                        self.limits.max_annotations_per_axiom
+                        self.limits.max_annotations_per_axiom()
                     ),
                 });
                 continue;
@@ -739,8 +864,8 @@ impl StructuralDiags {
         Self {
             diags: Vec::new(),
             total: 0,
-            max_diags: limits.max_diagnostics,
-            max_msg_bytes: limits.max_diagnostic_message_bytes,
+            max_diags: limits.max_diagnostics(),
+            max_msg_bytes: limits.max_diagnostic_message_bytes(),
         }
     }
 
@@ -1125,7 +1250,7 @@ fn check_spec_limits(spec: &PatternSpec, limits: &Limits, emitter: &mut Emitter)
     }
     for (raw_key, raw_ns) in &spec.prefixes {
         let ns = raw_ns.trim();
-        if ns.len() > limits.max_expanded_bytes_per_template {
+        if ns.len() > limits.max_expanded_bytes_per_template() {
             emitter.budget_error(
                 1,
                 None,
@@ -1134,7 +1259,7 @@ fn check_spec_limits(spec: &PatternSpec, limits: &Limits, emitter: &mut Emitter)
                     "namespace for prefix '{}' ({} bytes) exceeds the {} byte limit",
                     truncated_snippet(raw_key, 64),
                     ns.len(),
-                    limits.max_expanded_bytes_per_template
+                    limits.max_expanded_bytes_per_template()
                 ),
             );
             return false;
@@ -1243,7 +1368,7 @@ pub(crate) fn resolve_iri_charged(
     if s.is_empty() {
         return Err(ResolveError::Invalid("empty IRI".to_string()));
     }
-    let max_per_template = emitter.limits.max_expanded_bytes_per_template;
+    let max_per_template = emitter.limits.max_expanded_bytes_per_template();
     let charge = |len: usize, emitter: &mut Emitter| -> Result<(), ResolveError> {
         if len > max_per_template {
             return Err(ResolveError::Invalid(format!(
@@ -1427,7 +1552,7 @@ pub(crate) fn charge_prefixed_expansions(
     if extra_bytes == 0 {
         return Ok(0);
     }
-    let max_per_template = emitter.limits.max_expanded_bytes_per_template;
+    let max_per_template = emitter.limits.max_expanded_bytes_per_template();
     let total_est = text.len().saturating_add(extra_bytes);
     if total_est > max_per_template {
         return Err(ResolveError::Invalid(format!(
@@ -1462,7 +1587,7 @@ fn handle_parser_budget_exceeded(
     row: usize,
     column: Option<&str>,
 ) -> ResolveError {
-    let per_template = emitter.limits.max_expanded_bytes_per_template;
+    let per_template = emitter.limits.max_expanded_bytes_per_template();
     let total_rem = emitter.remaining_expanded_bytes();
     let extra_attempted = attempted.saturating_sub(precharged);
     if extra_attempted > total_rem {
@@ -1482,7 +1607,7 @@ fn handle_parser_budget_exceeded(
 }
 
 fn parser_byte_cap(precharged: usize, emitter: &Emitter) -> usize {
-    let per_template = emitter.limits.max_expanded_bytes_per_template;
+    let per_template = emitter.limits.max_expanded_bytes_per_template();
     let total_avail = precharged.saturating_add(emitter.remaining_expanded_bytes());
     per_template.min(total_avail)
 }

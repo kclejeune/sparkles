@@ -1928,10 +1928,9 @@ thread_local! {
 pub(super) fn r3s_enabled() -> bool {
     #[cfg(test)]
     return R3S.get();
-    // Only diagnostic runs expose the comparison arm.
     #[cfg(not(test))]
     {
-        !horn_trace() || std::env::var_os("R3S").is_none_or(|v| v != "0")
+        true
     }
 }
 
@@ -2249,9 +2248,8 @@ struct Run<'a> {
     held_head: AtomicU64,
     released_head: AtomicU64,
     held_n: AtomicUsize,
+    #[cfg(test)]
     strata: AtomicUsize,
-    released: AtomicUsize,
-    reheld: AtomicUsize,
     /// the workers waiting for the queue
     idle: AtomicUsize,
     stop: AtomicU8,
@@ -3212,196 +3210,6 @@ pub fn saturate_counted(
     saturate_counted_tracked(ix, ctx, roots, seeds, universal, bounds, None, None)
 }
 
-/// Whether the saturation attempt trace is active (`HORNTRACE` in the environment).
-/// Costs one relaxed atomic load when inactive.
-#[inline]
-pub(super) fn horn_trace() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("HORNTRACE").is_some())
-}
-
-static NEXT_TRACE_ATTEMPT: AtomicU64 = AtomicU64::new(1);
-
-thread_local! {
-    static TRACE_CALLER: std::cell::Cell<&'static str> = const { std::cell::Cell::new("direct") };
-    static TRACE_PARENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-pub(super) struct TraceScope {
-    prev_caller: &'static str,
-    prev_parent: u64,
-}
-
-impl Drop for TraceScope {
-    fn drop(&mut self) {
-        TRACE_CALLER.with(|c| c.set(self.prev_caller));
-        TRACE_PARENT.with(|p| p.set(self.prev_parent));
-    }
-}
-
-/// Attaches a caller provenance label to nested [`saturate_counted_tracked`] calls when
-/// `HORNTRACE` is enabled. Returns `None` with zero overhead when tracing is off.
-#[inline]
-pub(super) fn trace_scope(caller: &'static str) -> Option<TraceScope> {
-    if !horn_trace() {
-        return None;
-    }
-    let prev_caller = TRACE_CALLER.with(|c| c.replace(caller));
-    let prev_parent = TRACE_PARENT.with(|p| p.get());
-    Some(TraceScope {
-        prev_caller,
-        prev_parent,
-    })
-}
-
-fn proc_rss_hwm_kib() -> (u64, u64) {
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
-            return (0, 0);
-        };
-        let mut rss = 0u64;
-        let mut hwm = 0u64;
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                rss = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-                hwm = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-            }
-        }
-        (rss, hwm)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        (0, 0)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_horn_trace(
-    attempt_id: u64,
-    parent_id: u64,
-    caller: &'static str,
-    mode: &'static str,
-    ix: &Index,
-    ctx: &Contexts,
-    roots_len: usize,
-    seeds_len: usize,
-    bounds: &Bounds<'_>,
-    dyn_before: usize,
-    totals: &Totals,
-    stop: Option<Stop>,
-    elapsed: Duration,
-    is_horn: bool,
-) {
-    let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
-    let dyn_after = bounds.dynamic.map_or(0, Dynamic::len);
-    let work = match stop {
-        Some(Stop::Work { work, .. }) => work,
-        _ => bounds.dl.map_or(0, |d| d.work()),
-    };
-    let (blocks_n, blocks_all, blocks_r4, blocks_ix_bytes) =
-        ix.horn.as_deref().map_or((0, 0, 0, 0), |h| {
-            (
-                h.blocks.block_count(),
-                h.blocks.all.len(),
-                h.blocks.r4.len(),
-                h.blocks.bytes(),
-            )
-        });
-    let mut dom_bytes = 0usize;
-    let mut queued_bytes = 0usize;
-    let mut payload_bytes = 0usize;
-    let mut started_static = 0usize;
-    let mut subs_bytes = 0usize;
-    let mut props_bytes = 0usize;
-    let mut alls_bytes = 0usize;
-    let mut holders_bytes = 0usize;
-    let mut subs_n = 0usize;
-    let mut props_n = 0usize;
-    let mut alls_n = 0usize;
-    let mut holders_n = 0usize;
-    let mut visit_ctx = |c: &Ctx| {
-        let st = c.st.lock();
-        if !st.init {
-            return false;
-        }
-        queued_bytes += c.todo.lock().capacity() * std::mem::size_of::<Concl>();
-        subs_n += st.subs.len();
-        subs_bytes += st.subs.bytes();
-        props_n += st.props.len();
-        props_bytes += st.props.capacity() * std::mem::size_of::<(Role, Ex)>();
-        if let Some(x) = &st.extra {
-            dom_bytes += x.horn.dom.as_deref().map_or(0, horn_rules::DomSt::bytes);
-            queued_bytes += (x.horn.pending.capacity() + x.horn.merges.capacity())
-                * std::mem::size_of::<(Role, Ex)>();
-            alls_n += x.horn.alls.len();
-            alls_bytes += x.horn.alls.capacity() * std::mem::size_of::<(Role, Ex)>();
-            holders_n += x.horn.holders.len();
-            holders_bytes += x.horn.holders.capacity() * std::mem::size_of::<Ex>();
-        }
-        true
-    };
-    for slot in ctx {
-        if let Some(c) = slot.get()
-            && visit_ctx(c)
-        {
-            started_static += 1;
-        }
-    }
-    let mut started_dyn = 0usize;
-    if let Some(d) = bounds.dynamic {
-        for i in 0..d.len() {
-            payload_bytes += std::mem::size_of_val(d.core(d.base + i as Ex));
-            if d.get_ctx(d.base + i as Ex).is_some_and(&mut visit_ctx) {
-                started_dyn += 1;
-            }
-        }
-    }
-    let (rss_kib, hwm_kib) = proc_rss_hwm_kib();
-    let cap_str = bounds
-        .max_memory
-        .map_or_else(|| "none".to_string(), |c| format!("{:.1}", mib(c)));
-    eprintln!(
-        "HORNTRACE attempt={attempt_id} parent={parent_id} caller={caller} mode={mode} \
-         threads={} slots={} roots={roots_len} seeds={seeds_len} \
-         dyn={dyn_before}->{dyn_after} started={started_static}+{started_dyn} \
-         blocks={blocks_n}/{blocks_all}/{blocks_r4} concl={} work={work} \
-         mem={:.1} peak={:.1} cap={cap_str} stop={stop:?} ms={} \
-         rss={:.1} hwm={:.1}",
-        bounds.threads.max(1),
-        ctx.len(),
-        totals.conclusions,
-        mib(totals.memory),
-        mib(totals.peak),
-        elapsed.as_millis(),
-        rss_kib as f64 / 1024.0,
-        hwm_kib as f64 / 1024.0,
-    );
-    if is_horn {
-        let univ_bucket = alls_bytes + holders_bytes + blocks_ix_bytes;
-        eprintln!(
-            "HORNTRACE-MEM attempt={attempt_id} dom_bytes={dom_bytes} queued_bytes={queued_bytes} payload_bytes={payload_bytes} subs_mib={:.1} props_mib={:.1} \
-             alls_mib={:.1} holders_mib={:.1} blocks_ix_mib={:.1} univ_bucket_mib={:.1} \
-             (subs_n={subs_n} props_n={props_n} alls_n={alls_n} holders_n={holders_n})",
-            mib(subs_bytes),
-            mib(props_bytes),
-            mib(alls_bytes),
-            mib(holders_bytes),
-            mib(blocks_ix_bytes),
-            mib(univ_bucket),
-        );
-    }
-}
-
 /// Saturates `roots` and every context they reach, returning the totals of the work done
 /// with any stop reason and optional incremental EL dependency tracking hooks.
 #[allow(clippy::too_many_arguments)]
@@ -3415,13 +3223,6 @@ pub fn saturate_counted_tracked(
     assembly_work: Option<&AtomicUsize>,
     track: Option<ElTrack<'_>>,
 ) -> (Totals, Option<Stop>) {
-    let trace_ctx = horn_trace().then(|| {
-        let id = NEXT_TRACE_ATTEMPT.fetch_add(1, Ordering::Relaxed);
-        let caller = TRACE_CALLER.with(std::cell::Cell::get);
-        let parent = TRACE_PARENT.with(std::cell::Cell::get);
-        let dyn_before = bounds.dynamic.map_or(0, Dynamic::len);
-        (id, parent, caller, dyn_before, Instant::now())
-    });
     let initial_batch = bounds.threads > 1;
     #[cfg(test)]
     let initial_batch = initial_batch || horn_accounting_tests::MIXED_OUTBOX.get();
@@ -3476,9 +3277,8 @@ pub fn saturate_counted_tracked(
         held_head: AtomicU64::new(END),
         released_head: AtomicU64::new(END),
         held_n: AtomicUsize::new(0),
+        #[cfg(test)]
         strata: AtomicUsize::new(0),
-        released: AtomicUsize::new(0),
-        reheld: AtomicUsize::new(0),
         idle: AtomicUsize::new(0),
         stop: AtomicU8::new(STOP_NONE),
         memory: AtomicUsize::new(bounds.base_memory),
@@ -3717,26 +3517,6 @@ pub fn saturate_counted_tracked(
         helper_ran: run.helper_ran.load(Ordering::Relaxed),
         helper_worked: run.helper_worked.load(Ordering::Relaxed),
     });
-    let defer_mode = run.horn
-        && ix.horn.as_ref().is_some_and(|h| h.defer.is_some())
-        && bounds.dynamic.is_some_and(|d| d.profiles().is_some());
-    let trace_mode = if defer_mode && run.plain {
-        "horn-defer-plain"
-    } else if defer_mode {
-        "horn-defer-full"
-    } else if run.horn && run.plain {
-        "horn-plain"
-    } else if run.horn {
-        "horn-full"
-    } else if run.steps {
-        "dl-steps"
-    } else if run.disj {
-        "dl"
-    } else if run.plain {
-        "el-plain"
-    } else {
-        "el-full"
-    };
     let stop = match raw_stop {
         STOP_CANCEL => Some(Stop::Cancelled),
         STOP_TIMEOUT => Some(Stop::Timeout),
@@ -3752,36 +3532,6 @@ pub fn saturate_counted_tracked(
         STOP_SPLIT => Some(Stop::Split { used: peak }),
         _ => None,
     };
-    if let Some((attempt_id, parent_id, caller, dyn_before, t0)) = trace_ctx {
-        eprintln!(
-            "HORNTRACE-R3S attempt={attempt_id} enabled={} strata={} released={} reheld={} held={} dyn_interned={}",
-            run.r3s,
-            run.strata.load(Ordering::Relaxed),
-            run.released.load(Ordering::Relaxed),
-            run.reheld.load(Ordering::Relaxed),
-            run.held_n.load(Ordering::Relaxed),
-            bounds
-                .dynamic
-                .map_or(0, Dynamic::len)
-                .saturating_sub(dyn_before)
-        );
-        emit_horn_trace(
-            attempt_id,
-            parent_id,
-            caller,
-            trace_mode,
-            ix,
-            ctx,
-            roots.len(),
-            seeds.len(),
-            bounds,
-            dyn_before,
-            &totals,
-            stop,
-            t0.elapsed(),
-            run.horn,
-        );
-    }
     (totals, stop)
 }
 
@@ -6048,9 +5798,9 @@ impl<'a> Run<'a> {
             debug_assert_eq!(k == 0, batch == END);
             self.pending.store(k, Ordering::SeqCst);
             self.released_head.store(batch, Ordering::SeqCst);
+            #[cfg(test)]
             if k != 0 {
                 self.strata.fetch_add(1, Ordering::Relaxed);
-                self.released.fetch_add(k, Ordering::Relaxed);
             }
             self.ready.notify_all();
             break q;
@@ -6091,7 +5841,6 @@ impl<'a> Run<'a> {
         guard.owned = self.mark(ctx);
         if !guard.owned {
             self.hold(e, guard.link);
-            self.reheld.fetch_add(1, Ordering::Relaxed);
             guard.armed = false;
             return false;
         }
@@ -9339,9 +9088,8 @@ pub(super) fn test_concurrent_commit_dl_no_double_count() -> (bool, usize, usize
         held_head: AtomicU64::new(END),
         released_head: AtomicU64::new(END),
         held_n: AtomicUsize::new(0),
+        #[cfg(test)]
         strata: AtomicUsize::new(0),
-        released: AtomicUsize::new(0),
-        reheld: AtomicUsize::new(0),
         idle: AtomicUsize::new(0),
         stop: AtomicU8::new(STOP_NONE),
         memory: AtomicUsize::new(base),
@@ -10201,9 +9949,8 @@ mod horn_accounting_tests {
             held_head: AtomicU64::new(END),
             released_head: AtomicU64::new(END),
             held_n: AtomicUsize::new(0),
+            #[cfg(test)]
             strata: AtomicUsize::new(0),
-            released: AtomicUsize::new(0),
-            reheld: AtomicUsize::new(0),
             idle: AtomicUsize::new(0),
             stop: AtomicU8::new(STOP_NONE),
             memory: AtomicUsize::new(bounds.base_memory),

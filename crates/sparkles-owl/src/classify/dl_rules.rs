@@ -2970,8 +2970,7 @@ pub struct DlRun {
     /// the conclusions the run derived are the work less this count.
     guard_work: AtomicUsize,
     /// Disables cautious unrooted virtual universal-over-Skolem premises when
-    /// `true` (used by tests to compare virtual vs eager parity and by
-    /// `SPARKLES_DL_VIRT_UNIV=0`).
+    /// `true` (used by tests to compare virtual vs eager parity).
     pub(super) no_virt_univ: bool,
     /// Carried raw posting reads for virtual universal-over-Skolem scans so repeated short
     /// lookups bill whole conclusions (`WORK_READS` reads each) to the work bound.
@@ -3032,7 +3031,7 @@ pub fn virt_univ_switch() -> bool {
     if let Some(v) = VIRT_UNIV_TEST.with(|c| c.get()) {
         return v;
     }
-    std::env::var_os("SPARKLES_DL_VIRT_UNIV").as_deref() != Some(std::ffi::OsStr::new("0"))
+    true
 }
 
 /// [`DlRun::mrepair`]: M-send and M-return are on.
@@ -3071,8 +3070,7 @@ impl DlRun {
             eq_units: super::dl_eq::eq_units_switch(),
             rooted_subsumed: rooted_subsumed_switch(),
             weight_clause_heads: false,
-            subsumption_blocks: std::env::var_os("SPARKLES_DL_SUBSUMPTION_BLOCKS").as_deref()
-                != Some(std::ffi::OsStr::new("0")),
+            subsumption_blocks: true,
             full_eq_scan: !super::dl_eq::prescan_switch(),
             no_virt_univ: !virt_univ_switch(),
             ..DlRun::default()
@@ -8549,19 +8547,17 @@ pub(super) fn test_trace_active() -> bool {
     TEST_TRACE.with(|c| c.get())
 }
 
-/// Whether the derivation trace is on, which `DLTRACE` in the environment turns on: each
-/// conclusion a context derives, before normalization, goes to standard error as
-/// `TR <context> <rule> [body] -> [head]`, the root as `R` and another context by the
-/// address of its state, after a line `TR P <context> <id> [body] -> [head]` for each
-/// clause processed, so that the conclusions between two such lines are the inferences
-/// on the processed clause.
+/// Whether the derivation trace is active (test-only hook).
+#[inline]
 pub(super) fn tracing() -> bool {
     #[cfg(test)]
-    if test_trace_active() {
-        return true;
+    {
+        test_trace_active()
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DLTRACE").is_some())
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// Zero-allocation formatter for a context's name in the derivation trace.

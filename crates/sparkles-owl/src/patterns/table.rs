@@ -290,11 +290,11 @@ fn push_diag(
     truncated: &mut bool,
     mut diag: RowDiagnostic,
 ) {
-    if out.len() < limits.max_diagnostics {
+    if out.len() < limits.max_diagnostics() {
         if let Some(col) = diag.column.as_mut() {
             super::truncate_utf8(col, super::MAX_DIAGNOSTIC_COLUMN_BYTES);
         }
-        super::truncate_utf8(&mut diag.message, limits.max_diagnostic_message_bytes);
+        super::truncate_utf8(&mut diag.message, limits.max_diagnostic_message_bytes());
         out.push(diag);
     } else {
         *truncated = true;

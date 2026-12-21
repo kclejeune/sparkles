@@ -383,7 +383,6 @@ impl<'m> CoreIndex<'m> {
             partial: false,
         };
         *runs += 1;
-        let _trace = saturate::trace_scope("complement_query");
         let (totals, stop) =
             saturate::saturate_counted_tracked(ix, &ctx, &roots, &seeds, &[], &bounds, None, None);
         session.admitted.fetch_max(totals.paid, Ordering::Relaxed);
