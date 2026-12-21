@@ -4829,9 +4829,42 @@ impl Ctx {
         self.decode_checked_with(id, true, |bytes| credit.add(bytes))
     }
 
-    /// Admit the decode bound before reconstructing each value. A spill head
-    /// can use its frame reservation and avoid retaining a scalar cache entry
-    /// after the frame has gone away.
+    /// Decode a base key against the merge frame's reservation. Each call to
+    /// `cover` specifies the full transient requirement above the live frame.
+    /// Scratch dies before the caller settles the retained value's payload.
+    pub(super) fn merge_vocab_value(
+        &self,
+        id: Id,
+        mut cover: impl FnMut(u64) -> Result<()>,
+    ) -> Result<Option<Value>> {
+        self.check()?;
+        let vocab = &self.snap.generation.vocab;
+        let rank = vocab.rank_or_end(id).0;
+        if let Some(value) = self.column_value(rank) {
+            return Ok(Some(value));
+        }
+        self.check()?;
+        let mut key = Vec::new();
+        let found = vocab.get_with_shared_prefix_controlled_in(
+            rank,
+            &mut key,
+            // The old allocation and its replacement coexist during growth.
+            |_, need| cover((need as u64).saturating_mul(2)),
+            |_| Ok(()),
+            |_| self.check(),
+            |_, _| Ok(()),
+        )?;
+        if found.is_none() {
+            return Ok(None);
+        }
+        id::validate_key_framing(&key)?;
+        let scratch = (key.capacity() as u64).saturating_mul(2);
+        cover(scratch.saturating_add(self.value_key_decode_bytes(&key)?))?;
+        self.check()?;
+        Ok(Some(decode_value_key(&key)))
+    }
+
+    /// Admit the decode bound before constructing each value.
     pub(super) fn decode_checked_with(
         &self,
         id: Id,

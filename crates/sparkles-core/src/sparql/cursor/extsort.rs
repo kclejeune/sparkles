@@ -667,8 +667,12 @@ impl Head {
                                     }
                                     last_text = None;
                                     let value = match id.tag() {
-                                        crate::id::Tag::Vocab
-                                        | crate::id::Tag::Delta
+                                        crate::id::Tag::Vocab => {
+                                            ctx.merge_vocab_value(id, |bound| {
+                                                charge.cover(bytes.saturating_add(bound), key_step)
+                                            })?
+                                        }
+                                        crate::id::Tag::Delta
                                         | crate::id::Tag::Local
                                         | crate::id::Tag::BNode => {
                                             ctx.decode_checked_with(id, false, |bound| {

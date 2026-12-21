@@ -2471,6 +2471,35 @@ mod tests {
         high
     }
 
+    #[test]
+    fn merge_decode_requires_scratch_and_payload_at_the_same_time() {
+        let (store, ids) = vocabulary_column(1);
+        let ctx = Ctx::new(store.snapshot());
+        let id = ids[0];
+        let mut requests = Vec::new();
+        let decoded = ctx
+            .merge_vocab_value(id, |bound| {
+                requests.push(bound);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert!(matches!(decoded, super::super::value::Value::Str(s) if &*s == "value 000000 "));
+        let payload = requests.pop().unwrap();
+        let scratch = requests.into_iter().max().unwrap();
+        assert!(payload >= scratch + 128 + 8 * "value 000000 ".len() as u64);
+        for limit in [0, payload - 1] {
+            let result = ctx.merge_vocab_value(id, |bound| {
+                if bound > limit {
+                    Err(crate::Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(result, Err(crate::Error::Cancelled)));
+        }
+    }
+
     /// A store whose base vocabulary holds `n` distinct simple literals and a few numbers
     /// too large to be inline, with the ids of a column that reads each literal twice and
     /// each number once, in a scrambled order.
