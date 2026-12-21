@@ -1334,27 +1334,27 @@ fn cursor_integer_distinct_scan(
     let Some(&first) = col.first() else {
         return Ok(IntDistinct::NotInt);
     };
-    let mut lo = u64::MAX;
-    let mut hi = 0;
+    let mut lo = first;
+    let mut hi = first;
     let mut prev = first;
     let mut non_decreasing = true;
     let mut runs = 1usize;
     for chunk in col.chunks(1024) {
         ctx.check()?;
         for &id in chunk {
-            if id.tag() != Tag::Int {
-                return Ok(IntDistinct::NotInt);
-            }
-            lo = lo.min(id.payload());
-            hi = hi.max(id.payload());
-            if id < prev {
-                non_decreasing = false;
-            } else if id != prev {
-                runs += 1;
-            }
+            lo = lo.min(id);
+            hi = hi.max(id);
+            non_decreasing &= id >= prev;
+            runs += usize::from(id != prev);
             prev = id;
         }
+        // The tag occupies the high bits. Both extrema have the integer
+        // tag exactly when every ID seen so far is an inline integer.
+        if lo.tag() != Tag::Int || hi.tag() != Tag::Int {
+            return Ok(IntDistinct::NotInt);
+        }
     }
+    let (lo, hi) = (lo.payload(), hi.payload());
     let span = hi.saturating_sub(lo).saturating_add(1);
     if span > (t.len() / 2).min(DENSE_SPAN) as u64 {
         return Ok(IntDistinct::NonDense {
@@ -2336,6 +2336,31 @@ mod tests {
             Some((4096, 3)),
             "the sorted path counts too"
         );
+    }
+
+    #[test]
+    fn integer_scan_checks_both_tag_extremes_across_chunks() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+        let v = ctx.var("k");
+        let e = Expr::Var(v);
+        let mut t = Table::new(vec![v]);
+        t.len = 1025;
+        t.cols[0] = vec![Id::from_i64(2).unwrap(); t.len];
+        let scan = |t: &Table| {
+            cursor_integer_distinct_scan(&ctx, t, &[&e], v, &mut Report::default()).unwrap()
+        };
+        t.cols[0][1024] = Id::from_i64(9999).unwrap();
+        assert!(matches!(scan(&t), IntDistinct::NonDense { runs: Some(2) }));
+        t.cols[0].reverse();
+        assert!(matches!(scan(&t), IntDistinct::NonDense { runs: None }));
+        for at in [0, 1023, 1024] {
+            for other in [Id::UNDEF, Id::new(Tag::Vocab, 0)] {
+                t.cols[0][at] = other;
+                assert!(matches!(scan(&t), IntDistinct::NotInt));
+                t.cols[0][at] = Id::from_i64(2).unwrap();
+            }
+        }
     }
 
     /// The parallel mapping of a dense range of integers, over several pieces, finds the

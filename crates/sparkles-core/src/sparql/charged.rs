@@ -629,6 +629,13 @@ impl Rows {
     #[inline]
     pub(super) fn slot(&self, key: &[Id], hash: u64) -> Option<u32> {
         let (ids, width) = (&self.ids, self.width);
+        // A single grouping key needs only an indexed ID comparison. Keep
+        // the same row hash for insertion, growth and multi-column probes.
+        if width == 1
+            && let [id] = key
+        {
+            return self.table.find(hash, |&r| ids[r as usize] == *id).copied();
+        }
         self.table
             .find(hash, |&r| {
                 let r = r as usize;
@@ -1108,6 +1115,22 @@ mod tests {
             grow(at(exact), true).unwrap();
             grow(at(exact - 1), true).unwrap_err();
         }
+    }
+
+    #[test]
+    fn one_column_slots_keep_insertion_order_across_rehashes() {
+        let ctx = context(1 << 20);
+        let mut set = Charged::rows(1, ctx.retained_charge(0).unwrap()).unwrap();
+        for i in 0..512 {
+            let key = [Id::from_i64(511 - i).unwrap()];
+            set.reserve(1).unwrap();
+            assert!(set.insert_reserved(&key, Rows::hash(&key)));
+        }
+        for i in 0..512 {
+            let key = [Id::from_i64(511 - i).unwrap()];
+            assert_eq!(set.slot(&key, Rows::hash(&key)), Some(i as u32));
+        }
+        assert_eq!(set.slot(&[Id::UNDEF], Rows::hash(&[Id::UNDEF])), None);
     }
 
     /// A growth of the arena alone admits the arena, and a set that has room admits
