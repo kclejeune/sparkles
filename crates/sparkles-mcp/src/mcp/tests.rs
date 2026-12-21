@@ -179,6 +179,9 @@ mod paging;
 #[path = "phase3_tests.rs"]
 mod phase3;
 
+#[path = "services_tests.rs"]
+mod services;
+
 #[path = "stored_update_tests.rs"]
 mod stored_update;
 

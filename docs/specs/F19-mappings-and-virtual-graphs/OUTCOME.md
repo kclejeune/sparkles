@@ -123,8 +123,8 @@ items 230, 233 and 234. Virtual graphs are item 43.
   `run_mapping_with`, and their stored runs pass the operation's cancellation and
   absolute deadline as write options. The original `run_mapping` signature and
   exhaustive `RunOptions` constructions remain compatible, and the opaque callback
-  retains its conversion-only scope. Python mapping runs take no cancellation token
-  or timeout, which is roadmap item 404.
+  retains its conversion-only scope. Python passes a cancellation token and an
+  absolute deadline to direct and stored mapping runs. Ctrl-C also interrupts a run.
 
 Decisions this spec left open, made during implementation:
 

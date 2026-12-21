@@ -1067,14 +1067,11 @@ impl Tools<'_> {
             .hint("call merge_branch with dryRun true first"));
         }
         let out = ds.store.merge(&source, &target, &o);
-        if o.gate_override.is_some() {
-            match &out {
-                Ok(MergeOutcome::Merged(r)) => {
-                    crate::http::branches::audit_gate_override(&ds.name, r)
-                }
-                _ => {
-                    tracing::warn!(target:"sparkles::audit",event="gate_override_refused",principal=%p.id(),dataset=%ds.name,target_branch=%target,code="not-merged")
-                }
+        if let Some(gate) = &o.gate_override {
+            if let Ok(MergeOutcome::Merged(r)) = &out {
+                crate::http::branches::audit_gate_override(&ds.name, r);
+            } else if let Some(code) = override_refusal(&out) {
+                tracing::warn!(target:"sparkles::audit",event="gate_override_refused",principal=%gate.principal,dataset=%ds.name,target_branch=%target,%code);
             }
         }
         let secs = t0.elapsed().as_secs_f64();
@@ -2147,4 +2144,20 @@ pub fn metrics(out: &mut String) {
 #[cfg(test)]
 pub fn expired_total() -> u64 {
     EXPIRED.load(Ordering::Relaxed)
+}
+
+/// Keep the engine's specific refusal in the audit record, including for
+/// gate failures whose public tool error has been redacted.
+fn override_refusal(outcome: &sparkles::Result<MergeOutcome>) -> Option<&str> {
+    match outcome {
+        Err(error) => Some(error.code()),
+        Ok(MergeOutcome::Conflicts(_)) => Some("merge-conflict"),
+        Ok(MergeOutcome::UpToDate(_) | MergeOutcome::Merged(_)) => None,
+    }
+}
+
+#[test]
+fn gate_override_audit_preserves_the_refusal_code() {
+    let missing = Err(Error::GateMissing("missing pinned suite".into()));
+    assert_eq!(override_refusal(&missing), Some("gate-missing"));
 }

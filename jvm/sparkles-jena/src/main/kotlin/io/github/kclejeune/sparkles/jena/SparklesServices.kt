@@ -88,7 +88,15 @@ public class LiveQuery internal constructor(
     private val stopped = AtomicBoolean()
     public fun next(): JsonObject? {
         if (stopped.get()) return null
-        return ffi { handle.nextEvent() }?.let { document(it).asObject }
+        // UniFFI may release the handle between the stopped check and entry.
+        // Never hold a lock across nextEvent, since stop must wake a waiting reader.
+        val event = try {
+            ffi { handle.nextEvent() }
+        } catch (e: IllegalStateException) {
+            if (stopped.get()) return null
+            throw e
+        }
+        return event?.let { document(it).asObject }
     }
     /** Deliver events on the calling thread until the query ends or another thread closes it. */
     public fun listen(listener: Consumer<JsonObject>) {

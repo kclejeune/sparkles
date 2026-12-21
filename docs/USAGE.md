@@ -1834,6 +1834,9 @@ sparkles queries run adults --server http://localhost:3030 --dataset people \
 ```
 
 The optional `--owner NAME` selects a private definition for a named operation.
+A remote `put` keeps that definition private unless the JSON input explicitly
+sets `"visibility": "dataset"`. Without `--owner`, an edit with no visibility
+uses the current definition's visibility and checks its version before saving.
 The list includes only definitions visible to the caller. A remote run streams the
 server response to standard output. JSON definitions can specify `"kind": "update"`.
 In Python and Node.js, `ds.queries.update(name, params)` runs a stored update.

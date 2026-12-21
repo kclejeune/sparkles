@@ -1,5 +1,5 @@
 //! A session owns the subscriptions it creates. Notification polls peek at the
-//! first unread event, leaving it for resources/read.
+//! next event even when earlier ones are still awaiting delivery.
 use super::{McpServer, Outcome, errors::ToolError, tools::Tools};
 use crate::{
     auth::{Endpoint, Principal},
@@ -11,7 +11,13 @@ use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::json;
 use sparkles::incr::live::QueuedEvent;
 use sparkles::incr::{LiveEvent, LiveOptions, LiveQuery, LiveRow};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use uuid::Uuid;
 
 pub(super) type Watches = Arc<Mutex<HashMap<String, Arc<Mutex<Watch>>>>>;
@@ -22,8 +28,77 @@ pub(super) struct Watch {
     stamp: Option<(u64, Option<String>)>,
     _permit: sparkles_runtime::server_memory::transfer::Subscriber,
     live: LiveQuery,
-    pending: Option<QueuedEvent>,
+    pending: VecDeque<QueuedEvent>,
+    reading: bool,
     generation: u64,
+}
+
+// A resource read keeps queue leases until the response is admitted and
+// encoded. A watch whose URI never makes it to the client must be retired.
+// The stdio writer holds a reference until it commits or cancels the frame.
+pub(super) struct Delivery {
+    watches: Watches,
+    action: Mutex<Option<Action>>,
+    encoded: AtomicBool,
+    cancelled: Arc<AtomicBool>,
+}
+
+enum Action {
+    Created(String),
+    Read(String, usize),
+}
+
+impl Delivery {
+    pub(super) fn encoded(&self) {
+        self.encoded.store(true, Ordering::Release);
+    }
+
+    pub(super) fn arm(self: &Arc<Self>, slot: &super::retained::ResponseSlot) {
+        let delivery = self.clone();
+        slot.arm_cancel_hook(move || delivery.cancelled.store(true, Ordering::Release));
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        let success =
+            self.encoded.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire);
+        match self.action.get_mut().take() {
+            Some(Action::Created(uri)) if !success => {
+                self.watches.lock().remove(&uri);
+            }
+            Some(Action::Read(uri, count)) => {
+                let entry = self.watches.lock().get(&uri).cloned();
+                if let Some(entry) = entry {
+                    let mut watch = entry.lock();
+                    watch.reading = false;
+                    if success {
+                        watch.pending.drain(..count);
+                        if watch.pending.is_empty() && watch.live.is_closed() {
+                            self.watches.lock().remove(&uri);
+                        }
+                    } else {
+                        // Another notification lets the client retry this page.
+                        watch.generation += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl McpServer {
+    pub(super) fn track_delivery(&mut self, cancel: Arc<AtomicBool>) -> Arc<Delivery> {
+        let delivery = Arc::new(Delivery {
+            watches: self.live.clone(),
+            action: Mutex::default(),
+            encoded: AtomicBool::new(false),
+            cancelled: cancel,
+        });
+        self.delivery = Some(delivery.clone());
+        delivery
+    }
 }
 
 impl Drop for Watch {
@@ -92,13 +167,17 @@ impl Tools<'_> {
             stamp,
             _permit: permit,
             live,
-            pending: None,
+            pending: VecDeque::new(),
+            reading: false,
             generation: 0,
         };
         self.server
             .live
             .lock()
             .insert(uri.clone(), Arc::new(Mutex::new(watch)));
+        if let Some(delivery) = &self.server.delivery {
+            *delivery.action.lock() = Some(Action::Created(uri.clone()));
+        }
         Ok(Outcome::Structured(json!({"dataset":ds.name,"uri":uri})))
     }
 }
@@ -217,20 +296,34 @@ impl McpServer {
             self.live.lock().remove(uri);
             return None;
         }
+        if w.reading {
+            // Do not let a concurrent reader advance past an uncommitted page.
+            return (!read).then(|| (w.generation, String::new()));
+        }
+        const PAGE: usize = 128;
         let mut out = br#"{"events":["#.to_vec();
         let start = out.len();
         let mut remaining = self.cfg().max_rows;
-        for _ in 0..128 {
-            if w.pending.is_none() {
-                w.pending = w.live.recv_leased().now_or_never().flatten();
-                if w.pending.is_some() {
-                    w.generation += 1;
+        let mut consumed = 0;
+        for _ in 0..PAGE {
+            if (!read || consumed == w.pending.len())
+                && let Some(next) = w.live.recv_leased().now_or_never().flatten()
+            {
+                // A notification-only client must not grow an unlimited second
+                // queue. Resynchronize on overflow just like the engine queue.
+                if w.pending.len() >= PAGE && !matches!(next.event, LiveEvent::Error { .. }) {
+                    w.pending.clear();
+                    drop(next);
+                    w.live.request_reset();
+                } else {
+                    w.pending.push_back(next);
                 }
+                w.generation += 1;
             }
             if !read {
                 break;
             }
-            let Some(next) = w.pending.as_ref() else {
+            let Some(next) = w.pending.get(consumed) else {
                 break;
             };
             let count = match &next.event {
@@ -255,15 +348,23 @@ impl McpServer {
                 return None;
             }
             remaining -= count;
-            w.pending = None;
+            consumed += 1;
         }
         out.extend_from_slice(b"]}");
         if !current(&w) {
             self.live.lock().remove(uri);
             return None;
         }
-        if read && w.pending.is_none() && w.live.is_closed() {
-            self.live.lock().remove(uri);
+        if read {
+            if let Some(delivery) = &self.delivery {
+                w.reading = true;
+                *delivery.action.lock() = Some(Action::Read(uri.to_owned(), consumed));
+            } else {
+                w.pending.drain(..consumed);
+                if w.pending.is_empty() && w.live.is_closed() {
+                    self.live.lock().remove(uri);
+                }
+            }
         }
         Some((w.generation, String::from_utf8(out).ok()?))
     }

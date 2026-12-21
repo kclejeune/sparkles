@@ -690,6 +690,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     const close = () => {
       stopped = true;
       handle?.close();
+      handle = undefined;
       signal?.removeEventListener('abort', close);
       this.results.delete(owner);
     };

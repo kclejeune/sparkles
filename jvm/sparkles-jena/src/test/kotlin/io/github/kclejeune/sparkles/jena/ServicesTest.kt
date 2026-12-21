@@ -5,6 +5,9 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.TimeUnit
 
 class ServicesTest {
     @Test fun viewsAndLiveQueries() {
@@ -21,6 +24,24 @@ class ServicesTest {
                 assertEquals("snapshot", live.next()!!.getString("event"))
                 live.close()
                 assertNull(live.next())
+            }
+        }
+    }
+
+    @Test fun concurrentCloseEndsLiveReads() {
+        SparklesDatasets.memory().use { ds ->
+            repeat(32) {
+                ds.live("SELECT ?s WHERE { ?s <urn:p> ?o }").use { live ->
+                    assertNotNull(live.next())
+                    val ready = CyclicBarrier(2)
+                    val reader = CompletableFuture.supplyAsync {
+                        ready.await(5, TimeUnit.SECONDS)
+                        live.next()
+                    }
+                    ready.await(5, TimeUnit.SECONDS)
+                    live.close()
+                    assertNull(reader.get(5, TimeUnit.SECONDS))
+                }
             }
         }
     }

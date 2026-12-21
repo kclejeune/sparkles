@@ -2010,14 +2010,17 @@ fn run_evidence(
 
 #[napi]
 pub struct NativeLive {
-    live: Arc<sparkles::incr::LiveQuery>,
+    live: Mutex<Option<Arc<sparkles::incr::LiveQuery>>>,
 }
 #[napi]
 impl NativeLive {
     #[napi]
     pub async fn next_event(&self) -> napi::Result<Option<String>> {
         // An idle watcher must not occupy a blocking worker needed by the next write.
-        let Some(queued) = self.live.recv_leased().await else {
+        let Some(live) = self.live.lock().clone() else {
+            return Ok(None);
+        };
+        let Some(queued) = live.recv_leased().await else {
             return Ok(None);
         };
         blocking(move || {
@@ -2031,7 +2034,9 @@ impl NativeLive {
     }
     #[napi]
     pub fn close(&self) {
-        self.live.close();
+        if let Some(live) = self.live.lock().take() {
+            live.close();
+        }
     }
 }
 #[napi]
@@ -2047,13 +2052,13 @@ impl NativeDataset {
             .transpose()?;
         blocking(move || {
             Ok(NativeLive {
-                live: Arc::new(shared.ds.live(
+                live: Mutex::new(Some(Arc::new(shared.ds.live(
                     &query,
                     &sparkles::incr::LiveOptions {
                         after,
                         ..Default::default()
                     },
-                )?),
+                )?))),
             })
         })
         .await

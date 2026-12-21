@@ -1,0 +1,254 @@
+//! Authorization and transport lifecycle for session tools.
+use super::stored_update::{call_for, grant, run, user, writable};
+use super::*;
+use crate::auth::{Endpoint, Level, Principal};
+use crate::mcp::retained::ResponseSlot;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const QUERY: &str = "SELECT ?s WHERE { ?s <http://ex.org/age> ?age }";
+
+#[tokio::test]
+async fn dataset_reads_obey_graph_and_query_endpoint_grants() {
+    let s = writable();
+    let mut g = grant(Level::Read, None);
+    g.graphs = Some(vec!["urn:allowed".into()]);
+    let restricted = user("limited", vec![g]);
+    assert_eq!(
+        run(&s, &restricted, "get_query_reasoning", json!({}))
+            .await
+            .unwrap_err()
+            .status,
+        403
+    );
+    let mut g = grant(Level::Read, None);
+    g.endpoints = Some(vec![Endpoint::GspR]);
+    let p = user("gsp", vec![g]);
+    for (tool, args) in [
+        ("get_query_reasoning", json!({})),
+        ("list_jobs", json!({})),
+        ("get_job", json!({"run":uuid::Uuid::new_v4()})),
+    ] {
+        assert_eq!(
+            run(&s, &p, tool, args).await.unwrap_err().status,
+            403,
+            "{tool}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reasoning_uses_the_info_endpoint_graph_view() {
+    let s = writable();
+    let mut info = grant(Level::Read, None);
+    info.endpoints = Some(vec![Endpoint::Info]);
+    let mut query = grant(Level::Read, None);
+    query.endpoints = Some(vec![Endpoint::Query]);
+    query.graphs = Some(vec!["urn:allowed".into()]);
+    let p = user("whole-info", vec![info, query]);
+    assert!(p.restricted("t"));
+    assert!(run(&s, &p, "get_query_reasoning", json!({})).await.is_ok());
+}
+
+#[tokio::test]
+async fn restricted_view_and_non_admin_writes_are_refused() {
+    let s = writable();
+    let ds = s.state.get("t").unwrap();
+    ds.dataset
+        .views()
+        .put("people", sparkles::incr::ViewDef::table(QUERY))
+        .unwrap();
+    ds.dataset
+        .views()
+        .wait_built("people", Duration::from_secs(5))
+        .unwrap();
+    let mut g = grant(Level::Admin, None);
+    g.graphs = Some(vec!["urn:allowed".into()]);
+    let restricted = user("limited", vec![g]);
+    assert_eq!(
+        run(&s, &restricted, "read_view", json!({"name":"people"}))
+            .await
+            .unwrap_err()
+            .status,
+        403
+    );
+    let writer = user("writer", vec![grant(Level::Write, None)]);
+    let preview = run(
+        &s,
+        &Principal::local(),
+        "merge_branch",
+        json!({"source":"dev"}),
+    )
+    .await
+    .unwrap();
+    for p in [&writer, &restricted] {
+        for (tool, args) in [
+            ("put_view", json!({"name":"other","view":{"query":QUERY}})),
+            ("set_gate", json!({"branch":"main","suites":[]})),
+            (
+                "merge_branch",
+                json!({"source":"dev","dryRun":false,"expect":preview["expect"],
+                "gateOverride":{"reason":"reviewed","checks":["urn:check"]}}),
+            ),
+        ] {
+            assert_eq!(
+                run(&s, p, tool, args).await.unwrap_err().status,
+                403,
+                "{tool}"
+            );
+        }
+    }
+    assert!(ds.dataset.views().get("other").is_none());
+}
+
+async fn watch(s: &McpServer) -> String {
+    let result = run(
+        s,
+        &Principal::local(),
+        "watch_query",
+        json!({"query":QUERY}),
+    )
+    .await
+    .unwrap();
+    result["uri"].as_str().unwrap().to_owned()
+}
+
+async fn read(s: &McpServer, uri: &str) -> Value {
+    let (_, text) = s
+        .read_resource(uri, call_for(Principal::local()))
+        .await
+        .ok()
+        .expect("read live page");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn oversized_live_event_closes_the_resource() {
+    for (max_rows, max_bytes) in [(1, 4096), (20, 64)] {
+        let s = server_with(
+            &[("t", &[FIXTURE])],
+            McpConfig {
+                max_rows,
+                max_bytes,
+                ..Default::default()
+            },
+        );
+        let uri = watch(&s).await;
+        assert!(
+            s.read_resource(&uri, call_for(Principal::local()))
+                .await
+                .is_err()
+        );
+        assert!(s.live.lock().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cancelled_watch_releases_the_subscriber_permit() {
+    let s = fixture_server();
+    let key = Principal::local().rate_key();
+    let mut request = s.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let delivery = request.track_delivery(cancel.clone());
+    let uri = watch(&request).await;
+    assert!(s.state.admission.subscribe(key.clone(), 1).is_err());
+    cancel.store(true, Ordering::Release);
+    drop(request);
+    drop(delivery);
+    assert!(!s.live.lock().contains_key(&uri));
+    assert!(s.state.admission.subscribe(key, 1).is_ok());
+}
+
+#[tokio::test]
+async fn unread_snapshot_does_not_hide_later_notifications() {
+    let s = server_with(
+        &[("t", &[FIXTURE])],
+        McpConfig {
+            watch_interval: Duration::from_millis(5),
+            ..Default::default()
+        },
+    );
+    let uri = watch(&s).await;
+    let mut watcher = s.watcher(
+        Principal::local(),
+        &notify::Watch {
+            uris: vec![uri.clone()],
+            ..Default::default()
+        },
+    );
+    for n in 1..=2 {
+        load(
+            &s.state.get("t").unwrap(),
+            &format!("<urn:s{n}> <http://ex.org/age> {n} ."),
+        );
+        let change = tokio::time::timeout(Duration::from_secs(5), watcher.next())
+            .await
+            .unwrap();
+        assert!(matches!(change, notify::Change::Updated(u) if u == uri));
+    }
+    let body = read(&s, &uri).await;
+    assert_eq!(body["events"][0]["event"], "snapshot");
+    assert_eq!(body["events"][1]["event"], "diff");
+    assert_eq!(body["events"][2]["event"], "diff");
+}
+
+#[tokio::test]
+async fn cancelled_live_frame_preserves_the_page() {
+    let s = fixture_server();
+    let uri = watch(&s).await;
+    let mut request = s.clone();
+    let delivery = request.track_delivery(Arc::new(AtomicBool::new(false)));
+    let original = read(&request, &uri).await;
+    assert_eq!(original["events"][0]["event"], "snapshot");
+    assert!(
+        s.read_resource(&uri, call_for(Principal::local()))
+            .await
+            .is_err()
+    );
+    drop(request);
+    let slot = ResponseSlot::open();
+    delivery.arm(&slot);
+    // The frame was encoded, but the transport cancelled before the write.
+    delivery.encoded();
+    drop(delivery);
+    slot.close();
+    let body = read(&s, &uri).await;
+    assert_eq!(body["events"][0]["event"], "snapshot");
+    assert_eq!(read(&s, &uri).await["events"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_stdio_response_does_not_consume_the_live_snapshot() {
+    let server = server_with(
+        &[("t", &[FIXTURE])],
+        McpConfig {
+            query_memory_bytes: Some(128 << 10),
+            ..Default::default()
+        },
+    );
+    let mut c = Client::start(server.clone());
+    let large_id = "x".repeat(256 << 10);
+    // Failure to encode the URI must retire the newly created subscription.
+    c.send(json!({
+        "jsonrpc":"2.0", "id":large_id, "method":"tools/call",
+        "params":{"_meta":m(),"name":"watch_query","arguments":{"query":QUERY}}
+    }))
+    .await;
+    let refused = c.recv().await;
+    assert_eq!(refused["error"]["data"]["code"], "budget-memory");
+    assert!(server.live.lock().is_empty());
+    let watch = c.structured("watch_query", json!({"query":QUERY})).await;
+    let params = json!({"_meta":m(), "uri":watch["uri"]});
+    // The response cannot echo this ID within the request's memory grant.
+    c.send(json!({
+        "jsonrpc":"2.0", "id":large_id, "method":"resources/read", "params":params
+    }))
+    .await;
+    let refused = c.recv().await;
+    assert_eq!(refused["error"]["data"]["code"], "budget-memory");
+    let retry = c.request(42, "resources/read", params.clone()).await;
+    let body: Value =
+        serde_json::from_str(retry["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["events"][0]["event"], "snapshot");
+    let empty = c.request(43, "resources/read", params).await;
+    assert_eq!(empty["result"]["contents"][0]["text"], r#"{"events":[]}"#);
+}

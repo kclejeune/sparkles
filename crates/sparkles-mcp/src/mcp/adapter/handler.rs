@@ -417,15 +417,26 @@ impl ServerHandler for Adapter {
         let cancel = Arc::new(AtomicBool::new(false));
         let call = self.call(&ctx, cancel.clone()).await?;
         let prep = call.preparation.clone();
-        let work = self.server.read_resource(&request.uri, call);
+        let mut server = self.server.clone();
+        let delivery = matches!(
+            crate::mcp::context::parse_uri(&request.uri),
+            Some((_, crate::mcp::context::Kind::Live, _))
+        )
+        .then(|| server.track_delivery(cancel.clone()));
+        let work = server.read_resource(&request.uri, call);
         tokio::pin!(work);
         let read = tokio::select! {
-            r = &mut work => r,
+            biased;
             () = ctx.ct.cancelled() => {
                 cancel.store(true, Ordering::Relaxed);
                 work.await
             }
+            r = &mut work => r,
         };
+        if delivery.is_some() && ctx.ct.is_cancelled() {
+            cancel.store(true, Ordering::Release);
+            return Err(McpError::internal_error("live read cancelled", None));
+        }
         let (kind, text) = read.map_err(context_error)?;
         // Live events are consumed by each read and must never be replayed from cache.
         let ttl_ms = if kind == crate::mcp::context::Kind::Live {
@@ -446,7 +457,7 @@ impl ServerHandler for Adapter {
                 sparkles::sparql::output::NativeBudget::from_preparation(prep).map_err(map_err)?;
             let owned = budget.text(&text).map_err(map_err)?;
             drop(text);
-            let retained = RetainedResourceResult::new(RetainedResourceParams {
+            let mut retained = RetainedResourceResult::new(RetainedResourceParams {
                 uri: request.uri.clone(),
                 mime_type: kind.mime_type(),
                 text: owned,
@@ -457,6 +468,10 @@ impl ServerHandler for Adapter {
                 preparation: prep.clone(),
             })
             .map_err(map_err)?;
+            if let Some(delivery) = delivery {
+                delivery.arm(&slot);
+                retained.delivery = Some(delivery);
+            }
             slot.park(StagedResponse::Resource {
                 id: ctx.id.clone(),
                 result: retained,
@@ -469,6 +484,9 @@ impl ServerHandler for Adapter {
         let contents = vec![
             ResourceContents::text(text, request.uri.clone()).with_mime_type(kind.mime_type()),
         ];
+        if let Some(delivery) = delivery {
+            delivery.encoded();
+        }
         // resources hold data: fresh for 30 s, and only for this caller
         Ok(ReadResourceResult::new(contents)
             .with_ttl_ms(ttl_ms)
@@ -584,7 +602,8 @@ impl ServerHandler for Adapter {
         let owner = call.principal.access_id();
         let args = request.arguments.unwrap_or_default();
         let modern = modern(&ctx);
-        let server = self.server.clone();
+        let mut server = self.server.clone();
+        let delivery = (name == "watch_query").then(|| server.track_delivery(cancel.clone()));
         let prep = call.preparation.clone();
         let req_id_str = ctx.id.to_string();
         // C18 §9.5: `assert_facts` asks a client that declared elicitation to choose
@@ -757,18 +776,38 @@ impl ServerHandler for Adapter {
                 return CallToolResponse::InputRequired(a);
             }
             match r {
-                Ok(TaskOutcome::Retained(retained)) => {
+                Ok(TaskOutcome::Retained(mut retained)) => {
                     if let Some(slot) = &transport_slot {
+                        if let Some(delivery) = &delivery {
+                            delivery.arm(slot);
+                            retained.delivery = Some(delivery.clone());
+                        }
                         slot.park(StagedResponse::Tool {
                             id: ctx.id.clone(),
                             result: retained,
                         });
                         CallToolResult::default().into()
                     } else {
-                        retained.to_call_tool_result().into()
+                        let result = retained.to_call_tool_result();
+                        if let Some(delivery) = &delivery
+                            && result.is_error != Some(true)
+                        {
+                            delivery.encoded();
+                        }
+                        result.into()
                     }
                 }
-                Ok(TaskOutcome::Fallback(r)) => r.into(),
+                Ok(TaskOutcome::Fallback(r)) => {
+                    if let Some(delivery) = &delivery
+                        && r.is_error != Some(true)
+                    {
+                        if let Some(slot) = &transport_slot {
+                            delivery.arm(slot);
+                        }
+                        delivery.encoded();
+                    }
+                    r.into()
+                }
                 Err(e) => {
                     tracing::error!(target: "sparkles::mcp::adapter", "MCP tool call failed: {e}");
                     fallback_result(Err(ToolError::internal(&ctx.id.to_string())), modern).into()
@@ -778,9 +817,12 @@ impl ServerHandler for Adapter {
         // a client that declared the tasks extension gets a task for a call that runs
         // longer than `task_after`
         let tasks = &self.server.shared.tasks;
-        let as_task = ctx
-            .client_capabilities()
-            .is_some_and(|c| c.supports_tasks())
+        // A session watch must be delivered with this response. A detached
+        // task could outlive its session or never have its URI collected.
+        let as_task = delivery.is_none()
+            && ctx
+                .client_capabilities()
+                .is_some_and(|c| c.supports_tasks())
             && tasks.can_start();
         let after = tokio::time::sleep(self.server.cfg().task_after);
         // `notifications/cancelled` (stdio, legacy sessions) and a closed connection

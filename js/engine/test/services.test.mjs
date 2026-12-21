@@ -67,3 +67,22 @@ test('durable jobs, gate settings and explicit named updates', async () => {
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+test('closed and aborted live iterators release admission before garbage collection', async () => {
+  const ds = Dataset.memory();
+  const retained = [];
+  try {
+    // Keep more than the default 1,000 live handles reachable throughout the test.
+    for (let i = 0; i <= 1000; ++i) {
+      const controller = new AbortController();
+      const live = ds.live('SELECT ?s WHERE { ?s <urn:p> ?o }', { signal: controller.signal });
+      retained.push(live);
+      assert.equal((await live.next()).value.event, 'snapshot');
+      if (i % 2) controller.abort();
+      else await live.return();
+    }
+    assert.equal(retained.length, 1001);
+  } finally {
+    await ds.close();
+  }
+});

@@ -329,6 +329,8 @@ pub struct Shared {
 #[derive(Clone)]
 pub struct McpServer {
     live: live::Watches,
+    // Only the request-local server clone carries a pending transport delivery.
+    delivery: Option<Arc<live::Delivery>>,
     pub state: Arc<AppState>,
     pub shared: Arc<Shared>,
     embedded: Option<Arc<Dataset>>,
@@ -545,6 +547,7 @@ impl McpServer {
             .collect();
         McpServer {
             live: Default::default(),
+            delivery: None,
             state,
             embedded: None,
             ask_read: None,

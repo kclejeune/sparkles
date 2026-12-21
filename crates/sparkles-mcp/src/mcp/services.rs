@@ -202,6 +202,18 @@ impl Tools<'_> {
                 Err(forbidden())
             }
         };
+        // Mirror the HTTP route's whole-dataset and endpoint checks. A graph
+        // filter cannot redact rule text or the setting's input graph names.
+        match op {
+            "get_query_reasoning" => {
+                self.read_endpoint(name, Endpoint::Info)?;
+                if p.view(name, Endpoint::Info).is_some() {
+                    return Err(forbidden());
+                }
+            }
+            "list_jobs" | "get_job" => self.read_endpoint(name, Endpoint::Query)?,
+            _ => {}
+        }
         let jobs = ds.dataset.jobs();
         let caller = sparkles_runtime::jobs::caller(st, name, p);
         let run = || a.run.ok_or_else(missing);

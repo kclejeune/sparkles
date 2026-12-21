@@ -177,8 +177,8 @@ since a protected branch refuses them. Item 1375 runs the gate on complete previ
 returns even a failing verdict without publishing. The preview rolls back interned
 terms and blank node allocations on every exit. Entailment previews pin both named
 branch identities across planning and simulation. A dry run also judges the candidate.
-On other surfaces the CLI, MCP and bindings run the gate on their
-merges but cannot require suites or override ([item 1376](../../ROADMAP-DETAILS.md#tier-3-big-bets)). Commits of
+MCP, Python, Node.js and the JVM expose required suites, run history and
+administrator overrides. Gate management in the CLI and C remains open ([item 1376](../../ROADMAP-DETAILS.md#tier-3-big-bets)). Commits of
 the embedding worker, which a protected branch accepts beside merges, are not gated.
 
 Item 1138 adds `chk:LintCheck` for a stored query pinned by version and digest or

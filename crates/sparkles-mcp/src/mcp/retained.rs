@@ -740,6 +740,7 @@ struct RetainedCallInner {
 /// charged under its originating query/call credit until the last owner drops.
 #[derive(Clone)]
 pub(super) struct RetainedCallResult {
+    pub(super) delivery: Option<Arc<super::live::Delivery>>,
     inner: Arc<RetainedCallInner>,
 }
 
@@ -805,6 +806,7 @@ impl RetainedCallResult {
             .map_err(map_final)?;
         budget.check().map_err(|e| err_ctx.engine(e))?;
         Ok(Self {
+            delivery: None,
             inner: Arc::new(RetainedCallInner {
                 kind,
                 modern,
@@ -839,6 +841,7 @@ impl RetainedCallResult {
         let credit = budget.reserve(arc_bytes::<RetainedCallInner>()?)?;
         budget.check()?;
         Ok(Self {
+            delivery: None,
             inner: Arc::new(RetainedCallInner {
                 kind,
                 modern,
@@ -860,6 +863,7 @@ impl RetainedCallResult {
     ) -> Self {
         let receipt = fallback.receipt.clone();
         Self {
+            delivery: None,
             inner: Arc::new(RetainedCallInner {
                 kind: RetainedCallKind::CommittedFallback(Box::new(receipt)),
                 modern,
@@ -1053,6 +1057,7 @@ struct RetainedResourceInner {
 /// An immutable, `Arc`-shared MCP `resources/read` result held under query credit.
 #[derive(Clone)]
 pub(super) struct RetainedResourceResult {
+    pub(super) delivery: Option<Arc<super::live::Delivery>>,
     inner: Arc<RetainedResourceInner>,
 }
 
@@ -1086,6 +1091,7 @@ impl RetainedResourceResult {
         let credit = budget.reserve(total)?;
         budget.check()?;
         Ok(Self {
+            delivery: None,
             inner: Arc::new(RetainedResourceInner {
                 uri,
                 mime_type,
@@ -1384,6 +1390,20 @@ impl StagedResponse {
     ) -> Bytes {
         match self.encode_frame(framing) {
             Ok(bytes) => {
+                // A fallback error frame must leave the live page retryable and
+                // must never publish a watch whose URI was refused.
+                let delivery = match &self {
+                    Self::Resource { result, .. } => result.delivery.as_ref(),
+                    Self::Tool { result, .. }
+                        if matches!(result.inner.kind, RetainedCallKind::Structured(_)) =>
+                    {
+                        result.delivery.as_ref()
+                    }
+                    _ => None,
+                };
+                if let Some(delivery) = delivery {
+                    delivery.encoded();
+                }
                 let trim_prep = self.trim_preparation();
                 drop(self);
                 trim_prep.trim_grant();

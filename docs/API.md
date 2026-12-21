@@ -13807,7 +13807,7 @@ sparkles mcp --url URL [--token TOKEN] [--insecure-http]
 | `--max-rows-produced N` | `0` | Rows that all the operators of a call's query produce together. `0` means unlimited. |
 | `--mcp-max-rows N` / `--mcp-max-bytes N` | `1000` / `1048576` | Largest `maxRows` / `maxBytes` of `sparql_query`. `--mcp-max-bytes` also bounds structured content for templates, composite tools and `link_entities` with evidence. |
 | `--max-concurrent N` | `4` | Tool calls running at once. Further calls wait, and their timeout runs while they wait. |
-| `--allow-update` | off | Offers `sparql_update` and opens the databases for writing. Without it the process never writes. |
+| `--allow-update` | off | Opens the databases for writing and enables the [MCP write tools](#the-write-tool). |
 | `--no-scratch-expiry` | off | With `--allow-update`, the session otherwise deletes the idle scratch branches of every dataset whose `memory.scratchBranches.ttl` is set, once when it opens the databases and every ten minutes after that (see [Memory writes](#memory-writes)). The flag turns that off for the session. |
 | `--allow-service` | off | Allows `SERVICE` in queries. |
 | `--outbound-allow-private`, `--outbound-block-private`, `--outbound-allow HOST_OR_CIDR`, `--outbound-timeout S`, `--outbound-max-mb N` | private blocked, none, `60`, `256` | Where an allowed `SERVICE` may connect, as for `sparkles serve`. |
@@ -13924,7 +13924,7 @@ profiles are defined in one table of the server.
 | `all` | Every tool. |
 | `explore` | `list_datasets`, `describe_schema`, `draft_shapes`, `diff_schema`, `sparql_query`, `explain_query`, `describe_resource`, `impact_analysis`, `recommend`, `explain_path`, `find_paths`, `graph_algorithm`, `list_commits`, `list_changes`, `search_text`, `search_semantic`, `similar_entities`, `check_query`, `similar_queries`, `community_reports`, `why_empty`, `ask`, `share_query`, `explain_inference`, `graphql_query`, `ontology_entities`, `ontology_entity`, `ontology_dl_query` and `ontology_parse`. |
 | `memory` | `list_datasets`, `describe_schema`, `sparql_query`, `describe_resource`, `search_text`, `search_semantic`, `similar_entities`, `check_query`, `similar_queries`, `shape_template`, `link_entities`, `recall`, `community_reports`, `read_chunks`, `list_sources`, `ingest_profile`, `assert_facts`, `register_source`, `propose_claims`, `withdraw_claims`, `resolve_evidence` and `find_evidence_dependents`. |
-| `admin` | `list_datasets`, `describe_schema`, `draft_shapes`, `diff_schema`, `sparql_query`, `explain_query`, `list_commits`, `list_changes`, `validate_shacl`, `validate_shex`, `format`, `lint`, `ontology_axioms`, `ontology_entities`, `ontology_entity`, `ontology_classify`, `ontology_dl_query`, `ontology_parse`, `entailment_diff`, `review_claims`, `resolve_identities`, `sparql_update`, the branch tools and the resource catalog tools. |
+| `admin` | `list_datasets`, `describe_schema`, `draft_shapes`, `diff_schema`, `sparql_query`, `explain_query`, `list_commits`, `list_changes`, `validate_shacl`, `validate_shex`, `format`, `lint`, `ontology_axioms`, `ontology_entities`, `ontology_entity`, `ontology_classify`, `ontology_dl_query`, `ontology_parse`, `entailment_diff`, `review_claims`, `resolve_identities`, `sparql_update`, the branch and resource catalog tools, and all [view, job, reasoning and gate tools](#views-jobs-reasoning-and-gates). |
 
 The resource catalog tools are `catalog_sources`, `catalog_plan`, `catalog_harvest`,
 `catalog_import_lock`, `catalog_manifest`, `catalog_load`, `catalog_reload`,
@@ -13960,9 +13960,8 @@ or production limit means unlimited. The `session` object reports `maxConcurrent
 
 ### Tools
 
-Tools appear in this order. All but `sparql_update`, `assert_facts`, `create_branch`,
-`merge_branch` and `delete_branch` are read-only
-(`annotations: {"readOnlyHint": true, "openWorldHint": false}`). `sparql_query` is
+The server marks read-only tools with `readOnlyHint: true`. The
+[write tools](#the-write-tool) require updates to be enabled. `sparql_query` is
 open-world when SERVICE is allowed, `search_semantic` is open-world because query text
 goes to the index's embedding provider, and `ask` is open-world because prompts go to the
 configured model providers. The common arguments are:
@@ -14034,10 +14033,10 @@ configured model providers. The common arguments are:
 | `ingest_profile` | `name` (`default`), `timeoutSeconds` (30) | `{dataset, name, stored?, classes, predicates: [{iri, label?, object, datatypes?, languages?, ranges?}], shapes?, labelPredicate, language?, vocabulary?, keepText?, schema, prefixes}`: the vocabulary to extract in, with a JSON Schema for an extraction whose class and predicate members are enumerations. |
 | `list_branches` | none | `{dataset, branches: [{name, head, created, lastChange, upstream, from?, ahead, behind, protected, scratch, creator?, keep?, expires?, expiresSoon?, note?}]}`: the branches the caller may see, `main` first. `scratch` marks a branch made by `create_branch`, with its `creator`, `keep` for a kept branch and, when the server expires idle scratch branches, the time it will expire. `expiresSoon` marks an expiry within the dataset's `memory.scratchBranches.notifyBefore`. |
 | `create_branch` | `name` (required), `from` (`main`), `at` (a commit or selector of `from`), `note`, `keep` (false) | `{dataset, name, head, created, scratch: true, creator, keep?, from, expires?}`: a new [scratch branch](#memory-writes). With `keep: true` it never expires. |
-| `merge_branch` | `source` (required), `target` (`main`), `dryRun` (true), `expect: {source, target}` (required with `dryRun: false`), `message`, `squash`, `changes` (0–100, with `dryRun`), `timeoutSeconds` (30) | A preview as for `sparql_update` with `mergeable`, `conflicts?`, `expect` and `merge` (the fields of [`GET /$/merge/{ds}`](#merges)), or the merge's report with `committed`. |
+| `merge_branch` | `source` (required), `target` (`main`), `dryRun` (true), `expect: {source, target, sourceId?, targetId?}`, `gateOverride: {reason, checks}`, `message`, `squash`, `changes` (0–100, with `dryRun`), `timeoutSeconds` (30) | A preview as for `sparql_update` with `mergeable`, `conflicts?`, `expect` and `merge` (the fields of [`GET /$/merge/{ds}`](#merges)), or the merge's report with `committed`. |
 | `delete_branch` | `name` (required), `force` (false) | `{dataset, deleted}`. A branch with commits its upstream does not have needs `force`. |
 
-Every tool except `sparql_query`, `graphql_query` and `recall` declares an
+Every tool except `sparql_query`, `read_view`, `graphql_query` and `recall` declares an
 `outputSchema` and returns `structuredContent` plus the same object as one compact JSON
 text block. `tools/list` has the complete JSON Schemas.
 
@@ -14289,7 +14288,46 @@ no longer keeps fails with `unknown-commit` (410), with a message such as
 the commits the dataset still keeps. All internal queries of one call read one snapshot,
 and `describe_schema` cursors are bound to their snapshot.
 
+### Views, jobs, reasoning and gates
+
+The `admin` profile includes these tools. Each accepts `dataset`. The same grants
+and branch restrictions apply when a tool is selected individually.
+
+| Tool | Arguments besides `dataset` | Result |
+|---|---|---|
+| `list_views` | None. | The readable views with their columns, commits and row counts. |
+| `read_view` | `name`, optional `maxRows`, `offset` or `cursor`. | The table rows in `sparql_query` format, subject to view access checks. |
+| `watch_query` | `query` and optional `after` commit. | The dataset and a session-local [live resource URI](#resources-and-prompts). |
+| `put_view` | `name` and a `view` definition. | The saved view. An administrator needs access to every affected branch. |
+| `rebuild_view` | `name`. | The name of the view queued for rebuilding. |
+| `delete_view` | `name`. | Whether the view was deleted. |
+| `list_jobs` | Optional `state`, `definition`, `limit` and `cursor`. | A page of visible runs. This and `get_job` require query access. |
+| `get_job` | A `run` UUID. | The redacted run record, or null when absent. |
+| `submit_job` | `definition`, `payload`, `idempotencyKey` and optional `inputs`, `checkpoint` and `message`. | The submission receipt, including the run UUID. |
+| `cancel_job` | A `run` UUID. | The cancellation result. |
+| `list_deliveries` | Optional `after` delivery UUID and `limit`. | The delivery records visible to the caller. |
+| `list_recurring_jobs` | None. | The recurring job definitions. |
+| `put_recurring_job` | `name` and `schedule`. | The saved recurring definition. |
+| `pause_recurring_job` | `name` and `paused`. | The updated schedule. Passing `false` resumes it. |
+| `delete_recurring_job` | `name`. | A deletion acknowledgement. |
+| `get_query_reasoning` | None. | The dataset and its `setting`. The rules and input graph names require whole-dataset access through the `info` endpoint. |
+| `set_query_reasoning` | `setting`, or null to clear it. | The resulting query-time reasoning setting. An administrator can change an unlocked setting. |
+| `get_gate` | `branch`. | The required gate suites and their current status. |
+| `set_gate` | `branch` and `suites`. | The pinned suites. A branch administrator can clear the requirement with an empty list. |
+| `gate_runs` | `branch` and optional `limit` and `after`. | A page of merge checks with staleness information and the next cursor. |
+
 ### The write tool
+
+The update switches enable these groups of write tools, subject to the caller's grants.
+
+- `sparql_update`, `assert_facts`, `register_source`, `propose_claims`, `review_claims` and `withdraw_claims` change data or evidence.
+- `create_branch`, `handoff_branch`, `merge_branch`, `delete_branch` and `set_gate` manage branches and their checks.
+- `put_view`, `rebuild_view`, `delete_view` and `set_query_reasoning` change dataset settings or views.
+- `submit_job`, `cancel_job`, `put_recurring_job`, `pause_recurring_job` and `delete_recurring_job` manage jobs.
+- `catalog_load`, `catalog_reload`, `catalog_install_bundle` and `catalog_mint_iri` write through the resource catalog.
+
+The switches also control stored updates, `ontology_axioms` with `add` or `remove`
+and `ontology_classify` with a `target` graph.
 
 `sparql_update` is off by default. The operator turns it on with `sparkles mcp
 --allow-update` or `sparkles serve --mcp-allow-update`, and a `--read-only` server never
@@ -14412,7 +14450,11 @@ made that change. A grant that leaves out the `merge` endpoint allows no merge a
 preview. A merge with conflicts fails with `merge-conflict` (409), because conflicts are
 resolved by a person on the merge page or with `sparkles merge`. A merge with `dryRun:
 false` needs the `expect` heads of a preview and fails with `head-moved` when either
-branch moved since. Deleting a protected branch needs `admin`. `merge_branch` and
+branch moved since. The preview also returns `expect.sourceId` and
+`expect.targetId`. A target administrator with whole-branch access can supply
+`gateOverride` with a `reason` and the IRIs of all blocking `checks`. An override
+requires all four preview fields so a branch replacement invalidates it.
+Deleting a protected branch needs `admin`. `merge_branch` and
 `delete_branch` are marked destructive, and `create_branch` is not.
 
 `sparkles serve --mcp-scratch-branch-ttl DURATION`, such as `24h`, deletes each scratch
@@ -14482,21 +14524,27 @@ expire. `--no-scratch-expiry` turns this off for one session, and a session with
 
 ### Resources and prompts
 
-Each dataset the caller may read has two resources, and each stored query that the
-caller may run as a tool has one. A dataset with memory settings has a third for a
-caller with `write` on it:
+Resource access follows dataset, branch and stored query permissions. A live
+resource belongs to the session that called `watch_query`.
 
 | URI | `mimeType` | Content |
 |---|---|---|
+| `sparkles://{ds}/live/{uuid}` | `application/json` | Each read returns a page of unread events. A failed or cancelled delivery leaves that page available for retry. |
 | `sparkles://{ds}/schema` | `application/json` | The `describe_schema` summary at the head commit, for the default graph with default reasoning. |
 | `sparkles://{ds}/prefixes` | `application/sparql-query` | The dataset's prefixes as `PREFIX` lines. |
 | `sparkles://{ds}/queries/{name}` | `application/json` | The stored query: `{dataset, name, tool, version, description, query, parameters}`. |
 | `sparkles://{ds}/memory/review` | `application/json` | The [open review items](#open-review-items) of the dataset's memory inbox, the `review` member of the maintenance answer. Listed for a dataset with memory settings to a caller with `write` on it. |
 | `sparkles://{ds}/branches` | `application/json` | `{dataset, creator, notifyBefore?, branches: [{name, head, created, lastChange, ahead, keep?, expires?, expiresSoon?}], expiring}`: the scratch branches the caller created, and the names of those that expire within the dataset's `notifyBefore`. Listed to a caller who gets `create_branch`, which needs `--mcp-allow-update`. |
 
-`resources/list` returns them sorted by URI, and `resources/templates/list` returns the
-five URI templates. A `resources/read` result may be cached for 30 seconds by the caller
-only (`ttlMs: 30000`, `cacheScope: "private"`). An unknown URI, or a dataset the caller
+`watch_query` requires stdio or a stateful HTTP session. It returns a URI directly
+and `resources/list` omits it. Live reads have `ttlMs: 0`. The `events` array holds
+a snapshot or reset followed by changes, or only changes after an earlier page.
+Rows carry terms, count and position. A diff reports additions and removals or a
+changed boolean value. A single event over the row or byte limit closes the watch.
+Session termination releases all its watches.
+
+`resources/list` sorts listed resources by URI. Other reads use a private
+30-second cache lifetime. An unknown URI, or a dataset the caller
 cannot read, is `-32602`. Hosts choose resources as context for the model, so the tools
 remain the main interface.
 
@@ -14643,7 +14691,7 @@ five-second attempt.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--mcp` | off | Serves the MCP tools at `/$/mcp`. |
-| `--mcp-allow-update` | off | Offers `sparql_update`, `assert_facts`, `create_branch`, `merge_branch` and `delete_branch`. It has no effect, and logs a warning, on a `--read-only` server. |
+| `--mcp-allow-update` | off | Enables the [MCP write tools](#the-write-tool). A read-only server logs a warning and ignores this option. |
 | `--mcp-scratch-branch-ttl DURATION` | off | Deletes scratch branches idle for longer than the duration, in every dataset whose `memory.scratchBranches.ttl` does not say otherwise (see [Memory writes](#memory-writes)). |
 | `--mcp-allow-service` | off | Allows `SERVICE` in MCP queries. `--no-service` still wins, and with auth the caller needs `federate`. |
 | `--mcp-dataset PATTERN` | all | The datasets MCP may show, by name or `*` pattern (repeatable). Permissions still apply within them. |

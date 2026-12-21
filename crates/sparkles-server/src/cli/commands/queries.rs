@@ -280,12 +280,14 @@ pub fn run(args: QueriesArgs, opts: StoreOptions) -> Result<()> {
             no_mcp,
             message,
         } => {
+            let mut explicit_visibility = false;
             let def: Definition = match json {
                 Some(f) => {
                     let mut j: Value =
                         serde_json::from_slice(crate::cli::common::read_text(&f)?.as_bytes())
                             .with_context(|| format!("{}: not JSON", f.display()))?;
                     if let Some(o) = j.as_object_mut() {
+                        explicit_visibility = o.contains_key("visibility");
                         for k in ["name", "dataset", "version", "message"] {
                             o.remove(k);
                         }
@@ -324,7 +326,12 @@ pub fn run(args: QueriesArgs, opts: StoreOptions) -> Result<()> {
                 }
             };
             let Some(loc) = loc else {
-                let mut body = serde_json::to_value(def)?;
+                // Definition skips dataset visibility on serialization. Keep an
+                // explicit publication distinct from an ordinary edit.
+                let mut body = serde_json::to_value(&def)?;
+                if explicit_visibility {
+                    body["visibility"] = serde_json::to_value(def.visibility)?;
+                }
                 if let Some(m) = message {
                     body["message"] = Value::String(m);
                 }
@@ -570,7 +577,30 @@ impl RemoteTarget<'_> {
         {
             req = req.header("Sparkles-Query-Owner", owner);
         }
-        if let Some(b) = body {
+        if let Some(mut b) = body {
+            if action == "put" && b.get("visibility").is_none() {
+                if self.owner.is_some() {
+                    b["visibility"] = "private".into();
+                } else {
+                    // An unqualified name can also resolve to the caller's own
+                    // private definition. Pin the version whose visibility we use.
+                    let current = remote.req(Method::GET, &path).send()?;
+                    if current.status() == reqwest::StatusCode::NOT_FOUND {
+                        req = req.header(reqwest::header::IF_NONE_MATCH, "*");
+                    } else {
+                        let current = remote.check(Ok(current), Some(ds))?;
+                        let etag = current
+                            .headers()
+                            .get(reqwest::header::ETAG)
+                            .context("stored query has no version tag")?
+                            .clone();
+                        req = req.header(reqwest::header::IF_MATCH, etag);
+                        if let Some(visibility) = current.json_value()?.get("visibility") {
+                            b["visibility"] = visibility.clone();
+                        }
+                    }
+                }
+            }
             req = req
                 .header("Content-Type", "application/json")
                 .body(b.to_string());
