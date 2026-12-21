@@ -25,7 +25,7 @@ use super::cursor::collect_plan;
 use super::exec::join_tables;
 use super::plan::{ActiveGraph, Kind, Node, Planner, collect_pattern_vars, join_est};
 use super::query_memory::QueryMemoryLease;
-use super::table::{Table, VarId};
+use super::table::{Materialized, Table, VarId};
 use crate::error::Result;
 use crate::id::Id;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -268,9 +268,9 @@ pub(super) fn run(
     vars: &[VarId],
     cache: Option<&mut Option<Box<super::lateral_batch::Template>>>,
     left_estimate: f64,
-) -> Result<(Table, super::lateral_batch::LateralRunStats)> {
-    if let Some(res) = super::lateral_batch::run_lateral(ctx, spec, l, vars, cache)? {
-        return Ok(res);
+) -> Result<(Materialized<'static>, super::lateral_batch::LateralRunStats)> {
+    if let Some((rows, stats)) = super::lateral_batch::run_lateral(ctx, spec, l, vars, cache)? {
+        return Ok((Materialized::plain(rows), stats));
     }
     let mut layout = super::checked_layout::Layout::unchecked(false);
     layout.slots::<Option<usize>>(spec.keys.len())?;
@@ -318,7 +318,7 @@ pub(super) fn run(
     let count = if per_solution { l.len() } else { order.len() };
     // The eager kernel has consumed the left input. A short cursor batch
     // (including a pushed-down limit) never starts speculative work.
-    if left_estimate >= 1024.0
+    let output = if left_estimate >= 1024.0
         && l.len() >= 1024
         && order.len() > 1
         && spec.service.is_none()
@@ -328,6 +328,8 @@ pub(super) fn run(
         && rayon::current_num_threads() > 1
     {
         use rayon::prelude::*;
+        drop(out);
+        let mut merged = Materialized::empty_fast(ctx, vars, &[])?;
         for batch in order.chunks(256) {
             ctx.check()?;
             let results: Vec<_> = crate::store::tier::LocalOnly::parallel(|| {
@@ -351,20 +353,17 @@ pub(super) fn run(
                     })
                     .collect::<Result<Vec<_>>>()
             })?;
-            // The indexed parallel iterator retains the sequential key order.
-            for (rows, n, _hold) in results {
-                ctx.check_output(out.len().saturating_add(rows.len()), vars.len())?;
-                out.append(rows);
-                solutions += n;
-            }
+            solutions += append_parallel_batch(ctx, &mut merged, results)?;
         }
+        merged.into_lease_owned(ctx)?
     } else {
         for key in &order {
             solutions += run_group(ctx, spec, l, key, &groups[key], vars, &mut out)?;
         }
-    }
+        Materialized::plain(out)
+    };
     Ok((
-        out,
+        output,
         super::lateral_batch::LateralRunStats {
             groups: count,
             solutions,
@@ -372,6 +371,28 @@ pub(super) fn run(
             batched: false,
         },
     ))
+}
+
+// Admit growing the destination while all worker tables are still paid for.
+// Its capacity stays charged while later batches run and passes to the parent.
+fn append_parallel_batch(
+    ctx: &Ctx,
+    merged: &mut Materialized<'_>,
+    results: Vec<(Table, usize, Option<QueryMemoryLease>)>,
+) -> Result<usize> {
+    let total = results.iter().fold(merged.table.len(), |n, (rows, ..)| {
+        n.saturating_add(rows.len())
+    });
+    ctx.check_output_rows(total)?;
+    merged.reserve_rows(ctx, total)?;
+    let mut solutions = 0;
+    // The indexed parallel iterator retains the sequential key order.
+    for (rows, n, _hold) in results {
+        ctx.check()?;
+        merged.table.append(rows);
+        solutions += n;
+    }
+    Ok(solutions)
 }
 
 /// Evaluate one outer key group of `spec` by per-key substitution and append its joined
@@ -442,8 +463,13 @@ fn run_group_into(
     let (input, _) = collect_plan(ctx, &node)?;
     let r = input.as_table();
     let solutions = r.len();
+    let right_rows = if spec.optional.is_some() {
+        solutions.max(1)
+    } else {
+        solutions
+    };
     let hold = parallel
-        .then(|| reserve_group(ctx, group_rows.len(), solutions, vars.len()))
+        .then(|| reserve_group(ctx, group_rows.len(), right_rows, vars.len()))
         .transpose()?;
     let rows = l.take_rows(group_rows);
     let joined = match &spec.optional {
@@ -483,4 +509,36 @@ fn parallel_group_credit_precedes_the_join_and_lasts_until_merge() {
     drop(first);
     assert!(reserve_group(&ctx, 32, 32, 2).is_ok());
     assert!(reserve_group(&ctx, usize::MAX, 2, 1).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn parallel_lateral_retains_previous_batches_during_worker_admission() {
+    let store = crate::store::Store::in_memory(Default::default());
+    let mut ctx = Ctx::new(store.snapshot());
+    ctx.mem_limit = 36_000;
+    let vars = [0, 1];
+    let mut merged = Materialized::empty_fast(&ctx, &vars, &[]).unwrap();
+    for _ in 0..2 {
+        let batch = (0..256)
+            .map(|_| {
+                let lease = reserve_group(&ctx, 1, 1, 2).unwrap();
+                let mut table = Table::new(vars.to_vec());
+                table.push_row(&[Id::UNDEF; 2]);
+                (table, 1, Some(lease))
+            })
+            .collect();
+        assert_eq!(
+            append_parallel_batch(&ctx, &mut merged, batch).unwrap(),
+            256
+        );
+    }
+    assert_eq!(merged.table.len(), 512);
+    // A worker needing 28 KiB would fit alongside just one 4 KiB batch.
+    // The second batch is still live when the next worker starts.
+    assert!(reserve_group(&ctx, 256, 7, 2).is_err());
+    let output = merged.into_lease_owned(&ctx).unwrap();
+    assert!(reserve_group(&ctx, 256, 7, 2).is_err());
+    drop(output);
+    assert!(reserve_group(&ctx, 256, 7, 2).is_ok());
 }

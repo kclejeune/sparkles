@@ -245,6 +245,7 @@ impl Store {
         if h.source.id.is_nil()
             || h.branch_id.is_nil()
             || h.next_bnode >= Id::LOCAL_BNODE_BIT
+            || crate::branch::bnode_ordinal(h.next_bnode) >= h.next_ordinal
             || !(1..=u16::MAX as u64 + 1).contains(&h.next_ordinal)
             || h.settings.keys().any(|n| !settings().any(|file| n == file))
         {

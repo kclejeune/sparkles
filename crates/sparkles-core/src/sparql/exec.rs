@@ -2029,7 +2029,8 @@ pub(super) fn apply_kernel<'ctx>(
             c.insert("lateralPlans".into(), st.plans.into());
             c.insert("lateralBatched".into(), usize::from(st.batched).into());
             counters = Some(c);
-            t
+            output_lease = t.lease;
+            t.table
         }
         Kind::RegisteredProperty(spec) => {
             let input = child(0, infos)?;

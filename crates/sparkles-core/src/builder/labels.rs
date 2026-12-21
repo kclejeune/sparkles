@@ -58,7 +58,13 @@ impl LabelScope {
                 .ok_or_else(|| Error::invalid("invalid stored blank node in archive"))?
                 .payload();
             let ordinal = crate::branch::bnode_ordinal(id);
-            if ordinal >= ordinals || (ordinal == 0 && id >= next.load(Ordering::Relaxed)) {
+            // A branch export can continue allocating in a nonzero range.
+            // As in WriteTxn::bnode_allocated, other ranges can be inherited
+            // from a fork or merge and need only have been issued.
+            let frontier = next.load(Ordering::Relaxed);
+            if ordinal >= ordinals
+                || (ordinal == crate::branch::bnode_ordinal(frontier) && id >= frontier)
+            {
                 return Err(Error::invalid(
                     "blank node outside archive allocation range",
                 ));

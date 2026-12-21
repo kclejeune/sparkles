@@ -888,6 +888,11 @@ impl<R: Read> ThriftReader<R> {
             let mut last = 0;
             while let Some((id, ty)) = self.field(&mut last)? {
                 match (id, ty) {
+                    (1, ttype::STRUCT) if stored_labels => {
+                        // SPKX stores prefixes once in its header. Reject a
+                        // declaration before decoding or retaining its strings.
+                        return bad("prefix declaration in archive data block");
+                    }
                     (1, ttype::STRUCT) => {
                         let mut m = self.strings(0)?;
                         terms.prefixes.insert(
@@ -2135,6 +2140,12 @@ mod tests {
         o.string_field(2, "http://example.org/").unwrap();
         o.end().unwrap();
         o.end().unwrap();
+        // Ordinary Thrift accepts this declaration. An archive block must
+        // reject it even before the declaration's strings are available.
+        for bytes in [&o.w[..1], &o.w[..]] {
+            let error = read_archive_block(bytes, &mut |_| unreachable!()).unwrap_err();
+            assert!(error.0.contains("prefix declaration"), "{error:?}");
+        }
         // triple ex:s ex:p 42 (valInteger), then ex:s ex:p 1.50 (valDecimal), 2.5 (valDouble)
         for value in 0..3 {
             o.inline[0] = 0;

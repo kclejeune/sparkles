@@ -68,6 +68,114 @@ fn source(dir: &std::path::Path) -> Store {
     s
 }
 
+// Change the SPKX header or insert a block and reseal the trailer, so the
+// regression exercises the decoder rather than the digest check.
+fn edited_archive(
+    original: &[u8],
+    edit: impl FnOnce(&mut serde_json::Value),
+    extra: &[u8],
+) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let end = 12 + u32::from_be_bytes(original[8..12].try_into().unwrap()) as usize;
+    let mut header = serde_json::from_slice(&original[12..end]).unwrap();
+    edit(&mut header);
+    let header = serde_json::to_vec(&header).unwrap();
+    let mut bytes = original[..8].to_vec();
+    for block in [header.as_slice(), extra] {
+        if !block.is_empty() {
+            bytes.extend_from_slice(&(block.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(block);
+        }
+    }
+    bytes.extend_from_slice(&original[end..original.len() - 32]);
+    let digest = Sha256::digest(&bytes);
+    bytes.extend_from_slice(&digest);
+    bytes
+}
+
+#[test]
+fn archive_prefix_declarations_are_refused_under_a_tight_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(dir.path());
+    let mut archive = Vec::new();
+    src.export_archive(&mut archive, &Default::default())
+        .unwrap();
+    // A compact Thrift prefixDecl for each key. These entries would build
+    // an independent prefix map even though the archive has its own header.
+    let mut prefixes = Vec::new();
+    for i in 0..8192 {
+        prefixes.extend_from_slice(&[0x1c, 0x18, 4]);
+        prefixes.extend_from_slice(format!("{i:04}").as_bytes());
+        prefixes.extend_from_slice(b"\x18\x04urn:\0\0");
+    }
+    let wire = edited_archive(&archive, |_| {}, &prefixes);
+    let dst = dir.path().join("copy");
+    // Leave only one MiB above the minimum builder grant.
+    let pool = sparkles_core::sparql::pool::QueryPool::new(129 << 20);
+    let err = Store::import_archive_with(
+        wire.as_slice(),
+        &dst,
+        &Default::default(),
+        &Default::default(),
+        Some(&pool),
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("prefix declaration"), "{err}");
+    assert_eq!(pool.domain_stats().work_reserved, 0);
+    assert!(!dst.exists());
+}
+
+#[test]
+fn branch_archive_validates_the_active_blank_node_frontier() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(dir.path());
+    src.create_branch("dev", &Default::default()).unwrap();
+    let dev = src.branch("dev").unwrap();
+    upd(&dev, "INSERT DATA { <urn:dev> <urn:p> [] }");
+    let old = select(&dev, "SELECT ?o { <urn:dev> <urn:p> ?o }");
+    let stored = sparkles_core::store::parse_bnode_label(old[0].strip_prefix("_:").unwrap())
+        .unwrap()
+        .payload();
+    let ordinal = sparkles_core::branch::bnode_ordinal(stored);
+    assert_ne!(ordinal, 0);
+    let mut archive = Vec::new();
+    dev.export_archive(&mut archive, &Default::default())
+        .unwrap();
+    let dst = dir.path().join("copy");
+    let import =
+        |bytes: &[u8]| Store::import_archive(bytes, &dst, &Default::default(), &Default::default());
+    let collision = edited_archive(
+        &archive,
+        |h| {
+            assert_eq!(h["nextBnode"], stored + 1);
+            h["nextBnode"] = stored.into();
+        },
+        &[],
+    );
+    let err = import(&collision).unwrap_err();
+    assert!(
+        err.to_string().contains("outside archive allocation range"),
+        "{err}"
+    );
+    assert!(!dst.exists());
+    let unissued = edited_archive(&archive, |h| h["nextOrdinal"] = ordinal.into(), &[]);
+    let err = import(&unissued).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid archive metadata"),
+        "{err}"
+    );
+    assert!(!dst.exists());
+    import(&archive).unwrap();
+    let copy = Store::open(&dst, Default::default()).unwrap();
+    assert_eq!(dump(&dev), dump(&copy));
+    upd(&copy, "INSERT DATA { <urn:fresh> <urn:p> [] }");
+    let fresh = select(&copy, "SELECT ?o { <urn:fresh> <urn:p> ?o }");
+    assert_eq!(select(&copy, "SELECT ?o { <urn:dev> <urn:p> ?o }"), old);
+    assert_ne!(old, fresh);
+    assert_eq!(fresh[0], format!("_:b{:x}", stored + 1));
+}
+
 #[test]
 fn archive_round_trip_keeps_the_cut_and_rejects_damaged_streams() {
     let dir = tempfile::tempdir().unwrap();
