@@ -520,6 +520,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> _QueryResult: ...
     async def select(
         self,
@@ -537,6 +538,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> QuerySolutions: ...
     async def ask(
         self,
@@ -554,6 +556,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> bool: ...
     async def construct(
         self,
@@ -571,6 +574,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> QueryTriples: ...
     async def select_cursor(
         self,
@@ -588,6 +592,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
         batch_rows: int = 4096,
         batch_bytes: int = 1048576,
         allow_materialization: bool = True,
@@ -608,6 +613,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
         batch_rows: int = 4096,
         batch_bytes: int = 1048576,
         allow_materialization: bool = True,
@@ -628,6 +634,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
         batch_rows: int = 4096,
         batch_bytes: int = 1048576,
         allow_materialization: bool = True,
@@ -677,6 +684,7 @@ class Dataset:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> _QueryResult: ...
     async def select(
         self,
@@ -697,6 +705,7 @@ class Dataset:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> QuerySolutions: ...
     async def ask(
         self,
@@ -717,6 +726,7 @@ class Dataset:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> bool: ...
     async def construct(
         self,
@@ -737,6 +747,7 @@ class Dataset:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> QueryTriples: ...
     async def update(
         self,
@@ -1011,6 +1022,7 @@ class Dataset:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
         batch_rows: int = 4096,
         batch_bytes: int = 1048576,
         allow_materialization: bool = True,
@@ -1034,6 +1046,7 @@ class Dataset:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
         batch_rows: int = 4096,
         batch_bytes: int = 1048576,
         allow_materialization: bool = True,
@@ -1124,6 +1137,7 @@ class Transaction:
         cancel: CancelToken | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> _QueryResult: ...
     async def select(
         self,
@@ -1143,6 +1157,7 @@ class Transaction:
         cancel: CancelToken | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> QuerySolutions: ...
     async def ask(
         self,
@@ -1162,6 +1177,7 @@ class Transaction:
         cancel: CancelToken | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> bool: ...
     async def construct(
         self,
@@ -1181,6 +1197,7 @@ class Transaction:
         cancel: CancelToken | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> QueryTriples: ...
     async def update(
         self,

@@ -31,7 +31,7 @@ use uniffi::{Handle, HandleAlloc, Lift, Lower};
 
 /// Changes when an entry point's signature or serialized wire layout changes; the Kotlin side
 /// checks it before turning these calls on.
-pub(crate) const ABI_VERSION: jint = 7;
+pub(crate) const ABI_VERSION: jint = 8;
 
 type Env = *mut JNIEnv;
 

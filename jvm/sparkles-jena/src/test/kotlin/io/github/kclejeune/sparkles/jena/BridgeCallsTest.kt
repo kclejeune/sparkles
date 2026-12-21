@@ -156,6 +156,21 @@ class BridgeCallsTest {
     }
 
     @Test
+    fun negative_and_zero_query_limits_are_rejected() {
+        val dsg = filled(1)
+        for (symbol in listOf(Sparkles.MAX_ROWS, Sparkles.MAX_MEMORY_BYTES, Sparkles.MAX_ROWS_PRODUCED)) {
+            for (bad in listOf(-1L, 0L)) {
+                val ctx = Context().set(symbol, bad)
+                assertThrows(IllegalArgumentException::class.java) {
+                    QueryExec.dataset(dsg).query("SELECT * { ?s ?p ?o }").context(ctx).build().use { qe ->
+                        qe.select().hasNext()
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     fun calls_on_many_threads_keep_their_own_status() {
         val dsg = filled(50)
         val pool = Executors.newFixedThreadPool(8)

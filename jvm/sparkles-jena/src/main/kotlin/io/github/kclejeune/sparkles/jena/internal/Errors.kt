@@ -44,7 +44,8 @@ internal fun mapError(e: FfiException.Engine): RuntimeException {
         ErrorKind.NOT_FOUND, ErrorKind.HISTORY_GONE -> SparklesNotFoundException(kind, msg, code)
         ErrorKind.NOT_PERMITTED -> SparklesNotPermittedException(kind, msg, code)
         ErrorKind.SERVICE -> QueryExecException(msg)
-        ErrorKind.CORRUPT, ErrorKind.POISONED, ErrorKind.STORAGE_FULL, ErrorKind.IO -> SparklesStorageException(kind, msg, code)
+        ErrorKind.CORRUPT, ErrorKind.POISONED, ErrorKind.STORAGE_FULL, ErrorKind.IO, ErrorKind.BACKUP ->
+            SparklesStorageException(kind, msg, code)
         ErrorKind.LOCKED -> SparklesDatasetLockedException(kind, msg, code)
         ErrorKind.OTHER -> SparklesInternalException(kind, msg, code)
     }

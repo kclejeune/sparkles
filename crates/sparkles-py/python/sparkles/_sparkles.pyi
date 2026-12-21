@@ -457,6 +457,7 @@ class Transaction:
         cancel: CancelToken | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> _QueryResult: ...
     def update(
         self,
@@ -525,6 +526,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> _QueryResult: ...
     def select(
         self,
@@ -542,6 +544,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> QuerySolutions: ...
     def ask(
         self,
@@ -559,6 +562,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> bool: ...
     def construct(
         self,
@@ -576,6 +580,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> QueryTriples: ...
     def select_cursor(
         self,
@@ -593,6 +598,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
         batch_rows: int = 4096,
         batch_bytes: int = 1048576,
         allow_materialization: bool = True,
@@ -613,6 +619,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
         batch_rows: int = 4096,
         batch_bytes: int = 1048576,
         allow_materialization: bool = True,
@@ -633,6 +640,7 @@ class PreparedQuery:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
         batch_rows: int = 4096,
         batch_bytes: int = 1048576,
         allow_materialization: bool = True,
@@ -701,6 +709,7 @@ class Dataset:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> _QueryResult: ...
     def select(
         self,
@@ -721,6 +730,7 @@ class Dataset:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> QuerySolutions: ...
     def select_cursor(
         self,
@@ -741,6 +751,7 @@ class Dataset:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
         batch_rows: int = 4096,
         batch_bytes: int = 1048576,
         allow_materialization: bool = True,
@@ -764,6 +775,7 @@ class Dataset:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
         batch_rows: int = 4096,
         batch_bytes: int = 1048576,
         allow_materialization: bool = True,
@@ -787,6 +799,7 @@ class Dataset:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> bool: ...
     def construct(
         self,
@@ -807,6 +820,7 @@ class Dataset:
         at: int | str | None = None,
         describe: _Describe | None = None,
         aggregate_errors: _AggregateErrors | None = None,
+        no_cache: bool = False,
     ) -> QueryTriples: ...
     def update(
         self,

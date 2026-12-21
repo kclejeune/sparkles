@@ -61,14 +61,12 @@ pub(super) fn crash_point(_stage: u8) -> Result<()> {
 #[serde(rename_all = "kebab-case")]
 pub(super) enum IntentState {
     Prepared,
-    PreparedV3,
     Committed,
-    Legacy,
 }
 
 impl IntentState {
     pub(super) fn is_prepared(self) -> bool {
-        matches!(self, Self::Prepared | Self::PreparedV3)
+        matches!(self, Self::Prepared)
     }
 }
 
@@ -92,51 +90,45 @@ impl DeleteIntent {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyIntent {
-    name: String,
-    id: Uuid,
-    token: Uuid,
-}
-
-impl From<LegacyIntent> for DeleteIntent {
-    fn from(intent: LegacyIntent) -> Self {
-        Self {
-            name: intent.name,
-            id: intent.id,
-            token: intent.token,
-            state: IntentState::Legacy,
-        }
-    }
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-enum LegacyV2State {
-    Deleting,
-    RollingBack,
+enum DiskIntentState {
+    Prepared,
+    Committed,
+    PreparedV3,
+    Legacy,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LegacyV2Intent {
+struct DiskIntent {
     name: String,
     id: Uuid,
     token: Uuid,
-    #[serde(rename = "state")]
-    _state: LegacyV2State,
-    #[serde(rename = "reasoning", default)]
-    _reasoning: Option<crate::reasoning::ReasoningRecord>,
+    state: DiskIntentState,
 }
 
-impl From<LegacyV2Intent> for DeleteIntent {
-    fn from(intent: LegacyV2Intent) -> Self {
-        LegacyIntent {
-            name: intent.name,
-            id: intent.id,
-            token: intent.token,
-        }
-        .into()
+impl DiskIntent {
+    fn into_current(self) -> Result<DeleteIntent> {
+        let state = match self.state {
+            DiskIntentState::Prepared => IntentState::Prepared,
+            DiskIntentState::Committed => IntentState::Committed,
+            DiskIntentState::PreparedV3 => {
+                return Err(Error::Unsupported(format!(
+                    "{INTENT_FILE} has unsupported historical delete state `prepared-v3`; Sparkles requires prepared or committed"
+                )));
+            }
+            DiskIntentState::Legacy => {
+                return Err(Error::Unsupported(format!(
+                    "{INTENT_FILE} has unsupported historical delete state `legacy`; Sparkles requires prepared or committed"
+                )));
+            }
+        };
+        Ok(DeleteIntent {
+            name: self.name,
+            id: self.id,
+            token: self.token,
+            state,
+        })
     }
 }
 
@@ -180,23 +172,17 @@ pub(super) fn read_intents_at(catalog: &RecoveryDir) -> Result<Vec<DeleteIntent>
         INTENT_FILE,
         &serde_json::json!({ "format": header.format }),
     )?;
+    if format != 4 {
+        return Err(Error::Unsupported(format!(
+            "{INTENT_FILE} has format {format}; Sparkles requires format 4"
+        )));
+    }
     let file: IntentFile = parse_object(&bytes)?;
     let mut tokens = BTreeSet::new();
     let mut intents = Vec::with_capacity(file.intents.len());
     for record in file.intents {
-        let bytes = record.get().as_bytes();
-        let mut intent: DeleteIntent = match format {
-            1 => parse_object::<LegacyIntent>(bytes)?.into(),
-            2 => parse_object::<LegacyV2Intent>(bytes)?.into(),
-            _ => parse_object(bytes)?,
-        };
-        if format == 3 {
-            intent.state = match intent.state {
-                IntentState::Prepared => IntentState::PreparedV3,
-                IntentState::Legacy => IntentState::Legacy,
-                _ => return Err(corrupt("delete state requires format 4")),
-            };
-        }
+        let intent: DeleteIntent =
+            parse_object::<DiskIntent>(record.get().as_bytes())?.into_current()?;
         check_name(&intent.name).map_err(corrupt)?;
         if !tokens.insert(intent.token) {
             return Err(corrupt(format!("duplicate delete token {}", intent.token)));
@@ -271,9 +257,7 @@ pub(super) fn settle_reused_identities<R>(dir: &Path, next: &Registry<R>) -> Res
     let mut reused = intents
         .iter_mut()
         .filter(|intent| {
-            intent.state != IntentState::Legacy
-                && registered_dataset(next, &intent.name)
-                    .is_some_and(|row| row.id == Some(intent.id))
+            registered_dataset(next, &intent.name).is_some_and(|row| row.id == Some(intent.id))
         })
         .peekable();
     // A failed sync after journal unlink or rewrite can hide a record that
@@ -578,23 +562,6 @@ fn staged_name(databases: &RecoveryDir, intent: &DeleteIntent) -> Option<OsStrin
         .find(|name| path_present(databases, name))
 }
 
-/// Format 3 moved `.kept-<name>-<token>` to `.deleted-<token>` only after durable
-/// registry removal. A sole verified trash copy proves that delete committed.
-fn is_committed_v3_trash(databases: &RecoveryDir, intent: &DeleteIntent) -> bool {
-    if intent.state != IntentState::PreparedV3 {
-        return false;
-    }
-    let kept = intent.kept_name();
-    if path_present(databases, OsStr::new(&kept)) {
-        return false;
-    }
-    let trash = intent.trash_name();
-    matches!(
-        child_if_present(databases, OsStr::new(&trash)),
-        Ok(Some(dir)) if require_identity(&dir, intent.id, true).is_ok()
-    )
-}
-
 /// Isolate competing candidates for a missing registered root. A prepared
 /// delete of a prior UUID cannot block a verified rollback of its replacement.
 pub(super) fn restore_conflicts(
@@ -606,7 +573,6 @@ pub(super) fn restore_conflicts(
         .iter()
         .filter(|intent| {
             intent.state != IntentState::Committed
-                && !is_committed_v3_trash(databases, intent)
                 && !databases
                     .entry(OsStr::new(&intent.name))
                     .is_ok_and(|entry| entry.kind == Kind::Directory)
@@ -706,65 +672,42 @@ fn finish_delete(
     } else {
         *warning_name = name.into();
     }
-    if intent.state == IntentState::Legacy && candidate.is_some() {
-        return Err(Error::Corrupt(
-            "legacy delete journal cannot establish the commit outcome".into(),
-        ));
-    }
 
-    let candidate = if let Some(registered) =
-        registered.filter(|_| intent.state != IntentState::Committed)
-    {
-        let live = child_if_present(databases, name)?;
-        // A replacement recorded after this delete is authoritative, even
-        // if its root is now missing. A live root must also agree under lock.
-        if let Some(id) = registered.id.filter(|id| *id != intent.id) {
-            if let Some(live) = live {
-                let _live_lock = lock_candidate(&live, id, false)?;
-            }
-            candidate
-        } else {
-            match (registered.id, live, candidate) {
-                (_, Some(live), None) => {
-                    let _lock = lock_candidate(&live, intent.id, false)?;
-                    return Ok(());
+    let candidate =
+        if let Some(registered) = registered.filter(|_| intent.state != IntentState::Committed) {
+            let live = child_if_present(databases, name)?;
+            // A replacement recorded after this delete is authoritative, even
+            // if its root is now missing. A live root must also agree under lock.
+            if let Some(id) = registered.id.filter(|id| *id != intent.id) {
+                if let Some(live) = live {
+                    let _live_lock = lock_candidate(&live, id, false)?;
                 }
-                (Some(_), None, Some(kept))
-                    if staged == kept_name && intent.state == IntentState::Prepared =>
-                {
-                    let mut kept = LockedDeleteDir::open(kept, intent.id)?;
-                    kept.rename(databases, &intent.name)?;
-                    *warning_name = name.into();
-                    databases.sync()?;
-                    return Ok(());
-                }
-                // Format 3 renamed to `.deleted-<token>` only after durable registry
-                // removal. A sole verified trash copy proves that delete committed.
-                (Some(id), live, Some(trash))
-                    if staged == trash_name && intent.state == IntentState::PreparedV3 =>
-                {
-                    if let Some(live) = live {
-                        let _live_lock = lock_candidate(&live, id, false)?;
+                candidate
+            } else {
+                match (registered.id, live, candidate) {
+                    (_, Some(live), None) => {
+                        let _lock = lock_candidate(&live, intent.id, false)?;
+                        return Ok(());
                     }
-                    require_identity(&trash, intent.id, true)?;
-                    intent.state = IntentState::Committed;
-                    Some(trash)
-                }
-                _ if intent.state == IntentState::PreparedV3 => {
-                    return Err(Error::Corrupt(
-                        "format 3 delete intent cannot distinguish this registration from a restore that reused its identity".into(),
-                    ));
-                }
-                _ => {
-                    return Err(Error::Corrupt(
-                        "could not verify one original root for the registered delete".into(),
-                    ));
+                    (Some(_), None, Some(kept))
+                        if staged == kept_name && intent.state == IntentState::Prepared =>
+                    {
+                        let mut kept = LockedDeleteDir::open(kept, intent.id)?;
+                        kept.rename(databases, &intent.name)?;
+                        *warning_name = name.into();
+                        databases.sync()?;
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(Error::Corrupt(
+                            "could not verify one original root for the registered delete".into(),
+                        ));
+                    }
                 }
             }
-        }
-    } else {
-        candidate
-    };
+        } else {
+            candidate
+        };
 
     let Some(candidate) = candidate else {
         if intent.state != IntentState::Committed
@@ -876,10 +819,7 @@ pub(super) fn recover(
     let mut pending_roots = BTreeSet::new();
     let mut ambiguous_roots = BTreeMap::new();
     for (intent, _) in &staged {
-        if intent.state.is_prepared()
-            && !is_committed_v3_trash(databases, intent)
-            && !pending_roots.insert((intent.name.as_str(), intent.id))
-        {
+        if intent.state.is_prepared() && !pending_roots.insert((intent.name.as_str(), intent.id)) {
             ambiguous_roots
                 .entry(intent.name.clone())
                 .or_insert_with(BTreeSet::new)
@@ -893,9 +833,7 @@ pub(super) fn recover(
             .unwrap_or_else(|| intent.kept_name().into());
         let registered = registered_dataset(registry, &intent.name);
         let initial_state = intent.state;
-        let committed_v3 = is_committed_v3_trash(databases, &intent);
         let conflict = intent.state != IntentState::Committed
-            && !committed_v3
             && staged_name.is_some()
             && restore_conflicts.contains(&intent.name);
         let result = if conflict {
@@ -903,7 +841,6 @@ pub(super) fn recover(
                 "both a staged restore and a staged delete may own the missing root".into(),
             ))
         } else if intent.state.is_prepared()
-            && !committed_v3
             && staged_name.is_some()
             && registered.is_some_and(|row| row.id == Some(intent.id))
             && ambiguous_roots
@@ -1189,44 +1126,6 @@ mod tests {
         drop(active);
         // The deleted name is free for fresh creation.
         drop(reopened.create("my-doomed", &Default::default()).unwrap());
-    }
-
-    #[test]
-    fn legacy_unmoved_root_has_no_safe_delete_decision() {
-        let dir = tempfile::tempdir().unwrap();
-        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
-        let active = cat.create("active", &Default::default()).unwrap();
-        let active_id = active.dataset_id();
-        drop(active);
-        let doomed = cat.create("doomed", &Default::default()).unwrap();
-        doomed.update("INSERT DATA { <urn:d> <urn:p> 2 }").unwrap();
-        drop(doomed);
-
-        CRASH_AFTER.set(CRASH_AFTER_SAVE);
-        assert!(cat.delete("doomed").is_err());
-        CRASH_AFTER.set(0);
-        drop(cat);
-
-        let intent = read_intents(dir.path()).unwrap().pop().unwrap();
-        let databases = dir.path().join("databases");
-        let root = databases.join("doomed");
-        std::fs::rename(databases.join(intent.kept_name()), &root).unwrap();
-        let journal = dir.path().join(INTENT_FILE);
-        std::fs::write(&journal, serde_json::to_vec(&serde_json::json!({
-            "format": 1, "intents": [{"name": intent.name, "id": intent.id, "token": intent.token}]
-        })).unwrap()).unwrap();
-
-        let capture = EventCapture::default();
-        let reopened = tracing::subscriber::with_default(capture.clone(), || {
-            Catalog::open(dir.path(), Default::default()).unwrap()
-        });
-        assert!(root.join("dataset.json").exists());
-        assert!(journal.exists());
-        assert_eq!(reopened.get("active").unwrap().dataset_id(), active_id);
-        assert!(capture.warnings().iter().any(|event| {
-            event.fields["path"].ends_with("databases/doomed")
-                && event.fields.contains_key("retained_bytes")
-        }));
     }
 
     #[test]
@@ -1590,13 +1489,49 @@ mod tests {
         // Unknown field is refused with Corrupt.
         std::fs::write(
             dir.path().join(INTENT_FILE),
-            br#"{"format": 1, "intents": [], "extra": true}"#,
+            br#"{"format": 4, "intents": [], "extra": true}"#,
         )
         .unwrap();
         assert!(matches!(
             Catalog::open(dir.path(), Default::default()),
             Err(Error::Corrupt(_))
         ));
+
+        // Legacy pre-v1 journal versions are refused with Unsupported.
+        for version in [1, 2, 3] {
+            let bytes = format!(r#"{{"format": {version}, "intents": []}}"#);
+            std::fs::write(dir.path().join(INTENT_FILE), &bytes).unwrap();
+            assert!(
+                matches!(
+                    Catalog::open(dir.path(), Default::default()),
+                    Err(Error::Unsupported(_))
+                ),
+                "format {version} should be refused"
+            );
+            assert!(kept.exists());
+        }
+
+        // Historical format-4 states are refused with Unsupported without altering disk contents.
+        let id = Uuid::new_v4();
+        let token = Uuid::new_v4();
+        for state in ["prepared-v3", "legacy"] {
+            let bytes = format!(
+                r#"{{"format": 4, "intents": [{{"name": "ghost", "id": "{id}", "token": "{token}", "state": "{state}"}}]}}"#
+            );
+            std::fs::write(dir.path().join(INTENT_FILE), &bytes).unwrap();
+            assert!(
+                matches!(
+                    Catalog::open(dir.path(), Default::default()),
+                    Err(Error::Unsupported(_))
+                ),
+                "format 4 state {state} should be refused as Unsupported"
+            );
+            assert!(kept.exists());
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(INTENT_FILE)).unwrap(),
+                bytes
+            );
+        }
 
         // Delete refuses before closing a dataset if delete.json has an unknown version.
         std::fs::remove_file(dir.path().join(INTENT_FILE)).unwrap();
@@ -2123,49 +2058,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn r2_consult_v3_ambiguity_survives_a_journal_rewrite() {
-        use crate::store::Store;
-
-        let dir = tempfile::tempdir().unwrap();
-        let intent = interrupted_delete(dir.path(), CRASH_AFTER_KEPT_RENAME);
-        let old = dir.path().join("databases").join(intent.kept_name());
-        let root = dir.path().join("databases/doomed");
-        let store = Store::open_existing(&old, Default::default(), None).unwrap();
-        let old_head = store.head_commit();
-        drop(store);
-
-        let unrelated = DeleteIntent {
-            name: "unrelated".into(),
-            id: Uuid::new_v4(),
-            token: Uuid::new_v4(),
-            state: IntentState::Prepared,
-        };
-        let journal = dir.path().join(INTENT_FILE);
-        let bytes = serde_json::to_vec(&serde_json::json!({
-            "format": 3,
-            "intents": [intent, unrelated],
-        }))
-        .unwrap();
-        std::fs::write(&journal, bytes).unwrap();
-
-        for _ in 0..2 {
-            let catalog = Catalog::open(dir.path(), Default::default()).unwrap();
-            assert!(catalog.get("doomed").is_none());
-            assert_eq!(catalog.refusal("doomed").unwrap().kind, "recovery");
-            assert!(!root.exists());
-            assert!(old.exists());
-            let rewritten: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
-            assert_eq!(rewritten["format"], 4);
-            assert_eq!(rewritten["intents"].as_array().unwrap().len(), 1);
-            assert_eq!(rewritten["intents"][0]["state"], "prepared-v3");
-            drop(catalog);
-            let store = Store::open_existing(&old, Default::default(), None).unwrap();
-            assert_eq!(store.head_commit(), old_head);
-        }
-    }
-
     #[cfg(feature = "backup")]
     #[test]
     fn r2_consult_adoption_preserves_bytes_after_registry_sync_error() {
@@ -2522,127 +2414,6 @@ mod tests {
             );
             assert!(!replaced.exists() && !kept.exists());
             assert!(!dir.path().join(INTENT_FILE).exists());
-        }
-    }
-
-    #[test]
-    fn r3_format3_sole_trash_copy_allows_same_uuid_replacement() {
-        use crate::store::Store;
-
-        let dir = tempfile::tempdir().unwrap();
-        let intent = interrupted_delete(dir.path(), CRASH_AFTER_SAVE);
-        let db = dir.path().join("databases");
-        let kept = db.join(intent.kept_name());
-        let trash = db.join(intent.trash_name());
-        let root = db.join("doomed");
-        std::fs::rename(&kept, &trash).unwrap();
-
-        // Build a same-UUID replacement with a distinguishable head.
-        copy_store(&trash, &root);
-        let replacement = Store::open_existing(&root, Default::default(), Some(intent.id)).unwrap();
-        let old_head = replacement.head_commit();
-        crate::sparql::update::update(
-            &replacement,
-            "INSERT DATA { <urn:replacement> <urn:p> 9 }",
-            &Default::default(),
-        )
-        .unwrap();
-        let new_head = replacement.head_commit();
-        assert_ne!(new_head, old_head);
-        drop(replacement);
-
-        // Register the replacement in config.json and write a format 3 prepared delete journal.
-        let mut registry = read_registry(dir.path()).unwrap();
-        registry.datasets.push(RegistryEntry {
-            name: "doomed".into(),
-            kind: DatasetKind::Persistent,
-            id: Some(intent.id),
-            revision: None,
-            reasoning: None,
-        });
-        write_registry(dir.path(), &registry).unwrap();
-        let journal = dir.path().join(INTENT_FILE);
-        std::fs::write(
-            &journal,
-            serde_json::to_vec(&serde_json::json!({
-                "format": 3,
-                "intents": [{
-                    "name": intent.name,
-                    "id": intent.id,
-                    "token": intent.token,
-                    "state": "prepared",
-                }],
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        // Even while the old trash copy is held busy, the healthy replacement opens.
-        let busy = Store::open_existing(&trash, Default::default(), Some(intent.id)).unwrap();
-        let capture = EventCapture::default();
-        let catalog = tracing::subscriber::with_default(capture.clone(), || {
-            Catalog::open(dir.path(), Default::default()).unwrap()
-        });
-        assert!(
-            catalog.refusal("doomed").is_none(),
-            "{:?}",
-            catalog.refusals()
-        );
-        let active = catalog.get("doomed").unwrap();
-        assert_eq!(
-            (active.dataset_id(), active.head_commit()),
-            (intent.id, new_head)
-        );
-        assert!(trash.exists() && !kept.exists());
-        assert!(!capture.warnings().is_empty());
-        // Verify that the format 3 trash promotion was durably persisted as format 4 Committed.
-        let persisted: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
-        assert_eq!(persisted["format"], 4, "{persisted}");
-        let intents_arr = persisted["intents"].as_array().unwrap();
-        assert_eq!(intents_arr.len(), 1, "{persisted}");
-        assert_eq!(intents_arr[0]["token"], intent.token.to_string());
-        assert_eq!(intents_arr[0]["state"], "committed");
-        drop((active, catalog, busy));
-
-        // Once the old trash copy is free, startup opens the replacement and reclaims only trash.
-        let reopened = Catalog::open(dir.path(), Default::default()).unwrap();
-        assert!(
-            reopened.refusal("doomed").is_none(),
-            "{:?}",
-            reopened.refusals()
-        );
-        let active = reopened.get("doomed").unwrap();
-        assert_eq!(
-            (active.dataset_id(), active.head_commit()),
-            (intent.id, new_head)
-        );
-        assert!(!trash.exists() && !kept.exists());
-        assert!(!journal.exists());
-    }
-
-    #[test]
-    fn r3_format3_rejects_format4_only_states() {
-        let dir = tempfile::tempdir().unwrap();
-        let intent = interrupted_delete(dir.path(), CRASH_AFTER_SAVE);
-        let kept = dir.path().join("databases").join(intent.kept_name());
-        let journal = dir.path().join(INTENT_FILE);
-
-        for state in ["committed", "prepared-v3"] {
-            let bytes = format!(
-                r#"{{"format":3,"intents":[{{"name":"doomed","id":"{}","token":"{}","state":"{state}"}}]}}"#,
-                intent.id, intent.token
-            );
-            std::fs::write(&journal, &bytes).unwrap();
-            let err = Catalog::open(dir.path(), Default::default())
-                .err()
-                .expect("format 3 must reject format-4-only states");
-            assert!(
-                matches!(err, Error::Corrupt(ref msg) if msg.contains("requires format 4")),
-                "state={state}: {err:?}"
-            );
-            assert!(kept.exists(), "state={state}");
-            assert_eq!(std::fs::read_to_string(&journal).unwrap(), bytes);
         }
     }
 
@@ -3220,19 +2991,19 @@ mod tests {
         std::fs::write(
             &journal,
             serde_json::to_vec(&serde_json::json!({
-                "format": 3,
+                "format": 4,
                 "intents": [{
                     "name": intent.name,
                     "id": intent.id,
                     "token": intent.token,
-                    "state": "prepared",
+                    "state": "committed",
                 }],
             }))
             .unwrap(),
         )
         .unwrap();
 
-        // Even while the old format 3 trash copy is held busy, `.replaced-doomed-9` is restored.
+        // Even while the old trash copy is held busy, `.replaced-doomed-9` is restored.
         let busy = Store::open_existing(&trash, Default::default(), Some(intent.id)).unwrap();
         let catalog = Catalog::open(dir.path(), Default::default()).unwrap();
         assert!(
@@ -3310,19 +3081,19 @@ mod tests {
             std::fs::write(
                 &journal,
                 serde_json::to_vec(&serde_json::json!({
-                    "format": 3,
+                    "format": 4,
                     "intents": [
                         {
                             "name": "doomed",
                             "id": intent1.id,
                             "token": intent1.token,
-                            "state": "prepared",
+                            "state": "committed",
                         },
                         {
                             "name": "doomed",
                             "id": intent1.id,
                             "token": token2,
-                            "state": "prepared",
+                            "state": "committed",
                         }
                     ],
                 }))
@@ -3379,13 +3150,13 @@ mod tests {
             std::fs::write(
                 dir.path().join(INTENT_FILE),
                 serde_json::to_vec(&serde_json::json!({
-                    "format": 3,
+                    "format": 4,
                     "intents": [
                         {
                             "name": "doomed",
                             "id": intent1.id,
                             "token": intent1.token,
-                            "state": "prepared",
+                            "state": "committed",
                         },
                         {
                             "name": "doomed",
@@ -3582,12 +3353,12 @@ mod tests {
             std::fs::write(
                 &journal,
                 serde_json::to_vec(&serde_json::json!({
-                    "format": 3,
+                    "format": 4,
                     "intents": [{
                         "name": intent.name,
                         "id": intent.id,
                         "token": intent.token,
-                        "state": "prepared",
+                        "state": "committed",
                     }],
                 }))
                 .unwrap(),
@@ -3709,12 +3480,12 @@ mod tests {
             std::fs::write(
                 &journal,
                 serde_json::to_vec(&serde_json::json!({
-                    "format": 3,
+                    "format": 4,
                     "intents": [{
                         "name": intent.name,
                         "id": intent.id,
                         "token": intent.token,
-                        "state": "prepared",
+                        "state": "committed",
                     }],
                 }))
                 .unwrap(),
@@ -3826,12 +3597,12 @@ mod tests {
             std::fs::write(
                 &journal,
                 serde_json::to_vec(&serde_json::json!({
-                    "format": 3,
+                    "format": 4,
                     "intents": [{
                         "name": intent.name,
                         "id": intent.id,
                         "token": intent.token,
-                        "state": "prepared",
+                        "state": "committed",
                     }],
                 }))
                 .unwrap(),
@@ -4086,12 +3857,12 @@ mod tests {
             std::fs::write(
                 &journal,
                 serde_json::to_vec(&serde_json::json!({
-                    "format": 3,
+                    "format": 4,
                     "intents": [{
                         "name": intent.name,
                         "id": intent.id,
                         "token": intent.token,
-                        "state": "prepared",
+                        "state": "committed",
                     }],
                 }))
                 .unwrap(),
@@ -6207,27 +5978,27 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_journals_refuse_recovery_and_legacy_versions_remain_readable() {
+    fn ambiguous_journals_refuse_recovery_and_legacy_versions_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let intent = interrupted_delete(dir.path(), CRASH_AFTER_SAVE);
         let kept = dir.path().join("databases").join(intent.kept_name());
         let journal = dir.path().join(INTENT_FILE);
         let record = format!(
-            r#"{{"name":"doomed","id":"{}","token":"{}"}}"#,
+            r#"{{"name":"doomed","id":"{}","token":"{}","state":"prepared"}}"#,
             intent.id, intent.token
         );
         for bytes in [
-            format!(r#"{{"format":5,"format":1,"intents":[{record}]}}"#),
-            format!(r#"{{"format":1,"intents":[{record},{record}]}}"#),
+            format!(r#"{{"format":5,"format":4,"intents":[{record}]}}"#),
+            format!(r#"{{"format":4,"intents":[{record},{record}]}}"#),
             format!(
-                r#"{{"format":1,"intents":[{}]}}"#,
+                r#"{{"format":4,"intents":[{}]}}"#,
                 record.replace(r#""name":"doomed""#, r#""name":"foreign","name":"doomed""#)
             ),
             format!(
-                r#"{{"format":1,"intents":[{}]}}"#,
+                r#"{{"format":4,"intents":[{}]}}"#,
                 record.replace("doomed", "../escape")
             ),
-            format!(r#"{{"format":1,"intents":[{record}],"intents":[{record}]}}"#),
+            format!(r#"{{"format":4,"intents":[{record}],"intents":[{record}]}}"#),
             String::from(r#"{"format":0,"intents":[]}"#),
             String::from(r#"{"format":null,"intents":[]}"#),
         ] {
@@ -6243,25 +6014,25 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&journal).unwrap(), bytes);
         }
 
-        for version in [1, 2] {
+        for version in [1, 2, 3] {
             let mut record: serde_json::Value = serde_json::from_str(&record).unwrap();
             if version == 2 {
                 record["state"] = "deleting".into();
             }
-            std::fs::write(
-                &journal,
-                serde_json::to_vec(&serde_json::json!({
-                    "format": version, "intents": [record]
-                }))
-                .unwrap(),
-            )
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "format": version, "intents": [record]
+            }))
             .unwrap();
-            drop(Catalog::open(dir.path(), Default::default()).unwrap());
-            assert!(kept.exists());
-            assert_eq!(
-                read_intents(dir.path()).unwrap()[0].state,
-                IntentState::Legacy
+            std::fs::write(&journal, &bytes).unwrap();
+            assert!(
+                matches!(
+                    Catalog::open(dir.path(), Default::default()),
+                    Err(Error::Unsupported(_))
+                ),
+                "format {version} must be refused"
             );
+            assert!(kept.exists());
+            assert_eq!(std::fs::read(&journal).unwrap(), bytes);
         }
     }
 

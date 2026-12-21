@@ -44,77 +44,39 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wire::{TermTable, WireBatch};
 
 fn err(e: EngineError) -> napi::Error {
+    use sparkles::{ErrorCategory as C, ErrorExt};
     let kind = match &e {
         EngineError::Component(c) if c.component == "memory" => {
             sparkles_mcp::mcp::embedded::error_class(c)
         }
-        EngineError::SparqlSyntax(_) => "SparqlSyntaxError",
-        EngineError::RdfParse(_) => "RdfSyntaxError",
-        EngineError::Invalid(_) => "InvalidInputError",
-        EngineError::Unsupported(_) => "UnsupportedError",
-        EngineError::Timeout => "QueryTimeoutError",
-        EngineError::Cancelled => "CancelledError",
-        EngineError::WriterBusy => "BusyError",
-        EngineError::Conflict(_) | EngineError::PreconditionFailed(_) => "ConflictError",
-        EngineError::NotFound(_) | EngineError::HistoryGone(_) => "NotFoundError",
-        EngineError::NotPermitted(_) => "PermissionDeniedError",
-        EngineError::BudgetExceeded(_) => "BudgetExceededError",
-        EngineError::Locked { .. } => "DatasetLockedError",
-        EngineError::Rejected(_)
-        | EngineError::GuardMissing(_)
-        | EngineError::GateFailed(_)
-        | EngineError::GateMissing(_) => "WriteRejectedError",
-        EngineError::Service(_) => "ServiceError",
-        EngineError::Component(c) if c.code == "invalid-manchester" => "InvalidInputError",
-        // a strict classification that would leave axioms out
-        EngineError::Component(c) if c.component == "classifier" => "UnsupportedError",
-        EngineError::Branch(b) => match b.kind {
-            sparkles::branch::BranchErrorKind::Invalid => "InvalidInputError",
-            sparkles::branch::BranchErrorKind::Forbidden => "PermissionDeniedError",
-            sparkles::branch::BranchErrorKind::NotFound
-            | sparkles::branch::BranchErrorKind::Gone => "NotFoundError",
-            sparkles::branch::BranchErrorKind::Conflict => "ConflictError",
-            sparkles::branch::BranchErrorKind::Unsupported => "UnsupportedError",
-        },
-        EngineError::Managed(m) => {
-            use sparkles::managed::ManagedErrorKind as K;
-            match m.kind {
-                K::UnsupportedProfile => "UnsupportedError",
-                K::Unavailable | K::HoldsUnavailable => "StorageError",
-                K::EvidenceUnavailable => "NotFoundError",
-                K::IncompleteEvidence
-                | K::UnanchoredEvidence
-                | K::SpanMismatch
-                | K::OriginNotReproduced => "InvalidInputError",
-                K::Protected
-                | K::HoldConflict
-                | K::HoldsLimit
-                | K::ImmutableRecordConflict
-                | K::HeadChanged
-                | K::IdempotencyConflict
-                | K::AuthorityChanged
-                | K::PolicyChanged
-                | K::TargetChanged
-                | K::DecisionSuperseded
-                | K::TargetWithdrawn
-                | K::EvidenceConflict
-                | K::ProjectionUnavailable
-                | K::IdentityConflict
-                | K::ConfigurationHistoryInactive
-                | K::LeaseLost
-                | K::PublicationConflict
-                | K::JobsOverloaded
-                | K::JobsRecovering
-                | K::EvidenceSettingsDrift => "ConflictError",
+        _ => match e.category() {
+            C::SparqlSyntax => "SparqlSyntaxError",
+            C::RdfSyntax => "RdfSyntaxError",
+            C::Invalid => "InvalidInputError",
+            C::Unsupported | C::HistoryUnsupported => "UnsupportedError",
+            C::Timeout => "QueryTimeoutError",
+            C::Cancelled => "CancelledError",
+            C::WriterBusy => "BusyError",
+            C::Conflict | C::PreconditionFailed => "ConflictError",
+            C::NotFound | C::HistoryGone => "NotFoundError",
+            C::NotPermitted => "PermissionDeniedError",
+            C::BudgetExceeded => "BudgetExceededError",
+            C::Locked => "DatasetLockedError",
+            C::WriteRejected | C::GuardMissing => "WriteRejectedError",
+            C::Service => "ServiceError",
+            // `js/common` does not define `BackupError` yet; keep `StorageError` with `details.code`.
+            C::Io | C::Corrupt | C::Poisoned | C::StorageFull | C::Backup | C::Internal => {
+                "StorageError"
             }
-        }
-        _ => "StorageError",
+            _ => "StorageError",
+        },
     };
+    let retryable = e.is_retryable();
     let mut details = match &e {
         EngineError::Rejected(r) => json!({ "validation": r.summary, "head": r.head.to_string() }),
         EngineError::BudgetExceeded(b) => json!({
             "budget": b.kind.as_str(),
-            "retryable": b.kind == sparkles::BudgetKind::ServerMemory && b.requested <= b.limit,
+            "retryable": retryable,
             "limit": b.limit.to_string(),
             "requested": b.requested.to_string(),
         }),
@@ -144,7 +106,7 @@ fn err(e: EngineError) -> napi::Error {
         fields.entry("code").or_insert_with(|| json!(e.code()));
         fields
             .entry("retryable")
-            .or_insert_with(|| json!(matches!(e, EngineError::WriterBusy)));
+            .or_insert_with(|| json!(retryable));
     }
     coded(kind, &e.to_string(), details)
 }
@@ -2754,5 +2716,45 @@ mod deadline_tests {
         assert_eq!(opts.timeout, None);
         assert_eq!(opts.max_rows, None);
         assert_eq!(opts.max_memory_bytes, Some(1024));
+    }
+
+    #[test]
+    fn canonical_error_categories_fix_node_fallthroughs() {
+        let kind_of = |e: EngineError| -> String {
+            let v: Value = serde_json::from_str(err(e).reason.as_str()).unwrap();
+            v["kind"].as_str().unwrap().to_string()
+        };
+        assert_eq!(
+            kind_of(EngineError::HistoryUnsupported("no history".into())),
+            "UnsupportedError"
+        );
+        assert_eq!(
+            kind_of(EngineError::TextUnavailable("stale".into())),
+            "UnsupportedError"
+        );
+        let make_patch = |kind| {
+            EngineError::Patch(Box::new(sparkles::patch::PatchError {
+                kind,
+                message: "bad".into(),
+                row: None,
+                line: Some(1),
+                column: None,
+                offset: None,
+                mismatch: None,
+            }))
+        };
+        assert_eq!(
+            kind_of(make_patch(sparkles::patch::PatchErrorKind::Syntax)),
+            "RdfSyntaxError"
+        );
+        assert_eq!(
+            kind_of(make_patch(sparkles::patch::PatchErrorKind::Term)),
+            "InvalidInputError"
+        );
+        assert_eq!(
+            kind_of(make_patch(sparkles::patch::PatchErrorKind::PrevMismatch)),
+            "ConflictError"
+        );
+        assert_eq!(kind_of(EngineError::WriterBusy), "BusyError");
     }
 }

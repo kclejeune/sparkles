@@ -1083,6 +1083,7 @@ impl Dataset {
     }
 
     /// The shared state, for hosts that keep a weak reference to it.
+    #[doc(hidden)]
     pub fn inner_state(&self) -> &Arc<DatasetState> {
         &self.inner
     }

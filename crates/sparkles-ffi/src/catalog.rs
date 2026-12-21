@@ -292,16 +292,24 @@ impl FfiCatalog {
 #[uniffi::export]
 impl FfiCatalog {
     #[uniffi::constructor]
-    pub fn open(path: String, options: DatasetOptions) -> FfiResult<Arc<Self>> {
+    pub fn open(
+        path: String,
+        options: DatasetOptions,
+        pool_bytes: Option<u64>,
+    ) -> FfiResult<Arc<Self>> {
+        let mut catalog_options = sparkles::catalog::CatalogOptions::default();
+        catalog_options.memory.pool_bytes = pool_bytes;
         Ok(Arc::new(Self {
-            inner: sparkles::catalog::Catalog::open(path, Default::default())?,
+            inner: sparkles::catalog::Catalog::open(path, catalog_options)?,
             options,
         }))
     }
     #[uniffi::constructor]
-    pub fn memory(options: DatasetOptions) -> Arc<Self> {
+    pub fn memory(options: DatasetOptions, pool_bytes: Option<u64>) -> Arc<Self> {
+        let mut catalog_options = sparkles::catalog::CatalogOptions::default();
+        catalog_options.memory.pool_bytes = pool_bytes;
         Arc::new(Self {
-            inner: sparkles::catalog::Catalog::memory(Default::default()),
+            inner: sparkles::catalog::Catalog::memory(catalog_options),
             options,
         })
     }

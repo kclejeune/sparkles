@@ -14,6 +14,8 @@ PREVIEW = "application/vnd.sparkles.update-preview+json"
 RESULTS = "application/sparql-results+json"
 GRAPH = "application/n-quads"
 JSON = "application/json"
+# Server update and Graph Store receipts return application/x-sparkles+json when
+# receipt=true (see crates/sparkles-http/src/commits.rs and docs/API.md).
 RECEIPT = "application/x-sparkles+json"
 PREVIEW_STATUS = {
     "commit": 200,

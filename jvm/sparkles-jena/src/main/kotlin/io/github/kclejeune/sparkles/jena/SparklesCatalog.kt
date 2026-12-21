@@ -17,14 +17,20 @@ public class SparklesCatalog private constructor(private val native: FfiCatalog,
     private val datasets = LinkedHashSet<DatasetGraphSparkles>()
     @Volatile private var closed = false
     public companion object {
-        @JvmStatic @JvmOverloads public fun open(path: Path, options: SparklesOptions = SparklesOptions.builder().build()): SparklesCatalog {
+        @JvmStatic @JvmOverloads public fun open(path: Path, options: SparklesOptions = SparklesOptions.builder().build()): SparklesCatalog =
+            open(path, options, null)
+        @JvmStatic public fun open(path: Path, options: SparklesOptions, poolBytes: Long?): SparklesCatalog {
+            poolBytes?.let { require(it > 0) { "poolBytes must be positive, not $it" } }
             NativeLoader.load()
-            return SparklesCatalog(ffi { FfiCatalog.open(path.toString(), Registry.nativeOptions(options)) }, options, false)
+            return SparklesCatalog(ffi { FfiCatalog.open(path.toString(), Registry.nativeOptions(options), poolBytes?.toULong()) }, options, false)
         }
         @JvmStatic public fun inspect(path: Path): List<DatasetInfo> { NativeLoader.load(); return ffi { io.github.kclejeune.sparkles.jena.internal.ffi.catalogInspect(path.toString()) }.map { it.toInfo() } }
-        @JvmStatic @JvmOverloads public fun memory(options: SparklesOptions = SparklesOptions.builder().build()): SparklesCatalog {
+        @JvmStatic @JvmOverloads public fun memory(options: SparklesOptions = SparklesOptions.builder().build()): SparklesCatalog =
+            memory(options, null)
+        @JvmStatic public fun memory(options: SparklesOptions, poolBytes: Long?): SparklesCatalog {
+            poolBytes?.let { require(it > 0) { "poolBytes must be positive, not $it" } }
             NativeLoader.load()
-            return SparklesCatalog(ffi { FfiCatalog.memory(Registry.nativeOptions(options)) }, options, true)
+            return SparklesCatalog(ffi { FfiCatalog.memory(Registry.nativeOptions(options), poolBytes?.toULong()) }, options, true)
         }
     }
     internal fun checkOpen() { if (closed) throw SparklesInvalidException("Closed", "the catalog is closed") }
