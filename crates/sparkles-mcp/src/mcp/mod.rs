@@ -176,6 +176,7 @@ pub struct McpArgs {
     pub max_concurrent: usize,
     /// Datasets the MCP tools may see, by name or `*` pattern (repeatable; default all)
     #[arg(long, value_name = "PATTERN")]
+    #[cfg_attr(feature = "auth", arg(conflicts_with = "url"))]
     pub dataset: Vec<String>,
     /// Delete scratch branches that MCP's create_branch made once their last commit, or
     /// their creation when they have none, is older than this duration (`90m`, `12h`,
@@ -986,6 +987,11 @@ pub fn run_with_hooks(
 ) -> Result<()> {
     #[cfg(feature = "auth")]
     if let Some(url) = &args.url {
+        if !args.dataset.is_empty() {
+            bail!(
+                "--dataset applies only with local databases (--loc or --data); a bridged server controls dataset access"
+            );
+        }
         if args.models.model_config.is_some() || !args.models.model_secret.is_empty() {
             bail!(
                 "--model-config and --model-secret apply only with local databases (--loc); a bridged server uses its own model configuration"
@@ -1108,4 +1114,40 @@ pub fn run_with_hooks(
     let res = rt.block_on(adapter::serve_stdio(server));
     rt.shutdown_timeout(Duration::from_millis(200));
     res
+}
+
+#[cfg(all(test, feature = "auth"))]
+mod bridge_arg_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Harness {
+        #[command(flatten)]
+        args: McpArgs,
+    }
+
+    #[test]
+    fn bridge_mode_rejects_dataset_flag_at_parse_and_runtime() {
+        let parsed =
+            Harness::try_parse_from(["mcp", "--url", "http://127.0.0.1:3030", "--dataset", "ds"]);
+        assert!(
+            parsed.is_err(),
+            "expected clap to reject --url with --dataset"
+        );
+
+        let mut args = Harness::parse_from(["mcp", "--url", "http://127.0.0.1:3030"]).args;
+        args.dataset.push("ds".into());
+        let err = run_with_hooks(
+            args,
+            StoreOptions::default(),
+            crate::state::McpHooks::default(),
+            crate::AssistHooks::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--dataset"),
+            "unexpected error: {err:#}"
+        );
+    }
 }

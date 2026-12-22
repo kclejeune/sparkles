@@ -445,4 +445,88 @@ mod tests {
                 && f["o"] == fixture["expected"]["o"]
         }));
     }
+
+    #[test]
+    fn embedded_memory_preserves_review_status_and_branch_proposed_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join("memory.json"),
+            r#"{"format": 1, "agentGraphs": ["urn:agent/*"]}"#,
+        )
+        .unwrap();
+        ds.update(
+            "INSERT DATA {
+                GRAPH <urn:reviewed> {
+                    <urn:e1> <http://www.w3.org/2000/01/rdf-schema#label> \"Ada\" ;
+                             <urn:role> \"engineer\" .
+                }
+                GRAPH <urn:agent/notes> {
+                    <urn:e1> <urn:note> \"draft note\" .
+                }
+            }",
+        )
+        .unwrap();
+
+        let mem = ds.agent_memory();
+        let all = mem
+            .recall(&json!({"seeds": ["urn:e1"]}), &Control::none())
+            .unwrap();
+        let facts = all["entities"][0]["facts"].as_array().unwrap();
+        let status_of = |pred: &str| {
+            facts
+                .iter()
+                .find(|f| f["p"].as_str() == Some(pred))
+                .and_then(|f| f["status"].as_str())
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            status_of("<urn:role>").as_deref(),
+            Some("reviewed"),
+            "{all:#}"
+        );
+        assert_eq!(
+            status_of("<urn:note>").as_deref(),
+            Some("unreviewed"),
+            "{all:#}"
+        );
+
+        let reviewed_only = mem
+            .recall(
+                &json!({"seeds": ["urn:e1"], "statuses": ["reviewed"]}),
+                &Control::none(),
+            )
+            .unwrap();
+        let reviewed_facts = reviewed_only["entities"][0]["facts"].as_array().unwrap();
+        assert!(
+            reviewed_facts.iter().any(|f| f["p"] == "<urn:role>"),
+            "{reviewed_only:#}"
+        );
+        assert!(
+            !reviewed_facts.iter().any(|f| f["p"] == "<urn:note>"),
+            "{reviewed_only:#}"
+        );
+
+        // Facts added on a branch that are absent from main report status = "proposed".
+        ds.create_branch("scratch", &Default::default()).unwrap();
+        let br = ds.branch("scratch").unwrap();
+        br.update("INSERT DATA { GRAPH <urn:reviewed> { <urn:e1> <urn:proposal> \"pending\" } }")
+            .unwrap();
+        let on_branch = mem
+            .recall(
+                &json!({"seeds": ["urn:e1"], "branch": "scratch"}),
+                &Control::none(),
+            )
+            .unwrap();
+        let branch_facts = on_branch["entities"][0]["facts"].as_array().unwrap();
+        let proposed = branch_facts
+            .iter()
+            .find(|f| f["p"] == "<urn:proposal>")
+            .unwrap_or_else(|| panic!("missing branch proposal fact: {on_branch:#}"));
+        assert_eq!(
+            proposed["status"].as_str(),
+            Some("proposed"),
+            "{on_branch:#}"
+        );
+    }
 }

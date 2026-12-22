@@ -333,7 +333,7 @@ def run(args, bench, out):
         for i, pair in enumerate(args.pair):
             ds = f"t2k{i}"
             provider, _, model = pair.partition("/")
-            client.request("PUT", f"/$/assistant/{ds}", {
+            client.request("PATCH", f"/$/settings/{ds}/assistant", {
                 "enabled": True, "ingest": True, "send": "documents",
                 "roles": {"extract": [{"provider": provider, "model": model}]},
             })

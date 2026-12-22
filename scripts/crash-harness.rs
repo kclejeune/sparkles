@@ -700,15 +700,15 @@ impl Json {
     }
 }
 
-/// Under `--index text`: the full-text index, recovered or rebuilt by `sparkles
-/// text-index`, finds each of a sample of the receipts by the words of its object, and
+/// Under `--index text`: the full-text index, recovered or rebuilt by `sparkles index
+/// text build`, finds each of a sample of the receipts by the words of its object, and
 /// nothing else.
 fn check_text(bin: &str, loc: &str, receipts: &[&Receipt], problems: &mut Vec<String>) {
     // waits for a rebuild that open started, or retries a failed one
-    let (code, out, err) = sparkles(bin, &["text-index", "--loc", loc]);
+    let (code, out, err) = sparkles(bin, &["index", "text", "build", "--loc", loc]);
     if code != 0 {
         problems.push(format!(
-            "text-index exited {code}: {}{}",
+            "index text build exited {code}: {}{}",
             tail(&out),
             tail(&err)
         ));
@@ -747,10 +747,10 @@ fn check_text(bin: &str, loc: &str, receipts: &[&Receipt], problems: &mut Vec<St
 /// Under `--index geo`: the spatial index builds from the recovered store, and window
 /// queries answer what a scan of the points answers.
 fn check_geo(bin: &str, loc: &str, problems: &mut Vec<String>) {
-    let (code, out, err) = sparkles(bin, &["geo-index", "--loc", loc]);
+    let (code, out, err) = sparkles(bin, &["index", "geo", "build", "--loc", loc]);
     if code != 0 {
         problems.push(format!(
-            "geo-index exited {code}: {}{}",
+            "index geo build exited {code}: {}{}",
             tail(&out),
             tail(&err)
         ));
@@ -803,10 +803,10 @@ fn check_geo(bin: &str, loc: &str, problems: &mut Vec<String>) {
 /// Under `--index embed`: the embedding index opens on the recovered store, and the commit
 /// its vectors are applied to is at or below the recovered head.
 fn check_embed(bin: &str, loc: &str, head: u64, problems: &mut Vec<String>) {
-    let (code, out, err) = sparkles(bin, &["vector", "status", "--loc", loc, "--name", "docs"]);
+    let (code, out, err) = sparkles(bin, &["index", "vector", "status", "--loc", loc, "--name", "docs"]);
     if code != 0 {
         problems.push(format!(
-            "vector status exited {code}: {}{}",
+            "index vector status exited {code}: {}{}",
             tail(&out),
             tail(&err)
         ));

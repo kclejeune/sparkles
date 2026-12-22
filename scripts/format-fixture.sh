@@ -78,9 +78,9 @@ s queries put --loc "$DB" adults --query "$W/adults.rq" --param minAge:integer=1
   --description 'People at least minAge years old' > /dev/null
 s describe-settings --loc "$DB" --set mode=scbd > /dev/null
 s compaction --loc "$DB" --set deltaRatio=0.5 > /dev/null
-s text-index --loc "$DB" --predicate http://ex.org/title > /dev/null 2>&1
-s geo-index --loc "$DB" > /dev/null 2>&1
-s vector create --loc "$DB" --name emb --predicate http://ex.org/emb --dim 3 > /dev/null
+s index text build --loc "$DB" --predicate http://ex.org/title > /dev/null 2>&1
+s index geo build --loc "$DB" > /dev/null 2>&1
+s index vector create --loc "$DB" --name emb --predicate http://ex.org/emb --dim 3 > /dev/null
 
 # the commit the history cases read: the head before the compaction (the snapshot's)
 s log --loc "$DB" --limit 100 > "$W/log.txt"

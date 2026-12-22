@@ -22,7 +22,7 @@ fn a_default_local_query_matches_auto_and_rejects_eager() {
     std::fs::write(&data, "<urn:a> <urn:p> 1 .\n<urn:b> <urn:p> 2 .\n").unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
     run(&["load", "--create", "--loc", &db, data.to_str().unwrap()]);
-    for format in ["json", "tsv", "csv", "xml", "text"] {
+    for format in ["json", "tsv", "csv", "xml"] {
         let default = run(&["query", "--loc", &db, "--results", format, SELECT]);
         let auto = run(&[
             "query",
@@ -36,10 +36,118 @@ fn a_default_local_query_matches_auto_and_rejects_eager() {
         ]);
         assert_eq!(default, auto, "{format}");
     }
+    // Omitted --execution with explicit --results text renders a padded table; explicit
+    // --execution auto or streaming streams TSV.
+    let text_default = run(&["query", "--loc", &db, "--results", "text", SELECT]);
+    assert!(
+        text_default.contains('|') && text_default.contains("<urn:a>"),
+        "{text_default}"
+    );
+    let text_auto = run(&[
+        "query",
+        "--loc",
+        &db,
+        "--results",
+        "text",
+        "--execution",
+        "auto",
+        SELECT,
+    ]);
+    let text_streaming = run(&[
+        "query",
+        "--loc",
+        &db,
+        "--results",
+        "text",
+        "--execution",
+        "streaming",
+        SELECT,
+    ]);
+    let tsv = run(&["query", "--loc", &db, "--results", "tsv", SELECT]);
+    assert_eq!(text_auto, tsv);
+    assert_eq!(text_streaming, tsv);
     common::expect_exit(
         common::cli().args(["query", "--loc", &db, "--execution", "eager", SELECT]),
         2,
         &["query", "--execution", "eager"],
+    );
+}
+
+#[test]
+fn explain_never_executes_query_or_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data.ttl");
+    std::fs::write(&data, "<urn:a> <urn:p> 1 .\n").unwrap();
+    let db = dir.path().join("db").to_str().unwrap().to_string();
+    run(&["load", "--create", "--loc", &db, data.to_str().unwrap()]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let select_svc = format!(
+        "SELECT ?s WHERE {{ SERVICE <http://127.0.0.1:{port}/sparql> {{ ?s <urn:p> ?o }} }}"
+    );
+    let ask_svc = format!("ASK {{ SERVICE <http://127.0.0.1:{port}/sparql> {{ ?s <urn:p> ?o }} }}");
+    for args in [
+        vec!["query", "--loc", &db, "--explain", &select_svc],
+        vec![
+            "query",
+            "--loc",
+            &db,
+            "--explain",
+            "--plan-format",
+            "text",
+            &select_svc,
+        ],
+        vec![
+            "query",
+            "--loc",
+            &db,
+            "--explain",
+            "--plan-format",
+            "json",
+            &select_svc,
+        ],
+        vec![
+            "query",
+            "--loc",
+            &db,
+            "--explain",
+            "--results",
+            "json",
+            &select_svc,
+        ],
+        vec![
+            "query",
+            "--loc",
+            &db,
+            "--execution",
+            "auto",
+            "--explain",
+            "--plan-format",
+            "json",
+            &select_svc,
+        ],
+        vec![
+            "query",
+            "--loc",
+            &db,
+            "--explain",
+            "--plan-format",
+            "json",
+            &ask_svc,
+        ],
+    ] {
+        let out = run(&args);
+        assert!(!out.is_empty(), "{args:?}");
+        if args.contains(&"json") {
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["type"], "plan", "{args:?}: {out}");
+            assert!(v["plan"].is_object(), "{args:?}: {out}");
+        }
+    }
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "--explain must never connect to a SERVICE endpoint"
     );
 }
 

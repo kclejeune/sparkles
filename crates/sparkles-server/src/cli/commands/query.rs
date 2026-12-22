@@ -309,35 +309,30 @@ pub fn run(
         plan: explain,
         ..Default::default()
     })?;
-    if explain && plan_format.as_deref() == Some("text") {
+    if explain {
         let (sse, plan) = sparkles::sparql::explain(snap, &q, &qopts)?;
         return report::read_stdout(|out| {
-            writeln!(out, "{sse}\n")?;
-            print_plan(&plan, out)?;
+            if plan_format.as_deref() == Some("json") || (plan_format.is_none() && fmt == "json") {
+                write!(
+                    out,
+                    r#"{{"version":{},"type":"plan","execution":"cursor","plan":"#,
+                    report::VERSION
+                )?;
+                serde_json::to_writer(&mut *out, &plan)?;
+                writeln!(out, "}}")?;
+            } else {
+                writeln!(out, "{sse}\n")?;
+                print_plan(&plan, out)?;
+            }
             Ok(())
         });
     }
-    let preview = implicit && !explain && io::stdout().is_terminal();
+    let preview = implicit && io::stdout().is_terminal();
     let mut options = sparkles::sparql::cursor::CursorOptions::default();
     if preview {
         options.batch_rows = PREVIEW_LINES + 1;
     }
     let mut cursor = sparkles::sparql::query_execution(snap, &q, &qopts, &options, mode)?;
-    if explain {
-        let plan = cursor.plan_json()?;
-        return report::read_stdout(|out| {
-            if plan_format.is_some() || fmt == "json" {
-                writeln!(
-                    out,
-                    r#"{{"version":{},"type":"plan","execution":"cursor","plan":{plan}}}"#,
-                    report::VERSION
-                )?;
-            } else {
-                writeln!(out, "{plan}")?;
-            }
-            Ok(())
-        });
-    }
     report::read_stdout(|out| {
         // ASK is a single value. Keep the legacy yes/no rendering when no
         // execution or format was requested, even when stdout is redirected.

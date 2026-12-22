@@ -343,3 +343,51 @@ async fn rdfs_graph_store_and_describe_use_the_selected_graph_and_distinct_tags(
     }
     assert_eq!(ds.store.head_commit().seq, before);
 }
+
+#[tokio::test]
+async fn streaming_rdfs_graph_export_completes_without_self_cancellation() {
+    let s = server();
+    let ds = s.state.get("ds").unwrap();
+    let mut nt = String::new();
+    // Emit well over STREAM_AFTER (64 KiB) so graph_body switches to streaming and returns
+    // the response before the graph cursor finishes producing inferred triples.
+    for i in 0..1200 {
+        nt.push_str(&format!(
+            "<http://example.org/student/{i:04}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Student> .\n"
+        ));
+    }
+    ds.dataset
+        .load_str(&nt, sparkles::io::RdfFormat::NTriples)
+        .unwrap();
+    ds.dataset
+        .reasoning()
+        .rdfs()
+        .set(NewSchema::Graph("default".into()))
+        .unwrap();
+    let (r, _h) = send_h(
+        &s.app,
+        Request::get("/ds/data?default&rdfs=true")
+            .header(header::ACCEPT, "application/n-triples")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let body = r.text();
+    assert!(
+        body.len() > 64 * 1024,
+        "expected streamed body > 64 KiB, got {} bytes",
+        body.len()
+    );
+    let inferred = body
+        .lines()
+        .filter(|line| {
+            line.starts_with("<http://example.org/student/")
+                && line.contains("<http://example.org/Person>")
+        })
+        .count();
+    assert_eq!(
+        inferred, 1200,
+        "streamed RDFS export must produce all 1200 inferred triples without self-cancelling"
+    );
+}

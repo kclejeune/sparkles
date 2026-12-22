@@ -627,7 +627,9 @@ def demo_db(h, work, name, levels, build=True):
     h.load(db, data, GRAPH)
     h.must(
         [
-            "text-index",
+            "index",
+            "text",
+            "build",
             "--loc",
             str(db),
             "--predicate",
@@ -635,7 +637,7 @@ def demo_db(h, work, name, levels, build=True):
             "--predicate",
             "http://xmlns.com/foaf/0.1/name",
         ],
-        "text-index",
+        "index text build",
     )
     h.settings(db, levels=levels)
     if build:

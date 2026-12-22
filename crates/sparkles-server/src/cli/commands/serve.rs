@@ -90,7 +90,7 @@ pub struct ServeArgs {
     #[arg(long, help_heading = "Datasets and storage")]
     pub loc: Vec<String>,
     /// The directory of the dictionaries of the ja-dict, zh-dict and ko-dict
-    /// full-text analyzers, which `sparkles text-dict` installs [default:
+    /// full-text analyzers, which `sparkles index dict` installs [default:
     /// DATA/text-dicts]
     #[arg(
         long,

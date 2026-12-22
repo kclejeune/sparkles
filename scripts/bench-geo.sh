@@ -5,7 +5,7 @@
 #   scripts/bench-geo.sh [N] [WORKDIR]
 #
 # Steps: generate N point features (plus lines, polygons and the administrative
-# hierarchy) and the queries over them; load; time the index build (`sparkles geo-index`);
+# hierarchy) and the queries over them; load; time the index build (`sparkles index geo build`);
 # serve the database with the index and time Q1-Q9; serve it again without the index
 # (disabled) and time the same queries (Q10 is Q1 there; the spatial joins Q5 and Q6 pack
 # their own trees there); then serve it with the index but the spatial join and
@@ -63,16 +63,16 @@ if [ -z "${SKIP_LOAD:-}" ]; then
     --export-json results/geo-load.new.json
   merge results/geo-load.new.json results/geo-load.json
   # the index build, from a disabled index each time
-  hyperfine --shell=sh --runs 1 --style basic --prepare "$SPARKLES geo-index --loc $DB --disable" \
-    --command-name build "$SPARKLES geo-index --loc $DB" --export-json results/geo-build.new.json
+  hyperfine --shell=sh --runs 1 --style basic --prepare "$SPARKLES index geo disable --loc $DB" \
+    --command-name build "$SPARKLES index geo build --loc $DB" --export-json results/geo-build.new.json
   merge results/geo-build.new.json results/geo-build.json
 fi
-"$SPARKLES" geo-index --loc "$DB" > /dev/null
-"$SPARKLES" geo-index --loc "$DB" --status > results/geo-status.json
+"$SPARKLES" index geo build --loc "$DB" > /dev/null
+"$SPARKLES" index geo status --loc "$DB" > results/geo-status.json
 
 SPID=
 # The server holds the store until its process exits, which can be after its port closes,
-# and `geo-index` refuses a store in use, so stop() waits for the server it started.
+# and `index geo` refuses a store in use, so stop() waits for the server it started.
 stop() {
   [ -n "$SPID" ] && { kill "$SPID" 2> /dev/null || true; }
   [ -n "$SPID" ] && { wait "$SPID" 2> /dev/null || true; }
@@ -125,11 +125,11 @@ serve sparkles --geo bench
 run sparkles
 stop
 # without it (the spatial index disabled, then enabled again for the next run)
-"$SPARKLES" geo-index --loc "$DB" --disable > /dev/null
+"$SPARKLES" index geo disable --loc "$DB" > /dev/null
 serve sparkles-scan
 run sparkles-scan
 stop
-"$SPARKLES" geo-index --loc "$DB" > /dev/null
+"$SPARKLES" index geo build --loc "$DB" > /dev/null
 # with the index, the spatial join and nearest-neighbour rewrites off
 if [ -n "$PLAIN_QUERIES" ]; then
   QUERIES_ALL=${QUERIES:-}

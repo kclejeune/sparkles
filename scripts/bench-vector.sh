@@ -6,7 +6,7 @@
 # Generates N clustered vectors of dimension DIM (CLUSTERS centres, Gaussian noise, fixed
 # SEED) as spk:vector literals of one subject each, plus QUERIES query vectors from the
 # same distribution that are not loaded. It loads them with `sparkles load`, then builds
-# the index with `sparkles vector create` (timed, with the process's peak memory and the
+# the index with `sparkles index vector create` (timed, with the process's peak memory and the
 # index file's size), and serves the store with the result cache off.
 #
 # For each EFS value and for the exact search (`exact:true`), every query runs once
@@ -100,9 +100,9 @@ if [ -z "${SKIP_LOAD:-}" ] || [ ! -d db ]; then
   echo "-- loading"
   run_measured results/load.json "$SPARKLES" load --create --loc db data.nt
   echo "-- building the index (M=$M, efConstruction=$EFC)"
-  run_measured results/build.json "$SPARKLES" --vector-memory-mb 65536 vector create --loc db \
+  run_measured results/build.json "$SPARKLES" --vector-memory-mb 65536 index vector create --loc db \
     --name emb --predicate "$PRED" --dim "$DIM" --m "$M" --ef-construction "$EFC"
-  "$SPARKLES" vector status --loc db --name emb > results/status.json
+  "$SPARKLES" index vector status --loc db --name emb > results/status.json
 fi
 
 # -------------------------------------------------------------------------- serve

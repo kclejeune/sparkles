@@ -646,8 +646,8 @@ async fn ask_withholds_claims_when_authority_changes() {
     let alice = b("alice");
     let r = call(
         &s.app,
-        "PUT",
-        "/$/assistant/ev",
+        "PATCH",
+        "/$/settings/ev/assistant",
         &[
             ("authorization", &alice),
             ("content-type", "application/json"),

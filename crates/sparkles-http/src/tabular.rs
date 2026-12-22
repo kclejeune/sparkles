@@ -102,7 +102,7 @@ pub(super) struct Ctx<'a> {
     pub st: &'a AppState,
     pub wopts: &'a WriteOptions,
     pub grant: Option<&'a Arc<sparkles::sparql::pool::PoolGrant>>,
-    pub lookup: Option<tabular::template::Lookup>,
+    pub lookup: Option<super::gsp::PreparedLookup>,
     pub only_graph: Option<oxrdf::NamedNode>,
     /// The request's working directory, removed with the request. Converted output is
     /// written there.
@@ -296,7 +296,7 @@ pub(super) fn convert(
         // the upload's admitted grant covers its templates' CONSTRUCT queries
         o.query.grant = cx.grant.cloned();
         o.check = Some(check.clone());
-        o.lookup = cx.lookup.clone();
+        o.lookup = cx.lookup.as_ref().map(|p| p.lookup.clone());
         o
     };
     // the tables to convert, in the order of their foreign keys when keys are checked

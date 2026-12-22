@@ -412,10 +412,10 @@ fn accept_claims_in(
 }
 
 async fn enable_assistant_rows(app: &Router, ds: &str) {
-    let r = put_json_user(
+    let r = patch_json_user(
         app,
         "alice",
-        &format!("/$/assistant/{ds}"),
+        &format!("/$/settings/{ds}/assistant"),
         &serde_json::json!({ "enabled": true, "send": "rows" }).to_string(),
     )
     .await;
@@ -808,19 +808,19 @@ graphs = ["http://ex.org/src/*"]
     s.state
         .models
         .store(Some(mock_models(&m.url(), "cheap", &["extract"], true)));
-    let put = |path: String, body: serde_json::Value| {
+    let patch = |path: String, body: serde_json::Value| {
         let app = s.app.clone();
-        async move { put_json_user(&app, "alice", &path, &body.to_string()).await }
+        async move { patch_json_user(&app, "alice", &path, &body.to_string()).await }
     };
     for ds in ["wiki", "team-a"] {
-        let r = put(
-            format!("/$/assistant/{ds}"),
+        let r = patch(
+            format!("/$/settings/{ds}/assistant"),
             serde_json::json!({ "enabled": true, "ingest": true, "send": "documents" }),
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-        let r = put(
-            format!("/$/evidence/{ds}/settings"),
+        let r = patch(
+            format!("/$/settings/{ds}/evidence"),
             serde_json::json!({"format": 1, "profile": 1, "enabled": true,
                 "sourceRecords": ["urn:ev:sources"], "proposals": ["urn:ev:claims"]}),
         )
@@ -978,10 +978,10 @@ async fn evidence_settings_reads_use_admin_middleware() {
 #[tokio::test]
 async fn identity_map_rebuild_requires_admin() {
     let s = proposal_server();
-    let r = put_json_user(
+    let r = patch_json_user(
         &s.app,
         "alice",
-        "/$/evidence/ev/settings",
+        "/$/settings/ev/evidence",
         &identity_policy_settings_json(),
     )
     .await;
@@ -1043,10 +1043,10 @@ async fn identity_map_rebuild_requires_admin() {
 #[tokio::test]
 async fn identity_map_rebuild_enforces_restricted_branch_and_read_only_admin() {
     let s = devadmin_server();
-    let r = put_json_user(
+    let r = patch_json_user(
         &s.app,
         "alice",
-        "/$/evidence/ev/settings",
+        "/$/settings/ev/evidence",
         &identity_policy_settings_json(),
     )
     .await;
@@ -1227,10 +1227,10 @@ level = "admin"
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = put_json_user(
+    let r = patch_json_user(
         &s.app,
         "alice",
-        "/$/evidence/ev/settings",
+        "/$/settings/ev/evidence",
         &serde_json::json!({
             "format": 1,
             "profile": 1,
@@ -3253,10 +3253,10 @@ level = "read"
 async fn projection_reconciliation_requires_admin_and_respects_drift() {
     let s = proposal_server();
     let settings = reconcile_policy_settings_json();
-    let r = put_json_user(
+    let r = patch_json_user(
         &s.app,
         "alice",
-        "/$/evidence/ev/settings",
+        "/$/settings/ev/evidence",
         &settings.to_string(),
     )
     .await;
@@ -3339,10 +3339,10 @@ async fn projection_reconciliation_branch_admin_and_authority_changed() {
     let ds = s.state.get("ev").unwrap();
 
     let settings = reconcile_policy_settings_json();
-    let r = put_json_user(
+    let r = patch_json_user(
         &s.app,
         "alice",
-        "/$/evidence/ev/settings",
+        "/$/settings/ev/evidence",
         &settings.to_string(),
     )
     .await;

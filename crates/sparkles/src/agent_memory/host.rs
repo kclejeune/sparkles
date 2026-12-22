@@ -231,11 +231,39 @@ pub trait MemoryHost {
 pub struct EmbeddedHost {
     ds: MemoryDataset,
     branch: Option<String>,
+    agent_graphs: Vec<String>,
     arrived: Instant,
     deadline_cap: Option<Instant>,
     cancel: Arc<AtomicBool>,
     preparation: Preparation,
     max_bytes: usize,
+}
+
+fn load_agent_graphs(main: &Dataset) -> Vec<String> {
+    let Some(root) = main.store().root() else {
+        return Vec::new();
+    };
+    let path = root.join("memory.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    if bytes.len() > 1 << 20 {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Vec::new();
+    };
+    if sparkles_core::formats::check_settings("memory.json", &v).is_err() {
+        return Vec::new();
+    }
+    v.get("agentGraphs")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl EmbeddedHost {
@@ -282,9 +310,12 @@ impl EmbeddedHost {
         prep_opts.deadline = ctl.deadline;
         let preparation = Preparation::for_request(&prep_opts).map_err(|e| ctx.engine(e))?;
 
+        let agent_graphs = load_agent_graphs(main);
+
         Ok(Self {
             ds,
             branch: resolved_branch,
+            agent_graphs,
             arrived,
             deadline_cap: ctl.deadline,
             cancel,
@@ -609,20 +640,27 @@ impl MemoryHost for EmbeddedHost {
     }
 
     fn has_agent_graphs(&self, _ds: &MemoryDataset) -> bool {
-        false
+        !self.agent_graphs.is_empty()
     }
 
-    fn is_agent_graph(&self, _ds: &MemoryDataset, _graph: &str) -> bool {
-        false
+    fn is_agent_graph(&self, _ds: &MemoryDataset, graph: &str) -> bool {
+        self.agent_graphs
+            .iter()
+            .any(|p| sparkles_core::access::glob(p, graph))
     }
 
     fn main_reader_for_proposed(
         &self,
-        _ds: &MemoryDataset,
-        _deadline: Instant,
-        _ctx: &ErrorContext,
+        ds: &MemoryDataset,
+        deadline: Instant,
+        ctx: &ErrorContext,
     ) -> Result<Option<Reader>, ToolError> {
-        Ok(None)
+        let Some(main) = ds.main.as_ref().filter(|_| self.branch.is_some()) else {
+            return Ok(None);
+        };
+        let main_ds = MemoryDataset::from_main(main.clone());
+        self.reader(&main_ds, None, None, Some(false), deadline, ctx)
+            .map(Some)
     }
 
     fn seed_communities(

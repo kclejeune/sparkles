@@ -545,7 +545,7 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--min-free-disk-mb N` | `1024` | Spooling and storage writes must leave this much free. Zero adds no reserve, but other writers’ reservations still apply. |
-| `--max-mem-dataset-mb N` | host-scaled (25% RAM, `64..=4096`) | Largest in-memory dataset; `0` means unlimited. A commit that would grow one past it fails with `507`. |
+| `--max-mem-dataset-mb N` | host-scaled (half of available RAM, `1..=4096`) | Largest in-memory dataset; `0` means unlimited. A commit that would grow one past it fails with `507`. |
 | `--max-dataset-mb N` | `0` | Set the persistent quota per dataset in MiB. Zero allows unlimited storage. See [quota overrides](API.md#storage-quotas). |
 | `--shutdown-grace S` | `20` | Allow active requests this many seconds to drain on SIGTERM or SIGINT. See [shutdown](API.md#shutdown). |
 | `--watch-config[=BOOL]` | on (Unix, with a reloadable file) | Watch reloadable files for changes. Disable with `--watch-config=false` or `SPARKLES_WATCH_CONFIG=0`. |

@@ -62,8 +62,8 @@ def seed(app, ds):
         user="former",
     )
     app.http(
-        "PUT",
-        f"/$/evidence/{ds}/settings",
+        "PATCH",
+        f"/$/settings/{ds}/evidence",
         {
             "format": 1,
             "profile": 1,

@@ -95,6 +95,23 @@ enum Export {
     Dataset,
 }
 
+/// Keeps the handler's cancellation guard alive for the duration of a streamed GSP body
+/// so returning the response does not cancel the cursor, while a client disconnect does.
+struct GuardedBody {
+    inner: axum::body::BodyDataStream,
+    _guard: sparkles_runtime::obs::CancelOnDrop,
+}
+
+impl futures_util::Stream for GuardedBody {
+    type Item = Result<axum::body::Bytes, axum::Error>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
 /// Graph Store GET body: the triples or quads `what` names, of one snapshot,
 /// serialized while scanning (see [`stream`]) under the result-size budget. Returns the
 /// body and, for a body returned whole, its bytes and quads.
@@ -108,6 +125,7 @@ async fn graph_body(
     view: Option<Arc<sparkles::access::GraphAccess>>,
     prepared: Option<sparkles::access::PreparedView>,
     opts: sparkles::sparql::QueryOptions,
+    cancel_guard: sparkles_runtime::obs::CancelOnDrop,
 ) -> ApiResult<(axum::body::Body, Option<(u64, u64)>, Option<StreamAbort>)> {
     let quads = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counted = quads.clone();
@@ -211,15 +229,21 @@ async fn graph_body(
     let abort = body.abort_handle();
     Ok(match body {
         stream::Serialized::Whole { body, .. } => {
+            drop(cancel_guard);
             let whole = (
                 body.len() as u64,
                 quads.load(std::sync::atomic::Ordering::Relaxed),
             );
             (axum::body::Body::from(body), Some(whole), abort)
         }
-        stream::Serialized::Streamed(body) | stream::Serialized::Timed { body, .. } => {
-            (body, None, abort)
-        }
+        stream::Serialized::Streamed(body) | stream::Serialized::Timed { body, .. } => (
+            axum::body::Body::from_stream(GuardedBody {
+                inner: body.into_data_stream(),
+                _guard: cancel_guard,
+            }),
+            None,
+            abort,
+        ),
     })
 }
 
@@ -353,7 +377,7 @@ pub(super) async fn gsp_on(
                 return Err(missing(&target));
             }
             let policy = export::requested_policy(st.license_policy, &headers);
-            let (cancel, _cancel_guard) = cancel_on_drop();
+            let (cancel, cancel_guard) = cancel_on_drop();
             let (snap, what, resolved, view, prepared, warning, opts) = blocking({
                 let st = st.clone();
                 let ds = ds.clone();
@@ -495,6 +519,7 @@ pub(super) async fn gsp_on(
                         view.clone(),
                         prepared,
                         opts,
+                        cancel_guard,
                     )
                     .await?;
                     if let Some((bytes, quads)) = whole {
@@ -1145,6 +1170,13 @@ pub(crate) fn lookup_param(params: &Params) -> ApiResult<bool> {
     }
 }
 
+/// A template lookup paired with the controlled [`sparkles::access::PreparedView`]
+/// owner that retains any charged triple-mask memory reservation across conversion batches.
+pub(crate) struct PreparedLookup {
+    pub lookup: sparkles::tabular::template::Lookup,
+    _prepared: Option<sparkles::access::PreparedView>,
+}
+
 /// The snapshot a template's lookups read: the head when the conversion starts, under
 /// the caller's view when its grants cover some graphs only.
 pub(crate) fn tabular_lookup(
@@ -1153,10 +1185,10 @@ pub(crate) fn tabular_lookup(
     view: Option<Arc<sparkles::access::GraphAccess>>,
     wopts: &sparkles::guard::WriteOptions,
     grant: Option<&Arc<sparkles::sparql::pool::PoolGrant>>,
-) -> ApiResult<sparkles::tabular::template::Lookup> {
+) -> ApiResult<PreparedLookup> {
     let snap = ds.store.snapshot();
     let commit = snap.commit;
-    let (snapshot, graphs) = match view {
+    let (snapshot, graphs, prepared) = match view {
         Some(v) => {
             let mut control = match &wopts.cancel {
                 Some(flag) => sparkles::task::Control::with_cancel(flag.clone()),
@@ -1174,19 +1206,107 @@ pub(crate) fn tabular_lookup(
             // unmasked snapshot alongside the bound access so per-batch query execution
             // validates the binding against the same base and masks under its controls.
             if prepared.reads_all() {
-                (prepared.snapshot_arc(), None)
+                (prepared.snapshot_arc(), None, Some(prepared))
             } else if prepared.has_mask() {
-                (snap, Some(prepared.access_arc()))
+                (snap, Some(prepared.access_arc()), Some(prepared))
             } else {
-                (prepared.snapshot_arc(), Some(prepared.access_arc()))
+                (
+                    prepared.snapshot_arc(),
+                    Some(prepared.access_arc()),
+                    Some(prepared),
+                )
             }
         }
-        None => (snap, None),
+        None => (snap, None, None),
     };
-    Ok(sparkles::tabular::template::Lookup {
-        snapshot,
-        prefixes: ds.store.prefixes().into_iter().collect(),
-        commit,
-        graphs,
+    Ok(PreparedLookup {
+        lookup: sparkles::tabular::template::Lookup {
+            snapshot,
+            prefixes: ds.store.prefixes().into_iter().collect(),
+            commit,
+            graphs,
+        },
+        _prepared: prepared,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkles::access::{Caller, GraphAccess, Graphs, Limits, Protection, Rule, TripleRules};
+    use sparkles::sparql::pool::QueryPool;
+    use sparkles::store::StoreOptions;
+
+    #[test]
+    fn tabular_lookup_retains_mask_memory_reservation_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = AppState::new(
+            dir.path(),
+            StoreOptions::default(),
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        let ds = st
+            .attach("ds", sparkles_runtime::state::DbType::Mem, None)
+            .unwrap();
+        let mut nt = String::new();
+        for i in 0..256 {
+            nt.push_str(&format!("<urn:s:{i}> <urn:secret> \"v{i}\" .\n"));
+        }
+        ds.store
+            .load(&[sparkles::io::Source::from_bytes(
+                nt.into_bytes(),
+                sparkles::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let triple_rules = TripleRules {
+            rules: vec![Rule {
+                protection: Arc::new(Protection {
+                    name: "secret".into(),
+                    predicates: Some(vec!["urn:secret".into()]),
+                    classes: None,
+                    subclasses: false,
+                    graphs: None,
+                    pattern: None,
+                    prefixes: Default::default(),
+                    hide_inferences: false,
+                }),
+                read: Graphs::none(),
+                write: Graphs::none(),
+            }],
+            caller: Caller::default(),
+            limits: Limits::default(),
+        };
+        let access = GraphAccess::with_triples(Graphs::All, Graphs::All, triple_rules);
+        let pool = QueryPool::new(16 << 20);
+        let grant = Arc::new(pool.empty_grant());
+        assert_eq!(grant.used(), 0);
+        let prepared = match tabular_lookup(
+            &st,
+            &ds,
+            Some(Arc::new(access)),
+            &sparkles::guard::WriteOptions::default(),
+            Some(&grant),
+        ) {
+            Ok(p) => p,
+            Err(_) => panic!("tabular_lookup should succeed"),
+        };
+        assert!(
+            prepared._prepared.as_ref().is_some_and(|p| p.has_mask()),
+            "expected masked prepared view"
+        );
+        assert!(
+            grant.used() > 0,
+            "mask reservation must remain charged while PreparedLookup is alive"
+        );
+        drop(prepared);
+        assert_eq!(
+            grant.used(),
+            0,
+            "mask reservation must release when PreparedLookup drops"
+        );
+        drop(grant);
+        assert_eq!(pool.granted(), 0);
+    }
 }

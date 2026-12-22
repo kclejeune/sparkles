@@ -1240,15 +1240,11 @@ def main(argv=None):
                 raise InputError('unknown compatibility entry surface')
         if args.check_manifest and (args.current or args.baseline or args.surface):
             raise InputError('--check-manifest checks all surfaces and does not take comparison overrides')
-        # --check-manifest has no live CLI tree: validate both pinned CLI captures here,
-        # and let the Rust test compare the live clap tree against both baselines.
-        if args.check_manifest:
-            validate_cli(load_json(safe_path(ROOT, data['cli']['path'])))
-            validate_cli(core_cli())
-        surfaces = ['http'] if args.check_manifest else [args.surface or 'http']
+        surfaces = ['http', 'cli'] if args.check_manifest else [args.surface or 'http']
         diagnostics = []
         core_diagnostics = []
         core_surfaces = {'http', 'rust', 'bindings', 'features'} if args.check_manifest else set(surfaces)
+        live_cli_extra = []
         for surface in surfaces:
             baseline = args.baseline or safe_path(ROOT, data[surface]['path'])
             if baseline.resolve() != safe_path(ROOT, data[surface]['path']):
@@ -1256,11 +1252,19 @@ def main(argv=None):
             current = args.current or (ROOT / 'docs/openapi.json' if surface == 'http' else None)
             if surface == 'cli':
                 captured = core_cli()
-                if current is None:
-                    raise InputError('CLI comparison requires generated --current tree')
-                tree = load_json(current)
-                diagnostics.extend(compare_cli(load_json(baseline), tree))
-                core_diagnostics.extend(compare_cli(captured, tree))
+                pinned_baseline = load_json(baseline)
+                pinned_diagnostics = compare_cli(pinned_baseline, captured)
+                diagnostics.extend(pinned_diagnostics)
+                if not args.check_manifest:
+                    if current is None:
+                        raise InputError('CLI comparison requires generated --current tree')
+                    tree = load_json(current)
+                    core_diagnostics.extend(compare_cli(captured, tree))
+                    pinned_set = set(pinned_diagnostics)
+                    live_cli_extra.extend(
+                        d for d in compare_cli(pinned_baseline, tree)
+                        if d not in pinned_set
+                    )
             else:
                 doc = load_json(current)
                 previous = normalize_baseline_http(load_json(baseline), data)
@@ -1277,7 +1281,11 @@ def main(argv=None):
                 core_diagnostics.extend(compare_http(core_doc, doc))
         log = (ROOT / 'CHANGELOG.md').read_text()
         diagnostics = review_entries(diagnostics, data['baseline'], breaks, target, log, surfaces)
+        core_raw_set = set(core_diagnostics)
         core_diagnostics = review_entries(core_diagnostics, CORE_BASELINE, breaks, target, log, core_surfaces)
+        reviewed_core = core_raw_set - set(core_diagnostics)
+        if live_cli_extra:
+            diagnostics = sorted(set(diagnostics) | {d for d in live_cli_extra if d not in reviewed_core})
         for diagnostic in sorted(set(core_diagnostics)):
             print(f'v1 core: {diagnostic}')
         for diagnostic in diagnostics:

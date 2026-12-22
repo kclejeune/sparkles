@@ -62,11 +62,11 @@ DBX=$WORK/db-extensions
 rm -rf "$DB" "$DBX" "$WORK/server" "$WORK/results"
 mkdir -p "$WORK/results"
 "$SPARKLES" load --create --loc "$DB" "$RES/gsb_dataset/dataset.rdf"
-"$SPARKLES" geo-index --loc "$DB"
+"$SPARKLES" index geo build --loc "$DB"
 "$SPARKLES" load --create --loc "$DBX" "$RES/gsb_dataset/dataset.rdf"
 "$SPARKLES" infer --loc "$DBX" --profile rdfs --vocab geosparql
 echo '{"queryRewrite": true}' > "$DBX/geo.json"
-"$SPARKLES" geo-index --loc "$DBX"
+"$SPARKLES" index geo build --loc "$DBX"
 
 SPID=
 stop() {
