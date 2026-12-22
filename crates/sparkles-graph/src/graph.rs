@@ -841,7 +841,7 @@ impl Graph {
                 }
                 Ok(())
             })?;
-            adj.extend_within(std::iter::repeat_n(0, keys.len()))?;
+            init_edges(&mut adj, 0, keys.len(), ctl)?;
             par.chunks_mut(&mut adj, super::BLOCK, |lo, dst| {
                 ctl.check()?;
                 for (out, &(k, _)) in dst.iter_mut().zip(&keys[lo..]) {
@@ -850,7 +850,7 @@ impl Graph {
                 Ok(())
             })?;
             if let Some(w) = &mut weights {
-                w.extend_within(std::iter::repeat_n(0.0, keys.len()))?;
+                init_edges(w, 0.0, keys.len(), ctl)?;
                 par.chunks_mut(w, super::BLOCK, |lo, dst| {
                     ctl.check()?;
                     for (out, &(_, bits)) in dst.iter_mut().zip(&keys[lo..]) {
@@ -958,6 +958,18 @@ pub(super) fn try_for_each_simple_neighbour(
     Ok(())
 }
 
+// Initialize fixed parallel destinations in cancellable blocks. The
+// allocation has already been admitted, but touching its pages is work.
+fn init_edges<T: Copy>(dst: &mut Buffer<T>, value: T, len: usize, ctl: &Control) -> Result<()> {
+    let mut work = Work::new(ctl)?;
+    while dst.len() < len {
+        let count = (len - dst.len()).min(super::CHECK_EVERY);
+        work.tick_n(count, "projection-init")?;
+        dst.extend_within(std::iter::repeat_n(value, count))?;
+    }
+    ctl.check()
+}
+
 /// Append the merge of two sorted rows.
 fn merge_rows(a: &[u32], b: &[u32], out: &mut Buffer<u32>) -> Result<()> {
     if out.room() < a.len() + b.len() {
@@ -980,6 +992,34 @@ fn merge_rows(a: &[u32], b: &[u32], out: &mut Buffer<u32>) -> Result<()> {
 mod tests {
     use super::super::testutil::*;
     use super::*;
+
+    #[test]
+    fn projection_initialization_stops_after_one_poll_interval() {
+        use crate::memory::probe;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctl = Control::new(cancel.clone(), None, u64::MAX);
+        let _scope = probe::install(
+            move |event| {
+                if let probe::Point::Work("projection-init", _) = event {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            None,
+        );
+        let n = 3 * crate::CHECK_EVERY;
+        let mut edges = Buffer::new("projection-weights", n, &ctl).unwrap();
+        assert!(matches!(
+            init_edges(&mut edges, 0.0f32, n, &ctl),
+            Err(crate::Error::Cancelled)
+        ));
+        assert_eq!(edges.len(), crate::CHECK_EVERY);
+        drop(edges);
+        assert_eq!(ctl.remaining(), u64::MAX);
+    }
 
     #[test]
     fn parallel_projection_and_transpose_preserve_parallel_weights() {

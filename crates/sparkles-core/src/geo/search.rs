@@ -911,7 +911,7 @@ impl WindowIter {
                                                     rechecked.capacity(),
                                                 ))?;
                                             }
-                                            pending.push_back(Hit::new(r, e.into_arc()));
+                                            pending.push_back(Hit::new(r, e.into_arc(ctx)?));
                                         }
                                     }
                                 }
@@ -952,7 +952,7 @@ impl WindowIter {
                                                         rechecked.capacity(),
                                                     ))?;
                                                 }
-                                                pending.push_back(Hit::new(r, e.into_arc()));
+                                                pending.push_back(Hit::new(r, e.into_arc(ctx)?));
                                             }
                                         }
                                     } else {
@@ -1765,7 +1765,7 @@ impl NearestIter {
                         {
                             push_heap(
                                 &mut heap,
-                                Entry::exception(r, en.into_arc(), false),
+                                Entry::exception(r, en.into_arc(ctx)?, false),
                                 0,
                                 admit,
                             )?;
@@ -2104,7 +2104,7 @@ impl NearestIter {
                                                     &en,
                                                 ))
                                         {
-                                            let child = Entry::row(lb, r, en.into_arc());
+                                            let child = Entry::row(lb, r, en.into_arc(ctx)?);
                                             if exceeds_max_metres(child.lb, max_metres) {
                                                 continue;
                                             }

@@ -367,7 +367,7 @@ impl Words {
             )
     }
 
-    pub(super) fn pack(
+    fn pack(
         &mut self,
         values: usize,
         memory: &mut Memory,
@@ -392,7 +392,6 @@ impl Words {
         if keys > u32::MAX as usize || ids > u32::MAX as usize || self.tail.is_empty() {
             return Ok(());
         }
-        let base = memory.bytes();
         let extra = keys + ids + (self.tail.len() + 1) * size_of::<Row>() + 48;
         if memory.grow(extra as u64).is_err() {
             return Ok(());
@@ -430,7 +429,6 @@ impl Words {
             live: 0,
         });
         self.frozen = values;
-        memory.shrink_to(base);
         Ok(())
     }
 }
@@ -1286,11 +1284,25 @@ impl Index {
         }
         drop(ids);
         drop(quads);
-        ix.words.pack(ix.values.len(), g.memory, check)?;
-        let bytes = ix.bytes() as u64;
-        g.memory.cover(bytes)?;
-        g.memory.shrink_to(bytes);
+        drop(g.memo);
+        ix.pack_words(g.memory, check)?;
         Ok(ix)
+    }
+
+    pub(super) fn pack_words(
+        &mut self,
+        memory: &mut Memory,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        // Per-fact estimates can miss the cost of thousands of distinct
+        // words in one label. Cover the source before growing any arena.
+        // If only the source fits, pack leaves its tree intact.
+        memory.cover(self.bytes() as u64)?;
+        self.words.pack(self.values.len(), memory, check)?;
+        let bytes = self.bytes() as u64;
+        memory.cover(bytes)?;
+        memory.shrink_to(bytes);
+        Ok(())
     }
 
     /// Apply the net changes of the commits after [`seq`](Self::seq) up to `snap`, as ids
@@ -1559,8 +1571,9 @@ impl Index {
         if !self.words.rows.is_empty() {
             b += 3 * ALLOC;
         }
+        b += sparkles_budget::sizes::btree_map_bytes::<Box<[u8]>, Vec<u32>>(self.words.tail.len());
         for (k, v) in &self.words.tail {
-            b += k.len() + ALLOC + 16 + 24 + v.capacity() * 4 + ALLOC + BTREE;
+            b += k.len() + ALLOC + v.capacity() * 4 + ALLOC;
         }
         for n in &self.nodes {
             b += n.forms.iter().map(|form| form.0.len()).sum::<usize>();
@@ -1685,5 +1698,50 @@ fn push_quads(perm: Perm, c: Chunk<'_>, out: &mut Vec<[Id; 4]>) {
     match c {
         Chunk::Block(b, s, e) => out.extend((s..e).map(|i| perm.to_quad(&b.key(i)))),
         Chunk::Row(k) => out.push(perm.to_quad(&k)),
+    }
+}
+
+#[cfg(test)]
+mod packing_tests {
+    use super::*;
+
+    #[test]
+    fn vocabulary_heavy_label_requires_source_and_conversion_credit() {
+        let label = (0..1024)
+            .map(|i| format!("term{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let build = || {
+            let mut ix = Index::empty();
+            let (entity, _) = ix.entity("urn:subject").unwrap();
+            ix.add_value(ValueSpec {
+                entity,
+                prop: 2,
+                graph: ANY_GRAPH,
+                node: NO_NODE,
+                text: &label,
+                lang: 0,
+                datatype: 0,
+            });
+            ix
+        };
+        let mut ix = build();
+        let source = ix.bytes() as u64;
+        assert!(ix.words.tail.len() >= 1024);
+        let mut ample = Memory::new(None, None);
+        ix.pack_words(&mut ample, &|| Ok(())).unwrap();
+        let packed = ix.bytes() as u64;
+        assert!(ix.words.tail.is_empty() && packed < source);
+        assert_eq!(ample.bytes(), packed);
+
+        let mut ix = build();
+        let mut tight = Memory::new(Some((packed + source) / 2), None);
+        assert!(ix.pack_words(&mut tight, &|| Ok(())).is_err());
+        assert_eq!(ix.words.packed_len(), 0);
+        let mut source_only = Memory::new(Some(source), None);
+        ix.pack_words(&mut source_only, &|| Ok(())).unwrap();
+        assert_eq!(source_only.bytes(), source);
+        assert_eq!(ix.words.packed_len(), 0);
+        assert!(ix.words.get(b"term999").is_some());
     }
 }

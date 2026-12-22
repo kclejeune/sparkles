@@ -917,6 +917,25 @@ fn node_max_bytes(g: &Graph, dim: usize, p: &Params, level: usize) -> u64 {
     bytes
 }
 
+// The insert mutex pins the graph searched by choose. Batch mates are
+// scored separately. At the sparse threshold the older graph needs more
+// visited storage than the one we are about to publish.
+fn insert_workers(
+    retained: &crate::store::caches::Retained,
+    first: u32,
+    count: usize,
+    p: &Params,
+) -> Result<hnsw::Workers, u64> {
+    hnsw::Workers::reserve(
+        retained,
+        first as usize,
+        p.ef_construction,
+        p.m,
+        rayon::current_num_threads().min(count),
+        (count as u64).saturating_mul(64),
+    )
+}
+
 /// Insert `keys` into `b`'s live layer within the vector memory budget, coordinating
 /// cache eviction and growth reservation atomically with concurrent result-cache commits.
 /// Reserves both the retained `by_key` bytes of skipped pairs and the worst-case link
@@ -977,21 +996,14 @@ fn insert_batch_budgeted(
         .filter(|(_, v)| is_scorable_vector(v.as_ref(), dim, metric))
         .count();
     let nodes = g.nodes.saturating_add(b.live.read().nodes());
-    let Some(total) = nodes.checked_add(valid).filter(|&n| n < SKIPPED as usize) else {
+    if nodes.saturating_add(valid) >= SKIPPED as usize {
         return refused(0, u64::MAX);
-    };
+    }
     // Size the worker group after reserving the batch's growth. Otherwise
     // extra workers can consume the very headroom needed to publish.
-    let prepare = |items: Vec<Item>, transient: u64| {
+    let prepare = |first: u32, items: Vec<Item>, transient: u64| {
         let count = items.len().min(valid);
-        let workers = match hnsw::Workers::reserve(
-            &snap.cache.retained,
-            total,
-            p.ef_construction,
-            p.m,
-            rayon::current_num_threads().min(count),
-            (count as u64).saturating_mul(64),
-        ) {
+        let workers = match insert_workers(&snap.cache.retained, first, count, p) {
             Ok(w) => w,
             Err(bytes) => {
                 refused(0, transient.saturating_add(bytes));
@@ -1078,7 +1090,7 @@ fn insert_batch_budgeted(
         }
         let took_any = !items.is_empty();
         let added = if took_any {
-            prepare(items, transient)
+            prepare(first, items, transient)
                 .and_then(|prep| b.live.apply_insert(snap, b, prep, budget, transient))
         } else {
             Some(0)
@@ -1120,7 +1132,7 @@ fn insert_batch_budgeted(
             b.live.state.write().budget_blocked_bytes = Some(Blocked::Growth(min_cost));
             return (total_added, true);
         }
-        let Some(prep) = prepare(vec![next_item], scratch) else {
+        let Some(prep) = prepare(first, vec![next_item], scratch) else {
             return (total_added, true);
         };
         let exact = prep.exact_bytes;
@@ -1700,6 +1712,28 @@ mod tests {
                 times[times.len() * 95 / 100]
             );
         }
+    }
+
+    #[test]
+    fn insert_crossing_sparse_threshold_admits_the_searched_graph() {
+        let p = Params {
+            m: 2,
+            ef_construction: 16,
+            seed: 0,
+            sequential: true,
+        };
+        let pool =
+            crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 64 * 1024).unwrap();
+        let retained = crate::store::caches::Retained::default();
+        retained.bind(&pool);
+        // A single insert crosses the threshold, but the pinned dense
+        // view alone needs 65535 four-byte marks on a cold worker.
+        assert!(matches!(insert_workers(&retained, 65535, 1, &p), Err(need) if need >= 65535 * 4));
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
+        let next = insert_workers(&retained, 65536, 1, &p).unwrap();
+        assert!(next.bytes() <= 64 * 1024);
+        drop(next);
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
     }
 
     #[test]

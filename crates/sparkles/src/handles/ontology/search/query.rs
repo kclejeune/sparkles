@@ -836,8 +836,71 @@ pub(super) fn run_capped<'a>(
     (out, more, q)
 }
 
+// Cache only the first 128 bytes of shared prefixes. For longer keys the
+// remaining transitions need one running state, independent of key length.
+struct WordStates {
+    states: [u32; 129],
+    depth: usize,
+}
+
+impl WordStates {
+    fn new(dfa: &DFA) -> Self {
+        Self {
+            states: [dfa.initial_state(); 129],
+            depth: 0,
+        }
+    }
+
+    // A prefix length makes the result apply to every key below it.
+    // Omit that length for an ordinary end-of-key distance. Settle only
+    // after a complete UTF-8 scalar.
+    fn read(
+        &mut self,
+        dfa: &DFA,
+        settle: Option<usize>,
+        prev: &[u8],
+        key: &[u8],
+    ) -> (Option<usize>, Option<u8>) {
+        self.depth = prev
+            .iter()
+            .zip(key)
+            .take(self.depth)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut state = self.states[self.depth];
+        let mut chars = key[..self.depth]
+            .iter()
+            .filter(|b| **b & 0xc0 != 0x80)
+            .count();
+        for (j, &b) in key.iter().enumerate().skip(self.depth) {
+            state = dfa.transition(state, b);
+            if state == SINK_STATE {
+                return (Some(j + 1), None);
+            }
+            if j + 1 < self.states.len() {
+                self.states[j + 1] = state;
+                self.depth = j + 1;
+            }
+            chars += usize::from(b & 0xc0 != 0x80);
+            if settle.is_some_and(|n| chars >= n)
+                && key.get(j + 1).is_none_or(|b| b & 0xc0 != 0x80)
+                && let Distance::Exact(d) = dfa.distance(state)
+            {
+                return (Some(j + 1), Some(d));
+            }
+        }
+        (
+            None,
+            match dfa.distance(state) {
+                Distance::Exact(d) => Some(d),
+                _ => None,
+            },
+        )
+    }
+}
+
 /// Walk the packed dictionary as an implicit trie. A dead DFA state skips
-/// the entire prefix range. Common prefixes share their transition stack.
+/// the entire prefix range. Settled distances apply to all suffixes.
 fn walk_words<'a>(
     words: &'a Words,
     dfa: &DFA,
@@ -845,24 +908,28 @@ fn walk_words<'a>(
     mut emit: impl FnMut(&'a [u8], Posting<'a>, u8),
 ) {
     let mut i = 0;
-    let mut states = vec![dfa.initial_state()];
+    let mut states = WordStates::new(dfa);
     let mut prev: &[u8] = &[];
-    'word: while i < words.packed_len() {
+    while i < words.packed_len() {
         let key = words.key(i);
-        let shared = prev
-            .iter()
-            .zip(key)
-            .take_while(|(a, b)| a == b)
-            .count()
-            .min(states.len() - 1);
-        states.truncate(shared + 1);
+        let (depth, distance) = states.read(dfa, settle, prev, key);
         prev = key;
-        for (j, &b) in key.iter().enumerate().skip(shared) {
-            let state = dfa.transition(states[j], b);
-            if state == SINK_STATE {
-                let prefix = &key[..=j];
-                let mut hi = words.packed_len();
+        let prefix = depth.map(|n| &key[..n]);
+        if let Some(d) = distance {
+            loop {
+                let list = words.posting(i);
+                if list.len() > 0 {
+                    emit(words.key(i), list, d);
+                }
                 i += 1;
+                if i == words.packed_len() || prefix.is_none_or(|p| !words.key(i).starts_with(p)) {
+                    break;
+                }
+            }
+        } else {
+            i += 1;
+            if let Some(prefix) = prefix {
+                let mut hi = words.packed_len();
                 while i < hi {
                     let mid = i + (hi - i) / 2;
                     if words.key(mid).starts_with(prefix) {
@@ -871,17 +938,8 @@ fn walk_words<'a>(
                         hi = mid;
                     }
                 }
-                continue 'word;
             }
-            states.push(state);
         }
-        let list = words.posting(i);
-        if list.len() > 0
-            && let Distance::Exact(d) = dfa.distance(states[key.len()])
-        {
-            emit(key, list, d);
-        }
-        i += 1;
     }
     walk(&words.tail, dfa, settle, |k, list, d| {
         emit(k, Posting::tail(list), d)
@@ -1104,6 +1162,39 @@ mod tests {
     }
 
     #[test]
+    fn packed_prefix_settles_before_long_unicode_suffixes() {
+        let d = dfa("école", 1, true);
+        let mut states = WordStates::new(&d);
+        let prefix = "école膵";
+        let long = format!("{prefix}{}", "臓".repeat(100_000));
+        let (depth, distance) = states.read(&d, Some(6), &[], long.as_bytes());
+        assert_eq!((depth, distance), (Some(prefix.len()), Some(0)));
+        let mut ix = Index::default();
+        for w in [
+            &long[..],
+            "école膵a",
+            "école膵z",
+            "école臓",
+            "écoles",
+            "écule膵b",
+        ] {
+            ix.words.tail.insert(w.as_bytes().into(), vec![0]);
+        }
+        let mut expected = Vec::new();
+        walk(&ix.words.tail, &d, Some(6), |k, _, n| {
+            expected.push((k.to_vec(), n))
+        });
+        ix.pack_words(
+            &mut crate::reasoning::memory::Memory::new(None, None),
+            &|| Ok(()),
+        )
+        .unwrap();
+        let mut got = Vec::new();
+        walk_words(&ix.words, &d, Some(6), |k, _, n| got.push((k.to_vec(), n)));
+        assert_eq!(got, expected);
+    }
+
+    #[test]
     fn packed_words_and_new_postings_match_tree_walks() {
         let mut ix = Index::default();
         for w in [
@@ -1123,7 +1214,7 @@ mod tests {
         }
         let old = ix.words.tail.clone();
         let mut memory = crate::reasoning::memory::Memory::new(None, None);
-        ix.words.pack(1 << 29, &mut memory, &|| Ok(())).unwrap();
+        ix.pack_words(&mut memory, &|| Ok(())).unwrap();
         assert!(ix.words.tail.is_empty());
         for (k, expected) in &old {
             assert_eq!(

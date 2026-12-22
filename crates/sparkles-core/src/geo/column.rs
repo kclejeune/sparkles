@@ -460,7 +460,13 @@ enum Source {
         _charge: Option<Box<crate::sparql::query_memory::QueryMemoryLease>>,
     },
     /// entry `i` of a column file, decoded on first use
-    Mapped { file: Arc<ColumnFile>, i: u32 },
+    Mapped {
+        file: Arc<ColumnFile>,
+        i: u32,
+        // A mapped hit may escape the iterator in a heap, page or
+        // refinement batch. Its last Arc releases the pointee credit.
+        _charge: Option<crate::sparql::query_memory::QueryMemoryLease>,
+    },
 }
 
 /// Metadata and immediate refinement need no per-hit allocation. Only
@@ -481,10 +487,19 @@ impl std::ops::Deref for BaseEntry<'_> {
 }
 
 impl BaseEntry<'_> {
-    pub(crate) fn into_arc(self) -> Arc<ColumnEntry> {
+    pub(crate) fn into_arc(self, ctx: &crate::sparql::ctx::Ctx) -> crate::Result<Arc<ColumnEntry>> {
         match self {
-            Self::Shared(e) => e.clone(),
-            Self::Mapped(e) => Arc::new(e),
+            Self::Shared(e) => Ok(e.clone()),
+            Self::Mapped(mut e) => {
+                let Source::Mapped { _charge, .. } = &mut e.geom else {
+                    unreachable!("mapped base entry");
+                };
+                // The hit container covers the handle. The separate allocation
+                // holds the entry and the strong and weak reference counts.
+                let bytes = (size_of::<ColumnEntry>() + 2 * size_of::<usize>()) as u64;
+                *_charge = Some(ctx.charge(bytes)?.output_lease(bytes)?);
+                Ok(Arc::new(e))
+            }
         }
     }
 }
@@ -547,7 +562,7 @@ impl ColumnEntry {
     pub fn geom(&self, snap: &Snapshot) -> Result<GeomRef, GeomError> {
         match &self.geom {
             Source::Parsed { geom: g, .. } => Ok(g.clone()),
-            Source::Mapped { file, i } => {
+            Source::Mapped { file, i, .. } => {
                 let shard = &file.cache[*i as usize % file.cache.len()];
                 if let Some(hit) = shard.read().get(i) {
                     return Ok(hit.geom.clone());
@@ -1076,6 +1091,7 @@ impl Column {
                     BaseEntry::Mapped(ColumnEntry {
                         bbox: e.bbox,
                         geom: Source::Mapped {
+                            _charge: None,
                             file: file.clone(),
                             i: i as u32,
                         },
@@ -1359,6 +1375,7 @@ impl Column {
                         let entry = ColumnEntry {
                             bbox: e.bbox,
                             geom: Source::Mapped {
+                                _charge: None,
                                 file: file.clone(),
                                 i: i as u32,
                             },
@@ -1527,6 +1544,7 @@ impl ColumnFile {
             KIND_GEOM => Slot::Geom(Arc::new(ColumnEntry {
                 bbox: e.bbox,
                 geom: Source::Mapped {
+                    _charge: None,
                     file: self.clone(),
                     i: mid as u32,
                 },
@@ -1805,6 +1823,55 @@ mod tests {
         assert!(b[0] < b[2]);
         // exactly representable values stay
         assert_eq!(round_out([1.0, -2.5, 3.0, 4.0]), [1.0, -2.5, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn mapped_hit_credit_follows_the_last_clone() {
+        use crate::io::{RdfFormat, Source as RdfSource};
+        use crate::sparql::ctx::Ctx;
+        use crate::store::{Store, StoreOptions};
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            let data = br#"@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+                <urn:point> geo:asWKT "POINT(2 3)"^^geo:wktLiteral ."#;
+            store
+                .load_base(&[RdfSource::from_bytes(
+                    data.to_vec(),
+                    RdfFormat::Turtle,
+                    None,
+                )])
+                .unwrap();
+            store.enable_geo(GeoConfig::default()).unwrap();
+            store.wait_geo();
+        }
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        store.wait_geo();
+        let snap = store.snapshot();
+        let column = &snap.geo.as_ref().unwrap().base.as_ref().unwrap().column;
+        let file = column.file.as_ref().unwrap();
+        let id = (0..file.n)
+            .map(|i| file.entry(i))
+            .find(|e| e.kind == KIND_GEOM)
+            .unwrap()
+            .o;
+        let mut ctx = Ctx::new(snap.clone());
+        let baseline = ctx.live_bytes_for_tests();
+        let bytes = (size_of::<ColumnEntry>() + 2 * size_of::<usize>()) as u64;
+        ctx.mem_limit = baseline + bytes - 1;
+        assert!(matches!(
+            column.base_entry(id).unwrap().into_arc(&ctx),
+            Err(crate::error::Error::BudgetExceeded(_))
+        ));
+        assert_eq!(ctx.live_bytes_for_tests(), baseline);
+        let mut ctx = Ctx::new(snap.clone());
+        ctx.mem_limit = baseline + bytes;
+        let hit = column.base_entry(id).unwrap().into_arc(&ctx).unwrap();
+        let held = hit.clone();
+        drop(hit);
+        assert_eq!(ctx.live_bytes_for_tests(), baseline + bytes);
+        drop(held);
+        assert_eq!(ctx.live_bytes_for_tests(), baseline);
     }
 
     /// `column.spkg` v3 persists precomputed SI metrics and lightweight metadata so

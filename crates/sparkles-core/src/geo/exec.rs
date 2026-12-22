@@ -482,6 +482,26 @@ pub(crate) fn counters(st: &SearchStats, state: String) -> Counters {
 
 // ------------------------------------------------------------------ SpatialScan --
 
+// Keep the old allocation covered until the replacement is live. The
+// caller retains this charge through sorting and output construction.
+fn append_accepted(
+    rows: &mut Vec<[Id; 3]>,
+    passing: &[[Id; 3]],
+    charge: &crate::sparql::ctx::Charge<'_>,
+) -> Result<()> {
+    if passing.len() > rows.capacity() - rows.len() {
+        let width = size_of::<[Id; 3]>();
+        let next =
+            sparkles_budget::sizes::vec_grown(rows.capacity(), rows.len(), passing.len(), width);
+        let bytes = |n: usize| (n as u64).saturating_mul(width as u64);
+        charge.resize(bytes(rows.capacity()).saturating_add(bytes(next)))?;
+        rows.reserve_exact(next - rows.len());
+        charge.resize(bytes(rows.capacity()))?;
+    }
+    rows.extend_from_slice(passing);
+    Ok(())
+}
+
 /// A scan of an indexed predicate restricted by spatial filters.
 pub fn spatial_scan(
     ctx: &Ctx,
@@ -508,13 +528,14 @@ pub fn spatial_scan(
     // Bound the lifetime of rejected rows and their decoded column entries.
     // Keep enough pages together for repeated literals and parallel refinement.
     let mut batch = Candidates::default();
+    let accepted = ctx.charge(0)?;
     let mut rows = Vec::new();
     let mut seen = 0usize;
     let mut stats = SearchStats::default();
     let mut flush = |batch: &mut Candidates| -> Result<()> {
         if !batch.rows.is_empty() {
             let (passing, _) = std::mem::take(batch).refine(ctx, &check, &mut stats)?;
-            rows.extend(passing);
+            append_accepted(&mut rows, &passing, &accepted)?;
         }
         Ok(())
     };
@@ -1117,6 +1138,35 @@ fn knn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_rows_admit_overlapping_capacities_and_output() {
+        use crate::store::{Store, StoreOptions};
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        let baseline = ctx.live_bytes_for_tests();
+        let batch = [[Id(1); 3]; 4096];
+        let bytes = size_of_val(&batch) as u64;
+        ctx.mem_limit = baseline + 3 * bytes - 1;
+        {
+            let charge = ctx.charge(0).unwrap();
+            let mut rows = Vec::new();
+            append_accepted(&mut rows, &batch, &charge).unwrap();
+            assert_eq!(ctx.live_bytes_for_tests(), baseline + bytes);
+            assert!(append_accepted(&mut rows, &batch, &charge).is_err());
+            assert_eq!(rows.len(), batch.len());
+            assert_eq!(ctx.live_bytes_for_tests(), baseline + bytes);
+        }
+        assert_eq!(ctx.live_bytes_for_tests(), baseline);
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = baseline + 3 * bytes;
+        let charge = ctx.charge(0).unwrap();
+        let mut rows = Vec::new();
+        append_accepted(&mut rows, &batch, &charge).unwrap();
+        append_accepted(&mut rows, &batch, &charge).unwrap();
+        assert_eq!(ctx.live_bytes_for_tests(), baseline + 2 * bytes);
+        assert!(ctx.check_output(rows.len(), 3).is_err());
+    }
 
     fn geoms() -> Vec<GeomRef> {
         [

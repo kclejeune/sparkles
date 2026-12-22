@@ -1171,6 +1171,77 @@ fn dual_tree_pairs(
     Ok(true)
 }
 
+/// Stream a single-tree probe in the same DFS order as PackedTree::search_into.
+/// The tree has u32 item indices. With fanout 16 there are at most eight
+/// internal levels, each leaving at most fifteen siblings on the stack.
+fn probe_batches(
+    ctx: &Ctx,
+    tree: &PackedTree,
+    test: &JoinTest,
+    b: [f64; 4],
+    nodes: &mut u64,
+    mut visit: impl FnMut(&[u32]) -> Result<()>,
+) -> Result<()> {
+    use super::tree::{NODE_SIZE, boxes_overlap, round_out};
+    const FANOUT: usize = NODE_SIZE as usize;
+    const LEVELS: usize = u32::BITS.div_ceil(FANOUT.ilog2()) as usize;
+    let mut stack = [0usize; 1 + (FANOUT - 1) * LEVELS];
+    let mut found = [0u32; 256];
+    let mut len = 0;
+    let mut boxes = [round_out(b); 3];
+    let count = if matches!(test, JoinTest::Within { .. }) {
+        let ws = windows(test, b);
+        for (slot, &w) in boxes.iter_mut().zip(&ws) {
+            *slot = round_out(w);
+        }
+        ws.len()
+    } else {
+        1
+    };
+    let t = tree.tree();
+    let hits = |pos| {
+        boxes[..count]
+            .iter()
+            .any(|w| boxes_overlap(t.bbox(pos), *w))
+    };
+    let root = t.root();
+    if t.is_item(root) {
+        if hits(root) {
+            visit(&[t.item(root) as u32])?;
+        }
+        return Ok(());
+    }
+    stack[0] = root;
+    let mut top = 1;
+    while top != 0 {
+        top -= 1;
+        *nodes += 1;
+        if nodes.is_multiple_of(64) {
+            ctx.check()?;
+        }
+        for child in t.children(stack[top]) {
+            if !hits(child) {
+                continue;
+            }
+            if t.is_item(child) {
+                found[len] = t.item(child) as u32;
+                len += 1;
+                if len == found.len() {
+                    visit(&found)?;
+                    len = 0;
+                }
+            } else {
+                stack[top] = child;
+                top += 1;
+            }
+        }
+    }
+    if len > 0 {
+        visit(&found[..len])?;
+    }
+    Ok(())
+}
+
 /// The pairs `(left.row, right.row)` whose geometries pass `test` (left first), in
 /// chunks; `ctx`'s budgets bound the candidates.
 ///
@@ -1253,66 +1324,59 @@ pub fn pairs(
                         let mut out_charged = 0u64;
                         let mut local_cands = 0u64;
                         let mut outer_seen = 0usize;
-                        let mut stack = Vec::new();
-                        let mut found = Vec::new();
-                        let mut probe = |b, nodes: &mut u64, out: &mut Vec<u32>| {
-                            if matches!(test, JoinTest::Within { .. }) {
-                                tree.search_into(&windows(test, b), nodes, &mut stack, out);
-                            } else {
-                                tree.search_into(&[b], nodes, &mut stack, out);
-                            }
-                        };
                         if !has_complex {
                             let cand_batch = ctx.max_rows == 0 || ctx.max_rows > 100_000;
                             for &o in chunk {
                                 let it = &outer[o];
-                                probe(it.bbox84, &mut st.nodes, &mut found);
-                                if found.is_empty() {
-                                    continue;
-                                }
-                                let n = found.len() as u64;
-                                st.candidates += n;
-                                if cand_batch {
-                                    local_cands += n;
-                                    outer_seen += 1;
-                                    if outer_seen.is_multiple_of(64) || local_cands >= 4096 {
-                                        budget.add(local_cands)?;
-                                        local_cands = 0;
-                                    }
-                                } else {
-                                    budget.add(n)?;
-                                }
-                                for &c in &found {
-                                    let other = &inner[ib[c as usize]];
-                                    st.refined += 1;
-                                    if st.refined.is_multiple_of(CHECK_TESTS) {
-                                        ctx.check()?;
-                                    }
-                                    let (ok, skipped) = if left_outer {
-                                        exact.holds(&it.geom, &other.geom)
-                                    } else {
-                                        exact.holds(&other.geom, &it.geom)
-                                    };
-                                    st.approx_skipped += u64::from(skipped);
-                                    if ok {
-                                        let pair = if left_outer {
-                                            (it.row, other.row)
-                                        } else {
-                                            (other.row, it.row)
-                                        };
-                                        if out.len() == out.capacity() {
-                                            let next_cap = out.capacity().saturating_mul(2).max(4);
-                                            let want = (next_cap as u64)
-                                                .saturating_mul(std::mem::size_of::<Pair>() as u64);
-                                            if want > out_charged {
-                                                out_charge.add(want - out_charged)?;
-                                                out_charged = want;
-                                            }
-                                            out.reserve(next_cap - out.len());
+                                let process = |found: &[u32]| {
+                                    let n = found.len() as u64;
+                                    st.candidates += n;
+                                    if cand_batch {
+                                        local_cands += n;
+                                        outer_seen += 1;
+                                        if outer_seen.is_multiple_of(64) || local_cands >= 4096 {
+                                            budget.add(local_cands)?;
+                                            local_cands = 0;
                                         }
-                                        out.push(pair);
+                                    } else {
+                                        budget.add(n)?;
                                     }
-                                }
+                                    for &c in found {
+                                        let other = &inner[ib[c as usize]];
+                                        st.refined += 1;
+                                        if st.refined.is_multiple_of(CHECK_TESTS) {
+                                            ctx.check()?;
+                                        }
+                                        let (ok, skipped) = if left_outer {
+                                            exact.holds(&it.geom, &other.geom)
+                                        } else {
+                                            exact.holds(&other.geom, &it.geom)
+                                        };
+                                        st.approx_skipped += u64::from(skipped);
+                                        if ok {
+                                            let pair = if left_outer {
+                                                (it.row, other.row)
+                                            } else {
+                                                (other.row, it.row)
+                                            };
+                                            if out.len() == out.capacity() {
+                                                let next_cap =
+                                                    out.capacity().saturating_mul(2).max(4);
+                                                let want = (next_cap as u64).saturating_mul(
+                                                    std::mem::size_of::<Pair>() as u64,
+                                                );
+                                                if want > out_charged {
+                                                    out_charge.add(want - out_charged)?;
+                                                    out_charged = want;
+                                                }
+                                                out.reserve(next_cap - out.len());
+                                            }
+                                            out.push(pair);
+                                        }
+                                    }
+                                    Ok(())
+                                };
+                                probe_batches(ctx, &tree, test, it.bbox84, &mut st.nodes, process)?;
                             }
                             if local_cands > 0 {
                                 budget.add(local_cands)?;
@@ -1326,65 +1390,64 @@ pub fn pairs(
                         let mut cache = PreparedCache::for_worker(ctx, workers);
                         for &o in chunk {
                             let it = &outer[o];
-                            probe(it.bbox84, &mut st.nodes, &mut found);
-                            if found.is_empty() {
-                                continue;
-                            }
-                            let n = found.len() as u64;
-                            st.candidates += n;
-                            if cand_batch {
-                                local_cands += n;
-                                outer_seen += 1;
-                                if outer_seen.is_multiple_of(64) || local_cands >= 4096 {
-                                    budget.add(local_cands)?;
-                                    local_cands = 0;
-                                }
-                            } else {
-                                budget.add(n)?;
-                            }
-                            let hint_outer = exact.prepares()
-                                && found.len() >= PREPARE_ABOVE
-                                && it.geom.vertices >= PREPARE_MIN_VERTICES;
-                            for &c in &found {
-                                let other = &inner[ib[c as usize]];
-                                st.refined += 1;
-                                if st.refined.is_multiple_of(CHECK_TESTS) {
-                                    ctx.check()?;
-                                }
-                                let (ok, skipped) = if left_outer {
-                                    exact.holds_cached_hint(
-                                        &mut cache,
-                                        &prep_charge,
-                                        &mut prep_charged,
-                                        (it.id, &it.geom, hint_outer),
-                                        (other.id, &other.geom, false),
-                                    )
+                            probe_batches(ctx, &tree, test, it.bbox84, &mut st.nodes, |found| {
+                                let n = found.len() as u64;
+                                st.candidates += n;
+                                if cand_batch {
+                                    local_cands += n;
+                                    outer_seen += 1;
+                                    if outer_seen.is_multiple_of(64) || local_cands >= 4096 {
+                                        budget.add(local_cands)?;
+                                        local_cands = 0;
+                                    }
                                 } else {
-                                    exact.holds_cached_hint(
-                                        &mut cache,
-                                        &prep_charge,
-                                        &mut prep_charged,
-                                        (other.id, &other.geom, false),
-                                        (it.id, &it.geom, hint_outer),
-                                    )
-                                };
-                                st.approx_skipped += u64::from(skipped);
-                                if ok {
-                                    let pair = if left_outer {
-                                        (it.row, other.row)
-                                    } else {
-                                        (other.row, it.row)
-                                    };
-                                    vec_push_charged_or_drop_prep(
-                                        &mut out,
-                                        &out_charge,
-                                        &mut cache,
-                                        &prep_charge,
-                                        &mut prep_charged,
-                                        pair,
-                                    )?;
+                                    budget.add(n)?;
                                 }
-                            }
+                                let hint_outer = exact.prepares()
+                                    && found.len() >= PREPARE_ABOVE
+                                    && it.geom.vertices >= PREPARE_MIN_VERTICES;
+                                for &c in found {
+                                    let other = &inner[ib[c as usize]];
+                                    st.refined += 1;
+                                    if st.refined.is_multiple_of(CHECK_TESTS) {
+                                        ctx.check()?;
+                                    }
+                                    let (ok, skipped) = if left_outer {
+                                        exact.holds_cached_hint(
+                                            &mut cache,
+                                            &prep_charge,
+                                            &mut prep_charged,
+                                            (it.id, &it.geom, hint_outer),
+                                            (other.id, &other.geom, false),
+                                        )
+                                    } else {
+                                        exact.holds_cached_hint(
+                                            &mut cache,
+                                            &prep_charge,
+                                            &mut prep_charged,
+                                            (other.id, &other.geom, false),
+                                            (it.id, &it.geom, hint_outer),
+                                        )
+                                    };
+                                    st.approx_skipped += u64::from(skipped);
+                                    if ok {
+                                        let pair = if left_outer {
+                                            (it.row, other.row)
+                                        } else {
+                                            (other.row, it.row)
+                                        };
+                                        vec_push_charged_or_drop_prep(
+                                            &mut out,
+                                            &out_charge,
+                                            &mut cache,
+                                            &prep_charge,
+                                            &mut prep_charged,
+                                            pair,
+                                        )?;
+                                    }
+                                }
+                                Ok(())
+                            })?;
                         }
                         if local_cands > 0 {
                             budget.add(local_cands)?;
@@ -3080,6 +3143,36 @@ mod tests {
             "expected mid-traversal Cancelled, got {res:?}"
         );
         assert!(polls.load(Ordering::Relaxed) >= 3);
+    }
+
+    #[test]
+    fn single_tree_probe_streams_dense_hits_in_bounded_batches() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let test = JoinTest::Relation(Relation::SfTouches);
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let tree = PackedTree::pack(std::iter::repeat_n(round_out(bbox), 8193)).unwrap();
+        let mut expected_nodes = 0;
+        let expected = tree.search(&[bbox], &mut expected_nodes);
+        let mut nodes = 0;
+        let mut at = 0;
+        let peak = crate::test_alloc::record_peak_live(|| {
+            probe_batches(&ctx, &tree, &test, bbox, &mut nodes, |items| {
+                assert!(items.len() <= 256);
+                assert_eq!(items, &expected[at..at + items.len()]);
+                at += items.len();
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert_eq!((at, nodes), (expected.len(), expected_nodes));
+        assert_eq!(peak, 0);
+        let mut stopped = 0;
+        let result = probe_batches(&ctx, &tree, &test, bbox, &mut stopped, |_| {
+            Err(Error::Cancelled)
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(stopped < nodes);
     }
 
     /// P1.4: In eager table join (`pairs`), when `ctx.mem_limit` fits one packed tree plus
