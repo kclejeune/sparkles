@@ -12,22 +12,32 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, final
 
 from ._aio_admin import (
-    StoredMappings,
-    Backups,
+    AgentMemory,
     Algorithms,
-    Projections,
+    Backups,
     Branches,
+    Evidence,
+    Forms,
+    Gate,
     GeoIndex,
+    GraphOverview,
+    GraphQL,
+    GraphQLConfig,
     History,
     Indexes,
+    Jobs,
+    Ontologies,
+    Projections,
     Reasoning,
     Schema,
     Settings,
     Snapshots,
+    StoredMappings,
     StoredQueries,
     TextIndex,
     Validation,
     VectorIndexes,
+    Views,
 )
 from ._aio_common import (
     _deadline,
@@ -50,6 +60,7 @@ if TYPE_CHECKING:
 _T = TypeVar("_T")
 _C = TypeVar("_C", bound="_Cursor[Any]")
 __all__ = [
+    "AgentMemory",
     "StoredMappings",
     "Backups",
     "Algorithms",
@@ -57,10 +68,18 @@ __all__ = [
     "BatchStream",
     "Branches",
     "Dataset",
+    "Evidence",
+    "Forms",
+    "Gate",
     "GeoIndex",
+    "GraphOverview",
+    "GraphQL",
+    "GraphQLConfig",
     "GraphCursor",
     "History",
     "Indexes",
+    "Jobs",
+    "Ontologies",
     "PreparedQuery",
     "QueryCursor",
     "Reasoning",
@@ -72,6 +91,7 @@ __all__ = [
     "Transaction",
     "Validation",
     "VectorIndexes",
+    "Views",
 ]
 
 
@@ -1010,6 +1030,51 @@ class Dataset:
     @property
     def queries(self) -> StoredQueries:
         return StoredQueries(self)
+
+    @property
+    def graph(self) -> GraphOverview:
+        """Return the async graph overview handle."""
+        return GraphOverview(self)
+
+    @property
+    def forms(self) -> Forms:
+        """Return the async shape-driven forms handle."""
+        return Forms(self)
+
+    @property
+    def agent_memory(self) -> AgentMemory:
+        """Return the async agent memory handle."""
+        return AgentMemory(self)
+
+    @property
+    def evidence(self) -> Evidence:
+        """Return the async evidence handle."""
+        return Evidence(self)
+
+    @property
+    def ontology(self) -> Ontologies:
+        """Return the async OWL 2 ontology handle."""
+        return Ontologies(self)
+
+    @property
+    def jobs(self) -> Jobs:
+        """Return the async background jobs handle."""
+        return Jobs(self)
+
+    @property
+    def gate(self) -> Gate:
+        """Return the async branch merge gate handle."""
+        return Gate(self)
+
+    @property
+    def views(self) -> Views:
+        """Return the async incremental views handle."""
+        return Views(self)
+
+    @property
+    def graphql(self) -> GraphQL:
+        """Return the async GraphQL handle."""
+        return GraphQL(self)
 
     async def _cursor(
         self,

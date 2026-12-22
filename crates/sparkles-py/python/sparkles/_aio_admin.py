@@ -7,8 +7,8 @@ loop affinity, owned cancellation tokens, deadline budgets and write-completion 
 from __future__ import annotations
 
 import builtins
-from collections.abc import Callable, Iterable, Mapping
-from typing import Any, Protocol, final
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any, Literal, Protocol, final
 
 from ._aio_common import _deadline, _ProgressBridge, _remaining, _token
 from ._aio_worker import _Worker
@@ -1282,4 +1282,1625 @@ class StoredMappings(_HandleBase):
             cancel=cancel,
             timeout=timeout,
             write=True,
+        )
+
+
+@final
+class GraphQLConfig(_HandleBase):
+    """Async handle over a dataset's GraphQL configuration."""
+
+    async def get(
+        self,
+        *,
+        version: int | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Return the active or requested GraphQL configuration version."""
+        return await self._call(
+            lambda ds: ds.graphql.config.get(version=version),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def set(
+        self,
+        config: Mapping[str, Any],
+        *,
+        author: str | None = None,
+        message: str | None = None,
+        if_version: int | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Store a new GraphQL configuration version."""
+        return await self._call(
+            lambda ds: ds.graphql.config.set(
+                config, author=author, message=message, if_version=if_version
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def reset(
+        self,
+        *,
+        if_version: int | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Reset the GraphQL configuration to its default state."""
+        return await self._call(
+            lambda ds: ds.graphql.config.reset(if_version=if_version),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+
+@final
+class GraphQL(_HandleBase):
+    """Async handle over a dataset's GraphQL schema and execution API."""
+
+    @property
+    def config(self) -> GraphQLConfig:
+        """Return the GraphQL configuration handle."""
+        return GraphQLConfig(self._owner)
+
+    async def versions(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> Any:
+        """List stored GraphQL configuration versions."""
+        return await self._call(
+            lambda ds: ds.graphql.versions(), cancel=cancel, timeout=timeout
+        )
+
+    async def sdl(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> Any:
+        """Return the active GraphQL SDL schema, if configured."""
+        return await self._call(
+            lambda ds: ds.graphql.sdl(), cancel=cancel, timeout=timeout
+        )
+
+    async def execute(
+        self,
+        query: str,
+        variables: Mapping[str, Any] | None = None,
+        operation_name: str | None = None,
+        *,
+        at: int | str | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Execute a GraphQL query against the dataset."""
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.graphql.execute(
+                query,
+                variables,
+                operation_name,
+                at=at,
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+        )
+
+    async def draft(
+        self,
+        *,
+        source: str | None = None,
+        shapes_graph: str | None = None,
+        graph: str = "default",
+        support: float = 1.0,
+        classes: Iterable[str] | None = None,
+        min_instances: int = 1,
+        include_inferred: bool = False,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = 600.0,
+    ) -> Any:
+        """Draft a GraphQL configuration from shapes or sampled graph data."""
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.graphql.draft(
+                source=source,
+                shapes_graph=shapes_graph,
+                graph=graph,
+                support=support,
+                classes=classes,
+                min_instances=min_instances,
+                include_inferred=include_inferred,
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+        )
+
+
+@final
+class Jobs(_HandleBase):
+    """Async handle over a dataset's background jobs and recurring schedules."""
+
+    async def settings(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> Any:
+        """Return the dataset's job settings."""
+        return await self._call(
+            lambda ds: ds.jobs.settings(), cancel=cancel, timeout=timeout
+        )
+
+    async def configure(
+        self,
+        settings: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Update the dataset's job settings."""
+        return await self._call(
+            lambda ds: ds.jobs.configure(settings),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def submit(
+        self,
+        definition: str,
+        payload: Any,
+        idempotency_key: str,
+        *,
+        checkpoint: str | None = None,
+        inputs: Sequence[Mapping[str, Any]] | None = None,
+        message: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Submit a job run with an idempotency key."""
+        return await self._call(
+            lambda ds: ds.jobs.submit(
+                definition,
+                payload,
+                idempotency_key,
+                checkpoint=checkpoint,
+                inputs=inputs,
+                message=message,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def list(
+        self,
+        state: str | None = None,
+        definition: str | None = None,
+        limit: int | None = None,
+        cursor: int | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """List a page of job runs matching the optional filters."""
+        return await self._call(
+            lambda ds: ds.jobs.list(
+                state=state, definition=definition, limit=limit, cursor=cursor
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def get(
+        self,
+        run: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Return a single job run by identifier, or None if absent."""
+        return await self._call(
+            lambda ds: ds.jobs.get(run), cancel=cancel, timeout=timeout
+        )
+
+    async def cancel(
+        self,
+        run: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Request cancellation of a job run."""
+        return await self._call(
+            lambda ds: ds.jobs.cancel(run),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def retry(
+        self,
+        run: str,
+        idempotency_key: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Retry a job run using a new idempotency key."""
+        return await self._call(
+            lambda ds: ds.jobs.retry(run, idempotency_key),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def deliveries(
+        self,
+        after: str | None = None,
+        limit: int | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """List recorded job deliveries after an optional cursor."""
+        return await self._call(
+            lambda ds: ds.jobs.deliveries(after=after, limit=limit),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def recurring(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> Any:
+        """List recurring job definitions."""
+        return await self._call(
+            lambda ds: ds.jobs.recurring(), cancel=cancel, timeout=timeout
+        )
+
+    async def put_recurring(
+        self,
+        name: str,
+        definition: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Create or replace a recurring job definition."""
+        return await self._call(
+            lambda ds: ds.jobs.put_recurring(name, definition),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def pause_recurring(
+        self,
+        name: str,
+        paused: bool,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Pause or resume a recurring job definition."""
+        return await self._call(
+            lambda ds: ds.jobs.pause_recurring(name, paused),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def delete_recurring(
+        self,
+        name: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> None:
+        """Delete a recurring job definition."""
+        await self._call(
+            lambda ds: ds.jobs.delete_recurring(name),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+
+@final
+class Gate(_HandleBase):
+    """Async handle over branch merge gates and recorded gate runs."""
+
+    async def get(
+        self,
+        branch: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Return the required gate suites configured for a branch."""
+        return await self._call(
+            lambda ds: ds.gate.get(branch), cancel=cancel, timeout=timeout
+        )
+
+    async def set(
+        self,
+        branch: str,
+        suites: Sequence[str],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Replace the required gate suites configured for a branch."""
+        return await self._call(
+            lambda ds: ds.gate.set(branch, suites),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def runs(
+        self,
+        branch: str,
+        after: int | None = None,
+        limit: int | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """List gate runs recorded for a branch."""
+        return await self._call(
+            lambda ds: ds.gate.runs(branch, after=after, limit=limit),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def merge(
+        self,
+        request: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Perform a gated merge with an explicit override request."""
+        return await self._call(
+            lambda ds: ds.gate.merge(request),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+
+@final
+class Ontologies(_HandleBase):
+    """Async handle over OWL 2 ontology inspection, editing and classification."""
+
+    async def summary(
+        self,
+        graph: Any = None,
+        *,
+        imports: bool | Literal["fetch"] = True,
+        mode: str = "lenient",
+        at: int | str | None = None,
+        inferences: bool = False,
+        view: str = "full",
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Return a summary of the selected ontology graphs."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.summary(
+                graph,
+                imports=imports,
+                mode=mode,
+                at=at,
+                inferences=inferences,
+                view=view,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def axioms(
+        self,
+        graph: Any = None,
+        *,
+        type: str | Sequence[str] | None = None,
+        about: Any = None,
+        assertions: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+        imports: bool | Literal["fetch"] = True,
+        mode: str = "lenient",
+        at: int | str | None = None,
+        inferences: bool = False,
+        classification: str | None = None,
+        el_only: bool = False,
+        result_id: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """List axioms matching the given filters."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.axioms(
+                graph,
+                type=type,
+                about=about,
+                assertions=assertions,
+                limit=limit,
+                offset=offset,
+                imports=imports,
+                mode=mode,
+                at=at,
+                inferences=inferences,
+                classification=classification,
+                el_only=el_only,
+                result_id=result_id,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def entities(
+        self,
+        graph: Any = None,
+        *,
+        kind: str | Sequence[str] | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        imports: bool | Literal["fetch"] = True,
+        mode: str = "lenient",
+        at: int | str | None = None,
+        inferences: bool = False,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """List entities declared in the selected ontology graphs."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.entities(
+                graph,
+                kind=kind,
+                limit=limit,
+                offset=offset,
+                imports=imports,
+                mode=mode,
+                at=at,
+                inferences=inferences,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def search(
+        self,
+        q: str,
+        graph: Any = None,
+        *,
+        kind: str | Sequence[str] | None = None,
+        lang: str | Sequence[str] | None = None,
+        limit: int = 10,
+        offset: int = 0,
+        fuzzy: bool = True,
+        definitions: bool = True,
+        imports: bool | Literal["fetch"] = True,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Search ontology entities by label, annotation or identifier."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.search(
+                q,
+                graph,
+                kind=kind,
+                lang=lang,
+                limit=limit,
+                offset=offset,
+                fuzzy=fuzzy,
+                definitions=definitions,
+                imports=imports,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def hierarchy(
+        self,
+        iri: str | None = None,
+        graph: Any = None,
+        *,
+        kind: str = "class",
+        ancestors: bool = False,
+        scheme: str | None = None,
+        deprecated: bool = True,
+        lang: str | Sequence[str] | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        imports: bool | Literal["fetch"] = True,
+        at: int | str | None = None,
+        inferences: bool = False,
+        source_id: str | None = None,
+        after: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Browse class, property or concept hierarchy pages."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.hierarchy(
+                iri,
+                graph,
+                kind=kind,
+                ancestors=ancestors,
+                scheme=scheme,
+                deprecated=deprecated,
+                lang=lang,
+                limit=limit,
+                offset=offset,
+                imports=imports,
+                at=at,
+                inferences=inferences,
+                source_id=source_id,
+                after=after,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def individuals(
+        self,
+        graph: Any = None,
+        *,
+        type: str | None = None,
+        untyped: bool = False,
+        iri: str | None = None,
+        after: str | None = None,
+        limit: int = 100,
+        lang: str | Sequence[str] | None = None,
+        imports: bool | Literal["fetch"] = True,
+        at: int | str | None = None,
+        inferences: bool = False,
+        source_id: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """List ontology individuals matching the optional type filter."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.individuals(
+                graph,
+                type=type,
+                untyped=untyped,
+                iri=iri,
+                after=after,
+                limit=limit,
+                lang=lang,
+                imports=imports,
+                at=at,
+                inferences=inferences,
+                source_id=source_id,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def kept_classification(
+        self,
+        graph: Any = None,
+        *,
+        part: str = "status",
+        about: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+        result_id: str | None = None,
+        lang: str | Sequence[str] | None = None,
+        assertions: bool = False,
+        el_only: bool = False,
+        imports: bool | Literal["fetch"] = True,
+        mode: str = "lenient",
+        at: int | str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Read a retained ontology classification result or its status."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.kept_classification(
+                graph,
+                part=part,
+                about=about,
+                offset=offset,
+                limit=limit,
+                result_id=result_id,
+                lang=lang,
+                assertions=assertions,
+                el_only=el_only,
+                imports=imports,
+                mode=mode,
+                at=at,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def term(
+        self,
+        iri: str,
+        graph: Any = None,
+        *,
+        mentions: int = 200,
+        incoming: int = 20,
+        lang: str | Sequence[str] | None = None,
+        imports: bool | Literal["fetch"] = True,
+        at: int | str | None = None,
+        inferences: bool = False,
+        source_id: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Return term metadata, mentions and incoming references."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.term(
+                iri,
+                graph,
+                mentions=mentions,
+                incoming=incoming,
+                lang=lang,
+                imports=imports,
+                at=at,
+                inferences=inferences,
+                source_id=source_id,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def entity(
+        self,
+        iri: Any,
+        graph: Any = None,
+        *,
+        kind: str | None = None,
+        assertions: bool = False,
+        limit: int = 100,
+        imports: bool | Literal["fetch"] = True,
+        mode: str = "lenient",
+        at: int | str | None = None,
+        inferences: bool = False,
+        classification: str | None = None,
+        el_only: bool = False,
+        result_id: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Return axioms and details describing a single ontology entity."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.entity(
+                iri,
+                graph,
+                kind=kind,
+                assertions=assertions,
+                limit=limit,
+                imports=imports,
+                mode=mode,
+                at=at,
+                inferences=inferences,
+                classification=classification,
+                el_only=el_only,
+                result_id=result_id,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def check(
+        self,
+        graph: Any = None,
+        *,
+        profiles: str | Sequence[str] | None = None,
+        assertions: bool = True,
+        max_violations: int | None = None,
+        imports: bool | Literal["fetch"] = True,
+        mode: str = "lenient",
+        at: int | str | None = None,
+        inferences: bool = False,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Check OWL 2 profile conformance for the selected ontology graphs."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.check(
+                graph,
+                profiles=profiles,
+                assertions=assertions,
+                max_violations=max_violations,
+                imports=imports,
+                mode=mode,
+                at=at,
+                inferences=inferences,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def edit(
+        self,
+        graph: Any = None,
+        *,
+        add: Any = None,
+        remove: Any = None,
+        declare: bool | None = None,
+        target: Any = None,
+        message: str | None = None,
+        imports: bool = True,
+        mode: str = "lenient",
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Add or remove axioms in a single ontology commit."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.edit(
+                graph,
+                add=add,
+                remove=remove,
+                declare=declare,
+                target=target,
+                message=message,
+                imports=imports,
+                mode=mode,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def remove_entity(
+        self,
+        iri: Any,
+        graph: Any = None,
+        *,
+        message: str | None = None,
+        imports: bool = True,
+        mode: str = "lenient",
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Remove an entity and its axioms from the ontology."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.remove_entity(
+                iri,
+                graph,
+                message=message,
+                imports=imports,
+                mode=mode,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def diff(
+        self,
+        from_commit: int | str,
+        to_commit: int | str | None = None,
+        graph: Any = None,
+        *,
+        assertions: bool = False,
+        limit: int | None = None,
+        imports: bool = True,
+        mode: str = "lenient",
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Compute axiom-level differences between two commits."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.diff(
+                from_commit,
+                to_commit,
+                graph,
+                assertions=assertions,
+                limit=limit,
+                imports=imports,
+                mode=mode,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def classify(
+        self,
+        graph: Any = None,
+        *,
+        assertions: bool = True,
+        el_only: bool = False,
+        about: Any = None,
+        nodes: bool = False,
+        limit: int | None = None,
+        offset: int | None = None,
+        threads: int | None = None,
+        target: Any = None,
+        message: str | None = None,
+        partial: bool = False,
+        strict: bool = False,
+        expansion: str | None = None,
+        projection: str | None = None,
+        lang: str | Sequence[str] | None = None,
+        imports: bool = True,
+        mode: str = "lenient",
+        at: int | str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Classify an ontology, optionally writing inferred axioms to target."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.classify(
+                graph,
+                assertions=assertions,
+                el_only=el_only,
+                about=about,
+                nodes=nodes,
+                limit=limit,
+                offset=offset,
+                threads=threads,
+                target=target,
+                message=message,
+                partial=partial,
+                strict=strict,
+                expansion=expansion,
+                projection=projection,
+                lang=lang,
+                imports=imports,
+                mode=mode,
+                at=at,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=target is not None,
+        )
+
+    async def parse(
+        self,
+        text: str,
+        graph: Any = None,
+        *,
+        as_: str = "classExpression",
+        imports: bool = True,
+        mode: str = "lenient",
+        at: int | str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Parse an OWL class expression or axiom against the ontology."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.parse(
+                text,
+                graph,
+                as_=as_,
+                imports=imports,
+                mode=mode,
+                at=at,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def dl_query(
+        self,
+        expression: Any,
+        graph: Any = None,
+        *,
+        syntax: str | None = None,
+        reasoning: str = "auto",
+        el_only: bool = False,
+        answers: Sequence[str] | None = None,
+        limit: int | None = None,
+        threads: int | None = None,
+        max_derived: int | None = None,
+        imports: bool = True,
+        mode: str = "lenient",
+        at: int | str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Answer a description-logic query over the selected ontology graphs."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.ontology.dl_query(
+                expression,
+                graph,
+                syntax=syntax,
+                reasoning=reasoning,
+                el_only=el_only,
+                answers=answers,
+                limit=limit,
+                threads=threads,
+                max_derived=max_derived,
+                imports=imports,
+                mode=mode,
+                at=at,
+                cancel=tok,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+
+@final
+class Views(_HandleBase):
+    """Async handle over a dataset's incremental materialized views."""
+
+    async def list(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> Any:
+        """List defined incremental views."""
+        return await self._call(
+            lambda ds: ds.views.list(), cancel=cancel, timeout=timeout
+        )
+
+    async def get(
+        self,
+        name: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Return a view definition and status, or None if absent."""
+        return await self._call(
+            lambda ds: ds.views.get(name), cancel=cancel, timeout=timeout
+        )
+
+    async def put(
+        self,
+        name: str,
+        query: str | None = None,
+        *,
+        definition: Mapping[str, Any] | None = None,
+        principal: str | None = None,
+        wait: float | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Create or replace an incremental view."""
+        return await self._call(
+            lambda ds: ds.views.put(
+                name, query, definition=definition, principal=principal, wait=wait
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def delete(
+        self,
+        name: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Delete an incremental view."""
+        return await self._call(
+            lambda ds: ds.views.delete(name),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def rebuild(
+        self,
+        name: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> None:
+        """Schedule a full rebuild of an incremental view."""
+        await self._call(
+            lambda ds: ds.views.rebuild(name),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def wait_built(
+        self,
+        name: str,
+        timeout: float = 60.0,
+        *,
+        cancel: CancelToken | None = None,
+    ) -> Any:
+        """Wait until an incremental view finishes building."""
+        return await self._call(
+            lambda ds: ds.views.wait_built(name, timeout=timeout),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def read(
+        self,
+        name: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Read the current materialized rows of a view."""
+        return await self._call(
+            lambda ds: ds.views.read(name), cancel=cancel, timeout=timeout
+        )
+
+    async def explain(
+        self,
+        query: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Explain how a query would be maintained as an incremental view."""
+        return await self._call(
+            lambda ds: ds.views.explain(query), cancel=cancel, timeout=timeout
+        )
+
+
+@final
+class GraphOverview(_HandleBase):
+    """Async handle over graph overview grouping and faceting queries."""
+
+    async def groups(
+        self,
+        within: Mapping[str, str] | None = None,
+        *,
+        by: str | Mapping[str, Any] | None = None,
+        limit: int | None = None,
+        at: int | str | None = None,
+        base_iri: str | None = None,
+        prefixes: Mapping[str, str] | None = None,
+        default_graph: Iterable[Any] | None = None,
+        named_graphs: Iterable[Any] | None = None,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+        max_memory_bytes: int | None = None,
+        max_rows_produced: int | None = None,
+        cancel: CancelToken | None = None,
+    ) -> Any:
+        """Return grouped counts for the selected graph scope."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.graph.groups(
+                within,
+                by=by,
+                limit=limit,
+                at=at,
+                base_iri=base_iri,
+                prefixes=prefixes,
+                default_graph=default_graph,
+                named_graphs=named_graphs,
+                include_inferred=include_inferred,
+                inference=inference,
+                timeout=rem,
+                max_rows=max_rows,
+                max_memory_bytes=max_memory_bytes,
+                max_rows_produced=max_rows_produced,
+                cancel=tok,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def facets(
+        self,
+        within: Mapping[str, Any],
+        *,
+        facets: Iterable[Mapping[str, Any]] | None = None,
+        filters: Iterable[Mapping[str, Any]] | None = None,
+        candidates: bool = False,
+        at: int | str | None = None,
+        base_iri: str | None = None,
+        prefixes: Mapping[str, str] | None = None,
+        default_graph: Iterable[Any] | None = None,
+        named_graphs: Iterable[Any] | None = None,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+        max_memory_bytes: int | None = None,
+        max_rows_produced: int | None = None,
+        cancel: CancelToken | None = None,
+    ) -> Any:
+        """Return facet counts and optional candidates for the selected graph scope."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.graph.facets(
+                within,
+                facets=facets,
+                filters=filters,
+                candidates=candidates,
+                at=at,
+                base_iri=base_iri,
+                prefixes=prefixes,
+                default_graph=default_graph,
+                named_graphs=named_graphs,
+                include_inferred=include_inferred,
+                inference=inference,
+                timeout=rem,
+                max_rows=max_rows,
+                max_memory_bytes=max_memory_bytes,
+                max_rows_produced=max_rows_produced,
+                cancel=tok,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+
+@final
+class Forms(_HandleBase):
+    """Async handle over shape-driven editing forms."""
+
+    async def model(
+        self,
+        focus: Any = None,
+        *,
+        class_: Any = None,
+        settings: Mapping[str, Any] | None = None,
+        at: int | str | None = None,
+        lang: str | None = None,
+        writable: bool = True,
+        nested: bool = False,
+        timeout: float | None = None,
+        cancel: CancelToken | None = None,
+    ) -> Any:
+        """Build a form model for a focus node or target class."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.forms.model(
+                focus,
+                class_=class_,
+                settings=settings,
+                at=at,
+                lang=lang,
+                writable=writable,
+                nested=nested,
+                timeout=rem,
+                cancel=tok,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def check(
+        self,
+        change: Mapping[str, Any],
+        *,
+        settings: Mapping[str, Any] | None = None,
+        author: str | None = None,
+        timeout: float | None = None,
+        cancel: CancelToken | None = None,
+    ) -> Any:
+        """Validate a proposed form change without committing it."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.forms.check(
+                change,
+                settings=settings,
+                author=author,
+                timeout=rem,
+                cancel=tok,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def save(
+        self,
+        change: Mapping[str, Any],
+        *,
+        settings: Mapping[str, Any] | None = None,
+        author: str | None = None,
+        timeout: float | None = None,
+        cancel: CancelToken | None = None,
+    ) -> Any:
+        """Validate and commit a form change."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.forms.save(
+                change,
+                settings=settings,
+                author=author,
+                timeout=rem,
+                cancel=tok,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+
+@final
+class AgentMemory(_HandleBase):
+    """Async handle over agent memory recall, linking and assertion operations."""
+
+    async def recall(
+        self,
+        request: Mapping[str, Any],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Recall memory entries matching a structured request."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.agent_memory.recall(
+                request, cancel=tok, timeout=rem
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def link_entities(
+        self,
+        request: Mapping[str, Any],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Link entity mentions against memory records."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.agent_memory.link_entities(
+                request, cancel=tok, timeout=rem
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def assert_facts(
+        self,
+        request: Mapping[str, Any],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Assert new memory facts into the dataset."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.agent_memory.assert_facts(
+                request, cancel=tok, timeout=rem
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def shape_template(
+        self,
+        request: Mapping[str, Any],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Return a memory shape template for the requested kind."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.agent_memory.shape_template(
+                request, cancel=tok, timeout=rem
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+
+@final
+class Evidence(_HandleBase):
+    """Async handle over evidence settings, holds, proposals and claim resolution."""
+
+    async def settings(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> Any:
+        """Return the dataset's evidence settings."""
+        return await self._call(
+            lambda ds: ds.evidence.settings(), cancel=cancel, timeout=timeout
+        )
+
+    async def configure(
+        self,
+        settings: Mapping[str, Any] | str | bytes,
+        *,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Update the dataset's evidence settings."""
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.evidence.configure(
+                settings, cancel=tok, progress=prog, timeout=rem
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def detach(
+        self,
+        graph: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Detach an evidence graph from tracking."""
+        return await self._call(
+            lambda ds: ds.evidence.detach(graph),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def holds(
+        self,
+        *,
+        on_branch: str | None = None,
+        after: str | None = None,
+        limit: int | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """List active evidence holds."""
+        return await self._call(
+            lambda ds: ds.evidence.holds(
+                on_branch=on_branch, after=after, limit=limit
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def acquire_hold(
+        self,
+        commits: Sequence[Mapping[str, Any]],
+        *,
+        id: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Acquire a hold protecting the specified commits."""
+        return await self._call(
+            lambda ds: ds.evidence.acquire_hold(commits, id=id),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def release_hold(
+        self,
+        id: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Release an evidence hold by identifier."""
+        return await self._call(
+            lambda ds: ds.evidence.release_hold(id),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def project_validity(
+        self,
+        request: Mapping[str, Any],
+        *,
+        branch: str | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Project validity for an evidence request."""
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.evidence.project_validity(
+                request, branch=branch, cancel=tok, progress=prog, timeout=rem
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+        )
+
+    async def resolve(
+        self,
+        references: Sequence[Mapping[str, Any]] | Mapping[str, Any],
+        *,
+        branch: str | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Resolve one or more evidence references."""
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.evidence.resolve(
+                references, branch=branch, cancel=tok, progress=prog, timeout=rem
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+        )
+
+    async def propose(
+        self,
+        proposal: Mapping[str, Any],
+        *,
+        branch: str | None = None,
+        principal: str | None = None,
+        author: str | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Record an evidence proposal."""
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.evidence.propose(
+                proposal,
+                branch=branch,
+                principal=principal,
+                author=author,
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def review(
+        self,
+        review: Mapping[str, Any],
+        *,
+        branch: str | None = None,
+        principal: str | None = None,
+        author: str | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Record a review decision for an evidence proposal."""
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.evidence.review(
+                review,
+                branch=branch,
+                principal=principal,
+                author=author,
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def withdraw(
+        self,
+        withdrawal: Mapping[str, Any],
+        *,
+        branch: str | None = None,
+        principal: str | None = None,
+        author: str | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Withdraw an evidence proposal."""
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.evidence.withdraw(
+                withdrawal,
+                branch=branch,
+                principal=principal,
+                author=author,
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def claim_states(
+        self,
+        policy: str,
+        claims: Sequence[str],
+        *,
+        branch: str | None = None,
+        at: int | str | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Compute claim states under the named evidence policy."""
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.evidence.claim_states(
+                policy,
+                claims,
+                branch=branch,
+                at=at,
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+        )
+
+    async def resolve_entities(
+        self,
+        policy: str,
+        entities: Sequence[str],
+        *,
+        branch: str | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Resolve entities under the named evidence policy."""
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.evidence.resolve_entities(
+                policy,
+                entities,
+                branch=branch,
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
+        )
+
+    async def find_dependents(
+        self,
+        changed: Sequence[str],
+        *,
+        transitive: bool = False,
+        branch: str | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Find evidence records that depend on the changed identifiers."""
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.evidence.find_dependents(
+                changed,
+                transitive=transitive,
+                branch=branch,
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
         )
