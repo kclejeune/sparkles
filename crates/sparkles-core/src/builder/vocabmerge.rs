@@ -22,8 +22,7 @@ use crate::index::read_varint_checked;
 use crate::vocab::{VocabWriter, fsst, write_varint};
 use parking_lot::Mutex;
 use sparkles_budget::{MemoryLease, ParentHandle};
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
@@ -358,7 +357,7 @@ pub(super) fn merge(
     interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<(u64, Maps)> {
     // Each range can open every nonempty part. Include reader and map,
-    // two growable block buffers, key and heap head, plus worker scratch.
+    // two growable block buffers, key and tournament scratch, plus worker scratch.
     let cursor_pool = plan.share(1280);
     let cursor_bytes = parts
         .iter()
@@ -842,36 +841,69 @@ fn merge_range(
         pending: Vec::new(),
         records: Vec::new(),
     };
-    let mut heap = BinaryHeap::new();
-    for (i, c) in cursors.iter().enumerate() {
+    // Replay only the winner's path. Each internal node keeps the loser
+    // of its last match, so advancing a cursor never copies its head key.
+    let leaves = cursors.len().next_power_of_two();
+    let empty = cursors.len();
+    let mut losers = vec![empty; leaves];
+    let play = |a: usize, b: usize, inputs: &[Cursor]| {
+        if b == empty || (a != empty && (&inputs[a].key, a) <= (&inputs[b].key, b)) {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    };
+    let mut winner = empty;
+    for i in 0..leaves {
         if i.is_multiple_of(256) {
             check()?;
         }
-        if !c.exhausted && hi.is_none_or(|h| *c.key < *h) {
-            heap.push(Reverse((c.key.clone(), i)));
+        winner = match cursors.get(i) {
+            Some(c) if !c.exhausted && hi.is_none_or(|h| *c.key < *h) => i,
+            _ => empty,
+        };
+        // While building left to right, a left child parks its winner
+        // in the parent's slot until its right sibling is complete.
+        let mut node = leaves + i;
+        while node > 1 {
+            let parent = node / 2;
+            if node.is_multiple_of(2) {
+                losers[parent] = winner;
+                break;
+            }
+            (winner, losers[parent]) = play(winner, losers[parent], cursors);
+            node = parent;
         }
     }
     let mut n = 0u64;
     let mut last: Vec<u8> = Vec::new();
     let mut buf = Vec::new();
     let mut visits = 0u64;
-    while let Some(Reverse((k, i))) = heap.pop() {
+    while winner != empty {
+        let i = winner;
+        let k = &cursors[i].key;
         if visits.is_multiple_of(BLOCK_KEYS) {
             check()?;
         }
         visits += 1;
-        if n == 0 || k != last {
-            front_code(&last, &k, n == 0, &mut buf);
+        if n == 0 || *k != last {
+            front_code(&last, k, n == 0, &mut buf);
             out.write(&buf)?;
-            last = k;
+            last.clone_from(k);
             n += 1;
         }
         let c = &mut cursors[i];
         c.put(&mut maps, n - 1)?;
         if !c.advance()? {
             c.exhausted = true;
-        } else if hi.is_none_or(|h| *c.key < *h) {
-            heap.push(Reverse((c.key.clone(), i)));
+        }
+        if c.exhausted || hi.is_some_and(|h| *c.key >= *h) {
+            winner = empty;
+        }
+        let mut parent = (leaves + i) / 2;
+        while parent != 0 {
+            (winner, losers[parent]) = play(winner, losers[parent], cursors);
+            parent /= 2;
         }
     }
     for c in cursors {

@@ -794,8 +794,9 @@ pub(super) fn compact(
 /// Sorts the keys of each run of equal first columns, which arrive in first-column order:
 /// a permutation sorted on the same first column as the input, by the other columns.
 /// A run larger than the memory budget is sorted in parts spilled to disk and merged.
-pub(super) struct Regroup {
-    buf: Vec<Key>,
+pub(super) struct Regroup<const N: usize> {
+    // The leader is shared. Default-only builds also omit the graph.
+    buf: Vec<[u64; N]>,
     cur: Option<u64>,
     budget: usize,
     fan_in: usize,
@@ -808,14 +809,14 @@ pub(super) struct Regroup {
     pub(super) spilled_bytes: u64,
 }
 
-impl Regroup {
+impl<const N: usize> Regroup<N> {
     pub(super) fn new(
         tmp: &Path,
         name: &str,
         budget: usize,
         fan_in: usize,
         interrupt: Option<super::InterruptFn>,
-    ) -> Regroup {
+    ) -> Self {
         Regroup {
             buf: Vec::new(),
             cur: None,
@@ -840,11 +841,23 @@ impl Regroup {
             let cap = self.buf.len().saturating_mul(2).max(4).min(self.budget);
             self.buf.reserve_exact(cap - self.buf.len());
         }
-        self.buf.push(k);
+        debug_assert!(N == 3 || (N == 2 && k[3] == crate::id::Id::DEFAULT_GRAPH.0));
+        self.buf.push(std::array::from_fn(|i| k[i + 1]));
         if self.buf.len() >= self.budget {
             self.spill()?;
         }
         Ok(())
+    }
+
+    fn key(&self, row: &[u64; N]) -> Key {
+        [
+            self.cur.unwrap(),
+            row[0],
+            row[1],
+            row.get(2)
+                .copied()
+                .unwrap_or(crate::id::Id::DEFAULT_GRAPH.0),
+        ]
     }
 
     fn spill(&mut self) -> Result<()> {
@@ -859,7 +872,15 @@ impl Regroup {
         let p = TempPath::try_from_path(p)?;
         self.spilled_bytes = self
             .spilled_bytes
-            .checked_add(write_run(&p, &self.buf, self.fan_in.min(4))?)
+            .checked_add(write_run_from(
+                &p,
+                self.buf.len(),
+                self.fan_in.min(4),
+                &Default::default(),
+                |range, block| {
+                    block.extend(self.buf[range].iter().map(|row| self.key(row)));
+                },
+            )?)
             .ok_or_else(|| Error::invalid("spill byte count overflow"))?;
         self.spills.push(p);
         self.buf.clear();
@@ -874,8 +895,8 @@ impl Regroup {
             } else {
                 self.buf.sort_unstable();
             }
-            for &k in &self.buf {
-                out(k)?;
+            for row in &self.buf {
+                out(self.key(row))?;
             }
         } else {
             if !self.buf.is_empty() {
@@ -1119,6 +1140,34 @@ mod tests {
     }
 
     #[test]
+    fn regroup_default_graph_preserves_wide_values_across_spills() {
+        let dir = tempfile::tempdir().unwrap();
+        for budget in [3, 4, 5] {
+            let mut rg = Regroup::<2>::new(dir.path(), "d", budget, 3, None);
+            let mut got = Vec::new();
+            let mut emit = |k| {
+                got.push(k);
+                Ok(())
+            };
+            for n in (0..4).rev() {
+                rg.push([9, u64::MAX, n, crate::id::Id::DEFAULT_GRAPH.0], &mut emit)
+                    .unwrap();
+            }
+            rg.finish(&mut emit).unwrap();
+            assert_eq!(
+                got,
+                std::array::from_fn::<_, 4, _>(|i| [
+                    9,
+                    u64::MAX,
+                    i as u64,
+                    crate::id::Id::DEFAULT_GRAPH.0
+                ])
+            );
+            assert_eq!(rg.spilled_bytes > 0, budget <= 4);
+        }
+    }
+
+    #[test]
     fn regroup_sorts_within_first_column_and_spills() {
         let dir = tempfile::tempdir().unwrap();
         // first column sorted, the rest in any order
@@ -1130,7 +1179,7 @@ mod tests {
         let mut want = input.clone();
         want.sort_unstable();
         for budget in [100, 1000, usize::MAX] {
-            let mut rg = Regroup::new(dir.path(), "t", budget, 3, None);
+            let mut rg = Regroup::<3>::new(dir.path(), "t", budget, 3, None);
             let mut got = Vec::new();
             let mut out = |k: Key| {
                 got.push(k);

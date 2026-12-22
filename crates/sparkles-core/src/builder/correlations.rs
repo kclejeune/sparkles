@@ -36,6 +36,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// The version of `correlations` this build writes and reads (see
 /// [`crate::formats::PLANNER_STATISTICS`]).
@@ -529,10 +530,12 @@ pub(crate) fn node_sets_with_links(
         seen,
         plan.bytes,
         predicates,
+        None,
         interrupted,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn node_sets_budgeted(
     dir: &Path,
     rdf_type: Option<u64>,
@@ -540,9 +543,18 @@ pub(super) fn node_sets_budgeted(
     seen: usize,
     bytes: usize,
     predicates: &[super::PredicateStat],
+    resident: Option<Vec<super::sort::Compact>>,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<(Vec<CharSet>, Rest, links::Links)> {
-    let spo = Columns::open(dir, Perm::Spo, bytes / 10)?;
+    let mut spo = Columns::open(dir, Perm::Spo, bytes / 10)?;
+    // Use only the mapping allowance already reserved for SPO. In
+    // particular, never take memory from the node sets or OPS scratch.
+    if let Some(rows) = resident
+        && rows.len() as u64 == spo.rows
+        && rows.capacity() <= bytes / 10 / size_of::<super::sort::Compact>()
+    {
+        spo.resident = Some(rows);
+    }
     let ops = Columns::open(dir, Perm::Ops, bytes / 10)?;
     let pool = memory::pool(bytes / 2);
     let threads = threads.min((bytes / (128 * MIB)).max(1));
@@ -571,15 +583,13 @@ pub(super) fn node_sets_budgeted(
         .blocks
         .iter()
         .chain(ops.blocks.iter())
-        .map(|m| m.rows as u64)
-        .sum();
-    let width = ((rows / 4) as usize)
-        .clamp(1 << 10, 1 << 20)
-        .next_power_of_two();
+        .try_fold(0u64, |n, m| n.checked_add(m.rows as u64))
+        .ok_or_else(|| Error::invalid("node set row count overflow"))?;
+    let width = (rows / 4).clamp(1 << 10, 1 << 20).next_power_of_two() as usize;
     let _sketch_credit = pool
-        .reserve((width * Sketch::ROWS * size_of::<std::sync::atomic::AtomicU64>()) as u64)
+        .reserve(Sketch::bytes(width, rows))
         .map_err(memory::refused)?;
-    let sketch = Sketch::new(width);
+    let sketch = Sketch::new(width, rows);
     let _link_credit = pool
         .reserve(links::scratch(rows / 2, predicates.len()))
         .map_err(memory::refused)?;
@@ -735,6 +745,7 @@ fn count_pass(
 /// RSS. Keep the checked segment directory and read only the columns needed
 /// for this block with positional I/O beyond the mapped allowance.
 struct Columns {
+    resident: Option<Vec<super::sort::Compact>>,
     index: PermIndex,
     file: Option<File>,
 }
@@ -752,10 +763,24 @@ impl Columns {
         let file = (index.disk_bytes() > allowance as u64)
             .then(|| File::open(dir.join(format!("{}.dat", perm.name()))))
             .transpose()?;
-        Ok(Self { index, file })
+        Ok(Self {
+            index,
+            file,
+            resident: None,
+        })
     }
 
     fn column(&self, b: usize, c: usize, buf: &mut Vec<u8>) -> Result<crate::index::Col> {
+        if let Some(rows) = &self.resident {
+            use super::sort::Row;
+            let m = &self.blocks[b];
+            let start = m.row_start as usize;
+            let values = rows[start..start + m.rows as usize]
+                .iter()
+                .map(|row| row.expand()[c])
+                .collect::<Vec<_>>();
+            return Ok(values.into());
+        }
         let Some(file) = &self.file else {
             return self.decode_col(b, c);
         };
@@ -826,6 +851,21 @@ impl<'a> Rows<'a> {
 
     /// The column values of the next row, or `None` at the end.
     fn next(&mut self, out: &mut [u64; 3]) -> Result<bool> {
+        if let Some(rows) = &self.perm.resident {
+            use super::sort::Row;
+            if self.i >= self.n {
+                let Some(b) = self.blocks.next() else {
+                    return Ok(false);
+                };
+                let m = &self.perm.blocks[b];
+                self.i = m.row_start as usize;
+                self.n = self.i + m.rows as usize;
+            }
+            let row = rows[self.i].expand();
+            self.i += 1;
+            out.copy_from_slice(&row[..3]);
+            return Ok(true);
+        }
         while self.i >= self.n {
             let Some(b) = self.blocks.next() else {
                 return Ok(false);
@@ -935,20 +975,37 @@ fn sig_hash(items: &[u64]) -> u64 {
 /// are sums, the same whatever the order the threads add them in.
 struct Sketch {
     width: usize,
-    counts: Vec<std::sync::atomic::AtomicU64>,
+    counts: Counters,
+}
+
+// Disjoint ranges visit each subject or object once. Even if all hashes
+// collide, a cell cannot exceed the combined SPO and OPS row count.
+enum Counters {
+    Narrow(Vec<AtomicU32>),
+    Wide(Vec<AtomicU64>),
 }
 
 impl Sketch {
     const ROWS: usize = 4;
 
-    fn new(width: usize) -> Sketch {
-        let width = width.next_power_of_two();
-        Sketch {
-            width,
-            counts: (0..width * Self::ROWS)
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
-        }
+    fn bytes(width: usize, rows: u64) -> u64 {
+        let size = if u32::try_from(rows).is_ok() {
+            size_of::<AtomicU32>()
+        } else {
+            size_of::<AtomicU64>()
+        };
+        (width * Self::ROWS * size) as u64
+    }
+
+    fn new(width: usize, rows: u64) -> Sketch {
+        debug_assert!(width.is_power_of_two());
+        let cells = 0..width * Self::ROWS;
+        let counts = if u32::try_from(rows).is_ok() {
+            Counters::Narrow(cells.map(|_| AtomicU32::new(0)).collect())
+        } else {
+            Counters::Wide(cells.map(|_| AtomicU64::new(0)).collect())
+        };
+        Sketch { width, counts }
     }
 
     fn slot(&self, h: u64, row: usize) -> usize {
@@ -960,13 +1017,24 @@ impl Sketch {
 
     fn add(&self, h: u64) {
         for row in 0..Self::ROWS {
-            self.counts[self.slot(h, row)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let i = self.slot(h, row);
+            match &self.counts {
+                Counters::Narrow(c) => {
+                    c[i].fetch_add(1, Ordering::Relaxed);
+                }
+                Counters::Wide(c) => {
+                    c[i].fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
     fn estimate(&self, h: u64) -> u64 {
         (0..Self::ROWS)
-            .map(|row| self.counts[self.slot(h, row)].load(std::sync::atomic::Ordering::Relaxed))
+            .map(|row| match &self.counts {
+                Counters::Narrow(c) => u64::from(c[self.slot(h, row)].load(Ordering::Relaxed)),
+                Counters::Wide(c) => c[self.slot(h, row)].load(Ordering::Relaxed),
+            })
             .min()
             .unwrap_or(0)
     }
@@ -1265,8 +1333,27 @@ mod tests {
     }
 
     #[test]
+    fn sketch_width_tracks_the_worst_collision() {
+        for (bound, bytes) in [(u64::from(u32::MAX), 16), (1 << 32, 32)] {
+            assert_eq!(Sketch::bytes(1, bound), bytes);
+            let sketch = Sketch::new(1, bound);
+            std::thread::scope(|s| {
+                for i in 0..4 {
+                    s.spawn(|| {
+                        for h in 0..1000 {
+                            sketch.add(h);
+                        }
+                    });
+                    assert!(sketch.estimate(i) <= 4000);
+                }
+            });
+            assert_eq!(sketch.estimate(0), 4000);
+        }
+    }
+
+    #[test]
     fn sketch_error_on_skew_stays_below_one_percent_of_the_population() {
-        let sketch = Sketch::new(1024);
+        let sketch = Sketch::new(1024, u32::MAX.into());
         let mut population = 0;
         let exact: Vec<_> = (1..=4096u64)
             .map(|i| {

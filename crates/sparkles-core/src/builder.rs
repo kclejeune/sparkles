@@ -35,6 +35,7 @@ pub(crate) mod memory;
 pub use memory::{capacity as memory_capacity, headroom as memory_headroom};
 pub mod quad_runs;
 mod runs;
+mod sort;
 pub(crate) mod stats_collector;
 use stats_collector::StatsCollector;
 mod vocabmerge;
@@ -422,6 +423,7 @@ pub fn check_features(what: &str, features: &[String], written_by: Option<&str>)
 }
 
 struct BatchInfo {
+    narrow: bool,
     id: usize,
     /// the place of the batch in the order of `id`, set before the vocabulary merge
     pos: usize,
@@ -1070,6 +1072,7 @@ impl Builder {
             self.named_graphs.store(true, Ordering::Relaxed);
         }
         self.batches.lock().push(BatchInfo {
+            narrow: quads.wide.iter().copied().all(sort::fits),
             id,
             pos: 0,
             keys: own as u64,
@@ -1203,17 +1206,34 @@ impl Builder {
         let rdf_reifies = vocab.find_id(crate::reifiers::RDF_REIFIES_KEY);
         drop(vocab);
         let plan = Plan::new(self.named_graphs.load(Ordering::Relaxed));
+        let narrow = self.grid.is_none() && terms <= 1 << 28 && batches.iter().all(|b| b.narrow);
+        let mut resident = None;
         let mut built = if total_in
             <= self
                 .memory
                 .sort_mem_quads
                 .min(self.memory.share(768) / size_of::<Key>()) as u64
         {
-            let built = self.build_in_memory(&batches, maps, hot, &plan, rdf_type)?;
+            let built = if narrow {
+                self.build_in_memory::<sort::Compact>(
+                    &batches,
+                    maps,
+                    hot,
+                    &plan,
+                    rdf_type,
+                    &mut resident,
+                )?
+            } else {
+                self.build_in_memory::<Key>(&batches, maps, hot, &plan, rdf_type, &mut resident)?
+            };
             self.phase_done("sort and permutations");
             built
         } else {
-            let runs = self.sorted_runs(&batches, maps, &hot, &plan)?;
+            let runs = if narrow {
+                self.sorted_runs::<sort::Compact>(&batches, maps, &hot, &plan)?
+            } else {
+                self.sorted_runs::<Key>(&batches, maps, &hot, &plan)?
+            };
             drop(hot);
             self.phase_done("chunk sorts");
             let built = self.merge_runs(runs, &plan, rdf_type)?;
@@ -1289,6 +1309,7 @@ impl Builder {
                 node_sets_seen,
                 available,
                 &stats.predicates,
+                resident.take(),
                 &|| self.interrupted(),
             )?;
             c.node_sets = sets.into();
@@ -1364,12 +1385,12 @@ impl Builder {
 
     /// Read the batches of `chunk` into `buf`, remapped to global ids by `maps` and by
     /// `hot` (the global id of each hot id), and delete them.
-    fn load_chunk(
+    fn load_chunk<R: sort::Row>(
         &self,
         chunk: &[BatchInfo],
         maps: &vocabmerge::Maps,
         hot: &[u64],
-        buf: &mut Vec<Key>,
+        buf: &mut Vec<R>,
     ) -> Result<()> {
         let n: usize = chunk.iter().map(|b| b.quads as usize).sum();
         if n > self.memory.sort_mem_quads {
@@ -1379,7 +1400,7 @@ impl Builder {
             ));
         }
         buf.clear();
-        buf.resize(n, [0; 4]);
+        buf.resize(n, R::default());
         let mut parts = Vec::with_capacity(chunk.len());
         let mut rest = buf.as_mut_slice();
         for b in chunk {
@@ -1417,7 +1438,8 @@ impl Builder {
                                 self.interrupted()?;
                                 since_check = 0;
                             }
-                            for (v, &x) in q.iter_mut().zip(k) {
+                            let mut row = [0; 4];
+                            for (v, &x) in row.iter_mut().zip(k) {
                                 *v = if Id(x).tag() == Tag::Local {
                                     let g = map.get(Id(x).payload() as usize).ok_or_else(bad)?;
                                     if let Some(shift) = self.grid {
@@ -1433,6 +1455,7 @@ impl Builder {
                                     x
                                 };
                             }
+                            *q = R::pack(row)?;
                         }
                         at += block.len();
                     }
@@ -1445,19 +1468,9 @@ impl Builder {
             })
     }
 
-    /// Sort `buf`, keys in `from` order, in place in the order of `to`.
-    fn sort_as(buf: &mut [Key], from: Perm, to: Perm) {
-        if from != to {
-            buf.par_iter_mut()
-                .with_min_len(1 << 14)
-                .for_each(|k| *k = reorder(from, to, k));
-        }
-        buf.par_sort_unstable();
-    }
-
     /// Phase 3 for input larger than the sort budget: per chunk of batches, one sorted
     /// run per order of the plan. Returns the run files of each order.
-    fn sorted_runs(
+    fn sorted_runs<R: sort::Row>(
         &self,
         batches: &[BatchInfo],
         maps: vocabmerge::Maps,
@@ -1487,7 +1500,7 @@ impl Builder {
             .map(|c| c.iter().map(|b| b.quads as usize).sum())
             .max()
             .unwrap_or(0);
-        let mut buf: Vec<Key> = Vec::with_capacity(largest);
+        let mut buf: Vec<R> = Vec::with_capacity(largest);
         for (c, chunk) in chunks.iter().enumerate() {
             self.interrupted()?;
             self.report(&format!(
@@ -1499,14 +1512,14 @@ impl Builder {
             self.load_chunk(chunk, &maps, hot, &mut buf)?;
             let mut cur = Perm::Spo;
             for (o, (first, _)) in plan.orders.iter().enumerate() {
-                Self::sort_as(&mut buf, cur, *first);
+                R::sort_as(&mut buf, cur, *first);
                 cur = *first;
                 if o == 0 {
                     buf.dedup();
                 }
                 let p = self.tmp.path().join(format!("run-{}-{c}", first.name()));
                 let p = tempfile::TempPath::try_from_path(p)?;
-                let n = runs::write_run(&p, &buf, self.memory.remappers * 2)?;
+                let n = R::write(&p, &buf, self.memory.remappers * 2)?;
                 self.tmp_bytes.add(iostat::Tmp::Runs, n);
                 runs[o].push(p);
             }
@@ -1576,37 +1589,68 @@ impl Builder {
 
     /// Phases 3 and 4 for input that fits into the sort budget: one chunk, sorted in
     /// memory per order.
-    fn build_in_memory(
+    fn build_in_memory<R: sort::Row>(
         &self,
         batches: &[BatchInfo],
         maps: vocabmerge::Maps,
         hot: Vec<u64>,
         plan: &Plan,
         rdf_type: Option<u64>,
+        resident: &mut Option<Vec<sort::Compact>>,
     ) -> Result<Vec<Built>> {
-        let mut buf: Vec<Key> = Vec::new();
+        let mut buf: Vec<R> = Vec::new();
         self.load_chunk(batches, &maps, &hot, &mut buf)?;
         drop(hot);
         maps.remove()?;
         let mut cur = Perm::Spo;
         let mut out = Vec::new();
-        for (i, (first, derived)) in plan.orders.iter().enumerate() {
+        // Finish with SPO so the node and sampled-link passes can consume
+        // the deduplicated sort allocation directly, with no extra sort.
+        let orders = plan.orders.iter().skip(1).chain(plan.orders.first());
+        for (i, (first, derived)) in orders.enumerate() {
             self.interrupted()?;
             let names: Vec<&str> = std::iter::once(first)
                 .chain(derived)
                 .map(|p| p.name())
                 .collect();
             self.report(&format!("building permutations {}", names.join(", ")));
-            Self::sort_as(&mut buf, cur, *first);
+            R::sort_as(&mut buf, cur, *first);
             cur = *first;
             if i == 0 {
                 buf.dedup();
             }
             out.extend(self.build_perms(*first, derived, rdf_type, |emit| {
-                buf.iter().try_for_each(|&k| emit(k))
+                buf.iter().try_for_each(|&k| emit(k.expand()))
             })?);
         }
+        debug_assert_eq!(cur, Perm::Spo);
+        *resident = R::retained_spo(buf);
         Ok(out)
+    }
+
+    fn regroup<const N: usize>(
+        &self,
+        rows: usize,
+        first: Perm,
+        perm: Perm,
+        rx: std::sync::mpsc::Receiver<Arc<Vec<Key>>>,
+        mut put: impl FnMut(Key) -> Result<()>,
+    ) -> Result<()> {
+        let mut rg = runs::Regroup::<N>::new(
+            self.tmp.path(),
+            perm.name(),
+            rows,
+            self.memory.fan_in,
+            self.interrupt.clone(),
+        );
+        for batch in rx {
+            for k in batch.iter() {
+                rg.push(reorder(first, perm, k), &mut put)?;
+            }
+        }
+        rg.finish(&mut put)?;
+        self.tmp_bytes.add(iostat::Tmp::Spills, rg.spilled_bytes);
+        Ok(())
     }
 
     /// Stream the sorted keys that `feed` produces in `first` order into the permutation
@@ -1627,16 +1671,7 @@ impl Builder {
             for &perm in std::iter::once(&first).chain(derived) {
                 let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<Vec<Key>>>(2);
                 senders.push(tx);
-                let regroup = (perm != first && perm.order()[0] == first.order()[0]).then(|| {
-                    let bytes = self.memory.share(if perm == Perm::Pos { 384 } else { 192 });
-                    runs::Regroup::new(
-                        self.tmp.path(),
-                        perm.name(),
-                        (self.memory.sort_mem_quads / 4).min(bytes / size_of::<Key>()),
-                        self.memory.fan_in,
-                        self.interrupt.clone(),
-                    )
-                });
+                let regroup = perm != first && perm.order()[0] == first.order()[0];
                 handles.push(s.spawn(move || -> Result<Built> {
                     let mut w = PermWriter::create(dir, perm)?;
                     let mut col = has_stats(perm).then(|| {
@@ -1662,22 +1697,18 @@ impl Builder {
                         }
                         w.push(k)
                     };
-                    match regroup {
-                        Some(mut rg) => {
-                            for batch in rx {
-                                for k in batch.iter() {
-                                    rg.push(reorder(first, perm, k), &mut put)?;
-                                }
-                            }
-                            rg.finish(&mut put)?;
-                            self.tmp_bytes.add(iostat::Tmp::Spills, rg.spilled_bytes);
+                    if regroup {
+                        let bytes = self.memory.share(if perm == Perm::Pos { 384 } else { 192 });
+                        let rows = (self.memory.sort_mem_quads / 4).min(bytes / size_of::<Key>());
+                        if self.named_graphs.load(Ordering::Relaxed) {
+                            self.regroup::<3>(rows, first, perm, rx, put)?;
+                        } else {
+                            self.regroup::<2>(rows, first, perm, rx, put)?;
                         }
-                        // the same order behind a constant column: GSPO from SPO in one graph
-                        None => {
-                            for batch in rx {
-                                for k in batch.iter() {
-                                    put(reorder(first, perm, k))?;
-                                }
+                    } else {
+                        for batch in rx {
+                            for k in batch.iter() {
+                                put(reorder(first, perm, k))?;
                             }
                         }
                     }
