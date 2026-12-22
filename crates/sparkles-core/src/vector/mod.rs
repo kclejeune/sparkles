@@ -303,6 +303,40 @@ pub(crate) fn l2sq(a: &[f32], b: &[f32]) -> f32 {
 mod exact_x86 {
     use std::arch::x86_64::*;
 
+    /// Share each query load across four independent rows. Each accumulator
+    /// still follows the single-row kernel's rounding and reduction order.
+    #[target_feature(enable = "avx2")]
+    pub fn four<const L2: bool>(query: &[f32], rows: [&[f32]; 4]) -> [f32; 4] {
+        let (blocks, tail) = query.as_chunks::<8>();
+        let parts = rows.map(|row| row.as_chunks::<8>());
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for (i, block) in blocks.iter().enumerate() {
+            // SAFETY: Every block is an array of eight f32s. Loads are unaligned.
+            let q = unsafe { _mm256_loadu_ps(block.as_ptr()) };
+            for r in 0..4 {
+                let row = &parts[r].0[i];
+                // SAFETY: The row block also has exactly eight elements.
+                let v = unsafe { _mm256_loadu_ps(row.as_ptr()) };
+                let product = if L2 {
+                    let d = _mm256_sub_ps(q, v);
+                    _mm256_mul_ps(d, d)
+                } else {
+                    _mm256_mul_ps(q, v)
+                };
+                acc[r] = _mm256_add_ps(acc[r], product);
+            }
+        }
+        std::array::from_fn(|r| {
+            let mut out = [0f32; 8];
+            // SAFETY: The output array has eight writable elements.
+            unsafe { _mm256_storeu_ps(out.as_mut_ptr(), acc[r]) };
+            for (l, (&x, &y)) in tail.iter().zip(parts[r].1).enumerate() {
+                out[l] += if L2 { (x - y) * (x - y) } else { x * y };
+            }
+            ((out[0] + out[4]) + (out[1] + out[5])) + ((out[2] + out[6]) + (out[3] + out[7]))
+        })
+    }
+
     /// Bit-identical 8-lane IEEE-754 dot product (no FMA contraction).
     #[target_feature(enable = "avx2")]
     pub fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -681,20 +715,54 @@ pub fn norm(a: &[f32]) -> f32 {
 /// Score of `b` against `a` (`a_norm`, `b_norm`: their norms, used by cosine). `None`
 /// when undefined: different dimensions, a zero norm with cosine, or a non-finite result.
 pub fn score(m: Metric, a: &[f32], a_norm: f32, b: &[f32], b_norm: f32) -> Option<f32> {
-    if a.len() != b.len() {
+    if a.len() != b.len() || (m == Metric::Cosine && (a_norm == 0.0 || b_norm == 0.0)) {
         return None;
     }
+    let raw = if m == Metric::Euclidean {
+        l2sq(a, b)
+    } else {
+        dot(a, b)
+    };
+    finish_score(m, raw, a_norm, b_norm)
+}
+
+fn finish_score(m: Metric, raw: f32, a_norm: f32, b_norm: f32) -> Option<f32> {
     let s = match m {
-        Metric::Dot => dot(a, b),
-        Metric::Euclidean => l2sq(a, b).sqrt(),
+        Metric::Dot => raw,
+        Metric::Euclidean => raw.sqrt(),
         Metric::Cosine => {
             if a_norm == 0.0 || b_norm == 0.0 {
                 return None;
             }
-            (dot(a, b) / (a_norm * b_norm)).clamp(-1.0, 1.0)
+            (raw / (a_norm * b_norm)).clamp(-1.0, 1.0)
         }
     };
     s.is_finite().then_some(s)
+}
+
+fn score_four(
+    m: Metric,
+    query: &[f32],
+    qnorm: f32,
+    rows: [&[f32]; 4],
+    norms: [f32; 4],
+) -> [Option<f32>; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if query.len() >= 8
+        && rows.iter().all(|row| row.len() == query.len())
+        && std::arch::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: The processor supports AVX2 and the dimensions agree.
+        let raw = unsafe {
+            if m == Metric::Euclidean {
+                exact_x86::four::<true>(query, rows)
+            } else {
+                exact_x86::four::<false>(query, rows)
+            }
+        };
+        return std::array::from_fn(|r| finish_score(m, raw[r], qnorm, norms[r]));
+    }
+    std::array::from_fn(|r| score(m, query, qnorm, rows[r], norms[r]))
 }
 
 /// The vector of a stored literal key (`"lex 0xFF ^urn:x-sparkles:vector`, or the
@@ -830,6 +898,27 @@ mod tests {
                 lanes(&x, &y, |u, v| (u - v) * (u - v)).to_bits(),
                 "l2sq bit-exact len={n}"
             );
+        }
+    }
+
+    #[test]
+    fn four_rows_match_single_row_bits() {
+        for n in [0, 1, 7, 8, 9, 15, 32, 33, 127, 384, 385, 1536] {
+            let x: Vec<_> = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+            let y: Vec<_> = (0..n).map(|i| (i as f32 * 0.11).cos()).collect();
+            let zeros = vec![0.0; n];
+            let huge = vec![f32::MAX; n];
+            let rows = [x.as_slice(), &y, &zeros, &huge];
+            let norms = rows.map(norm);
+            for m in [Metric::Dot, Metric::Cosine, Metric::Euclidean] {
+                for q in rows {
+                    let got = score_four(m, q, norm(q), rows, norms);
+                    for i in 0..4 {
+                        let want = score(m, q, norm(q), rows[i], norms[i]);
+                        assert_eq!(got[i].map(f32::to_bits), want.map(f32::to_bits));
+                    }
+                }
+            }
         }
     }
 

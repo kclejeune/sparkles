@@ -2192,24 +2192,7 @@ impl Ctx<'_> {
                         best.truncate(keep);
                     }
                 };
-                for i in s..e {
-                    if (i - s) & 4095 == 4095 {
-                        check()?;
-                    }
-                    if !self.accepted(seg, i) {
-                        continue;
-                    }
-                    let [rs, ro, _] = seg.ids[i];
-                    if q.dedup {
-                        if prev == Some((rs, ro)) {
-                            continue;
-                        }
-                        prev = Some((rs, ro));
-                    }
-                    scored += 1;
-                    let Some(h) = self.hit(seg, i) else {
-                        continue;
-                    };
+                let mut offer = |h: Hit| {
                     if q.distinct_subject {
                         match run {
                             Some(r) if r.s == h.s => {
@@ -2225,6 +2208,49 @@ impl Ctx<'_> {
                         }
                     } else {
                         push(&mut best, h);
+                    }
+                };
+                // Collect only eligible rows, after deduplication. Feed scores
+                // back in PSO order so subject runs and ties are unchanged.
+                let mut batch = [0usize; 4];
+                let mut len = 0;
+                for i in s..e {
+                    if (i - s) & 4095 == 4095 {
+                        check()?;
+                    }
+                    if !self.accepted(seg, i) {
+                        continue;
+                    }
+                    let [rs, ro, _] = seg.ids[i];
+                    if q.dedup {
+                        if prev == Some((rs, ro)) {
+                            continue;
+                        }
+                        prev = Some((rs, ro));
+                    }
+                    scored += 1;
+                    batch[len] = i;
+                    len += 1;
+                    if len == batch.len() {
+                        let scores = super::score_four(
+                            q.metric,
+                            q.query,
+                            self.qnorm,
+                            batch.map(|j| seg.row(j)),
+                            batch.map(|j| seg.norms[j]),
+                        );
+                        for (j, score) in batch.into_iter().zip(scores) {
+                            if let Some(score) = score {
+                                let [s, o, g] = seg.ids[j];
+                                offer(Hit { s, o, g, score });
+                            }
+                        }
+                        len = 0;
+                    }
+                }
+                for &i in &batch[..len] {
+                    if let Some(h) = self.hit(seg, i) {
+                        offer(h);
                     }
                 }
                 if let Some(r) = run {
