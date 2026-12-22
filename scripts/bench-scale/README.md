@@ -94,12 +94,12 @@ with `--suite all`.
 | WDBench, WCOJ, RPQ | `scripts/bench-scale/scale_wdbench.py` | Wikidata-shaped BGPs, `OPTIONAL`, `LANG`/`REGEX`, `COUNT(DISTINCT)`, triangles, 4-cliques, diamonds, `*`/`+`/`?` paths | Implemented: `sparkles`, `qlever`, `oxigraph`, `jena`, opt-in `graphdb`. Hook-only: `millenniumdb`, `virtuoso` |
 | Write Churn | `scripts/bench-scale/scale_write_churn.py` | Sustained 1-triple and 10-triple 50/50 insert/delete commits, write amplification, async compaction tracking, exact count check | Implemented: `sparkles`, `oxigraph`, opt-in `graphdb`. Hook-only: `jena` |
 | Time-Travel and ACL | `scripts/bench-scale/scale_timetravel_acl.py` | Deep commit history (`?at=commit:N`), `diff`/`history`, bytes/commit, `[[protections]]` masking at 0%, 50%, and 99% | Implemented: `sparkles`. Hook-only: `fluree` |
-| Multi-Tenant and Graphs | `scripts/bench-scale/scale_multitenant.py` | Persistent dataset density (RSS/dataset, open FDs, cold reopen) and high named-graph cardinality with GSP churn | Implemented: `sparkles`. Hook-only: `jena` |
+| Multi-Tenant and Graphs | `scripts/bench-scale/scale_multitenant.py` | Persistent dataset density (RSS/dataset, open FDs, cold reopen) and high named-graph cardinality with GSP churn | Implemented: `sparkles`. Hook-only: `jena`, opt-in `graphdb` |
 | Result Streaming | `scripts/bench-scale/scale_streaming.py` | Chunked HTTP TSV and JSON streaming (O(1) client RAM), first-byte TTFB, rows/sec, MiB/sec, server/client RSS | Implemented: `sparkles`, opt-in `graphdb`. Hook-only: `qlever`, `virtuoso` |
-| SHACL and ShEx | `scripts/bench-scale/scale_shacl_shex.py` | Recursive shapes, `sh:zeroOrMorePath`, `sh:alternativePath`, `sh:not`, `sh:qualifiedValueShape`, `sh:sparql`, full and targeted | Implemented: `sparkles`. Hook-only: `jena-shacl`, `pyshacl` |
+| SHACL and ShEx | `scripts/bench-scale/scale_shacl_shex.py` | Recursive shapes, `sh:zeroOrMorePath`, `sh:alternativePath`, `sh:not`, `sh:qualifiedValueShape`, `sh:sparql`, full and targeted | Implemented: `sparkles`. Hook-only: `jena-shacl`, `pyshacl`, opt-in `graphdb` |
 | Recovery RTO and Backup | `scripts/bench-scale/scale_recovery_rto.py` | Cold-cache reopen, mid-burst `SIGKILL` WAL replay RTO, backup `create`/`verify`/`restore` throughput | Implemented: `sparkles`. Hook-only: `jena`, `oxigraph`, `virtuoso` |
 | RDF 1.2 / RDF-star | `scripts/bench-scale/scale_rdfstar.py` | Triple-term reifications (`rdf:reifies <<( s p o )>>`), qualifiers, provenance aggregations, base+annotation joins | Implemented: `sparkles`, `oxigraph`, opt-in `graphdb`. Hook-only: `jena` |
-| Bulk Update and Federation | `scripts/bench-scale/scale_update_federation.py` | Single-transaction `DELETE/INSERT WHERE`, loopback `SERVICE`, `VALUES` pushdown, `SERVICE SILENT` | Implemented: `sparkles`. Hook-only: `jena`, `oxigraph`, `virtuoso` |
+| Bulk Update and Federation | `scripts/bench-scale/scale_update_federation.py` | Single-transaction `DELETE/INSERT WHERE`, loopback `SERVICE`, `VALUES` pushdown, `SERVICE SILENT` | Implemented: `sparkles`. Hook-only: `jena`, `oxigraph`, `virtuoso`, opt-in `graphdb` |
 
 ## Opt-In GraphDB Comparator
 

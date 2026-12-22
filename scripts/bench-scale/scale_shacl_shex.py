@@ -187,18 +187,59 @@ def _parse_shacl_conforms(text: str) -> bool | None:
     return None
 
 
-def _parse_shex_nonconformant(text: str) -> int | None:
+def _extract_shex_results(text: str) -> list[dict[str, Any]] | None:
     try:
         obj = json.loads(text)
-        if isinstance(obj, list):
-            return sum(1 for r in obj if isinstance(r, dict) and r.get("status") == "nonconformant")
-        if isinstance(obj, dict):
-            results = obj.get("results") or obj.get("associations") or []
-            if isinstance(results, list):
-                return sum(1 for r in results if isinstance(r, dict) and str(r.get("status", "")).lower() == "nonconformant")
     except Exception:  # noqa: BLE001
-        pass
+        return None
+    if isinstance(obj, list):
+        return [r for r in obj if isinstance(r, dict)]
+    if isinstance(obj, dict):
+        results = obj.get("results") or obj.get("associations")
+        if isinstance(results, list):
+            return [r for r in results if isinstance(r, dict)]
     return None
+
+
+def _parse_shex_nonconformant(text: str) -> int | None:
+    results = _extract_shex_results(text)
+    if results is None:
+        return None
+    return sum(1 for r in results if str(r.get("status", "")).lower() == "nonconformant")
+
+
+def _extract_iri_value(field: Any) -> str:
+    if isinstance(field, dict) and isinstance(field.get("value"), str):
+        return field["value"].strip().strip("<>")
+    if isinstance(field, str):
+        return field.strip().strip("<>")
+    return ""
+
+
+def _verify_shex_targeted_verdict(
+    text: str,
+    *,
+    expected_node: str,
+    expected_shape: str,
+    expected_status: str = "nonconformant",
+) -> tuple[bool, str]:
+    """Require exactly one ShEx result matching the exact node, shape, and status."""
+    results = _extract_shex_results(text)
+    if results is None:
+        return False, "unparseable ShEx JSON report"
+    if len(results) != 1:
+        return False, f"expected exactly 1 ShEx result, got {len(results)}"
+    entry = results[0]
+    node = _extract_iri_value(entry.get("node"))
+    shape = _extract_iri_value(entry.get("shape"))
+    status = str(entry.get("status", "")).strip().lower()
+    if node != expected_node:
+        return False, f"node mismatch: expected {expected_node!r}, got {node!r}"
+    if shape != expected_shape:
+        return False, f"shape mismatch: expected {expected_shape!r}, got {shape!r}"
+    if status != expected_status.lower():
+        return False, f"status mismatch: expected {expected_status!r}, got {status!r}"
+    return True, ""
 
 
 def _eval_sparkles(
@@ -332,19 +373,29 @@ def _eval_sparkles(
                 metrics["shacl_incremental_http"] = {"http_status": c_inc, "conforms": inc_conforms, "elapsed_ms": round(ms_inc, 3)}
 
                 # Incremental ShEx on single node p/0 (bad)
-                sx_qs = urllib.parse.urlencode({"format": "json", "node": f"<{EX}p/0>", "shape": f"<{EX}PersonShape>"})
+                exp_node = f"{EX}p/0"
+                exp_shape = f"{EX}PersonShape"
+                sx_qs = urllib.parse.urlencode({"format": "json", "node": f"<{exp_node}>", "shape": f"<{exp_shape}>"})
                 c_sxi, b_sxi, ms_sxi = _post_validation(
                     f"http://127.0.0.1:{port}/bench/shex?{sx_qs}",
                     SHEX_SCHEMA, "text/shex", float(args.timeout_s),
                 )
-                sxi_nonconf = _parse_shex_nonconformant(b_sxi.decode("utf-8", errors="replace"))
+                sxi_text = b_sxi.decode("utf-8", errors="replace")
+                sxi_nonconf = _parse_shex_nonconformant(sxi_text)
+                verdict_ok, verdict_err = _verify_shex_targeted_verdict(
+                    sxi_text,
+                    expected_node=exp_node,
+                    expected_shape=exp_shape,
+                    expected_status="nonconformant",
+                )
                 if c_sxi != 200:
-                    errors.append(f"shex incremental HTTP {c_sxi}: {b_sxi[:120].decode('utf-8', errors='replace')}")
-                elif sxi_nonconf != 1:
-                    errors.append(f"shex incremental expected 1 nonconformant verdict for p/0, got {sxi_nonconf}")
+                    errors.append(f"shex incremental HTTP {c_sxi}: {sxi_text[:120]}")
+                elif not verdict_ok:
+                    errors.append(f"shex incremental targeted verdict failed: {verdict_err}")
                 metrics["shex_incremental_http"] = {
                     "http_status": c_sxi,
                     "nonconformant_count": sxi_nonconf,
+                    "verdict_match": verdict_ok,
                     "elapsed_ms": round(ms_sxi, 3),
                 }
         finally:

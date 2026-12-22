@@ -264,6 +264,47 @@ class R2ReviewFixTests(unittest.TestCase):
         self.assertEqual(out_fail["status"], sc.STATUS_ERROR)
         self.assertIn("disk full", out_fail["note"])
 
+    def test_shex_targeted_verdict_checks_exact_node_and_shape(self) -> None:
+        import json
+        node = "http://example.org/val/p/0"
+        shape = "http://example.org/val/PersonShape"
+        ok_body = json.dumps({
+            "conforms": False,
+            "results": [{
+                "node": {"type": "uri", "value": node},
+                "shape": {"type": "uri", "value": shape},
+                "status": "nonconformant",
+            }],
+        })
+        ok, err = scale_shacl_shex._verify_shex_targeted_verdict(
+            ok_body, expected_node=node, expected_shape=shape
+        )
+        self.assertTrue(ok, msg=err)
+
+        bad_node = json.dumps([{"node": "http://example.org/val/p/99", "shape": shape, "status": "nonconformant"}])
+        ok, err = scale_shacl_shex._verify_shex_targeted_verdict(
+            bad_node, expected_node=node, expected_shape=shape
+        )
+        self.assertFalse(ok)
+        self.assertIn("node mismatch", err)
+
+        bad_shape = json.dumps([{"node": node, "shape": "http://example.org/val/OtherShape", "status": "nonconformant"}])
+        ok, err = scale_shacl_shex._verify_shex_targeted_verdict(
+            bad_shape, expected_node=node, expected_shape=shape
+        )
+        self.assertFalse(ok)
+        self.assertIn("shape mismatch", err)
+
+        extra = json.dumps([
+            {"node": node, "shape": shape, "status": "nonconformant"},
+            {"node": "http://example.org/val/p/1", "shape": shape, "status": "conformant"},
+        ])
+        ok, err = scale_shacl_shex._verify_shex_targeted_verdict(
+            extra, expected_node=node, expected_shape=shape
+        )
+        self.assertFalse(ok)
+        self.assertIn("exactly 1", err)
+
 
 if __name__ == "__main__":
     unittest.main()
