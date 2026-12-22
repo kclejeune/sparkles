@@ -559,15 +559,14 @@ impl Cache {
                 Some(ShaclTaken::RulesChanged)
             } else if e.inputs != want.inputs {
                 Some(ShaclTaken::InputsChanged)
-            } else if let ShaclState::Blocked(r) = &e.state {
-                if self.fits_bytes(shacl_entry_bytes(&e.inputs, &e.state)) {
-                    return ShaclTaken::Blocked(r.clone());
-                }
+            } else if !self.fits_bytes(shacl_entry_bytes(&e.inputs, &e.state)) {
                 slot.generation = slot.generation.wrapping_add(1);
                 let evicted = slot.shacl.take();
                 drop(slot);
                 drop(evicted);
                 return ShaclTaken::None;
+            } else if let ShaclState::Blocked(r) = &e.state {
+                return ShaclTaken::Blocked(r.clone());
             } else {
                 None
             };
@@ -2084,12 +2083,25 @@ pub(crate) fn keep(
     let Some(cache) = cache else {
         return Ok(false);
     };
+    if let Some(w) = witnesses.as_mut() {
+        w.pack();
+    }
     let meta_bytes = kept_metadata_bytes(inputs, saved.as_ref());
-    let early_bytes = closure
-        .heap_bytes()
-        .saturating_add(witnesses.as_ref().map_or(0, Witnesses::heap_bytes))
-        .saturating_add(generalized_held.bytes())
-        .saturating_add(meta_bytes);
+    // Prefer retaining the closure when optional deletion routing would
+    // take it over the cache ceiling, including after indexes are built.
+    let trim_routing =
+        |closure: &mut Closure, witnesses: &Option<Witnesses>, generalized: usize| {
+            let other = witnesses
+                .as_ref()
+                .map_or(0, Witnesses::heap_bytes)
+                .saturating_add(generalized)
+                .saturating_add(meta_bytes);
+            if !cache.fits_bytes(closure.heap_bytes().saturating_add(other)) {
+                closure.drop_deletion_index();
+            }
+            closure.heap_bytes().saturating_add(other)
+        };
+    let early_bytes = trim_routing(&mut closure, &witnesses, generalized_held.bytes());
     if !cache.fits(closure.graph.live(), early_bytes) {
         return Ok(false);
     }
@@ -2147,6 +2159,7 @@ pub(crate) fn keep(
     // incremental run does not double-charge the closure across two work budgets.
     // The run that evicts or takes the closure releases it under its own deferral.
     let kept_budget = Budget::retained(Some(cache.max_bytes()), cache.retained_parent());
+    trim_routing(&mut closure, &witnesses, generalized_held.bytes());
     let closure_plan = match closure.plan_budget_transfer(&kept_budget) {
         Ok(plan) => plan,
         Err(e) => {

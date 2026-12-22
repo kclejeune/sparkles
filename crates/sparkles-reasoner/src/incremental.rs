@@ -240,6 +240,8 @@ pub(crate) struct Closure {
     /// flags that mark derived facts explicit are the tier's. Returned after the
     /// default-geometry payloads have been destroyed.
     flags_held: Held,
+    /// Only predicate-to-body positions. No rows, traces or negative proofs.
+    deletion_bodies: Option<BodyIndex>,
 }
 
 /// The GeoSPARQL default geometries of a closure: each feature's default geometry, and
@@ -358,6 +360,7 @@ impl Closure {
             graph,
             terms,
             flags_held,
+            deletion_bodies: None,
             defaults: None,
         })
     }
@@ -418,6 +421,8 @@ impl Closure {
             terms,
             defaults,
             flags_held,
+            // The original entry keeps its optional cache on rollback.
+            deletion_bodies: None,
         })
     }
 
@@ -427,6 +432,7 @@ impl Closure {
         self.graph.heap_bytes()
             + self.terms.heap_bytes()
             + self.own_bytes()
+            + self.routing_bytes()
             + self.lookups().map_or(0, Lookups::bytes)
     }
 
@@ -438,6 +444,45 @@ impl Closure {
     /// The remembered lookups, to change between runs, while no run shares the tier.
     pub fn lookups_mut(&mut self) -> Option<&mut Lookups> {
         self.graph.base_mut().and_then(Base::lookups_mut)
+    }
+
+    fn routing_bytes(&self) -> usize {
+        self.deletion_bodies.as_ref().map_or(0, |b| b._held.bytes())
+    }
+
+    pub(crate) fn drop_deletion_index(&mut self) {
+        self.deletion_bodies = None;
+    }
+
+    fn remember_bodies(&mut self, mut index: BodyIndex) {
+        // Keep this optional metadata small relative to the derived
+        // tier. Only migrate an index charged to the graph's own budget.
+        let bytes = index._held.bytes();
+        if bytes == 0
+            || bytes > 64 * 1024
+            || bytes > self.graph.live() / 4
+            || !Arc::ptr_eq(index._held.budget(), self.graph.budget())
+        {
+            return;
+        }
+        // Return spare credit now. Retention counts only actual storage.
+        index._held = index._held.split(bytes);
+        self.deletion_bodies = Some(index);
+    }
+
+    fn deletion_index(
+        &mut self,
+        rules: &[CRule],
+        plans: &Plans,
+        limits: &Limits,
+    ) -> anyhow::Result<BodyIndex> {
+        if let Some(index) = self.deletion_bodies.take()
+            && Arc::ptr_eq(index._held.budget(), &limits.budget)
+            && index.covers(rules, plans, limits)?
+        {
+            return Ok(index);
+        }
+        BodyIndex::new(rules, plans, limits)
     }
 
     fn own_bytes(&self) -> usize {
@@ -452,6 +497,7 @@ pub(crate) struct ClosureTransferPlan {
     flags: Arc<Budget>,
     lookups: Option<Arc<Budget>>,
     graph_bytes: usize,
+    routing_bytes: usize,
     term_bytes: usize,
     flag_bytes: usize,
     lookup_bytes: usize,
@@ -502,6 +548,7 @@ impl Closure {
             Ok(bytes)
         };
         let graph_bytes = move_bytes(&graph, self.graph.heap_bytes())?;
+        let routing_bytes = move_bytes(&graph, self.routing_bytes())?;
         let term_bytes = move_bytes(&terms, self.terms.heap_bytes())?;
         let flag_bytes = move_bytes(&flags, self.own_bytes())?;
         let lookup_bytes = match &lookups {
@@ -509,7 +556,8 @@ impl Closure {
             None => 0,
         };
         let total = graph_bytes
-            .checked_add(term_bytes)
+            .checked_add(routing_bytes)
+            .and_then(|n| n.checked_add(term_bytes))
             .and_then(|n| n.checked_add(flag_bytes))
             .and_then(|n| n.checked_add(lookup_bytes))
             .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
@@ -519,6 +567,7 @@ impl Closure {
             flags,
             lookups,
             graph_bytes,
+            routing_bytes,
             term_bytes,
             flag_bytes,
             lookup_bytes,
@@ -539,6 +588,11 @@ impl Closure {
         });
         let old_graph = (!Arc::ptr_eq(&plan.graph, budget))
             .then(|| self.graph.replace_credit(prepared.split(plan.graph_bytes)));
+        let old_routing = self
+            .deletion_bodies
+            .as_mut()
+            .filter(|_| !Arc::ptr_eq(&plan.graph, budget))
+            .map(|b| std::mem::replace(&mut b._held, prepared.split(plan.routing_bytes)));
         let old_flags = (!Arc::ptr_eq(&plan.flags, budget))
             .then(|| std::mem::replace(&mut self.flags_held, prepared.split(plan.flag_bytes)));
         let old_lookups = plan
@@ -552,6 +606,7 @@ impl Closure {
             });
         // The entire transition is visible before returning any old contribution.
         drop(old_graph);
+        drop(old_routing);
         drop(old_flags);
         if let Some((source, bytes, retired_cache)) = old_terms {
             drop(retired_cache);
@@ -1724,7 +1779,7 @@ impl<'a> Program for TierProgram<'a> {
                 .as_ref()
                 .map_or((0, 0), |b| (b.visits(), b.peak_held()));
             self.del = Some(Deletion {
-                bodies: BodyIndex::new(rules, &plans, cx.limits)?,
+                bodies: c.deletion_index(rules, &plans, cx.limits)?,
                 plans,
                 _plans_held: plans_held,
                 ops,
@@ -1789,6 +1844,7 @@ impl<'a> Program for TierProgram<'a> {
                 cx.out.visited = d.prep_visits;
                 cx.out.held_beside = d.prep_peak_held;
             }
+            c.remember_bodies(d.bodies);
             if let Some(ops) = d.ops {
                 dirty_preds = Some(ops.take_dirty_preds());
             }
@@ -2417,9 +2473,8 @@ impl Plans {
     }
 }
 
-/// The enabled first atoms of forward plans. Kept only by deletion, so
-/// backward-only consumers of Plans need no additional index.
-struct BodyIndex {
+/// Enabled first atoms for deletion and witness user searches.
+pub(crate) struct BodyIndex {
     by_pred: FxHashMap<u64, Vec<(usize, usize)>>,
     wildcard: Vec<(usize, usize)>,
     _held: Held,
@@ -2433,7 +2488,62 @@ fn check_dispatch(limits: &Limits) -> anyhow::Result<()> {
 }
 
 impl BodyIndex {
-    fn new(rules: &[CRule], plans: &Plans, limits: &Limits) -> anyhow::Result<Self> {
+    /// Verify every indexed atom and the total cardinality against
+    /// freshly planned rules. A graph change can alter the join order
+    /// without changing any first-atom predicate or wildcard.
+    pub(crate) fn covers(
+        &self,
+        rules: &[CRule],
+        plans: &Plans,
+        limits: &Limits,
+    ) -> anyhow::Result<bool> {
+        let mut indexed = 0usize;
+        for (predicate, entries) in self
+            .by_pred
+            .iter()
+            .map(|(&p, v)| (Some(p), v))
+            .chain(std::iter::once((None, &self.wildcard)))
+        {
+            for &(ri, d) in entries {
+                if indexed.is_multiple_of(32) {
+                    check_dispatch(limits)?;
+                }
+                indexed += 1;
+                if !plans
+                    .forward
+                    .get(ri)
+                    .and_then(|v| v.get(d))
+                    .is_some_and(Option::is_some)
+                {
+                    return Ok(false);
+                }
+                let current = match rules[ri].atoms[d].p {
+                    Slot::Const(p) => Some(p),
+                    _ => None,
+                };
+                if current != predicate {
+                    return Ok(false);
+                }
+            }
+        }
+        let mut enabled = 0;
+        for row in &plans.forward {
+            check_dispatch(limits)?;
+            enabled += row.iter().flatten().count();
+        }
+        Ok(enabled == indexed)
+    }
+
+    pub(crate) fn matching(&self, p: u64) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.by_pred
+            .get(&p)
+            .into_iter()
+            .flatten()
+            .chain(&self.wildcard)
+            .copied()
+    }
+
+    pub(crate) fn new(rules: &[CRule], plans: &Plans, limits: &Limits) -> anyhow::Result<Self> {
         let mut held = Held::new(&limits.budget);
         let mut by_pred = FxHashMap::default();
         let mut wildcard = Vec::new();
@@ -4858,6 +4968,44 @@ pub(crate) fn bind_head(
         }
     }
     Some(b)
+}
+
+#[test]
+fn cached_deletion_routes_follow_the_budget_and_reject_disabled_atoms() {
+    use sparkles_core::store::{Store, StoreOptions};
+    let store = Store::in_memory(StoreOptions::default());
+    let terms = Terms::new(store.snapshot());
+    let rules = tests::compiled(
+        "@prefix ex: <http://ex.org/>.
+[r: (?x ex:p ?y) -> (?x ex:q ?y)]",
+        &terms,
+    );
+    let mut graph = Graph::default();
+    graph
+        .try_add_batch((10_000..20_000).map(|i| [i, 3, 4]))
+        .unwrap();
+    let mut c = Closure::new(graph, terms).unwrap();
+    let mut limits = tests::limits();
+    limits.budget = c.graph.budget().clone();
+    let plans = Plans::new(&mut c.graph, &rules).unwrap();
+    let index = c.deletion_index(&rules, &plans, &limits).unwrap();
+    let bytes = index._held.bytes();
+    let previous = index.by_pred.values().next().unwrap().as_ptr();
+    let before = c.heap_bytes();
+    c.remember_bodies(index);
+    assert!(bytes > 0);
+    assert_eq!(c.heap_bytes(), before + bytes);
+    let budget = Budget::unlimited();
+    c.set_budget(&budget).unwrap();
+    assert_eq!(budget.used(), c.heap_bytes());
+    limits.budget = budget;
+    let kept = c.deletion_index(&rules, &plans, &limits).unwrap();
+    assert_eq!(kept.by_pred.values().next().unwrap().as_ptr(), previous);
+    c.remember_bodies(kept);
+    let skipped = Plans::new_without(&mut c.graph, &rules, |_| true).unwrap();
+    let rebuilt = c.deletion_index(&rules, &skipped, &limits).unwrap();
+    assert!(rebuilt.by_pred.is_empty());
+    assert_eq!(c.routing_bytes(), 0);
 }
 
 #[cfg(test)]

@@ -62,7 +62,9 @@ use crate::builtins::BuiltinKind;
 use crate::engine::{self, CHead, CRule, Eval, Limits, Mode, Slot};
 use crate::facts::Memo;
 use crate::graph::Triple;
-use crate::incremental::{Bound, Closure, Plans, bind_head, insert_set_charged, push_charged};
+use crate::incremental::{
+    BodyIndex, Bound, Closure, Plans, bind_head, insert_set_charged, push_charged,
+};
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use sparkles_budget::sizes::{
@@ -192,6 +194,9 @@ struct Node {
     key: Option<FactKey>,
     /// the kept supports: an antichain, in the order of [`Witness`]
     w: Vec<Witness>,
+    /// Start, word count and support count in the immutable proof arena.
+    /// An expanded node has no span, even during a representative change.
+    span: [u32; 3],
     /// supports may be missing at this fact itself
     local: bool,
     /// supports may be missing: at this fact or at a premise
@@ -199,9 +204,107 @@ struct Node {
     live: bool,
 }
 
+/// A retained antichain is an OR of grounded supports, each an AND of
+/// interned input keys. Neither graph row numbers nor current representatives
+/// identify the leaves. Old keys stay readable through deletion and rekeying.
+/// A rollback copy shares this immutable allocation and charges it in full.
+struct Proofs {
+    keys: Vec<FactKey>,
+    words: Vec<u32>,
+}
+
+impl Proofs {
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + 2 * size_of::<usize>()
+            + self.keys.capacity() * size_of::<FactKey>()
+            + self.words.capacity() * 4
+    }
+}
+
 impl Node {
+    fn packed<'a>(&self, proofs: &'a Option<Arc<Proofs>>) -> impl Iterator<Item = &'a [u32]> {
+        let [start, len, _] = self.span;
+        let mut words = if len == 0 {
+            &[][..]
+        } else {
+            &proofs.as_ref().unwrap().words[start as usize..][..len as usize]
+        };
+        std::iter::from_fn(move || {
+            let (&len, rest) = words.split_first()?;
+            let (body, tail) = rest.split_at(len as usize);
+            words = tail;
+            Some(body)
+        })
+    }
+
+    fn names(&self, proofs: &Option<Arc<Proofs>>, k: FactKey) -> bool {
+        self.w
+            .iter()
+            .any(|x| x.atoms().binary_search(&Atom::Fact(k)).is_ok())
+            || self.packed(proofs).any(|ids| {
+                ids.binary_search_by_key(&k, |&i| proofs.as_ref().unwrap().keys[i as usize])
+                    .is_ok()
+            })
+    }
+
+    fn decoded<'a>(
+        &'a self,
+        proofs: &'a Option<Arc<Proofs>>,
+    ) -> impl Iterator<Item = Witness> + 'a {
+        self.packed(proofs).map(move |ids| {
+            Witness::new(
+                ids.iter()
+                    .map(|&i| Atom::Fact(proofs.as_ref().unwrap().keys[i as usize]))
+                    .collect(),
+            )
+        })
+    }
+
     fn bytes(&self) -> usize {
         size_of::<Node>() + witnesses_bytes(&self.w)
+    }
+}
+
+/// Maintained alongside node payloads. A key marks an input fact,
+/// which contributes to the reverse index but not the derived report.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct Totals {
+    atoms: usize,
+    facts: u64,
+    truncated: u64,
+    witnesses: u64,
+}
+
+impl Totals {
+    fn of(n: &Node) -> Self {
+        if !n.live {
+            return Self::default();
+        }
+        let derived = n.key.is_none() && !crate::ir::lower::is_key(n.t[1]);
+        Self {
+            atoms: n.w.iter().map(Witness::len).sum::<usize>() + (n.span[1] - n.span[2]) as usize,
+            facts: derived as u64,
+            truncated: (derived && n.trunc) as u64,
+            witnesses: if derived {
+                n.w.len() as u64 + u64::from(n.span[2])
+            } else {
+                0
+            },
+        }
+    }
+    fn replace(&mut self, old: Self, n: &Node) {
+        let new = Self::of(n);
+        self.atoms = self.atoms - old.atoms + new.atoms;
+        self.facts = self.facts - old.facts + new.facts;
+        self.truncated = self.truncated - old.truncated + new.truncated;
+        self.witnesses = self.witnesses - old.witnesses + new.witnesses;
+    }
+    fn change<T>(&mut self, n: &mut Node, f: impl FnOnce(&mut Node) -> T) -> T {
+        let old = Self::of(n);
+        let value = f(n);
+        self.replace(old, n);
+        value
     }
 }
 
@@ -210,6 +313,8 @@ impl Node {
 pub struct Witnesses {
     max: usize,
     nodes: Vec<Node>,
+    proofs: Option<Arc<Proofs>>,
+    packed_words: usize,
     index: Table<Triple, u32>,
     free: Vec<u32>,
     /// per input quad: the nodes whose kept witnesses may contain it (a superset)
@@ -219,6 +324,7 @@ pub struct Witnesses {
     rev_cap: usize,
     /// the heap of `nodes`, kept as they change
     node_bytes: usize,
+    totals: Totals,
     /// the rules derive facts that their instances do not show, such as those of head
     /// actions: every fact, asserted ones included, may have supports that are not kept
     opaque: bool,
@@ -233,6 +339,7 @@ struct Cx<'a> {
     c: &'a Closure,
     rules: &'a [CRule],
     plans: &'a Plans,
+    bodies: Option<BodyIndex>,
     abort: &'a AtomicBool,
     cancel: Option<&'a AtomicBool>,
     budget: &'a Arc<Budget>,
@@ -266,7 +373,8 @@ struct Found {
 /// The instances of one fact, as nodes.
 #[derive(Default)]
 struct Ins {
-    bodies: Vec<Box<[u32]>>,
+    // Length-prefixed slices, including zero-premise instances.
+    bodies: Vec<u32>,
     unknown: bool,
     capped: bool,
 }
@@ -275,6 +383,9 @@ struct Ins {
 /// [`Witnesses::prepare`]).
 #[derive(Default)]
 pub(crate) struct Prepared {
+    /// Both sides of a deletion use the same compiled rules. Keep the
+    /// predicate dispatch only, never the plans' old row bounds or proofs.
+    bodies: Option<BodyIndex>,
     /// the keys of the input quads that are no longer input quads
     dead: FxHashSet<FactKey>,
     /// the truncated facts and the facts with a dead key that a removed fact reaches
@@ -631,20 +742,35 @@ impl Found {
         held: &mut Held,
         mut node: impl FnMut(&Triple) -> anyhow::Result<u32>,
     ) -> anyhow::Result<Ins> {
-        held.try_grow(self.bodies.len() * size_of::<Box<[u32]>>())?;
-        let mut bodies = Vec::with_capacity(self.bodies.len());
+        let words = self
+            .bodies
+            .iter()
+            .try_fold(0usize, |n, body| n.checked_add(1)?.checked_add(body.len()))
+            .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+        held.try_grow(words.saturating_mul(size_of::<u32>()))?;
+        let mut bodies = Vec::with_capacity(words);
         for body in self.bodies {
-            held.try_grow(body.len() * size_of::<u32>())?;
-            let mut ids = Vec::with_capacity(body.len());
+            bodies.push(u32::try_from(body.len())?);
             for t in &body {
-                ids.push(node(t)?);
+                bodies.push(node(t)?);
             }
-            bodies.push(ids.into_boxed_slice());
         }
         Ok(Ins {
             bodies,
             unknown: self.unknown,
             capped: self.capped,
+        })
+    }
+}
+
+impl Ins {
+    fn instances(&self) -> impl Iterator<Item = &[u32]> {
+        let mut rest = self.bodies.as_slice();
+        std::iter::from_fn(move || {
+            let (&len, ids) = rest.split_first()?;
+            let (body, more) = ids.split_at(len as usize);
+            rest = more;
+            Some(body)
         })
     }
 }
@@ -732,6 +858,7 @@ impl<'a> Cx<'a> {
             c,
             rules,
             plans,
+            bodies: None,
             abort,
             cancel: limits.cancel.as_deref(),
             budget: &limits.budget,
@@ -932,50 +1059,54 @@ impl<'a> Cx<'a> {
             }
             Ok(())
         };
-        for (ri, r) in self.rules.iter().enumerate() {
-            for (d, a) in r.atoms.iter().enumerate() {
-                let Some(steps) = &self.plans.forward[ri][d] else {
-                    continue;
-                };
-                let _bindings = Held::try_new(self.budget, r.nvars * size_of::<u64>())?;
-                let mut b = vec![0u64; r.nvars];
-                if !bind_atom(a, t, &mut b) {
-                    continue;
-                }
-                let m = std::mem::take(memo);
-                let mut ev = Eval::new(
-                    g,
-                    &self.c.terms,
-                    r,
-                    steps,
-                    g.len(),
-                    self.abort,
-                    self.cancel,
-                    usize::MAX,
-                    Mode::Existing {
-                        visit: bound.map(|_| &visit as &engine::Visit),
-                    },
-                    self.budget,
-                );
-                ev.lend_memo(m);
-                // the plan's first step is the atom that `t` matches
-                ev.run(1, &mut b, None);
-                *memo = ev.take_memo();
-                if let Some(e) = ev.err.take() {
-                    return Err(e);
-                }
-                visit(ev.visits)?;
-                let (heads, _held) = ev.take_out();
-                if out.capacity() - out.len() < heads.len() {
-                    let cap = out.capacity();
-                    let next = vec_grown(cap, out.len(), heads.len(), size_of::<Triple>());
-                    held.try_grow(next * size_of::<Triple>())?;
-                    visit(0)?;
-                    out.reserve_exact(next - out.len());
-                    held.shrink(cap * size_of::<Triple>());
-                }
-                out.extend(heads);
+        let bodies = self
+            .bodies
+            .as_ref()
+            .expect("user searches require forward dispatch");
+        for (ri, d) in bodies.matching(t[1]) {
+            let r = &self.rules[ri];
+            let a = &r.atoms[d];
+            let steps = self.plans.forward[ri][d]
+                .as_ref()
+                .expect("enabled forward plan");
+            let _bindings = Held::try_new(self.budget, r.nvars * size_of::<u64>())?;
+            let mut b = vec![0u64; r.nvars];
+            if !bind_atom(a, t, &mut b) {
+                continue;
             }
+            let m = std::mem::take(memo);
+            let mut ev = Eval::new(
+                g,
+                &self.c.terms,
+                r,
+                steps,
+                g.len(),
+                self.abort,
+                self.cancel,
+                usize::MAX,
+                Mode::Existing {
+                    visit: bound.map(|_| &visit as &engine::Visit),
+                },
+                self.budget,
+            );
+            ev.lend_memo(m);
+            // the plan's first step is the atom that `t` matches
+            ev.run(1, &mut b, None);
+            *memo = ev.take_memo();
+            if let Some(e) = ev.err.take() {
+                return Err(e);
+            }
+            visit(ev.visits)?;
+            let (heads, _held) = ev.take_out();
+            if out.capacity() - out.len() < heads.len() {
+                let cap = out.capacity();
+                let next = vec_grown(cap, out.len(), heads.len(), size_of::<Triple>());
+                held.try_grow(next * size_of::<Triple>())?;
+                visit(0)?;
+                out.reserve_exact(next - out.len());
+                held.shrink(cap * size_of::<Triple>());
+            }
+            out.extend(heads);
         }
         out.sort_unstable();
         out.dedup();
@@ -1003,16 +1134,119 @@ impl Witnesses {
         Witnesses {
             max,
             nodes: Vec::new(),
+            proofs: None,
+            packed_words: 0,
             index: Table::default(),
             free: Vec::new(),
             rev: Table::default(),
             rev_entries: 0,
             rev_cap: 0,
             node_bytes: 0,
+            totals: Totals::default(),
             opaque: false,
             held: Held::new(budget),
             report: WitnessReport::default(),
         }
+    }
+
+    /// Pack on publication and rebuild only once most of the old spans
+    /// have been retired. Admission includes overlap with the old arena.
+    /// On refusal the ordinary antichains remain usable without conversion.
+    pub(crate) fn pack(&mut self) {
+        if self.packed_words == 0
+            && let Some(old) = self.proofs.take()
+        {
+            let bytes = old.bytes();
+            drop(old);
+            self.held.shrink(bytes);
+            self.report.bytes = self.heap_bytes_now() as u64;
+        }
+        if self
+            .proofs
+            .as_ref()
+            .is_some_and(|p| self.packed_words >= p.words.len().div_ceil(2))
+            || self.rev.len() > u32::MAX as usize
+        {
+            return;
+        }
+        let mut words = self.packed_words;
+        for n in &self.nodes {
+            for w in &n.w {
+                if w.atoms().iter().any(|a| !matches!(a, Atom::Fact(_))) {
+                    return;
+                }
+                words = words.saturating_add(1 + w.len());
+            }
+        }
+        if words == 0 || words > u32::MAX as usize {
+            return;
+        }
+        let bytes = size_of::<Proofs>()
+            + 2 * size_of::<usize>()
+            + self.rev.len() * size_of::<FactKey>()
+            + words * 4;
+        let retired = self.proofs.as_ref().map_or(0, |p| p.bytes()) + self.node_bytes
+            - self.nodes.len() * size_of::<Node>();
+        if bytes >= retired {
+            return;
+        }
+        let Ok(charge) = Held::try_new_exact(self.held.budget(), bytes) else {
+            return;
+        };
+        // A hash iterator collected into an empty Vec can allocate a
+        // four-slot minimum. The charge above admits exactly the live keys.
+        let mut keys = Vec::with_capacity(self.rev.len());
+        keys.extend(self.rev.keys().copied());
+        keys.sort_unstable();
+        let mut data = Vec::with_capacity(words);
+        for n in &mut self.nodes {
+            let start = data.len();
+            let count = n.w.len() + n.span[2] as usize;
+            for ids in n.packed(&self.proofs) {
+                data.push(ids.len() as u32);
+                for &id in ids {
+                    let k = self.proofs.as_ref().unwrap().keys[id as usize];
+                    data.push(keys.binary_search(&k).expect("indexed proof key") as u32);
+                }
+            }
+            for w in &n.w {
+                data.push(w.len() as u32);
+                for atom in w.atoms() {
+                    let Atom::Fact(k) = atom else { unreachable!() };
+                    data.push(keys.binary_search(k).expect("indexed proof key") as u32);
+                }
+            }
+            n.w = Vec::new();
+            n.span = [start as u32, (data.len() - start) as u32, count as u32];
+        }
+        debug_assert_eq!(data.len(), words);
+        self.proofs = Some(Arc::new(Proofs { keys, words: data }));
+        self.packed_words = words;
+        self.node_bytes = self.nodes.len() * size_of::<Node>();
+        self.held.absorb(charge);
+        self.held.shrink(retired);
+        self.report.bytes = self.heap_bytes_now() as u64;
+        debug_assert_eq!(self.held.bytes(), self.heap_bytes_now());
+    }
+
+    /// Expand only heads and premises that actually enter the worklist.
+    fn expand(&mut self, i: u32) -> Result<(), BudgetFailure> {
+        let n = &mut self.nodes[i as usize];
+        let [_, len, count] = n.span;
+        if len == 0 {
+            return Ok(());
+        }
+        let bytes =
+            count as usize * size_of::<Witness>() + (len - count) as usize * size_of::<Atom>();
+        self.held.try_grow(bytes)?;
+        let mut w = Vec::with_capacity(count as usize);
+        w.extend(n.decoded(&self.proofs));
+        debug_assert_eq!(witnesses_bytes(&w), bytes);
+        n.w = w;
+        n.span = [0; 3];
+        self.packed_words -= len as usize;
+        self.node_bytes += bytes;
+        Ok(())
     }
 
     /// The bound of witnesses per fact.
@@ -1059,7 +1293,8 @@ impl Witnesses {
     ) -> Result<Witnesses, BudgetFailure> {
         // Vec::clone allocates only the live elements. Hashbrown clones
         // the physical table, including any tombstones.
-        let bytes = self.nodes.len() * size_of::<Node>()
+        let bytes = self.proofs.as_ref().map_or(0, |p| p.bytes())
+            + self.nodes.len() * size_of::<Node>()
             + self
                 .nodes
                 .iter()
@@ -1079,12 +1314,15 @@ impl Witnesses {
         let copy = Witnesses {
             max: self.max,
             nodes,
+            proofs: self.proofs.clone(),
+            packed_words: self.packed_words,
             index: self.index.clone(),
             free: self.free.clone(),
             rev,
             rev_entries: self.rev_entries,
             rev_cap,
             node_bytes,
+            totals: self.totals,
             opaque: self.opaque,
             held,
             report: self.report.clone(),
@@ -1127,6 +1365,7 @@ impl Witnesses {
     /// [`heap_bytes`](Self::heap_bytes) without the check, in constant time.
     fn heap_bytes_now(&self) -> usize {
         self.node_bytes
+            + self.proofs.as_ref().map_or(0, |p| p.bytes())
             + (self.nodes.capacity() - self.nodes.len()) * size_of::<Node>()
             + self.free.capacity() * 4
             + self.index.allocation_size()
@@ -1151,10 +1390,12 @@ impl Witnesses {
             t,
             key,
             w: Vec::new(),
+            span: [0; 3],
             local: false,
             trunc: false,
             live: true,
         };
+        self.totals.replace(Totals::default(), &n);
         let i = match self.free.pop() {
             Some(i) => {
                 self.nodes[i as usize] = n;
@@ -1178,9 +1419,11 @@ impl Witnesses {
         }
         push_charged(&mut self.free, i, &mut self.held)?;
         let n = &mut self.nodes[i as usize];
-        n.live = false;
+        self.totals.change(n, |n| n.live = false);
         let gone = n.bytes() - size_of::<Node>();
         n.w = Vec::new();
+        self.packed_words -= n.span[1] as usize;
+        n.span = [0; 3];
         self.node_bytes -= gone;
         let t = n.t;
         self.index.remove(&t);
@@ -1242,9 +1485,11 @@ impl Witnesses {
         let node = &mut self.nodes[i as usize];
         self.held.shrink(excess);
         let before = node.bytes();
+        let old = Totals::of(node);
         let retired = std::mem::replace(&mut node.w, w);
         node.local = local;
         node.trunc = trunc;
+        self.totals.replace(old, node);
         let after = node.bytes();
         self.node_bytes = self.node_bytes + after - before;
         self.held.absorb(payload);
@@ -1294,13 +1539,16 @@ impl Witnesses {
     ) -> bool {
         let Some(i) = self.node(t) else { return false };
         let node = &self.nodes[i as usize];
-        if !node.live || node.w.is_empty() {
+        if !node.live || (node.w.is_empty() && node.span[2] == 0) {
             return false;
         }
         if !affected.contains(&i) {
             return true;
         }
-        node.w.iter().any(|w| {
+        node.packed(&self.proofs).any(|ids| {
+            ids.iter()
+                .all(|&i| !denied.contains(&self.proofs.as_ref().unwrap().keys[i as usize]))
+        }) || node.w.iter().any(|w| {
             w.atoms()
                 .iter()
                 .all(|atom| matches!(atom, Atom::Fact(k) if !denied.contains(k)))
@@ -1314,7 +1562,13 @@ impl Witnesses {
         let n = &self.nodes[self.node(t)? as usize];
         Some(Ann::Why(Box::new(Why {
             unknown: n.trunc as i64,
-            supports: n.w.iter().map(|x| (x.clone(), 1)).collect(),
+            supports: n
+                .w
+                .iter()
+                .cloned()
+                .chain(n.decoded(&self.proofs))
+                .map(|x| (x, 1))
+                .collect(),
         })))
     }
 
@@ -1379,12 +1633,7 @@ impl Witnesses {
         let mut out: Vec<Triple> = v
             .iter()
             .map(|&i| &self.nodes[i as usize])
-            .filter(|n| {
-                n.live
-                    && n.w
-                        .iter()
-                        .any(|x| x.atoms().binary_search(&Atom::Fact(*k)).is_ok())
-            })
+            .filter(|n| n.live && n.names(&self.proofs, *k))
             .map(|n| n.t)
             .collect();
         out.sort_unstable();
@@ -1466,24 +1715,6 @@ impl Witnesses {
         }
         heads.sort_unstable();
         heads.dedup();
-        // the instances are charged as each head's are found
-        type Chunk = anyhow::Result<(Vec<Found>, Held)>;
-        let chunks = Held::try_new(cx.budget, heads.len().div_ceil(256) * size_of::<Chunk>())?;
-        let found: Vec<Chunk> = heads
-            .par_chunks(256)
-            .map(|ch| {
-                let mut memo = Memo::default();
-                let mut owned = Held::try_new(cx.budget, ch.len() * size_of::<Found>())?;
-                let mut out = Vec::with_capacity(ch.len());
-                for &t in ch {
-                    if cancelled(&cx) {
-                        anyhow::bail!("reasoning cancelled");
-                    }
-                    out.push(cx.instances(t, &mut memo, &mut owned)?);
-                }
-                Ok((out, owned))
-            })
-            .collect();
         let mut pass = Pass {
             complete: true,
             ..Pass::default()
@@ -1498,28 +1729,54 @@ impl Witnesses {
             // the nodes charge themselves as they are added
             cx.budget.check()?;
         }
-        for (ch, chunk) in heads.chunks(256).zip(found) {
-            let (found, mut owned) = chunk?;
-            for (t, f) in ch.iter().zip(found) {
-                let fb = f.bytes();
-                let i = w.index[t];
-                let ins = f.into_nodes(&mut held, |u| match w.node(u) {
-                    Some(j) => Ok(j),
-                    None => {
-                        let key = (kind(c, u) == Kind::Base)
-                            .then(|| fact_key(c, u, cx.budget))
-                            .transpose()?;
-                        Ok(w.add_node(*u, key)?)
+        // Intern in sorted head order. Limit simultaneously staged full
+        // triples to one bounded wave and release it before starting more
+        // searches. The remaining build holds only flat node IDs.
+        const CHUNK: usize = 32;
+        let wave = rayon::current_num_threads().clamp(1, 16) * CHUNK;
+        for batch in heads.chunks(wave) {
+            // the instances are charged as each head's are found
+            type Chunk = anyhow::Result<(Vec<Found>, Held)>;
+            let chunks =
+                Held::try_new(cx.budget, batch.len().div_ceil(CHUNK) * size_of::<Chunk>())?;
+            let found: Vec<Chunk> = batch
+                .par_chunks(CHUNK)
+                .map(|ch| {
+                    let mut memo = Memo::default();
+                    let mut owned = Held::try_new(cx.budget, ch.len() * size_of::<Found>())?;
+                    let mut out = Vec::with_capacity(ch.len());
+                    for &t in ch {
+                        if cancelled(&cx) {
+                            anyhow::bail!("reasoning cancelled");
+                        }
+                        out.push(cx.instances(t, &mut memo, &mut owned)?);
                     }
-                })?;
-                owned.shrink(fb);
-                grow_map(&mut pass.ins, &mut held)?;
-                pass.ins.insert(i, ins);
-                cx.budget.check()?;
+                    Ok((out, owned))
+                })
+                .collect();
+            for (ch, chunk) in batch.chunks(CHUNK).zip(found) {
+                let (found, mut owned) = chunk?;
+                for (t, f) in ch.iter().zip(found) {
+                    let fb = f.bytes();
+                    let i = w.index[t];
+                    let ins = f.into_nodes(&mut held, |u| match w.node(u) {
+                        Some(j) => Ok(j),
+                        None => {
+                            let key = (kind(c, u) == Kind::Base)
+                                .then(|| fact_key(c, u, cx.budget))
+                                .transpose()?;
+                            Ok(w.add_node(*u, key)?)
+                        }
+                    })?;
+                    owned.shrink(fb);
+                    grow_map(&mut pass.ins, &mut held)?;
+                    pass.ins.insert(i, ins);
+                    cx.budget.check()?;
+                }
+                // The chunk's backing allocation survives until its iterator drops.
             }
-            // The chunk's backing allocation survives until its iterator drops.
+            drop(chunks);
         }
-        drop(chunks);
         let head_bytes = heads.capacity() * size_of::<Triple>();
         drop(heads);
         held.shrink(head_bytes);
@@ -1536,7 +1793,7 @@ impl Witnesses {
         // users from the instances
         let mut users: Table<u32, Vec<u32>> = Table::default();
         for (&h, ins) in &pass.ins {
-            for b in &ins.bodies {
+            for b in ins.instances() {
                 for &p in b.iter() {
                     if !users.contains_key(&p) {
                         grow_map(&mut users, &mut held)?;
@@ -1579,7 +1836,9 @@ impl Witnesses {
         for t in removed {
             bound.add(0)?;
             if let Some(i) = self.node(t)
-                && let Some(k) = self.nodes[i as usize].key.take()
+                && let Some(k) = self
+                    .totals
+                    .change(&mut self.nodes[i as usize], |n| n.key.take())
             {
                 insert_set_charged(&mut p.dead, k, &mut reached)?;
             }
@@ -1606,7 +1865,8 @@ impl Witnesses {
         let (plans, _plans_held) = Plans::charged(&mut c.graph, rules, &limits.budget, |_| false)?;
         bound.add(0)?;
         let abort = AtomicBool::new(false);
-        let cx = Cx::new(c, rules, &plans, &abort, limits)?;
+        let mut cx = Cx::new(c, rules, &plans, &abort, limits)?;
+        cx.bodies = Some(BodyIndex::new(rules, &plans, limits)?);
         let mut seen: FxHashSet<u32> = FxHashSet::default();
         // the removed facts that stay derived are evaluated again, as are the facts that
         // lost a kept support
@@ -1655,6 +1915,7 @@ impl Witnesses {
             }
         }
         bound.add(0)?;
+        p.bodies = cx.bodies.take();
         p.held = Some(reached);
         Ok(p)
     }
@@ -1670,12 +1931,7 @@ impl Witnesses {
         for k in dead {
             for &i in self.rev.get(k).into_iter().flatten() {
                 let n = &self.nodes[i as usize];
-                if n.live
-                    && n.w
-                        .iter()
-                        .any(|x| x.atoms().binary_search(&Atom::Fact(*k)).is_ok())
-                    && insert_set_charged(&mut out, i, held)?
-                {
+                if n.live && n.names(&self.proofs, *k) && insert_set_charged(&mut out, i, held)? {
                     bound.add(0)?;
                 }
             }
@@ -1716,12 +1972,15 @@ impl Witnesses {
             self.rev_cap -= v.capacity();
             let users = self.held.split(v.capacity() * size_of::<u32>());
             for i in v {
+                self.expand(i)?;
                 let n = &mut self.nodes[i as usize];
                 if !n.live {
                     continue;
                 }
                 let (before, bytes) = (n.w.len(), n.bytes());
-                n.w.retain(|x| x.atoms().binary_search(&Atom::Fact(*k)).is_err());
+                self.totals.change(n, |n| {
+                    n.w.retain(|x| x.atoms().binary_search(&Atom::Fact(*k)).is_err())
+                });
                 if n.w.len() != before {
                     let freed = bytes - n.bytes();
                     self.node_bytes -= freed;
@@ -1743,7 +2002,7 @@ impl Witnesses {
         for &i in &prep.region {
             let n = &mut self.nodes[i as usize];
             if n.live {
-                n.trunc = false;
+                self.totals.change(n, |n| n.trunc = false);
                 n.local = false;
                 push_charged(&mut seeds, i, &mut sh)?;
             }
@@ -1757,7 +2016,9 @@ impl Witnesses {
             }
             let i = self.add_node(*t, None)?;
             if kind(c, t) == Kind::Base {
-                self.nodes[i as usize].key = Some(fact_key(c, t, &limits.budget)?);
+                let key = fact_key(c, t, &limits.budget)?;
+                self.totals
+                    .change(&mut self.nodes[i as usize], |n| n.key = Some(key));
             }
             push_charged(&mut seeds, i, &mut sh)?;
             self.held.budget().check()?;
@@ -1774,7 +2035,9 @@ impl Witnesses {
                 && kind(c, t) == Kind::Base
                 && self.nodes[i as usize].key.is_none()
             {
-                self.nodes[i as usize].key = Some(fact_key(c, t, &limits.budget)?);
+                let key = fact_key(c, t, &limits.budget)?;
+                self.totals
+                    .change(&mut self.nodes[i as usize], |n| n.key = Some(key));
                 push_charged(&mut seeds, i, &mut sh)?;
             }
         }
@@ -1784,7 +2047,11 @@ impl Witnesses {
         let (plans, _plans_held) = Plans::charged(&mut c.graph, rules, &limits.budget, |_| false)?;
         let c = &*c;
         let abort = AtomicBool::new(false);
-        let cx = Cx::new(c, rules, &plans, &abort, limits)?;
+        let mut cx = Cx::new(c, rules, &plans, &abort, limits)?;
+        cx.bodies = Some(match prep.bodies {
+            Some(index) if index.covers(rules, &plans, limits)? => index,
+            _ => BodyIndex::new(rules, &plans, limits)?,
+        });
         self.opaque = cx.opaque;
         let mut pass = Pass::default();
         self.settle(&cx, seeds, sh, &mut pass)?;
@@ -1801,12 +2068,7 @@ impl Witnesses {
 
     /// Drop the stale entries of the reverse index once they are most of it.
     fn compact_rev(&mut self) -> Result<(), BudgetFailure> {
-        let live: usize = self
-            .nodes
-            .iter()
-            .filter(|n| n.live)
-            .map(|n| n.w.iter().map(|x| x.len()).sum::<usize>())
-            .sum();
+        let live = self.totals.atoms;
         if self.rev_entries <= 2 * live + 1024 {
             return Ok(());
         }
@@ -1820,6 +2082,13 @@ impl Witnesses {
             }
             let mut scratch = Held::new(self.held.budget());
             let mut ks = Vec::new();
+            for &id in node.packed(&self.proofs).flatten() {
+                push_charged(
+                    &mut ks,
+                    self.proofs.as_ref().unwrap().keys[id as usize],
+                    &mut scratch,
+                )?;
+            }
             for atom in node.w.iter().flat_map(|x| x.atoms()) {
                 if let Atom::Fact(k) = atom {
                     push_charged(&mut ks, *k, &mut scratch)?;
@@ -1848,25 +2117,26 @@ impl Witnesses {
         Ok(())
     }
 
-    fn finish_report(&mut self, c: &Closure, built: bool, evaluated: u64, t0: Instant) {
-        let mut r = WitnessReport {
+    fn finish_report(&mut self, _c: &Closure, built: bool, evaluated: u64, t0: Instant) {
+        #[cfg(debug_assertions)]
+        {
+            let mut check = Totals::default();
+            for n in self.nodes.iter().filter(|n| n.live) {
+                debug_assert_eq!(kind(_c, &n.t) == Kind::Base, n.key.is_some());
+                check.replace(Totals::default(), n);
+            }
+            debug_assert_eq!(self.totals, check);
+        }
+        self.report = WitnessReport {
             max_witnesses: self.max,
             built,
             evaluated,
             bytes: self.heap_bytes() as u64,
             millis: t0.elapsed().as_millis() as u64,
-            ..Default::default()
+            facts: self.totals.facts,
+            truncated: self.totals.truncated,
+            witnesses: self.totals.witnesses,
         };
-        for n in self.nodes.iter().filter(|n| n.live) {
-            // relation facts (item 839) are no triples of the closure
-            if kind(c, &n.t) == Kind::Base || crate::ir::lower::is_key(n.t[1]) {
-                continue;
-            }
-            r.facts += 1;
-            r.truncated += n.trunc as u64;
-            r.witnesses += n.w.len() as u64;
-        }
-        self.report = r;
     }
 
     /// The instances of node `i` as nodes, read once per pass. Premises without a node
@@ -1987,14 +2257,24 @@ impl Witnesses {
             let k = kind(cx.c, &t);
             match (k, self.nodes[i as usize].key) {
                 (Kind::Base, None) => {
-                    self.nodes[i as usize].key = Some(fact_key(cx.c, &t, cx.budget)?)
+                    let key = fact_key(cx.c, &t, cx.budget)?;
+                    self.totals
+                        .change(&mut self.nodes[i as usize], |n| n.key = Some(key));
                 }
-                (Kind::Derived | Kind::Flagged, Some(_)) => self.nodes[i as usize].key = None,
+                (Kind::Derived | Kind::Flagged, Some(_)) => self
+                    .totals
+                    .change(&mut self.nodes[i as usize], |n| n.key = None),
                 _ => {}
             }
             pass.evaluated += 1;
             more.clear();
             let ins = self.ins(cx, pass, i, &mut more, &mut wl, &mut memo)?;
+            self.expand(i)?;
+            if self.packed_words != 0 {
+                for &premise in ins.instances().flatten() {
+                    self.expand(premise)?;
+                }
+            }
             // evaluate
             let n = &self.nodes[i as usize];
             let mut local = ins.unknown || ins.capped;
@@ -2013,7 +2293,7 @@ impl Witnesses {
             let mut trunc = false;
             let mut workspace = Held::new(cx.budget);
             let mut ws: Vec<&[Witness]> = Vec::new();
-            for body in &ins.bodies {
+            for body in ins.instances() {
                 ws.clear();
                 for &p in body.iter() {
                     let pn = &self.nodes[p as usize];
@@ -2071,7 +2351,7 @@ impl Witnesses {
                 if !n.trunc {
                     let node = &mut self.nodes[i as usize];
                     node.local = true;
-                    node.trunc = true;
+                    self.totals.change(node, |n| n.trunc = true);
                 } else {
                     continue;
                 }
@@ -2089,7 +2369,7 @@ impl Witnesses {
                     for &u in self.users_of(cx, pass, x, &mut memo)? {
                         let un = &mut self.nodes[u as usize];
                         if un.live && un.trunc && !frozen.contains(&u) {
-                            un.trunc = false;
+                            self.totals.change(un, |n| n.trunc = false);
                             push_charged(&mut stack, u, &mut scratch)?;
                             queue.enqueue(u, &mut wl)?;
                         }
@@ -2107,6 +2387,54 @@ impl Witnesses {
         }
         Ok(())
     }
+}
+
+#[test]
+fn packed_proofs_preserve_order_and_isolate_rollback() {
+    use sparkles_incremental::prov::Key128;
+    let budget = Budget::unlimited();
+    let mut w = Witnesses::empty(8, &budget);
+    let keys = [31, 7, 17].map(|id| FactKey(Key128::from_u128(id)));
+    let facts = keys.map(Atom::Fact);
+    let supports = vec![
+        Witness::new(vec![facts[2]]),
+        Witness::new(facts[..2].to_vec()),
+    ];
+    for j in 0..64 {
+        let i = w.add_node([j, 2, 3], None).unwrap();
+        let ws = supports.clone();
+        let held = Held::try_new_exact(&budget, witnesses_bytes(&ws)).unwrap();
+        w.set_charged(i, ws, held, false, false).unwrap();
+    }
+    let old = w.heap_bytes();
+    let totals = w.totals;
+    w.pack();
+    assert!(w.heap_bytes() < old);
+    let t = [0, 2, 3];
+    let expected = w.ann(&t).unwrap().report(8);
+    assert_eq!(expected.witnesses, supports);
+    let mut copy = w.try_clone_with_budget(&budget).unwrap();
+    assert!(Arc::ptr_eq(
+        w.proofs.as_ref().unwrap(),
+        copy.proofs.as_ref().unwrap()
+    ));
+    copy.expand(0).unwrap();
+    assert_eq!(copy.nodes[0].w, supports);
+    copy.remove_node(0).unwrap();
+    assert_eq!(copy.dependents(&keys[0]).len(), 63);
+    assert_eq!(w.dependents(&keys[0]).len(), 64);
+    assert_eq!(w.totals, totals);
+    assert_eq!(w.held.bytes(), w.heap_bytes());
+    assert_eq!(copy.held.bytes(), copy.heap_bytes());
+    for i in 1..64 {
+        copy.remove_node(i).unwrap();
+    }
+    copy.pack();
+    assert!(copy.proofs.is_none());
+    assert_eq!(copy.held.bytes(), copy.heap_bytes());
+    assert_eq!(w.dependents(&keys[0]).len(), 64);
+    drop((w, copy));
+    assert_eq!(budget.used(), 0);
 }
 
 #[cfg(test)]
