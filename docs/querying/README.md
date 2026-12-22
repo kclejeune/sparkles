@@ -8,11 +8,11 @@ Sparkles runs SPARQL 1.0–1.2 over compressed quad indexes ([capability matrix]
 
 This page covers conformance, SPARQL 1.0–1.2, aggregate errors, ARQ extensions, federation, streaming, spill, and explain. See [Incremental views and live queries](incremental-views.md) for Z-set views, SSE live queries, paths, ordered windows, grants, budgets, and provenance, and [Formats, CLI tools, and editor support](formats-and-tooling.md) for RDF 1.2 and result formats, the CLI, `fmt`, `lint`, `lsp`, and non-SPARQL frontends.
 
-![Querying pipeline through one planner to eager or streaming execution with disk spill](../images/querying-overview.svg)
+![Querying pipeline through one planner to collected or streaming execution with disk spill](../images/querying-overview.svg)
 
 ## Standards conformance
 
-Sparkles verifies W3C SPARQL, SHACL, ShEx, GeoSPARQL, and Jena suites in both eager and `execution=streaming` modes ([conformance tests](../DEVELOPMENT.md), [parser patches](../../vendor/spargebra/PATCHED.md)).
+Sparkles verifies W3C SPARQL, SHACL, ShEx, GeoSPARQL, and Jena suites in both collected and `execution=streaming` modes ([conformance tests](../DEVELOPMENT.md), [parser patches](../../vendor/spargebra/PATCHED.md)).
 
 - In SPARQL 1.0–1.2, 482 SPARQL 1.0, 328 Query, 157 Update, and 269 SPARQL 1.2 tests pass.
 - In Jena CDTs and ARQ, 655 composite datatype tests and all ARQ `PropertyFunctions` tests pass.
@@ -97,18 +97,16 @@ of distinct keys pays for the scan and the set fits the query budget.
 With a finite `LIMIT`, `ASK` or a produced-row budget, the merge waits for
 enough distinct keys to arrive.
 
-Automatic mode streams with a cursor unless initial bindings are present. When no explicit mode is set, whole-answer consumers such as the local CLI text table also default to eager execution. Write transactions run eagerly and reject explicit automatic or streaming requests ([policy.rs](../../crates/sparkles-core/src/sparql/policy.rs)).
+Automatic mode (`execution=auto`) streams with a cursor, including queries with initial bindings, when the plan's operators support streaming. When no explicit mode is set, whole-answer consumers such as the local CLI text table collect the full result. Write transactions collect eagerly and reject explicit automatic or streaming requests ([policy.rs](../../crates/sparkles-core/src/sparql/policy.rs)).
 
 ```mermaid
 flowchart TD
     start{"Inside a write transaction?"} -->|"yes"| tx{"Auto/stream?"}
     tx -->|"yes"| refuse["Reject"]
-    tx -->|"no"| eager["Eager"]
+    tx -->|"no"| eager["Collect"]
     start -->|"no"| mode{"Mode"}
-    mode -->|"Eager/collect"| eager
-    mode -->|"Auto"| bindings{"Initial bindings?"}
-    bindings -->|"yes"| eager
-    bindings -->|"no"| cursor["Streaming cursor"]
+    mode -->|"Whole-answer consumer"| eager
+    mode -->|"Auto"| cursor["Streaming cursor (incl. initial bindings)"]
     mode -->|"Streaming"| cursor
     eager --> results["Results"]
     cursor --> results

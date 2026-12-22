@@ -2095,3 +2095,16 @@ and non-empty branches, `BIND`, `SUM`, and `ORDER BY`, as well as tight memory b
 from 256 KiB to 16 MiB, pre-cancelled and expired-deadline admission, and cancellation
 before the first pull. `crates/sparkles/tests/nesting.rs` verifies depth-16 and depth-32
 streamed execution on a 2 MiB stack.
+
+### Automatic streaming with initial bindings and mode cleanup
+
+Pre-v1 simplification S2 (`a96510ba9`) enabled automatic streaming cursors to apply
+initial bindings directly instead of forcing eager execution, and S5 removed the
+legacy `execution=eager` HTTP parameter value and `--default-execution` server CLI flag
+in favor of automatic or streaming execution (`execution=auto|streaming`). Perf Recovery
+#1 (`271186f95`) settled spill frame credit before `ORDER BY` expression evaluation,
+covered vocabulary scratch and decoding under the live spill frame, derived direct probe
+bounds from fixed star and key prefixes, added single-ID group probes and per-chunk
+integer tag extrema, inlined dense vocabulary rank checks with single checked
+point-offset validation, and skipped consecutive duplicate disclosure links in pinned
+guard scans.

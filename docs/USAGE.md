@@ -7153,10 +7153,11 @@ longer needed.
 ### Library errors
 
 Every call of the Rust library that can fail returns `sparkles::Error`, and
-`Error::code()` gives a stable kebab-case name for each error. The server answers an
+`Error::code()` gives a stable kebab-case name alongside canonical
+`sparkles::error_class::ErrorCategory` classification. The server answers an
 `Error` with the HTTP status in the last column. The table lists the codes of the
-engine's own errors. The Python, JVM and Node.js bindings map these errors to their own
-error kinds, which can merge several codes into one kind, so a program that uses a
+engine's own errors. The Python, JVM and Node.js bindings map `ErrorCategory` to their own
+exception and error classes, so a program that uses a
 binding follows that binding's error documentation instead of this table.
 
 | Code | Meaning | HTTP status |
@@ -7325,7 +7326,9 @@ the synchronous API. If an old dataset requires migration, dump it with the
 writer release and load the dump into a new dataset. An unsupported dataset
 fails to open before any bulk write starts.
 
-The async handles include stored queries, mappings, projections and algorithms.
+`sparkles.aio` provides full `Dataset` handle parity across all 26 handles (including
+`graph`, `forms`, `agent_memory`, `evidence`, `ontology`, `jobs`, `gate`, `views`,
+`graphql`, stored queries, mappings, projections and algorithms).
 `await ds.algorithms.stats(request, at="snapshot:base")` reads a named snapshot.
 `await tx.algorithm_stats(request)` sees pending edits inside a transaction.
 The synchronous calls take the same arguments. A transaction fixes its own

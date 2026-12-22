@@ -2041,6 +2041,14 @@ Wave D7 (`b38dc82ea`: `329b2b1e3`, `ad519cf43`) closed items 224, 430, 507, 545,
   change ring captures deltas only while views, live queries or internal circuits
   subscribe. Quiet Intel or qualified write-screen verification remains open under item 226.
 
+### Wave F surfaces and bounded view memory
+
+Wave F1 and F5 delivered MCP, Python, Node.js, JVM and web UI view and live-query
+surfaces (`424`–`426`), and Wave F2 Part 2 (`513dc1c37`, item `401`) carried paused view
+definitions into in-memory clones. Pre-v1 simplification S3 and S5 bounded the default
+`views_memory` budget and renamed the server flag and setting from `--views-memory` /
+`viewsMemory` to `--views-memory-mb` / `viewsMemoryMb`.
+
 ### Scope changes
 
 **RSP-QL windows and complex event processing.** The non-goal in §1 excluded stream reasoning and windows over time, as in RSP-QL or C-SPARQL, so that a commit stayed the only unit of change. RSP-QL windows and complex event processing are now planned under [ROADMAP](../ROADMAP.md) item 467 in this spec's Roadmap follow-ups.

@@ -55,11 +55,13 @@ reads memory-mapped binary planner statistics (`stats.bin`), characteristic
 pairs, bounded key probes and single-pattern degree caps, counts matching
 tuples without storing every pair of rows, balances wide basic graph
 patterns and costs factorized joins. Collection and streaming share a pull
-executor. Query operators, grouping, sort-key
+executor, and automatic mode streams queries including those with initial
+bindings when operators support streaming. Query operators, grouping, sort-key
 decoding, spill files, MCP compact pages and language-binding result buffers
 charge allocations to the originating query credit, and large sorts and deep
 offsets [spill sorted runs](querying/README.md#disk-spill) within the query’s
-memory budget.
+memory budget. Outbound `SERVICE` and `LOAD` defaults cap responses at `32 MiB`
+and per-query transfer at `128 MiB`.
 
 ## Storage and history
 
@@ -179,8 +181,9 @@ lets browsers and RDF clients request different representations of a resource.
 
 Answers can carry source citations tied to specific commits. The
 [memory example](ai/README.md#agent-memory) records a fact with a citation and
-recalls it without a model, backed by C33 shape templates, composite agent tools
-and CLI, MCP, Python and TypeScript memory parity. [Evidence and reviews](ai/graphrag-and-ingestion.md#evidence-profile)
+recalls it without a model, backed by transport-free `AgentMemory` in the
+`sparkles` crate, C33 shape templates, composite agent tools and CLI, MCP,
+Python (`sparkles` and `sparkles.aio`) and TypeScript memory parity. [Evidence and reviews](ai/graphrag-and-ingestion.md#evidence-profile)
 manage commit-pinned claims, shared entity resolution over live protected records,
 deleted-origin foreign holds and scheduled hold reconciliation.
 [Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile)
@@ -254,8 +257,10 @@ depends on how many processes share the store.
 | Several processes need the same data | Let the server own the files. Connect over SPARQL HTTP or the typed [Rust](USAGE.md#rust-client), [Python](USAGE.md#python), [Java](USAGE.md#jvm-apache-jena) and [TypeScript](USAGE.md#javascript-and-typescript) HTTP clients. |
 
 Python, Node.js and JVM transactions compute graph statistics on their private
-snapshot. [Async Python](USAGE.md#async-datasets-and-cursors) also supports bulk
-loads, patches, mappings, clones and backups. The [package workflows](DEVELOPMENT.md#releases)
+snapshot and map engine errors through canonical `ErrorCategory` codes.
+[Async Python (`sparkles.aio`)](USAGE.md#async-datasets-and-cursors) exposes
+all 26 `Dataset` handles alongside bulk loads, patches, mappings, clones and
+backups. The [package workflows](DEVELOPMENT.md#releases)
 cover x64 and arm64 on Linux, macOS and Windows. Public registry verification is pending.
 
 The [CLI](USAGE.md#load-and-query-rdf) and [Rust client](USAGE.md#graph-store-uploads-and-the-admin-api)

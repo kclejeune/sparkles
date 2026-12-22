@@ -18,7 +18,7 @@ flowchart TD
 
 Sparkles serves MCP over stdio (`sparkles mcp`), Streamable HTTP (`serve --mcp` at `/$/mcp`, supporting revisions `2026-07-28`, `2025-11-25`, and `2025-06-18` with completions, subscriptions, and tasks), and a stdio bridge (`sparkles mcp --url`; see [USAGE.md](../USAGE.md#mcp-server-llm-agents)).
 
-- `--profile` and `--mcp-profile` default to `all`, with `explore`, `memory`, and `admin` subsets spanning schemas, bounded SPARQL, plans, paths, `search_semantic`, `ask`, validation, graph algorithms, GraphQL, OWL 2, stored queries, and catalog tools ([API.md](../API.md#tool-profiles)).
+- `sparkles mcp` uses `--profile` and `--tools` (while `sparkles serve` uses `--mcp-profile` and `--mcp-tools`), defaulting to `all`, with `explore`, `memory`, and `admin` subsets spanning schemas, bounded SPARQL, plans, paths, `search_semantic`, `ask`, validation, graph algorithms, GraphQL, OWL 2, stored queries, views, gates, and catalog tools ([API.md](../API.md#tool-profiles)).
 - Grounding tools (`check_query`, `similar_queries`, `link_entities`, and `recall`) run bounded verification with `SERVICE` disabled. HTTP runs as the authenticated caller, and OAuth 2.1 publishes RFC 9728 metadata while enforcing sign-in with `--mcp-require-auth` ([USAGE.md](../USAGE.md#connecting-with-oauth)).
 - Write tools require opt-in flags and write grants, reject `LOAD`, enforce guards, and support `dryRun`, `ifHead`, and RDF Patch. Setting `sparqlUpdates: "review"` in `memory.json` redirects MCP `sparql_update` calls targeting `main` to `proposals.{agent}.updates` rather than redirecting all writes.
 - Scratch-branch tools create, preview-merge, delete, and hand off branches to up to 16 reviewers via `PATCH /$/branches/{ds}/{name}`, expiring idle branches under `--mcp-scratch-branch-ttl` or `memory.scratchBranches.ttl` unless marked `keep: true`. The server also exposes schemas, prefixes, stored queries, inboxes, branches, change URIs (`graphs/`, `entities/`, `queries/`), and 8 built-in workflow prompts.
@@ -50,7 +50,7 @@ Ask shares the same common schema across questions and lists question matches se
 
 Ask abbreviates familiar namespaces such as DBpedia and Wikidata even when the source files contain no prefix declarations. Dataset bindings take precedence. Ask adds missing prefix declarations to the draft before checking it, so the returned query can run without the dataset's prefix map.
 
-Ask links entities using popularity, kind hints and sampled predicates. Four repair switches (`explore` default on, plus `shapeCheck`, `drafts`, and `typeHints`) control repair and multi-draft voting ([benchmarks](../benchmarks/natural-language/RESULTS.md#ask-repair-options)), escalating to stronger roles only on verified signals (`why_empty`, failed repairs, errors, or **Try harder**). `assistant.json` (`/$/assistant/{ds}`) governs egress, budgets, deadlines, and thread retention in `/$/asks/{ds}`. See how to [inspect cited rows](../visualization/ui-tour.md#ask-graphrag-and-agent-memory).
+Ask links entities using popularity, kind hints and sampled predicates. Four repair switches (`explore` default on, plus `shapeCheck`, `drafts`, and `typeHints`) control repair and multi-draft voting ([benchmarks](../benchmarks/natural-language/RESULTS.md#ask-repair-options)), escalating to stronger roles only on verified signals (`why_empty`, failed repairs, errors, or **Try harder**). `assistant.json` (read at `GET /$/assistant/{ds}` and configured through `/$/settings/{ds}/assistant`) governs egress, budgets, deadlines, and thread retention in `/$/asks/{ds}`. See how to [inspect cited rows](../visualization/ui-tour.md#ask-graphrag-and-agent-memory).
 
 When the caller can read named graphs, Ask includes a bounded inventory in the shared dataset context. It shows whether the default graph holds data and lists graph names, quad counts and a sample of classes and predicates for each graph. Ask includes graph labels and comments only when the provider may receive rows. Entity and exploration evidence identifies where the sampled relations occur. If a query returns no rows after searching only the default graph, the repair prompt points out the missing `GRAPH` pattern.
 
@@ -73,8 +73,7 @@ comparison with the previous successful message for the same model.
 
 ## Agent memory
 
-Python and Node run the memory tools on an open dataset without starting a
-server. The following operations share the [MCP arguments](../API.md#mcp-server)
+Rust (`sparkles::agent_memory::AgentMemory`), Python (`ds.agent_memory`, sync and `sparkles.aio`), and Node.js (`ds.agentMemory`) run the transport-free memory tools on an open dataset without starting a server or depending on `sparkles-mcp`. The following operations share the [MCP arguments](../API.md#mcp-server)
 with the dataset supplied by the handle. Embedded recall returns JSON. Use the
 main handle and pass `branch` in the request to select a scratch branch.
 

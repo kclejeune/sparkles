@@ -1503,6 +1503,20 @@ and `tests/test_stubs.py` cover omission, explicit clearing, string notes, inval
 overlong notes, broken-branch metadata clearing, transaction-owner refusals, runtime and
 stub signatures, and both memory and persistent datasets.
 
+### Wave F and pre-v1 simplification parity
+
+Wave F1 and F7 Part 2 added mapping cancellation and timeout propagation (`404`),
+kept-classification selectors (`1339`), views and live-query handles (`425`), durable
+job read, submit and cancel controls, gate controls, query-time reasoning settings, and
+shared transaction snapshot statistics (`8`, `d203963dd`). Pre-v1 simplification (S4–S6)
+moved `PyTransaction` onto the shared `TxnWorker` model, shared common binding helpers
+through `crates/sparkles-binding-support`, routed Python exception mapping through
+canonical `sparkles::error_class::ErrorCategory`, decoupled `sparkles-py` from
+`sparkles-mcp` by calling transport-free `sparkles::agent_memory::AgentMemory`, and
+completed full 26-handle `sparkles.aio` parity by adding the final nine async handles
+(`graph`, `forms`, `agent_memory`, `evidence`, `ontology`, `jobs`, `gate`, `views`, and
+`graphql`, `2506b0004`).
+
 ### Scope changes
 
 **Python client for a remote server.** The non-goal in §1 left a Python client for a remote server to existing SPARQL libraries. A client in the Python package with the same API as the embedded store is now planned under [ROADMAP](../ROADMAP.md) item 468 in this spec's Roadmap follow-ups.

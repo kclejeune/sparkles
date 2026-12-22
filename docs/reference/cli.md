@@ -54,7 +54,7 @@ tools, hide and ignore these options.
 
 | Flag | Default | Scope and behaviour |
 |---|---|---|
-| `--memory-profile default\|small` | `default` | Selects cache and query-memory defaults. Explicit cache flags override the profile. |
+| `--memory-profile default\|small` | `default` | Selects cache and query-memory defaults. Explicit cache flags override the profile, and automatic defaults scale against host and cgroup memory headroom. |
 | `--cache-mb N` | `1024` (`small`: `256`) | Process-wide block cache size in MiB. Scales down on constrained hosts. |
 | `--result-cache-mb N` | `256` (`small`: `64`) | Process-wide query result cache in MiB. `0` disables caching. |
 | `--derived-table-cache-mb N` | `256` (`small`: `64`) | Process-wide retained table budget for demand reasoning in MiB. |
@@ -111,7 +111,7 @@ mappings.
 | `update` | Execute a SPARQL Update script or inline statement. | `--loc PATH` or `--server URL --dataset NAME`, `--file PATH`, `--dry-run`, `--message TEXT`. | Local write lock on `--loc`; HTTP update on `--server`. |
 | `patch` | Apply RDF Patch files, one commit per file. | `--loc PATH` or `--server URL --dataset NAME`. | Local write lock on `--loc`; HTTP patch on `--server`. |
 | `dump` | Export a database or named graph in any supported RDF syntax. | `--loc PATH` or `--server URL --dataset NAME`, `--format nq` (default), `--compress`, `--at REV`. | Local lock on `--loc`; remote HTTP on `--server`. |
-| `queries` | Manage and execute stored parameterized SPARQL queries (`list`, `get`, `versions`, `put`, `delete`, `run`). | `--loc PATH`. | `list`, `get`, and `versions` read without acquiring the database writer lock; `put`, `delete`, and `run` acquire the local lock. |
+| `queries` | Manage and execute stored parameterized SPARQL queries (`list`, `get`, `versions`, `put`, `delete`, `run`). | `--loc PATH` or `--server URL --dataset NAME`. | `list`, `get`, and `versions` read locally without acquiring the writer lock; `put`, `delete`, and `run` acquire the local lock, or run over HTTP with `--server`. |
 | `views` | Create, list, inspect, or remove incremental materialized views. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
 | `graphql` | Execute GraphQL queries or manage the dataset's GraphQL mapping schema (`run`, `schema`). | `--loc PATH`. | `schema get` and `schema versions` inspect metadata directly without acquiring the database writer lock; other subcommands acquire the local lock. |
 | `describe-settings` | Show or change DESCRIBE expansion mode (`cbd`, `scbd`, `outgoing`) and limits. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |

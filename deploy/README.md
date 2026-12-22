@@ -57,7 +57,7 @@ zero values. A build without reasoning rejects `reasonThreads` and
   `maxPrefixes` and `patternMemoryMb`.
 - Background work uses `maxTasks`, `maxClones`, `backupMaxTasks`, `openThreads`,
   `idleUnload` and `metricsMaxDatasets`. Views use `maxLiveQueries`,
-  `maxLiveQueriesPerPrincipal`, `viewThreads`, `viewPassTimeout` and `viewsMemory`.
+  `maxLiveQueriesPerPrincipal`, `viewThreads`, `viewPassTimeout` and `viewsMemoryMb`.
 - Reasoning and schema reads use `classifyMemoryMb`, `maxOntologyTriples`,
   `reasonMaxDerived`, `reasonMaxInferred`, `reasonCacheTriples`, `reasonThreads`
   and `schemaMaxEntries`. Formatting uses `formatMaxMb`, `formatMemoryMb` and

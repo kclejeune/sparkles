@@ -15,7 +15,7 @@ Embedded applications and HTTP clients execute through the same Rust query engin
 | Core engine and I/O | `sparkles-core`, `sparkles-io`, `sparkles-budget`, `sparkles-alloc` | 64-bit term IDs, sorted vocabularies, seven compressed permutations, MVCC deltas, WAL, access views, query execution, RDF/SPARQL codecs, budgets, allocator. |
 | Domain and search | `sparkles-geometry`, `sparkles-text`, `sparkles-graph`, `sparkles-incremental`, `sparkles-schema`, `sparkles-mapping`, `sparkles-evidence` | GeoSPARQL R-trees, BM25F text, CSR graph algorithms, incremental views, schema discovery, R2RML/RML/CSVW mappings, evidence records. |
 | Reasoning and tools | `sparkles-reasoner`, `sparkles-owl`, `sparkles-ontology`, `sparkles-shacl`, `sparkles-shaclc`, `sparkles-shex`, `sparkles-graphql`, `sparkles-backup`, `sparkles-fmt`, `sparkles-fmt-wasm`, `sparkles-embed`, `sparkles-modelstore`, `sparkles-office`, `sparkles-memory-import` | Forward/demand reasoning, OWL 2 EL/DL classification, SHACL/ShEx, GraphQL, encrypted backups, formatting/linting, local embeddings, Office conversion, memory import. |
-| Facade and bindings | `sparkles`, `sparkles-client`, `sparkles-py`, `sparkles-ffi`, `sparkles-node` | `Dataset` and `Catalog` handles, persisted settings, write guards, admin handles, HTTP clients, Python/JVM/Node.js bindings. |
+| Facade and bindings | `sparkles`, `sparkles-binding-support`, `sparkles-client`, `sparkles-py`, `sparkles-ffi`, `sparkles-node` | `Dataset` and `Catalog` handles, persisted settings, write guards, admin handles, shared binding helpers, HTTP clients, Python/JVM/Node.js bindings. |
 | Server stack and UI | `sparkles-runtime`, `sparkles-http`, `sparkles-mcp`, `sparkles-assist`, `sparkles-openapi`, `sparkles-lsp`, `sparkles-server`, `ui/` | Dataset runtime, auth, replication, Axum/Fuseki routes, MCP, Ask/GraphRAG/ingest, OpenAPI, CLI/LSP, binary assembly, SvelteKit UI. |
 
 ## Compatibility, execution and reuse
@@ -248,7 +248,7 @@ HTTP endpoints, MCP tools, Ask, and ingestion share engine-enforced access views
 
 Authentication establishes a principal; authorization derives dataset, branch, endpoint, graph, and triple views. All reads, update `WHERE` clauses, schema reports, search candidates, and diffs execute against that view. Triple protections mask hidden quads as removals and isolate caches. Writes check both pre-state and post-state (including no-ops).
 
-Enforcing visibility below HTTP prevents GraphQL, MCP, and optimized scans from bypassing grants. Whole-dataset operations, including full validation and data-dependent protected feeds, reject restricted callers. The inferred graph carries separate protection because materialized inferences can disclose hidden asserted facts when inference visibility is granted or `hide_inferences` is disabled. Visibility hides triples rather than IRIs referenced inside visible triples.
+Enforcing visibility below HTTP prevents GraphQL, MCP, and optimized scans from bypassing grants. Whole-dataset operations, including full validation and data-dependent protected feeds, reject restricted callers. The inferred graph carries separate protection because materialized inferences can disclose hidden asserted facts when inference visibility is granted or `inferences = "show"` is configured. Visibility hides triples rather than IRIs referenced inside visible triples.
 
 ### Agent memory, MCP and model workflows
 
@@ -273,11 +273,11 @@ Each dataset uses local files and a single writer. Key deployment boundaries:
 | Area | Boundary |
 |---|---|
 | Distribution | [RDF Patch](storage/versioning.md#rdf-patch) applies atomically; [async replicas](operations/README.md#replication) follow `main` only, support `minCommit`, and need manual promotion. |
-| Recovery | No branch-family replication, continuous archiving, quorum, or auto-failover; backups cover single datasets. |
+| Recovery | No branch-family replication, continuous archiving, quorum, or auto-failover; backups cover single datasets, multi-dataset runs, and whole-server state. |
 | History | Needs retained generations; historical full-text needs text pins; pins do not auto-rebase. |
-| Encryption | [Backups](specs/F11-encryption-at-rest.md), spills (`--spill encrypted`), and secrets (`--secrets-key`) encrypt separately; live files need host encryption; no CDC or KMS. |
-| Execution | Automatic reads use cursors; initial bindings, write txns, and collected results default to eager. |
+| Encryption | [Backups](specs/F11-encryption-at-rest.md), spills (`--spill encrypted`), and secrets (`--secrets-key`) encrypt separately; live files need host encryption; opt-in FastCDC, no KMS. |
+| Execution | Automatic reads use streaming cursors (including queries with initial bindings); write txns and collected results default to eager. |
 | Query languages | Read-only GraphQL caps nested cost; no [Cypher frontend](specs/F01-cypher.md). |
-| Reasoning / shapes | No Jena `OntModel`; see [classification coverage](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks) and [SHACL/ShEx limits](CAPABILITIES.md#compatibility-boundaries). |
+| Reasoning / shapes | JVM binding exposes `SparklesOnt.model` (`OntModel`) while the native server has no Java `OntModel`; see [classification coverage](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks) and [SHACL/ShEx limits](CAPABILITIES.md#compatibility-boundaries). |
 | Agents / models | [Ask](specs/C18-natural-language-questions-and-ingest/README.md) validates against caller schema; [accuracy and latency](benchmarks/natural-language/RESULTS.md) vary by model. |
 | Packaging / scale | Build [bindings](integrations/README.md) from source; no database WASM build; [DBpedia](benchmarks/dbpedia/RESULTS.md) measured 1.24B triples on one host. |

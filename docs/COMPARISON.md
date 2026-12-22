@@ -88,7 +88,7 @@ the difference. Compare the terms an application needs as well as the row counts
 |---|---|
 | Serve a large read workload | Check cold reads and [memory](benchmarks/memory/RESULTS.md#server-memory-and-index-size). QLever used less peak resident memory under 16 readers on both synthetic datasets. |
 | Accept updates | The reference QLever run kept updates in memory. Sparkles synchronizes persistent writes and compacts the [delta](specs/C13-automatic-compaction.md) online. |
-| Run a large join | [Automatic execution](querying/README.md#planning-and-execution) usually streams. Initial bindings select eager execution in automatic mode. Write transactions refuse explicit streaming and automatic requests. |
+| Run a large join | [Automatic execution](querying/README.md#planning-and-execution) streams queries, including those with initial bindings, when operators support streaming. Write transactions refuse explicit streaming and automatic requests. |
 | Count predicates | [Predicate patterns](specs/X11-index-compression-and-predicate-patterns.md#outcome) support `ql:has-predicate` and distinct subjects. Triple counts need ordinary scans. |
 | Port text and spatial queries | Translate `ql:contains-word` to [text search](search/README.md). Check predicate selection and highlighting. Spatial queries support `SERVICE spatialSearch:`. |
 | Return the edges of a path | [Path search](search/README.md#path-search) accepts predicates or nested patterns and supports shortest, weighted and length-bounded paths. Check the path and direction requested. |

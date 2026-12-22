@@ -45,11 +45,15 @@ bisect and the closed directed-closure check archived in the
 
 ## Delivery priorities
 
-With the Wave D core batches and all twelve Wave E implementation workstreams
-landed, remaining Wave D implementation items and quiet Intel timing
-confirmations across Waves D and E complete before Wave F begins. When an
-earlier check already proves a requirement, carry that evidence forward and
-test only the gaps.
+Wave D core batches, all twelve Wave E implementation workstreams, Wave F
+implementation workstreams (`F1` through `F7` source/workflow work, `F8`
+functional replay and `F9` screenshot capture), pre-v1 simplification cleanups
+and the first query performance recovery have landed. Remaining v1 exit work
+covers quiet Intel timing confirmations across Waves D, E and `F4`/`F8`,
+hosted package and server publication (`58`, `59`), post-publication API checks
+(`60`), installed-artifact recovery and full Demo 2.4 (`452`), and narrow `F1`
+and `F2` follow-ups. When an earlier check already proves a requirement, carry
+that evidence forward and test only the gaps.
 
 ### Wave D. Core database and standards completeness
 
@@ -97,16 +101,17 @@ query screens including large predicates and short WatDiv `F`/`C` queries).
 
 ### Wave F. Bindings parity, web UI and operational completion
 
-Verify the packages and server images that deployments install across the six
-remaining workstreams. Close language-binding and MCP parity,
-large Graphalytics runs, strict SERVICE streaming, Fuseki assembly, history and
-mapping gaps, RDFS reads, import policy and v1 API compatibility checks. Publish candidate
-packages and images, restore multiple datasets with branches, pinned evidence,
-paused jobs, search indexes and changed permissions alongside Demos 2.1 and 2.4
-and embedded startup checks, then finalize the release documentation.
-The [Workbench](visualization/ontology-workbench.md#ontology-review) covers
-single-branch ontology review. Outstanding checks include an installed DL
-adapter, entity index startup cost and first-preview latency on large ontologies.
+Wave F implementation across bindings, MCP, server endpoints, Workbench and Web
+UI controls, container headroom, v1 API compatibility, release workflows,
+functional recovery replay and pinned UI screenshots has landed. Remaining v1
+exit work publishes candidate packages and server images on hosted runners
+(`58`, `59`), reruns multi-dataset recovery and Demos 2.1 and 2.4 against
+installed releases (`F8`), runs quiet Intel startup and ontology preview checks
+(`657`, `707`, `736`, Cell 12) and refreshes published benchmark tables after
+final Forge runs finish. The
+[Workbench](visualization/ontology-workbench.md#ontology-review) covers
+single-branch ontology review alongside ranked entity search, branch write
+grants and paged thesaurus trees.
 [Wave F workstreams and release checks](ROADMAP-DETAILS.md#wave-f-bindings-parity-web-ui-and-operational-completion)
 
 ### Wave G. Evidence-gated breadth and distributed operation

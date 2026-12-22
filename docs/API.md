@@ -8888,16 +8888,16 @@ where `carried` means the graph was carried over from the previous generation.
 `files` is `{ bytes, opened }`, where `opened` means the build was read from its file.
 The configuration lives in `vector.json` in the database directory.
 
-The CLI is `sparkles vector`:
+The CLI is `sparkles index vector`:
 
 ```sh
-sparkles vector create  --loc DB --name NAME --predicate IRI --dim D [--metric cosine|dot|euclidean]
-                        [--model LABEL] [--m 16] [--ef-construction 128] [--ef-search 128]
-                        [--exact-threshold 10000] [--no-hnsw]
-sparkles vector drop    --loc DB --name NAME
-sparkles vector rebuild --loc DB --name NAME
-sparkles vector list    --loc DB
-sparkles vector status  --loc DB [--name NAME]
+sparkles index vector create  --loc DB --name NAME --predicate IRI --dim D [--metric cosine|dot|euclidean]
+                              [--model LABEL] [--m 16] [--ef-construction 128] [--ef-search 128]
+                              [--exact-threshold 10000] [--no-hnsw]
+sparkles index vector drop    --loc DB --name NAME
+sparkles index vector rebuild --loc DB --name NAME
+sparkles index vector list    --loc DB
+sparkles index vector status  --loc DB [--name NAME]
 ```
 
 Each command takes `--server URL --dataset NAME` instead of `--loc`. `create` and
@@ -9163,17 +9163,17 @@ an unknown secret name, a URL with credentials, or a URL the outbound policy ref
 The CLI:
 
 ```sh
-sparkles vector create  --loc DB --name NAME --predicate IRI --dim D --embed-url URL --embed-model MODEL
-                        (--embed-from IRI … | --embed-query SPARQL) [--embed-lang RANGE …] [--embed-class IRI …]
-                        [--embed-api-key-env VAR | --embed-api-key-file PATH | --embed-secret NAME]
-                        [--embed-config FILE|JSON]
-sparkles vector embed   --loc DB [--name NAME] [--embed-timeout 3600] [--embedding-secret NAME=env:VAR]
-sparkles vector reembed --loc DB --name NAME     # or --server URL --dataset NAME
+sparkles index vector create  --loc DB --name NAME --predicate IRI --dim D --embed-url URL --embed-model MODEL
+                              (--embed-from IRI … | --embed-query SPARQL) [--embed-lang RANGE …] [--embed-class IRI …]
+                              [--embed-api-key-env VAR | --embed-api-key-file PATH | --embed-secret NAME]
+                              [--embed-config FILE|JSON]
+sparkles index vector embed   --loc DB [--name NAME] [--embed-timeout 3600] [--embedding-secret NAME=env:VAR]
+sparkles index vector reembed --loc DB --name NAME     # or --server URL --dataset NAME
 sparkles serve --embedding-secret openai=env:OPENAI_API_KEY [--no-embedding]
 ```
 
 `--embed-config` reads the whole `embedding` object, and the other `--embed-*` flags
-override its fields. `vector embed` and a local `vector reembed` run the worker until
+override its fields. `index vector embed` and a local `index vector reembed` run the worker until
 nothing is left and use the local outbound policy, which allows private addresses unless
 `--outbound-block-private`. They exit with an error when the provider keeps failing.
 
@@ -13364,8 +13364,7 @@ lifts = ["patients"]
 | `graphs` | The graphs it applies in, written as in grants. Absent: every graph. |
 | `pattern` | A SPARQL group graph pattern that lets a matched triple through (see below). |
 | `prefixes` | Prefixes for the pattern. |
-| `inferences` | How the protection treats `urn:x-sparkles:inferred`: `"hide"` hides materialized inferences, `"show"` leaves them readable, and `"supported"` exposes only derived triples with a complete proof from visible asserted premises (failing closed when proofs are absent or truncated, or when a SWRL rule triple is hidden). Takes precedence over `hide_inferences`. |
-| `hide_inferences` | Legacy boolean controlling whether callers it hides triples from lose the inferred graph when `inferences` is omitted. Default `true`. |
+| `inferences` | How the protection treats `urn:x-sparkles:inferred`: `"hide"` (default) hides materialized inferences, `"show"` leaves them readable, and `"supported"` exposes only derived triples with a complete proof from visible asserted premises (failing closed when proofs are absent or truncated, or when a SWRL rule triple is hidden). |
 
 A protection covers a triple when all of its fields match. A grant lifts the protections
 listed in its `lifts`, in the graphs it covers, through the endpoints it applies to, at
@@ -13419,13 +13418,12 @@ hidden counts as removed. The change feed `/{ds}/changes` filters each change wh
 protections match by predicate and graph only. With a protection by class or pattern it
 answers `403`, since it would need the caller's view of every commit.
 
-While a protection with `inferences = "hide"` (or the default `hide_inferences = true`
-when `inferences` is omitted) is in force, the caller does not read the inferred graph
+While a protection with `inferences = "hide"` (the default) is in force, the caller does not read the inferred graph
 `urn:x-sparkles:inferred`, whose materialized inferences can restate hidden triples.
 With `inferences = "supported"`, materialized inferences remain visible only when a
 complete derivation or retained witness rests on asserted triples visible to the caller,
 failing closed when proofs are missing or truncated or when any SWRL rule triple is
-hidden. With `inferences = "show"` (or `hide_inferences = false`), materialized
+hidden. With `inferences = "show"`, materialized
 inferences remain readable.
 
 #### Writes of a protected caller
@@ -13887,7 +13885,7 @@ sparkles mcp --url URL [--token TOKEN] [--insecure-http]
 | `--query-memory-mb N` | host-scaled (capped at `2048`) | Memory budget of every call's queries. `0` means unlimited. |
 | `--max-rows N` | `200000000` | Rows of any intermediate result. |
 | `--max-rows-produced N` | `0` | Rows that all the operators of a call's query produce together. `0` means unlimited. |
-| `--result-max-rows N` / `--max-bytes N` | `1000` / `1048576` | Largest `maxRows` / `maxBytes` of `sparql_query` (also accepted as `--mcp-max-rows` / `--mcp-max-bytes`). `--max-bytes` also bounds structured content for templates, composite tools and `link_entities` with evidence. |
+| `--result-max-rows N` / `--max-bytes N` | `1000` / `1048576` | Largest `maxRows` / `maxBytes` of `sparql_query` (on `sparkles serve`, use `--mcp-max-rows` / `--mcp-max-bytes`). `--max-bytes` also bounds structured content for templates, composite tools and `link_entities` with evidence. |
 | `--max-concurrent N` | `4` | Tool calls running at once. Further calls wait, and their timeout runs while they wait. |
 | `--allow-update` | off | Opens the databases for writing and enables the [MCP write tools](#the-write-tool). |
 | `--dataset NAME` | all | Restricts exposed datasets (repeatable, glob patterns accepted). |

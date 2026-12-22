@@ -2143,3 +2143,11 @@ result-reuse metadata once and removed redundant shared column allocations (item
 interval, and pending wire decodes plus the HTTP streaming prefix reserve exact switch
 headroom for skewed SP²Bench `q4` streaming under independent query and result limits
 (item 91). Matched Intel RSS, allocator and full 10M `q4` measurements remain open.
+
+### Host-headroom memory scaling and spill frame settlement
+
+Wave F6 (`1735`) added cgroup v1 and v2 working-set headroom awareness to server memory
+sizing, and pre-v1 simplification S5 (`98d48d9f7`) scaled default cache and pool limits
+against host memory headroom while keeping explicit operator flags authoritative. Perf
+Recovery #1 (`271186f95`) settled spill frame credit before `ORDER BY` expression
+evaluation and kept vocabulary scratch and term decoding under the live spill frame.

@@ -35,7 +35,7 @@ Each operation includes `operationId`, `tags`, `x-sparkles-permission`, and
 
 Dataset endpoints accept standard SPARQL Query, SPARQL Update, Graph Store, and RDF Patch
 requests. Queries accept `at=` for point-in-time reads, `timeout=` up to `--max-timeout`,
-`execution=auto|eager|streaming`, and per-request budget caps (`memory-mb`, `spill-mb`, `max-rows`,
+`execution=auto|streaming`, and per-request budget caps (`memory-mb`, `spill-mb`, `max-rows`,
 `max-rows-produced`, `max-result-mb`). Conditional writes honor `If-Match` and
 `If-None-Match` against dataset entity tags.
 
@@ -167,7 +167,7 @@ workflows.
 | `/.well-known/oauth-protected-resource` | `GET` | `public` | OAuth protected-resource metadata for MCP clients. |
 | `/{ds}/ask`, `/{ds}/sparql/explain` | `POST` | `read` | Run natural-language question answering or explain a SPARQL query with the configured model. |
 | `/$/asks/{ds}`, `/$/asks/{ds}/{id}/feedback` | `GET`, `POST`, `DELETE` | `read` | List, clear, or submit feedback on recorded Ask sessions. |
-| `/{ds}/recall`, `/{ds}/memory/brief`, `/$/memory/{ds}` | `GET`, `PUT`, `POST` | `read` / `admin` | Recall grounded agent memory, generate session briefs, and manage memory settings and review inbox. |
+| `/{ds}/recall`, `/{ds}/memory/brief`, `/$/memory/{ds}`, `/$/memory/{ds}/inbox` | `GET`, `POST` | `read` | Recall grounded agent memory (`POST`), generate session briefs (`POST`), read memory status (`GET /$/memory/{ds}`; configure through `/$/settings/{ds}/memory`), and inspect the review inbox (`GET /$/memory/{ds}/inbox`). |
 
 See [Authentication and access control](../API.md#authentication-and-access-control),
 [MCP server](../API.md#mcp-server), and [Natural-language questions](../API.md#natural-language-questions).

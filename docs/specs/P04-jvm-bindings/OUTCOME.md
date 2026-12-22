@@ -572,3 +572,11 @@ and persistent datasets. Nested upstream fork ancestors, cycle rejection and unr
 cleanup dependencies were closed across Rust, Python, Node.js and raw FFI under
 [F09](../F09-branches-and-merges.md#remaining-binding-transaction-dependencies) and
 roadmap item 754 (`bc2f6e0a9`).
+
+### Wave F and pre-v1 simplification parity
+
+Wave F1 and F7 Part 2 added views and live-query handles (`425`), durable job read,
+submit and cancel controls, gate controls, stored updates, query-time reasoning settings
+and shared transaction snapshot statistics (`8`, `d203963dd`). Pre-v1 simplification S4
+unified JVM error mapping on canonical `sparkles::error_class::ErrorCategory` and shared
+binding conversion helpers through `crates/sparkles-binding-support`.

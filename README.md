@@ -10,7 +10,7 @@ in one cohesive toolset.
 > [!WARNING]
 > **Sparkles is experimental.** There are no releases or published binding packages,
 > and the disk format, CLI, HTTP API, and library APIs can change without a migration path.
-> Use only data you can regenerate. Much of the code, tests, and documentation was written
+> Use only regenerable data. Much of the code, tests, and documentation was written
 > with AI models under the maintainer's direction and review; W3C conformance suites and
 > differential tests guard behavior, but expect bugs.
 
@@ -29,7 +29,7 @@ Choose a short exercise to try one part of Sparkles, or follow the [museum tutor
 ## Design principles
 
 Sparkles is built to feel cohesive end to end, pairing semantic web standards with
-modern database engineering. To this end, we follow four core design principles:
+modern database engineering. Four core design principles guide the engine and tooling:
 
 * **Shared core across CLI, server, and bindings.** Semantic web stacks often split
   across separate stores, external reasoners, and divergent client libraries, causing
@@ -64,9 +64,9 @@ modern database engineering. To this end, we follow four core design principles:
 * **AI and GraphRAG.** [MCP tools](docs/ai/README.md#ai-and-agents) honor dataset
   grants, record cited provenance in agent memory, and summarize connected subgraphs
   through community reports.
-* **Embedded and client bindings.** Runs in-process from Rust, Python (`rdflib`),
-  Node.js (`RDF/JS` and Comunica), and the JVM (`DatasetGraph` with ARQ fallback), or
-  over standard SPARQL and Graph Store endpoints ([integrations](docs/integrations/README.md#libraries-and-bindings)).
+* **Embedded and client bindings.** Runs in-process from Rust, Python (sync, `sparkles.aio`,
+  and `rdflib`), Node.js (`RDF/JS` and Comunica), and the JVM (`DatasetGraph` with ARQ
+  fallback), or over standard SPARQL and Graph Store endpoints ([integrations](docs/integrations/README.md#libraries-and-bindings)).
 
 ## Architecture
 

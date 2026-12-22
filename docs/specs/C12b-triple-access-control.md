@@ -686,6 +686,12 @@ protection-pattern planning, retained nested providers, cached results and exact
 inherited origins, and guarded `Dataset` queries, exact evidence references and
 SHACL form readers share its budget.
 
+### Removal of legacy `hide_inferences` alias
+
+Pre-v1 simplification S5 removed the legacy boolean `hide_inferences` field from
+triple-access settings, leaving the three-way `inferences` setting (`"hide"`, `"show"`
+or `"supported"`, default `"hide"`) as the single contract.
+
 ### Roadmap follow-ups
 
 #### Security and audit workstream

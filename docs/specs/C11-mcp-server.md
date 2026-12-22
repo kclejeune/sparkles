@@ -1864,6 +1864,14 @@ gets the protocol's error for an unsupported method.
 [its section of the Outcome](#oauth-for-the-mcp-endpoint-item-67-2026-10-24) records
 how. The same section covers admin scope challenges for branch tools.
 
+**CLI alignment and binding decoupling (pre-v1 simplification S5–S6).** `sparkles mcp`
+removed duplicate `--mcp-*` flag aliases (`--mcp-profile`, `--mcp-tools`,
+`--mcp-max-rows`, `--mcp-max-bytes`) in favor of `--profile`, `--tools`,
+`--result-max-rows` and `--max-bytes`, while `sparkles serve` retains the `--mcp-*`
+prefix. Wave F1 added MCP view and gate tools (`424`, `1376`), and S6 decoupled
+`sparkles-py` and `sparkles-node` from `sparkles-mcp` by moving transport-free
+`AgentMemory` into `sparkles`.
+
 #### Agent platform workstream
 
 These phases belong to [ROADMAP](../ROADMAP.md) item 462, the agent platform workstream, whose primary spec is [C33](C33-agent-platform-controls/README.md). Each phase gets its own numbered item when it is ready to start.
