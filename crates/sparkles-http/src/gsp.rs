@@ -105,6 +105,7 @@ async fn graph_body(
     what: Export,
     fmt: OutFormat,
     view: Option<Arc<sparkles::access::GraphAccess>>,
+    prepared: Option<sparkles::access::PreparedView>,
     opts: sparkles::sparql::QueryOptions,
 ) -> ApiResult<(axum::body::Body, Option<(u64, u64)>, Option<StreamAbort>)> {
     let quads = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -113,6 +114,7 @@ async fn graph_body(
     let snap = snap.without_cache_fill();
     let prefixes = sparkles_runtime::settings::prefixes::bound(&st, &ds);
     let write = move |w: &mut LimitedWriter<stream::SwitchWriter>| -> sparkles::Result<()> {
+        let _prepared = prepared;
         let mut s = GraphOut::new(fmt, prefixes, w);
         if opts.rdfs.is_some() {
             // The graph cursor runs the same per-graph rewrite as a SPARQL
@@ -351,27 +353,33 @@ pub(super) async fn gsp_on(
             }
             let policy = export::requested_policy(st.license_policy, &headers);
             let (cancel, _cancel_guard) = cancel_on_drop();
-            let (snap, what, resolved, view, warning, opts) = blocking({
+            let (snap, what, resolved, view, prepared, warning, opts) = blocking({
                 let st = st.clone();
                 let ds = ds.clone();
                 let read_view = view.clone();
+                let mut opts = opts;
+                opts.cancel = Some(cancel.clone());
                 move || {
                     let at = match datetime {
                         Some(ms) => Some(history::negotiate_datetime(&ds, ms)?),
                         None => at,
                     };
                     let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &opts)?;
-                    // guarded graphs are decided against the snapshot read (C22 §6.3)
-                    let read_view = read_view.map(|v| v.bound(&snap));
-                    if hidden(&read_view, &target) {
+                    // guarded graphs and triple protections are prepared under request controls (D3-409)
+                    let prep = sparkles::access::Preparation::for_request(&opts)?;
+                    let prepared = read_view
+                        .as_ref()
+                        .map(|v| v.masked_controlled_read_only(&snap, &prep))
+                        .transpose()?;
+                    let view = prepared.as_ref().map(|p| p.access_arc());
+                    if hidden(&view, &target) {
                         return Err(missing(&target));
                     }
-                    let view = read_view.clone();
                     // protections of triples: the graph as the caller sees it, and a
                     // graph whose every quad is hidden answers like a missing one
                     let original = snap.clone();
-                    let snap = match &read_view {
-                        Some(v) => v.masked(&snap)?,
+                    let snap = match &prepared {
+                        Some(p) => p.snapshot_arc(),
                         None => snap,
                     };
                     let what = match &target {
@@ -444,8 +452,12 @@ pub(super) async fn gsp_on(
                     let warning = export::http(policy, blocked, "graph-store")?;
                     drop(includes);
                     // The cursor binds and masks the same original snapshot.
-                    let snap = if opts.rdfs.is_some() { original } else { snap };
-                    Ok((snap, what, resolved, view, warning, opts))
+                    let (snap, prepared) = if opts.rdfs.is_some() {
+                        (original, None)
+                    } else {
+                        (snap, prepared)
+                    };
+                    Ok((snap, what, resolved, view, prepared, warning, opts))
                 }
             })
             .await?;
@@ -473,9 +485,17 @@ pub(super) async fn gsp_on(
                 conditional::ReadOutcome::NotModified => conditional::not_modified(&tag),
                 conditional::ReadOutcome::Send if head => ct.into_response(),
                 conditional::ReadOutcome::Send => {
-                    let (body, whole, abort) =
-                        graph_body(st.clone(), ds.clone(), snap, what, fmt, view.clone(), opts)
-                            .await?;
+                    let (body, whole, abort) = graph_body(
+                        st.clone(),
+                        ds.clone(),
+                        snap,
+                        what,
+                        fmt,
+                        view.clone(),
+                        prepared,
+                        opts,
+                    )
+                    .await?;
                     if let Some((bytes, quads)) = whole {
                         report.response_bytes = Some(bytes);
                         report.rows = Some(quads);
@@ -1047,7 +1067,7 @@ pub(super) async fn upload(
         // extension, as the W3C syntaxes are
         // CSV and TSV files, and the files a mapping reads, are converted
         let lookup = match lookup_view {
-            Some(view) => Some(tabular_lookup(&ds, view)?),
+            Some(view) => Some(tabular_lookup(&st, &ds, view, &wopts, grant.as_ref())?),
             None => None,
         };
         let cx = tabular::Ctx {
@@ -1127,19 +1147,38 @@ pub(crate) fn lookup_param(params: &Params) -> ApiResult<bool> {
 /// The snapshot a template's lookups read: the head when the conversion starts, under
 /// the caller's view when its grants cover some graphs only.
 pub(crate) fn tabular_lookup(
+    st: &AppState,
     ds: &Dataset,
     view: Option<Arc<sparkles::access::GraphAccess>>,
+    wopts: &sparkles::guard::WriteOptions,
+    grant: Option<&Arc<sparkles::sparql::pool::PoolGrant>>,
 ) -> ApiResult<sparkles::tabular::template::Lookup> {
     let snap = ds.store.snapshot();
     let commit = snap.commit;
     let (snapshot, graphs) = match view {
         Some(v) => {
-            let bound = v.bound(&snap);
-            let masked = bound.masked(&snap)?;
-            // the masked snapshot hides protected triples, and the grants keep the
-            // template out of the graphs the caller may not read
-            let graphs = (!bound.reads_all()).then_some(bound);
-            (masked, graphs)
+            let mut control = match &wopts.cancel {
+                Some(flag) => sparkles::task::Control::with_cancel(flag.clone()),
+                None => sparkles::task::Control::none(),
+            };
+            control.deadline = wopts.deadline;
+            let limit = st.limits.query_memory_bytes.unwrap_or(u64::MAX);
+            let prep = match grant {
+                Some(g) => sparkles::access::Preparation::with_grant(control, limit, g.clone())?,
+                None => sparkles::access::Preparation::new(control, limit)?,
+            };
+            let prepared = v.masked_controlled_read_only(&snap, &prep)?;
+            // When reads cover every graph, the masked snapshot alone enforces triple
+            // protections. When both triple masks and graph grants apply, keep the
+            // unmasked snapshot alongside the bound access so per-batch query execution
+            // validates the binding against the same base and masks under its controls.
+            if prepared.reads_all() {
+                (prepared.snapshot_arc(), None)
+            } else if prepared.has_mask() {
+                (snap, Some(prepared.access_arc()))
+            } else {
+                (prepared.snapshot_arc(), Some(prepared.access_arc()))
+            }
         }
         None => (snap, None),
     };

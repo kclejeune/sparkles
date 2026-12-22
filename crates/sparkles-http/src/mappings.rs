@@ -493,7 +493,13 @@ pub(super) async fn run(
         }
         wopts.check()?;
         let lookup = match lookup {
-            true => Some(super::tabular_lookup(&ds, lookup_grants)?),
+            true => Some(super::tabular_lookup(
+                &st,
+                &ds,
+                lookup_grants,
+                &wopts,
+                grant.as_ref(),
+            )?),
             false => None,
         };
         let cx = Ctx {

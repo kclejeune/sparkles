@@ -96,8 +96,14 @@ fn dataset_info_for(st: &AppState, d: &Dataset, p: &Principal) -> J {
         redact_dataset_info(&mut info);
         // the quads the caller can read, its guarded graphs decided at the snapshot
         let snap = d.store.snapshot();
-        let v = v.bound(&snap);
-        if let Ok(n) = v.masked(&snap).and_then(|snap| v.visible_quads(&snap)) {
+        let opts = CallerContext::for_caller(st, d, p).options(
+            &Params::empty(),
+            sparkles_runtime::auth::Endpoint::Info,
+        );
+        if let Ok(n) = sparkles::access::Preparation::for_request(&opts)
+            .and_then(|prep| v.masked_controlled_read_only(&snap, &prep))
+            .and_then(|prepared| prepared.visible_quads())
+        {
             info["quads"] = n.into();
         }
     }

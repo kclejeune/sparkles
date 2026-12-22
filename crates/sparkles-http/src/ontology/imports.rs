@@ -281,17 +281,22 @@ fn viewer(
     let admin = p.can(&owner(ds).name, sparkles_runtime::auth::Level::Admin);
     let opts = CallerContext::for_caller(st, ds, p).options(params, Endpoint::Query);
     let snap = ds.dataset.snapshot();
-    let access = opts.graphs.as_ref().map(|a| a.bound(&snap));
-    let view = match &access {
-        Some(a) => a.masked(&snap).ok(),
-        None => Some(snap.clone()),
-    };
+    let prepared = opts.graphs.as_ref().map(|a| {
+        sparkles::access::Preparation::for_request(&opts)
+            .and_then(|prep| a.masked_controlled_read_only(&snap, &prep))
+            .ok()
+    });
     let visible = move |g: &str| {
-        let Some(v) = &view else { return false };
-        let Some(id) = sparkles_reasoner::inputs::GraphRef::Named(g.to_string()).id(v) else {
+        let (view_snap, prepared_ref) = match &prepared {
+            Some(Some(p)) => (p.snapshot_arc(), Some(p)),
+            Some(None) => return false,
+            None => (snap.clone(), None),
+        };
+        let Some(id) = sparkles_reasoner::inputs::GraphRef::Named(g.to_string()).id(&view_snap)
+        else {
             return false;
         };
-        access.as_ref().is_none_or(|a| a.readable_id(&snap, id))
+        prepared_ref.is_none_or(|p| p.readable_id(&snap, id))
     };
     (admin, visible)
 }

@@ -414,7 +414,9 @@ pub const MAX_FOOTPRINT_BYTES: usize = 4 << 20;
 pub fn readable(snap: &Arc<Snapshot>, opts: &sparkles::sparql::QueryOptions, graph: &str) -> bool {
     match &opts.graphs {
         None => true,
-        Some(v) => v.bound(snap).read.allows_iri(graph),
+        Some(v) => sparkles::access::Preparation::for_request(opts)
+            .and_then(|prep| v.masked_controlled_read_only(snap, &prep))
+            .is_ok_and(|view| view.allows_read_iri(graph)),
     }
 }
 

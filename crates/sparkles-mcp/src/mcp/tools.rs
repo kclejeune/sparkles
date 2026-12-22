@@ -1038,8 +1038,18 @@ impl Tools<'_> {
                 // the quads the caller can read
                 let quads = match p.view(&ds.name, crate::auth::Endpoint::Info) {
                     Some(v) => {
-                        let v = v.bound(&snap);
-                        v.masked(&snap).and_then(|m| v.visible_quads(&m)).ok()
+                        let prep = match self.call.preparation.clone() {
+                            Some(prep) => Ok(prep),
+                            None => sparkles::access::Preparation::new(
+                                sparkles::task::Control::with_cancel(self.call.cancel.clone()),
+                                self.cfg().query_memory_bytes.unwrap_or(u64::MAX),
+                            ),
+                        };
+                        prep.and_then(|prep| {
+                            v.masked_controlled_read_only(&snap, &prep)?
+                                .visible_quads()
+                        })
+                        .ok()
                     }
                     None => Some(snap.len()),
                 };

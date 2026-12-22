@@ -114,9 +114,16 @@ struct DatasetFacts {
     truncated: bool,
 }
 
-fn facts(ds: &Dataset, p: &Principal, reasoning: bool) -> ApiResult<DatasetFacts> {
+fn facts(st: &AppState, ds: &Dataset, p: &Principal, reasoning: bool) -> ApiResult<DatasetFacts> {
     let snap = ds.store.snapshot();
-    let view = p.view(&ds.name, Endpoint::Query).map(|v| v.bound(&snap));
+    let opts = crate::CallerContext::for_caller(st, ds, p).options(&Params::empty(), Endpoint::Query);
+    let view = match p.view(&ds.name, Endpoint::Query) {
+        Some(v) => {
+            let prep = sparkles::access::Preparation::for_request(&opts)?;
+            Some(v.masked_controlled_read_only(&snap, &prep)?)
+        }
+        None => None,
+    };
     let full = view.is_none();
     let union = snap.union_default_graph;
     let default_triples = if full && !union && !reasoning {
@@ -170,7 +177,7 @@ pub(super) async fn describe(
     let read_only = st.read_only;
     let describe = ds.dataset.settings().describe().get();
     blocking(move || {
-        let f = facts(&ds, &p, reasoning.is_some())?;
+        let f = facts(&st, &ds, &p, reasoning.is_some())?;
         let enc = |s: &str| utf8_percent(s);
         let name = enc(&ds.name);
         let mut out = Out(Vec::new());
