@@ -6,6 +6,7 @@ use super::TextConfig;
 use super::imp::{graph_name, string_literal, text_err};
 use crate::error::{Error, Result};
 use crate::id::Id;
+use crate::index::Perm;
 use crate::sparql::ctx::Ctx;
 use crate::sparql::plan::{GraphFilter, PathEnd, TextSpec};
 use crate::sparql::table::{Table, VarId};
@@ -34,18 +35,89 @@ fn key(id: Id) -> String {
     if id == Id::DEFAULT_GRAPH {
         return super::DEFAULT_GRAPH_IRI.to_string();
     }
-    format!("{:016x}", id.0)
+    // Fixed-width big-endian base 64, with an ascending ASCII alphabet.
+    // Preserve the numeric tie order of hex keys and keep the default
+    // graph sentinel after every numeric key. This index is RAM-only.
+    let mut out = String::with_capacity(11);
+    for shift in (0..=60).rev().step_by(6) {
+        out.push(char::from(b'0' + ((id.0 >> shift) & 63) as u8));
+    }
+    out
 }
 
 fn decode(key: &str) -> Result<Id> {
     if key == super::DEFAULT_GRAPH_IRI {
         return Ok(Id::DEFAULT_GRAPH);
     }
-    u64::from_str_radix(key, 16).map(Id).map_err(text_err)
+    if key.len() != 11
+        || key.as_bytes()[0] > b'?'
+        || !key.bytes().all(|c| (b'0'..=b'o').contains(&c))
+    {
+        return Err(text_err("invalid entity id"));
+    }
+    Ok(Id(key
+        .bytes()
+        .fold(0, |n, c| (n << 6) | u64::from(c - b'0'))))
 }
 
 fn entity(s: Id, g: Id) -> EntityDocument {
     EntityDocument::new(EntityId::in_graph(key(s), key(g)))
+}
+
+const PAGE: usize = 128;
+
+struct PredicatePage {
+    lower: Option<[u64; 4]>,
+    rows: std::vec::IntoIter<[u64; 4]>,
+}
+
+impl PredicatePage {
+    fn new(p: Id) -> Self {
+        Self {
+            lower: Some([p.0, 0, 0, 0]),
+            rows: Vec::new().into_iter(),
+        }
+    }
+
+    fn next(&mut self, ctx: &Ctx) -> Result<Option<[Id; 4]>> {
+        if let Some(k) = self.rows.next() {
+            return Ok(Some(Perm::Pso.to_quad(&k)));
+        }
+        let Some(lo) = self.lower.take() else {
+            return Ok(None);
+        };
+        let hi = [lo[0], u64::MAX, u64::MAX, u64::MAX];
+        self.rows = Vec::new().into_iter();
+        let mut page = Vec::with_capacity(PAGE);
+        ctx.snap.scan_between_checked(
+            Perm::Pso,
+            lo,
+            hi,
+            || ctx.check(),
+            |chunk| {
+                match chunk {
+                    crate::store::Chunk::Row(k) => page.push(k),
+                    crate::store::Chunk::Block(b, start, end) => {
+                        page.extend((start..end).take(PAGE - page.len()).map(|i| b.key(i)));
+                    }
+                }
+                Ok(page.len() < PAGE)
+            },
+        )?;
+        if page.len() == PAGE {
+            let mut k = page[PAGE - 1];
+            for j in (1..4).rev() {
+                if k[j] != u64::MAX {
+                    k[j] += 1;
+                    self.lower = Some(k);
+                    break;
+                }
+                k[j] = 0;
+            }
+        }
+        self.rows = page.into_iter();
+        Ok(self.rows.next().map(|k| Perm::Pso.to_quad(&k)))
+    }
 }
 
 impl Index {
@@ -86,10 +158,29 @@ impl Index {
             rebuild_at: u64::MAX,
             lease,
         };
-        // GSPO makes all values of a subject in a graph consecutive, even
-        // when several predicates contribute to the same field.
+        // Merge the PSO ranges by subject, then predicate and object.
+        // Graph is last in PSO, so keep a document per graph until the
+        // entire subject is complete, including across page boundaries.
+        let mut predicates = entities
+            .0
+            .fields
+            .iter()
+            .flat_map(|f| &f.predicates)
+            .filter_map(|iri| snap.lookup_iri(iri).map(|id| (id, iri.as_str())))
+            .collect::<Vec<_>>();
+        predicates.sort_unstable();
+        predicates.dedup_by_key(|p| p.0);
+        let _pages = ctx.charge(
+            (predicates.len() as u64)
+                .saturating_mul((size_of::<PredicatePage>() + PAGE * 32 + 64) as u64),
+        )?;
+        let mut scans = predicates
+            .iter()
+            .map(|&(p, _)| PredicatePage::new(p))
+            .collect::<Vec<_>>();
         let mut current = None;
-        let mut doc = None;
+        let mut docs = std::collections::BTreeMap::new();
+        let scratch = ctx.charge(0)?;
         // Even unique keys can collide in the stream Bloom filter. Each
         // write needs at most one delete. Commit at the cap, before accepting
         // the next complete document. The index stays private until built.
@@ -104,14 +195,24 @@ impl Index {
             }
             Ok(())
         };
-        snap.for_each_quad(|q| {
+        let mut queue = std::collections::BinaryHeap::with_capacity(scans.len());
+        for (i, scan) in scans.iter_mut().enumerate() {
+            if let Some(key) = scan.next(ctx)? {
+                queue.push(std::cmp::Reverse((key, i)));
+            }
+        }
+        while let Some(std::cmp::Reverse((q, i))) = queue.pop() {
             ctx.check()?;
-            let [s, _, _, g] = *q;
-            if current != Some((s, g)) {
-                if let Some(previous) = doc.take() {
-                    flush(&mut state, previous)?;
+            if let Some(key) = scans[i].next(ctx)? {
+                queue.push(std::cmp::Reverse((key, i)));
+            }
+            let [s, _, _, g] = q;
+            if current != Some(s) {
+                for (_, doc) in std::mem::take(&mut docs) {
+                    flush(&mut state, doc)?;
                 }
-                current = Some((s, g));
+                scratch.resize(0)?;
+                current = Some(s);
             }
             if ctx.graphs.as_ref().is_some_and(|a| !a.readable_id(snap, g))
                 || snap
@@ -119,12 +220,20 @@ impl Index {
                     .as_ref()
                     .is_some_and(|m| m.hides(&q.map(|id| id.0)))
             {
-                return Ok(());
+                continue;
             }
-            state.append(snap, q, &mut doc, private, admit)
-        })?;
-        if let Some(last) = doc {
-            flush(&mut state, last)?;
+            let mut doc = docs.remove(&g);
+            let new = doc.is_none();
+            state.append(snap, &q, predicates[i].1, &mut doc, private, admit)?;
+            if let Some(doc) = doc {
+                if new {
+                    scratch.add(128 + size_of::<EntityDocument>() as u64)?;
+                }
+                docs.insert(g, doc);
+            }
+        }
+        for (_, doc) in docs {
+            flush(&mut state, doc)?;
         }
         ctx.check()?;
         state.index.commit().map_err(text_err)?;
@@ -138,18 +247,16 @@ impl Index {
         &mut self,
         snap: &Snapshot,
         q: &[Id; 4],
+        predicate: &str,
         doc: &mut Option<EntityDocument>,
         private: bool,
         admit: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<()> {
-        let [s, p, o, g] = *q;
-        let Some(oxrdf::Term::NamedNode(pred)) = snap.term(p) else {
-            return Ok(());
-        };
+        let [s, _, o, g] = *q;
         let mut fields = self
             .index
             .config()
-            .fields_for_predicate(pred.as_str())
+            .fields_for_predicate(predicate)
             .peekable();
         if fields.peek().is_none() {
             return Ok(());
@@ -186,7 +293,7 @@ impl Index {
     }
 
     fn update(&mut self, snap: &Snapshot, touched: &[([Id; 4], bool)]) -> Result<()> {
-        // Large bulk changes are cheaper to handle as a fresh GSPO scan.
+        // Large bulk changes are cheaper to handle as a fresh predicate scan.
         if touched.len() > 16_384 {
             return Err(text_err("rebuild entity index after bulk change"));
         }
@@ -207,7 +314,10 @@ impl Index {
             for (s, g) in changed {
                 let mut doc = None;
                 snap.for_each_quad_in(&[g.0, s.0], |q| {
-                    self.append(snap, q, &mut doc, false, &mut |_| Ok(()))
+                    let Some(oxrdf::Term::NamedNode(pred)) = snap.term(q[1]) else {
+                        return Ok(());
+                    };
+                    self.append(snap, q, pred.as_str(), &mut doc, false, &mut |_| Ok(()))
                 })?;
                 if self.bytes >= self.rebuild_at {
                     return Err(text_err(
@@ -441,5 +551,26 @@ impl Reader {
             }
         }
         Ok(self.hits.len() == 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_keys_round_trip_in_numeric_order() {
+        let ids = [0, 1, 63, 64, u32::MAX as u64, 1 << 63, u64::MAX];
+        let mut last = String::new();
+        for id in ids.map(Id) {
+            if id == Id::DEFAULT_GRAPH {
+                continue;
+            }
+            let encoded = key(id);
+            assert!(encoded > last);
+            assert_eq!(decode(&encoded).unwrap(), id);
+            last = encoded;
+        }
+        assert_eq!(decode(&key(Id::DEFAULT_GRAPH)).unwrap(), Id::DEFAULT_GRAPH);
     }
 }

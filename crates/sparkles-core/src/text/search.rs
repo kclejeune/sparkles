@@ -66,6 +66,66 @@ pub(crate) struct QueryOverlay {
     _lease: crate::sparql::query_memory::QueryMemoryLease,
 }
 
+// Only execution may seal a pending batch. Keep a bounded weak witness
+// of successful resolutions, so planning never seals or opens an index.
+// A weak reference prevents address reuse without retaining any reader.
+type Witness = std::sync::Weak<super::imp::Slot>;
+static SEALED: parking_lot::Mutex<[Witness; 16]> =
+    parking_lot::Mutex::new([const { Witness::new() }; 16]);
+
+fn witness_slot(view: &super::ReadyView) -> usize {
+    (Arc::as_ptr(&view.slot).addr() >> 4) % 16
+}
+
+impl super::TextView {
+    /// Raw document frequency is a cost hint, never an answer count.
+    /// Restrict the probe to one analyzed term on an unrestricted view.
+    pub(crate) fn estimate_term(&self, ctx: &Ctx, spec: &TextSpec) -> Option<usize> {
+        if spec.entity
+            || spec.needs_input()
+            || self.uncommitted
+            || self.overlay_base.is_some()
+            || self.seq != ctx.snap.commit
+            || ctx.snap.historical
+            || ctx.snap.mask.is_some()
+            || ctx.graphs.as_ref().is_some_and(|a| !a.reads_everything())
+            || spec.query.is_empty()
+            || spec.query.len() > 256
+            || !spec.query.chars().all(char::is_alphanumeric)
+        {
+            return None;
+        }
+        let super::ViewSource::Ready(ready) = &self.source else {
+            return None;
+        };
+        if !SEALED.lock()[witness_slot(ready)].ptr_eq(&Arc::downgrade(&ready.slot)) {
+            return None;
+        }
+        let r = self.resolved().ok()?;
+        if r.adjusted || r.overlay.is_some() || !r.uncertain.is_empty() {
+            return None;
+        }
+        let (field, analyzer) = ready.index.fields.text_for(spec.lang.as_deref());
+        let (parsed, _) = parse(ctx, spec, r, field, analyzer, None, true).ok()??;
+        let mut terms = 0;
+        let mut freq = None;
+        parsed.query.query_terms(&mut |term, _| {
+            terms += 1;
+            if terms == 1 && term.field() == field {
+                freq = r.searcher.doc_freq(term).ok();
+            }
+        });
+        if terms != 1 {
+            return None;
+        }
+        Some(
+            usize::try_from(freq?)
+                .ok()?
+                .min(spec.limit.unwrap_or(usize::MAX)),
+        )
+    }
+}
+
 /// What a search needs once its call is checked against the view and its query parsed.
 struct Prepared<'a> {
     visible: Option<Arc<Visible>>,
@@ -115,6 +175,7 @@ fn prepare<'a>(
     }
     ctx.check()?;
     let resolved = view.resolved()?;
+    SEALED.lock()[witness_slot(ready)] = Arc::downgrade(&ready.slot);
     // a language with an analyzer searches its stemmed text; fuzzy terms expand against
     // the searcher's terms of that field
     let (field, analyzer) = sh.fields.text_for(spec.lang.as_deref());
@@ -981,8 +1042,7 @@ impl LiteralReader {
                 opts,
                 &self.matchers,
                 &mut t.cols[c][first..],
-                // no map of the literals highlighted, whose size a batch would set
-                0,
+                PAGE,
             )?;
         }
         if ended {
@@ -1016,8 +1076,61 @@ fn highlight(
         .index()
         .tokenizer_for_field(field)
         .map_err(text_err)?;
+    // Decode and intern in input order. Workers only transform disjoint
+    // literal strings and never publish temporary IDs or change the snapshot.
+    if col.len() >= 64
+        && col.len() <= remember
+        && ctx.mem_limit == u64::MAX
+        && ctx.grant().is_none()
+        && rayon::current_num_threads() > 1
+    {
+        use rayon::prelude::*;
+        type Item = (Id, oxrdf::Literal, Option<String>);
+        const CHUNK: usize = 64;
+        let _tables = ctx.charge(
+            (sparkles_budget::sizes::table_bytes_for::<(Id, Id)>(col.len())
+                + CHUNK * size_of::<Item>()) as u64,
+        )?;
+        let mut done = FxHashMap::default();
+        done.reserve(col.len());
+        let mut pending = Vec::<Item>::with_capacity(CHUNK);
+        for part in col.chunks_mut(CHUNK) {
+            ctx.check()?;
+            let decode = ctx.charge(0)?;
+            for &id in part.iter() {
+                if let std::collections::hash_map::Entry::Vacant(slot) = done.entry(id) {
+                    slot.insert(id);
+                    if let Some(oxrdf::Term::Literal(lit)) = ctx.term_checked_into(id, &decode)? {
+                        pending.push((id, lit, None));
+                    }
+                }
+            }
+            pending
+                .par_iter_mut()
+                .for_each_with(analyzer.clone(), |a, (_, lit, result)| {
+                    *result = super::highlight::highlight(lit.value(), opts, matchers, a);
+                });
+            for (id, lit, result) in pending.drain(..) {
+                if let Some(text) = result {
+                    decode.add(text.len() as u64 + 64)?;
+                    let value = match lit.language() {
+                        Some(lang) => {
+                            oxrdf::Literal::new_language_tagged_literal_unchecked(text, lang)
+                        }
+                        None => oxrdf::Literal::new_typed_literal(text, lit.datatype()),
+                    };
+                    done.insert(id, ctx.intern_term(&oxrdf::Term::Literal(value)));
+                }
+            }
+            for id in part {
+                *id = done[id];
+            }
+        }
+        return ctx.check();
+    }
     let done_charge = ctx.charge(0)?;
     let mut done: FxHashMap<Id, Id> = Default::default();
+    let mut charged = 0u64;
     for (i, id) in col.iter_mut().enumerate() {
         if i % 4096 == 4095 {
             ctx.check()?;
@@ -1053,8 +1166,15 @@ fn highlight(
         if remember > 0 {
             if done.len() >= remember {
                 done.clear();
-            } else {
-                done_charge.add(32)?;
+            }
+            if done.len() == done.capacity() {
+                use sparkles_budget::sizes::{table_bytes_for, table_grown};
+                let next = table_grown(done.capacity(), done.len(), 1);
+                let need = table_bytes_for::<(Id, Id)>(next) as u64;
+                done_charge.resize(charged.saturating_add(need))?;
+                done.reserve(1);
+                charged = need;
+                done_charge.resize(charged)?;
             }
             done.insert(*id, h);
         }

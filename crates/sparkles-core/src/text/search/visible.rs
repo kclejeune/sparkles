@@ -7,6 +7,9 @@ pub(crate) struct Visible {
     revision: std::sync::Weak<Snapshot>,
     access: Option<std::sync::Weak<crate::access::GraphAccess>>,
     field: Field,
+    reader: Searcher,
+    overlay: Option<Searcher>,
+    totals: parking_lot::Mutex<[Option<(Field, u64)>; 8]>,
     bits: Vec<Vec<u64>>,
     docs: u64,
     tokens: u64,
@@ -50,6 +53,12 @@ impl Visible {
         if reusable
             && let Some(v) = cache.as_ref()
             && v.revision.ptr_eq(&revision)
+            && std::ptr::eq(v.reader.generation(), resolved.searcher.generation())
+            && match (&v.overlay, &resolved.overlay) {
+                (Some(a), Some(b)) => std::ptr::eq(a.generation(), b.generation()),
+                (None, None) => true,
+                _ => false,
+            }
             && match (&policy, &v.access) {
                 (Some(a), Some(b)) => a.ptr_eq(b),
                 (None, None) => true,
@@ -66,7 +75,8 @@ impl Visible {
         let bytes = segments
             .clone()
             .map(|seg| u64::from(seg.max_doc()).div_ceil(64) * 8 + size_of::<Vec<u64>>() as u64)
-            .sum();
+            .sum::<u64>()
+            .saturating_add(size_of::<[Option<(Field, u64)>; 8]>() as u64);
         let lease = ctx.memory_lease(bytes)?;
         let mut bits = Vec::with_capacity(segments.clone().count());
         let mut docs = 0;
@@ -130,6 +140,9 @@ impl Visible {
             revision,
             access: policy,
             field,
+            reader: resolved.searcher.clone(),
+            overlay: resolved.overlay.clone(),
+            totals: parking_lot::Mutex::new([None; 8]),
             bits,
             docs,
             tokens,
@@ -191,6 +204,14 @@ impl Bm25StatisticsProvider for Stats<'_> {
             return Ok(self.visible.tokens.max(1));
         }
         // A language-specific field has its own norms but the same readable slots.
+        // Keep the cache inside the exact visibility snapshot. Do not hold
+        // the lock across a cancellable scan or publish partial totals.
+        let slot = field.field_id() as usize % 8;
+        if let Some((cached, total)) = self.visible.totals.lock()[slot]
+            && cached == field
+        {
+            return Ok(total);
+        }
         let mut total = 0;
         for (ordinal, words) in self.visible.bits.iter().enumerate() {
             let norms = self
@@ -210,7 +231,9 @@ impl Bm25StatisticsProvider for Stats<'_> {
                 }
             }
         }
-        Ok(total.max(1))
+        let total = total.max(1);
+        self.visible.totals.lock()[slot] = Some((field, total));
+        Ok(total)
     }
 
     fn total_num_docs(&self) -> tantivy::Result<u64> {

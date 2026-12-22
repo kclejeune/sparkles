@@ -3934,6 +3934,14 @@ impl<'a> Planner<'a> {
             highlight: c.highlight.filter(|_| literal.is_some()),
         };
         let est = spec.limit.unwrap_or(1000) as f64;
+        #[cfg(feature = "text")]
+        let est = self
+            .ctx
+            .snap
+            .text
+            .as_ref()
+            .and_then(|view| view.estimate_term(self.ctx, &spec))
+            .map_or(est, |df| df as f64);
         let mut n = Node::leaf(Kind::TextSearch(Box::new(spec)), vars, est, desc);
         n.cost = est * 4.0;
         Ok(n)
