@@ -27,6 +27,7 @@
 //! typing in memory instead ([`rekey`]).
 
 use super::{HeadTyping, Model, NodePairs, Preparation, ShexEngine};
+use crate::ast::Label;
 use crate::ir::{Ir, PairKind};
 use crate::typing::Verdict;
 use sha2::{Digest, Sha256};
@@ -75,7 +76,15 @@ pub(super) fn fingerprint(ir: &Ir, schema_digest: &str) -> [u8; 32] {
         match &p.label {
             Some(l) => {
                 h.update([1]);
-                h.update(l.to_shexj().as_bytes());
+                // Feed the ShExJ spelling without copying a potentially
+                // large schema label into persistence scratch.
+                match l {
+                    Label::Iri(iri) => h.update(iri.as_bytes()),
+                    Label::BNode(name) => {
+                        h.update(b"_:");
+                        h.update(name.as_bytes());
+                    }
+                }
             }
             None => h.update([0]),
         }
@@ -564,4 +573,39 @@ fn cache_refusal_never_installs_a_partial_typing_or_damages_the_file() {
     assert!(translate(&t, &snap, &snap, &memory).is_none());
     drop((block, t));
     assert_eq!(memory.used(), baseline);
+}
+
+#[test]
+fn fingerprint_preserves_the_shexj_label_bytes() {
+    use crate::ir::{PairKindInfo, SeId};
+    let mut ir = Ir::default();
+    for label in [
+        None,
+        Some(Label::Iri("https://example.org/形".into())),
+        Some(Label::BNode("tête".into())),
+    ] {
+        ir.pairs.push(PairKindInfo {
+            se: SeId(ir.pairs.len() as u32),
+            label,
+            stratum: 7,
+        });
+    }
+
+    // Reproduce the previous wire digest with the allocating spelling.
+    let mut legacy = Sha256::new();
+    legacy.update(env!("CARGO_PKG_VERSION").as_bytes());
+    legacy.update(TYPING_FORMAT.to_le_bytes());
+    legacy.update((ir.pairs.len() as u64).to_le_bytes());
+    for pair in &ir.pairs {
+        legacy.update((pair.se.index() as u64).to_le_bytes());
+        legacy.update(pair.stratum.to_le_bytes());
+        legacy.update([u8::from(pair.label.is_some())]);
+        if let Some(label) = &pair.label {
+            legacy.update(label.to_shexj().as_bytes());
+        }
+        legacy.update([0xff]);
+    }
+    legacy.update(b"schema");
+    let expected: [u8; 32] = legacy.finalize().into();
+    assert_eq!(fingerprint(&ir, "schema"), expected);
 }

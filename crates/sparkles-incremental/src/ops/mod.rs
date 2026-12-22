@@ -653,6 +653,22 @@ impl ArrangementPool {
     }
 }
 
+/// Additional state for absorbing a change. The retained map already
+/// owns its current table and existing keys. A new key clones the row
+/// and may require a complete replacement table while the old one lives.
+fn annotation_growth(state: &AnnMap, row: &[Id], change: &prov::Ann) -> u64 {
+    let payload = change.bytes();
+    if change.is_zero() || state.contains_key(row) {
+        return payload;
+    }
+    let table = if state.len() == state.capacity() {
+        slab::replacement_bytes::<(Row, prov::Ann)>(state.capacity(), state.allocation_size())
+    } else {
+        0
+    };
+    payload + std::mem::size_of_val(row) as u64 + table as u64
+}
+
 /// Rows with their weights, indexed by a key of some of their columns (spec F13 §3.5).
 #[derive(Clone, Debug)]
 pub struct Arrangement(Arc<RowSlab<i64>>);
@@ -732,6 +748,21 @@ impl Arrangement {
         }
         self.detach_bytes() + self.0.growth_for(row, true)
     }
+    /// Include the independent annotation index even when a weight
+    /// change does not grow the arranged rows.
+    fn annotated_peak(
+        &mut self,
+        state: &AnnMap,
+        row: &[Id],
+        weight: i64,
+        change: &prov::Ann,
+    ) -> u64 {
+        self.bytes()
+            + self.growth_for(row, weight)
+            + prov::map_bytes(state, row.len())
+            + annotation_growth(state, row, change)
+    }
+
     pub fn save(&self, w: &mut Writer) -> Result<()> {
         w.u64(self.0.len() as u64);
         for (r, n) in self.iter() {
@@ -971,4 +1002,20 @@ fn full_arrangement_edits_only_require_detachment_when_shared() {
     assert_eq!(a.growth_for(&[Id(2)], -1), a.bytes());
     a.add(&[Id(2)], -1);
     assert_eq!(reader.get(&[Id(2)]).count(), 1);
+}
+
+#[test]
+fn annotated_rehash_includes_the_retired_table() {
+    let mut state = AnnMap::default();
+    let change = prov::Ann::Count(1);
+    for i in 0..3 {
+        state.insert(Box::new([Id(i)]), change.clone());
+    }
+    assert_eq!(state.len(), state.capacity());
+    let retired = state.allocation_size() as u64;
+    let before = prov::map_bytes(&state, 1);
+    assert_eq!(annotation_growth(&state, &[Id(1)], &change), change.bytes());
+    let peak = before + annotation_growth(&state, &[Id(4)], &change);
+    state.insert(Box::new([Id(4)]), change);
+    assert_eq!(peak, prov::map_bytes(&state, 1) + retired);
 }

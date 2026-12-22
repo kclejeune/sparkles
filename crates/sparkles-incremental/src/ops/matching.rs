@@ -12,7 +12,9 @@ use super::super::pass::{EffectiveChanges, Pass, Which};
 use super::super::persist::{Reader, Writer};
 use super::super::prov::{self, AChanges, Ann, AnnMap, Provenance};
 use super::super::zset::{Changes, Row, consolidate, row_bytes};
-use super::{Arrangement, Merge, Node, for_each_side_match, for_each_side_match_a};
+use super::{
+    Arrangement, Merge, Node, annotation_growth, for_each_side_match, for_each_side_match_a,
+};
 use rustc_hash::FxHashMap;
 use spargebra::algebra::Expression;
 use sparkles_core::error::Result;
@@ -268,18 +270,12 @@ impl MatchOp {
             rarr.clear();
             rann.clear();
             p.sync_op_state(&mut tracked, other)?;
-            let per_row = row_bytes(rw);
             let mut eff = EffectiveChanges::new(p);
             for (idx, (row, w, a)) in r.into_iter().enumerate() {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other
-                    + rarr.bytes()
-                    + rarr.growth_for(&row, w)
-                    + prov::map_bytes(rann, rw)
-                    + per_row
-                    + a.bytes();
+                let est = other + rarr.annotated_peak(rann, &row, w, &a);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -318,20 +314,18 @@ impl MatchOp {
             self.left.schema.len()
         };
         let lw = self.left.schema.len();
-        let per_left = row_bytes(lw) + 8 + row_bytes(self.m.key.len());
         let mut out = AChanges::new();
         let mut out_lease = p.scratch_lease();
         let mut out_ann_bytes = 0u64;
         let mut expr_lease = p.scratch_lease();
         for (idx, (a, wa, aa)) in l.into_iter().enumerate() {
             p.tick()?;
+            let left_growth = self.lstate.growth_for(&a, wa != 0);
             let ann_est = self.bytes()
                 + prov::map_bytes(&lann, lw)
                 + sann.as_ref().map_or(0, |s| prov::map_bytes(s, lw))
-                + self.lstate.growth_for(&a, wa != 0)
-                + per_left
-                + row_bytes(lw)
-                + aa.bytes();
+                + left_growth
+                + annotation_growth(&lann, &a, &aa);
             if ann_est > tracked {
                 p.sync_op_state(&mut tracked, ann_est)?;
             }
@@ -428,8 +422,8 @@ impl MatchOp {
                     let est = self.bytes()
                         + prov::map_bytes(&lann, lw)
                         + prov::map_bytes(s, lw)
-                        + row_bytes(lw)
-                        + sum.bytes();
+                        + left_growth
+                        + annotation_growth(s, &a, &sum);
                     if est > tracked {
                         p.sync_op_state(&mut tracked, est)?;
                     }
@@ -548,8 +542,7 @@ impl MatchOp {
             let est = self.bytes()
                 + prov::map_bytes(&lann, lw)
                 + sann.as_ref().map_or(0, |s| prov::map_bytes(s, lw))
-                + row_bytes(lw)
-                + aa.bytes();
+                + annotation_growth(&lann, &a, &aa);
             if est > tracked {
                 p.sync_op_state(&mut tracked, est)?;
             }
@@ -599,18 +592,12 @@ impl MatchOp {
             let other = self.lstate.bytes()
                 + prov::map_bytes(&lann, lw)
                 + sann.as_ref().map_or(0, |s| prov::map_bytes(s, lw));
-            let per_row = row_bytes(rw);
             let mut eff = EffectiveChanges::new(p);
             for (idx, (row, w, a)) in dr.into_iter().enumerate() {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other
-                    + rarr.bytes()
-                    + rarr.growth_for(&row, w)
-                    + prov::map_bytes(rann, rw)
-                    + per_row
-                    + a.bytes();
+                let est = other + rarr.annotated_peak(rann, &row, w, &a);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -692,8 +679,7 @@ impl MatchOp {
             let nm = if ow != 0 {
                 if let (Some(s), Some(d)) = (sann.as_mut(), ds.remove(&a)) {
                     let d_b = d.bytes();
-                    let extra =
-                        d_b.saturating_add(if s.contains_key(&a) { 0 } else { row_bytes(lw) });
+                    let extra = annotation_growth(s, &a, &d);
                     let est =
                         self.bytes() + prov::map_bytes(&lann, lw) + prov::map_bytes(s, lw) + extra;
                     if est > tracked {
@@ -726,17 +712,13 @@ impl MatchOp {
                     Ok(())
                 })?;
                 if let Some(s) = sann.as_mut() {
-                    let extra = sum_a.bytes().saturating_add(if s.contains_key(&a) {
-                        0
-                    } else {
-                        row_bytes(lw)
-                    });
+                    s.remove(&a);
+                    let extra = annotation_growth(s, &a, &sum_a);
                     let est =
                         self.bytes() + prov::map_bytes(&lann, lw) + prov::map_bytes(s, lw) + extra;
                     if est > tracked {
                         p.sync_op_state(&mut tracked, est)?;
                     }
-                    s.remove(&a);
                     prov::absorb_row_state(s, &a, sum_a, mode);
                 }
                 drop(sum_lease);

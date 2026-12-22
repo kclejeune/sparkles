@@ -67,14 +67,20 @@ fn table_growth(t: &HashTable<usize>) -> usize {
     if t.len() < t.capacity() {
         return 0;
     }
+    replacement_bytes::<usize>(t.capacity(), t.allocation_size())
+}
+
+/// The old table remains charged until rehashing finishes. Project the
+/// complete new allocation from the physical size of the old one.
+pub(super) fn replacement_bytes<T>(capacity: usize, allocation: usize) -> usize {
     // Tombstones can reduce capacity below the physical bucket count.
     // Round back up to the nominal load limit even when reported
     // capacity and physical capacity map to the same allocation.
-    let mut cap = table_capacity(t.capacity());
-    while table_bytes_for::<usize>(cap) < t.allocation_size() {
+    let mut cap = table_capacity(capacity);
+    while table_bytes_for::<T>(cap) < allocation {
         cap = table_grown(cap, cap, 1);
     }
-    table_bytes_for::<usize>(table_grown(cap, cap, 1))
+    table_bytes_for::<T>(table_grown(cap, cap, 1))
 }
 
 impl<V: Copy + Default> RowSlab<V> {
@@ -299,7 +305,16 @@ fn tombstones_admit_the_full_replacement_table() {
         let index = if heads { &slab.heads } else { &slab.rows };
         assert_eq!(index.capacity(), 27);
         let admitted = table_growth(index);
-        let replacement = (0..).map(Id).find(|&id| hash(id) & 31 == 30).unwrap();
+        // The colliding keys fill successive groups using triangular
+        // probing. Start at the first unused bucket of the last group
+        // to avoid recycling the tombstone (20 on NEON, 28 on SSE2).
+        let width = sparkles_budget::sizes::table_control_group_width();
+        let groups = ids.len() / width;
+        let empty = (groups * (groups + 1) / 2 * width + ids.len() % width) & 31;
+        let replacement = (0..)
+            .map(Id)
+            .find(|&id| hash(id) & 31 == empty as u64)
+            .unwrap();
         slab.set(&[replacement], Some(1));
         let index = if heads { &slab.heads } else { &slab.rows };
         assert_eq!(index.capacity(), 56);

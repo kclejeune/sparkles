@@ -80,18 +80,12 @@ impl Join {
             larr.clear();
             lann.clear();
             p.sync_op_state(&mut tracked, other)?;
-            let per_row = row_bytes(lw);
             let mut eff = EffectiveChanges::new(p);
             for (idx, (row, w, a)) in l.into_iter().enumerate() {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other
-                    + larr.bytes()
-                    + larr.growth_for(&row, w)
-                    + prov::map_bytes(lann, lw)
-                    + per_row
-                    + a.bytes();
+                let est = other + larr.annotated_peak(lann, &row, w, &a);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -115,18 +109,12 @@ impl Join {
             rarr.clear();
             rann.clear();
             p.sync_op_state(&mut tracked, other)?;
-            let per_row = row_bytes(rw);
             let mut eff = EffectiveChanges::new(p);
             for (idx, (row, w, a)) in r.into_iter().enumerate() {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other
-                    + rarr.bytes()
-                    + rarr.growth_for(&row, w)
-                    + prov::map_bytes(rann, rw)
-                    + per_row
-                    + a.bytes();
+                let est = other + rarr.annotated_peak(rann, &row, w, &a);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -202,18 +190,12 @@ impl Join {
         let (dl, dl_lease) = if let (Some(larr), Some(lann)) = (&mut self.larr, &mut self.lann) {
             let other = self.rarr.as_ref().map_or(0, |a| a.bytes())
                 + self.rann.as_ref().map_or(0, |m| prov::map_bytes(m, rw));
-            let per_row = row_bytes(lw);
             let mut eff = EffectiveChanges::new(p);
             for (idx, (row, w, a)) in dl.into_iter().enumerate() {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other
-                    + larr.bytes()
-                    + larr.growth_for(&row, w)
-                    + prov::map_bytes(lann, lw)
-                    + per_row
-                    + a.bytes();
+                let est = other + larr.annotated_peak(lann, &row, w, &a);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -268,18 +250,12 @@ impl Join {
         let (dr, dr_lease) = if let (Some(rarr), Some(rann)) = (&mut self.rarr, &mut self.rann) {
             let other = self.larr.as_ref().map_or(0, |a| a.bytes())
                 + self.lann.as_ref().map_or(0, |m| prov::map_bytes(m, lw));
-            let per_row = row_bytes(rw);
             let mut eff = EffectiveChanges::new(p);
             for (idx, (row, w, a)) in dr.into_iter().enumerate() {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other
-                    + rarr.bytes()
-                    + rarr.growth_for(&row, w)
-                    + prov::map_bytes(rann, rw)
-                    + per_row
-                    + a.bytes();
+                let est = other + rarr.annotated_peak(rann, &row, w, &a);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -681,5 +657,70 @@ impl Join {
             *m = prov::load_map(r, mode)?;
         }
         Ok(())
+    }
+}
+
+#[test]
+fn annotated_join_admits_the_annotation_table_before_inserting() {
+    use super::{Op, linear::Values};
+    use crate::budget::ViewBudget;
+    use crate::pass::Vis;
+    use crate::prov::Ann;
+    use sparkles_core::store::{Store, StoreOptions};
+    use sparkles_core::task::Control;
+
+    const WIDTH: usize = 16;
+    let snap = Store::in_memory(StoreOptions::default()).snapshot();
+    let vis = Vis::new(None, &snap);
+    let control = Control::none();
+    let values = |rows| Node {
+        op: Op::Values(Box::new(Values { rows })),
+        schema: (0..WIDTH as u32).collect(),
+        certain: Vec::new(),
+    };
+    let mut empty = Join::new(values(vec![vec![None; WIDTH]]), values(Vec::new()));
+    empty.enable_prov(Provenance::Count);
+
+    // Measure the retained allocations independently of the growth projection.
+    let mut filled = empty.clone();
+    let row = vec![Id::UNDEF; WIDTH].into_boxed_slice();
+    filled.larr.as_mut().unwrap().add(&row, 1);
+    filled.lann.as_mut().unwrap().insert(row, Ann::Count(1));
+    let output = 4 * size_of::<(Row, i64, Ann)>() + WIDTH * size_of::<Id>();
+    let peak = filled.bytes() + output as u64 + Ann::Count(1).bytes();
+    for limit in [peak - 1, peak] {
+        let mut join = empty.clone();
+        // Drop all shared slab owners before admission.
+        join.larr.as_mut().unwrap().clear();
+        join.rarr.as_mut().unwrap().clear();
+        let budget = ViewBudget::new(Some(limit), None);
+        let mut terms = Terms::default();
+        let mut pass = Pass::new(
+            snap.clone(),
+            None,
+            &[],
+            &[],
+            &mut terms,
+            &vis,
+            None,
+            &control,
+            &[],
+        );
+        pass.prov = Provenance::Count;
+        pass.budget = Some(budget.handle());
+        pass.reserve_pass(join.bytes()).unwrap();
+        let result = join.init_a(&mut pass);
+        let annotations = join.lann.as_ref().unwrap();
+        if limit < peak {
+            assert!(matches!(
+                result,
+                Err(sparkles_core::Error::BudgetExceeded(_))
+            ));
+            assert_eq!(annotations.allocation_size(), 0);
+        } else {
+            assert!(result.unwrap().is_empty());
+            assert_eq!(annotations.len(), 1);
+            assert_eq!(join.bytes(), filled.bytes());
+        }
     }
 }
