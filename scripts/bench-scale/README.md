@@ -80,7 +80,40 @@ failures, or verification mismatches exit non-zero and are recorded in `record.j
 | Graph Algorithms | `scripts/bench-scale/scale_graph.py` | 100M to 1B+ RMAT edges, `pageRank`, `wcc`, `scc`, `sssp`, `bfs`, `labelPropagation`, `clustering`, `triangleCount`, `fastRP`, k-shortest | Implemented: `sparkles`, `gapbs` (PageRank only, requires `--edges`). Hook-only: `neo4j-gds`, `kuzu` |
 | Reasoning | `scripts/bench-scale/scale_reasoning.py` | 100M to 1B+ LUBM-shaped ABox, `--storage layer` refresh, `?reasoning=demand`, optional DL tail probe | Implemented: `sparkles`, `nemo` (`--dl-ontology`), `konclude` (`--dl-ontology`). Hook-only: `elk`, `hermit` |
 | Incremental Views | `scripts/bench-scale/scale_incremental.py` | 100 active views across five families with `--rdfs` and SHACL guards under write bursts | Implemented: `sparkles`. Hook-only: `feldera`, `oxigraph`, `jena` |
-| High Concurrency | `scripts/bench-scale/scale_concurrency.py` | 100 to 1,000 clients mixing reads, durable writes, and adversarial queries (`0` OOMs, `503` counts) | Implemented: `sparkles`. Hook-only: `qlever`, `jena`, `oxigraph`, `fluree` |
+| High Concurrency | `scripts/bench-scale/scale_concurrency.py` | 100 to 1,000 clients mixing reads, durable writes, and adversarial queries (`0` OOMs, `503` counts) | Implemented: `sparkles`, opt-in `graphdb` (`standard`/`enterprise` only; skipped with `free_edition_2_query_cap` on `free`). Hook-only: `qlever`, `jena`, `oxigraph`, `fluree` |
+
+## Honest-Comparison and Peer-Strength Suite
+
+Nine additional harnesses share `scale_common.py`, accept `--scale smoke|10m|100m|1b`, and
+measure workloads where competing engines have dedicated strengths. Run them with
+`scripts/bench-scale/run-all-scale.sh --suite honest --scale smoke` or all suites together
+with `--suite all`.
+
+| Suite | Script | Workload Focus | Comparators |
+|---|---|---|---|
+| WDBench, WCOJ, RPQ | `scripts/bench-scale/scale_wdbench.py` | Wikidata-shaped BGPs, `OPTIONAL`, `LANG`/`REGEX`, `COUNT(DISTINCT)`, triangles, 4-cliques, diamonds, `*`/`+`/`?` paths | `sparkles`, `qlever`, `millenniumdb`, `virtuoso`, `oxigraph`, `jena`, opt-in `graphdb` |
+| Write Churn | `scripts/bench-scale/scale_write_churn.py` | Sustained 1-triple and 10-triple 50/50 insert/delete commits, write amplification, compaction tail latency, exact count check | `sparkles`, `oxigraph`, `jena`, opt-in `graphdb` |
+| Time-Travel and ACL | `scripts/bench-scale/scale_timetravel_acl.py` | Deep commit history (`?at=commit:N`), `diff`/`history`, bytes/commit, `[[protections]]` masking at 0%, 50%, and 99% | `sparkles`, `fluree` |
+| Multi-Tenant and Graphs | `scripts/bench-scale/scale_multitenant.py` | Persistent dataset density (RSS/dataset, open FDs, cold reopen) and high named-graph cardinality with GSP churn | `sparkles`, `jena`, opt-in `graphdb` |
+| Result Streaming | `scripts/bench-scale/scale_streaming.py` | Chunked HTTP TSV and JSON streaming (O(1) client RAM), TTFB, rows/sec, MiB/sec, server/client RSS | `sparkles`, `qlever`, `virtuoso`, opt-in `graphdb` |
+| SHACL and ShEx | `scripts/bench-scale/scale_shacl_shex.py` | Recursive shapes, `sh:zeroOrMorePath`, `sh:alternativePath`, `sh:not`, `sh:qualifiedValueShape`, `sh:sparql`, full and targeted | `sparkles`, `jena-shacl`, `pyshacl`, opt-in `graphdb` |
+| Recovery RTO and Backup | `scripts/bench-scale/scale_recovery_rto.py` | Cold-cache reopen, mid-burst `SIGKILL` WAL replay RTO, backup `create`/`verify`/`restore` throughput | `sparkles`, `jena`, `oxigraph`, `virtuoso` |
+| RDF 1.2 / RDF-star | `scripts/bench-scale/scale_rdfstar.py` | Triple-term reifications (`rdf:reifies <<( s p o )>>`), qualifiers, provenance aggregations, base+annotation joins | `sparkles`, `oxigraph`, `jena`, opt-in `graphdb` |
+| Bulk Update and Federation | `scripts/bench-scale/scale_update_federation.py` | Single-transaction `DELETE/INSERT WHERE`, loopback `SERVICE`, `VALUES` pushdown, `SERVICE SILENT` | `sparkles`, `jena`, `oxigraph`, `virtuoso`, opt-in `graphdb` |
+
+## Opt-In GraphDB Comparator
+
+GraphDB is never enabled by default. Passing `graphdb` explicitly in `--comparators` enables
+the `--graphdb-edition free|standard|enterprise` (default `free`), `--graphdb-url`,
+`--graphdb-repo`, and `--graphdb-license` (or `GRAPHDB_LICENSE_FILE`) options. When
+`--graphdb-edition free` is selected, paired Sparkles runs are pinned to one CPU core via
+`taskset -c 0` (recorded as `core_pin: "0"` in `record.json`), and `scale_concurrency.py`
+skips `graphdb` with reason `free_edition_2_query_cap`. When `standard` or `enterprise` is
+selected, Sparkles and GraphDB both run uncapped across multiple cores.
+
+GraphDB comparisons are for private local evaluation only. Results involving GraphDB must not
+be published in `docs/BENCHMARKS.md` or other public materials without written consent from
+Ontotext/Graphwise.
 
 ### Running on `stanley` (32 GiB RAM / 2 TB NVMe)
 
