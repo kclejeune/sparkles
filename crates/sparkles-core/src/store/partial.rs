@@ -269,6 +269,41 @@ fn new_terms(
 
 pub(super) use six::compact as compact_six;
 
+/// Reserve the incremental statistics share, both hub tallies, the private
+/// block cache and seven simultaneous writers before constructing a plan.
+/// Under a binding budget leave vocabulary extensions, range directories
+/// and reifier sorting to the individually metered full merge.
+pub(super) fn fits(snap: &Snapshot, opts: &crate::builder::BuildOptions) -> bool {
+    let Some(limit) = opts.memory_budget else {
+        return true;
+    };
+    let g = &snap.generation;
+    if g.meta.directory.is_some()
+        || g.vocab.find_id(crate::reifiers::RDF_REIFIES_KEY).is_some()
+        || [Perm::Spo, Perm::Pso, Perm::Osp, Perm::Gspo]
+            .iter()
+            .any(|p| {
+                snap.delta.ins[p.index()]
+                    .range(
+                        [Id::delta(0).0, 0, 0, 0]
+                            ..=[Id::delta(id::PAYLOAD_MASK).0, u64::MAX, u64::MAX, u64::MAX],
+                    )
+                    .next()
+                    .is_some()
+            })
+    {
+        return false;
+    }
+    // Include planner segments, pattern tables and their growth even if
+    // every row is a different subject and every touched signature changes.
+    let rows = g.meta.quads.saturating_add(snap.delta.inserts() as u64);
+    let fixed = STATS_CACHE_BYTES + 2 * HUB_BYTES as u64 + (7 * 8 + 16) * (1 << 20);
+    fixed
+        .saturating_add(limit / 5)
+        .saturating_add(rows.saturating_mul(1024))
+        <= limit
+}
+
 /// The plan of a partial compaction of `snap`, or why there can be none.
 #[cfg(test)]
 pub(crate) fn plan(snap: &Snapshot) -> std::result::Result<PartialPlan, String> {
@@ -1049,9 +1084,8 @@ fn admit_width(width: usize) -> Result<()> {
     Ok(())
 }
 
-/// Seek to the next incoming predicate and count its whole prefix, even
-/// when millions of subjects point to the same object. Merge the delta
-/// counts as we go so neither a row list nor a predicate map is needed.
+/// Read adjacent short predicate groups together. A long group switches
+/// to a prefix count and resumes at its successor, independent of fan-in.
 fn incoming(
     snap: &Snapshot,
     cache: &BlockCache,
@@ -1067,37 +1101,64 @@ fn incoming(
         2,
     )
     .peekable();
-    let mut p = 0;
-    loop {
-        let mut next = None;
-        ops.for_each_key_range_until(
-            cache,
-            &[x, p, 0, 0],
-            &[x, u64::MAX, u64::MAX, u64::MAX],
-            |b, s, _| {
-                next = Some(b.key(s)[1]);
-                Ok(false)
-            },
-        )?;
-        while let Some((k, (added, removed))) =
-            delta.next_if(|(k, _)| next.is_none_or(|q| k[1] < q))
-        {
+    let mut record = |q: u64, before: u64| -> Result<()> {
+        while let Some((k, (added, removed))) = delta.next_if(|(k, _)| k[1] < q) {
             if added > removed {
                 new.inn(k[1], added - removed, admit_width)?;
             }
         }
-        let Some(q) = next else { break };
-        let before = ops.count(cache, &[x, q])?;
         let (ins, del) = delta.next_if(|(k, _)| k[1] == q).map_or((0, 0), |(_, n)| n);
         let after = (before + ins).saturating_sub(del);
-        old.inn(q, before, admit_width)?;
+        if before != 0 {
+            old.inn(q, before, admit_width)?;
+        }
         if after != 0 {
             new.inn(q, after, admit_width)?;
         }
-        let Some(n) = q.checked_add(1) else { break };
-        p = n;
+        Ok(())
+    };
+    let mut p = 0;
+    loop {
+        let mut group = None;
+        let mut count = 0;
+        const SKIP: u64 = 256;
+        ops.for_each_key_range_cols(
+            cache,
+            &[x, p, 0, 0],
+            &[x, u64::MAX, u64::MAX, u64::MAX],
+            0b0011,
+            |b, s, e| {
+                for &q in &b.cols[1][s..e] {
+                    if group != Some(q) {
+                        if let Some(prev) = group {
+                            record(prev, count)?;
+                        }
+                        group = Some(q);
+                        count = 0;
+                    }
+                    count += 1;
+                    if count == SKIP {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+        let Some(q) = group else { break };
+        if count < SKIP {
+            record(q, count)?;
+            if q == u64::MAX {
+                return Ok(());
+            }
+            break;
+        }
+        record(q, ops.count(cache, &[x, q])?)?;
+        let Some(next) = q.checked_add(1) else {
+            return Ok(());
+        };
+        p = next;
     }
-    Ok(())
+    record(u64::MAX, 0)
 }
 
 fn update_charsets(
@@ -1238,6 +1299,47 @@ fn share_vocabulary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incoming_merges_short_and_skipped_predicates_with_delta_only_groups() {
+        let db = Store::in_memory(StoreOptions::default());
+        let mut data =
+            String::from("<urn:s> <urn:0> <urn:other> .\n<urn:s> <urn:z> <urn:other> .\n");
+        for (p, n) in [("a", 2), ("b", 256), ("c", 300), ("d", 1)] {
+            for i in 0..n {
+                data.push_str(&format!("<urn:s{i}> <urn:{p}> <urn:o> .\n"));
+            }
+        }
+        db.load_base(&[Source::from_bytes(
+            data.into_bytes(),
+            crate::io::RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+        crate::sparql::update::update(
+            &db,
+            "DELETE DATA { <urn:s0> <urn:b> <urn:o> . <urn:s0> <urn:d> <urn:o> } ;
+            INSERT DATA { <urn:s> <urn:0> <urn:o> . <urn:s> <urn:z> <urn:o> }",
+            &Default::default(),
+        )
+        .unwrap();
+        let snap = db.snapshot();
+        let mut old = NodeTally::default();
+        let mut new = NodeTally::default();
+        incoming(
+            &snap,
+            &BlockCache::new(1 << 20),
+            snap.lookup_iri("urn:o").unwrap().0,
+            &mut old,
+            &mut new,
+        )
+        .unwrap();
+        let (mut items, mut counts) = (Vec::new(), Vec::new());
+        old.signature(&mut items, &mut counts);
+        assert_eq!(counts, [2, 256, 300, 1]);
+        new.signature(&mut items, &mut counts);
+        assert_eq!(counts, [1, 2, 255, 300, 1]);
+    }
 
     fn plan(rewritten: u64, blocks: u64, after: u64, quads: u64, delta: u64) -> PartialPlan {
         PartialPlan {

@@ -2052,19 +2052,18 @@ impl Store {
         next_bnode: u64,
         o: &CompactOptions,
         mode: PartialMode,
-        build: crate::builder::BuildOptions,
+        mut build: crate::builder::BuildOptions,
     ) -> Result<(IndexMeta, How)> {
+        let grant = Builder::admit_merge(&mut build, self.bulk_pool())?;
         let codec = snap.generation.vocab_codec();
         let why = match mode {
             _ if o.format6 && snap.generation.meta.directory.is_none() => {
                 "conversion to Format 6 requires a full build".into()
             }
             PartialMode::Off => "partial compaction is off".to_string(),
-            // The partial path owns independent working sets; require a full
-            // build under any explicit or binding memory cap.
             _ if o.max_memory_bytes.is_some()
                 || self.private_memory.is_some()
-                || build.memory_budget.is_some() =>
+                || !partial::fits(snap, &build) =>
             {
                 "a memory limit requires an admitted full build".into()
             }
@@ -2127,6 +2126,9 @@ impl Store {
                 }
             },
         };
+        // The full path reserves its own worker grant, including when it
+        // falls back to the reference builder.
+        drop(grant);
         let meta = self.build_compacted(snap, dir, next_bnode, o, build)?;
         Ok((meta, How::Full(why)))
     }
@@ -2279,13 +2281,9 @@ impl Store {
         let force_reference_full = o.force_reference_full;
         #[cfg(not(any(test, feature = "failpoints")))]
         let force_reference_full = false;
-        // When an explicit `BuildOptions::memory_budget` is set without a compaction-level
-        // binding cap (`max_memory_bytes` / `private_memory`), route through `Builder` so the
-        // explicit budget is enforced end-to-end across every build phase.
-        let bypass_streaming_for_budget = bopts.memory_budget.is_some()
-            && o.max_memory_bytes.is_none()
-            && self.private_memory.is_none();
-        if !force_reference_full && !o.format6 && !bypass_streaming_for_budget {
+        if !force_reference_full && !o.format6 {
+            let mut bopts = bopts.clone();
+            let _grant = Builder::admit_merge(&mut bopts, self.bulk_pool())?;
             match streaming_full::try_build(
                 self,
                 snap,
@@ -2325,11 +2323,8 @@ impl Store {
         dir: &Path,
         next_bnode: u64,
         interrupt: &crate::builder::InterruptFn,
+        bopts: &crate::builder::BuildOptions,
     ) -> Result<Option<(IndexMeta, &'static str)>> {
-        let bopts = self.build_options(&snap.generation);
-        if bopts.memory_budget.is_some() {
-            return Ok(None);
-        }
         let mode = self.compaction.settings.lock().partial.unwrap_or_default();
         let codec = snap.generation.vocab_codec();
         let patterns_ok = !(bopts.patterns
@@ -2340,6 +2335,7 @@ impl Store {
         if mode != PartialMode::Off
             && bopts.vocab_codec == Some(codec)
             && patterns_ok
+            && partial::fits(snap, bopts)
             && let Ok(plan) = partial::plan_checked(snap, &**interrupt)?
             && (mode != PartialMode::Auto || plan.auto_refusal().is_none())
         {
@@ -2349,7 +2345,7 @@ impl Store {
                 dir,
                 next_bnode,
                 self.prefixes(),
-                &bopts,
+                bopts,
                 interrupt,
             )?;
             interrupt()?;
@@ -2362,7 +2358,7 @@ impl Store {
             dir,
             next_bnode,
             &CompactOptions::default(),
-            &bopts,
+            bopts,
             &peer_stop,
             interrupt,
             #[cfg(any(test, feature = "failpoints"))]
@@ -6332,7 +6328,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_memory_budget_skips_partial_and_streaming_compaction() {
+    fn explicit_memory_budget_admits_streaming_compaction() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
         let opts = StoreOptions {
@@ -6366,10 +6362,16 @@ mod tests {
         let interrupt: crate::builder::InterruptFn = Arc::new(|| Ok(()));
         assert!(
             store
-                .build_merged(&snap, &merge_dir, 0, &interrupt)
+                .build_merged(
+                    &snap,
+                    &merge_dir,
+                    0,
+                    &interrupt,
+                    &store.build_options(&snap.generation)
+                )
                 .unwrap()
-                .is_none(),
-            "build_merged must decline partial/streaming merges when memory_budget is explicitly set"
+                .is_some_and(|(_, kind)| kind == "streaming"),
+            "a small merge fits the explicit budget"
         );
 
         let msgs: Arc<Mutex<Vec<String>>> = Default::default();
@@ -6394,10 +6396,10 @@ mod tests {
             report.full_reason
         );
         assert!(
-            !collected
+            collected
                 .iter()
                 .any(|m| m == streaming_full::STREAMING_FULL_COMPLETE),
-            "explicit build memory_budget must route through Builder instead of streaming_full, saw {collected:?}"
+            "expected admitted streaming merge, saw {collected:?}"
         );
         assert_eq!(report.quads, 39);
         let check = crate::check::check(&root, &Default::default()).unwrap();

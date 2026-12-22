@@ -582,6 +582,10 @@ impl Generation {
             return Ok(id);
         }
         admit()?;
+        self.intern_base_miss(key)
+    }
+
+    fn intern_base_miss(&self, key: &[u8]) -> Result<Id> {
         let id = Id::delta(self.dvocab.insert(key)?);
         if key == crate::reifiers::RDF_REIFIES_KEY {
             self.rdf_reifies.store(id.0, Ordering::Release);
@@ -12311,16 +12315,22 @@ fn write_snapshot_with_runs(
     }
     let scope = builder.new_scope();
     let mut enc = builder.encoder(scope);
+    // Cache bytes, never encoder-local IDs, which expire at every batch flush.
     let mut keys: [Vec<u8>; 4] = Default::default();
+    let mut previous = [Id::UNDEF; 4];
     let mut push = |q: &[Id; 4]| -> Result<()> {
         for (i, id) in q.iter().enumerate() {
-            keys[i].clear();
+            if previous[i] == *id {
+                continue;
+            }
+            previous[i] = *id;
             if matches!(id.tag(), Tag::Vocab | Tag::Delta) {
-                keys[i].extend_from_slice(
-                    &snap
-                        .key(*id)
-                        .ok_or_else(|| Error::Corrupt(format!("dangling id {id:?}")))?,
-                );
+                keys[i] = snap
+                    .key(*id)
+                    .ok_or_else(|| Error::Corrupt(format!("dangling id {id:?}")))?
+                    .into_owned();
+            } else {
+                keys[i].clear();
             }
         }
         let slot = |i: usize| {

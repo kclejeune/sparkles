@@ -398,11 +398,83 @@ fn stage_row_limit(head: &Snapshot, build: &crate::builder::BuildOptions) -> usi
 /// fork's in-memory delta vocabulary and new blank nodes are numbered from the head's
 /// counter.
 struct StageEncoder {
+    batch: rustc_hash::FxHashMap<String, Option<Id>>,
+    iris: [Option<(String, Id)>; 4],
     generation: Arc<Generation>,
     next_bnode: u64,
 }
 
 impl StageEncoder {
+    // Parallel work touches only the immutable vocabulary. Apply the
+    // results in source order so labels, delta IDs and graph checks keep
+    // their original order, including across batch boundaries.
+    fn encode_batch(
+        &mut self,
+        quads: &mut Vec<Quad>,
+        labels: &mut std::collections::HashMap<String, Id>,
+        rows: &mut Vec<[Id; 4]>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        use rayon::prelude::*;
+        if quads.len() >= 256 {
+            let mut iris = Vec::with_capacity(quads.len() * 4);
+            for q in quads.iter() {
+                if let NamedOrBlankNode::NamedNode(n) = &q.subject {
+                    iris.push(n.as_str());
+                }
+                iris.push(q.predicate.as_str());
+                if let Term::NamedNode(n) = &q.object {
+                    iris.push(n.as_str());
+                }
+                if let GraphName::NamedNode(n) = &q.graph_name {
+                    iris.push(n.as_str());
+                }
+            }
+            iris.sort_unstable();
+            iris.dedup();
+            let keys: Vec<_> = iris.iter().map(|iri| id::iri_key(iri)).collect();
+            self.generation.vocab.prefetch_keys(&keys);
+            let ids = keys
+                .par_iter()
+                .with_min_len(64)
+                .map(|k| self.generation.base_id_for_write(k))
+                .collect::<Result<Vec<_>>>()?;
+            self.batch
+                .extend(iris.into_iter().map(str::to_owned).zip(ids));
+        }
+        for q in quads.drain(..) {
+            if rows.len().is_multiple_of(INTERRUPT_EVERY as usize) {
+                check()?;
+            }
+            rows.push(self.encode_quad(&q, labels)?);
+        }
+        self.batch.clear();
+        Ok(())
+    }
+
+    fn iri(&mut self, slot: usize, iri: &str) -> Result<Id> {
+        if let Some((last, id)) = &self.iris[slot]
+            && last == iri
+        {
+            return Ok(*id);
+        }
+        let id = match self.batch.get_mut(iri) {
+            Some(Some(id)) => *id,
+            Some(slot) => {
+                let id = self.generation.intern_base_miss(&id::iri_key(iri))?;
+                *slot = Some(id);
+                id
+            }
+            None => self.intern_key(&id::iri_key(iri))?,
+        };
+        // Short IRIs fit the fixed per-row staging allowance. Never retain
+        // an additional copy of an arbitrarily long input term.
+        if iri.len() <= 128 {
+            self.iris[slot] = Some((iri.to_owned(), id));
+        }
+        Ok(id)
+    }
+
     fn intern_key(&mut self, key: &[u8]) -> Result<Id> {
         self.generation.intern_key(key)
     }
@@ -482,13 +554,14 @@ impl StageEncoder {
         labels: &mut std::collections::HashMap<String, Id>,
     ) -> Result<[Id; 4]> {
         let s = match &q.subject {
-            NamedOrBlankNode::NamedNode(n) => self.intern_key(&id::iri_key(n.as_str()))?,
+            NamedOrBlankNode::NamedNode(n) => self.iri(0, n.as_str())?,
             NamedOrBlankNode::BlankNode(b) => {
                 self.intern_scoped(&Term::BlankNode(b.clone()), labels)?
             }
         };
-        let p = self.intern_key(&id::iri_key(q.predicate.as_str()))?;
+        let p = self.iri(1, q.predicate.as_str())?;
         let o = match &q.object {
+            Term::NamedNode(n) => self.iri(2, n.as_str())?,
             t @ (Term::BlankNode(_) | Term::Triple(_)) => self.intern_scoped(t, labels)?,
             Term::Literal(l) if crate::sparql::cdt::may_name_bnodes(l) => {
                 self.intern_scoped(&q.object, labels)?
@@ -500,7 +573,7 @@ impl StageEncoder {
             GraphName::NamedNode(n) if crate::managed::builtin(n.as_str()) => {
                 return Err(crate::managed::protected(n.as_str()));
             }
-            GraphName::NamedNode(n) => self.intern_key(&id::iri_key(n.as_str()))?,
+            GraphName::NamedNode(n) => self.iri(3, n.as_str())?,
             GraphName::BlankNode(b) => self.intern_scoped(&Term::BlankNode(b.clone()), labels)?,
         };
         Ok([s, p, o, g])
@@ -650,6 +723,8 @@ impl Stage {
                 end_bnode: next_bnode,
             },
             StageEncoder {
+                batch: Default::default(),
+                iris: Default::default(),
                 generation: fork,
                 next_bnode,
             },
@@ -974,6 +1049,12 @@ impl Store {
             return Ok(None);
         }
         let mut remaining = allowance - fork_bytes;
+        // Price the owned rows (at most 256 KiB of term data), their
+        // distinct keys, sorted probes and hash table before parsing.
+        let batched = remaining >= 16 << 20 && self.opts.build.threads > 1;
+        if batched {
+            remaining -= 4 << 20;
+        }
         let (mut stage, mut enc) = Stage::on(head, commit, next_bnode);
         let mut prefixes = BTreeMap::new();
         let mut over = false;
@@ -981,9 +1062,11 @@ impl Store {
             o.check().map_err(SparqlLoadError::Store)?;
             let mut labels = std::collections::HashMap::new();
             let mut sink_err: Option<Error> = None;
+            let mut batch = Vec::new();
+            let mut bytes = 0u64;
             let res = crate::io::parse_source_into(s, |q| {
                 let step = (|| -> Result<()> {
-                    if stage.rows.len().is_multiple_of(INTERRUPT_EVERY as usize) {
+                    if (stage.rows.len() + batch.len()).is_multiple_of(INTERRUPT_EVERY as usize) {
                         o.check()?;
                     }
                     if s.skip_dump_record(&q) {
@@ -1011,18 +1094,28 @@ impl Store {
                         over = true;
                         return Err(Error::Cancelled);
                     };
+                    let price = remaining - left;
                     remaining = left;
-                    if stage.rows.len() >= max {
+                    if stage.rows.len() + batch.len() >= max {
                         over = true;
                         return Err(Error::Cancelled);
                     }
                     // Vec's default growth could round past a non-power-of-two limit.
-                    let len = stage.rows.len();
+                    let len = stage.rows.len() + batch.len();
                     if len == stage.rows.capacity() {
                         let next = (len * 2).max(4).min(max);
-                        stage.rows.reserve_exact(next - len);
+                        stage.rows.reserve_exact(next - stage.rows.len());
                     }
-                    stage.rows.push(enc.encode_quad(&q, &mut labels)?);
+                    if batched && (batch.len() == 512 || bytes.saturating_add(price) > 1 << 20) {
+                        enc.encode_batch(&mut batch, &mut labels, &mut stage.rows, &|| o.check())?;
+                        bytes = 0;
+                    }
+                    if batched && price <= 1 << 20 {
+                        batch.push(q);
+                        bytes += price;
+                    } else {
+                        stage.rows.push(enc.encode_quad(&q, &mut labels)?);
+                    }
                     Ok(())
                 })();
                 if let Err(e) = step {
@@ -1043,6 +1136,8 @@ impl Store {
             if let Some(e) = sink_err {
                 return Err(SparqlLoadError::Store(e));
             }
+            enc.encode_batch(&mut batch, &mut labels, &mut stage.rows, &|| o.check())
+                .map_err(SparqlLoadError::Store)?;
             let p = res.map_err(|e| {
                 classify_source_error(e, matches!(s.data, crate::io::SourceData::File(_)))
             })?;
@@ -1197,20 +1292,6 @@ impl Store {
                 need,
             )?
             .building(&dir);
-            // The partial and streaming compaction plans own independent
-            // budgets. In particular their base vocabulary remap can dwarf
-            // this stage's rows. When a process pool or explicit build
-            // `memory_budget` is configured, use the admitted builder before
-            // either merge can allocate scratch.
-            if self.bulk_pool().is_none()
-                && self.opts.build.memory_budget.is_none()
-                && let Some((meta, how)) =
-                    self.build_merged(&view, &dir, stage.end_bnode, &interrupt)?
-            {
-                kinds.push(how);
-                return Ok(meta);
-            }
-            kinds.push("reference");
             let mut bopts = self.build_options(&view.generation);
             if let Some(budget) = bopts.memory_budget {
                 let remaining = budget.saturating_sub(retained_stage_bytes);
@@ -1223,6 +1304,26 @@ impl Store {
                 }
                 bopts.memory_budget = Some(remaining);
             }
+            {
+                // The stage owns its separate grant through publication. Price
+                // all merge phases against the remaining build allowance.
+                let _grant = Builder::admit_merge(&mut bopts, self.bulk_pool())?;
+                #[cfg(test)]
+                if let Some(bytes) = bopts.memory_budget {
+                    LAST_STAGED_BUDGET_FOR_TEST.set(Some((
+                        retained_stage_bytes,
+                        bytes,
+                        self.bulk_pool().map_or(0, |p| p.granted()),
+                    )));
+                }
+                if let Some((meta, how)) =
+                    self.build_merged(&view, &dir, stage.end_bnode, &interrupt, &bopts)?
+                {
+                    kinds.push(how);
+                    return Ok(meta);
+                }
+            }
+            kinds.push("reference");
             bopts.first_bnode = stage.end_bnode;
             let builder = Builder::admitted(&dir, bopts, self.bulk_pool())?
                 .with_volume(volume)

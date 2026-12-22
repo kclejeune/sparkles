@@ -621,10 +621,32 @@ impl Builder {
         mut opts: BuildOptions,
         pool: Option<&Arc<crate::sparql::pool::QueryPool>>,
     ) -> Result<Builder> {
+        let (plan, grant) = Self::admit_plan(&mut opts, pool)?;
+        let mut builder = Self::with_plan(dir, opts, plan)?;
+        builder._grant = grant;
+        Ok(builder)
+    }
+
+    pub(crate) fn admit_merge(
+        opts: &mut BuildOptions,
+        pool: Option<&Arc<crate::sparql::pool::QueryPool>>,
+    ) -> Result<Option<sparkles_budget::MemoryLease>> {
+        if pool.is_none() {
+            return Ok(None);
+        }
+        let (plan, grant) = Self::admit_plan(opts, pool)?;
+        opts.memory_budget = Some(plan.bytes as u64);
+        Ok(grant)
+    }
+
+    fn admit_plan(
+        opts: &mut BuildOptions,
+        pool: Option<&Arc<crate::sparql::pool::QueryPool>>,
+    ) -> Result<(BuildPlan, Option<sparkles_budget::MemoryLease>)> {
+        let host = BuildPlan::new(opts)?;
         let Some(pool) = pool else {
-            return Self::new(dir, opts);
+            return Ok((host, None));
         };
-        let host = BuildPlan::new(&mut opts)?;
         let bytes = (pool.capacity() / 2)
             .max(128 << 20)
             .min(host.bytes as u64)
@@ -637,11 +659,9 @@ impl Builder {
                 requested: minimum,
             })
         })?;
-        let plan = BuildPlan::for_bytes(&mut opts, minimum as usize)?;
+        let plan = BuildPlan::for_bytes(opts, minimum as usize)?;
         tracing::debug!(target: "sparkles::builder", ?plan, "admitted bulk working sets");
-        let mut builder = Self::with_plan(dir, opts, plan)?;
-        builder._grant = Some(grant);
-        Ok(builder)
+        Ok((plan, Some(grant)))
     }
 
     fn with_plan(dir: &Path, opts: BuildOptions, memory: BuildPlan) -> Result<Builder> {

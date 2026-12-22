@@ -273,7 +273,9 @@ fn a_staged_load_of_known_terms_rewrites_the_head_blocks_in_part() {
     // A base with no delta: every term the load names is in the base vocabulary, so the
     // merged delta adds no terms and the partial rewrite applies.
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), options()).unwrap();
+    let mut opts = options();
+    opts.build = opts.build.with_memory_budget(1 << 30);
+    let store = Store::open(dir.path(), opts).unwrap();
     let mut base = String::new();
     for i in 0..400 {
         base.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
@@ -284,6 +286,8 @@ fn a_staged_load_of_known_terms_rewrites_the_head_blocks_in_part() {
         "the base holds everything"
     );
     store.compaction.settings.lock().partial = Some(PartialMode::Always);
+    let pool = crate::sparql::pool::QueryPool::new(2 << 30);
+    store.bind_bulk_pool(&pool);
     let mut text = String::new();
     for i in 0..50 {
         text.push_str(&format!("<urn:s{i}> <urn:p> \"v{}\" .\n", i + 1));
@@ -297,6 +301,7 @@ fn a_staged_load_of_known_terms_rewrites_the_head_blocks_in_part() {
         "the merge rewrote the touched blocks"
     );
     assert_eq!(r.commit.inserted, 50);
+    assert_eq!(pool.granted(), 0);
     let plain_dir = tempfile::tempdir().unwrap();
     let plain = Store::open(plain_dir.path(), options()).unwrap();
     plain.load(&[source(&base)]).unwrap();
@@ -1663,7 +1668,7 @@ fn a_large_base_remap_cannot_escape_a_tight_staging_grant() {
         .load(&[source(&"<urn:new> <urn:p> <urn:n> .\n".repeat(6))])
         .unwrap();
     let (kinds, _, _) = last_staged().expect("the input itself fits the staging grant");
-    assert_eq!(kinds, ["reference"]);
+    assert_eq!(kinds, ["streaming"]);
     assert_eq!(pool.granted(), 0);
     assert_eq!(store.snapshot().len(), 8193);
     assert!(has_subject(&store.snapshot(), "urn:new"));
@@ -1746,7 +1751,7 @@ fn explicit_build_memory_budget_caps_staged_load_and_merge_allowances() {
 }
 
 #[test]
-fn explicit_build_memory_budget_staged_load_uses_reference_builder() {
+fn explicit_build_memory_budget_staged_load_uses_admitted_merge() {
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options();
     opts.build = opts.build.with_memory_budget(256 << 20);
@@ -1756,8 +1761,7 @@ fn explicit_build_memory_budget_staged_load_uses_reference_builder() {
         base.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
     }
     store.load(&[source(&base)]).unwrap();
-    // Force PartialMode::Always to prove explicit memory_budget still bypasses
-    // partial and streaming merges in favor of the admitted reference Builder.
+    // A full streaming merge fits even when the partial plan would not.
     store.compaction.settings.lock().partial = Some(PartialMode::Always);
     let mut delta = String::new();
     for i in 0..20 {
@@ -1769,8 +1773,8 @@ fn explicit_build_memory_budget_staged_load_uses_reference_builder() {
     let (kinds, _, _) = last_staged().expect("expected staged load on nonempty store");
     assert_eq!(
         kinds,
-        ["reference"],
-        "explicit build memory_budget must route staged merge through Builder"
+        ["streaming"],
+        "explicit build memory_budget should admit the streaming merge"
     );
     let (retained, builder_bytes, _) = LAST_STAGED_BUDGET_FOR_TEST
         .get()
@@ -1832,7 +1836,7 @@ fn explicit_build_memory_budget_deducts_staging_allowance_for_builder() {
         LAST_STAGED_BUDGET_FOR_TEST.set(None);
         store.load(&[source(&delta)]).unwrap();
         let (kinds, _, _) = last_staged().expect("256 MiB budget should allow staged load");
-        assert_eq!(kinds, ["reference"]);
+        assert_eq!(kinds, ["streaming"]);
         let (retained, builder_bytes, peak_pool_granted) = LAST_STAGED_BUDGET_FOR_TEST
             .get()
             .expect("expected live builder budget sample");
@@ -1867,7 +1871,7 @@ fn explicit_build_memory_budget_deducts_staging_allowance_for_builder() {
         LAST_STAGED_BUDGET_FOR_TEST.set(None);
         store.load(&[source(&delta)]).unwrap();
         let (kinds, _, _) = last_staged().expect("192 MiB budget should allow staged load");
-        assert_eq!(kinds, ["reference"]);
+        assert_eq!(kinds, ["streaming"]);
         let (retained, builder_bytes, peak_pool_granted) = LAST_STAGED_BUDGET_FOR_TEST
             .get()
             .expect("expected live builder budget sample");
@@ -1916,4 +1920,27 @@ fn packed_wal_replay_recovers_every_permutation_before_later_changes() {
     let got = store.snapshot();
     assert_eq!(got.len(), 4199);
     assert_eq!(before, Perm::ALL.map(|p| keys(&got, p)));
+}
+
+#[test]
+fn stage_lookup_batches_keep_source_order_and_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = tempfile::tempdir().unwrap();
+    let mut opts = options();
+    opts.build.threads = 2;
+    opts.build = opts.build.with_memory_budget(1 << 30);
+    let store = Store::open(dir.path(), opts).unwrap();
+    let other = Store::open(reference.path(), options()).unwrap();
+    let base = (0..600)
+        .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> .\n"))
+        .collect::<String>();
+    let input = (0..1300)
+        .map(|i| format!("<urn:s{i}> <urn:q> _:a <urn:g> .\n"))
+        .collect::<String>();
+    for db in [&store, &other] {
+        db.load(&[source(&base)]).unwrap();
+        db.load(&[source(&input), source("_:a <urn:q> <urn:o> .")])
+            .unwrap();
+    }
+    assert_eq!(dump(&store), dump(&other));
 }
