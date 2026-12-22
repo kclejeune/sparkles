@@ -609,7 +609,7 @@ impl NativeDataset {
         if let Some(limit) = evidence_raw_limit(&op) {
             sparkles::evidence::binding::check_raw_bytes(args.as_bytes(), limit).map_err(err)?;
         }
-        use sparkles_mcp::mcp::embedded::Operation;
+        use sparkles::agent_memory::Operation;
         let memory = match op.as_str() {
             "memory.recall" => Some(Operation::Recall),
             "memory.linkEntities" => Some(Operation::Link),
@@ -1661,7 +1661,7 @@ fn run_admin(
             let report = ds.validation().shacl(
                 &shapes,
                 &sparkles_shacl::ValidateOptions {
-                    cancel: Some(flag.clone()),
+                    cancellation: Some(sparkles::task::Cancellation::from_flags([flag.clone()])),
                     timeout: ctl
                         .deadline
                         .map(|d| d.saturating_duration_since(Instant::now())),
@@ -1697,7 +1697,7 @@ fn run_admin(
                 &compiled,
                 &map,
                 &sparkles_shex::ValidateOptions {
-                    cancel: Some(flag.clone()),
+                    cancellation: Some(sparkles::task::Cancellation::from_flags([flag.clone()])),
                     timeout: ctl
                         .deadline
                         .map(|d| d.saturating_duration_since(Instant::now())),

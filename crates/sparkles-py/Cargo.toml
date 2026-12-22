@@ -22,7 +22,6 @@ crate-type = ["cdylib"]
 doctest = false
 
 [dependencies]
-sparkles-mcp = { path = "../sparkles-mcp", default-features = false }
 pyo3 = { version = "0.29", features = ["abi3-py310"] }
 sparkles = { path = "../sparkles", features = ["zstd", "brotli"] }
 sparkles-binding-support = { path = "../sparkles-binding-support" }
@@ -46,15 +45,15 @@ nix = { version = "0.31.3", default-features = false }
 [features]
 default = ["reasoning", "ontology", "shacl", "shex", "text", "geo", "backup", "graphql", "mimalloc"]
 # the same names as the server's features
-reasoning = ["sparkles-mcp/reasoning", "dep:sparkles-reasoner", "sparkles/reasoning"]
+reasoning = ["dep:sparkles-reasoner", "sparkles/reasoning"]
 # the OWL 2 ontology handle (`Dataset.ontology`, spec F21)
-ontology = ["sparkles-mcp/ontology", "reasoning", "sparkles/ontology"]
-shacl = ["sparkles-mcp/shacl", "dep:sparkles-shacl", "sparkles/shacl"]
-shex = ["sparkles-mcp/shex", "dep:sparkles-shex", "sparkles/shex"]
-text = ["sparkles-mcp/text", "sparkles/text"]
-geo = ["sparkles-mcp/geo", "sparkles/geo"]
-backup = ["sparkles-mcp/backup", "sparkles/backup", "sparkles/backup-s3"]
-graphql = ["sparkles-mcp/graphql", "sparkles/graphql"]
+ontology = ["reasoning", "sparkles/ontology"]
+shacl = ["dep:sparkles-shacl", "sparkles/shacl"]
+shex = ["dep:sparkles-shex", "sparkles/shex"]
+text = ["sparkles/text"]
+geo = ["sparkles/geo"]
+backup = ["sparkles/backup", "sparkles/backup-s3"]
+graphql = ["sparkles/graphql"]
 # mimalloc as the global allocator of the library's own allocations, as in the server
 mimalloc = ["dep:sparkles-alloc"]
 

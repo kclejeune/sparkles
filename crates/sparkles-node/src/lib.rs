@@ -44,7 +44,7 @@ fn err(e: EngineError) -> napi::Error {
     use sparkles::{ErrorCategory as C, ErrorExt};
     let kind = match &e {
         EngineError::Component(c) if c.component == "memory" => {
-            sparkles_mcp::mcp::embedded::error_class(c)
+            sparkles::agent_memory::error_class(c)
         }
         _ => match e.category() {
             C::SparqlSyntax => "SparqlSyntaxError",
