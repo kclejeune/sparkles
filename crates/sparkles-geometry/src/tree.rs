@@ -371,14 +371,30 @@ enum TreeData {
     },
 }
 
+// Flatbush stores child positions in coordinate slots, four per node.
+// The greatest position is the first child of the root. Count all levels
+// below that child level before allowing geo-index to allocate the tree.
+fn fits_layout(items: u64) -> bool {
+    if items == 0 || items > u64::from(u32::MAX) {
+        return false;
+    }
+    let mut width = items;
+    let mut below = 0;
+    while width > u64::from(NODE_SIZE) {
+        below += width;
+        width = width.div_ceil(u64::from(NODE_SIZE));
+    }
+    u32::try_from(4 * below).is_ok() && (below + width + 1) * 20 + 8 <= isize::MAX as u64
+}
+
 impl PackedTree {
-    /// Pack `boxes` (`None` without boxes); the tree's item `i` is the `i`-th box.
+    /// Pack `boxes` (`None` for empty or unrepresentable input); the tree's item `i` is the `i`-th box.
     pub fn pack(boxes: impl ExactSizeIterator<Item = [f32; 4]>) -> Option<PackedTree> {
         let n = boxes.len();
-        if n == 0 {
+        if !fits_layout(n as u64) {
             return None;
         }
-        let mut b = RTreeBuilder::<f32>::new_with_node_size(n as u32, NODE_SIZE);
+        let mut b = RTreeBuilder::<f32>::new_with_node_size(u32::try_from(n).ok()?, NODE_SIZE);
         for x in boxes {
             b.add(x[0], x[1], x[2], x[3]);
         }
@@ -398,6 +414,9 @@ impl PackedTree {
         len: usize,
         items: u64,
     ) -> Option<Self> {
+        if !fits_layout(items) {
+            return None;
+        }
         let b = (*file).as_ref().get(at..at.checked_add(len)?)?;
         if !(b.as_ptr() as usize).is_multiple_of(8) {
             return None;
@@ -779,6 +798,17 @@ mod tests {
         let hilbert = count * size_of::<(u32, u32)>();
         let peak = tree.bytes() + (leaf_copies + hilbert) as u64;
         assert!(PackedTree::estimate_bytes(count) >= peak);
+    }
+
+    #[test]
+    fn flatbush_coordinate_limit_precedes_item_limit() {
+        #[cfg(target_pointer_width = "64")]
+        assert!(fits_layout(1_006_632_960));
+        assert!(!fits_layout(1_006_632_961));
+        assert!(!fits_layout(1 << 32));
+        assert!(
+            PackedTree::pack((0..1_006_632_961usize).map(|_| panic!("must not iterate"))).is_none()
+        );
     }
 
     #[test]

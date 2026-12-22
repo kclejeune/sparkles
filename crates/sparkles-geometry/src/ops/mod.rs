@@ -6,6 +6,7 @@ pub mod aeqd;
 pub mod cells;
 pub mod construct;
 pub mod distance;
+mod edges;
 pub mod hull;
 pub mod measure;
 pub mod overlay;

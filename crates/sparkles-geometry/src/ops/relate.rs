@@ -16,6 +16,7 @@
 //!   other relation (`rcc8dc` included, since it is not a region).
 
 use super::cells::{RegionApprox, Side};
+use super::edges::Edges;
 use super::{OpError, guarded, in_crs, type_error};
 use crate::geom::Geom;
 use crate::{GeomRef, Relation};
@@ -111,6 +112,7 @@ pub fn pattern_needs_intersection(pattern: &str) -> Result<bool, OpError> {
 /// once). It is not `Send`: build one per thread or per pull.
 pub struct Prepared {
     g: GeomRef,
+    edges: Option<Edges>,
     /// `None` for an empty geometry, or when preparing failed (tests then use the
     /// plain geometry)
     prep: Option<PreparedGeometry<'static, Geometry<f64>>>,
@@ -139,7 +141,15 @@ impl Prepared {
                 .flatten()
                 .map(Arc::new)
         };
+        let edges = if approx.is_some() {
+            guarded("edge directory", || Edges::build(&g.g))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         Prepared {
+            edges,
             g,
             prep,
             facts,
@@ -325,6 +335,18 @@ impl Prepared {
             .saturating_add(2048)
     }
 
+    fn edge_bytes(g: &Geom) -> usize {
+        if matches!(&g.g, Geometry::Polygon(p) if p.interiors().is_empty())
+            && g.vertices >= super::cells::MIN_VERTICES
+        {
+            // Include packed metadata and builder scratch.
+            (crate::tree::PackedTree::estimate_bytes(g.vertices as usize) as usize)
+                .saturating_add(1024)
+        } else {
+            0
+        }
+    }
+
     /// Guaranteed upper bound on retained [`Prepared::mem_size`] for `g` (without
     /// transient construction scratch), used to size retained cache eviction budgets.
     pub fn estimate_retained_mem_size(g: &Geom) -> usize {
@@ -339,6 +361,7 @@ impl Prepared {
         std::mem::size_of::<Prepared>()
             .saturating_add(Self::retained_prep_bytes(g))
             .saturating_add(approx_retained)
+            .saturating_add(Self::edge_bytes(g))
     }
 
     /// Guaranteed upper bound on peak heap allocation during [`Prepared::new`] (and on
@@ -373,6 +396,7 @@ impl Prepared {
         std::mem::size_of::<Prepared>()
             .saturating_add(retained_prep)
             .saturating_add(peak_extra)
+            .saturating_add(Self::edge_bytes(g))
     }
 
     /// Upper bound on physical heap bytes retained by this prepared acceleration structure
@@ -391,6 +415,7 @@ impl Prepared {
         std::mem::size_of::<Prepared>()
             .saturating_add(prep_bytes)
             .saturating_add(owned_approx)
+            .saturating_add(self.edges.as_ref().map_or(0, |e| e.bytes() + 1024))
     }
 
     /// The matrix of `(self, b)`, with `b`'s facts `fb`, when the approximation decides
@@ -412,11 +437,21 @@ impl Prepared {
             None if approx.interior_contains_box(box_b) => Some(Side::Inside),
             None if !approx.outer_intersects_box(box_b) => Some(Side::Outside),
             None if b_approx.is_some_and(|ba| !approx.outers_intersect(ba)) => Some(Side::Outside),
-            None => None,
+            None => self.edges.as_ref()?.side(&self.g.g, rb),
         }?;
         match side {
             Side::Inside => static_inside_matrix(fb.dim, fb.areal, false),
             Side::Outside => static_outside_matrix(fb.dim, fb.areal),
+        }
+    }
+
+    fn edge_matrix(&self, other: &Facts) -> Option<IntersectionMatrix> {
+        if other.dim != 0 && !(other.dim == 2 && other.areal) {
+            return None;
+        }
+        match self.edges.as_ref()?.side(&self.g.g, other.rect?)? {
+            Side::Inside => static_inside_matrix(other.dim, other.areal, false),
+            Side::Outside => static_outside_matrix(other.dim, other.areal),
         }
     }
 
@@ -463,6 +498,9 @@ impl Prepared {
         ) {
             return Ok((v, true));
         }
+        if let Some(im) = self.edge_matrix(&fb) {
+            return Ok((holds(&im, r, self.facts.dim, fb.dim), true));
+        }
         let im = self.matrix(&b, r.local())?;
         Ok((holds(&im, r, self.facts.dim, fb.dim), false))
     }
@@ -495,6 +533,9 @@ impl Prepared {
             r,
         ) {
             return Ok((v, true));
+        }
+        if let Some(im) = self.edge_matrix(&other.facts) {
+            return Ok((holds(&im, r, self.facts.dim, other.facts.dim), true));
         }
         let im = self.matrix_prepared(other, r.local())?;
         Ok((holds(&im, r, self.facts.dim, other.facts.dim), false))
