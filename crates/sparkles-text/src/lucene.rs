@@ -64,12 +64,13 @@ impl Matchers {
     /// Which of a literal's tokens (position and text) the query matches.
     pub fn marks(&self, toks: &[(usize, &str)]) -> Vec<bool> {
         let mut out: Vec<bool> = toks.iter().map(|(_, t)| self.matches(t)).collect();
+        let mut hit = Vec::new();
         for (words, prefix) in &self.phrases {
             for start in 0..toks.len() {
                 let base = toks[start].0;
                 // the token at each phrase position, matched in order
                 let mut at = start;
-                let mut hit = Vec::with_capacity(words.len());
+                hit.clear();
                 for (k, (off, w)) in words.iter().enumerate() {
                     while at < toks.len() && toks[at].0 < base + off {
                         at += 1;
@@ -84,7 +85,7 @@ impl Matchers {
                     hit.push(at);
                 }
                 if hit.len() == words.len() {
-                    hit.into_iter().for_each(|i| out[i] = true);
+                    hit.iter().for_each(|&i| out[i] = true);
                 }
             }
         }

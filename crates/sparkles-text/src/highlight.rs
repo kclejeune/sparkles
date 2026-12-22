@@ -21,18 +21,23 @@ pub fn highlight(
     analyzer: &mut TextAnalyzer,
 ) -> Option<String> {
     // tokens: byte range, and whether the query matches them
-    let mut all = Vec::new();
+    // The analyzer reuses its token. Copy normalized bytes into one arena
+    // and keep byte offsets separate from positions used by phrase queries.
+    let mut arena = String::new();
+    let mut toks = Vec::new();
     let mut stream = analyzer.token_stream(text);
     while let Some(t) = stream.next() {
-        all.push((t.position, t.text.clone(), t.offset_from, t.offset_to));
+        let start = arena.len();
+        arena.push_str(&t.text);
+        toks.push((t.offset_from, t.offset_to, t.position, start..arena.len()));
     }
-    let marks = m.marks(&all.iter().map(|t| (t.0, t.1.as_str())).collect::<Vec<_>>());
-    let toks: Vec<(usize, usize, Option<String>)> = all
-        .into_iter()
-        .zip(marks)
-        .map(|((_, t, from, to), hit)| (from, to, hit.then_some(t)))
-        .collect();
-    if toks.iter().all(|t| t.2.is_none()) {
+    let marks = m.marks(
+        &toks
+            .iter()
+            .map(|t| (t.2, &arena[t.3.clone()]))
+            .collect::<Vec<_>>(),
+    );
+    if !marks.contains(&true) {
         return None;
     }
     // fragments: the byte offset each starts at, and its tokens. As in Lucene, the first
@@ -42,7 +47,7 @@ pub fn highlight(
     let mut chars = 0usize;
     let mut at = 0usize;
     let mut n = 1usize;
-    for (i, &(_, to, _)) in toks.iter().enumerate() {
+    for (i, &(_, to, ..)) in toks.iter().enumerate() {
         chars += text[at..to].chars().count();
         at = to;
         if i > 0 && chars >= opts.frag_size.saturating_mul(n) {
@@ -55,11 +60,14 @@ pub fn highlight(
         let end = frags.get(f + 1).map_or(text.len(), |n| n.0);
         (frags[f].0, end)
     };
-    let score = |r: &std::ops::Range<usize>| {
-        let mut words: Vec<&str> = toks[r.clone()]
-            .iter()
-            .filter_map(|t| t.2.as_deref())
-            .collect();
+    let mut words = Vec::new();
+    let mut score = |r: &std::ops::Range<usize>| {
+        words.clear();
+        words.extend(
+            r.clone()
+                .filter(|&i| marks[i])
+                .map(|i| &arena[toks[i].3.clone()]),
+        );
         words.sort_unstable();
         words.dedup();
         words.len()
@@ -68,8 +76,12 @@ pub fn highlight(
     let mut best: Vec<(usize, usize, usize)> = (0..frags.len())
         .map(|f| (f, f, score(&frags[f].1)))
         .collect();
-    best.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
-    best.truncate(opts.max_frags);
+    let rank = |f: &(usize, usize, usize)| (std::cmp::Reverse(f.2), f.0);
+    if best.len() > opts.max_frags {
+        best.select_nth_unstable_by_key(opts.max_frags, rank);
+        best.truncate(opts.max_frags);
+    }
+    best.sort_unstable_by_key(rank);
     let mut best: Vec<Option<(usize, usize, usize)>> = best.into_iter().map(Some).collect();
     if opts.join_frags {
         // merge kept fragments that follow each other in the text; the merged one takes
@@ -102,8 +114,9 @@ pub fn highlight(
             let (_, end) = bounds(last);
             let mut s = String::new();
             let mut pos = start;
-            for &(from, to, ref hit) in &toks[frags[first].1.start..frags[last].1.end] {
-                if hit.is_some() {
+            for i in frags[first].1.start..frags[last].1.end {
+                let (from, to, ..) = toks[i];
+                if marks[i] {
                     s.push_str(&text[pos..from]);
                     s.push_str(&opts.start);
                     s.push_str(&text[from..to]);
