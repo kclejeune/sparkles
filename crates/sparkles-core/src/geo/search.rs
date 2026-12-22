@@ -911,7 +911,7 @@ impl WindowIter {
                                                     rechecked.capacity(),
                                                 ))?;
                                             }
-                                            pending.push_back(Hit::new(r, e.clone()));
+                                            pending.push_back(Hit::new(r, e.into_arc()));
                                         }
                                     }
                                 }
@@ -952,7 +952,7 @@ impl WindowIter {
                                                         rechecked.capacity(),
                                                     ))?;
                                                 }
-                                                pending.push_back(Hit::new(r, e.clone()));
+                                                pending.push_back(Hit::new(r, e.into_arc()));
                                             }
                                         }
                                     } else {
@@ -1761,9 +1761,14 @@ impl NearestIter {
                         }
                         if f.base_valid(r)
                             && let Some(en) = base.column.base_entry(r.o)
-                            && !super::column::entry_all_coords_in_wgs84_bounds(en)
+                            && !super::column::entry_all_coords_in_wgs84_bounds(&en)
                         {
-                            push_heap(&mut heap, Entry::exception(r, en.clone(), false), 0, admit)?;
+                            push_heap(
+                                &mut heap,
+                                Entry::exception(r, en.into_arc(), false),
+                                0,
+                                admit,
+                            )?;
                         }
                     }
                 }
@@ -2096,10 +2101,10 @@ impl NearestIter {
                                             && let Some(en) = base.column.base_entry(r.o)
                                             && (base.column.base_all_in_wgs84_bounds()
                                                 || super::column::entry_all_coords_in_wgs84_bounds(
-                                                    en,
+                                                    &en,
                                                 ))
                                         {
-                                            let child = Entry::row(lb, r, en.clone());
+                                            let child = Entry::row(lb, r, en.into_arc());
                                             if exceeds_max_metres(child.lb, max_metres) {
                                                 continue;
                                             }

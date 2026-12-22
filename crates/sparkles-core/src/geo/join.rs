@@ -946,11 +946,32 @@ fn dual_tree_pairs(
     sink: &mut dyn FnMut(&[Pair]) -> Result<()>,
 ) -> Result<bool> {
     ctx.check()?;
-    let (Some(tree_l), Some(tree_r)) = (
-        PackedTree::pack(lb.iter().map(|&i| round_out(left[i].bbox84))),
-        PackedTree::pack(rb.iter().map(|&i| round_out(right[i].bbox84))),
-    ) else {
-        return Ok(true);
+    // Expand the smaller side exactly as the one-tree probe does. Packing
+    // the expanded leaves makes *every* parent, sweep and resumed descent
+    // conservative. A split window would duplicate leaves, so retain the
+    // single-tree path for those joins before emitting any pairs.
+    let distance = matches!(exact.test, JoinTest::Within { .. });
+    let pack = |items: &[JoinItem], ids: &[usize], expand: bool| {
+        let mut split = false;
+        let tree = PackedTree::pack(ids.iter().map(|&i| {
+            let b = items[i].bbox84;
+            if distance && expand {
+                let w = windows(exact.test, b);
+                if let [one] = w.as_slice() {
+                    return round_out(*one);
+                }
+                split = true;
+            }
+            round_out(b)
+        }));
+        tree.filter(|_| !split)
+    };
+    let Some(tree_l) = pack(left, lb, lb.len() <= rb.len()) else {
+        return Ok(false);
+    };
+    ctx.check()?;
+    let Some(tree_r) = pack(right, rb, rb.len() < lb.len()) else {
+        return Ok(false);
     };
     // Settle packing scratch to retained tree storage before admitting traversal state.
     tree_charge.resize(tree_l.bytes().saturating_add(tree_r.bytes()))?;
@@ -1185,11 +1206,7 @@ pub fn pairs(
         || rb
             .iter()
             .any(|&i| right[i].geom.vertices >= PREPARE_MIN_VERTICES);
-    if has_complex
-        && lb.len() >= DUAL_TREE_MIN
-        && rb.len() >= DUAL_TREE_MIN
-        && !matches!(test, JoinTest::Within { .. })
-    {
+    if lb.len().min(rb.len()) >= if has_complex { DUAL_TREE_MIN } else { 256 } {
         let tree_est = PackedTree::estimate_bytes(lb.len())
             .saturating_add(PackedTree::estimate_bytes(rb.len()));
         match ctx.charge(tree_est) {
@@ -1236,11 +1253,20 @@ pub fn pairs(
                         let mut out_charged = 0u64;
                         let mut local_cands = 0u64;
                         let mut outer_seen = 0usize;
+                        let mut stack = Vec::new();
+                        let mut found = Vec::new();
+                        let mut probe = |b, nodes: &mut u64, out: &mut Vec<u32>| {
+                            if matches!(test, JoinTest::Within { .. }) {
+                                tree.search_into(&windows(test, b), nodes, &mut stack, out);
+                            } else {
+                                tree.search_into(&[b], nodes, &mut stack, out);
+                            }
+                        };
                         if !has_complex {
                             let cand_batch = ctx.max_rows == 0 || ctx.max_rows > 100_000;
                             for &o in chunk {
                                 let it = &outer[o];
-                                let found = tree.search(&windows(test, it.bbox84), &mut st.nodes);
+                                probe(it.bbox84, &mut st.nodes, &mut found);
                                 if found.is_empty() {
                                     continue;
                                 }
@@ -1256,7 +1282,7 @@ pub fn pairs(
                                 } else {
                                     budget.add(n)?;
                                 }
-                                for c in found {
+                                for &c in &found {
                                     let other = &inner[ib[c as usize]];
                                     st.refined += 1;
                                     if st.refined.is_multiple_of(CHECK_TESTS) {
@@ -1300,7 +1326,7 @@ pub fn pairs(
                         let mut cache = PreparedCache::for_worker(ctx, workers);
                         for &o in chunk {
                             let it = &outer[o];
-                            let found = tree.search(&windows(test, it.bbox84), &mut st.nodes);
+                            probe(it.bbox84, &mut st.nodes, &mut found);
                             if found.is_empty() {
                                 continue;
                             }
@@ -1319,7 +1345,7 @@ pub fn pairs(
                             let hint_outer = exact.prepares()
                                 && found.len() >= PREPARE_ABOVE
                                 && it.geom.vertices >= PREPARE_MIN_VERTICES;
-                            for c in found {
+                            for &c in &found {
                                 let other = &inner[ib[c as usize]];
                                 st.refined += 1;
                                 if st.refined.is_multiple_of(CHECK_TESTS) {
@@ -2609,6 +2635,39 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(got, expected, "poly×poly mismatch for {test:?}");
             assert!(st.nodes > 0);
+        }
+
+        for inclusive in [false, true] {
+            let test = JoinTest::Within {
+                metres: 62_000.0,
+                inclusive,
+            };
+            for (l, r) in [(&polys, &pts), (&pts, &polys)] {
+                let mut got = Vec::new();
+                pairs(
+                    &ctx,
+                    l,
+                    r,
+                    &test,
+                    &mut SearchStats::default(),
+                    &mut |chunk| {
+                        got.extend_from_slice(chunk);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                got.sort_unstable();
+                let exact = Exact::new(&ctx, &test).unwrap();
+                let mut expected = Vec::new();
+                for a in l {
+                    for b in r {
+                        if exact.holds(&a.geom, &b.geom).0 {
+                            expected.push((a.row, b.row));
+                        }
+                    }
+                }
+                assert_eq!(got, expected);
+            }
         }
 
         // Poly × Point `sfContains` and Point × Poly `sfWithin` (mismatched shapes).

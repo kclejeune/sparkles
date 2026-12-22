@@ -2,7 +2,7 @@
 //!
 //! Both find candidates first (a window or nearest-first search of the index, or, when
 //! the index is not ready for the snapshot, a scan of the serialization predicates),
-//! then test each distinct geometry literal exactly, once, with the code the `geof:`
+//! then test distinct geometry literals in batches with the code the `geof:`
 //! functions use. The index and the scan therefore return the same rows: the index
 //! only saves reading the rows whose envelope misses every window.
 //!
@@ -498,7 +498,26 @@ pub fn spatial_scan(
         _ => None,
     };
     let mut st = SearchStats::default();
-    let mut cands = Candidates::default();
+    let check = Check {
+        windows: &spec.windows,
+        envelope_test: false,
+        tests: &spec.tests,
+        rank: None,
+        model: cfg.distance,
+    };
+    // Bound the lifetime of rejected rows and their decoded column entries.
+    // Keep enough pages together for repeated literals and parallel refinement.
+    let mut batch = Candidates::default();
+    let mut rows = Vec::new();
+    let mut seen = 0usize;
+    let mut stats = SearchStats::default();
+    let mut flush = |batch: &mut Candidates| -> Result<()> {
+        if !batch.rows.is_empty() {
+            let (passing, _) = std::mem::take(batch).refine(ctx, &check, &mut stats)?;
+            rows.extend(passing);
+        }
+        Ok(())
+    };
     // the index's window search (a scan of the predicate when the index cannot serve)
     search::window_with(
         ctx,
@@ -510,20 +529,22 @@ pub fn spatial_scan(
         &mut |hits| {
             for h in hits {
                 if subj.is_none_or(|s| s == h.s) {
-                    cands.push(ctx, h.s, h.o, h.g, || Src::Entry(h.entry.clone()))?;
+                    seen += 1;
+                    if seen.is_multiple_of(4096) {
+                        ctx.check_rows(seen)?;
+                    }
+                    batch.push(ctx, h.s, h.o, h.g, || Src::Entry(h.entry.clone()))?;
+                    if batch.rows.len() == 4096 {
+                        flush(&mut batch)?;
+                    }
                 }
             }
             Ok(())
         },
     )?;
-    let check = Check {
-        windows: &spec.windows,
-        envelope_test: false,
-        tests: &spec.tests,
-        rank: None,
-        model: cfg.distance,
-    };
-    let (mut rows, _) = cands.refine(ctx, &check, &mut st)?;
+    flush(&mut batch)?;
+    st.candidates = st.candidates.max(seen as u64);
+    st.refined += stats.refined;
     rows.sort_unstable();
     if spec.scan.dedup {
         // the same triple in several graphs of a merged default graph
@@ -695,13 +716,12 @@ pub fn spatial_pf(
     let mut row = vec![Id::UNDEF; vars.len()];
     let mut total = Counters::new();
     let mut searches = 0u64;
-    for key in order {
+    let search = |key: &[Id]| -> Result<_> {
         ctx.check()?;
-        let rows = groups.remove(&key).unwrap_or_default();
         let args_credit = ctx.charge(0)?;
         let mut vals = Vec::with_capacity(key.len());
         let mut complete = true;
-        for id in &key {
+        for id in key {
             match ctx.value_checked_into(*id, &args_credit)? {
                 Some(v) => vals.push(v),
                 None => {
@@ -713,16 +733,16 @@ pub fn spatial_pf(
         if !complete {
             drop(vals);
             drop(args_credit);
-            continue;
+            return Ok(None);
         }
         let decoded = crate::sparql::geopf::decode_values(spec.func, &vals, &cfg);
         drop(vals);
         drop(args_credit);
         let Ok(a) = decoded else {
-            continue;
+            return Ok(None);
         };
         if a.empty {
-            continue;
+            return Ok(None);
         }
         let one = SpatialPfSpec {
             query: Arc::new(a.query),
@@ -731,38 +751,62 @@ pub fn spatial_pf(
             deferred: None,
             ..spec.clone()
         };
-        let (found, c) = spatial_pf_once(ctx, &one, &own)?;
-        searches += 1;
-        for (k, v) in c {
-            match (total.get_mut(&k), v.as_u64()) {
-                (Some(serde_json::Value::Number(n)), Some(x)) => {
-                    *n = (n.as_u64().unwrap_or(0) + x).into();
-                }
-                (None, _) => {
-                    total.insert(k, v);
-                }
-                _ => {}
-            }
-        }
-        for &r in &rows {
-            'found: for f in 0..found.len() {
-                row.fill(Id::UNDEF);
-                for (i, p) in in_place.iter().enumerate() {
-                    if let Some(p) = p {
-                        row[*p] = inp.get(r, i);
+        spatial_pf_once(ctx, &one, &own).map(Some)
+    };
+    // Run bounded pairs only without a query or pool limit. Consume the
+    // results in first-binding order to preserve errors and bag order.
+    let width = if order.len() >= 16
+        && ctx.mem_limit == u64::MAX
+        && ctx.grant().is_none()
+        && rayon::current_num_threads() > 1
+    {
+        2
+    } else {
+        1
+    };
+    for keys in order.chunks(width) {
+        let (a, b) = if keys.len() == 2 {
+            rayon::join(|| search(&keys[0]), || search(&keys[1]))
+        } else {
+            (search(&keys[0]), Ok(None))
+        };
+        for (key, result) in keys.iter().zip([a, b]) {
+            let Some((found, c)) = result? else {
+                continue;
+            };
+            let rows = groups.remove(key).unwrap_or_default();
+            searches += 1;
+            for (k, v) in c {
+                match (total.get_mut(&k), v.as_u64()) {
+                    (Some(serde_json::Value::Number(n)), Some(x)) => {
+                        *n = (n.as_u64().unwrap_or(0) + x).into();
                     }
-                }
-                for (i, p) in own_place.iter().enumerate() {
-                    let Some(p) = *p else { continue };
-                    let v = found.get(f, i);
-                    if row[p] != Id::UNDEF && row[p] != v {
-                        continue 'found;
+                    (None, _) => {
+                        total.insert(k, v);
                     }
-                    row[p] = v;
+                    _ => {}
                 }
-                t.push_row(&row);
             }
-            ctx.check_output(t.len(), vars.len())?;
+            for &r in &rows {
+                'found: for f in 0..found.len() {
+                    row.fill(Id::UNDEF);
+                    for (i, p) in in_place.iter().enumerate() {
+                        if let Some(p) = p {
+                            row[*p] = inp.get(r, i);
+                        }
+                    }
+                    for (i, p) in own_place.iter().enumerate() {
+                        let Some(p) = *p else { continue };
+                        let v = found.get(f, i);
+                        if row[p] != Id::UNDEF && row[p] != v {
+                            continue 'found;
+                        }
+                        row[p] = v;
+                    }
+                    t.push_row(&row);
+                }
+                ctx.check_output(t.len(), vars.len())?;
+            }
         }
     }
     total.insert("searches".into(), searches.into());

@@ -22,8 +22,8 @@ use crate::store::Snapshot;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
 /// Metric model tag stored in `column.spkg` v3 entries.
 pub(crate) const METRIC_MODEL_NONE: u8 = 0;
@@ -460,11 +460,33 @@ enum Source {
         _charge: Option<Box<crate::sparql::query_memory::QueryMemoryLease>>,
     },
     /// entry `i` of a column file, decoded on first use
-    Mapped {
-        file: Arc<ColumnFile>,
-        i: u32,
-        cell: OnceLock<Decoded>,
-    },
+    Mapped { file: Arc<ColumnFile>, i: u32 },
+}
+
+/// Metadata and immediate refinement need no per-hit allocation. Only
+/// hits escaping a scan take ownership of a shared handle.
+pub(crate) enum BaseEntry<'a> {
+    Shared(&'a Arc<ColumnEntry>),
+    Mapped(ColumnEntry),
+}
+
+impl std::ops::Deref for BaseEntry<'_> {
+    type Target = ColumnEntry;
+    fn deref(&self) -> &ColumnEntry {
+        match self {
+            Self::Shared(e) => e,
+            Self::Mapped(e) => e,
+        }
+    }
+}
+
+impl BaseEntry<'_> {
+    pub(crate) fn into_arc(self) -> Arc<ColumnEntry> {
+        match self {
+            Self::Shared(e) => e.clone(),
+            Self::Mapped(e) => Arc::new(e),
+        }
+    }
 }
 
 struct Decoded {
@@ -525,20 +547,24 @@ impl ColumnEntry {
     pub fn geom(&self, snap: &Snapshot) -> Result<GeomRef, GeomError> {
         match &self.geom {
             Source::Parsed { geom: g, .. } => Ok(g.clone()),
-            Source::Mapped { file, i, cell } => {
-                if let Some(hit) = cell.get() {
+            Source::Mapped { file, i } => {
+                let shard = &file.cache[*i as usize % file.cache.len()];
+                if let Some(hit) = shard.read().get(i) {
                     return Ok(hit.geom.clone());
                 }
                 let geom = file
                     .decode(*i as usize)
                     .ok_or_else(|| GeomError::new("damaged spatial index record"))?;
-                let bytes = geom.mem_size() as u64;
+                // Reserve both the geometry and the hash table's growth
+                // headroom. A denied reservation leaves the record uncached.
+                let bytes = geom.mem_size() as u64 + 8 * (size_of::<(u32, Decoded)>() as u64 + 1);
                 let Ok(lease) = snap.cache.retained.reserve(bytes) else {
                     // The geometry remains usable by this caller. A later hit
                     // can retry retention after another owner releases credit.
                     return Ok(geom);
                 };
-                let hit = cell.get_or_init(|| {
+                let mut cache = shard.write();
+                let hit = cache.entry(*i).or_insert_with(|| {
                     file.decoded.fetch_add(bytes, Ordering::Relaxed);
                     Decoded {
                         geom,
@@ -1026,17 +1052,36 @@ impl Column {
 
     /// The entry of a literal classified before (base or commit path).
     pub fn get(&self, o: u64) -> Option<Slot> {
-        if let Some(s) = self.base.get(&o) {
-            return Some(s.clone());
-        }
-        self.extra.read().map.get(&o).cloned()
+        self.base_slot(o)
+            .or_else(|| self.extra.read().map.get(&o).cloned())
+    }
+
+    fn base_slot(&self, o: u64) -> Option<Slot> {
+        self.base
+            .get(&o)
+            .cloned()
+            .or_else(|| self.file.as_ref()?.lookup(o))
     }
 
     /// The indexed geometry of a base literal (no lock).
-    pub fn base_entry(&self, o: u64) -> Option<&Arc<ColumnEntry>> {
+    pub fn base_entry(&self, o: u64) -> Option<BaseEntry<'_>> {
         match self.base.get(&o) {
-            Some(Slot::Geom(e)) => Some(e),
-            _ => None,
+            Some(Slot::Geom(e)) => Some(BaseEntry::Shared(e)),
+            Some(_) => None,
+            None => {
+                let file = self.file.as_ref()?;
+                let i = file.find(o)?;
+                let e = file.entry(i);
+                (e.kind == KIND_GEOM).then(|| {
+                    BaseEntry::Mapped(ColumnEntry {
+                        bbox: e.bbox,
+                        geom: Source::Mapped {
+                            file: file.clone(),
+                            i: i as u32,
+                        },
+                    })
+                })
+            }
         }
     }
 
@@ -1175,7 +1220,11 @@ impl Column {
     /// configuration `ident`.
     pub fn write(&self, path: &Path, ident: &Identity) -> crate::error::Result<()> {
         let mut ids: Vec<u64> = self.base.keys().copied().collect();
+        if let Some(file) = &self.file {
+            ids.extend((0..file.n).map(|i| file.entry(i).o));
+        }
         ids.sort_unstable();
+        ids.dedup();
         // the CRS table, and each entry's place in the data
         let mut crs: Vec<Arc<str>> = Vec::new();
         let mut crs_ix: FxHashMap<Arc<str>, u32> = FxHashMap::default();
@@ -1191,7 +1240,10 @@ impl Column {
         let mut entries = Vec::with_capacity(ids.len() * ENTRY);
         let mut off = 0u64;
         for &o in &ids {
-            let (kind, crs_i, bbox, len, vertices, meta) = match &self.base[&o] {
+            let (kind, crs_i, bbox, len, vertices, meta) = match &self
+                .base_slot(o)
+                .expect("base directory key")
+            {
                 Slot::Geom(e) => (
                     KIND_GEOM,
                     ix(e.crs().iri()),
@@ -1251,7 +1303,7 @@ impl Column {
             |sink| {
                 let mut buf = Vec::new();
                 for &o in &ids {
-                    if let Slot::Geom(e) = &self.base[&o] {
+                    if let Slot::Geom(e) = &self.base_slot(o).expect("base directory key") {
                         match &e.geom {
                             Source::Parsed { geom: g, .. } => {
                                 buf.clear();
@@ -1273,8 +1325,9 @@ impl Column {
     /// wrong with it.
     pub fn read(map: Arc<Mapped>) -> Result<Column, String> {
         let file = Arc::new(ColumnFile::new(map)?);
-        let mut base = FxHashMap::default();
-        base.reserve(file.n);
+        if file.n > u32::MAX as usize {
+            return Err("too many column entries".into());
+        }
         let mut counts = Counts::default();
         let mut last = None;
         let mut off = 0u64;
@@ -1302,14 +1355,21 @@ impl Column {
                         return Err("damaged column entry metadata".into());
                     }
                     off += u64::from(e.len);
-                    Slot::Geom(Arc::new(ColumnEntry {
-                        bbox: e.bbox,
-                        geom: Source::Mapped {
-                            file: file.clone(),
-                            i: i as u32,
-                            cell: OnceLock::new(),
-                        },
-                    }))
+                    if !wgs84::is_pair(e.o) {
+                        let entry = ColumnEntry {
+                            bbox: e.bbox,
+                            geom: Source::Mapped {
+                                file: file.clone(),
+                                i: i as u32,
+                            },
+                        };
+                        counts.literals += 1;
+                        counts.crs_seen(crs);
+                        if !entry_all_coords_in_wgs84_bounds(&entry) {
+                            counts.out_of_wgs84_bounds += 1;
+                        }
+                    }
+                    continue;
                 }
                 KIND_UNKNOWN_CRS => {
                     if !e.meta.is_valid(false, None) {
@@ -1340,13 +1400,12 @@ impl Column {
             if !wgs84::is_pair(e.o) {
                 counts.add(&slot);
             }
-            base.insert(e.o, slot);
         }
         if persist::pad8(off as usize) != file.map.data().len() {
             return Err("column data has the wrong length".into());
         }
         Ok(Column {
-            base,
+            base: FxHashMap::default(),
             base_counts: counts,
             extra: RwLock::new(Extra::default()),
             file: Some(file),
@@ -1406,6 +1465,9 @@ pub(crate) struct ColumnFile {
     n: usize,
     /// memory of the geometries decoded so far
     decoded: AtomicU64,
+    // Handles are transient. The file retains each admitted decode once,
+    // even across unrelated lookups or concurrent readers of the same ID.
+    cache: [RwLock<FxHashMap<u32, Decoded>>; 16],
 }
 
 impl ColumnFile {
@@ -1437,6 +1499,41 @@ impl ColumnFile {
             entries,
             n,
             decoded: AtomicU64::new(0),
+            cache: Default::default(),
+        })
+    }
+
+    fn find(&self, id: u64) -> Option<usize> {
+        // Only touch the ID of each fixed-width record until we find it.
+        let directory = &self.map.index()[self.entries..];
+        let (mut lo, mut hi) = (0, self.n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = mid * ENTRY;
+            let key = u64::from_le_bytes(directory[at..at + 8].try_into().unwrap());
+            match key.cmp(&id) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
+    }
+
+    fn lookup(self: &Arc<Self>, id: u64) -> Option<Slot> {
+        let mid = self.find(id)?;
+        let e = self.entry(mid);
+        Some(match e.kind {
+            KIND_GEOM => Slot::Geom(Arc::new(ColumnEntry {
+                bbox: e.bbox,
+                geom: Source::Mapped {
+                    file: self.clone(),
+                    i: mid as u32,
+                },
+            })),
+            KIND_UNKNOWN_CRS => Slot::Skipped(Skip::UnknownCrs(crs_iri(&self.crs[e.crs as usize]))),
+            KIND_OTHER => Slot::Other,
+            k => Slot::Skipped(skip_of(k)?),
         })
     }
 

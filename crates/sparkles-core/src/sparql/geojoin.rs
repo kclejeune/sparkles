@@ -537,7 +537,7 @@ mod on {
                 ctx.check()?;
             }
             let pos = ((i as u128 * total as u128) / draws as u128) as usize;
-            let (row, entry) = if pos < n {
+            let (row, bbox) = if pos < n {
                 let Some(r) = start.checked_add(pos).and_then(|at| base.rows.get(at)) else {
                     continue;
                 };
@@ -547,7 +547,7 @@ mod on {
                 let Some(e) = base.column.base_entry(r.o) else {
                     continue;
                 };
-                (r, e)
+                (r, e.bbox84())
             } else {
                 let j = pos - n;
                 let Some(t) = recent.get(j).or_else(|| view.tail.get(j - recent.len())) else {
@@ -556,7 +556,7 @@ mod on {
                 if !filter.delta_valid(&t.row) {
                     continue;
                 }
-                (&t.row, &t.entry)
+                (&t.row, t.entry.bbox84())
             };
             if matches!(shape.subj, Some(plan::PathEnd::Const(s)) if s.0 != row.s) {
                 continue;
@@ -565,12 +565,12 @@ mod on {
             // sorted early by subject id.
             seen += 1;
             if seen <= LAYER_SAMPLE {
-                boxes.push(entry.bbox84());
+                boxes.push(bbox);
             } else {
                 use std::hash::BuildHasher;
                 let j = rustc_hash::FxBuildHasher.hash_one((row.s, row.o, i)) as usize % seen;
                 if j < LAYER_SAMPLE {
-                    boxes[j] = entry.bbox84();
+                    boxes[j] = bbox;
                 }
             }
         }
