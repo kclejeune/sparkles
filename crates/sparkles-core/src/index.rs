@@ -2286,16 +2286,26 @@ impl BlockCache {
         })))
     }
 
+    // A cached expansion needs its own lease, independent of any packed
+    // copy and of the request's temporary decode workspace.
+    fn admit_wide(&self, col: &mut Col) -> bool {
+        if !self.fill {
+            return false;
+        }
+        let Ok(lease) = self.retained.reserve((col.len() as u64 * 8).max(1)) else {
+            return false;
+        };
+        if let Some(lease) = lease {
+            let Some(data) = Arc::get_mut(&mut col.0) else {
+                return false;
+            };
+            data.lease = Some(lease);
+        }
+        true
+    }
+
     fn keep(&self, key: ColumnKey, mut col: Col) -> Col {
-        if self.fill
-            && let Ok(lease) = self.retained.reserve((col.len() as u64 * 8).max(1))
-        {
-            if let Some(lease) = lease {
-                let Some(data) = Arc::get_mut(&mut col.0) else {
-                    return col;
-                };
-                data.lease = Some(lease);
-            }
+        if self.admit_wide(&mut col) {
             let cached = self
                 .pack(&col)
                 .unwrap_or_else(|| CachedColumn::Wide(col.clone()));
@@ -3247,7 +3257,7 @@ impl PermIndex {
             *output = self.restore_column(std::mem::replace(output, empty_col()))?;
             crate::ioacct::column_decoded(self.perm, rows, frame.len());
             preparation.check()?;
-            if cache.fill {
+            if cache.admit_wide(output) {
                 let _ = cache
                     .cache
                     .try_insert(cache_key, CachedColumn::Wide(output.clone()));
@@ -3569,7 +3579,7 @@ impl PermIndex {
                 *output = self.restore_column(std::mem::replace(output, empty_col()))?;
                 crate::ioacct::column_decoded(self.perm, rows, frame.len());
             }
-            if cache.fill {
+            if cache.admit_wide(output) {
                 let _ = cache
                     .cache
                     .try_insert(cache_key, CachedColumn::Wide(output.clone()));
@@ -4616,6 +4626,48 @@ mod tests {
         writer.finish(dir.path(), Perm::Spo).unwrap();
         let idx = PermIndex::open(dir.path(), Perm::Spo).unwrap();
         (dir, idx)
+    }
+
+    #[test]
+    fn controlled_segments_have_independent_retained_leases() {
+        let (_dir, idx) = warm_fixture(BLOCK_ROWS);
+        let segment_bytes = (SEG_ROWS * 8) as u64;
+        for packed in [true, false] {
+            let pool =
+                crate::sparql::pool::QueryPool::with_retained_capacity(1024, 1 << 20).unwrap();
+            let cache = BlockCache::new(1 << 24);
+            cache.retained.bind(&pool);
+            let key = cache.key(&idx, 0, 0, 1);
+            if packed {
+                drop(cache.keep(
+                    cache.key(&idx, 0, 0, WHOLE),
+                    Col::from((0..BLOCK_ROWS as u64).collect::<Vec<_>>()),
+                ));
+            }
+            let baseline = pool.domain_stats().retained_reserved;
+            assert_eq!(baseline > 0, packed);
+            let read = || {
+                idx.read_part_with(&cache, 0, 0, 1, &crate::budgeted::Unlimited, 0)
+                    .unwrap()
+            };
+            let block = read();
+            assert_eq!(block.cols[0][1], 1);
+            assert_eq!(
+                pool.domain_stats().retained_reserved,
+                baseline + segment_bytes
+            );
+            assert!(cache.cache.remove(&key).is_some());
+            assert_eq!(
+                pool.domain_stats().retained_reserved,
+                baseline + segment_bytes
+            );
+            drop(block);
+            assert_eq!(pool.domain_stats().retained_reserved, baseline);
+            let _full = cache.retained.reserve((1 << 20) - baseline).unwrap();
+            assert_eq!(read().cols[0][1], 1);
+            assert!(cache.cache.get(&key).is_none());
+            assert_eq!(pool.domain_stats().retained_reserved, 1 << 20);
+        }
     }
 
     #[test]

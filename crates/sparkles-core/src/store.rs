@@ -10091,9 +10091,9 @@ impl Store {
             .map_err(SparqlLoadError::into_inner)
     }
 
-    /// Load a single generated document through the normal bulk publication
-    /// path. The producer runs once under the writer lock and must not reenter
-    /// the store. Only the checked quad sink is exposed to it.
+    /// Plan a single generated document like the equivalent N-Quads file.
+    /// The producer runs once and must not reenter the store. Once the
+    /// file estimate selects a rebuild the builder consumes the rest directly.
     #[doc(hidden)]
     pub fn load_mapped_with(
         &self,
@@ -10107,6 +10107,114 @@ impl Store {
                 "mapped bulk input requires unrestricted, non-preview writes",
             ));
         }
+        // A rendezvous bounds queued output even while the builder starts.
+        // Only an explicit successful end can publish. A producer error or
+        // channel disconnect aborts the candidate, including its last batch.
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let consumer = scope.spawn(move || self.load_mapped_batches(graph, o, rx));
+            let mut batch = Vec::new();
+            let mut bytes = 0u64;
+            let result = produce(&mut |q| {
+                crate::nesting::check_triple_term(&q.object)?;
+                bytes = bytes.saturating_add(sparkles_io::jena_formats::nquads_len(&q));
+                batch.push(q);
+                if batch.len() >= 1024 || bytes >= 256 << 10 {
+                    o.check()?;
+                    tx.send(Ok((std::mem::take(&mut batch), bytes)))
+                        .map_err(|_| Error::Cancelled)?;
+                    bytes = 0;
+                }
+                Ok(())
+            });
+            if result.is_ok() && !batch.is_empty() {
+                let _ = tx.send(Ok((batch, bytes)));
+            }
+            let _ = tx.send(result.map(|()| (Vec::new(), 0)));
+            drop(tx);
+            consumer
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
+    fn load_mapped_batches(
+        &self,
+        graph: Option<&NamedNode>,
+        o: &crate::guard::WriteOptions,
+        rx: std::sync::mpsc::Receiver<Result<(Vec<Quad>, u64)>>,
+    ) -> Result<(u64, Receipt)> {
+        use std::io::Seek;
+        struct Size(u64);
+        impl load_plan::Sizes for Size {
+            fn estimate(&mut self) -> u64 {
+                self.0 / load_plan::BYTES_PER_QUAD
+            }
+            fn exceeds(&mut self, _: u64) -> Result<bool> {
+                unreachable!("generated files have a known size")
+            }
+        }
+
+        let inputs = load_plan::LoadInputs {
+            empty_head: self.snapshot().is_empty(),
+            sources: 1,
+            ..load_plan::LoadInputs::new(load_plan::Entry::Load, self.opts.bulk_threshold)
+        };
+        // Keep only the undecided prefix, spilling above one MiB even for
+        // a very high configured threshold. Count bytes before graph remapping.
+        let format = crate::io::RdfFormat::NQuads;
+        let mut prefix = oxrdfio::RdfSerializer::from_format(format)
+            .for_writer(std::io::BufWriter::new(tempfile::spooled_tempfile(1 << 20)));
+        let mut size = Size(0);
+        let next = || rx.recv().map_err(|_| Error::Cancelled)?;
+        loop {
+            let (batch, bytes) = next()?;
+            size.0 = size.0.saturating_add(bytes);
+            let plan = LoadPlan::choose(&inputs, &mut size)?;
+            if plan != LoadPlan::Bulk && !batch.is_empty() {
+                for q in batch {
+                    prefix.serialize_quad(&q)?;
+                }
+                continue;
+            }
+            let mut spool = prefix.finish()?;
+            spool.rewind()?;
+            let reader = spool.into_inner().map_err(|e| e.into_error())?;
+            if plan != LoadPlan::Bulk {
+                let source = Source::from_decoded_reader(reader, format, graph.cloned());
+                control_streams(std::slice::from_ref(&source), o)?;
+                return self
+                    .load_planned(
+                        load_plan::Entry::Load,
+                        &[source],
+                        CommitKind::Load,
+                        o,
+                        None,
+                        plan,
+                    )
+                    .map_err(SparqlLoadError::into_inner);
+            }
+            return self.load_mapped_bulk(graph, o, |emit| {
+                let source = Source::from_decoded_reader(reader, format, None);
+                crate::io::parse_source_into(&source, &mut *emit)?;
+                let mut rows = batch;
+                while !rows.is_empty() {
+                    for q in rows {
+                        emit(q)?;
+                    }
+                    rows = next()?.0;
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn load_mapped_bulk(
+        &self,
+        graph: Option<&NamedNode>,
+        o: &crate::guard::WriteOptions,
+        produce: impl FnOnce(&mut dyn FnMut(Quad) -> Result<()>) -> Result<()>,
+    ) -> Result<(u64, Receipt)> {
         crate::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
             let mut w = self.bulk_writer(o)?;
             if w.poisoned {

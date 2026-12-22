@@ -898,20 +898,11 @@ pub fn parse_source_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     }
     let bytes = if (codec == Codec::None
         && !reader
-        && (splittable
-            || matches!(src.data, SourceData::Bytes(_))
-            || (format == RdfFormat::RdfXml
-                && parallelism > 1
-                && !src.lenient
-                && mapped_size.is_some_and(|n| n <= buffer_limit.saturating_mul(4) as u64))))
+        && (splittable || matches!(src.data, SourceData::Bytes(_))))
         || mapped_size.is_some_and(|n| n < buffer_limit as u64)
     {
         load_bytes::<E>(src)?
-    } else if (codec == Codec::None && !reader)
-        || buffer_limit == 0
-        || format == RdfFormat::TriG
-        || (src.lenient && format == RdfFormat::Turtle)
-    {
+    } else if (codec == Codec::None && !reader) || buffer_limit == 0 {
         let mut sink = make_sink();
         let prefixes = parse_reader(src, parser, source_reader(src, codec)?, |q| sink.quad(q))?;
         sink.finish()?;
@@ -1575,13 +1566,18 @@ fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
 ) -> std::result::Result<BTreeMap<String, String>, E> {
     let format = src.rdf_format()?;
     crate::nesting::check(format, slice, src.name)?;
+    // Each XML run needs a contiguous slice. Bound the sum of the runs,
+    // repeated prologs and closing tags even for mapped and buffered inputs.
+    const XML_COPY_LIMIT: usize = 8 << 20;
+    const XML_MIN_CHUNK: usize = 2 << 20;
     // A bulk sink may already have emitted rows when another piece
     // fails. Never retry a split after handing a piece to a sink.
     if format == RdfFormat::RdfXml
         && !src.lenient
+        && slice.len() <= XML_COPY_LIMIT
         && let Some(split) =
-            rdfxml_split::split(slice, parallelism.min(slice.len() / TRIPLES_MIN_CHUNK))
-        && split.bounded(slice.len())
+            rdfxml_split::split(slice, parallelism.min(slice.len() / XML_MIN_CHUNK))
+        && split.copy_bytes(slice.len()) <= XML_COPY_LIMIT
     {
         let pieces = split.pieces(slice);
         let prefixes = pieces
@@ -3090,6 +3086,39 @@ mod tests {
         let mut got = out.into_inner();
         got.sort();
         Ok((got, finished.into_inner()))
+    }
+
+    #[test]
+    fn auto_buffers_large_trig_and_lenient_turtle_tokens_below_cutoff() {
+        for format in [RdfFormat::TriG, RdfFormat::Turtle] {
+            let mut data = b"<urn:s> <urn:p> \"".to_vec();
+            data.resize(data.len() + (16 << 20) + 1, b'x');
+            data.extend_from_slice(b"\" .\n");
+            let mut src = Source::from_reader(Cursor::new(data), format, None);
+            src.lenient = format == RdfFormat::Turtle;
+            let (quads, _) = collect_reader(&src, 4).unwrap();
+            assert_eq!(quads.len(), 1);
+            assert!(quads[0].len() > 16 << 20);
+        }
+    }
+
+    #[test]
+    fn bulk_xml_limits_total_copies_including_repeated_prologs() {
+        for (padding, sinks) in [(0, 2), (2 << 20, 1), (4 << 20, 1)] {
+            let mut data = b"<!--".to_vec();
+            data.resize(data.len() + padding, b'x');
+            data.extend_from_slice(br#"--><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:">"#);
+            for _ in 0..4 {
+                data.extend_from_slice(br#"<rdf:Description rdf:about="urn:s"><e:p>v</e:p><!--"#);
+                data.resize(data.len() + (1 << 20), b'x');
+                data.extend_from_slice(b"--></rdf:Description>");
+            }
+            data.extend_from_slice(b"</rdf:RDF>");
+            let src = Source::from_bytes(data, RdfFormat::RdfXml, None);
+            let (rows, finished) = collect_reader(&src, 2).unwrap();
+            assert_eq!(rows.len(), 4);
+            assert_eq!(finished, sinks, "padding {padding}");
+        }
     }
 
     #[test]

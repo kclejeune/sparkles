@@ -2295,7 +2295,9 @@ impl Store {
                 &interrupt,
                 #[cfg(any(test, feature = "failpoints"))]
                 pos_pacing_state.as_deref(),
-            )? {
+            )
+            .or_else(|e| streaming_full::retry_with_builder(e, self, o, &bopts))?
+            {
                 streaming_full::Outcome::Built(meta) => return Ok(meta),
                 streaming_full::Outcome::Fallback(reason) => {
                     tracing::debug!(
@@ -2352,18 +2354,21 @@ impl Store {
             return Ok(Some((meta, "partial")));
         }
         let peer_stop = AtomicBool::new(false);
+        let options = CompactOptions::default();
         match streaming_full::try_build(
             self,
             snap,
             dir,
             next_bnode,
-            &CompactOptions::default(),
+            &options,
             bopts,
             &peer_stop,
             interrupt,
             #[cfg(any(test, feature = "failpoints"))]
             None,
-        )? {
+        )
+        .or_else(|e| streaming_full::retry_with_builder(e, self, &options, bopts))?
+        {
             streaming_full::Outcome::Built(meta) => {
                 interrupt()?;
                 Ok(Some((meta, "streaming")))
@@ -2680,6 +2685,29 @@ mod streaming_full {
         Fallback(&'static str),
     }
 
+    /// The streaming estimates can exceed the grant even when the spilling
+    /// builder fits. Its caller cleans the scratch directory and releases the
+    /// merge grant before admitting that builder against the same budget.
+    /// Only streaming can enforce an independent compaction or private cap.
+    pub(super) fn retry_with_builder(
+        error: Error,
+        store: &Store,
+        o: &CompactOptions,
+        bopts: &BuildOptions,
+    ) -> Result<Outcome> {
+        if let Error::BudgetExceeded(budget) = &error
+            && budget.kind == crate::error::BudgetKind::Memory
+            && bopts.memory_budget.is_some()
+            && o.max_memory_bytes.is_none()
+            && store.private_memory.is_none()
+        {
+            return Ok(Outcome::Fallback(
+                "streaming merge exceeded its build allowance",
+            ));
+        }
+        Err(error)
+    }
+
     enum MergeAbort {
         Error(Error),
         NonMonotonic(&'static str),
@@ -2749,6 +2777,8 @@ mod streaming_full {
 
     #[cfg(any(test, feature = "failpoints"))]
     std::thread_local! {
+        #[cfg(test)]
+        pub(super) static NODE_SET_ESTIMATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static CURRENT_PERM: std::cell::Cell<Option<Perm>> = const { std::cell::Cell::new(None) };
     }
 
@@ -5083,6 +5113,8 @@ mod streaming_full {
                         .saturating_mul(std::mem::size_of::<crate::builder::CharSet>() as u64),
                 )
                 .saturating_add(shared_sig_items.saturating_mul(32));
+            #[cfg(test)]
+            let shared_sets_bytes = shared_sets_bytes.max(NODE_SET_ESTIMATE.take());
             let per_worker_entries =
                 usize::try_from(total_nodes.min(admitted_cap.saturating_mul(2)))
                     .unwrap_or(usize::MAX);
@@ -6408,6 +6440,77 @@ mod tests {
             crate::check::Status::Ok,
             "{}",
             check.to_text()
+        );
+    }
+
+    #[test]
+    fn streaming_node_estimate_can_fall_back_only_to_an_admitted_builder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let store = Store::open(
+            &root,
+            StoreOptions {
+                bulk_threshold: 0,
+                build: crate::builder::BuildOptions::default().with_memory_budget(192 << 20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .load(&[crate::io::Source::from_bytes(
+                b"<urn:s> <urn:p> <urn:o> .\n".to_vec(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:new> <urn:p> <urn:o> }",
+            &Default::default(),
+        )
+        .unwrap();
+        // Reproduce a high distinct-node estimate after writing the permutations
+        // without constructing a million-row fixture for every test run.
+        let snap = store.snapshot();
+        let out = dir.path().join("stage");
+        let interrupt: crate::builder::InterruptFn = Arc::new(|| Ok(()));
+        streaming_full::NODE_SET_ESTIMATE.set(256 << 20);
+        assert!(
+            store
+                .build_merged(
+                    &snap,
+                    &out,
+                    0,
+                    &interrupt,
+                    &store.build_options(&snap.generation)
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(streaming_full::NODE_SET_ESTIMATE.take(), 0);
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+        streaming_full::NODE_SET_ESTIMATE.set(256 << 20);
+        let options = CompactOptions {
+            partial: Some(PartialMode::Off),
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.compact_with(&CompactOptions {
+                max_memory_bytes: Some(512 << 20),
+                ..options.clone()
+            }),
+            Err(Error::BudgetExceeded(_))
+        ));
+        assert_eq!(streaming_full::NODE_SET_ESTIMATE.take(), 0);
+        assert_eq!(snap.commit, store.snapshot().commit);
+        streaming_full::NODE_SET_ESTIMATE.set(256 << 20);
+        assert_eq!(store.compact_with(&options).unwrap().quads, 2);
+        assert_eq!(streaming_full::NODE_SET_ESTIMATE.take(), 0);
+        assert_eq!(
+            crate::check::check(&root, &Default::default())
+                .unwrap()
+                .status,
+            crate::check::Status::Ok
         );
     }
 

@@ -825,9 +825,22 @@ mod tests {
         let emit = direct(files, &args).unwrap().unwrap();
         let graph = oxrdf::NamedNode::new("urn:people").unwrap();
         let store = sparkles::store::Store::in_memory(Default::default());
-        store
+        let (count, first) = store
             .load_mapped_with(Some(&graph), &Default::default(), emit)
             .unwrap();
+        assert!(first.committed);
+        let head = store.head_commit().seq;
+        let (repeat_count, repeat) = store
+            .load_mapped_with(
+                Some(&graph),
+                &Default::default(),
+                direct(files, &args).unwrap().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(repeat_count, count);
+        assert!(!repeat.committed);
+        assert_eq!(repeat.commit.seq, head);
+        assert_eq!(store.head_commit().seq, head);
         let prepared = prepare(files, &args, None).unwrap();
         let reference = sparkles::store::Store::in_memory(Default::default());
         reference

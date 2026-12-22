@@ -1892,6 +1892,9 @@ fn explicit_build_memory_budget_deducts_staging_allowance_for_builder() {
 fn mapped_load_publishes_once_and_discards_late_failure() {
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options();
+    // One batch fits the file threshold. Later batches switch to direct
+    // encoding and must resolve the same blank as the buffered prefix.
+    opts.bulk_threshold = 512;
     opts.build.threads = 2;
     let store = Store::open(dir.path(), opts.clone()).unwrap();
     let initial = store.snapshot();

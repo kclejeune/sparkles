@@ -29,9 +29,14 @@ pub(super) struct Split {
 const RDF_NS: &[u8] = b"http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
 impl Split {
-    /// Limit copies of a large XML declaration or internal subset in bulk mode.
-    pub(super) fn bounded(&self, bytes: usize) -> bool {
-        self.head.saturating_mul(self.runs.len()) <= bytes
+    /// The runs cover the original document once. Only the extra wrappers repeat.
+    pub(super) fn copy_bytes(&self, bytes: usize) -> usize {
+        bytes.saturating_add(
+            self.runs
+                .len()
+                .saturating_sub(1)
+                .saturating_mul(self.head.saturating_add(b"</rdf:RDF>".len())),
+        )
     }
 
     /// The pieces as documents, in order: the head, a run and an end tag, with the
@@ -430,6 +435,10 @@ mod tests {
         let s = split(doc, 3).expect("a cut");
         let pieces = s.pieces(doc);
         assert!(pieces.len() >= 2);
+        assert_eq!(
+            s.copy_bytes(doc.len()),
+            pieces.iter().map(Vec::len).sum::<usize>()
+        );
         for p in &pieces {
             let p = std::str::from_utf8(p).unwrap();
             assert!(p.starts_with("<?xml"), "{p}");
