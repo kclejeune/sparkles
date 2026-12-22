@@ -25,7 +25,7 @@ from typing import Any, Iterator
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scale_common as sc  # noqa: E402
 
-ALLOWED_COMPARATORS = ("sparkles", "qlever", "jena", "oxigraph", "fluree")
+ALLOWED_COMPARATORS = ("sparkles", "qlever", "jena", "oxigraph", "fluree", "graphdb")
 DEFAULT_COMPARATORS = ("sparkles", "qlever", "jena", "oxigraph", "fluree")
 
 SCALES: dict[str, dict[str, Any]] = {
@@ -183,7 +183,14 @@ def _run_tier(
     }
 
 
-def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path, port: int) -> dict[str, Any]:
+def _eval_sparkles(
+    cfg: dict[str, Any],
+    args: argparse.Namespace,
+    out_dir: Path,
+    port: int,
+    *,
+    core_pin: str | None = None,
+) -> dict[str, Any]:
     b = sc.find_tool(args.binary)
     if not b:
         return sc.unavailable_entry("sparkles", "sparkles binary not found")
@@ -194,8 +201,12 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     allow_uncapped = args.allow_uncapped
     metrics: dict[str, Any] = {"tiers": []}
 
-    load_res = sc.run_managed_command(
+    load_cmd = sc.apply_core_pin(
         [bin_path, "load", "--create", "--format", "nt", "--loc", str(store), "-"],
+        core_pin,
+    )
+    load_res = sc.run_managed_command(
+        load_cmd,
         logs / "cc-load-sparkles.log",
         timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
         use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
@@ -205,13 +216,19 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     if load_res.status != sc.STATUS_OK:
         if not args.keep_data:
             shutil.rmtree(store, ignore_errors=True)
-        return {"name": "sparkles", "status": load_res.status, "note": load_res.note, "metrics": metrics, "answer_digests": {}}
+        entry = {"name": "sparkles", "status": load_res.status, "note": load_res.note, "metrics": metrics, "answer_digests": {}}
+        if core_pin:
+            entry["core_pin"] = core_pin
+        return entry
 
-    serve_cmd = [
-        bin_path, "--result-cache-mb", "0", "serve",
-        "--loc", f"bench={store}", "--host", "127.0.0.1", "--port", str(port),
-        "--timeout", str(args.timeout_s),
-    ]
+    serve_cmd = sc.apply_core_pin(
+        [
+            bin_path, "--result-cache-mb", "0", "serve",
+            "--loc", f"bench={store}", "--host", "127.0.0.1", "--port", str(port),
+            "--timeout", str(args.timeout_s),
+        ],
+        core_pin,
+    )
     q_url = f"http://127.0.0.1:{port}/bench/sparql"
     u_url = f"http://127.0.0.1:{port}/bench/update"
     r_url = f"http://127.0.0.1:{port}/$/ready"
@@ -262,16 +279,62 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     else:
         final_status = "partial"
         note = "one or more concurrency tiers had request errors, timeouts, or zero successes"
-    return {
+    entry: dict[str, Any] = {
         "name": "sparkles",
         "status": final_status,
         "note": note,
         "metrics": metrics,
         "answer_digests": {},
     }
+    if core_pin:
+        entry["core_pin"] = core_pin
+    return entry
 
 
-def _resolve_peer_available(comp: str) -> bool:
+def _eval_graphdb(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    skip_reason = sc.graphdb_concurrency_skip_reason(args)
+    if skip_reason:
+        return sc.skipped_entry("graphdb", skip_reason, extra={"edition": getattr(args, "graphdb_edition", "free")})
+    gdb = sc.graphdb_resolve_config(args)
+    if not gdb["available"]:
+        return sc.unavailable_entry("graphdb", gdb["reason"])
+    metrics: dict[str, Any] = {"tiers": [], "edition": gdb["edition"]}
+    payload = "".join(stream_seed_ntriples(cfg["entities"], args.seed)).encode("utf-8")
+    try:
+        sc.graphdb_clear_repo(gdb["statements_url"], timeout_s=float(args.timeout_s))
+        code, body, load_ms = sc.graphdb_load_bytes(
+            gdb["statements_url"], payload, content_type="application/n-triples", timeout_s=float(args.load_timeout_s)
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"name": "graphdb", "status": sc.STATUS_ERROR, "note": str(exc), "metrics": metrics, "answer_digests": {}}
+    metrics["load"] = {"status": sc.STATUS_OK if 200 <= code < 300 else sc.STATUS_ERROR, "elapsed_s": round(load_ms / 1000.0, 4), "http_status": code}
+    if not (200 <= code < 300):
+        return {"name": "graphdb", "status": sc.STATUS_ERROR, "note": body[:200].decode("utf-8", errors="replace"), "metrics": metrics, "answer_digests": {}}
+    for n_clients in cfg["tiers"]:
+        tier = _run_tier(
+            gdb["endpoint_url"], gdb["statements_url"], n_clients, float(cfg["tier_duration_s"]),
+            cfg["write_pct"], cfg["adv_pct"], float(args.req_timeout_s), args.seed,
+        )
+        metrics["tiers"].append(tier)
+    tiers_ok = bool(metrics["tiers"]) and all(
+        t.get("errors", 0) == 0 and t.get("timeouts", 0) == 0
+        and (
+            t.get("read_latency", {}).get("count", 0)
+            + t.get("write_latency", {}).get("count", 0)
+            + t.get("adversarial_latency", {}).get("count", 0)
+        ) > 0
+        for t in metrics["tiers"]
+    )
+    return {
+        "name": "graphdb",
+        "status": sc.STATUS_OK if tiers_ok else "partial",
+        "note": "" if tiers_ok else "one or more concurrency tiers had request errors, timeouts, or zero successes",
+        "metrics": metrics,
+        "answer_digests": {},
+    }
+
+
+def _resolve_peer_available(comp: str, args: argparse.Namespace | None = None) -> bool:
     if comp == "qlever":
         return bool(sc.find_tool(os.environ.get("QSERVER", ""), "qlever-server"))
     if comp == "jena":
@@ -280,6 +343,8 @@ def _resolve_peer_available(comp: str) -> bool:
         return bool(sc.find_tool(os.environ.get("OXIGRAPH", ""), "oxigraph"))
     if comp == "fluree":
         return bool(sc.find_tool(os.environ.get("FLUREE", ""), "fluree"))
+    if comp == "graphdb":
+        return bool(args is not None and sc.graphdb_resolve_config(args)["available"])
     return False
 
 
@@ -306,23 +371,32 @@ def main(argv: list[str] | None = None) -> int:
         cfg["tiers"] = [int(x.strip()) for x in args.tiers.split(",") if x.strip()]
     out_dir = sc.prepare_out_dir("concurrency", args.scale, args.out, allow_overwrite=args.allow_overwrite)
 
+    core_pin = sc.graphdb_sparkles_core_pin(comps, args)
     if args.dry_run:
         s1 = list(stream_seed_ntriples(5, args.seed))
         s2 = list(stream_seed_ntriples(5, args.seed))
         assert s1 == s2 and len(s1) > 0, "concurrency seed generator determinism failed"
         results = {}
         for comp in comps:
-            avail = (sc.find_tool(args.binary) is not None) if comp == "sparkles" else _resolve_peer_available(comp)
+            if comp == "graphdb":
+                skip_reason = sc.graphdb_concurrency_skip_reason(args)
+                if skip_reason:
+                    results[comp] = sc.skipped_entry(comp, skip_reason, extra={"edition": args.graphdb_edition})
+                    continue
+            avail = (sc.find_tool(args.binary) is not None) if comp == "sparkles" else _resolve_peer_available(comp, args)
             cmds = [
                 f"{comp}: seed {cfg['entities']:,} entities",
                 f"{comp}: escalate clients across {cfg['tiers']} ({cfg['tier_duration_s']}s/tier, {cfg['write_pct']}% writes, {cfg['adv_pct']}% adversarial)",
                 f"{comp}: verify 0 OOM kills and record 503 Retry-After admission/spill counts",
             ]
-            results[comp] = sc.dry_run_entry(comp, avail, cmds)
+            entry = sc.dry_run_entry(comp, avail, cmds)
+            if comp == "sparkles" and core_pin:
+                entry["core_pin"] = core_pin
+            results[comp] = entry
         rec, man, status = sc.write_run_record(
             out_dir, suite="concurrency", scale=args.scale, args=args,
             scale_config=cfg, comparators=results,
-            extra={"sample_lines": len(s1)},
+            extra={"sample_lines": len(s1), **({"core_pin": core_pin} if core_pin else {})},
         )
         sc.log(f"[dry-run] concurrency ({args.scale}) wrote {rec} and {man}")
         return sc.exit_code_for_status(status)
@@ -331,8 +405,10 @@ def main(argv: list[str] | None = None) -> int:
     results = {}
     for i, comp in enumerate(comps):
         if comp == "sparkles":
-            results[comp] = _eval_sparkles(cfg, args, out_dir, args.port_base + i + 1)
-        elif not _resolve_peer_available(comp):
+            results[comp] = _eval_sparkles(cfg, args, out_dir, args.port_base + i + 1, core_pin=core_pin)
+        elif comp == "graphdb":
+            results[comp] = _eval_graphdb(cfg, args)
+        elif not _resolve_peer_available(comp, args):
             results[comp] = sc.unavailable_entry(comp, f"{comp} binary not found")
         else:
             results[comp] = sc.unavailable_entry(comp, f"{comp} peer concurrency hook expects pre-loaded store via scale_core.py --keep-data")

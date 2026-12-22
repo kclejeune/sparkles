@@ -480,7 +480,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--materialize-data",
         action="store_true",
-        help="write synthetic N-Triples to <out>/data.nt so file-based comparators can run",
+        help="write synthetic N-Triples to a unique <out>/data-*.nt file so file-based comparators can run",
     )
     return p
 

@@ -42,6 +42,9 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 SCHEMA_VERSION = "sparkles-bench-scale-v1"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCALE_CHOICES = ("smoke", "100m", "1b", "10b")
+HONEST_SCALE_CHOICES = ("smoke", "10m", "100m", "1b")
+GRAPHDB_EDITIONS = ("free", "standard", "enterprise")
+GRAPHDB_FREE_SKIP_REASON = "free_edition_2_query_cap"
 STATUS_OK = "ok"
 STATUS_OOM = "oom"
 STATUS_TIMEOUT = "timeout"
@@ -1116,12 +1119,13 @@ def add_standard_args(
     *,
     default_comparators: Sequence[str],
     allowed_comparators: Sequence[str],
+    scale_choices: Sequence[str] = SCALE_CHOICES,
 ) -> None:
     parser.add_argument(
         "--scale",
-        choices=SCALE_CHOICES,
+        choices=tuple(scale_choices),
         default="smoke",
-        help="dataset scale preset: smoke, 100m, 1b, or 10b (default: smoke)",
+        help=f"dataset scale preset: {', '.join(scale_choices)} (default: smoke)",
     )
     parser.add_argument(
         "--memory-cap-gb",
@@ -1193,6 +1197,174 @@ def add_standard_args(
         action="store_true",
         help="allow reusing an existing output directory containing record.json",
     )
+    add_graphdb_args(parser)
+
+
+# --------------------------------------------------------------------------- opt-in GraphDB comparator
+
+
+def add_graphdb_args(parser: argparse.ArgumentParser) -> None:
+    """Add opt-in GraphDB comparator flags (never enabled unless 'graphdb' is in --comparators)."""
+    grp = parser.add_argument_group(
+        "opt-in GraphDB comparator (private local evaluation only; never enabled by default)"
+    )
+    grp.add_argument(
+        "--graphdb-edition",
+        choices=GRAPHDB_EDITIONS,
+        default=os.environ.get("GRAPHDB_EDITION", "free"),
+        help="GraphDB edition: free (pins paired Sparkles to 1 core and skips high-concurrency), standard, or enterprise (default: free)",
+    )
+    grp.add_argument(
+        "--graphdb-url",
+        default=os.environ.get("GRAPHDB_URL", ""),
+        help="base URL of a running GraphDB instance, e.g. http://127.0.0.1:7200",
+    )
+    grp.add_argument(
+        "--graphdb-repo",
+        default=os.environ.get("GRAPHDB_REPO", ""),
+        help="GraphDB repository id to benchmark against",
+    )
+    grp.add_argument(
+        "--graphdb-license",
+        default=os.environ.get("GRAPHDB_LICENSE_FILE", ""),
+        help="optional path to GraphDB license file (defaults to GRAPHDB_LICENSE_FILE env var)",
+    )
+
+
+def graphdb_enabled(comparators: Sequence[str]) -> bool:
+    return "graphdb" in comparators
+
+
+def graphdb_sparkles_core_pin(comparators: Sequence[str], args: argparse.Namespace) -> str | None:
+    """Return CPU core pin string for Sparkles when paired with GraphDB Free edition."""
+    if not graphdb_enabled(comparators):
+        return None
+    edition = getattr(args, "graphdb_edition", "free")
+    if edition == "free":
+        return "0"
+    return None
+
+
+def graphdb_concurrency_skip_reason(args: argparse.Namespace) -> str | None:
+    """Return skip reason when GraphDB cannot run high-concurrency tests, else None."""
+    if getattr(args, "graphdb_edition", "free") == "free":
+        return GRAPHDB_FREE_SKIP_REASON
+    return None
+
+
+def apply_core_pin(cmd: Sequence[str], core_pin: str | None) -> list[str]:
+    """Prefix cmd with `taskset -c <core_pin>` when core_pin is requested."""
+    if not core_pin:
+        return list(cmd)
+    taskset = shutil.which("taskset")
+    if not taskset:
+        raise RuntimeError(
+            f"taskset is required to enforce core_pin={core_pin!r} for fair GraphDB Free comparison"
+        )
+    return [taskset, "-c", core_pin, *cmd]
+
+
+def graphdb_resolve_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Resolve opt-in GraphDB connection settings and availability."""
+    edition = getattr(args, "graphdb_edition", "free")
+    url = (getattr(args, "graphdb_url", "") or "").rstrip("/")
+    repo = getattr(args, "graphdb_repo", "") or ""
+    lic = getattr(args, "graphdb_license", "") or ""
+    if not url or not repo:
+        return {
+            "edition": edition,
+            "url": url,
+            "repo": repo,
+            "license_configured": bool(lic),
+            "available": False,
+            "reason": "graphdb is opt-in and requires --graphdb-url and --graphdb-repo",
+            "endpoint_url": "",
+            "statements_url": "",
+        }
+    if edition in ("standard", "enterprise") and lic and not Path(lic).is_file():
+        return {
+            "edition": edition,
+            "url": url,
+            "repo": repo,
+            "license_configured": False,
+            "available": False,
+            "reason": f"graphdb license file not found: {lic}",
+            "endpoint_url": "",
+            "statements_url": "",
+        }
+    enc_repo = urllib.parse.quote(repo, safe="")
+    return {
+        "edition": edition,
+        "url": url,
+        "repo": repo,
+        "license_configured": bool(lic),
+        "available": True,
+        "reason": "",
+        "endpoint_url": f"{url}/repositories/{enc_repo}",
+        "statements_url": f"{url}/repositories/{enc_repo}/statements",
+        "ready_url": f"{url}/rest/repositories/{enc_repo}",
+    }
+
+
+def graphdb_load_bytes(
+    statements_url: str,
+    payload: bytes,
+    *,
+    content_type: str = "application/n-triples",
+    context: str | None = None,
+    timeout_s: float = 600.0,
+) -> tuple[int, bytes, float]:
+    """Upload RDF bytes to a GraphDB repository /statements endpoint."""
+    url = statements_url
+    if context:
+        url = f"{url}?context={urllib.parse.quote(f'<{context}>', safe='')}"
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = cls(host, port, timeout=timeout_s)
+    t0 = time.perf_counter()
+    try:
+        conn.request("POST", path, body=payload, headers={"Content-Type": content_type})
+        resp = conn.getresponse()
+        body = resp.read()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return resp.status, body, elapsed_ms
+    finally:
+        conn.close()
+
+
+def graphdb_clear_repo(statements_url: str, timeout_s: float = 120.0) -> int:
+    """Clear all statements in a GraphDB repository via DELETE /statements."""
+    parsed = urllib.parse.urlparse(statements_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path or "/"
+    cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = cls(host, port, timeout=timeout_s)
+    try:
+        conn.request("DELETE", path)
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status
+    finally:
+        conn.close()
+
+
+def skipped_entry(name: str, reason: str, *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "name": name,
+        "status": STATUS_SKIPPED,
+        "note": reason,
+        "metrics": {},
+        "answer_digests": {},
+    }
+    if extra:
+        entry.update(extra)
+    return entry
 
 
 def prepare_out_dir(suite_name: str, scale: str, explicit: str | None, allow_overwrite: bool = False) -> Path:
@@ -1290,6 +1462,16 @@ def write_run_record(
     }
     if extra:
         record["extra"] = extra
+    if graphdb_enabled(list(comparators.keys())):
+        gdb = graphdb_resolve_config(args)
+        record["graphdb"] = {
+            "edition": gdb["edition"],
+            "license_configured": gdb["license_configured"],
+            "private_local_eval_only": True,
+        }
+        sp_entry = comparators.get("sparkles")
+        if isinstance(sp_entry, dict) and sp_entry.get("core_pin"):
+            record["core_pin"] = sp_entry["core_pin"]
 
     rec_path = out_dir / "record.json"
     rec_bytes = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
