@@ -1889,6 +1889,53 @@ fn explicit_build_memory_budget_deducts_staging_allowance_for_builder() {
 }
 
 #[test]
+fn mapped_load_publishes_once_and_discards_late_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options();
+    opts.build.threads = 2;
+    let store = Store::open(dir.path(), opts.clone()).unwrap();
+    let initial = store.snapshot();
+    let graph = named("urn:target");
+    let quad = |i| {
+        Quad::new(
+            BlankNode::new("same").unwrap(),
+            named("urn:p"),
+            named(&format!("urn:o{i}")),
+            GraphName::DefaultGraph,
+        )
+    };
+    let fail = store.load_mapped_with(Some(&graph), &Default::default(), |emit| {
+        for i in 0..5000 {
+            emit(quad(i))?;
+        }
+        Err(Error::invalid("late mapping failure"))
+    });
+    assert!(matches!(fail, Err(e) if e.to_string().contains("late mapping failure")));
+    assert_eq!(store.snapshot().commit, initial.commit);
+    assert!(store.snapshot().is_empty());
+    let (n, r) = store
+        .load_mapped_with(Some(&graph), &Default::default(), |emit| {
+            for i in 0..5000 {
+                emit(quad(i))?;
+            }
+            emit(quad(0))
+        })
+        .unwrap();
+    assert_eq!(n, 5001);
+    assert_eq!(r.commit.inserted, 5000);
+    assert!(initial.is_empty());
+    drop(initial);
+    drop(store);
+    let store = Store::open(dir.path(), opts).unwrap();
+    let rows = dump(&store);
+    assert_eq!(rows.len(), 5000);
+    assert!(
+        rows.iter()
+            .all(|row| row.starts_with("_:x0 ") && row.contains("<urn:target>"))
+    );
+}
+
+#[test]
 fn packed_wal_replay_recovers_every_permutation_before_later_changes() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), options()).unwrap();

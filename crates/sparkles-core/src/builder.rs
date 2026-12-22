@@ -968,6 +968,38 @@ impl Builder {
         self.input_quads.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn mapped(
+        &self,
+        produce: impl FnOnce(&mut dyn FnMut(Quad) -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        let scope = self.new_scope();
+        // Use the same bounded queue and worker count as one RDF document.
+        sparkles_io::io::pipe_quads(
+            self.memory.workers,
+            || crate::io::SinkAdapter(self.encoder(scope.clone())),
+            |emit| {
+                produce(&mut |q| {
+                    crate::nesting::check_triple_term(&q.object)?;
+                    let subject = match &q.subject {
+                        NamedOrBlankNode::NamedNode(n) => n.as_str(),
+                        NamedOrBlankNode::BlankNode(n) => n.as_str(),
+                    };
+                    let graph = match &q.graph_name {
+                        GraphName::DefaultGraph => "",
+                        GraphName::NamedNode(n) => n.as_str(),
+                        GraphName::BlankNode(n) => n.as_str(),
+                    };
+                    let bytes = crate::explain::term_bytes(&q.object)
+                        .saturating_add(subject.len())
+                        .saturating_add(q.predicate.as_str().len())
+                        .saturating_add(graph.len())
+                        .saturating_add(size_of::<Quad>());
+                    emit(q, bytes as u64)
+                })
+            },
+        )
+    }
+
     pub fn new_scope(&self) -> Arc<LabelScope> {
         Arc::new(LabelScope::new(
             self.tmp.path(),

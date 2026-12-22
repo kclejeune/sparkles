@@ -178,7 +178,23 @@ pub fn run(
     // a mapping's quads go into --graph when it is given
     let mut csv = csv;
     csv.graph = graph.clone();
-    let prepared = csv_cmd::prepare(&files, &csv, lookup)?;
+    let direct = if loc.is_some()
+        && stdin.is_none()
+        && !check
+        && !dry_run
+        && parse_mode == sparkles::io::ParseMode::Auto
+        && auto_buffer_bytes.is_none()
+        && !lenient
+    {
+        csv_cmd::direct(&files, &csv)?
+    } else {
+        None
+    };
+    let prepared = if direct.is_some() {
+        csv_cmd::Prepared::default()
+    } else {
+        csv_cmd::prepare(&files, &csv, lookup)?
+    };
     let files = &prepared.files;
     let g = graph.map(oxrdf::NamedNode::new).transpose()?;
     let mut sources = files
@@ -248,7 +264,7 @@ pub fn run(
         stdin_index = Some(index);
         sources.insert(index, s);
     }
-    if sources.is_empty() {
+    if sources.is_empty() && direct.is_none() {
         bail!("no files given");
     }
     if check {
@@ -293,7 +309,11 @@ pub fn run(
         dry_run: dry_run.then(Default::default),
         ..Default::default()
     };
-    let result = store.load_counted_with(&sources, sparkles::commit::CommitKind::Load, &wopts);
+    let result = if let Some(produce) = direct {
+        store.load_mapped_with(g.as_ref(), &wopts, produce)
+    } else {
+        store.load_counted_with(&sources, sparkles::commit::CommitKind::Load, &wopts)
+    };
     if dry_run {
         return super::update::local_preview(&loc, &store, &sparkles::preview::catch(result)?);
     }

@@ -3816,8 +3816,11 @@ fn diff_staged_runs_checked(
     })
 }
 
+type MappedInput<'a> = Box<dyn FnOnce(&Builder) -> Result<()> + 'a>;
+
 /// What [`Store::build_generation_classified`] builds a bulk commit's generation from.
 struct GenerationInput<'a> {
+    mapped: Option<MappedInput<'a>>,
     extra: &'a [Source],
     extra_quads: Vec<[Id; 4]>,
     /// Replayable bounded sorted-run sets streamed directly into [`write_snapshot_with_runs`].
@@ -10088,6 +10091,67 @@ impl Store {
             .map_err(SparqlLoadError::into_inner)
     }
 
+    /// Load a single generated document through the normal bulk publication
+    /// path. The producer runs once under the writer lock and must not reenter
+    /// the store. Only the checked quad sink is exposed to it.
+    #[doc(hidden)]
+    pub fn load_mapped_with(
+        &self,
+        graph: Option<&NamedNode>,
+        o: &crate::guard::WriteOptions,
+        produce: impl FnOnce(&mut dyn FnMut(Quad) -> Result<()>) -> Result<()>,
+    ) -> Result<(u64, Receipt)> {
+        self.check_writable_role()?;
+        if o.graphs.is_some() || o.dry_run.is_some() {
+            return Err(Error::invalid(
+                "mapped bulk input requires unrestricted, non-preview writes",
+            ));
+        }
+        crate::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
+            let mut w = self.bulk_writer(o)?;
+            if w.poisoned {
+                return Err(Error::Poisoned);
+            }
+            let snap = self.snapshot().asserted();
+            let bulk = BulkCommit {
+                hook: None,
+                kind: CommitKind::Load,
+                net_del: 0,
+                start_len: snap.len(),
+                default_graph: graph.is_none(),
+                admission: None,
+                skip_if_unchanged: false,
+                staged_prefixes: BTreeMap::new(),
+                required_prefixes: BTreeSet::new(),
+                drop_all: false,
+            };
+            let mapped: MappedInput<'_> = Box::new(move |builder| {
+                builder.mapped(|emit| produce(&mut |mut q| {
+                    if let Some(g) = graph {
+                        if q.graph_name.is_default_graph() { q.graph_name = GraphName::NamedNode(g.clone()); }
+                    } else if matches!(&q.graph_name, GraphName::NamedNode(n) if n.as_str() == crate::guard::RUNS_GRAPH) {
+                        return Ok(());
+                    }
+                    emit(q)
+                }))
+            });
+            let (rows, receipt, _) = self
+                .rebuild_locked_classified(
+                    &mut w,
+                    &snap,
+                    &[],
+                    Some(mapped),
+                    Vec::new(),
+                    Vec::new(),
+                    &[],
+                    bulk,
+                    (None, o),
+                )
+                .map_err(SparqlLoadError::into_inner)?;
+            Ok((rows, receipt))
+        })
+    }
+
     /// Load trusted, single-graph N-Triples spools. A resolver can link
     /// blanks produced by a query on this store to their original ids.
     /// Never use a resolver on labels supplied by an RDF client. Other
@@ -10344,6 +10408,7 @@ impl Store {
                     &mut w,
                     &snap,
                     sources,
+                    None,
                     Vec::new(),
                     Vec::new(),
                     &[],
@@ -10949,6 +11014,7 @@ impl Store {
             w,
             snap,
             extra,
+            None,
             extra_quads,
             extra_runs,
             drop_graphs,
@@ -10964,6 +11030,7 @@ impl Store {
         w: &mut WriterState,
         snap: &Snapshot,
         extra: &[Source],
+        mapped: Option<MappedInput<'_>>,
         extra_quads: Vec<[Id; 4]>,
         extra_runs: Vec<SortedQuadRuns>,
         drop_graphs: &[Id],
@@ -10991,7 +11058,7 @@ impl Store {
             .admit_ids(snap, drop_graphs.iter().copied(), None)
             .map_err(SparqlLoadError::Store)?;
         let configuration = admitted.configuration;
-        let fence = if extra.is_empty() {
+        let fence = if extra.is_empty() && mapped.is_none() {
             None
         } else {
             admitted.fence().map_err(SparqlLoadError::Store)?
@@ -11139,6 +11206,7 @@ impl Store {
             w,
             snap,
             GenerationInput {
+                mapped,
                 extra,
                 extra_quads,
                 extra_runs,
@@ -11782,6 +11850,7 @@ impl Store {
         input: GenerationInput<'_>,
     ) -> std::result::Result<BuiltGeneration, SparqlLoadError> {
         let GenerationInput {
+            mapped,
             extra,
             extra_quads,
             extra_runs,
@@ -11959,6 +12028,9 @@ impl Store {
                     ),
                     crate::builder::AddSourceError::Sink(e) => SparqlLoadError::Store(e),
                 })?;
+            if let Some(produce) = mapped {
+                produce(&builder).map_err(SparqlLoadError::Store)?;
+            }
             admit(builder.input_quads())?;
             parsed = builder.input_quads() - before;
             builder

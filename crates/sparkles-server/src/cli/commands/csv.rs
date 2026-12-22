@@ -1,6 +1,5 @@
 //! CSV and TSV files on the command line (spec C05): the mapping options of
-//! `sparkles load`, which turn each table into a temporary N-Triples file before the
-//! load, and `sparkles csv`, which converts tables without loading them. A `--mapping`
+//! `sparkles load`, which stream local tables into a bulk build, and `sparkles csv`, which converts tables without loading them. A `--mapping`
 //! that holds R2RML, RML or YARRRML runs through the mapping engine instead (spec F19),
 //! with the files on the command line as its sources.
 
@@ -499,9 +498,63 @@ fn report(name: &str, s: &Stats, note: Option<&str>) {
     eprintln!("{name}: {} rows, {} triples", s.rows, s.triples);
 }
 
+pub(super) type Direct =
+    Box<dyn FnOnce(&mut dyn FnMut(oxrdf::Quad) -> sparkles::Result<()>) -> sparkles::Result<()>>;
+
+/// Prepare a local load that has a single blank-node scope. Mixed RDF
+/// sources and independent tables retain the ordinary file loader.
+pub(super) fn direct(files: &[PathBuf], args: &CsvArgs) -> Result<Option<Direct>> {
+    if args.lookup {
+        return Ok(None);
+    }
+    if let Some(kind) = args.validate_mapping()? {
+        let path = args.mapping.as_ref().expect("engine mapping");
+        let mapping = read_mapping(path, kind)?;
+        let (inputs, rest) = engine_inputs(&mapping, path, files, args)?;
+        if !rest.is_empty() {
+            return Ok(None);
+        }
+        for name in mapping.sources.iter().filter_map(|s| s.kind.file()) {
+            check_input(&inputs.file(name)?)?;
+        }
+        let options = args.run_options();
+        let name = path.display().to_string();
+        return Ok(Some(Box::new(move |emit| {
+            let stats = mapping::run(&mapping, &inputs, &options, emit)?;
+            report_mapping(&name, &stats);
+            Ok(())
+        })));
+    }
+    if files.iter().any(|p| tabular::tabular_kind(p).is_none()) {
+        return Ok(None);
+    }
+    let (jobs, keys) = order_for_keys(jobs(files, args)?, args)?;
+    if jobs.is_empty() || (jobs.len() != 1 && !args.standard()) {
+        return Ok(None);
+    }
+    let mut tables = Vec::new();
+    for (i, job) in jobs.into_iter().enumerate() {
+        check_input(&job.path)?;
+        let mut opts = options(&job, args, i);
+        opts.keys = keys.clone();
+        tables.push((job, opts));
+    }
+    Ok(Some(Box::new(move |emit| {
+        for (job, opts) in tables {
+            let input = tabular::open(&job.path, None)?;
+            let stats = tabular::convert(input, &opts, &mut |t| {
+                emit(t.clone().in_graph(oxrdf::GraphName::DefaultGraph))
+            })?;
+            report(&job.path.display().to_string(), &stats, job.note.as_deref());
+        }
+        Ok(())
+    })))
+}
+
 /// The files of a `sparkles load`, with each table converted to a temporary N-Triples
 /// file. Keep it until the load is done: dropping it removes the files. Every RDF
 /// syntax, Jena's included, is read from its own file.
+#[derive(Default)]
 pub struct Prepared {
     pub files: Vec<PathBuf>,
     /// the name of each file in messages (a table's own name for its N-Triples file)
@@ -756,6 +809,47 @@ mod tests {
             Some(PathBuf::from("/a.csv"))
         );
         assert_eq!(file_path("http://e/a.csv"), None);
+    }
+
+    #[test]
+    fn direct_csv_matches_the_serialized_table_and_refuses_mixed_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("people.csv");
+        std::fs::write(&csv, "id,name\n7,Ann\n8,雪\n").unwrap();
+        let args = CsvArgs {
+            base: Some("http://e/".into()),
+            key: Some("id".into()),
+            ..Default::default()
+        };
+        let files = std::slice::from_ref(&csv);
+        let emit = direct(files, &args).unwrap().unwrap();
+        let graph = oxrdf::NamedNode::new("urn:people").unwrap();
+        let store = sparkles::store::Store::in_memory(Default::default());
+        store
+            .load_mapped_with(Some(&graph), &Default::default(), emit)
+            .unwrap();
+        let prepared = prepare(files, &args, None).unwrap();
+        let reference = sparkles::store::Store::in_memory(Default::default());
+        reference
+            .load(&[sparkles::io::Source::from_path(&prepared.files[0], Some(graph)).unwrap()])
+            .unwrap();
+        let dump = |db: &sparkles::store::Store| {
+            let mut out = Vec::new();
+            db.dump_nquads(&mut out).unwrap();
+            let mut rows: Vec<_> = String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(dump(&store), dump(&reference));
+        assert!(
+            direct(&[csv, dir.path().join("other.nt")], &args)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
