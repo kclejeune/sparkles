@@ -568,6 +568,7 @@ impl Workers {
                 eps,
                 ef,
                 dist,
+                None,
                 &|_| {},
                 &|x, out| {
                     links(x, out);
@@ -607,6 +608,7 @@ pub(crate) fn search_layer(
         eps,
         ef,
         dist,
+        None,
         &|_| {},
         &|x, out| {
             links(x, out);
@@ -621,11 +623,14 @@ pub(crate) fn search_layer(
     .expect("unlimited graph search")
 }
 
+type BatchDistance<'a> = &'a dyn Fn(&[u32]) -> Option<[f32; 8]>;
+
 #[allow(clippy::too_many_arguments)]
 fn search_layer_admitted<'g>(
     eps: &[Near],
     ef: usize,
     dist: &(impl Fn(u32) -> f32 + ?Sized),
+    batch: Option<BatchDistance<'_>>,
     prefetch: &(impl Fn(u32) + ?Sized),
     links: &(impl Fn(u32, &mut Vec<u32>) -> Option<&'g [u32]> + ?Sized),
     accept: &(impl Fn(u32) -> crate::error::Result<bool> + ?Sized),
@@ -684,8 +689,14 @@ fn search_layer_admitted<'g>(
                 fresh += 1;
             }
         }
-        for &n in &buf[..fresh] {
-            let d = dist(n);
+        let mut scores = None;
+        for (i, &n) in buf[..fresh].iter().enumerate() {
+            if let Some(batch) = batch
+                && i.is_multiple_of(8)
+            {
+                scores = batch(&buf[i..fresh.min(i + 8)]);
+            }
+            let d = scores.as_ref().map_or_else(|| dist(n), |v| v[i % 8]);
             let bound = best.peek().map_or(f32::INFINITY, |b| b.0);
             if best.len() < ef || d < bound {
                 if cand.len() == cand.capacity() {
@@ -1031,6 +1042,7 @@ pub(super) fn search_with_admit(
     search_retry(
         g,
         dist,
+        None,
         prefetch,
         ef,
         accept,
@@ -1050,6 +1062,7 @@ pub(super) fn search_with_admit(
 pub(super) fn search_retry(
     g: &(impl Layers + ?Sized),
     dist: &(impl Fn(u32) -> f32 + ?Sized),
+    batch: Option<BatchDistance<'_>>,
     prefetch: &(impl Fn(u32) + ?Sized),
     ef: usize,
     accept: &(impl Fn(u32) -> crate::error::Result<bool> + ?Sized),
@@ -1114,6 +1127,7 @@ pub(super) fn search_retry(
                     &eps,
                     1,
                     dist,
+                    batch,
                     prefetch,
                     &links,
                     &all,
@@ -1169,6 +1183,7 @@ pub(super) fn search_retry(
                     eps,
                     ef.max(1).min(mask.count()),
                     dist,
+                    batch,
                     prefetch,
                     &links,
                     &mask_accept,
@@ -1203,6 +1218,7 @@ pub(super) fn search_retry(
                 eps,
                 ef.max(1),
                 dist,
+                batch,
                 prefetch,
                 &links,
                 accept,
@@ -2222,6 +2238,7 @@ mod tests {
                 let result = search_retry(
                     &g,
                     &dist,
+                    None,
                     &|_| {},
                     ef,
                     &|_| Ok(true),

@@ -2694,9 +2694,18 @@ impl Ctx<'_> {
                 Some(qt) => qt.search_ef(ef, q.k, max_ef, b.config.quantization.rerank_k()),
                 None => ef,
             };
+            let batch = |ids: &[u32]| match (quant, quant_query.as_ref()) {
+                (
+                    Some(super::quant::QuantTable::Pq(p)),
+                    Some(super::quant::QuantQuery::Pq(query)),
+                ) => p.batch(query, ids),
+                _ => None,
+            };
             let mut found = hnsw::search_retry(
                 &view,
                 &dist,
+                matches!(quant, Some(super::quant::QuantTable::Pq(p)) if p.bits()==4)
+                    .then_some(&batch),
                 &prefetch,
                 search_ef,
                 &accept,

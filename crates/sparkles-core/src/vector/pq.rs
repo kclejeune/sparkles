@@ -54,6 +54,8 @@ pub(crate) struct PqTable {
 pub(crate) struct PqQuery {
     /// `m * k_centroids` precomputed subspace distances.
     lut: Vec<f32>,
+    // Four byte planes per 16-entry LUT preserve the ADC score bits.
+    planes: Vec<[u8; 64]>,
 }
 
 /// Choose a well-balanced subspace count for `dim` when `subspaces == 0` (auto).
@@ -178,6 +180,18 @@ impl PqTable {
         (self.m as u64)
             .saturating_mul(self.k_centroids as u64)
             .saturating_mul(size_of::<f32>() as u64)
+            .saturating_mul(if self.fast_scan() { 2 } else { 1 })
+    }
+
+    fn fast_scan(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.bits == 4 && self.k_centroids == 16 && std::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
     }
 
     /// Resident / mapped memory bytes counted against the vector budget.
@@ -491,7 +505,20 @@ impl PqTable {
         if !worst_sum.is_finite() || worst_sum > (f32::MAX as f64) * 0.5 {
             return None;
         }
-        Some(PqQuery { lut })
+        let mut planes = Vec::new();
+        if self.fast_scan() {
+            planes.reserve_exact(self.m);
+            for sub in lut.as_chunks::<16>().0 {
+                let mut plane = [0u8; 64];
+                for (i, value) in sub.iter().enumerate() {
+                    for (j, byte) in value.to_le_bytes().into_iter().enumerate() {
+                        plane[16 * j + i] = byte;
+                    }
+                }
+                planes.push(plane);
+            }
+        }
+        Some(PqQuery { lut, planes })
     }
 
     #[inline]
@@ -533,6 +560,68 @@ impl PqTable {
             Metric::Dot | Metric::Euclidean => sum,
         };
         if d.is_nan() { f32::INFINITY } else { d }
+    }
+
+    /// Eight independent frozen graph candidates. HNSW supplies only
+    /// newly visited nodes, so gather their codes in traversal order.
+    pub(super) fn batch(&self, q: &PqQuery, ids: &[u32]) -> Option<[f32; 8]> {
+        if q.planes.is_empty() || ids.len() != 8 || ids.iter().any(|&x| x as usize >= self.nodes) {
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if self.fast_scan() {
+            // SAFETY: runtime AVX2 dispatch, with exactly eight valid rows.
+            return Some(unsafe { self.lookup8(q, ids) });
+        }
+        None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn lookup8(&self, q: &PqQuery, ids: &[u32]) -> [f32; 8] {
+        use std::arch::x86_64::*;
+        let rows: [&[u8]; 8] = std::array::from_fn(|i| self.row(ids[i]));
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut sum = _mm256_setzero_ps();
+        let full = self.m / 4 * 4;
+        for (s, plane) in q.planes.iter().enumerate() {
+            let codes = u64::from_le_bytes(std::array::from_fn(|i| rows[i][s]));
+            let key = _mm256_set1_epi64x(codes as i64);
+            // Each shuffle selects one byte per node from each 128-bit
+            // lane. Reassemble the floats before summing in scalar ADC order.
+            // SAFETY: the two unaligned loads span exactly the 64-byte plane.
+            let (lo, hi) = unsafe {
+                (
+                    _mm256_loadu_si256(plane.as_ptr().cast()),
+                    _mm256_loadu_si256(plane.as_ptr().add(32).cast()),
+                )
+            };
+            let a = _mm256_shuffle_epi8(lo, key);
+            let b = _mm256_shuffle_epi8(hi, key);
+            let pair =
+                |x| _mm_unpacklo_epi8(_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x));
+            let (a, b) = (pair(a), pair(b));
+            let values = _mm256_castsi256_ps(_mm256_set_m128i(
+                _mm_unpackhi_epi16(a, b),
+                _mm_unpacklo_epi16(a, b),
+            ));
+            if s < full {
+                acc[s % 4] = _mm256_add_ps(acc[s % 4], values);
+                if s + 1 == full {
+                    sum =
+                        _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
+                }
+            } else {
+                sum = _mm256_add_ps(sum, values);
+            }
+        }
+        if self.metric == Metric::Cosine {
+            sum = _mm256_add_ps(_mm256_set1_ps(1.0), sum);
+        }
+        let mut out = [0.0; 8];
+        // SAFETY: out has eight f32 slots.
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), sum) };
+        out
     }
 
     /// Prefetch node `x`'s `m` PQ code bytes into L1 cache.
@@ -853,6 +942,36 @@ mod tests {
                 cursor = b;
             }
             assert_eq!(cursor, dim);
+        }
+    }
+
+    #[test]
+    fn pq4_shuffles_preserve_adc_order_and_tails() {
+        for m in [1, 4, 7, 16, 31] {
+            let nodes = 19;
+            for metric in [Metric::Cosine, Metric::Dot, Metric::Euclidean] {
+                let table = PqTable::from_mapped(
+                    m,
+                    nodes,
+                    m,
+                    16,
+                    4,
+                    metric,
+                    Slice::Owned((0..m * 16).map(|i| i as f32 * 0.003 - 0.5).collect()),
+                    Slice::Owned((0..nodes * m).map(|i| (i % 16) as u8).collect()),
+                )
+                .unwrap();
+                let q = table.prepare_query(&vec![0.27; m], 1.0).unwrap();
+                let ids = [0, 17, 5, 3, 4, 11, 8, 15];
+                if table.fast_scan() {
+                    assert_eq!(
+                        table.batch(&q, &ids).unwrap().map(f32::to_bits),
+                        ids.map(|id| table.dist(id, &q).to_bits())
+                    );
+                }
+                assert!(table.batch(&q, &ids[..7]).is_none());
+                assert!(table.batch(&q, &[19; 8]).is_none());
+            }
         }
     }
 
