@@ -517,6 +517,20 @@ fn nearest_to(
             let mut best = (f64::INFINITY, 0, 0.0);
             for k in 0..s.segs.len() {
                 let (s0, s1) = seg(k);
+                // For a point probe, bound the very same projected
+                // interpolation used by point_segment. Its rounded endpoint
+                // can differ from s1. Monotonicity for t in [0,1] gives a
+                // lower bound even when that subtraction loses precision.
+                if vs.len() == 1 && best.0.is_finite() {
+                    let lower = |a: f64, b: f64, x: f64| {
+                        let end = a + (b - a);
+                        let d = (a.min(end) - x).max(x - a.max(end)).max(0.0);
+                        d * d
+                    };
+                    if lower(s0.x, s1.x, p.x) + lower(s0.y, s1.y, p.y) >= best.0 {
+                        continue;
+                    }
+                }
                 let (d2, t) = point_segment(p, s0, s1);
                 if d2 < best.0 {
                     best = (d2, k, t);

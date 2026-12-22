@@ -479,21 +479,46 @@ impl PackedTree {
     /// The items whose box intersects one of the CRS84 `windows` (each once); counts the
     /// nodes visited in `nodes`.
     pub fn search(&self, windows: &[[f64; 4]], nodes: &mut u64) -> Vec<u32> {
-        let ws: Vec<[f32; 4]> = windows.iter().copied().map(round_out).collect();
+        let mut out = Vec::new();
+        self.search_into(windows, nodes, &mut Vec::new(), &mut out);
+        out
+    }
+
+    /// Reuse the caller's traversal stack and result storage. A wrapping
+    /// longitude interval needs two windows but still visits each leaf once.
+    pub fn search_into(
+        &self,
+        windows: &[[f64; 4]],
+        nodes: &mut u64,
+        stack: &mut Vec<usize>,
+        out: &mut Vec<u32>,
+    ) {
+        stack.clear();
+        out.clear();
+        let mut inline = [[0.0; 4]; 2];
+        let many;
+        let ws = if windows.len() <= inline.len() {
+            for (slot, &w) in inline.iter_mut().zip(windows) {
+                *slot = round_out(w);
+            }
+            &inline[..windows.len()]
+        } else {
+            many = windows.iter().copied().map(round_out).collect::<Vec<_>>();
+            &many[..]
+        };
         let hits = |b: [f32; 4]| {
             ws.iter()
                 .any(|w| b[0] <= w[2] && b[2] >= w[0] && b[1] <= w[3] && b[3] >= w[1])
         };
         let t = self.tree();
-        let mut out = Vec::new();
         let root = t.root();
         if t.is_item(root) {
             if hits(t.bbox(root)) {
                 out.push(t.item(root) as u32);
             }
-            return out;
+            return;
         }
-        let mut stack = vec![root];
+        stack.push(root);
         while let Some(n) = stack.pop() {
             *nodes += 1;
             for c in t.children(n) {
@@ -507,7 +532,6 @@ impl PackedTree {
                 }
             }
         }
-        out
     }
 
     /// Synchronous dual-tree R-tree join returning every pair `(item_a, item_b)` of

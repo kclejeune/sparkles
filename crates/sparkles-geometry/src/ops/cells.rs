@@ -54,7 +54,8 @@ pub struct CellGrid {
     h: f64,
     nx: usize,
     ny: usize,
-    cells: Vec<u8>,
+    // Adjacent planes hold the low and high bits of 64 consecutive cells.
+    cells: Vec<[u64; 2]>,
 }
 
 /// Complete spatial approximation for an indexed region (polygon or multipolygon with at
@@ -73,6 +74,25 @@ pub struct RegionApprox {
 }
 
 impl CellGrid {
+    fn get(&self, i: usize) -> u8 {
+        let [lo, hi] = self.cells[i / 64];
+        let bit = i % 64;
+        ((lo >> bit) & 1 | ((hi >> bit) & 1) << 1) as u8
+    }
+
+    // Flood fill and edge marking only transition from UNSET, or mark
+    // the same boundary repeatedly.
+    fn mark(&mut self, i: usize, value: u8) {
+        let mask = !(1 << (i % 64));
+        let planes = &mut self.cells[i / 64];
+        if value & 1 == 0 {
+            planes[0] &= mask;
+        }
+        if value & 2 == 0 {
+            planes[1] &= mask;
+        }
+    }
+
     /// Grid dimensions `(nx, ny)` chosen by [`CellGrid::build`] for `g` and `vertices`,
     /// or `None` when no cell grid would be built.
     fn dims(g: &Geometry<f64>, vertices: u32) -> Option<(usize, usize)> {
@@ -115,7 +135,7 @@ impl CellGrid {
             h: dy / ny as f64,
             nx,
             ny,
-            cells: vec![UNSET; nx * ny],
+            cells: vec![[u64::MAX; 2]; (nx * ny).div_ceil(64)],
         };
         for p in &polys {
             grid.mark_ring(p.exterior());
@@ -166,7 +186,7 @@ impl CellGrid {
                 };
                 if let Some((r0, r1)) = Self::span(ylo, yhi, self.min.y, self.h, self.ny) {
                     for r in r0..=r1 {
-                        self.cells[r * self.nx + c] = BOUNDARY;
+                        self.mark(r * self.nx + c, BOUNDARY);
                     }
                 }
             }
@@ -178,8 +198,8 @@ impl CellGrid {
     fn fill(&mut self, g: &Geometry<f64>) {
         // `nx <= MAX_SIDE (256)` and `ny <= MAX_SIDE (256)`, so every cell index fits in `u16`.
         let mut stack: Vec<u16> = Vec::new();
-        for start in 0..self.cells.len() {
-            if self.cells[start] != UNSET {
+        for start in 0..(self.nx * self.ny) {
+            if self.get(start) != UNSET {
                 continue;
             }
             let (c, r) = (start % self.nx, start / self.nx);
@@ -192,28 +212,29 @@ impl CellGrid {
             } else {
                 OUTSIDE
             };
-            self.cells[start] = side;
+            self.mark(start, side);
             stack.push(start as u16);
             while let Some(i_u16) = stack.pop() {
                 let i = usize::from(i_u16);
                 let (c, r) = (i % self.nx, i / self.nx);
+                let (nx, ny) = (self.nx, self.ny);
                 let mut visit = |j: usize| {
-                    if self.cells[j] == UNSET {
-                        self.cells[j] = side;
+                    if self.get(j) == UNSET {
+                        self.mark(j, side);
                         stack.push(j as u16);
                     }
                 };
                 if c > 0 {
                     visit(i - 1);
                 }
-                if c + 1 < self.nx {
+                if c + 1 < nx {
                     visit(i + 1);
                 }
                 if r > 0 {
-                    visit(i - self.nx);
+                    visit(i - nx);
                 }
-                if r + 1 < self.ny {
-                    visit(i + self.nx);
+                if r + 1 < ny {
+                    visit(i + nx);
                 }
             }
         }
@@ -234,20 +255,24 @@ impl CellGrid {
             // entirely off the grid, so outside the region's envelope
             return Some(Side::Outside);
         };
-        let mut seen = [false; 3];
+        let mut inside = false;
+        let mut outside = false;
         for r in r0..=r1 {
-            for c in c0..=c1 {
-                let k = self.cells[r * self.nx + c];
-                if k == BOUNDARY {
+            let end = r * self.nx + c1;
+            let mut i = r * self.nx + c0;
+            while i <= end {
+                let [low, boundary] = self.cells[i / 64];
+                let last = end.min(i | 63);
+                let mask = (u64::MAX << (i % 64)) & (u64::MAX >> (63 - last % 64));
+                inside |= low & mask != 0;
+                outside |= !low & mask != 0;
+                if boundary & mask != 0 || (inside && outside) {
                     return None;
                 }
-                seen[k as usize] = true;
-                if seen[OUTSIDE as usize] && seen[INSIDE as usize] {
-                    return None;
-                }
+                i = last + 1;
             }
         }
-        if seen[INSIDE as usize] {
+        if inside {
             (!off_grid).then_some(Side::Inside)
         } else {
             Some(Side::Outside)
@@ -257,19 +282,21 @@ impl CellGrid {
     /// Cells of each kind: (outside, inside, boundary).
     #[cfg(test)]
     fn counts(&self) -> (usize, usize, usize) {
-        let n = |k: u8| self.cells.iter().filter(|&&c| c == k).count();
+        let n = |k: u8| (0..self.nx * self.ny).filter(|&i| self.get(i) == k).count();
         (n(OUTSIDE), n(INSIDE), n(BOUNDARY))
     }
 
     /// Retained heap bytes of this grid (backing capacity plus struct size).
     pub fn mem_size(&self) -> usize {
-        self.cells.capacity() + std::mem::size_of::<CellGrid>()
+        self.cells.capacity() * 16 + std::mem::size_of::<CellGrid>()
     }
 
     /// Extract up to [`MAX_INTERIOR_RECTS`] large disjoint axis-aligned rectangles
     /// consisting solely of `INSIDE` cells, using maximal-rectangle-in-histogram passes.
     pub fn interior_rectangles(&self) -> Vec<[f64; 4]> {
-        let mut avail: Vec<bool> = self.cells.iter().map(|&c| c == INSIDE).collect();
+        let mut avail: Vec<bool> = (0..self.nx * self.ny)
+            .map(|i| self.get(i) == INSIDE)
+            .collect();
         let mut rects = Vec::new();
         let mut heights = vec![0usize; self.nx];
         let mut stack: Vec<(usize, usize)> = Vec::with_capacity(self.nx);
@@ -341,17 +368,18 @@ impl CellGrid {
         out.extend_from_slice(&self.h.to_le_bytes());
         out.extend_from_slice(&(self.nx as u16).to_le_bytes());
         out.extend_from_slice(&(self.ny as u16).to_le_bytes());
-        let packed_len = self.cells.len().div_ceil(4);
+        let packed_len = (self.nx * self.ny).div_ceil(4);
         let start = out.len();
         out.resize(start + packed_len, 0);
-        for (i, &c) in self.cells.iter().enumerate() {
+        for i in 0..self.nx * self.ny {
+            let c = self.get(i);
             out[start + (i >> 2)] |= (c & 0b11) << ((i & 3) * 2);
         }
     }
 
     /// Encoded byte length matching [`CellGrid::encode`].
     pub fn encoded_len(&self) -> usize {
-        36 + self.cells.len().div_ceil(4)
+        36 + (self.nx * self.ny).div_ceil(4)
     }
 
     /// Decode a grid encoded by [`CellGrid::encode`], advancing `at`.
@@ -387,22 +415,22 @@ impl CellGrid {
         let packed_len = n.div_ceil(4);
         let packed = b.get(*at..at.checked_add(packed_len)?)?;
         *at += packed_len;
-        let mut cells = Vec::with_capacity(n);
-        for i in 0..n {
-            let v = (packed[i >> 2] >> ((i & 3) * 2)) & 0b11;
-            if v == UNSET {
-                return None;
-            }
-            cells.push(v);
-        }
-        Some(CellGrid {
+        let mut grid = CellGrid {
             min: Coord { x: min_x, y: min_y },
             w,
             h,
             nx,
             ny,
-            cells,
-        })
+            cells: vec![[u64::MAX; 2]; n.div_ceil(64)],
+        };
+        for i in 0..n {
+            let v = (packed[i >> 2] >> ((i & 3) * 2)) & 0b11;
+            if v == UNSET {
+                return None;
+            }
+            grid.mark(i, v);
+        }
+        Some(grid)
     }
 }
 
@@ -426,9 +454,7 @@ impl RegionApprox {
         let Some((nx, ny)) = CellGrid::dims(g, vertices) else {
             return 0;
         };
-        let grid_bytes = nx
-            .saturating_mul(ny)
-            .saturating_add(std::mem::size_of::<CellGrid>());
+        let grid_bytes = nx.saturating_mul(ny).div_ceil(64) * 16 + std::mem::size_of::<CellGrid>();
         let max_polys = match g {
             Geometry::Polygon(_) => 1usize,
             Geometry::MultiPolygon(mp) if mp.0.is_empty() => 0,
@@ -805,6 +831,25 @@ mod tests {
         assert!(CellGrid::build(&star(4), 9).is_none());
         let line = Geometry::LineString(LineString::from(vec![(0.0, 0.0); 40]));
         assert!(CellGrid::build(&line, 40).is_none());
+    }
+
+    #[test]
+    fn planes_round_trip_across_unaligned_rows() {
+        let grid = CellGrid::build(&star(350), 350).unwrap();
+        assert!(!grid.nx.is_multiple_of(64));
+        let mut bytes = Vec::new();
+        grid.encode(&mut bytes);
+        assert_eq!(bytes.len(), grid.encoded_len());
+        let mut at = 0;
+        let restored = CellGrid::decode(&bytes, &mut at).unwrap();
+        assert_eq!(at, bytes.len());
+        assert_eq!(grid.cells, restored.cells);
+        assert_eq!(
+            grid.mem_size(),
+            size_of::<CellGrid>() + (grid.nx * grid.ny).div_ceil(64) * 16
+        );
+        bytes[36] |= 3;
+        assert!(CellGrid::decode(&bytes, &mut 0).is_none());
     }
 
     #[test]
