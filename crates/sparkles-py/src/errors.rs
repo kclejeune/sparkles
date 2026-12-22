@@ -63,9 +63,7 @@ pub fn engine(py: Python<'_>, e: sparkles::Error) -> PyErr {
         return err;
     }
     let class = match &e {
-        E::Component(c) if c.component == "memory" => {
-            sparkles_mcp::mcp::embedded::error_class(c)
-        }
+        E::Component(c) if c.component == "memory" => sparkles::agent_memory::error_class(c),
         E::Io(_) => match e {
             E::Io(io) => return PyErr::from(io),
             _ => unreachable!(),

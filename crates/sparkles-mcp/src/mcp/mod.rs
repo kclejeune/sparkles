@@ -22,7 +22,6 @@ mod composite;
 mod context;
 mod draft;
 mod elicit;
-pub mod embedded;
 pub mod errors;
 mod evidence;
 pub mod explain;

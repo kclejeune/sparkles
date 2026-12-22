@@ -209,7 +209,9 @@ pub fn shacl(
                 } else {
                     Vec::new()
                 },
-                cancel: Some(ctl.cancel.flag()),
+                cancellation: Some(sparkles::task::Cancellation::from_flags([ctl
+                    .cancel
+                    .flag()])),
                 timeout: ctl
                     .deadline
                     .map(|d| d.saturating_duration_since(std::time::Instant::now())),
@@ -373,7 +375,9 @@ pub fn shex(
             } else {
                 Vec::new()
             },
-            cancel: Some(ctl.cancel.flag()),
+            cancellation: Some(sparkles::task::Cancellation::from_flags([ctl
+                .cancel
+                .flag()])),
             timeout: ctl
                 .deadline
                 .map(|d| d.saturating_duration_since(std::time::Instant::now())),

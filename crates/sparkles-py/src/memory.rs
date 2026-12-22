@@ -1,7 +1,7 @@
 //! C17 and C33 operations on the dataset that owns this handle.
 use crate::{admin, handles::handle, interrupt};
 use pyo3::prelude::*;
-use sparkles_mcp::mcp::embedded::Operation;
+use sparkles::agent_memory::Operation;
 
 handle!(PyAgentMemory, "AgentMemory");
 

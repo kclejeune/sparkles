@@ -148,20 +148,8 @@ binding-deps = [
   "crates/sparkles-client/src/**",
   "crates/sparkles-embed/*.toml",
   "crates/sparkles-embed/src/**",
-  "crates/sparkles-http/*.toml",
-  "crates/sparkles-http/src/**",
   "crates/sparkles-lsp/*.toml",
   "crates/sparkles-lsp/src/**",
-  "crates/sparkles-mcp/*.toml",
-  "crates/sparkles-mcp/src/**",
-  "crates/sparkles-memory-import/*.toml",
-  "crates/sparkles-memory-import/src/**",
-  "crates/sparkles-modelstore/*.toml",
-  "crates/sparkles-modelstore/src/**",
-  "crates/sparkles-openapi/*.toml",
-  "crates/sparkles-openapi/src/**",
-  "crates/sparkles-runtime/*.toml",
-  "crates/sparkles-runtime/src/**",
 ]
 # Each binding's own Cargo workspace.
 py = [

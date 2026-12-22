@@ -227,12 +227,6 @@ let
   # Transitive workspace dependency closure shared by the language bindings
   # (`sparkles-py`, `sparkles-ffi`, `sparkles-node`), mirroring `binding-deps` in mise.toml.
   bindingDepCrates = [
-    "sparkles-http"
-    "sparkles-mcp"
-    "sparkles-memory-import"
-    "sparkles-modelstore"
-    "sparkles-openapi"
-    "sparkles-runtime"
     "sparkles-tls"
     "sparkles-alloc"
     "sparkles-budget"

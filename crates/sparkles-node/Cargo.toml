@@ -11,7 +11,6 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-sparkles-mcp = { path = "../sparkles-mcp", default-features = false }
 napi = { version = "3", default-features = false, features = ["napi9", "tokio_rt"] }
 napi-derive = "3"
 sparkles = { path = "../sparkles", features = ["zstd", "brotli"] }
@@ -44,15 +43,15 @@ napi-build = "2"
 [features]
 failpoints = ["sparkles/failpoints"]
 default = ["reasoning", "ontology", "shacl", "shex", "text", "geo", "backup", "graphql", "mimalloc"]
-reasoning = ["sparkles-mcp/reasoning", "sparkles/reasoning", "dep:sparkles-reasoner"]
+reasoning = ["sparkles/reasoning", "dep:sparkles-reasoner"]
 # the OWL 2 ontology handle (`dataset.ontology`, spec F21)
-ontology = ["sparkles-mcp/ontology", "reasoning", "sparkles/ontology"]
-shacl = ["sparkles-mcp/shacl", "sparkles/shacl", "dep:sparkles-shacl"]
-shex = ["sparkles-mcp/shex", "sparkles/shex", "dep:sparkles-shex"]
-text = ["sparkles-mcp/text", "sparkles/text"]
-geo = ["sparkles-mcp/geo", "sparkles/geo"]
-backup = ["sparkles-mcp/backup", "sparkles/backup", "sparkles/backup-s3"]
-graphql = ["sparkles-mcp/graphql", "sparkles/graphql"]
+ontology = ["reasoning", "sparkles/ontology"]
+shacl = ["sparkles/shacl", "dep:sparkles-shacl"]
+shex = ["sparkles/shex", "dep:sparkles-shex"]
+text = ["sparkles/text"]
+geo = ["sparkles/geo"]
+backup = ["sparkles/backup", "sparkles/backup-s3"]
+graphql = ["sparkles/graphql"]
 # mimalloc as the global allocator of the library's own allocations, as in the server. It is
 # on by default, because single adds, bulk adds and has() took 15 to 20% less time with it.
 # The process keeps more memory in exchange (P05 Outcome).
