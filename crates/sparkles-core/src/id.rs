@@ -215,14 +215,29 @@ pub fn inline_id(term: &Term) -> Option<Id> {
     }
 }
 
+// Compare the canonical spelling as it is formatted. This also handles
+// doubles whose decimal expansion would overflow a fixed stack buffer.
+fn canonical(lex: &str, value: impl std::fmt::Display) -> bool {
+    struct Match<'a>(&'a str);
+    impl std::fmt::Write for Match<'_> {
+        fn write_str(&mut self, part: &str) -> std::fmt::Result {
+            self.0 = self.0.strip_prefix(part).ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+    use std::fmt::Write;
+    let mut remaining = Match(lex);
+    write!(remaining, "{value}").is_ok() && remaining.0.is_empty()
+}
+
 pub fn inline_literal(lex: &str, datatype: &str) -> Option<Id> {
     if datatype == xsd::INTEGER.as_str() {
         let i: i64 = lex.parse().ok()?;
-        (i.to_string() == lex).then_some(())?;
+        canonical(lex, i).then_some(())?;
         Id::from_i64(i)
     } else if datatype == xsd::DOUBLE.as_str() {
         let d = crate::sparql::value::parse_double(lex)?;
-        (d.to_string() == lex).then_some(())?;
+        canonical(lex, d).then_some(())?;
         Id::from_f64(d.into())
     } else if datatype == xsd::BOOLEAN.as_str() {
         match lex {
@@ -232,7 +247,7 @@ pub fn inline_literal(lex: &str, datatype: &str) -> Option<Id> {
         }
     } else if datatype == xsd::DECIMAL.as_str() {
         let d: oxsdatatypes::Decimal = lex.parse().ok()?;
-        (d.to_string() == lex).then_some(())?;
+        canonical(lex, d).then_some(())?;
         pack_decimal(d).map(|p| Id::new(Tag::Decimal, p))
     } else if datatype == xsd::DATE_TIME.as_str() {
         let d: oxsdatatypes::DateTime = lex.parse().ok()?;
@@ -245,7 +260,7 @@ pub fn inline_literal(lex: &str, datatype: &str) -> Option<Id> {
             d.second(),
             tz_minutes(d.timezone_offset()),
         )?;
-        (unpack_date_time(p, false) == lex).then(|| Id::new(Tag::DateTime, p))
+        canonical(lex, PackedDate(p, false)).then(|| Id::new(Tag::DateTime, p))
     } else if datatype == xsd::DATE.as_str() {
         let d: oxsdatatypes::Date = lex.parse().ok()?;
         let p = pack_date_time(
@@ -257,7 +272,7 @@ pub fn inline_literal(lex: &str, datatype: &str) -> Option<Id> {
             0.into(),
             tz_minutes(d.timezone_offset()),
         )?;
-        (unpack_date_time(p, true) == lex).then(|| Id::new(Tag::Date, p))
+        canonical(lex, PackedDate(p, true)).then(|| Id::new(Tag::Date, p))
     } else {
         None
     }
@@ -353,48 +368,55 @@ pub fn date_time_fields(p: u64) -> (i64, u8, u8, u8, u8) {
 
 /// Canonical lexical form of a packed dateTime (or date).
 pub fn unpack_date_time(p: u64, date_only: bool) -> String {
-    let year = ((p >> 43) & 0x3FFF) as i64 - 8192;
-    let month = (p >> 39) & 0xF;
-    let day = (p >> 34) & 0x1F;
-    let hour = (p >> 29) & 0x1F;
-    let minute = (p >> 23) & 0x3F;
-    let ms = (p >> 7) & 0xFFFF;
-    let tz = (p & 0x7F) as i64;
-    let mut s = if year < 0 {
-        format!("-{:04}", -year)
-    } else {
-        format!("{year:04}")
-    };
-    let _ = std::fmt::Write::write_fmt(&mut s, format_args!("-{month:02}-{day:02}"));
-    if !date_only {
-        let _ = std::fmt::Write::write_fmt(
-            &mut s,
-            format_args!("T{hour:02}:{minute:02}:{:02}", ms / 1000),
-        );
-        if !ms.is_multiple_of(1000) {
-            let frac = format!("{:03}", ms % 1000);
-            s.push('.');
-            s.push_str(frac.trim_end_matches('0'));
+    PackedDate(p, date_only).to_string()
+}
+
+struct PackedDate(u64, bool);
+
+impl std::fmt::Display for PackedDate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(p, date_only) = *self;
+        let year = ((p >> 43) & 0x3FFF) as i64 - 8192;
+        let month = (p >> 39) & 0xF;
+        let day = (p >> 34) & 0x1F;
+        let hour = (p >> 29) & 0x1F;
+        let minute = (p >> 23) & 0x3F;
+        let ms = (p >> 7) & 0xFFFF;
+        let tz = (p & 0x7F) as i64;
+        if year < 0 {
+            f.write_str("-")?;
         }
-    }
-    if tz != 0 {
-        let off = (tz - 64) * 15;
-        if off == 0 {
-            s.push('Z');
-        } else {
-            let a = off.abs();
-            let _ = std::fmt::Write::write_fmt(
-                &mut s,
-                format_args!(
+        write!(f, "{:04}-{month:02}-{day:02}", year.abs())?;
+        if !date_only {
+            write!(f, "T{hour:02}:{minute:02}:{:02}", ms / 1000)?;
+            let frac = ms % 1000;
+            if frac != 0 {
+                if frac.is_multiple_of(100) {
+                    write!(f, ".{}", frac / 100)?;
+                } else if frac.is_multiple_of(10) {
+                    write!(f, ".{:02}", frac / 10)?;
+                } else {
+                    write!(f, ".{frac:03}")?;
+                }
+            }
+        }
+        if tz != 0 {
+            let off = (tz - 64) * 15;
+            if off == 0 {
+                f.write_str("Z")?;
+            } else {
+                let a = off.abs();
+                write!(
+                    f,
                     "{}{:02}:{:02}",
                     if off < 0 { '-' } else { '+' },
                     a / 60,
                     a % 60
-                ),
-            );
+                )?;
+            }
         }
+        Ok(())
     }
-    s
 }
 
 fn tight_literal(mut lex: String, datatype: oxrdf::NamedNodeRef<'_>) -> Literal {

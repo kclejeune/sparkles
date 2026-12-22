@@ -53,7 +53,30 @@ pub(super) fn document_window(sources: &[Source], plan: BuildPlan) -> usize {
     count.max(1)
 }
 
-pub(super) fn parse<S: QuadSink>(
+pub(super) trait LineSink: QuadSink {
+    fn iris(&mut self, spo: [&str; 3], graph: Option<&str>) -> Result<()>;
+}
+
+// This subset deliberately requires ordinary spaces and an unescaped,
+// absolute IRI in each position. All other records retain the RDF parser.
+fn iris(line: &[u8], nq: bool) -> Option<([&str; 3], Option<&str>)> {
+    let mut rest = std::str::from_utf8(line).ok()?;
+    fn take<'a>(rest: &mut &'a str) -> Option<&'a str> {
+        let (iri, tail) = rest.strip_prefix('<')?.split_once("> ")?;
+        oxrdf::NamedNodeRef::new(iri).ok()?;
+        *rest = tail;
+        Some(iri)
+    }
+    let spo = [take(&mut rest)?, take(&mut rest)?, take(&mut rest)?];
+    let graph = if nq && rest.starts_with('<') {
+        Some(take(&mut rest)?)
+    } else {
+        None
+    };
+    (rest == ".").then_some((spo, graph))
+}
+
+pub(super) fn parse<S: LineSink>(
     src: &Source,
     plan: BuildPlan,
     documents: usize,
@@ -82,6 +105,42 @@ pub(super) fn parse<S: QuadSink>(
     let Some(limit) = stream_limit(src, plan)? else {
         return sparkles_io::io::parse_source_ref(&input, workers, || SinkAdapter(make_sink()));
     };
+    if workers > 1
+        && !src.lenient
+        && src.parse_mode == crate::io::ParseMode::Auto
+        && matches!(&src.data, SourceData::File(p) if p.is_file())
+        && src.codec()? == Codec::None
+    {
+        let nq = src.format.rdf() == Some(RdfFormat::NQuads);
+        sparkles_io::io::parse_mapped_lines(
+            &input,
+            workers,
+            || SinkAdapter(make_sink()),
+            |sink, bytes| {
+                // Validate every record, including the part handled by the general
+                // parser. Never retry a row already handed to the encoder.
+                let mut start = 0;
+                let mut consumed = 0;
+                for end in memchr::memchr2_iter(b'\r', b'\n', bytes).chain([bytes.len()]) {
+                    if end - start > limit {
+                        return Err(exceeded(limit, end - start));
+                    }
+                    if consumed == start {
+                        let line = &bytes[start..end];
+                        if line.is_empty() {
+                            consumed = end + 1;
+                        } else if let Some((spo, graph)) = iris(line, nq) {
+                            sink.0.iris(spo, graph)?;
+                            consumed = end + 1;
+                        }
+                    }
+                    start = end + 1;
+                }
+                Ok(consumed.min(bytes.len()))
+            },
+        )?;
+        return Ok(BTreeMap::new());
+    }
     sparkles_io::io::parse_line_stream_ref(
         &input,
         workers,
@@ -122,40 +181,7 @@ struct Lines<R> {
     lenient: Option<Lexeme>,
 }
 
-// In lenient N-Triples and N-Quads a literal or IRI may contain raw
-// line breaks. Track only the delimiters needed to recognize record ends.
-// The RDF parser still validates the syntax, including escape sequences.
-#[derive(Clone, Copy)]
-enum Lexeme {
-    Outside,
-    Less,
-    Iri,
-    Literal,
-    Escape,
-    Comment,
-}
-
-impl Lexeme {
-    fn ends_record(&mut self, byte: u8) -> bool {
-        use Lexeme::*;
-        *self = match (*self, byte) {
-            (Outside | Comment, b'\r' | b'\n') => {
-                *self = Outside;
-                return true;
-            }
-            (Outside, b'#') => Comment,
-            (Outside, b'<') => Less,
-            (Less, b'<') => Outside, // start of a triple term
-            (Less | Iri, b'>') => Outside,
-            (Less, _) => Iri,
-            (Outside, b'"') | (Escape, _) => Literal,
-            (Literal, b'\\') => Escape,
-            (Literal, b'"') => Outside,
-            (state, _) => state,
-        };
-        false
-    }
-}
+use sparkles_io::io::Lexeme;
 
 impl<R> Lines<R> {
     fn new(inner: R, limit: usize, lenient: bool) -> Self {
@@ -212,6 +238,23 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn borrowed_iris_require_strict_unescaped_terms() {
+        assert_eq!(
+            iris(b"<urn:s> <urn:p> <urn:o> <urn:g> .", true),
+            Some((["urn:s", "urn:p", "urn:o"], Some("urn:g")))
+        );
+        for line in [
+            "<urn:s> <urn:p> <urn:o> <urn:g> .",
+            "<relative> <urn:p> <urn:o> .",
+            r"<urn:s> <urn:p> <urn:o\u0030> .",
+            "<urn:s> <urn:p> <urn:o> . trailing",
+            "<urn:s> <urn:p> <urn:o>",
+        ] {
+            assert!(iris(line.as_bytes(), false).is_none());
+        }
+    }
 
     fn fixture(path: &Path, nq: bool) {
         let mut f = BufWriter::new(File::create(path).unwrap());

@@ -880,6 +880,30 @@ impl Builder {
                 })
             }
         }
+        impl lines::LineSink for TrackedSink<'_, Encoder<'_>> {
+            fn iris(&mut self, spo: [&str; 3], graph: Option<&str>) -> Result<()> {
+                if graph == Some(crate::guard::RUNS_GRAPH)
+                    && self.src.graph.is_none()
+                    && !self.src.triples_only
+                {
+                    return Ok(());
+                }
+                let graph = graph.or_else(|| self.src.graph.as_ref().map(|g| g.as_str()));
+                if let Some((limit, rows)) = self.preview_rows
+                    && rows.fetch_add(1, Ordering::Relaxed) >= *limit
+                {
+                    self.sink_err
+                        .lock()
+                        .get_or_insert_with(|| preview_too_large(*limit));
+                    return Err(Error::Cancelled);
+                }
+                self.inner.encode_iris(spo, graph).map_err(|e| {
+                    self.inner.b.record_failure(&e);
+                    self.sink_err.lock().get_or_insert(e);
+                    Error::Cancelled
+                })
+            }
+        }
         let scope = Arc::new(LabelScope::new(
             self.tmp.path(),
             self.memory.share(512) / documents,
@@ -2133,6 +2157,24 @@ impl Encoder<'_> {
     pub fn push_quad(&mut self, q: &Quad) -> Result<()> {
         self.encode_quad(q)
             .inspect_err(|e| self.b.record_failure(e))
+    }
+
+    fn encode_iris(&mut self, [s, p, o]: [&str; 3], graph: Option<&str>) -> Result<()> {
+        if let Some(g) = graph
+            && (crate::managed::builtin(g) || self.b.fence.as_ref().is_some_and(|f| f.contains(g)))
+        {
+            return Err(crate::managed::protected(g));
+        }
+        self.prepare(s.len() + p.len() + o.len() + 3 + graph.map_or(0, |g| g.len() + 1))?;
+        let s = self.iri_cached(s, 0);
+        let p = self.iri_cached(p, 1);
+        let o = self.iri(o);
+        let g = graph.map_or(Id::DEFAULT_GRAPH.0, |g| self.iri(g));
+        self.quads.push([s, p, o, g]);
+        if self.b.tap.is_some() {
+            self.tap_quad([g, s, p, o]);
+        }
+        self.maybe_flush()
     }
 
     fn encode_quad(&mut self, q: &Quad) -> Result<()> {
