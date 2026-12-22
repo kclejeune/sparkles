@@ -589,23 +589,45 @@ impl NumColumn {
     /// The kind of base id `id` and, for a valued kind, the index of its value.
     #[inline]
     fn locate(&self, id: u64) -> (u8, u64) {
+        self.locate_cached(id, &mut None)
+    }
+
+    /// Reuse the last valued word and its starting rank for nearby lookups.
+    /// Positions are local to a column and need not arrive in order.
+    #[inline]
+    fn locate_cached(&self, id: u64, cached: &mut Option<(usize, u64, u64)>) -> (u8, u64) {
         let Some(id) = self.position(id) else {
             return (NOT_NUMERIC, 0);
         };
         let w = (id / 16) as usize;
         let shift = (id % 16) * 4;
-        let kw = self.kind_word(w);
+        let (kw, before) = match *cached {
+            Some((word, kw, rank)) if word == w => (kw, rank),
+            _ => {
+                let kw = self.kind_word(w);
+                let kind = ((kw >> shift) & 0xF) as u8;
+                if kind & 8 == 0 {
+                    return (kind, 0);
+                }
+                let before = self.word_rank(w);
+                *cached = Some((w, kw, before));
+                (kw, before)
+            }
+        };
         let kind = ((kw >> shift) & 0xF) as u8;
-        if kind & 8 == 0 {
-            return (kind, 0);
-        }
-        let g = id / RANK_IDS;
+        let rank = before + (kw & VALUED_BITS & ((1u64 << shift) - 1)).count_ones() as u64;
+        (kind, rank)
+    }
+
+    /// Number of stored values before the first id in kind word `w`.
+    #[inline]
+    fn word_rank(&self, w: usize) -> u64 {
+        let g = w as u64 * 16 / RANK_IDS;
         let mut r = self.rank_at(g as usize);
         for x in (g * RANK_IDS / 16) as usize..w {
             r += (self.kind_word(x) & VALUED_BITS).count_ones() as u64;
         }
-        r += (kw & VALUED_BITS & ((1u64 << shift) - 1)).count_ones() as u64;
-        (kind, r)
+        r
     }
 
     /// What the column says about base id `id`.
@@ -739,7 +761,11 @@ impl NumColumn {
                 (at, at + 4)
             }));
         }
-        let located: Vec<(u8, u64)> = ids.iter().map(|&id| self.locate(id)).collect();
+        let mut cached = None;
+        let located: Vec<(u8, u64)> = ids
+            .iter()
+            .map(|&id| self.locate_cached(id, &mut cached))
+            .collect();
         if hints {
             self.advise(
                 located
@@ -1733,6 +1759,11 @@ pub(crate) mod tests {
         assert!(mapped.head.is_some());
         mapped.head = None;
         assert_eq!(show(&mapped.get_many(&all)), show(&num.get_many(&all)));
+        let mixed = [128, 127, 130, 130, u64::MAX, 131, 16, 15, 14, 0, 1];
+        assert_eq!(
+            show(&mapped.get_many(&mixed)),
+            show(&mixed.map(|i| num.get(i)))
+        );
     }
 
     #[test]

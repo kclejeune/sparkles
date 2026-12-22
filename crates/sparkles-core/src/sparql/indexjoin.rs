@@ -1129,11 +1129,15 @@ impl Ranges<'_> {
     fn get(&self, i: usize) -> (Key, Key) {
         match self {
             Ranges::Keys { prefix, keys } => {
-                let mut lo = pad(prefix, 0);
-                lo[prefix.len()] = keys[i];
-                let mut hi = lo;
-                hi[prefix.len() + 1..].fill(u64::MAX);
-                (lo, hi)
+                let k = keys[i];
+                let max = u64::MAX;
+                match *prefix {
+                    [] => ([k, 0, 0, 0], [k, max, max, max]),
+                    [a] => ([*a, k, 0, 0], [*a, k, max, max]),
+                    [a, b] => ([*a, *b, k, 0], [*a, *b, k, max]),
+                    [a, b, c] => ([*a, *b, *c, k], [*a, *b, *c, k]),
+                    _ => unreachable!("a probe needs a free key column"),
+                }
             }
             Ranges::Star { keys, pats } => {
                 let (p, o) = pats[i % pats.len()];
