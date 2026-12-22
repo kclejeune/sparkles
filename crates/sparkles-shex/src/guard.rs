@@ -334,9 +334,8 @@ struct HeadTyping {
     commit: u64,
     /// the generation whose ids it uses (a compaction renumbers terms)
     generation: u64,
-    values: FxHashMap<(Id, PairKind), Verdict>,
-    /// the pair kinds of each node
-    by_node: FxHashMap<Id, Vec<PairKind>>,
+    // Sorted by the full-width pair kind, also the persistent wire order.
+    by_node: FxHashMap<Id, smallvec::SmallVec<[(PairKind, Verdict); 2]>>,
 }
 
 impl HeadTyping {
@@ -344,23 +343,33 @@ impl HeadTyping {
         let mut t = HeadTyping {
             commit,
             generation,
-            values: FxHashMap::default(),
             by_node: FxHashMap::default(),
         };
         t.apply(values);
         t
     }
 
+    fn get(&self, (n, k): (Id, PairKind)) -> Option<Verdict> {
+        let pairs = self.by_node.get(&n)?;
+        let index = pairs.binary_search_by_key(&k, |p| p.0).ok()?;
+        Some(pairs[index].1)
+    }
+
+    fn insert(&mut self, n: Id, k: PairKind, v: Verdict) {
+        // Missing selectors acquire call-local slots, which may be reused.
+        if n.tag() == sparkles_core::id::Tag::Local {
+            return;
+        }
+        let pairs = self.by_node.entry(n).or_default();
+        match pairs.binary_search_by_key(&k, |p| p.0) {
+            Ok(i) => pairs[i].1 = v,
+            Err(i) => pairs.insert(i, (k, v)),
+        }
+    }
+
     fn apply(&mut self, values: PairValues) {
         for ((n, k), v) in values {
-            // Missing term selectors get call-local ids. They can never key a
-            // later validation, even when the same slot is assigned again.
-            if n.tag() == sparkles_core::id::Tag::Local {
-                continue;
-            }
-            if self.values.insert((n, k), v).is_none() {
-                self.by_node.entry(n).or_default().push(k);
-            }
+            self.insert(n, k, v);
         }
     }
 }
@@ -818,11 +827,12 @@ impl ShexEngine {
                 return Ok(Propagation::Budget);
             }
             let mut roots = FxHashSet::default();
+            let mut flips = crate::typing::AdmittedVec::default();
             let mut stack = Vec::new();
             for n in queue.drain(..) {
                 check()?;
                 if let Some(ks) = t.by_node.get(&n) {
-                    for &k in ks {
+                    for &(k, _) in ks {
                         check()?;
                         if !walk.take_pair() {
                             return Ok(Propagation::Budget);
@@ -836,7 +846,7 @@ impl ShexEngine {
                     // for a verdict comparison when any such pair is missing.
                     for &kind in &m.plan.reader_kinds {
                         check()?;
-                        if !t.values.contains_key(&(n, kind)) {
+                        if t.get((n, kind)).is_none() {
                             roots.insert(n);
                             stack.push(n);
                             break;
@@ -851,7 +861,7 @@ impl ShexEngine {
                 if admitted.contains(&n) {
                     return None;
                 }
-                match t.values.get(&(n, k))? {
+                match t.get((n, k))? {
                     Verdict::True => Some(true),
                     Verdict::AlwaysFalse => Some(false),
                     Verdict::False => None,
@@ -876,23 +886,27 @@ impl ShexEngine {
             // along a chain takes one more typing, not one per link
             for &((n, k), v) in &values {
                 check()?;
-                if t.values
-                    .get(&(n, k))
-                    .is_some_and(|old| old.holds() != v.holds())
-                    && !roots.contains(&n)
+                if t.get((n, k)).is_some_and(|old| old.holds() != v.holds()) && !roots.contains(&n)
                 {
                     match walk.admit(n) {
                         Some(true) => queue.push(n),
-                        Some(false) => {}
+                        Some(false) => {
+                            flips.push((n, k), |n| output.budget().reserve(n))?;
+                            continue;
+                        }
                         None => return Ok(Propagation::Budget),
                     }
                     roots.insert(n);
                     stack.push(n);
                 }
             }
-            if !walk.expand(r, [Some(post_data), Some(pre_data)], stack, |n| {
-                queue.push(n)
-            })? {
+            if !walk.expand_from(
+                r,
+                [Some(post_data), Some(pre_data)],
+                &mut stack,
+                &flips.values,
+                |n| queue.push(n),
+            )? {
                 return Ok(Propagation::Budget);
             }
             if queue.is_empty() {
@@ -924,7 +938,7 @@ impl ShexEngine {
             ) else {
                 return Ok(Propagation::Unknown);
             };
-            match t.values.get(&(id, kind)).map(|v| v.holds()) {
+            match t.get((id, kind)).map(|v| v.holds()) {
                 Some(true) => {}
                 Some(false) => before.push(crate::ShapeResult {
                     node: output.term(id)?.ok_or_else(|| {

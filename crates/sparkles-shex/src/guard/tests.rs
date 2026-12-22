@@ -1845,9 +1845,10 @@ fn legacy_schema_copy_rebuilds_baseline_and_typing_before_install() {
                 .lock()
                 .as_ref()
                 .unwrap()
-                .values
-                .iter()
-                .any(|((_, pair), verdict)| {
+                .by_node
+                .values()
+                .flatten()
+                .any(|(pair, verdict)| {
                     model.schema.ir().pairs[pair.index()].label.is_some() && !verdict.holds()
                 })
         );
@@ -2452,10 +2453,10 @@ fn i15_pinned_typing_survives_publication_and_stale_generation_is_discarded() {
         None,
     );
     assert_eq!(pinned.commit, 5);
-    assert_eq!(pinned.values.get(&pair), Some(&Verdict::True));
+    assert_eq!(pinned.get(pair), Some(Verdict::True));
     let current = engine.typing.lock().clone().unwrap();
     assert_eq!(current.commit, 6);
-    assert_eq!(current.values.get(&pair), Some(&Verdict::False));
+    assert_eq!(current.get(pair), Some(Verdict::False));
 
     engine.on_committed(
         7,
@@ -2467,7 +2468,7 @@ fn i15_pinned_typing_survives_publication_and_stale_generation_is_discarded() {
         None,
     );
     assert!(engine.typing.lock().is_none());
-    assert_eq!(current.values.get(&pair), Some(&Verdict::False));
+    assert_eq!(current.get(pair), Some(Verdict::False));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2749,7 +2750,6 @@ fn missing_reader_and_negative_closures_use_explicit_budget_fallback() {
             let mut head = guard.typing().lock();
             let typing = Arc::make_mut(head.as_mut().unwrap());
             typing.by_node.remove(&id);
-            typing.values.retain(|(n, _), _| *n != id);
         }
         for write in [
             "INSERT DATA { ex:x ex:required 1 }",
@@ -2781,7 +2781,7 @@ fn absent_term_selectors_never_reuse_call_local_ids() {
         .unwrap(),
     );
     assert_eq!(initial.blocking, 2);
-    assert!(guard.typing().lock().as_ref().unwrap().values.is_empty());
+    assert!(guard.typing().lock().as_ref().unwrap().by_node.is_empty());
     for write in [
         "INSERT DATA { ex:b ex:link ex:x . ex:x ex:ok 1 }",
         "INSERT DATA { ex:a ex:link ex:x }",
@@ -2904,9 +2904,9 @@ fn dependency_fix_partial_typing_keeps_other_kind() {
     {
         let mut head = guard.typing().lock();
         let t = Arc::make_mut(head.as_mut().unwrap());
-        assert!(t.values.remove(&(x, leaf)).is_some());
-        t.by_node.get_mut(&x).unwrap().retain(|&k| k != leaf);
-        assert!(t.values.contains_key(&(x, other)));
+        assert!(t.get((x, leaf)).is_some());
+        t.by_node.get_mut(&x).unwrap().retain(|pair| pair.0 != leaf);
+        assert!(t.get((x, other)).is_some());
     }
     for (write, count) in [
         ("DELETE DATA { ex:x ex:required 1 }", 1),
@@ -2971,4 +2971,28 @@ fn dependency_fix_extra_seed_buffer_pre_admits_and_releases() {
         matches!(result.err().as_ref().and_then(|e| e.downcast_ref::<Error>()), Some(Error::BudgetExceeded(b)) if b.kind == sparkles_core::error::BudgetKind::Memory)
     );
     assert_eq!(available_kib(output.budget()), before);
+}
+
+#[test]
+fn head_typing_preserves_full_pair_kind_and_all_three_verdicts() {
+    let node = Id::from_i64(13).unwrap();
+    let kinds = [PairKind(0), PairKind(1 << 30), PairKind(u32::MAX)];
+    let mut t = HeadTyping::new(
+        1,
+        2,
+        vec![
+            ((node, kinds[2]), Verdict::AlwaysFalse),
+            ((node, kinds[1]), Verdict::True),
+            ((node, kinds[0]), Verdict::False),
+            ((Id::local(0), kinds[1]), Verdict::True),
+        ],
+    );
+    assert_eq!(t.by_node.len(), 1);
+    assert_eq!(t.get((node, kinds[0])), Some(Verdict::False));
+    assert_eq!(t.get((node, kinds[1])), Some(Verdict::True));
+    assert_eq!(t.get((node, kinds[2])), Some(Verdict::AlwaysFalse));
+    t.insert(node, kinds[1], Verdict::False);
+    assert_eq!(t.by_node[&node].len(), 3);
+    assert!(t.by_node[&node].iter().map(|x| x.0).eq(kinds));
+    assert_eq!(t.get((node, kinds[1])), Some(Verdict::False));
 }

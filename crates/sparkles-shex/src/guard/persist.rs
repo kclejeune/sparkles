@@ -27,10 +27,8 @@
 //! typing in memory instead ([`rekey`]).
 
 use super::{HeadTyping, Model, ShexEngine};
-use crate::engine::PairValues;
 use crate::ir::{Ir, PairKind};
 use crate::typing::Verdict;
-use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use sparkles_core::commit::CommitInfo;
 use sparkles_core::formats::VALIDATION_TYPING;
@@ -139,51 +137,41 @@ pub(super) fn write(
     buf.extend_from_slice(head.config_hash.as_bytes());
     buf.extend_from_slice(&head.fingerprint);
     // nodes with something to write, in id order
-    let mut nodes: Vec<(&Id, &Vec<PairKind>)> = t
+    // Count only encodable nodes before writing the header. Keep references
+    // into the pinned typing, never the complete dictionary key payload.
+    let mut nodes: Vec<_> = t
         .by_node
         .iter()
-        .filter(|(n, _)| n.tag() != Tag::Local && n.tag() != Tag::Undef)
+        .filter(|(n, _)| match n.tag() {
+            Tag::Vocab | Tag::Delta => snap.key(**n).is_some(),
+            Tag::Local | Tag::Undef | Tag::Special => false,
+            _ => true,
+        })
         .collect();
     nodes.sort_unstable_by_key(|(n, _)| **n);
-    let mut kept: Vec<(u8, Vec<u8>, &Id)> = Vec::with_capacity(nodes.len());
-    for &(n, _) in &nodes {
-        match n.tag() {
-            Tag::Vocab | Tag::Delta => {
-                if let Some(k) = snap.key(*n) {
-                    kept.push((NODE_KEY, k.into_owned(), n));
-                }
-            }
-            _ => kept.push((NODE_RAW, n.0.to_le_bytes().to_vec(), n)),
-        }
-    }
-    varint(&mut buf, kept.len() as u64);
+    varint(&mut buf, nodes.len() as u64);
     w.write_all(&buf)?;
-    for (kind, bytes, n) in kept {
+    for (n, pairs) in nodes {
         buf.clear();
-        buf.push(kind);
-        if kind == NODE_KEY {
-            varint(&mut buf, bytes.len() as u64);
+        if matches!(n.tag(), Tag::Vocab | Tag::Delta) {
+            let key = snap
+                .key(*n)
+                .ok_or_else(|| std::io::Error::other("missing ShEx typing key"))?;
+            buf.push(NODE_KEY);
+            varint(&mut buf, key.len() as u64);
+            buf.extend_from_slice(&key);
+        } else {
+            buf.push(NODE_RAW);
+            buf.extend_from_slice(&n.0.to_le_bytes());
         }
-        buf.extend_from_slice(&bytes);
-        let mut pairs: Vec<(u32, u8)> = t.by_node[n]
-            .iter()
-            .filter_map(|&k| {
-                let v = t.values.get(&(*n, k))?;
-                Some((
-                    k.index() as u32,
-                    match v {
-                        Verdict::False => 0,
-                        Verdict::True => 1,
-                        Verdict::AlwaysFalse => 2,
-                    },
-                ))
-            })
-            .collect();
-        pairs.sort_unstable();
         varint(&mut buf, pairs.len() as u64);
-        for (k, v) in pairs {
-            varint(&mut buf, k as u64);
-            buf.push(v);
+        for &(k, v) in pairs {
+            varint(&mut buf, k.0 as u64);
+            buf.push(match v {
+                Verdict::False => 0,
+                Verdict::True => 1,
+                Verdict::AlwaysFalse => 2,
+            });
         }
         w.write_all(&buf)?;
     }
@@ -287,7 +275,7 @@ fn parse(bytes: &[u8], snap: &Snapshot, head: &Header<'_>, pairs: usize) -> Opti
         return None;
     }
     let nodes = c.varint()? as usize;
-    let mut values: PairValues = Vec::new();
+    let mut typing = HeadTyping::new(head.commit, snap.generation.uid, Vec::new());
     for _ in 0..nodes {
         let id = match c.u8()? {
             NODE_RAW => {
@@ -326,11 +314,11 @@ fn parse(bytes: &[u8], snap: &Snapshot, head: &Header<'_>, pairs: usize) -> Opti
                 return None;
             }
             if let Some(id) = id {
-                values.push(((id, PairKind(k as u32)), v));
+                typing.insert(id, PairKind(k.try_into().ok()?), v);
             }
         }
     }
-    (c.at == data.len()).then(|| HeadTyping::new(head.commit, snap.generation.uid, values))
+    (c.at == data.len()).then_some(typing)
 }
 
 /// The typing translated to the ids of `new`, which holds the data of `old` renumbered
@@ -339,22 +327,18 @@ pub(super) fn translate(t: &HeadTyping, old: &Snapshot, new: &Snapshot) -> Optio
     if t.generation != old.generation.uid || t.commit != new.commit {
         return None;
     }
-    let mut map: FxHashMap<Id, Option<Id>> = FxHashMap::default();
-    let mut values: PairValues = Vec::with_capacity(t.values.len());
-    for (&(n, k), &v) in &t.values {
-        let to = *map.entry(n).or_insert_with(|| match n.tag() {
-            Tag::Vocab | Tag::Delta => {
-                let key = old.key(n)?;
-                new.lookup_key(&key)
-            }
+    let mut typing = HeadTyping::new(t.commit, new.generation.uid, Vec::new());
+    for (&n, pairs) in &t.by_node {
+        let to = match n.tag() {
+            Tag::Vocab | Tag::Delta => old.key(n).and_then(|key| new.lookup_key(&key)),
             Tag::Local | Tag::Undef | Tag::Special => None,
             _ => Some(n),
-        });
+        };
         if let Some(to) = to {
-            values.push(((to, k), v));
+            typing.by_node.insert(to, pairs.clone());
         }
     }
-    Some(HeadTyping::new(t.commit, new.generation.uid, values))
+    Some(typing)
 }
 
 impl ShexEngine {

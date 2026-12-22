@@ -51,6 +51,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Plan {
     /// arcs a validation follows from a node to a value whose neighbourhood it reads
     steps: Vec<(String, Dir)>,
+    by_kind: Vec<(PairKind, String, Dir)>,
     /// predicates of the outgoing arcs read at a node (`None`: every one)
     out: Option<FxHashSet<String>>,
     /// predicates of the incoming arcs read at a node
@@ -135,6 +136,7 @@ impl Plan {
                             }
                         }
                     }
+                    p.by_kind.push((kind, tc.pred.clone(), tc.dir));
                     if steps.insert((tc.pred.clone(), tc.dir)) {
                         p.steps.push((tc.pred.clone(), tc.dir));
                     }
@@ -211,7 +213,18 @@ impl Plan {
                 steps.push((id, *dir));
             }
         }
+        let mut by_kind = rustc_hash::FxHashMap::<_, Vec<_>>::default();
+        for (kind, p, dir) in &self.by_kind {
+            check()?;
+            if let Some(id) = view.lookup_iri(p) {
+                let steps = by_kind.entry(*kind).or_default();
+                if !steps.contains(&(id, *dir)) {
+                    steps.push((id, *dir));
+                }
+            }
+        }
         Ok(Resolved {
+            by_kind,
             out: self.out.as_ref().map(ids).transpose()?,
             inn: ids(&self.inn)?,
             steps,
@@ -378,11 +391,36 @@ impl<'a> Walk<'a> {
         mut stack: Vec<Id>,
         mut each_new: impl FnMut(Id),
     ) -> sparkles_core::Result<bool> {
+        self.expand_from(r, states, &mut stack, &[], &mut each_new)
+    }
+
+    /// Known positive flips only narrow the first hop. A newly reached
+    /// reader may change any of its same-node pairs, so continue from it
+    /// with every step. Missing pairs and negative reads use full roots.
+    pub fn expand_from(
+        &mut self,
+        r: &Resolved,
+        states: [Option<&DataGraph>; 2],
+        stack: &mut Vec<Id>,
+        flips: &[(Id, PairKind)],
+        mut each_new: impl FnMut(Id),
+    ) -> sparkles_core::Result<bool> {
         let check = self.check;
-        while let Some(node) = stack.pop() {
+        let mut flips = flips.iter();
+        loop {
+            let (node, steps) = if let Some(&(n, k)) = flips.next() {
+                let Some(steps) = r.by_kind.get(&k) else {
+                    continue;
+                };
+                (n, steps)
+            } else if let Some(n) = stack.pop() {
+                (n, &r.steps)
+            } else {
+                break;
+            };
             check()?;
             for data in states.iter().flatten() {
-                for &(predicate, dir) in &r.steps {
+                for &(predicate, dir) in steps {
                     check()?;
                     let (perm, prefix) = match dir {
                         // (reader, predicate, node): an outgoing constraint at reader
@@ -451,6 +489,7 @@ pub(super) struct Resolved {
     out: Option<FxHashSet<Id>>,
     inn: FxHashSet<Id>,
     steps: Vec<(Id, Dir)>,
+    by_kind: rustc_hash::FxHashMap<PairKind, Vec<(Id, Dir)>>,
 }
 
 /// An incremental map owns both the association slots and their lexical copies.
@@ -499,6 +538,185 @@ impl AdmittedMap {
     }
 }
 
+type FocusEntry = ((bool, Id, Option<Id>), u32, bool);
+
+/// Candidate-local selector index. The sorted (node, map index) range
+/// merges with focus selectors and absent terms in original map order.
+/// No speculative dictionary IDs cross a candidate boundary.
+#[derive(Default)]
+struct Selectors {
+    fixed: AdmittedVec<(Id, u32)>,
+    other: AdmittedVec<u32>,
+    focus: AdmittedVec<FocusEntry>,
+    hits: AdmittedVec<u32>,
+}
+
+impl Selectors {
+    fn new(
+        map: &ShapeMap,
+        view: &Snapshot,
+        walk: &Walk<'_>,
+        budget: &OutputBudget,
+    ) -> sparkles_core::Result<Self> {
+        let mut index = Self::default();
+        // Small maps benefit from exact prefix probes even on hubs.
+        let use_focus = map
+            .0
+            .iter()
+            .filter(|a| matches!(a.node, NodeSelector::Focus { .. }))
+            .take(17)
+            .count()
+            > 16;
+        for (i, a) in map.0.iter().enumerate() {
+            (walk.check)()?;
+            let i = u32::try_from(i).map_err(|_| {
+                sparkles_core::Error::invalid("the shape map has too many associations")
+            })?;
+            if let NodeSelector::Term(t) = &a.node
+                && let Some(id) = view.lookup_term(t)
+            {
+                index.fixed.push((id, i), |n| budget.reserve(n))?;
+            } else if use_focus
+                && let NodeSelector::Focus {
+                    subject,
+                    predicate,
+                    object,
+                    focus_is_subject,
+                } = &a.node
+            {
+                let Some(pred) = view.lookup_iri(predicate.as_str()) else {
+                    continue;
+                };
+                let other = match if *focus_is_subject { object } else { subject } {
+                    Some(t) => {
+                        let Some(id) = view.lookup_term(t) else {
+                            continue;
+                        };
+                        Some(id)
+                    }
+                    None => None,
+                };
+                index
+                    .focus
+                    .push(((*focus_is_subject, pred, other), i, false), |n| {
+                        budget.reserve(n)
+                    })?;
+            } else {
+                index.other.push(i, |n| budget.reserve(n))?;
+            }
+        }
+        index.fixed.values.sort_unstable();
+        index.focus.values.sort_unstable();
+        (walk.check)()?;
+        Ok(index)
+    }
+
+    /// Probe each incident direction once, testing both wildcard and
+    /// fixed endpoints. Mark each selector at most once across graphs.
+    fn incident(
+        &mut self,
+        node: Id,
+        data: &DataGraph,
+        walk: &mut Walk<'_>,
+        budget: &OutputBudget,
+    ) -> sparkles_core::Result<bool> {
+        let entries = &mut self.focus.values;
+        let hits = &mut self.hits;
+        hits.values.clear();
+        let check = walk.check;
+        for (subject, perm) in [(true, Perm::Spo), (false, Perm::Osp)] {
+            if entries.is_empty()
+                || (if subject {
+                    entries.last()
+                } else {
+                    entries.first()
+                })
+                .unwrap()
+                .0
+                .0 != subject
+            {
+                continue;
+            }
+            let mut complete = true;
+            let mut visit = |k: [u64; 4]| {
+                check()?;
+                if !walk.take_edge() {
+                    complete = false;
+                    return Ok(false);
+                }
+                if data.sel.accepts(k[3]) {
+                    let (p, other) = if subject {
+                        (Id(k[1]), Id(k[2]))
+                    } else {
+                        (Id(k[2]), Id(k[1]))
+                    };
+                    for key in [(subject, p, None), (subject, p, Some(other))] {
+                        let start = entries.partition_point(|x| x.0 < key);
+                        for (j, x) in entries
+                            .iter_mut()
+                            .enumerate()
+                            .skip(start)
+                            .take_while(|(_, x)| x.0 == key)
+                        {
+                            check()?;
+                            if !x.2 {
+                                hits.push(j as u32, |n| budget.reserve(n))?;
+                                x.2 = true;
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            };
+            data.snap.scan_checked(perm, &[node.0], check, |chunk| {
+                match chunk {
+                    Chunk::Row(k) => return visit(k),
+                    Chunk::Block(b, lo, hi) => {
+                        for i in lo..hi {
+                            if !visit(b.key(i))? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            })?;
+            if !complete {
+                return Ok(false);
+            }
+        }
+        for j in &mut hits.values {
+            let x = &mut entries[*j as usize];
+            x.2 = false;
+            *j = x.1;
+        }
+        hits.values.sort_unstable();
+        Ok(true)
+    }
+
+    fn candidates(&self, node: Id) -> impl Iterator<Item = (usize, bool)> + '_ {
+        let all = &self.fixed.values;
+        let mut fixed = all[all.partition_point(|x| x.0 < node)..]
+            .iter()
+            .take_while(move |x| x.0 == node)
+            .map(|x| x.1)
+            .peekable();
+        let mut other = self.other.values.iter().copied().peekable();
+        let mut regular = std::iter::from_fn(move || match (fixed.peek(), other.peek()) {
+            (Some(a), Some(b)) if b < a => other.next(),
+            (Some(_), _) => fixed.next(),
+            _ => other.next(),
+        })
+        .peekable();
+        let mut hits = self.hits.values.iter().copied().peekable();
+        std::iter::from_fn(move || match (regular.peek(), hits.peek()) {
+            (Some(a), Some(b)) if b < a => hits.next().map(|i| (i as usize, true)),
+            (Some(_), _) => regular.next().map(|i| (i as usize, false)),
+            _ => hits.next().map(|i| (i as usize, true)),
+        })
+    }
+}
+
 /// The associations of `map` at `nodes` (ids and terms of the state after the write)
 /// in the state `data` reads (`None`: no data graph).
 pub(super) fn associations<'a>(
@@ -512,10 +730,20 @@ pub(super) fn associations<'a>(
     let mut out = AdmittedMap::new(budget)?;
     let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
     let mut here = AdmittedVec::default();
+    let mut selectors = Selectors::new(map, view, walk, budget)?;
     for (id, term) in nodes {
         (walk.check)()?;
         here.values.clear();
-        if !node_associations(map, view, data, (id, term), &mut here, walk, budget)? {
+        if !node_associations(
+            map,
+            &mut selectors,
+            view,
+            data,
+            (id, term),
+            &mut here,
+            walk,
+            budget,
+        )? {
             return Ok(None);
         }
         for &i in &here.values {
@@ -541,8 +769,10 @@ fn association<'a>(map: &'a ShapeMap, i: u32, term: &'a Term) -> (&'a Term, &'a 
 
 /// The associations of `map` that select one node `id` (`term`), as their indices in
 /// `map`, in map order and without two that give the same pair.
+#[allow(clippy::too_many_arguments)]
 fn node_associations(
     map: &ShapeMap,
+    selectors: &mut Selectors,
     view: &Snapshot,
     data: Option<&DataGraph>,
     (id, term): (Id, &Term),
@@ -557,31 +787,39 @@ fn node_associations(
         }
     };
     let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
-    for (i, a) in map.0.iter().enumerate() {
+    if !selectors.focus.values.is_empty()
+        && let Some(data) = data
+        && !selectors.incident(id, data, walk, budget)?
+    {
+        return Ok(false);
+    }
+    for (i, matched) in selectors.candidates(id) {
+        let a = &map.0[i];
         (walk.check)()?;
-        let selects = match &a.node {
-            NodeSelector::Term(t) => t == term || view.lookup_term(t) == Some(id),
-            NodeSelector::Focus {
-                subject,
-                predicate,
-                object,
-                focus_is_subject,
-            } => {
-                let (Some(data), Some(p)) = (data, view.lookup_iri(predicate.as_str())) else {
-                    continue;
-                };
-                let counterpart = if *focus_is_subject { object } else { subject };
-                let Some(other) = fixed(counterpart) else {
-                    continue;
-                };
-                let Some(found) = walk.focus(data, id, p, other, *focus_is_subject)? else {
-                    return Ok(false);
-                };
-                found
-            }
-            // a map with a SPARQL selector is not validated incrementally
-            NodeSelector::Sparql(_) => false,
-        };
+        let selects = matched
+            || match &a.node {
+                NodeSelector::Term(t) => t == term || view.lookup_term(t) == Some(id),
+                NodeSelector::Focus {
+                    subject,
+                    predicate,
+                    object,
+                    focus_is_subject,
+                } => {
+                    let (Some(data), Some(p)) = (data, view.lookup_iri(predicate.as_str())) else {
+                        continue;
+                    };
+                    let counterpart = if *focus_is_subject { object } else { subject };
+                    let Some(other) = fixed(counterpart) else {
+                        continue;
+                    };
+                    let Some(found) = walk.focus(data, id, p, other, *focus_is_subject)? else {
+                        return Ok(false);
+                    };
+                    found
+                }
+                // a map with a SPARQL selector is not validated incrementally
+                NodeSelector::Sparql(_) => false,
+            };
         if selects {
             let i = u32::try_from(i).map_err(|_| {
                 sparkles_core::Error::invalid("the shape map has too many associations")
@@ -617,6 +855,7 @@ pub(super) struct Region<'a> {
     output: &'a SnapshotOutputRoot,
     /// Member id to its decoded term and post-state selector indices.
     members: BTreeMap<Id, Member>,
+    selectors: Option<Selectors>,
 }
 
 impl<'a> Region<'a> {
@@ -624,6 +863,7 @@ impl<'a> Region<'a> {
         Region {
             output,
             members: BTreeMap::new(),
+            selectors: None,
         }
     }
 
@@ -648,8 +888,12 @@ impl<'a> Region<'a> {
             observe_decode();
             let term = decode(self.output, id)?;
             let mut assoc = AdmittedVec::default();
+            if self.selectors.is_none() {
+                self.selectors = Some(Selectors::new(map, view, walk, self.output.budget())?);
+            }
             if !node_associations(
                 map,
+                self.selectors.as_mut().unwrap(),
                 view,
                 Some(data),
                 (id, term.as_term()),
