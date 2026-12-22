@@ -5136,7 +5136,12 @@ impl SpatialJoinEngine {
         st: &mut SearchStats,
     ) -> Result<Option<ResolvedOuterGeom>> {
         let entry = if let Some((view, base)) = search::indexed(&ctx.snap, &[outer_ix.pred]) {
-            match base.column.get(o.0) {
+            match base
+                .column
+                .lookup(o.0)
+                .map(|slot| slot.into_query(ctx))
+                .transpose()?
+            {
                 Some(super::column::Slot::Geom(e)) => Some(e),
                 Some(s) if s.rechecked() => {
                     st.rechecked += 1;

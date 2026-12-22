@@ -21,6 +21,7 @@ use crate::id::{Id, KEY_SEP, Tag};
 use crate::store::Snapshot;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
+use sparkles_budget::sizes::{table_bytes_for, table_grown};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -449,6 +450,19 @@ pub struct ColumnEntry {
     geom: Source,
 }
 
+// The container pays for the Arc handle. The last clone releases the
+// entry and both reference counts, even if the originating view is gone.
+const ENTRY_ARC_BYTES: u64 = (size_of::<ColumnEntry>() + 2 * size_of::<usize>()) as u64;
+
+enum MappedCredit {
+    Query {
+        _lease: crate::sparql::query_memory::QueryMemoryLease,
+    },
+    Retained {
+        _lease: sparkles_budget::MemoryLease,
+    },
+}
+
 /// Where an entry's geometry is.
 enum Source {
     Parsed {
@@ -463,9 +477,7 @@ enum Source {
     Mapped {
         file: Arc<ColumnFile>,
         i: u32,
-        // A mapped hit may escape the iterator in a heap, page or
-        // refinement batch. Its last Arc releases the pointee credit.
-        _charge: Option<crate::sparql::query_memory::QueryMemoryLease>,
+        _charge: Option<MappedCredit>,
     },
 }
 
@@ -494,10 +506,9 @@ impl BaseEntry<'_> {
                 let Source::Mapped { _charge, .. } = &mut e.geom else {
                     unreachable!("mapped base entry");
                 };
-                // The hit container covers the handle. The separate allocation
-                // holds the entry and the strong and weak reference counts.
-                let bytes = (size_of::<ColumnEntry>() + 2 * size_of::<usize>()) as u64;
-                *_charge = Some(ctx.charge(bytes)?.output_lease(bytes)?);
+                *_charge = Some(MappedCredit::Query {
+                    _lease: ctx.charge(ENTRY_ARC_BYTES)?.output_lease(ENTRY_ARC_BYTES)?,
+                });
                 Ok(Arc::new(e))
             }
         }
@@ -674,6 +685,29 @@ pub(crate) enum Slot {
     Skipped(Skip),
     /// not a geometry literal (another datatype, an IRI, a blank node)
     Other,
+}
+
+/// A file lookup keeps the geometry entry inline until the caller knows
+/// whether it needs query credit, retained credit or just a temporary.
+pub(super) enum Lookup {
+    Classified(Slot),
+    Mapped(ColumnEntry),
+}
+
+impl Lookup {
+    pub(super) fn into_query(self, ctx: &crate::sparql::ctx::Ctx) -> crate::Result<Slot> {
+        match self {
+            Self::Classified(s) => Ok(s),
+            Self::Mapped(e) => BaseEntry::Mapped(e).into_arc(ctx).map(Slot::Geom),
+        }
+    }
+
+    fn temporary(self) -> Slot {
+        match self {
+            Self::Classified(s) => s,
+            Self::Mapped(e) => Slot::Geom(Arc::new(e)),
+        }
+    }
 }
 
 impl Slot {
@@ -944,6 +978,10 @@ impl Counts {
 struct Extra {
     lease: Option<sparkles_budget::MemoryLease>,
     map: FxHashMap<u64, Slot>,
+    // Base literals reused by inserted quads. The file already counted
+    // their literal and CRS, so only the new storage contributes bytes.
+    mapped: FxHashMap<u64, Arc<ColumnEntry>>,
+    mapped_table: Option<sparkles_budget::MemoryLease>,
     counts: Counts,
     /// W3C Basic Geo points met by commits, and their ids by `[s, g, lat, long]`
     pairs: FxHashMap<u64, Pair>,
@@ -951,6 +989,36 @@ struct Extra {
 }
 
 impl Extra {
+    fn retain_mapped(
+        &mut self,
+        snap: &Snapshot,
+        id: u64,
+        mut entry: ColumnEntry,
+    ) -> crate::Result<Slot> {
+        if let Some(shared) = self.mapped.get(&id) {
+            return Ok(Slot::Geom(shared.clone()));
+        }
+        let Source::Mapped { _charge, .. } = &mut entry.geom else {
+            unreachable!("mapped column lookup");
+        };
+        *_charge = snap
+            .cache
+            .retained
+            .reserve(ENTRY_ARC_BYTES)?
+            .map(|lease| MappedCredit::Retained { _lease: lease });
+        if self.mapped.len() == self.mapped.capacity() {
+            // Keep both tables covered until the resize has completed.
+            let next = table_grown(self.mapped.capacity(), self.mapped.len(), 1);
+            let bytes = table_bytes_for::<(u64, Arc<ColumnEntry>)>(next);
+            let lease = snap.cache.retained.reserve(bytes as u64)?;
+            self.mapped.reserve(1);
+            self.mapped_table = lease;
+        }
+        let entry = Arc::new(entry);
+        self.mapped.insert(id, entry.clone());
+        Ok(Slot::Geom(entry))
+    }
+
     fn admit(&mut self, snap: &Snapshot, bytes: u64) -> crate::Result<()> {
         let held = self.lease.as_ref().map_or(0, |l| l.bytes());
         snap.cache
@@ -1065,17 +1133,33 @@ impl Column {
         })
     }
 
-    /// The entry of a literal classified before (base or commit path).
+    /// Immediate metadata/geometry access or a build that charges its own slots.
+    /// Queries retaining an entry use lookup and into_query.
     pub fn get(&self, o: u64) -> Option<Slot> {
-        self.base_slot(o)
-            .or_else(|| self.extra.read().map.get(&o).cloned())
+        self.lookup(o).map(Lookup::temporary)
     }
 
-    fn base_slot(&self, o: u64) -> Option<Slot> {
+    pub(super) fn lookup(&self, o: u64) -> Option<Lookup> {
+        self.base_lookup(o).or_else(|| {
+            self.extra
+                .read()
+                .map
+                .get(&o)
+                .cloned()
+                .map(Lookup::Classified)
+        })
+    }
+
+    fn base_lookup(&self, o: u64) -> Option<Lookup> {
         self.base
             .get(&o)
             .cloned()
+            .map(Lookup::Classified)
             .or_else(|| self.file.as_ref()?.lookup(o))
+    }
+
+    fn base_slot(&self, o: u64) -> Option<Slot> {
+        self.base_lookup(o).map(Lookup::temporary)
     }
 
     /// The indexed geometry of a base literal (no lock).
@@ -1107,8 +1191,10 @@ impl Column {
         if !matches!(o.tag(), Tag::Vocab | Tag::Delta) {
             return Ok(Slot::Other);
         }
-        if let Some(s) = self.get(o.0) {
-            return Ok(s);
+        match self.lookup(o.0) {
+            Some(Lookup::Classified(s)) => return Ok(s),
+            Some(Lookup::Mapped(e)) => return self.extra.write().retain_mapped(snap, o.0, e),
+            None => {}
         }
         let s = match snap.key(o) {
             Some(k) => classify(&k, cfg),
@@ -1216,6 +1302,8 @@ impl Column {
             .map_or(0, |f| f.decoded.load(Ordering::Relaxed));
         self.base_counts.bytes
             + extra.counts.bytes
+            + extra.mapped.len() as u64 * ENTRY_ARC_BYTES
+            + table_bytes_for::<(u64, Arc<ColumnEntry>)>(extra.mapped.capacity()) as u64
             + slots * 64
             + crs * size_of::<(Arc<str>, u64)>() as u64
             + decoded
@@ -1537,22 +1625,24 @@ impl ColumnFile {
         None
     }
 
-    fn lookup(self: &Arc<Self>, id: u64) -> Option<Slot> {
+    fn lookup(self: &Arc<Self>, id: u64) -> Option<Lookup> {
         let mid = self.find(id)?;
         let e = self.entry(mid);
-        Some(match e.kind {
-            KIND_GEOM => Slot::Geom(Arc::new(ColumnEntry {
+        if e.kind == KIND_GEOM {
+            return Some(Lookup::Mapped(ColumnEntry {
                 bbox: e.bbox,
                 geom: Source::Mapped {
                     _charge: None,
                     file: self.clone(),
                     i: mid as u32,
                 },
-            })),
+            }));
+        }
+        Some(Lookup::Classified(match e.kind {
             KIND_UNKNOWN_CRS => Slot::Skipped(Skip::UnknownCrs(crs_iri(&self.crs[e.crs as usize]))),
             KIND_OTHER => Slot::Other,
             k => Slot::Skipped(skip_of(k)?),
-        })
+        }))
     }
 
     fn entry(&self, i: usize) -> RawEntry {
@@ -1825,28 +1915,168 @@ mod tests {
         assert_eq!(round_out([1.0, -2.5, 3.0, 4.0]), [1.0, -2.5, 3.0, 4.0]);
     }
 
-    #[test]
-    fn mapped_hit_credit_follows_the_last_clone() {
+    fn reopen_points(n: usize) -> (tempfile::TempDir, crate::store::Store) {
         use crate::io::{RdfFormat, Source as RdfSource};
-        use crate::sparql::ctx::Ctx;
         use crate::store::{Store, StoreOptions};
+        use std::fmt::Write;
         let dir = tempfile::tempdir().unwrap();
         {
             let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
-            let data = br#"@prefix geo: <http://www.opengis.net/ont/geosparql#> .
-                <urn:point> geo:asWKT "POINT(2 3)"^^geo:wktLiteral ."#;
+            let mut data = String::from("@prefix geo: <http://www.opengis.net/ont/geosparql#> .\n");
+            for i in 0..n {
+                writeln!(
+                    data,
+                    r#"<urn:point{i}> geo:asWKT "POINT({i} 3)"^^geo:wktLiteral ."#
+                )
+                .unwrap();
+            }
             store
                 .load_base(&[RdfSource::from_bytes(
-                    data.to_vec(),
+                    data.into_bytes(),
                     RdfFormat::Turtle,
                     None,
                 )])
                 .unwrap();
             store.enable_geo(GeoConfig::default()).unwrap();
-            store.wait_geo();
         }
         let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
-        store.wait_geo();
+        assert_eq!(store.wait_geo().unwrap().state, "ready");
+        assert!(
+            store
+                .snapshot()
+                .geo
+                .as_ref()
+                .unwrap()
+                .base
+                .as_ref()
+                .unwrap()
+                .column
+                .file
+                .is_some()
+        );
+        (dir, store)
+    }
+
+    #[test]
+    fn mapped_transaction_fallback_charges_pending_hits_and_escaped_entries() {
+        use crate::geo::search::{Hit, SearchStats, window};
+        use crate::sparql::{ctx::Ctx, plan::GraphFilter};
+        let (_dir, store) = reopen_points(32);
+        let txn = store.write();
+        let snap = Arc::new(txn.view());
+        let pred = snap
+            .lookup_iri("http://www.opengis.net/ont/geosparql#asWKT")
+            .unwrap();
+        let entry = (size_of::<ColumnEntry>() + 2 * size_of::<usize>()) as u64;
+        let buffers = (64 + 32) * size_of::<Hit>() as u64;
+        for short in [1, 0] {
+            let mut ctx = Ctx::new(snap.clone());
+            let baseline = ctx.live_bytes_for_tests();
+            ctx.mem_limit = baseline + buffers + 32 * entry - short;
+            let mut st = SearchStats::default();
+            let mut held = Vec::new();
+            let result = window(
+                &ctx,
+                &[pred],
+                &[[-180., -90., 180., 90.]],
+                &GraphFilter::All,
+                &mut st,
+                &mut |hits| {
+                    held.extend(hits.iter().map(|hit| hit.entry.clone()));
+                    Ok(())
+                },
+            );
+            if short == 1 {
+                assert!(matches!(result, Err(crate::Error::BudgetExceeded(_))));
+                assert!(held.is_empty());
+            } else {
+                result.unwrap();
+                assert!(st.fallback);
+                assert_eq!(held.len(), 32);
+                assert_eq!(ctx.live_bytes_for_tests(), baseline + 32 * entry);
+                drop(held);
+            }
+            assert_eq!(ctx.live_bytes_for_tests(), baseline);
+        }
+    }
+
+    #[test]
+    fn mapped_inserts_share_retained_entries_across_pinned_views() {
+        use crate::sparql::pool::QueryPool;
+        let (_dir, store) = reopen_points(1);
+        let pool = QueryPool::with_retained_capacity(64 << 20, 8 << 20).unwrap();
+        store.bind_bulk_pool(&pool);
+        let entry = (size_of::<ColumnEntry>() + 2 * size_of::<usize>()) as u64;
+        let reserved = || pool.domain_stats().retained_reserved;
+        {
+            let snap = store.snapshot();
+            let view = snap.geo.as_ref().unwrap();
+            let base = view.base.as_ref().unwrap();
+            let before = base.column.bytes();
+            let free = pool.domain_stats().retained_capacity - reserved();
+            let busy = pool.retained_parent().reserve(free - entry + 1).unwrap();
+            assert!(matches!(
+                base.column
+                    .get_or_classify(Id(base.rows[0].o), &snap, &view.config),
+                Err(crate::Error::BudgetExceeded(_))
+            ));
+            assert_eq!(base.column.bytes(), before);
+            drop(busy);
+        }
+        let add = |first: usize| {
+            let triples = (first..first + 16)
+                .map(|i| format!(r#"<urn:copy{i}> geo:asWKT "POINT(0 3)"^^geo:wktLiteral . "#))
+                .collect::<String>();
+            store.update(&format!("PREFIX geo: <http://www.opengis.net/ont/geosparql#> INSERT DATA {{ {triples} }}")).unwrap();
+        };
+        let initial = reserved();
+        add(0);
+        let old = store.snapshot();
+        let v = old.geo.as_ref().unwrap();
+        assert_eq!(v.tail.len(), 16);
+        let shared = &v.tail.iter().next().unwrap().entry;
+        assert!(v.tail.iter().all(|r| Arc::ptr_eq(&r.entry, shared)));
+        assert!(reserved() >= initial + v.overlay_bytes() + entry);
+        let bytes = v.base.as_ref().unwrap().column.bytes();
+        add(16);
+        {
+            let snap = store.snapshot();
+            let new = snap.geo.as_ref().unwrap();
+            assert_eq!(new.tail.len(), 32);
+            assert!(new.tail.iter().all(|r| Arc::ptr_eq(&r.entry, shared)));
+            assert_eq!(new.base.as_ref().unwrap().column.bytes(), bytes);
+            assert!(reserved() >= initial + v.overlay_bytes() + new.overlay_bytes() + entry);
+        }
+        // Reinstall from the mapped file while the first tail is still pinned.
+        assert_eq!(
+            store.enable_geo(GeoConfig::default()).unwrap().state,
+            "ready"
+        );
+        let current = store.snapshot();
+        let overlay = &current.geo.as_ref().unwrap().overlay;
+        assert_eq!(overlay.rows.len(), 32);
+        assert!(
+            overlay
+                .rows
+                .iter()
+                .all(|r| Arc::ptr_eq(&r.entry, &overlay.rows[0].entry))
+        );
+        assert!(!Arc::ptr_eq(&overlay.rows[0].entry, shared));
+        assert_eq!(v.tail.len(), 16);
+        let escaped = shared.clone();
+        let pinned = reserved();
+        let release = v.overlay_bytes();
+        drop(old);
+        assert!(reserved() <= pinned - release);
+        let held = reserved();
+        drop(escaped);
+        assert_eq!(reserved(), held - entry);
+    }
+
+    #[test]
+    fn mapped_hit_credit_follows_the_last_clone() {
+        use crate::sparql::ctx::Ctx;
+        let (_dir, store) = reopen_points(1);
         let snap = store.snapshot();
         let column = &snap.geo.as_ref().unwrap().base.as_ref().unwrap().column;
         let file = column.file.as_ref().unwrap();

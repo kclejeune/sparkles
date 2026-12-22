@@ -961,10 +961,11 @@ pub(super) fn try_for_each_simple_neighbour(
 // Initialize fixed parallel destinations in cancellable blocks. The
 // allocation has already been admitted, but touching its pages is work.
 fn init_edges<T: Copy>(dst: &mut Buffer<T>, value: T, len: usize, ctl: &Control) -> Result<()> {
-    let mut work = Work::new(ctl)?;
     while dst.len() < len {
+        ctl.check()?;
         let count = (len - dst.len()).min(super::CHECK_EVERY);
-        work.tick_n(count, "projection-init")?;
+        #[cfg(any(test, feature = "failpoints"))]
+        memory::probe::at(memory::probe::Point::Work("projection-init", count));
         dst.extend_within(std::iter::repeat_n(value, count))?;
     }
     ctl.check()
@@ -1000,25 +1001,26 @@ mod tests {
             Arc,
             atomic::{AtomicBool, Ordering},
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let ctl = Control::new(cancel.clone(), None, u64::MAX);
-        let _scope = probe::install(
-            move |event| {
-                if let probe::Point::Work("projection-init", _) = event {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-            },
-            None,
-        );
-        let n = 3 * crate::CHECK_EVERY;
-        let mut edges = Buffer::new("projection-weights", n, &ctl).unwrap();
-        assert!(matches!(
-            init_edges(&mut edges, 0.0f32, n, &ctl),
-            Err(crate::Error::Cancelled)
-        ));
-        assert_eq!(edges.len(), crate::CHECK_EVERY);
-        drop(edges);
-        assert_eq!(ctl.remaining(), u64::MAX);
+        for n in [3 * crate::CHECK_EVERY, 2 * crate::CHECK_EVERY - 1] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let ctl = Control::new(cancel.clone(), None, u64::MAX);
+            let _scope = probe::install(
+                move |event| {
+                    if let probe::Point::Work("projection-init", _) = event {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                },
+                None,
+            );
+            let mut edges = Buffer::new("projection-weights", n, &ctl).unwrap();
+            assert!(matches!(
+                init_edges(&mut edges, 0.0f32, n, &ctl),
+                Err(crate::Error::Cancelled)
+            ));
+            assert_eq!(edges.len(), crate::CHECK_EVERY);
+            drop(edges);
+            assert_eq!(ctl.remaining(), u64::MAX);
+        }
     }
 
     #[test]

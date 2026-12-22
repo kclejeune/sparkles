@@ -1501,15 +1501,25 @@ impl WindowIter {
                             return Ok(true);
                         }
                         // PSO keeps a triple's graph copies contiguous, even
-                        // across a resumed key range. Parsed entries own leases.
+                        // across a resumed key range. Skip duplicates before
+                        // reserving memory for a mapped entry.
+                        if dedup && *last_triple == Some((r.s, r.p, r.o)) {
+                            return Ok(true);
+                        }
                         if memo.len() >= 64 {
                             memo.clear();
                         }
                         if rechecked.len() >= 64 {
                             rechecked.clear();
                         }
-                        let slot = match base_opt.and_then(|b| b.column.get(r.o)) {
-                            Some(s) => s,
+                        let slot = match base_opt.and_then(|b| b.column.lookup(r.o)) {
+                            // Reject a mapped miss while the entry is still on the stack.
+                            Some(super::column::Lookup::Mapped(e))
+                                if !windows.iter().any(|w| intersects(&e.bbox(), w)) =>
+                            {
+                                return Ok(true);
+                            }
+                            Some(s) => s.into_query(ctx)?,
                             None => {
                                 if let Some(s) = memo.get(&r.o) {
                                     s.clone()
@@ -1572,8 +1582,8 @@ impl WindowIter {
                         if !windows.iter().any(|w| intersects(&e.bbox(), w)) {
                             return Ok(true);
                         }
-                        if dedup && last_triple.replace((r.s, r.p, r.o)) == Some((r.s, r.p, r.o)) {
-                            return Ok(true);
+                        if dedup {
+                            *last_triple = Some((r.s, r.p, r.o));
                         }
                         if skipped {
                             self.st.rechecked += 1;
