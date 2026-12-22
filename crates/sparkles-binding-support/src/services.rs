@@ -4,6 +4,65 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sparkles::{Dataset, Error, Result, jobs, task::Control};
 
+/// Mirrors `primary` and `extra` cancellation sources onto a fresh primary flag so
+/// engine APIs that inspect only `WriteOptions::cancel` (such as `gate::merge::require_with`
+/// and publication checks) observe combined async caller cancellation immediately without
+/// mutating either source token.
+struct CancelBridge {
+    merged: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CancelBridge {
+    fn new(
+        primary: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        extra: sparkles::task::Cancellation,
+    ) -> Result<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let initial = primary.load(Ordering::Relaxed) || extra.check().is_err();
+        let merged = std::sync::Arc::new(AtomicBool::new(initial));
+        if initial {
+            return Ok(Self {
+                merged,
+                stop: None,
+                worker: None,
+            });
+        }
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let out = merged.clone();
+        let worker = std::thread::Builder::new()
+            .name("sparkles-cancel-bridge".into())
+            .spawn(move || {
+                loop {
+                    if primary.load(Ordering::Relaxed) || extra.check().is_err() {
+                        out.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    match stop_rx.recv_timeout(std::time::Duration::from_millis(2)) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+            })
+            .map_err(Error::Io)?;
+        Ok(Self {
+            merged,
+            stop: Some(stop_tx),
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for CancelBridge {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 pub fn writes(op: &str) -> bool {
     !matches!(
         op,
@@ -38,7 +97,41 @@ fn number(a: &Value, key: &str) -> Result<Option<u64>> {
 }
 
 pub fn run(ds: &Dataset, op: &str, a: &Value, ctl: &Control) -> Result<Value> {
+    run_with_cancellation(ds, op, a, ctl, None)
+}
+
+fn combine_cancellation(
+    primary: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    extra: Option<&sparkles::task::Cancellation>,
+) -> Option<sparkles::task::Cancellation> {
+    extra.map(|e| sparkles::task::Cancellation::from_flags([primary]).combine(e))
+}
+
+pub fn run_with_cancellation(
+    ds: &Dataset,
+    op: &str,
+    a: &Value,
+    ctl: &Control,
+    cancellation: Option<sparkles::task::Cancellation>,
+) -> Result<Value> {
     ctl.check()?;
+    if let Some(c) = &cancellation {
+        c.check()?;
+    }
+    let primary_flag = ctl.cancel.flag();
+    let cancellation = combine_cancellation(primary_flag.clone(), cancellation.as_ref());
+    let _bridge = match &cancellation {
+        Some(extra) => Some(CancelBridge::new(primary_flag, extra.clone())?),
+        None => None,
+    };
+    let bridged_ctl = match &_bridge {
+        Some(b) => Control {
+            cancel: sparkles::task::Cancel::from_flag(b.merged.clone()),
+            ..ctl.clone()
+        },
+        None => ctl.clone(),
+    };
+    let ctl = &bridged_ctl;
     let text = |key: &str| {
         a[key]
             .as_str()
@@ -48,6 +141,7 @@ pub fn run(ds: &Dataset, op: &str, a: &Value, ctl: &Control) -> Result<Value> {
     let branch = || text("branch");
     let write = sparkles::guard::WriteOptions {
         cancel: Some(ctl.cancel.flag()),
+        cancellation: cancellation.clone(),
         deadline: ctl.deadline,
         ..Default::default()
     };
@@ -128,6 +222,10 @@ pub fn run(ds: &Dataset, op: &str, a: &Value, ctl: &Control) -> Result<Value> {
                 .runs
                 .into_iter()
                 .map(|r| {
+                    ctl.check()?;
+                    if let Some(c) = &cancellation {
+                        c.check()?;
+                    }
                     let changed = stale.of(&r)?;
                     Ok(r.into_json(Some(&changed)))
                 })
@@ -211,4 +309,45 @@ pub fn run(ds: &Dataset, op: &str, a: &Value, ctl: &Control) -> Result<Value> {
         }
         _ => return Err(Error::invalid("unknown dataset operation")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn cancel_bridge_mirrors_extra_source_without_mutating_primary() {
+        let primary = std::sync::Arc::new(AtomicBool::new(false));
+        let caller = std::sync::Arc::new(AtomicBool::new(false));
+        let extra = sparkles::task::Cancellation::from_flags([caller.clone()]);
+        let bridge = CancelBridge::new(primary.clone(), extra).unwrap();
+        assert!(!bridge.merged.load(Ordering::Relaxed));
+        caller.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(bridge.merged.load(Ordering::Relaxed));
+        assert!(!primary.load(Ordering::Relaxed));
+        drop(bridge);
+    }
+
+    #[test]
+    fn combined_cancellation_observes_primary_immediately_without_bridge_poll() {
+        let primary = std::sync::Arc::new(AtomicBool::new(false));
+        let caller = std::sync::Arc::new(AtomicBool::new(false));
+        let extra = sparkles::task::Cancellation::from_flags([caller.clone()]);
+        let combined = combine_cancellation(primary.clone(), Some(&extra));
+        let bridge = CancelBridge::new(primary.clone(), extra).unwrap();
+        let write = sparkles::guard::WriteOptions {
+            cancel: Some(bridge.merged.clone()),
+            cancellation: combined,
+            ..Default::default()
+        };
+        assert!(write.check().is_ok());
+        // Setting the original primary flag must fail write.check() synchronously
+        // even before the 2 ms bridge poll thread updates bridge.merged.
+        primary.store(true, Ordering::Relaxed);
+        assert!(matches!(write.check(), Err(Error::Cancelled)));
+        drop(bridge);
+    }
 }

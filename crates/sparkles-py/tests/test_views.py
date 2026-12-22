@@ -19,6 +19,14 @@ def test_views_are_defined_and_read() -> None:
     assert ds.views.get("sizes") is None
 
 
+def test_wait_built_returns_state_instead_of_timeout_at_deadline() -> None:
+    ds = sparkles.Dataset.memory()
+    ds.update("INSERT DATA { <urn:a> <urn:in> <urn:t> }")
+    ds.views.put("sizes", Q)
+    info = ds.views.wait_built("sizes", timeout=0.0)
+    assert info["state"] in {"building", "current"}
+
+
 def test_live_queries_send_diffs() -> None:
     ds = sparkles.Dataset.memory()
     ds.update("INSERT DATA { <urn:a> <urn:in> <urn:t> }")

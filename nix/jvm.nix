@@ -62,11 +62,6 @@ let
   );
 
   ffiSrc = sources.mkBindingSrc {
-    # The JVM library includes these two shared modules by relative path.
-    extraFilesets = [
-      ../crates/sparkles-py/src/export.rs
-      ../crates/sparkles-py/src/inference.rs
-    ];
     bindingCrate = "sparkles-ffi";
     cargoLock = ../crates/sparkles-ffi/Cargo.lock;
   };

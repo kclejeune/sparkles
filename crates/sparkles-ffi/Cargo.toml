@@ -30,6 +30,7 @@ required-features = ["bindgen"]
 tempfile = "3"
 uniffi = "=0.32.2"
 sparkles = { path = "../sparkles", features = ["zstd", "brotli"] }
+sparkles-binding-support = { path = "../sparkles-binding-support" }
 oxrdf = { version = "0.3", features = ["rdfc-10", "rdf-12"] }
 rustc-hash = "2"
 # the term tables of graph results, probed by a borrowed term

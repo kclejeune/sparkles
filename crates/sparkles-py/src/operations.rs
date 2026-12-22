@@ -141,58 +141,94 @@ impl PyJobs {
 }
 handle!(PyGate, "Gate");
 impl PyGate {
-    fn call<'py>(&self, py: Python<'py>, op: &str, args: Value) -> PyResult<Bound<'py, PyAny>> {
-        let ds = if crate::services::writes(op) {
+    fn call<'py>(
+        &self,
+        py: Python<'py>,
+        op: &'static str,
+        args: Value,
+        cancel: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let writes = crate::services::writes(op);
+        let ds = if writes {
             self.write(py)?
         } else {
             self.ds(py)?
         };
         crate::dataset::check_family_transactions(py, &ds)?;
-        let result = py
-            .detach(|| crate::services::run(&ds, op, &args, &Default::default()))
-            .py(py)?;
+        let extra = crate::interrupt::additional(cancel)?;
+        let run = move |ctl: sparkles::task::Control| {
+            crate::services::run_with_cancellation(&ds, op, &args, &ctl, extra)
+        };
+        let result = if writes {
+            crate::interrupt::controlled_write(py, cancel, None, timeout, run)?
+        } else {
+            crate::interrupt::controlled(py, cancel, None, timeout, run)?
+        };
         admin::to_py(py, &result)
     }
 }
 #[pymethods]
 impl PyGate {
-    #[pyo3(signature=(branch))]
-    fn get<'py>(&self, py: Python<'py>, branch: &str) -> PyResult<Bound<'py, PyAny>> {
-        self.call(py, "gate.get", json!({"branch":branch}))
+    #[pyo3(signature=(branch, *, cancel=None, timeout=None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        branch: &str,
+        cancel: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(py, "gate.get", json!({"branch":branch}), cancel, timeout)
     }
-    #[pyo3(signature=(branch,suites))]
+    #[pyo3(signature=(branch, suites, *, cancel=None, timeout=None))]
     fn set<'py>(
         &self,
         py: Python<'py>,
         branch: &str,
         suites: Vec<String>,
+        cancel: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.call(py, "gate.set", json!({"branch":branch,"suites":suites}))
+        self.call(
+            py,
+            "gate.set",
+            json!({"branch":branch,"suites":suites}),
+            cancel,
+            timeout,
+        )
     }
-    #[pyo3(signature=(branch,after=None,limit=None))]
+    #[pyo3(signature=(branch, after=None, limit=None, *, cancel=None, timeout=None))]
     fn runs<'py>(
         &self,
         py: Python<'py>,
         branch: &str,
         after: Option<u64>,
         limit: Option<u64>,
+        cancel: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.call(
             py,
             "gate.runs",
             json!({"branch":branch,"after":after,"limit":limit}),
+            cancel,
+            timeout,
         )
     }
-    #[pyo3(signature=(request))]
+    #[pyo3(signature=(request, *, cancel=None, timeout=None))]
     fn merge<'py>(
         &self,
         py: Python<'py>,
         request: &Bound<'py, PyAny>,
+        cancel: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.call(
             py,
             "gate.merge",
             admin::from_py::<Value>(request, "request")?,
+            cancel,
+            timeout,
         )
     }
 }

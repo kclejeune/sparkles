@@ -260,7 +260,7 @@ impl PyOntologies {
         // caller's token stops it, so both go to the classifier alone and not to the
         // checks around the call, which still stop it on a signal such as Ctrl-C.
         let partial = op == "classify" && args.get("partial") == Some(&J::Bool(true));
-        let (timeout, own, cancel, token) = if partial {
+        let (timeout, own, cancel, token, extra) = if partial {
             let own = timeout
                 .map(|s| {
                     Duration::try_from_secs_f64(s)
@@ -274,28 +274,48 @@ impl PyOntologies {
                         })
                 })
                 .transpose()?;
-            (None, own, None, Some(interrupt::flag(cancel)?))
+            (
+                None,
+                own,
+                None,
+                Some(interrupt::flag(cancel)?),
+                interrupt::additional(cancel)?,
+            )
         } else {
-            (timeout, None, cancel, None)
+            (timeout, None, cancel, None, interrupt::additional(cancel)?)
         };
         let args = J::Object(args);
-        interrupt::controlled(py, cancel, None, timeout, move |ctl| {
+        let run = move |ctl: sparkles::task::Control| {
             let ctl = sparkles::task::Control {
                 deadline: ctl.deadline.or(own),
                 ..ctl
             };
+            let cancellation = match (token, extra) {
+                (Some(t), Some(e)) => {
+                    Some(sparkles::task::Cancellation::from_flags([t]).combine(&e))
+                }
+                (Some(t), None) => Some(sparkles::task::Cancellation::from_flags([t])),
+                (None, Some(e)) => Some(e),
+                (None, None) => None,
+            };
             let mut opts = sparkles::sparql::QueryOptions {
                 cancel: Some(ctl.cancel.flag()),
-                cancellation: token.map(|t| sparkles::task::Cancellation::from_flags([t])),
+                cancellation: cancellation.clone(),
                 deadline: ctl.deadline,
                 ..Default::default()
             };
             if write {
                 opts.write.cancel = Some(ctl.cancel.flag());
+                opts.write.cancellation = cancellation;
                 opts.write.deadline = ctl.deadline;
             }
             wire::call(&ds, op, &args, &opts)
-        })
+        };
+        if write {
+            interrupt::controlled_write(py, cancel, None, timeout, run)
+        } else {
+            interrupt::controlled(py, cancel, None, timeout, run)
+        }
     }
 }
 

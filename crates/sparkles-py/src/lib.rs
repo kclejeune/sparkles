@@ -17,13 +17,11 @@ mod catalog;
 mod dataset;
 mod errors;
 mod evidence;
-mod export;
 mod forms;
 mod graphql;
 mod handles;
 mod http_results;
 mod indexes;
-mod inference;
 mod interrupt;
 mod io;
 mod mappings;
@@ -40,7 +38,6 @@ mod rdflib_nodes;
 mod reasoning;
 mod results;
 mod schema;
-mod services;
 mod terms;
 mod txn;
 mod utilities;
@@ -50,6 +47,8 @@ mod views;
 
 use pyo3::prelude::*;
 use pyo3::types::PyFrozenSet;
+pub(crate) use sparkles::reasoning::policy as inference;
+pub(crate) use sparkles_binding_support::{export, services};
 
 /// The cargo features of this build.
 const FEATURES: &[(&str, bool)] = &[

@@ -254,6 +254,7 @@ let
     "sparkles-shacl"
     "sparkles-shex"
     "sparkles-reasoner"
+    "sparkles-binding-support"
     "sparkles"
   ];
 

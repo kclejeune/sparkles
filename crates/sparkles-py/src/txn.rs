@@ -1,7 +1,6 @@
-//! Write transactions. The store's write transaction holds a lock guard that must stay
-//! on the thread that took it, so each Python transaction runs on its own Rust thread:
-//! the Python object sends it operations over a channel and waits for each answer
-//! without the GIL.
+//! Write transactions backed by [`sparkles::embed::TxnWorker`]. The store's writer lock
+//! must stay on the thread that took it, so the shared worker thread owns the transaction
+//! while Python callers dispatch operations and wait without the GIL.
 
 use crate::dataset::{QueryArgs, query_args, query_options, result_to_py};
 use crate::errors::{EngineResult, new_err};
@@ -10,77 +9,30 @@ use crate::results::PyUpdateStats;
 use crate::terms::{
     graph_from_py, named_node_from_py, opt, quad_from_py, subject_from_py, term_from_py,
 };
-use oxrdf::{GraphName, NamedNode, NamedOrBlankNode, Quad, Term};
+use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
-use sparkles::embed::{WORKER_SPIN, recv_spin};
-use sparkles::sparql::update::UpdateStats;
-use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
+use sparkles::embed::TxnWorker;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
-
-/// How long a caller waits for an answer by spinning, without the GIL, before it sleeps.
-/// A small write answers within a few microseconds, so the caller usually takes the
-/// answer without being woken. The worker spins in the same way for the next request
-/// (`WORKER_SPIN`), so that `tx.add` in a loop wakes no thread.
-const CALLER_SPIN: Duration = Duration::from_micros(20);
 
 /// The thread of the open transaction of a dataset, if any: a write on the dataset from
 /// that thread would wait for its own lock.
 pub type WriterSlot = Arc<Mutex<Option<ThreadId>>>;
 
-enum Req {
-    Insert(Vec<Quad>),
-    Remove(Vec<Quad>),
-    Apply(Vec<(bool, Quad)>),
-    Find(
-        Option<GraphName>,
-        Option<NamedOrBlankNode>,
-        Option<NamedNode>,
-        Option<Term>,
-    ),
-    Query(
-        String,
-        Box<QueryOptions>,
-        Option<bool>,
-        crate::inference::Overrides,
-    ),
-    AlgorithmStats(
-        Box<sparkles::sparql::algorun::AlgoRequest>,
-        Box<QueryOptions>,
-        Option<bool>,
-        crate::inference::Overrides,
-    ),
-    Update(String, Box<QueryOptions>),
-    Commit,
-    Rollback,
-}
-
-enum Resp {
-    Count(u64),
-    Applied(u64, u64, BTreeMap<String, String>),
-    Quads(Vec<Quad>),
-    AlgorithmStats(sparkles::sparql::output::OwnedText),
-    Query(Box<QueryResult>),
-    Update(Box<UpdateStats>),
-    Done,
-    Err(sparkles::Error),
-}
-
-struct Chan {
-    req: Sender<Req>,
-    resp: Receiver<Resp>,
-}
-
-/// The channel to the worker: open, lent to a request in progress, or gone.
+/// The worker and owning dataset handle: open, lent to a request in progress, or gone.
 enum Slot {
-    Open(Chan),
+    Open(TxnWorker, sparkles::Dataset),
     Busy,
     Ended,
+}
+
+fn ended() -> sparkles::Error {
+    sparkles::Error::invalid("the transaction has ended")
 }
 
 /// A write transaction: `with dataset.transaction() as tx:` commits at the end of the
@@ -88,13 +40,13 @@ enum Slot {
 #[pyclass(frozen, module = "sparkles", name = "Transaction")]
 pub struct PyTransaction {
     slot: Mutex<Slot>,
+    /// Set by a failure that may have left part of its changes behind.
+    aborted: Arc<Mutex<Option<String>>>,
     writer: WriterSlot,
     /// the thread that began it
     owner: ThreadId,
     /// the dataset's query defaults when the transaction began
     defaults: sparkles::sparql::QueryOptions,
-    /// Explicit end joins this worker without the GIL before acknowledging teardown.
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl PyTransaction {
@@ -111,67 +63,42 @@ impl PyTransaction {
         options: sparkles::guard::WriteOptions,
     ) -> PyResult<Self> {
         let defaults = ds.query_options();
-        let (req_tx, req_rx) = channel::<Req>();
-        let (resp_tx, resp_rx) = channel::<Resp>();
         let owner = std::thread::current().id();
-        let worker = std::thread::Builder::new()
-            .name("sparkles-txn".into())
-            .spawn(move || run(ds, req_rx, resp_tx, options, owner))
-            .map_err(pyo3::PyErr::from)?;
-        // the first answer comes once the worker holds the writer lock
-        let (resp_rx, started) = py.detach(move || {
-            let r = resp_rx.recv();
-            (resp_rx, r)
-        });
-        match started {
-            Ok(Resp::Done) => {}
-            Ok(Resp::Err(e)) => {
-                let _ = py.detach(|| worker.join());
-                return Err(crate::errors::engine(py, e));
-            }
-            _ => {
-                let _ = py.detach(|| worker.join());
-                return Err(new_err(
-                    py,
-                    "SparklesError",
-                    "the transaction did not start",
-                ));
-            }
-        }
+        let worker = py
+            .detach(|| TxnWorker::begin_for_caller(&ds, None, options, owner))
+            .py(py)?
+            .ok_or_else(|| new_err(py, "SparklesError", "the transaction did not start"))?;
         *writer.lock().unwrap() = Some(owner);
         Ok(PyTransaction {
-            slot: Mutex::new(Slot::Open(Chan {
-                req: req_tx,
-                resp: resp_rx,
-            })),
+            slot: Mutex::new(Slot::Open(worker, ds)),
+            aborted: Arc::new(Mutex::new(None)),
             writer,
             owner,
             defaults,
-            worker: Mutex::new(Some(worker)),
         })
     }
 
-    /// Take the channel for one request, waiting without the GIL while another thread
+    /// Take the worker for one request, waiting without the GIL while another thread
     /// uses it.
-    fn take(&self, py: Python<'_>) -> PyResult<Chan> {
-        // the usual case: the channel is free, so there is nothing to wait for
+    fn take(&self, py: Python<'_>) -> PyResult<(TxnWorker, sparkles::Dataset)> {
+        // the usual case: the worker is free, so there is nothing to wait for
         {
             let mut slot = self.slot.lock().unwrap();
-            if matches!(*slot, Slot::Open(_))
-                && let Slot::Open(c) = std::mem::replace(&mut *slot, Slot::Busy)
+            if matches!(*slot, Slot::Open(..))
+                && let Slot::Open(w, ds) = std::mem::replace(&mut *slot, Slot::Busy)
             {
-                return Ok(c);
+                return Ok((w, ds));
             }
         }
         py.detach(|| {
             loop {
                 let mut slot = self.slot.lock().unwrap();
                 match std::mem::replace(&mut *slot, Slot::Busy) {
-                    Slot::Open(c) => return Ok(c),
+                    Slot::Open(w, ds) => return Ok((w, ds)),
                     Slot::Busy => {}
                     Slot::Ended => {
                         *slot = Slot::Ended;
-                        return Err(sparkles::Error::invalid("the transaction has ended"));
+                        return Err(ended());
                     }
                 }
                 drop(slot);
@@ -181,71 +108,136 @@ impl PyTransaction {
         .py(py)
     }
 
-    fn put_back(&self, chan: Chan) {
-        *self.slot.lock().unwrap() = Slot::Open(chan);
+    fn put_back(&self, worker: TxnWorker, ds: sparkles::Dataset) {
+        *self.slot.lock().unwrap() = Slot::Open(worker, ds);
     }
 
-    /// Send a request and wait for its answer. With `cancel`, Python's signal handlers
-    /// run while it waits, and one that raises cancels the request.
-    fn call(&self, py: Python<'_>, req: Req, cancel: Option<&AtomicBool>) -> PyResult<Resp> {
-        let chan = self.take(py)?;
-        let ended = || sparkles::Error::invalid("the transaction has ended");
-        if chan.req.send(req).is_err() {
-            *self.slot.lock().unwrap() = Slot::Ended;
-            return Err(ended()).py(py);
+    fn check_aborted(&self, py: Python<'_>) -> PyResult<()> {
+        if let Some(why) = self.aborted.lock().unwrap().clone() {
+            return Err(sparkles::Error::invalid(format!(
+                "the transaction was aborted by an earlier failure: roll it back ({why})"
+            )))
+            .py(py);
         }
-        let (resp, answer) = match cancel {
-            Some(flag) => interrupt::wait(py, flag, chan.resp),
-            None => {
-                let rx = chan.resp;
-                py.detach(move || {
-                    let r = recv_spin(&rx, CALLER_SPIN).ok();
-                    (rx, Ok(r))
-                })
-            }
-        };
-        self.put_back(Chan {
-            req: chan.req,
-            resp,
+        Ok(())
+    }
+
+    /// Run a short transaction operation without signal polling, using `try_here` when
+    /// the worker is idle to avoid thread hand-offs.
+    fn run_op<R, F>(&self, py: Python<'_>, f: F) -> PyResult<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut sparkles::Transaction<'_>) -> sparkles::Result<R> + Send + 'static,
+    {
+        let (worker, ds) = self.take(py)?;
+        if let Err(err) = self.check_aborted(py) {
+            self.put_back(worker, ds);
+            return Err(err);
+        }
+        let result = py.detach(|| match worker.try_here(f) {
+            Ok(r) => r,
+            Err(f) => worker.run(f),
         });
-        match answer? {
-            Some(Resp::Err(e)) => Err(crate::errors::engine(py, e)),
-            Some(r) => Ok(r),
-            None => {
+        if worker.is_open() {
+            self.put_back(worker, ds);
+        } else {
+            *self.slot.lock().unwrap() = Slot::Ended;
+            self.release();
+            py.detach(move || drop((worker, ds)));
+        }
+        result.py(py)
+    }
+
+    /// Submit a cancellable operation to the worker and wait without the GIL while
+    /// running Python's signal handlers.
+    fn call_interruptible<R, F>(&self, py: Python<'_>, flag: &AtomicBool, make: F) -> PyResult<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(
+            sparkles::Dataset,
+        )
+            -> Box<dyn FnOnce(&mut sparkles::Transaction<'_>) -> sparkles::Result<R> + Send>,
+    {
+        let (worker, ds) = self.take(py)?;
+        if let Err(err) = self.check_aborted(py) {
+            self.put_back(worker, ds);
+            return Err(err);
+        }
+        let f = make(ds.clone());
+        let (tx, rx) = channel();
+        if let Err(e) = worker.submit(
+            move |t| f(t),
+            move |r| {
+                let _ = tx.send(r);
+            },
+        ) {
+            *self.slot.lock().unwrap() = Slot::Ended;
+            self.release();
+            py.detach(move || drop((worker, ds)));
+            return Err(e).py(py);
+        }
+        let (_rx, answer) = interrupt::wait(py, flag, rx);
+        match answer {
+            Ok(Some(r)) => {
+                if worker.is_open() {
+                    self.put_back(worker, ds);
+                } else {
+                    *self.slot.lock().unwrap() = Slot::Ended;
+                    self.release();
+                    py.detach(move || drop((worker, ds)));
+                }
+                r.py(py)
+            }
+            Ok(None) => {
                 *self.slot.lock().unwrap() = Slot::Ended;
+                self.release();
+                py.detach(move || drop((worker, ds)));
                 Err(ended()).py(py)
             }
+            Err(e) => {
+                if worker.is_open() {
+                    self.put_back(worker, ds);
+                } else {
+                    *self.slot.lock().unwrap() = Slot::Ended;
+                    self.release();
+                    py.detach(move || drop((worker, ds)));
+                }
+                Err(e)
+            }
         }
     }
 
-    /// End the transaction with `req` (commit or rollback).
-    fn end(&self, py: Python<'_>, req: Req) -> PyResult<()> {
-        let chan = self.take(py);
+    /// End the transaction with commit or rollback, joining the worker and releasing
+    /// the dataset handle without the GIL.
+    fn end(&self, py: Python<'_>, commit: bool) -> PyResult<()> {
+        let state = self.take(py);
         *self.slot.lock().unwrap() = Slot::Ended;
         self.release();
-        let chan = chan?;
-        let worker = self.worker.lock().unwrap().take();
-        py.detach(move || {
-            let answer = (|| {
-                chan.req
-                    .send(req)
-                    .map_err(|_| sparkles::Error::invalid("the transaction has ended"))?;
-                match chan.resp.recv() {
-                    Ok(Resp::Err(e)) => Err(e),
-                    Ok(_) => Ok(()),
-                    Err(_) => Err(sparkles::Error::invalid("the transaction has ended")),
-                }
-            })();
-            let joined = worker.map(|worker| worker.join());
-            answer?;
-            if joined.is_some_and(|result| result.is_err()) {
-                return Err(sparkles::Error::invalid(
-                    "the transaction worker stopped unexpectedly",
-                ));
+        let (worker, ds) = state?;
+        if commit {
+            if let Some(why) = self.aborted.lock().unwrap().clone() {
+                py.detach(move || {
+                    worker.abort();
+                    drop(ds);
+                });
+                return Err(sparkles::Error::invalid(format!(
+                    "the transaction was aborted by an earlier failure and has been rolled back: {why}"
+                )))
+                .py(py);
             }
+            py.detach(move || {
+                let r = worker.commit().map(|_| ());
+                drop(ds);
+                r
+            })
+            .py(py)
+        } else {
+            py.detach(move || {
+                worker.abort();
+                drop(ds);
+            });
             Ok(())
-        })
-        .py(py)
+        }
     }
 
     fn release(&self) {
@@ -255,15 +247,8 @@ impl PyTransaction {
         }
     }
 
-    fn count(&self, py: Python<'_>, req: Req) -> PyResult<u64> {
-        match self.call(py, req, None)? {
-            Resp::Count(n) => Ok(n),
-            _ => Ok(0),
-        }
-    }
-
     fn is_open(&self) -> bool {
-        matches!(*self.slot.lock().unwrap(), Slot::Open(_) | Slot::Busy)
+        matches!(*self.slot.lock().unwrap(), Slot::Open(..) | Slot::Busy)
     }
 
     fn run_query<'py>(
@@ -271,7 +256,7 @@ impl PyTransaction {
         py: Python<'py>,
         query: &str,
         args: QueryArgs<'py>,
-        want: Option<&[QueryKind]>,
+        want: Option<&[sparkles::sparql::QueryKind]>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let (mut opts, at) = query_options(&args)?;
         crate::dataset::apply_base(&mut opts, &self.defaults, &args)?;
@@ -282,27 +267,34 @@ impl PyTransaction {
             ));
         }
         let flag = opts.cancel.clone().unwrap_or_default();
-        match self.call(
-            py,
-            Req::Query(
-                query.to_string(),
-                Box::new(opts),
-                args.include_inferred,
-                args.overrides()?,
-            ),
-            Some(&flag),
-        )? {
-            Resp::Query(r) => result_to_py(py, *r, want),
-            _ => Err(new_err(py, "SparklesError", "unexpected answer")),
-        }
+        let include = args.include_inferred;
+        let inference = args.overrides()?;
+        let q = query.to_string();
+        let result = self.call_interruptible(py, &flag, move |ds| {
+            Box::new(move |tx| {
+                inference.apply_write(&ds, include, &mut opts)?;
+                tx.query_with(&q, &opts)
+            })
+        })?;
+        result_to_py(py, result, want)
     }
 }
 
 impl Drop for PyTransaction {
     fn drop(&mut self) {
-        // dropping the channel rolls the worker back
-        if self.is_open() {
-            self.release();
+        // Synchronously roll back, join the worker, and release the dataset handle so
+        // an immediate persistent-directory reopen after implicit drop cannot race.
+        let slot = self.slot.get_mut().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(slot, Slot::Ended) {
+            Slot::Open(worker, ds) => {
+                worker.abort();
+                self.release();
+                drop(ds);
+            }
+            Slot::Busy => {
+                self.release();
+            }
+            Slot::Ended => {}
         }
     }
 }
@@ -311,12 +303,14 @@ impl Drop for PyTransaction {
 impl PyTransaction {
     /// Add a quad (or a triple, to the default graph); true if it was new.
     fn add(&self, py: Python<'_>, quad: &Bound<'_, PyAny>) -> PyResult<bool> {
-        Ok(self.count(py, Req::Insert(vec![quad_from_py(quad)?]))? > 0)
+        let q = quad_from_py(quad)?;
+        self.run_op(py, move |tx| tx.insert_linked(q.as_ref()))
     }
 
     /// Remove a quad; true if it was present.
     fn remove(&self, py: Python<'_>, quad: &Bound<'_, PyAny>) -> PyResult<bool> {
-        Ok(self.count(py, Req::Remove(vec![quad_from_py(quad)?]))? > 0)
+        let q = quad_from_py(quad)?;
+        self.run_op(py, move |tx| tx.remove(q.as_ref()))
     }
 
     /// Add quads (triples go to the default graph); returns how many were new.
@@ -325,7 +319,11 @@ impl PyTransaction {
             .try_iter()?
             .map(|q| quad_from_py(&q?))
             .collect::<PyResult<Vec<_>>>()?;
-        self.count(py, Req::Insert(quads))
+        self.run_op(py, move |tx| {
+            quads
+                .iter()
+                .try_fold(0u64, |n, q| Ok(n + tx.insert_linked(q.as_ref())? as u64))
+        })
     }
 
     /// `Dataset._apply` in this transaction. A failure leaves the transaction to be
@@ -335,10 +333,15 @@ impl PyTransaction {
         py: Python<'_>,
         ops: &Bound<'_, PyAny>,
     ) -> PyResult<(u64, u64, BTreeMap<String, String>)> {
-        match self.call(py, Req::Apply(ops_from_py(ops)?), None)? {
-            Resp::Applied(i, d, labels) => Ok((i, d, labels)),
-            _ => Err(new_err(py, "SparklesError", "unexpected answer")),
-        }
+        let ops = ops_from_py(ops)?;
+        let aborted = self.aborted.clone();
+        self.run_op(py, move |tx| {
+            let r = apply_ops(tx, &ops);
+            if let Err(e) = &r {
+                *aborted.lock().unwrap() = Some(e.to_string());
+            }
+            r
+        })
     }
 
     /// The quads matching a pattern, with this transaction's changes.
@@ -351,16 +354,18 @@ impl PyTransaction {
         object: Option<&Bound<'py, PyAny>>,
         graph_name: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let req = Req::Find(
-            opt(graph_name, graph_from_py)?,
-            opt(subject, subject_from_py)?,
-            opt(predicate, named_node_from_py)?,
-            opt(object, term_from_py)?,
-        );
-        let quads = match self.call(py, req, None)? {
-            Resp::Quads(q) => q,
-            _ => Vec::new(),
-        };
+        let g = opt(graph_name, graph_from_py)?;
+        let s = opt(subject, subject_from_py)?;
+        let p = opt(predicate, named_node_from_py)?;
+        let o = opt(object, term_from_py)?;
+        let quads = self.run_op(py, move |tx| {
+            tx.find(
+                g.as_ref().map(GraphName::as_ref),
+                s.as_ref(),
+                p.as_ref(),
+                o.as_ref(),
+            )
+        })?;
         let items = quads
             .into_iter()
             .map(|q| crate::terms::quad_to_py(py, q))
@@ -378,28 +383,32 @@ impl PyTransaction {
         object: Option<&Bound<'_, PyAny>>,
         graph_name: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<crate::results::PyQuadIterator> {
-        let req = Req::Find(
-            opt(graph_name, graph_from_py)?,
-            opt(subject, subject_from_py)?,
-            opt(predicate, named_node_from_py)?,
-            opt(object, term_from_py)?,
-        );
-        let quads = match self.call(py, req, None)? {
-            Resp::Quads(q) => q,
-            _ => Vec::new(),
-        };
+        let g = opt(graph_name, graph_from_py)?;
+        let s = opt(subject, subject_from_py)?;
+        let p = opt(predicate, named_node_from_py)?;
+        let o = opt(object, term_from_py)?;
+        let quads = self.run_op(py, move |tx| {
+            tx.find(
+                g.as_ref().map(GraphName::as_ref),
+                s.as_ref(),
+                p.as_ref(),
+                o.as_ref(),
+            )
+        })?;
         Ok(crate::results::PyQuadIterator::from_vec(quads))
     }
 
     fn __contains__(&self, py: Python<'_>, quad: &Bound<'_, PyAny>) -> PyResult<bool> {
         let q = quad_from_py(quad)?;
-        let req = Req::Find(
-            Some(q.graph_name),
-            Some(q.subject),
-            Some(q.predicate),
-            Some(q.object),
-        );
-        Ok(matches!(self.call(py, req, None)?, Resp::Quads(q) if !q.is_empty()))
+        let quads = self.run_op(py, move |tx| {
+            tx.find(
+                Some(q.graph_name.as_ref()),
+                Some(&q.subject),
+                Some(&q.predicate),
+                Some(&q.object),
+            )
+        })?;
+        Ok(!quads.is_empty())
     }
 
     /// Run an algorithm on the transaction's private snapshot.
@@ -427,16 +436,14 @@ impl PyTransaction {
         let (mut opts, _) = query_options(&args)?;
         crate::dataset::apply_base(&mut opts, &self.defaults, &args)?;
         let flag = opts.cancel.clone().unwrap_or_default();
-        let request = Req::AlgorithmStats(
-            Box::new(req),
-            Box::new(opts),
-            include_inferred,
-            args.overrides()?,
-        );
-        match self.call(py, request, Some(&flag))? {
-            Resp::AlgorithmStats(text) => crate::algorithms::stats_to_py(py, text),
-            _ => Err(new_err(py, "SparklesError", "unexpected answer")),
-        }
+        let inference = args.overrides()?;
+        let text = self.call_interruptible(py, &flag, move |ds| {
+            Box::new(move |tx| {
+                inference.apply_write(&ds, include_inferred, &mut opts)?;
+                ds.algorithms().stats_of(tx.snapshot(), &req, &opts)
+            })
+        })?;
+        crate::algorithms::stats_to_py(py, text)
     }
 
     /// Run a SPARQL query that sees this transaction's changes: `QuerySolutions` for
@@ -515,22 +522,30 @@ impl PyTransaction {
         };
         let (opts, _) = query_options(&args)?;
         let flag = opts.cancel.clone().unwrap_or_default();
-        match self.call(
-            py,
-            Req::Update(update.to_string(), Box::new(opts)),
-            Some(&flag),
-        )? {
-            Resp::Update(s) => Ok(PyUpdateStats::from(*s)),
-            _ => Err(new_err(py, "SparklesError", "unexpected answer")),
-        }
+        let u = update.to_string();
+        let aborted = self.aborted.clone();
+        let stats = self.call_interruptible(py, &flag, move |_ds| {
+            Box::new(move |tx| {
+                let r = tx.update_with(&u, &opts);
+                // a syntax error changes nothing; any other failure may have stopped
+                // between operations
+                if let Err(e) = &r
+                    && !matches!(e, sparkles::Error::SparqlSyntax(_))
+                {
+                    *aborted.lock().unwrap() = Some(e.to_string());
+                }
+                r
+            })
+        })?;
+        Ok(PyUpdateStats::from(stats))
     }
 
     fn commit(&self, py: Python<'_>) -> PyResult<()> {
-        self.end(py, Req::Commit)
+        self.end(py, true)
     }
 
     fn rollback(&self, py: Python<'_>) -> PyResult<()> {
-        self.end(py, Req::Rollback)
+        self.end(py, false)
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -616,94 +631,4 @@ fn for_each_label(q: &Quad, f: &mut impl FnMut(&str)) {
     if let GraphName::BlankNode(b) = &q.graph_name {
         f(b.as_str());
     }
-}
-
-/// The worker: one write transaction, driven by the requests.
-fn run(
-    ds: sparkles::Dataset,
-    req: Receiver<Req>,
-    resp: Sender<Resp>,
-    options: sparkles::guard::WriteOptions,
-    owner: std::thread::ThreadId,
-) {
-    let mut rolled_back = false;
-    let r = ds.transaction_receipt_with(options, |tx| {
-        let _registration = ds.store().register_transaction_caller(owner);
-        let _ = resp.send(Resp::Done);
-        // set by a failure that may have left part of its changes behind
-        let mut aborted: Option<String> = None;
-        loop {
-            let Ok(r) = recv_spin(&req, WORKER_SPIN) else {
-                // the Python object is gone
-                rolled_back = true;
-                return Err(sparkles::Error::Cancelled);
-            };
-            if let Some(why) = &aborted
-                && !matches!(r, Req::Rollback)
-            {
-                if matches!(r, Req::Commit) {
-                    // the caller sees the error; nothing is committed
-                    return Err(sparkles::Error::invalid(format!(
-                        "the transaction was aborted by an earlier failure and has been rolled back: {why}"
-                    )));
-                }
-                let _ = resp.send(Resp::Err(sparkles::Error::invalid(format!(
-                    "the transaction was aborted by an earlier failure: roll it back ({why})"
-                ))));
-                continue;
-            }
-            let answer = match r {
-                Req::Insert(quads) => quads
-                    .iter()
-                    .try_fold(0u64, |n, q| Ok(n + tx.insert_linked(q.as_ref())? as u64))
-                    .map(Resp::Count),
-                Req::Remove(quads) => quads
-                    .iter()
-                    .try_fold(0u64, |n, q| Ok(n + tx.remove(q.as_ref())? as u64))
-                    .map(Resp::Count),
-                Req::Apply(ops) => {
-                    let r = apply_ops(tx, &ops);
-                    if let Err(e) = &r {
-                        aborted = Some(e.to_string());
-                    }
-                    r.map(|(i, d, l)| Resp::Applied(i, d, l))
-                }
-                Req::Find(g, s, p, o) => tx
-                    .find(
-                        g.as_ref().map(GraphName::as_ref),
-                        s.as_ref(),
-                        p.as_ref(),
-                        o.as_ref(),
-                    )
-                    .map(Resp::Quads),
-                Req::Query(q, mut opts, include, inference) => inference.apply_write(&ds, include, &mut opts)
-                    .and_then(|_| tx.query_with(&q, &opts)).map(|r| Resp::Query(Box::new(r))),
-                Req::AlgorithmStats(request, mut opts, include, inference) => inference.apply_write(&ds, include, &mut opts)
-                    .and_then(|_| ds.algorithms().stats_of(tx.snapshot(), &request, &opts)).map(Resp::AlgorithmStats),
-                Req::Update(u, opts) => {
-                    let r = tx.update_with(&u, &opts);
-                    // a syntax error changes nothing; any other failure may have
-                    // stopped between operations
-                    if let Err(e) = &r
-                        && !matches!(e, sparkles::Error::SparqlSyntax(_))
-                    {
-                        aborted = Some(e.to_string());
-                    }
-                    r.map(|s| Resp::Update(Box::new(s)))
-                }
-                Req::Commit => return Ok(()),
-                Req::Rollback => {
-                    rolled_back = true;
-                    return Err(sparkles::Error::Cancelled);
-                }
-            };
-            let _ = resp.send(answer.unwrap_or_else(Resp::Err));
-        }
-    });
-    let last = match r {
-        Ok(_) => Resp::Done,
-        Err(_) if rolled_back => Resp::Done,
-        Err(e) => Resp::Err(e),
-    };
-    let _ = resp.send(last);
 }

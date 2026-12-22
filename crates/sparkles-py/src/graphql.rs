@@ -115,13 +115,14 @@ impl PyGraphQl {
         include_inferred: bool,
         cancel: Option<&Bound<'py, PyAny>>,
         progress: Option<&Bound<'py, PyAny>>,
-        timeout: f64,
+        timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.ds(py)?;
         #[cfg(feature = "graphql")]
         {
             let graph =
                 sparkles::schema::GraphSelection::parse(graph).map_err(|e| invalid(py, e))?;
+            let timeout = timeout.unwrap_or(600.0);
             let r = interrupt::controlled(py, cancel, progress, Some(timeout), move |ctl| {
                 let req = sparkles::handles::graphql::DraftRequest {
                     source,

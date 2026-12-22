@@ -12,13 +12,9 @@ mod catalog;
 mod credit;
 mod environment;
 mod input;
-#[path = "../../sparkles-py/src/live_wire.rs"]
-mod live_wire;
 mod prepared;
 mod progress;
 mod rdf;
-#[path = "../../sparkles-py/src/services.rs"]
-mod services;
 mod streams;
 mod terms;
 mod utilities;
@@ -35,6 +31,7 @@ use sparkles::guard::WriteOptions;
 use sparkles::reasoning::policy as inference;
 use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
 use sparkles::{Dataset, Error as EngineError};
+use sparkles_binding_support::{live_wire, services};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

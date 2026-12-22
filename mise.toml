@@ -97,6 +97,8 @@ binding-deps = [
   "crates/sparkles/*.toml",
   "crates/sparkles/src/**",
   "crates/sparkles/resources/**",
+  "crates/sparkles-binding-support/*.toml",
+  "crates/sparkles-binding-support/src/**",
   "crates/sparkles-alloc/*.toml",
   "crates/sparkles-alloc/src/**",
   "crates/sparkles-graph/*.toml",
@@ -767,7 +769,7 @@ dir = "jvm"
 run = "mbx sparkles-task -- ../scripts/jvm-gradle.sh :sparkles-jena:assemble"
 
 [tasks."jvm:test"]
-sources = ["@group:binding-deps", "@group:ffi", "@group:jvm", "scripts/jvm-native.sh", "scripts/jvm-gradle.sh", "scripts/with-lock.py", "crates/sparkles-py/src/inference.rs"]
+sources = ["@group:binding-deps", "@group:ffi", "@group:jvm", "scripts/jvm-native.sh", "scripts/jvm-gradle.sh", "scripts/with-lock.py"]
 outputs = []
 description = "Jena's contract tests and the binding's own tests on the host's native library, once with the hand-written JNI calls and once without; extra args go to Gradle"
 dir = "jvm"
@@ -783,7 +785,7 @@ dir = "jvm"
 run = "mbx sparkles-task -- ../scripts/jvm-gradle.sh :sample-java:build :sample-java:run"
 
 [tasks."jvm:lint"]
-sources = ["@group:binding-deps", "@group:ffi", "crates/sparkles-py/src/inference.rs"]
+sources = ["@group:binding-deps", "@group:ffi"]
 outputs = []
 description = "Clippy (warnings are errors) on the JVM bindings' native library, with its default features and with none"
 run = [
@@ -792,7 +794,7 @@ run = [
 ]
 
 [tasks."jvm:rust-test"]
-sources = ["@group:binding-deps", "@group:ffi", "crates/sparkles-py/src/inference.rs"]
+sources = ["@group:binding-deps", "@group:ffi"]
 outputs = []
 description = "The native library's Rust tests (the batch encoding and the objects the Kotlin library uses)"
 run = "mbx sparkles-task -- mbx test --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target"
@@ -850,7 +852,7 @@ mbx sparkles-task -- bash -ec 'mbx build --locked --manifest-path ../Cargo.toml 
 '''
 
 [tasks."node:lint"]
-sources = ["@group:binding-deps", "@group:node-addon", "crates/sparkles-py/src/inference.rs"]
+sources = ["@group:binding-deps", "@group:node-addon"]
 outputs = []
 description = "Clippy on the Node addon with default features and with none"
 run = [

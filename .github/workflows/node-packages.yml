@@ -16,6 +16,7 @@ on:
       - "scripts/server-artifact-images.json"
       - "scripts/server_preflight.py"
       - 'crates/sparkles/**'
+      - 'crates/sparkles-binding-support/**'
       - 'crates/sparkles-graph/**'
       - 'crates/sparkles-alloc/**'
       - 'crates/sparkles-budget/**'

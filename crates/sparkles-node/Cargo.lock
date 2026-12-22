@@ -3600,6 +3600,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkles-binding-support"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "oxrdf",
+ "serde",
+ "serde_json",
+ "sparkles",
+ "tempfile",
+]
+
+[[package]]
 name = "sparkles-budget"
 version = "0.1.0"
 
@@ -3936,6 +3948,7 @@ dependencies = [
  "serde_json",
  "sparkles",
  "sparkles-alloc",
+ "sparkles-binding-support",
  "sparkles-fmt",
  "sparkles-mcp",
  "sparkles-reasoner",
