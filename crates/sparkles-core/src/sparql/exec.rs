@@ -2685,10 +2685,11 @@ pub(super) fn block_passes(spec: &ScanSpec, b: &Block, s: usize, e: usize) -> bo
                 .all(|&g| spec.graph.accepts(g));
         }
     };
-    // Check uniform graph columns a cache line at a time, retaining the
-    // early exit on mixed blocks. The scan may start or end inside a block.
-    let (lines, tail) = b.cols[spec.graph_col][s..e].as_chunks::<8>();
-    lines.iter().all(|line| *line == [graph; 8]) && tail.iter().all(|&g| g == graph)
+    // Reduce differences in small chunks so uniform columns vectorize
+    // without a library comparison per line. A mixed block still exits early.
+    b.cols[spec.graph_col][s..e]
+        .chunks(64)
+        .all(|chunk| chunk.iter().fold(0, |diff, &g| diff | (g ^ graph)) == 0)
 }
 
 /// Counts per key from the index statistics (exact for the snapshot), in key order like
@@ -24320,6 +24321,38 @@ mod reach_seen_tests {
             "allocated {largest} bytes"
         );
         assert_eq!(ctx.live_bytes(), base);
+    }
+
+    #[test]
+    fn uniform_graph_checks_cover_partial_chunks_and_both_edges() {
+        for (graph, id) in [
+            (GraphFilter::Default, Id::DEFAULT_GRAPH.0),
+            (GraphFilter::One(73), 73),
+        ] {
+            let mut spec = ScanSpec {
+                perm: Perm::Pos,
+                prefix: vec![],
+                cols: vec![(0, 0)],
+                eqs: vec![],
+                graph,
+                graph_col: 3,
+                dedup: false,
+                src: None,
+            };
+            for offset in 0..133 {
+                let mut graphs = vec![id; 133];
+                graphs[offset] ^= 1;
+                let block = Block::from_cols([vec![], vec![], vec![], graphs], 133);
+                assert_eq!(
+                    block_passes(&spec, &block, 1, 132),
+                    offset == 0 || offset == 132
+                );
+                assert!(block_passes(&spec, &block, offset, offset));
+            }
+            spec.eqs.push((0, 1));
+            let block = Block::from_cols([vec![], vec![], vec![], vec![id; 64]], 64);
+            assert!(!block_passes(&spec, &block, 0, 64));
+        }
     }
 
     #[test]
