@@ -6674,7 +6674,7 @@ fn classify_inner(
                     [&owned, &other],
                     &individuals,
                     seed_for(&base, true),
-                    limits,
+                    &s,
                 )?;
                 effort.runs += 2;
                 // Both peaks may overlap. Retain only the certificates.
@@ -6684,9 +6684,6 @@ fn classify_inner(
                 s.grow(peak)?;
                 let mut kept = 0;
                 for result in pair {
-                    if !s.spend(result.work)? {
-                        return Ok(None);
-                    }
                     if let Some(up) = result.upper {
                         kept += up.bytes;
                         s.push(&mut uppers, up)?;

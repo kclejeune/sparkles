@@ -748,3 +748,42 @@ fn tagged_rows_promote_losslessly_even_with_spare_capacity() {
     assert_eq!(g.position(&wide), Some(input.len() as u32));
     assert!(budget.used() >= g.heap_bytes());
 }
+
+#[test]
+fn r2_discarded_wide_base_hit_keeps_packed_rows() {
+    use sparkles_core::id::Id;
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:s> <urn:p> \"-5\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n".to_vec(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let base = Arc::new(Base::new(store.snapshot(), &[Id::DEFAULT_GRAPH]).unwrap());
+    let mut wide = [0; 3];
+    base.for_each(None, None, None, |t| {
+        wide = t;
+        true
+    })
+    .unwrap();
+    assert!(!crate::tier::rows::fits(&wide));
+    let budget = Budget::unlimited();
+    let mut g = Graph::with_base_in(base, &budget).unwrap();
+    let input: Vec<_> = (0..32768u64).map(|i| [i, 27, i + 1]).collect();
+    g.append_unique_unindexed(&input, Held::new(&budget))
+        .unwrap();
+    g.index_pending().unwrap();
+    assert_eq!(g.tier.row_width(), 12);
+    for candidates in [vec![wide], vec![wide, [123, 27, 9]]] {
+        let added = candidates.len() - 1;
+        assert_eq!(
+            g.merge(vec![candidates], Held::new(&budget)).unwrap(),
+            added
+        );
+        assert_eq!(g.tier.row_width(), 12);
+        assert_eq!(g.derived_len(), input.len() + added);
+    }
+}

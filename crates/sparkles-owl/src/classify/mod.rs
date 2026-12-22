@@ -11535,7 +11535,6 @@ impl Saturation {
             self.skip_dl = false;
             dl_over = Some(used);
             r = r.map(|(consistent, taxonomy, mut stats)| {
-                stats.horn_deferred |= predicted;
                 stats.dl_over_budget = true;
                 stats.dl_attempt_over = attempt_over;
                 stats.peak_memory = stats.peak_memory.max(used);
@@ -11662,6 +11661,7 @@ impl Saturation {
             let (over, attempt) = (old.dl_over_budget, old.dl_attempt_over);
             let old_peak = old.peak_memory;
             let old_horn_deferred = old.horn_deferred;
+            let restore_deferred = self.uses_deferred_states();
             let fallback_time = old.index + old.saturation + old.marking + old.taxonomy;
             // The bounds take at most half of the time the deadline leaves, so that the
             // modules' pass of the fallback's answer keeps the rest when they stop. They
@@ -11766,11 +11766,11 @@ impl Saturation {
                     if shed {
                         self.kept = None;
                         self.reset_empty();
-                        if old_horn_deferred || dl_over.is_some() {
+                        if restore_deferred || dl_over.is_some() {
                             // The deferred retry skips Tier D, even if the preceding
                             // eager Horn run came from a fallback without rooted rules.
                             self.skip_dl = true;
-                            self.horn_defer = old_horn_deferred;
+                            self.horn_defer = restore_deferred;
                             r = self.run(
                                 axioms,
                                 None,
@@ -12421,6 +12421,14 @@ impl Saturation {
         self.patch_changed = None;
         self.patch_back = None;
         self.dl_synthetic_root = false;
+    }
+
+    /// A successful first pass can have deferred tables without a budget retry.
+    fn uses_deferred_states(&self) -> bool {
+        self.index
+            .as_ref()
+            .and_then(|ix| ix.horn.as_ref())
+            .is_some_and(|h| h.defer.is_some())
     }
 
     /// Drops the state of a run that stopped part way, since the next run starts again.
@@ -16251,56 +16259,11 @@ impl Saturation {
             if let Some(e) = stopped.into_inner() {
                 return Err(e);
             }
-            if horn_defer {
-                // the tables' scratch is admitted beside the index before it is made
-                let scratch = horn::defer_scratch(n, &ix.roles);
-                let stopped = std::cell::RefCell::new(None);
-                let defer_cap = if horn && !disj {
-                    match (limits.max_memory, limits.horn_memory) {
-                        (Some(m), Some(h)) => Some(m.min(h)),
-                        (Some(m), None) => Some(m),
-                        (None, Some(h)) => Some(h),
-                        (None, None) => None,
-                    }
-                } else {
-                    limits.max_memory
-                };
-                let admitted_scratch = defer_cap.is_none_or(|m| {
-                    self.index_bytes(&ix)
-                        .saturating_add(held_bytes)
-                        .saturating_add(scratch)
-                        <= m
-                });
-                if admitted_scratch {
-                    horn::defer_states(&mut ix, &|| {
-                        let r = poll(limits);
-                        let stop = r.is_err();
-                        if let Err(e) = r {
-                            *stopped.borrow_mut() = Some(e);
-                        }
-                        stop
-                    });
-                }
-                if let Some(e) = stopped.into_inner() {
-                    return Err(e);
-                }
-                // a run that starts again to defer states and finds none would repeat
-                // the run that passed the budget
-                if self.horn_defer && ix.horn.as_ref().is_some_and(|h| h.defer.is_none()) {
-                    self.defer_found_none = true;
-                    return Err(Error::Memory {
-                        limit: defer_cap.unwrap_or(usize::MAX),
-                        used: 0,
-                    });
-                }
-            }
         }
         debug_assert!(ix.horn.as_ref().is_none_or(|h| h.base as usize == n));
         // Measure the rebuilt index and normalized axioms once with cooperative polling.
-        // Neither `self.interner`, `self.disjoint`, `ix`, nor `ax` changes from here
-        // through saturation, so rebase pre-admission, invalidation, and saturation
-        // reuse these exact sizes without unpolled rescans.
-        let (rebuilt_ix_bytes, rebuilt_ax_bytes) = {
+        // The only remaining index growth is the optional deferred-state table.
+        let (mut rebuilt_ix_bytes, rebuilt_ax_bytes) = {
             #[cfg(test)]
             if reuse {
                 admission_test::hit(admission_test::Point::RebaseAccountStart);
@@ -16326,9 +16289,7 @@ impl Saturation {
             }
             (ix_bytes, ax_bytes)
         };
-        // A growing context table can hold the old and new allocations
-        // simultaneously. Admit the entire replacement before resizing.
-        let tables = rebuilt_ix_bytes
+        let mut tables = rebuilt_ix_bytes
             .saturating_add(rebuilt_ax_bytes)
             .saturating_add(held_bytes)
             .saturating_add(old_ix_bytes)
@@ -16337,6 +16298,70 @@ impl Saturation {
             .saturating_add(excluded_copy_bytes(&self.excluded))
             .saturating_add(self.chain_ranged_bytes())
             .saturating_add(self.last_roots.capacity() * size_of::<Ex>());
+        let with_contexts = |sat: &Self, tables: usize| {
+            tables
+                .saturating_add(sat.context_bytes())
+                .saturating_add(premises_bytes)
+                .saturating_add(sat.dynamic.as_ref().map_or(0, |d| d.retained_bytes()))
+                .saturating_add(
+                    sat.dl_run
+                        .as_ref()
+                        .map_or(0, |d| d.retained_metadata_bytes()),
+                )
+        };
+        if horn_defer && ix.horn.is_some() {
+            // the tables' scratch is admitted beside the index before it is made
+            let scratch = horn::defer_scratch(n, &ix.roles);
+            let stopped = std::cell::RefCell::new(None);
+            let defer_cap = if horn && !disj {
+                match (limits.max_memory, limits.horn_memory) {
+                    (Some(m), Some(h)) => Some(m.min(h)),
+                    (Some(m), None) => Some(m),
+                    (None, Some(h)) => Some(h),
+                    (None, None) => None,
+                }
+            } else {
+                limits.max_memory
+            };
+            let live = with_contexts(self, tables.saturating_add(retained_worlds));
+            let mut budget = diff_el::DiffBudget::new(limits, live, normalized_peak);
+            // Apply the Horn cap before debiting the shared grant. The
+            // normalization peak is credit already paid on this pass.
+            let admitted_scratch = live
+                .checked_add(scratch)
+                .is_some_and(|needed| defer_cap.is_none_or(|cap| needed <= cap))
+                && budget.check_peak(scratch).is_ok();
+            normalized_peak = budget.peak();
+            self.accepted_peak = self.accepted_peak.max(normalized_peak);
+            if admitted_scratch {
+                horn::defer_states(&mut ix, &|| {
+                    let r = poll(limits);
+                    let stop = r.is_err();
+                    if let Err(e) = r {
+                        *stopped.borrow_mut() = Some(e);
+                    }
+                    stop
+                });
+            }
+            if let Some(e) = stopped.into_inner() {
+                return Err(e);
+            }
+            if let Some(d) = ix.horn.as_ref().and_then(|h| h.defer.as_ref()) {
+                let bytes = d.bytes();
+                rebuilt_ix_bytes = rebuilt_ix_bytes.saturating_add(bytes);
+                tables = tables.saturating_add(bytes);
+            } else if self.horn_defer {
+                // No certificate or no grant. Preserve accepted credit
+                // for a possible eager retry, excluding a refused request.
+                self.defer_found_none = true;
+                return Err(Error::Memory {
+                    limit: defer_cap.unwrap_or(usize::MAX),
+                    used: normalized_peak.max(outside_peak),
+                });
+            }
+        }
+        // A growing context table can hold the old and new allocations
+        // simultaneously. Admit the entire replacement before resizing.
         let growth_tables = tables.saturating_add(retained_worlds);
         #[cfg(test)]
         admission_test::hit(admission_test::Point::GrowthTables {
@@ -16344,15 +16369,7 @@ impl Saturation {
             live: growth_tables,
         });
         if n > self.ctx.capacity() {
-            let live = growth_tables
-                .saturating_add(self.context_bytes())
-                .saturating_add(premises_bytes)
-                .saturating_add(self.dynamic.as_ref().map_or(0, |d| d.retained_bytes()))
-                .saturating_add(
-                    self.dl_run
-                        .as_ref()
-                        .map_or(0, |d| d.retained_metadata_bytes()),
-                );
+            let live = with_contexts(self, growth_tables);
             let mut budget = diff_el::DiffBudget::new(limits, live, normalized_peak);
             // Preserve amortized growth for a sequence of small edits.
             let capacity = n

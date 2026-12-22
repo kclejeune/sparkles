@@ -337,8 +337,14 @@ fn role_hash(r: &RoleName) -> u64 {
         RoleName::Object(p) => object_hash(p.as_str()),
         RoleName::Data(p) => fx.hash_one((1u8, p.as_str())),
         RoleName::Fresh(n) => fx.hash_one((2u8, *n)),
-        RoleName::Inverse(p) => fx.hash_one((3u8, p.as_str())),
+        RoleName::Inverse(p) => inverse_hash(p.as_str()),
     }
+}
+
+#[inline]
+fn inverse_hash(iri: &str) -> u64 {
+    use std::hash::BuildHasher;
+    rustc_hash::FxBuildHasher.hash_one((3u8, iri))
 }
 
 #[inline]
@@ -1545,6 +1551,15 @@ impl Interner {
         self.role_ids
             .insert_unique(h, id, |&i| role_hash(&roles[i as usize]));
         id
+    }
+
+    pub(super) fn inverse_role_id(&self, p: &ObjectProperty) -> Option<Role> {
+        self.role_ids
+            .find(
+                inverse_hash(p.as_str()),
+                |&id| matches!(&self.roles[id as usize], RoleName::Inverse(q) if q == p),
+            )
+            .copied()
     }
 
     pub(super) fn object_role_id(&self, p: &ObjectProperty) -> Option<Role> {

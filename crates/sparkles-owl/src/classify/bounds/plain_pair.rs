@@ -18,7 +18,6 @@ pub(super) fn eligible(l: &Limits) -> bool {
 
 pub(super) struct ResultRow {
     pub(super) upper: Option<Upper>,
-    pub(super) work: usize,
     pub(super) peak: usize,
 }
 
@@ -27,15 +26,16 @@ pub(super) fn run(
     variants: [&[K]; 2],
     individuals: &[&NamedIndividual],
     seed: Option<std::sync::Arc<index::horn_base::Base>>,
-    limits: &Limits,
+    parent: &Scratch<'_>,
 ) -> Result<Vec<ResultRow>, Error> {
+    let limits = parent.limits;
     debug_assert!(eligible(limits));
     let limits = Limits {
         threads: threads_of(limits) / 2,
         ..limits.clone()
     };
-    let results = par_map(&variants, 2, 1, |_, group| {
-        let added = group[0];
+    let run_one = |added: &[K], s: &Scratch<'_>| -> Result<ResultRow, Error> {
+        let meter = s.meter;
         let admitted = std::sync::Arc::new(AtomicUsize::new(0));
         let session = Session {
             limits: &limits,
@@ -43,12 +43,6 @@ pub(super) fn run(
             held: 0,
             peak: Cell::new(0),
             defer: Cell::new(false),
-        };
-        let meter = Meter::new(None);
-        let s = Scratch {
-            meter: &meter,
-            limits: &limits,
-            work: Cell::new(0),
         };
         let mut refs = Vec::with_capacity(base.len() + added.len());
         refs.extend_from_slice(base);
@@ -72,11 +66,11 @@ pub(super) fn run(
                 .saturating_sub(stats.taxonomy_memory)
                 .saturating_add(size_of::<Saturation>());
             s.grow(state.saturating_add(tax.estimated_bytes()))?;
-            let types = types(&sat, &tax, individuals, false, &s)?;
+            let types = types(&sat, &tax, individuals, false, s)?;
             drop(sat);
             meter.free(state);
             if let Some(types) = types
-                && let Some(rows) = closure(&tax, false, &s)?
+                && let Some(rows) = closure(&tax, false, s)?
             {
                 Some(Upper {
                     tax,
@@ -95,10 +89,30 @@ pub(super) fn run(
         };
         Ok(ResultRow {
             upper,
-            work: s.work.get(),
             peak: session.peak.get().max(meter.peak()).max(beside),
         })
+    };
+    // Reserve disjoint portions of the caller's remaining scans. Join
+    // and debit both portions even when one certificate is declined.
+    let remaining = ROW_WORK.saturating_sub(parent.work.get());
+    let scans = AtomicUsize::new(0);
+    let results = par_map(&variants, 2, 1, |i, group| {
+        let share = remaining / 2 + usize::from(i < remaining % 2);
+        let start = ROW_WORK - share;
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(start),
+        };
+        let result = run_one(group[0], &s);
+        scans.fetch_add(
+            s.work.get().saturating_sub(start).min(share),
+            Ordering::Relaxed,
+        );
+        result
     });
+    parent.work.set(parent.work.get() + scans.into_inner());
     results.into_iter().collect()
 }
 
@@ -106,6 +120,28 @@ pub(super) fn run(
 mod tests {
     use super::super::tests::{class, ontology};
     use super::*;
+
+    #[test]
+    fn r2_both_picks_spend_only_the_remaining_rows() {
+        let limits = Limits {
+            threads: 2,
+            ..Limits::default()
+        };
+        let axioms = ontology("Declaration(Class(:X)) SubClassOf(:B :D) SubClassOf(:C :D)");
+        let base: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let extra = |name: &str| K::SubClassOf(C::Class(class("X")), C::Class(class(name)));
+        let meter = Meter::new(None);
+        for remaining in [0, 1, 3] {
+            let parent = Scratch {
+                meter: &meter,
+                limits: &limits,
+                work: Cell::new(ROW_WORK - remaining),
+            };
+            let picks = run(&base, [&[extra("B")], &[extra("C")]], &[], None, &parent).unwrap();
+            assert!(picks.iter().all(|p| p.upper.is_none()));
+            assert_eq!(parent.work.get(), ROW_WORK);
+        }
+    }
 
     #[test]
     fn independent_picks_do_not_share_proofs_or_clashes() {
@@ -116,7 +152,13 @@ mod tests {
         let axioms = ontology("Declaration(Class(:X)) SubClassOf(:B :D) DisjointClasses(:C :D)");
         let base: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
         let extra = |name: &str| K::SubClassOf(C::Class(class("X")), C::Class(class(name)));
-        let picks = run(&base, [&[extra("B")], &[extra("C")]], &[], None, &limits).unwrap();
+        let meter = Meter::new(None);
+        let parent = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let picks = run(&base, [&[extra("B")], &[extra("C")]], &[], None, &parent).unwrap();
         for (i, pick) in picks.iter().enumerate() {
             let u = pick.upper.as_ref().unwrap();
             assert!(pick.peak >= u.bytes);

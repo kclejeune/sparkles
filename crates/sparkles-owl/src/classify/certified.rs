@@ -134,9 +134,12 @@ impl Session<'_> {
             }
             _ => None,
         };
-        // whether the run whose answer the component keeps deferred the states
-        let mut deferred = first || predicted;
+        // The public flag records a budget retry, independent of which
+        // schedule the successful attempt used.
+        let mut retried_deferred = false;
+        let mut discarded_peak = 0;
         if let Some(defer) = again {
+            discarded_peak = sat.accepted_peak;
             sat.reset_empty();
             sat.horn_defer = defer;
             let next = sat.run(
@@ -157,7 +160,7 @@ impl Session<'_> {
                     if defer && next.is_ok() {
                         self.defer.set(true);
                     }
-                    deferred = defer;
+                    retried_deferred = defer;
                     r = next;
                 }
             }
@@ -171,8 +174,9 @@ impl Session<'_> {
                     && !sat.rooted_declined
                     && (!horn || stats.dl_work == 0) =>
             {
+                stats.peak_memory = stats.peak_memory.max(discarded_peak);
                 self.peak.set(self.peak.get().max(stats.peak_memory));
-                stats.horn_deferred |= deferred;
+                stats.horn_deferred |= retried_deferred;
                 Ok(Some((consistent, t, stats)))
             }
             Ok(_) | Err(Error::Incomplete(_)) => Ok(None),

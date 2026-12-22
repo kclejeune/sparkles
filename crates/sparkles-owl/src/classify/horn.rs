@@ -797,6 +797,10 @@ pub(super) fn high_fanout(
     it: &Interner,
     mut poll: impl FnMut() -> Result<(), super::Error>,
 ) -> Result<bool, super::Error> {
+    #[cfg(test)]
+    if matches!(defer_mode(), DeferStates::Predict(_)) {
+        return Ok(true);
+    }
     const ROLES: usize = 4096;
     const PRODUCTS: u64 = 5_000_000;
     if ax.autos.is_empty() || it.roles.len() > ROLES || it.nodes.len() < 4096 {
@@ -840,6 +844,35 @@ pub(super) fn high_fanout(
 }
 
 #[test]
+fn r2_predictor_and_mirrors_borrow_long_iris() {
+    let mut it = Interner::new();
+    let p = ObjectProperty::new(format!("urn:{}", "z".repeat(1 << 18)));
+    let r = it.object_role(&p);
+    let inv = it.role(RoleName::Inverse(p));
+    let mut ax = HornAx::default();
+    for _ in 0..4096 {
+        let f = it.fresh_class();
+        it.node(Node::Exist(r, f));
+    }
+    ax.autos.insert(
+        r,
+        Nfa {
+            states: 2,
+            ..Default::default()
+        },
+    );
+    let (result, sample) = super::numeric::tests::measure(|| {
+        (
+            inverse(&it, &it.roles[r as usize]),
+            inverse(&it, &it.roles[inv as usize]),
+            high_fanout(&ax, &it, || Ok(())).unwrap(),
+        )
+    });
+    assert_eq!(result, (Some(inv), Some(r), true));
+    assert_eq!(sample.alloc_events, 0);
+}
+
+#[test]
 fn fanout_hint_requires_an_automaton_and_polls_the_scan() {
     let mut it = Interner::new();
     let r = it.object_role(&ObjectProperty::new("urn:r"));
@@ -868,6 +901,11 @@ fn fanout_hint_requires_an_automaton_and_polls_the_scan() {
 /// which are no longer than the told subsumers and the conjunctions that the index holds
 /// already.
 pub fn defer_scratch(nodes: usize, roles: &super::index::Roles) -> usize {
+    // Exercise a grant larger than earlier normalization credit on a small fixture.
+    #[cfg(test)]
+    if let DeferStates::Predict(scratch) = defer_mode() {
+        return scratch;
+    }
     let role_count = roles.sup.len();
     let sup_edges: usize = roles.sup.iter().map(Vec::len).sum();
     let comp_edges: usize = roles.comp.edge_count();
@@ -1911,6 +1949,8 @@ pub enum DeferStates {
     /// the run that starts again after the Horn rules passed their memory budget, the
     /// default
     Retry,
+    #[cfg(test)]
+    Predict(usize),
     /// every run of the Horn rules, for the tests that compare the answers
     #[cfg(test)]
     Always,
@@ -1961,6 +2001,10 @@ pub fn defer_always() -> bool {
 /// Whether a run whose Horn rules passed their memory budget starts again with the
 /// states of the automata deferred.
 pub fn defer_retries() -> bool {
+    #[cfg(test)]
+    if matches!(defer_mode(), DeferStates::Predict(_)) {
+        return true;
+    }
     defer_mode() == DeferStates::Retry
 }
 
@@ -4289,8 +4333,8 @@ impl RoleBox {
 /// Look up the mirror without interning a new role.
 pub(super) fn inverse(it: &Interner, name: &RoleName) -> Option<Role> {
     match name {
-        RoleName::Object(p) => it.role_id(&RoleName::Inverse(p.clone())),
-        RoleName::Inverse(p) => it.role_id(&RoleName::Object(p.clone())),
+        RoleName::Object(p) => it.inverse_role_id(p),
+        RoleName::Inverse(p) => it.object_role_id(p),
         _ => None,
     }
 }

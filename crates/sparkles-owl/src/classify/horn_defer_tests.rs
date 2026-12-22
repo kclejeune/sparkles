@@ -1151,3 +1151,128 @@ fn skewed_successors_require_one_witness_and_keep_each_owners_conjunction() {
         out.stats.conclusions, out.stats.peak_memory
     );
 }
+
+fn predicted_component(refuse: bool) -> (super::Stats, bool, usize, usize) {
+    use std::cell::Cell;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    const SCRATCH: usize = 8 << 20;
+    let axioms = doc(&family(4, 3, 3));
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let requested = Arc::new(AtomicUsize::new(0));
+    let observed = requested.clone();
+    let limits = Limits {
+        threads: 1,
+        charge: Some(Arc::new(move |n| {
+            observed.fetch_max(n, Ordering::Relaxed);
+            !refuse || n < SCRATCH / 2
+        })),
+        ..Limits::default()
+    };
+    let admitted = Arc::new(AtomicUsize::new(0));
+    let session = super::certified::Session {
+        limits: &limits,
+        admitted: &admitted,
+        held: 4096,
+        peak: Cell::new(0),
+        defer: Cell::new(false),
+    };
+    let mut sat = super::Saturation::new();
+    let (_, tax, stats) = with_defer_states(DeferStates::Predict(SCRATCH), || {
+        session.exact(&mut sat, &rows, None, 2048, true)
+    })
+    .unwrap()
+    .unwrap();
+    let deferred = sat.uses_deferred_states();
+    assert!(!session.defer.get());
+    assert_eq!(
+        tax,
+        run(&axioms, &Limits::default(), DeferStates::Never)
+            .0
+            .taxonomy
+    );
+    (
+        stats,
+        deferred,
+        requested.load(Ordering::Relaxed),
+        session.peak.get(),
+    )
+}
+
+#[test]
+fn r2_speculation_admits_overlap_and_retries_eagerly_on_pool_refusal() {
+    for refuse in [true, false] {
+        let (stats, deferred, requested, peak) = predicted_component(refuse);
+        assert!(
+            requested > 4 << 20,
+            "no shared request for scratch, largest was {requested}"
+        );
+        assert_eq!(deferred, !refuse);
+        assert_eq!(peak > (8 << 20) + 4096 + 2048, !refuse);
+        assert_eq!(stats.peak_memory > (8 << 20) + 4096 + 2048, !refuse);
+    }
+}
+
+#[test]
+fn r2_successful_prediction_is_not_a_budget_retry() {
+    let (stats, deferred, _, _) = predicted_component(false);
+    assert!(deferred);
+    assert!(!stats.horn_deferred);
+    assert!(!stats.horn_over_budget);
+}
+
+#[test]
+fn r2_absent_certificate_retains_the_accepted_scratch_peak() {
+    let axioms = doc("InverseObjectProperties(:r :s)
+        SubClassOf(:A ObjectSomeValuesFrom(:r :B))
+        SubClassOf(:B ObjectAllValuesFrom(:s :C))");
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut sat = super::Saturation::new();
+    sat.skip_dl = true;
+    sat.predict_defer = true;
+    let result = with_defer_states(DeferStates::Predict(8 << 20), || {
+        sat.run(
+            &rows,
+            None,
+            0,
+            &limits,
+            &Default::default(),
+            &mut 0,
+            true,
+            super::AttemptProvenance::Ineligible,
+        )
+    });
+    assert!(sat.defer_found_none);
+    assert!(
+        matches!(result, Err(super::Error::Memory {used, ..}) if used > 8 << 20 && used == sat.accepted_peak)
+    );
+}
+
+#[test]
+fn r2_tier_d_fallback_can_predict_without_a_horn_overrun() {
+    // Keep this attempt unrooted. With a nominal, a rooted overrun
+    // can select eager Horn directly on the unrooted restart.
+    let axioms = doc(&format!(
+        "{} SubClassOf(:P ObjectUnionOf(:Q :R))
+        SubClassOf(:Q :S) SubClassOf(:R :S)",
+        family(4, 3, 3)
+    ));
+    let limits = Limits {
+        threads: 1,
+        rooted: false,
+        counting: false,
+        dl_attempt_work: Some(1),
+        ..Limits::default()
+    };
+    let (out, _, states) = run(&axioms, &limits, DeferStates::Predict(8 << 20));
+    assert!(out.stats.dl_attempt_over);
+    assert!(states > 0);
+    assert!(!out.stats.horn_deferred);
+    assert!(!out.stats.horn_over_budget);
+}

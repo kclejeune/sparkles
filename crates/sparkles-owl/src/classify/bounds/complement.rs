@@ -1159,7 +1159,6 @@ fn classify_inner<'m>(
         if let Some((def_unsat, e_above_def, pre_held)) = try_fast_existential_preorder(
             &pos_live.sat,
             &pos_tax,
-            &pos_stats,
             &det,
             &exist_specs_vec,
             s,
@@ -3444,13 +3443,13 @@ fn classify_inner<'m>(
 fn try_fast_existential_preorder<'m>(
     pos_sat: &Saturation,
     pos_tax: &Taxonomy,
-    pos_stats: &Stats,
     det: &Detected<'_, '_>,
     specs: &[(&ObjectPropertyExpression, &Class)],
     s: &Scratch<'m>,
     limits: &Limits,
 ) -> Result<Option<PreorderData<'m>>, Error> {
-    if pos_stats.horn_deferred {
+    // A predicted first pass can defer states without a budget retry.
+    if pos_sat.uses_deferred_states() {
         return Ok(None);
     }
     let Some(ix) = pos_sat.index.as_ref() else {

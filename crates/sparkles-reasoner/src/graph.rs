@@ -1872,7 +1872,7 @@ impl Graph {
         };
         let row_plan = self
             .tier
-            .plan_rows(next, || outs.iter().flatten().all(rows::fits));
+            .plan_rows(next, || kept.iter().flatten().all(|&h| rows::fits(&get(h))));
         if let Some(plan) = row_plan {
             grow += plan.bytes();
         }
