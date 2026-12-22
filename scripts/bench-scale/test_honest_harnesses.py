@@ -305,6 +305,38 @@ class R2ReviewFixTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("exactly 1", err)
 
+        with_null = json.dumps([
+            {"node": {"type": "uri", "value": node}, "shape": {"type": "uri", "value": shape}, "status": "nonconformant"},
+            None,
+        ])
+        ok, err = scale_shacl_shex._verify_shex_targeted_verdict(
+            with_null, expected_node=node, expected_shape=shape
+        )
+        self.assertFalse(ok)
+        self.assertIn("exactly 1", err)
+
+        literal_node = json.dumps([{
+            "node": {"type": "literal", "value": node},
+            "shape": {"type": "uri", "value": shape},
+            "status": "nonconformant",
+        }])
+        ok, err = scale_shacl_shex._verify_shex_targeted_verdict(
+            literal_node, expected_node=node, expected_shape=shape
+        )
+        self.assertFalse(ok)
+        self.assertIn("node mismatch", err)
+
+        bad_status = json.dumps([{
+            "node": {"type": "uri", "value": node},
+            "shape": {"type": "uri", "value": shape},
+            "status": "conformant",
+        }])
+        ok, err = scale_shacl_shex._verify_shex_targeted_verdict(
+            bad_status, expected_node=node, expected_shape=shape
+        )
+        self.assertFalse(ok)
+        self.assertIn("status mismatch", err)
+
 
 if __name__ == "__main__":
     unittest.main()

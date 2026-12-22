@@ -187,18 +187,25 @@ def _parse_shacl_conforms(text: str) -> bool | None:
     return None
 
 
-def _extract_shex_results(text: str) -> list[dict[str, Any]] | None:
+def _extract_raw_shex_results(text: str) -> list[Any] | None:
     try:
         obj = json.loads(text)
     except Exception:  # noqa: BLE001
         return None
     if isinstance(obj, list):
-        return [r for r in obj if isinstance(r, dict)]
+        return obj
     if isinstance(obj, dict):
-        results = obj.get("results") or obj.get("associations")
+        results = obj.get("results") if "results" in obj else obj.get("associations")
         if isinstance(results, list):
-            return [r for r in results if isinstance(r, dict)]
+            return results
     return None
+
+
+def _extract_shex_results(text: str) -> list[dict[str, Any]] | None:
+    raw = _extract_raw_shex_results(text)
+    if raw is None:
+        return None
+    return [r for r in raw if isinstance(r, dict)]
 
 
 def _parse_shex_nonconformant(text: str) -> int | None:
@@ -209,8 +216,11 @@ def _parse_shex_nonconformant(text: str) -> int | None:
 
 
 def _extract_iri_value(field: Any) -> str:
-    if isinstance(field, dict) and isinstance(field.get("value"), str):
-        return field["value"].strip().strip("<>")
+    if isinstance(field, dict):
+        if field.get("type") != "uri":
+            return ""
+        val = field.get("value")
+        return val.strip().strip("<>") if isinstance(val, str) else ""
     if isinstance(field, str):
         return field.strip().strip("<>")
     return ""
@@ -223,13 +233,15 @@ def _verify_shex_targeted_verdict(
     expected_shape: str,
     expected_status: str = "nonconformant",
 ) -> tuple[bool, str]:
-    """Require exactly one ShEx result matching the exact node, shape, and status."""
-    results = _extract_shex_results(text)
-    if results is None:
+    """Require exactly one raw ShEx result matching exact URI node, URI shape, and status."""
+    raw_results = _extract_raw_shex_results(text)
+    if raw_results is None:
         return False, "unparseable ShEx JSON report"
-    if len(results) != 1:
-        return False, f"expected exactly 1 ShEx result, got {len(results)}"
-    entry = results[0]
+    if len(raw_results) != 1:
+        return False, f"expected exactly 1 ShEx result, got {len(raw_results)}"
+    entry = raw_results[0]
+    if not isinstance(entry, dict):
+        return False, f"expected ShEx result object, got {type(entry).__name__}"
     node = _extract_iri_value(entry.get("node"))
     shape = _extract_iri_value(entry.get("shape"))
     status = str(entry.get("status", "")).strip().lower()
