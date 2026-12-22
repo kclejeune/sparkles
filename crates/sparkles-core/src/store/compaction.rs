@@ -4377,9 +4377,6 @@ mod streaming_full {
             prev_key_admitted: u64,
             vw_prev_admitted: u64,
             vw_buf_admitted: u64,
-            sparse_vec_cap: usize,
-            sparse_vec_cap_bytes: u64,
-            sparse_vec_pending_release: u64,
             sparse_entries: u64,
             sparse_keys_bytes: u64,
             fsst_ents_in_batch: usize,
@@ -4401,9 +4398,6 @@ mod streaming_full {
             prev_key_admitted: 0,
             vw_prev_admitted: 0,
             vw_buf_admitted: 0,
-            sparse_vec_cap: 0,
-            sparse_vec_cap_bytes: 0,
-            sparse_vec_pending_release: 0,
             sparse_entries: 0,
             sparse_keys_bytes: 0,
             fsst_ents_in_batch: 0,
@@ -4479,30 +4473,8 @@ mod streaming_full {
                         })?;
                 }
             }
-            // Account for physical `Vec` capacity + owned key bytes in `VocabWriter::sparse`.
-            // Old capacity is held in `sparse_vec_pending_release` until after the actual push
-            // completes (`vw.push` for Front-coded; `flush_fsst` for FSST).
+            // Group heads stream to disk. Keep counts for the reopened index.
             if st.pushed.is_multiple_of(VOCAB_SPARSE_STRIDE) {
-                let len = st.sparse_entries as usize;
-                let elem = std::mem::size_of::<(u64, Vec<u8>)>();
-                if len == st.sparse_vec_cap {
-                    let next_cap =
-                        sparkles_budget::sizes::vec_grown(st.sparse_vec_cap, len, 1, elem);
-                    let next_bytes = (next_cap as u64).saturating_mul(elem as u64);
-                    vocab_writer_guard.try_admit(next_bytes).map_err(|f| {
-                        f.into_merge_abort("memory budget exceeded by vocabulary sparse index")
-                    })?;
-                    st.sparse_vec_pending_release = st
-                        .sparse_vec_pending_release
-                        .saturating_add(st.sparse_vec_cap_bytes);
-                    st.sparse_vec_cap = next_cap;
-                    st.sparse_vec_cap_bytes = next_bytes;
-                }
-                vocab_writer_guard
-                    .try_admit(key.len() as u64)
-                    .map_err(|f| {
-                        f.into_merge_abort("memory budget exceeded by vocabulary sparse index")
-                    })?;
                 st.sparse_entries += 1;
                 st.sparse_keys_bytes = st.sparse_keys_bytes.saturating_add(key.len() as u64);
             }
@@ -4586,7 +4558,7 @@ mod streaming_full {
             st.pushed += 1;
             let flushes_before = vw.fsst_flushes();
             let new_id = vw.push(key).map_err(MergeAbort::Error)?;
-            let did_mid_flush = vw.fsst_flushes() > flushes_before;
+            let _did_mid_flush = vw.fsst_flushes() > flushes_before;
             // Settle scratch guard against the writer's actual post-push capacities.
             let vw_prev_held = st.vw_prev_admitted.saturating_add(vw_prev_pre_admit);
             let actual_vw_prev = vw.prev_capacity() as u64;
@@ -4602,18 +4574,12 @@ mod streaming_full {
                 }
                 st.vw_buf_admitted = actual_vw_buf.min(vw_buf_held);
             }
-            // Release superseded `sparse` backing capacity only after the push or actual
-            // `VocabWriter::flush_fsst()` that reallocated it has returned.
-            if (!st.is_fsst || did_mid_flush) && st.sparse_vec_pending_release > 0 {
-                vocab_writer_guard.release_some(st.sparse_vec_pending_release);
-                st.sparse_vec_pending_release = 0;
-            }
             #[cfg(any(test, feature = "failpoints"))]
             if st.is_fsst {
                 if let Some(hook) = &fsst_key_hook {
                     hook(store);
                 }
-                if did_mid_flush && let Some(hook) = &fsst_mid_flush_hook {
+                if _did_mid_flush && let Some(hook) = &fsst_mid_flush_hook {
                     hook(store);
                 }
             }
@@ -4818,18 +4784,12 @@ mod streaming_full {
         drop(live_base);
         drop(bitset_guard);
 
-        // Account for the serialized copy of `vocab.idx` built in `VocabWriter::finish`,
-        // keeping `vocab_scratch_guard` alive until `vw.finish()` drops `VocabWriter::prev`/`buf`.
         let max_vocab_key_bytes = push_state.max_vocab_key_bytes;
         let sparse_entries = push_state.sparse_entries;
         let sparse_keys_bytes = push_state.sparse_keys_bytes;
         let sparse_wire_bytes = (crate::vocab::IDX_HEADER as u64)
             .saturating_add(sparse_entries.saturating_mul(12))
             .saturating_add(sparse_keys_bytes);
-        if let Err(abort) = vocab_writer_guard.try_admit(sparse_wire_bytes) {
-            return abort
-                .into_outcome("memory budget exceeded serializing vocabulary sparse index");
-        }
         let terms = vw.finish()?;
         drop(vocab_scratch_guard);
         drop(vocab_writer_guard);
@@ -4872,7 +4832,7 @@ mod streaming_full {
             .unwrap_or(sparse_wire_bytes);
         let decoded_sparse_peak = round_pow2(sparse_keys_bytes)
             .saturating_mul(2)
-            .saturating_add(sparse_entries.saturating_mul(12))
+            .saturating_add(sparse_entries.saturating_mul(16))
             .saturating_add(sparse_entries.div_ceil(64).saturating_mul(8))
             .saturating_add(64 << 10)
             .saturating_add(vocab_num_meta_bytes)

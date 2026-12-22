@@ -205,15 +205,38 @@ impl Candidate<'_> {
                 let stop = (start + width).min(end);
                 let terms = stop - start;
                 let mut writer = b.vocab_writer(p.codec, start, stop, key)?;
+                let first_new = labels.partition_point(|p| p.rank < start);
+                let past_new = labels.partition_point(|p| p.rank < stop);
+                let mut next = first_new;
+                let mut rank = start;
                 let mut grid_count = 0u64;
-                for rank in start..stop {
+                let mut push = |rank: u64, value: &[u8]| -> Result<()> {
                     if rank.is_multiple_of(4096) {
                         (b.interrupt)()?;
                     }
-                    writer.push(&key(rank)?)?;
+                    writer.push(value)?;
                     grid_count += u64::from(on_grid(payload(rank)));
+                    Ok(())
+                };
+                let new_keys = &extension.ok_or_else(|| bad("missing extension"))?.keys;
+                v.for_each_range(start - first_new as u64..stop - past_new as u64, |value| {
+                    while next < past_new && labels[next].rank == rank {
+                        push(rank, &new_keys[next])?;
+                        next += 1;
+                        rank += 1;
+                    }
+                    push(rank, value)?;
+                    rank += 1;
+                    Ok(())
+                })?;
+                while next < past_new && labels[next].rank == rank {
+                    push(rank, &new_keys[next])?;
+                    next += 1;
+                    rank += 1;
                 }
-                writer.finish()?;
+                if rank != stop || writer.finish()? != terms {
+                    return Err(bad("partition row count"));
+                }
                 let owner = self.origin(out.len())?;
                 let stem = owner.stem("v");
                 let src = b.scratch.join("vocab");
