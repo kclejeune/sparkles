@@ -414,6 +414,64 @@ def test_gate_merge_respects_combined_cancellation_and_deadline() -> None:
     asyncio.run(run())
 
 
+def test_gate_set_respects_combined_cancellation() -> None:
+    async def run() -> None:
+        async with aio.Dataset() as ds:
+            native = await ds._ensure_open()
+            holder_ready = threading.Event()
+            release_holder = threading.Event()
+
+            def hold_writer() -> None:
+                with native.transaction() as tx:
+                    holder_ready.set()
+                    release_holder.wait(5)
+                    tx.rollback()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                holder = pool.submit(hold_writer)
+                assert holder_ready.wait(5)
+                owned = CancelToken()
+                caller = CancelToken()
+                combined = owned._with_cancel(caller)
+                setting = pool.submit(
+                    lambda: native.gate.set("main", [], cancel=combined)
+                )
+                time.sleep(0.05)
+                caller.cancel()
+                with pytest.raises(CancelledError):
+                    setting.result(timeout=5)
+                release_holder.set()
+                holder.result(timeout=5)
+            assert not owned.cancelled
+        await assert_no_owned_threads()
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif("ontology" not in FEATURES, reason="requires ontology feature")
+def test_ontology_partial_classify_respects_combined_caller_cancellation() -> None:
+    async def run() -> None:
+        async with aio.Dataset() as ds:
+            await ds.ontology.edit(
+                add=[
+                    "Declaration(Class(<http://ex.org/A>))",
+                    "Declaration(Class(<http://ex.org/B>))",
+                    "SubClassOf(<http://ex.org/B> <http://ex.org/A>)",
+                ]
+            )
+            owned = CancelToken()
+            caller = CancelToken()
+            caller.cancel()
+            combined = owned._with_cancel(caller)
+            native = await ds._ensure_open()
+            with pytest.raises(CancelledError):
+                native.ontology.classify(partial=True, cancel=combined)
+            assert not owned.cancelled
+        await assert_no_owned_threads()
+
+    asyncio.run(run())
+
+
 def test_views_wait_built_honors_remaining_timeout_and_cancellation() -> None:
     async def run() -> None:
         async with aio.Dataset() as ds:

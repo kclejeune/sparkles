@@ -77,32 +77,9 @@ impl PyViews {
         let name = name.to_string();
         let extra = crate::interrupt::additional(cancel)?;
         let v = crate::interrupt::controlled(py, cancel, None, Some(timeout), move |ctl| {
-            // Wait in short slices so cancellation stops waiting promptly without
-            // restarting the overall deadline.
-            let slice = Duration::from_millis(25);
-            loop {
-                ctl.check()?;
-                if let Some(extra) = &extra {
-                    extra.check()?;
-                }
-                let left = match ctl.deadline {
-                    Some(d) => d.saturating_duration_since(Instant::now()),
-                    None => slice,
-                };
-                match ds.views().wait_built(&name, left.min(slice)) {
-                    Ok(info) => return Ok(info),
-                    Err(sparkles::Error::Timeout) => {
-                        ctl.check()?;
-                        if let Some(extra) = &extra {
-                            extra.check()?;
-                        }
-                        if ctl.deadline.is_some_and(|d| Instant::now() >= d) {
-                            return Err(sparkles::Error::Timeout);
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            wait_built_loop(&ctl, extra.as_ref(), Duration::from_millis(25), |wait| {
+                ds.views().wait_built(&name, wait)
+            })
         })?;
         admin::to_py(py, &v)
     }
@@ -301,8 +278,125 @@ impl PyLiveQuery {
     }
 }
 
+/// Wait in short slices so cancellation stops waiting promptly without restarting the
+/// overall deadline or returning prematurely while the view is still `Building`.
+fn wait_built_loop(
+    ctl: &sparkles::task::Control,
+    extra: Option<&sparkles::task::Cancellation>,
+    slice: Duration,
+    mut wait_slice: impl FnMut(Duration) -> sparkles::Result<sparkles::incr::ViewInfo>,
+) -> sparkles::Result<sparkles::incr::ViewInfo> {
+    loop {
+        ctl.check()?;
+        if let Some(extra) = extra {
+            extra.check()?;
+        }
+        let left = match ctl.deadline {
+            Some(d) => d.saturating_duration_since(Instant::now()),
+            None => slice,
+        };
+        match wait_slice(left.min(slice)) {
+            Ok(info) => {
+                if !matches!(info.state, sparkles::incr::ViewState::Building)
+                    || ctl.deadline.is_some_and(|d| Instant::now() >= d)
+                {
+                    return Ok(info);
+                }
+                ctl.check()?;
+                if let Some(extra) = extra {
+                    extra.check()?;
+                }
+            }
+            Err(sparkles::Error::Timeout) => {
+                ctl.check()?;
+                if let Some(extra) = extra {
+                    extra.check()?;
+                }
+                if ctl.deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(sparkles::Error::Timeout);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyViews>()?;
     m.add_class::<PyLiveQuery>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkles::incr::{ViewInfo, ViewState};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn info(state: ViewState) -> ViewInfo {
+        ViewInfo {
+            name: "v".into(),
+            definition: ViewDef::table("SELECT * WHERE { ?s ?p ?o }"),
+            state,
+            commit: None,
+            columns: vec![],
+            rows: 0,
+            state_bytes: 0,
+            passes: 0,
+            skipped: 0,
+            pass_ms: 0.0,
+            recompute_ms: 0.0,
+            evaluation: None,
+            evaluation_reason: None,
+            plan: None,
+        }
+    }
+
+    #[test]
+    fn wait_built_loop_continues_while_building_until_current_or_deadline() {
+        let ctl = sparkles::task::Control {
+            deadline: Some(Instant::now() + Duration::from_secs(2)),
+            ..sparkles::task::Control::default()
+        };
+        let mut calls = 0;
+        let out = wait_built_loop(&ctl, None, Duration::from_millis(5), |_| {
+            calls += 1;
+            if calls < 3 {
+                Ok(info(ViewState::Building))
+            } else {
+                Ok(info(ViewState::Current))
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert!(matches!(out.state, ViewState::Current));
+
+        // Returns Ok(Building) once the overall deadline expires.
+        let expired_ctl = sparkles::task::Control {
+            deadline: Some(Instant::now() + Duration::from_millis(15)),
+            ..sparkles::task::Control::default()
+        };
+        let mut expired_calls = 0;
+        let out = wait_built_loop(&expired_ctl, None, Duration::from_millis(5), |wait| {
+            expired_calls += 1;
+            std::thread::sleep(wait);
+            Ok(info(ViewState::Building))
+        })
+        .unwrap();
+        assert!(expired_calls >= 2);
+        assert!(matches!(out.state, ViewState::Building));
+
+        // Stops with Cancelled when an additional caller flag fires mid-wait.
+        let caller = Arc::new(AtomicBool::new(false));
+        let extra = sparkles::task::Cancellation::from_flags([caller.clone()]);
+        let mut cancel_calls = 0;
+        let err = wait_built_loop(&ctl, Some(&extra), Duration::from_millis(5), |_| {
+            cancel_calls += 1;
+            caller.store(true, Ordering::Relaxed);
+            Ok(info(ViewState::Building))
+        })
+        .unwrap_err();
+        assert_eq!(cancel_calls, 1);
+        assert!(matches!(err, sparkles::Error::Cancelled));
+    }
 }

@@ -260,7 +260,7 @@ impl PyOntologies {
         // caller's token stops it, so both go to the classifier alone and not to the
         // checks around the call, which still stop it on a signal such as Ctrl-C.
         let partial = op == "classify" && args.get("partial") == Some(&J::Bool(true));
-        let (timeout, own, cancel, token) = if partial {
+        let (timeout, own, cancel, token, extra) = if partial {
             let own = timeout
                 .map(|s| {
                     Duration::try_from_secs_f64(s)
@@ -274,14 +274,15 @@ impl PyOntologies {
                         })
                 })
                 .transpose()?;
-            (None, own, None, Some(interrupt::flag(cancel)?))
+            (
+                None,
+                own,
+                None,
+                Some(interrupt::flag(cancel)?),
+                interrupt::additional(cancel)?,
+            )
         } else {
-            (timeout, None, cancel, None)
-        };
-        let extra = if partial {
-            None
-        } else {
-            interrupt::additional(cancel)?
+            (timeout, None, cancel, None, interrupt::additional(cancel)?)
         };
         let args = J::Object(args);
         let run = move |ctl: sparkles::task::Control| {
@@ -290,7 +291,10 @@ impl PyOntologies {
                 ..ctl
             };
             let cancellation = match (token, extra) {
-                (Some(t), _) => Some(sparkles::task::Cancellation::from_flags([t])),
+                (Some(t), Some(e)) => {
+                    Some(sparkles::task::Cancellation::from_flags([t]).combine(&e))
+                }
+                (Some(t), None) => Some(sparkles::task::Cancellation::from_flags([t])),
                 (None, Some(e)) => Some(e),
                 (None, None) => None,
             };
