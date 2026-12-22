@@ -334,7 +334,10 @@ impl DeltaFile {
         let v = self.vocab.read();
         let from = (self.base + self.written) as usize;
         let to = (upto.min(v.len())).max(self.base + self.written) as usize;
-        v.keys.get(from..to).map_or_else(Vec::new, <[_]>::to_vec)
+        let offset = v.prefix_len();
+        v.keys
+            .get(from - offset..to - offset)
+            .map_or_else(Vec::new, <[_]>::to_vec)
     }
 
     /// Whether a written chunk is not durable yet, or an entry before `upto` is not
@@ -571,10 +574,21 @@ impl DeltaVocab {
     pub(crate) fn fork_memory(&self, len: u64) -> DeltaVocab {
         let mut copy = AppendVocab::default();
         self.with(|v| {
-            for n in 0..len {
-                if let Some(k) = v.get(n) {
-                    copy.push_dup(k);
-                }
+            if let Some(mut prefix) = v.prefix.clone() {
+                prefix.truncate(len as usize);
+                copy.key_bytes = prefix.payload();
+                copy.prefix = Some(prefix);
+                // Both flags are conservative upper bounds after truncation.
+                copy.max_key_len = v.max_key_len;
+                copy.has_triples = v.has_triples;
+            }
+            let offset = copy.prefix_len();
+            for k in v.keys.iter().take((len as usize).saturating_sub(offset)) {
+                let id = copy.len();
+                copy.key_bytes += k.len();
+                copy.note_key(k);
+                copy.keys.push(k.clone());
+                copy.map.entry(k.clone()).or_insert(id);
             }
         });
         DeltaVocab {
@@ -673,12 +687,23 @@ impl DeltaVocab {
         let base = v.len();
         let buf = read_file(path)?;
         let parsed = parse_delta(&buf).map_err(|e| corrupt_in(path, e))?;
-        for key in &parsed.keys {
-            if base == 0 {
-                v.insert(key);
-            } else {
-                // ids are positions: a key seen upstream still takes its position here
-                v.push_dup(key);
+        // Only an ordinary writable generation has an immutable recovered
+        // prefix. Linked layers need positional duplicates. Cold readers use
+        // the incrementally admitted path above.
+        if base == 0 && parsed.keys.len() >= 512 {
+            let prefix = super::prefix::Prefix::open(&parsed.keys);
+            for key in &parsed.keys {
+                v.note_key(key);
+            }
+            v.key_bytes = prefix.payload();
+            v.prefix = Some(prefix);
+        } else {
+            for key in &parsed.keys {
+                if base == 0 {
+                    v.insert(key);
+                } else {
+                    v.push_dup(key);
+                }
             }
         }
         let written = parsed.keys.len() as u64;
@@ -912,7 +937,15 @@ impl DeltaVocab {
     /// Pin the immutable key and release the dictionary lock before calling
     /// code that may reserve memory or re-enter the writer.
     pub fn with_unlocked_key<R>(&self, id: u64, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
-        let key = self.inner.read().keys.get(id as usize)?.clone();
+        let guard = self.inner.read();
+        let i = usize::try_from(id).ok()?;
+        if i < guard.prefix_len() {
+            let prefix = guard.prefix.clone()?;
+            drop(guard);
+            return Some(read(prefix.get(i)?));
+        }
+        let key = guard.keys.get(i - guard.prefix_len())?.clone();
+        drop(guard);
         Some(read(&key))
     }
 
@@ -938,12 +971,14 @@ impl DeltaVocab {
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<u64> {
         let v = self.inner.read();
-        let keys = v
-            .keys
-            .get(from as usize..)
-            .ok_or_else(|| Error::invalid("delta vocabulary reservation past the last term"))?;
+        if from > v.len() {
+            return Err(Error::invalid(
+                "delta vocabulary reservation past the last term",
+            ));
+        }
         let mut bytes = 0u64;
-        for (i, key) in keys.iter().enumerate() {
+        for (i, id) in (from..v.len()).enumerate() {
+            let key = v.get(id).expect("dictionary position");
             if i != 0 && i.is_multiple_of(4096) {
                 check()?;
             }
@@ -961,11 +996,20 @@ impl DeltaVocab {
             return 0;
         }
         let v = self.inner.read();
-        let Some(keys) = v.keys.get(from as usize..).filter(|keys| !keys.is_empty()) else {
+        if from >= v.len() {
             return 0;
-        };
-        chunk_ranges(keys).count() as u64 * CHUNK_HEADER as u64
-            + u64::from(file_is_empty) * HEADER as u64
+        }
+        let mut chunks = 0u64;
+        let mut size = 0;
+        for id in from..v.len() {
+            let bytes = 4 + v.get(id).expect("dictionary position").len();
+            if size == 0 || size + bytes > MAX_CHUNK {
+                chunks += 1;
+                size = 0;
+            }
+            size += bytes;
+        }
+        chunks * CHUNK_HEADER as u64 + u64::from(file_is_empty) * HEADER as u64
     }
 
     /// Where the vocabulary ends now, for a later [`rollback`](Self::rollback).
@@ -1270,6 +1314,35 @@ pub(crate) fn delta_key_copies() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_prefix_is_shared_bounded_and_survives_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delta.vocab");
+        let v = DeltaVocab::open(&path).unwrap();
+        for i in 0..1024 {
+            v.insert(format!("<urn:{i}").as_bytes()).unwrap();
+        }
+        v.sync().unwrap();
+        drop(v);
+        let v = DeltaVocab::open(&path).unwrap();
+        let fork = v.fork_memory(512);
+        assert_eq!(fork.len(), 512);
+        assert_eq!(fork.find(b"<urn:600"), None);
+        assert_eq!(fork.insert(b"<urn:600").unwrap(), 512);
+        assert_eq!(v.find(b"<urn:600"), Some(600));
+        let mark = v.mark();
+        v.with_unlocked_key(1, |_| v.insert(b"<a").unwrap())
+            .unwrap();
+        v.sync().unwrap();
+        v.rollback(&mark).unwrap();
+        assert_eq!(v.insert(b"<b").unwrap(), 1024);
+        v.sync().unwrap();
+        drop(v);
+        let v = DeltaVocab::open(&path).unwrap();
+        assert_eq!(v.find(b"<a"), None);
+        assert_eq!(v.find(b"<b"), Some(1024));
+    }
 
     #[test]
     fn unlocked_delta_key_allows_reentrant_writes() {

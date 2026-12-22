@@ -13,6 +13,7 @@ mod cold;
 pub mod delta;
 pub mod fsst;
 pub mod numeric;
+mod prefix;
 mod sync;
 pub(crate) use delta::DeltaFile;
 pub use delta::parse_delta;
@@ -336,6 +337,27 @@ impl Sparse {
             let mut previous = None;
             for group in 0..n {
                 admit!(control.check(0));
+                // Offset pages are dense. Queue a bounded window before
+                // checking its increasing, usually sparse, data fences.
+                if let Some(v) = vocab
+                    && group.is_multiple_of(64)
+                    && n >= 64
+                    && crate::index::io_hints()
+                    && !C::ACCOUNTS
+                {
+                    let first = group * IDX_BLOCKS * 8;
+                    let end = first
+                        .saturating_add(64 * IDX_BLOCKS * 8)
+                        .min(v.offsets.as_slice().len());
+                    v.offsets.will_need(IoFile::VocabOff, first, end);
+                    for future in group..(group + 64).min(n) {
+                        let off = v.block_offset_at::<false>(future * IDX_BLOCKS);
+                        let to = off.saturating_add(64).min(v.data.as_slice().len());
+                        if off < to {
+                            v.data.will_need(IoFile::VocabData, off, to);
+                        }
+                    }
+                }
                 let off = u64_at(pos)?;
                 let len = u32_at(pos + 8)? as usize;
                 let start = pos.checked_add(12)?;
@@ -3709,6 +3731,7 @@ fn write_numeric_column(dir: &Path, v: &Vocab) -> Result<u64> {
 /// local vocabularies.
 #[derive(Clone, Default)]
 pub struct AppendVocab {
+    prefix: Option<prefix::Prefix>,
     keys: Vec<Arc<[u8]>>,
     map: FxHashMap<Arc<[u8]>, u64>,
     /// Cold readers use a fixed-fingerprint index rather than hashing payloads
@@ -3804,8 +3827,27 @@ fn compare_prepared_prefix<E>(
 }
 
 impl AppendVocab {
+    fn prefix_len(&self) -> usize {
+        self.prefix.as_ref().map_or(0, prefix::Prefix::len)
+    }
+
+    pub(crate) fn fork_bytes(&self, len: u64) -> u64 {
+        (self.bytes() as u64).saturating_add(
+            len.saturating_sub(self.prefix_len() as u64)
+                .saturating_mul(384),
+        )
+    }
+
+    fn suffix_payload(&self) -> usize {
+        self.key_bytes - self.prefix.as_ref().map_or(0, prefix::Prefix::payload)
+    }
+
+    fn prefix_bytes(&self) -> u64 {
+        self.prefix.as_ref().map_or(0, prefix::Prefix::retained)
+    }
+
     pub fn len(&self) -> u64 {
-        self.keys.len() as u64
+        (self.prefix_len() + self.keys.len()) as u64
     }
 
     pub(crate) fn max_key_len(&self) -> u64 {
@@ -3827,9 +3869,8 @@ impl AppendVocab {
     /// Bytes allocated by cloning a dictionary that has grown only by appending.
     /// Key bodies are shared by the cloned Arcs.
     pub(crate) fn append_only_clone_bytes(&self) -> u64 {
-        let vector = self
-            .len()
-            .saturating_mul(std::mem::size_of::<Arc<[u8]>>() as u64);
+        let vector =
+            (self.keys.len() as u64).saturating_mul(std::mem::size_of::<Arc<[u8]>>() as u64);
         let capacity = self.map.capacity() as u64;
         let index = if let Some(cold) = &self.cold {
             cold.bytes()
@@ -3851,10 +3892,14 @@ impl AppendVocab {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.len() == 0
     }
     pub fn get(&self, id: u64) -> Option<&[u8]> {
-        self.keys.get(id as usize).map(|k| &**k)
+        let id = usize::try_from(id).ok()?;
+        if id < self.prefix_len() {
+            return self.prefix.as_ref()?.get(id);
+        }
+        self.keys.get(id - self.prefix_len()).map(AsRef::as_ref)
     }
 
     /// Conservative physical heap storage currently held by this live dictionary:
@@ -3870,11 +3915,12 @@ impl AppendVocab {
             append_vocab_hashtable_buckets(self.map.capacity()),
         )
         .unwrap_or(u64::MAX);
-        let entries_bytes = (self.key_bytes as u64)
+        let entries_bytes = (self.suffix_payload() as u64)
             .saturating_add((self.keys.len() as u64).saturating_mul(APPEND_VOCAB_ARC_OVERHEAD));
         keys_bytes
             .saturating_add(map_bytes)
             .saturating_add(entries_bytes)
+            .saturating_add(self.prefix_bytes())
     }
 
     /// Peak physical heap storage during `insert(key)` for a new key of `key_len` bytes,
@@ -3917,7 +3963,7 @@ impl AppendVocab {
         let new_entry = u64::try_from(key_len)
             .ok()?
             .checked_add(APPEND_VOCAB_ARC_OVERHEAD)?;
-        let existing_entries = u64::try_from(self.key_bytes).ok()?.checked_add(
+        let existing_entries = u64::try_from(self.suffix_payload()).ok()?.checked_add(
             u64::try_from(self.keys.len())
                 .ok()?
                 .checked_mul(APPEND_VOCAB_ARC_OVERHEAD)?,
@@ -3925,9 +3971,13 @@ impl AppendVocab {
         keys_peak
             .checked_add(map_peak)?
             .checked_add(existing_entries)?
-            .checked_add(new_entry)
+            .checked_add(new_entry)?
+            .checked_add(self.prefix_bytes())
     }
     pub fn find(&self, key: &[u8]) -> Option<u64> {
+        if let Some(id) = self.prefix.as_ref().and_then(|p| p.find(key)) {
+            return Some(id);
+        }
         if let Some(index) = &self.cold {
             return index.find(&self.keys, key);
         }
@@ -3958,17 +4008,12 @@ impl AppendVocab {
             checkpoint("completed delta vocabulary search")?;
             return Ok(found);
         }
-        for (id, candidate) in self
-            .keys
-            .iter()
-            .take(limit.min(self.len()) as usize)
-            .enumerate()
-        {
+        for (id, candidate) in self.iter().take(limit.min(self.len()) as usize) {
             checkpoint("searching delta vocabulary")?;
             if candidate.len() == key.len()
                 && compare_prepared_bytes(candidate, key, &mut checkpoint)?.is_eq()
             {
-                return Ok(Some(id as u64));
+                return Ok(Some(id));
             }
         }
         checkpoint("completed delta vocabulary search")?;
@@ -3992,11 +4037,11 @@ impl AppendVocab {
             self.keys.push(owned);
             return (id, true);
         }
-        if let Some(&i) = self.map.get(key) {
+        if let Some(i) = self.find(key) {
             return (i, false);
         }
         let k: Arc<[u8]> = key.into();
-        let i = self.keys.len() as u64;
+        let i = self.len();
         self.key_bytes += k.len();
         self.note_key(&k);
         self.keys.push(k.clone());
@@ -4024,7 +4069,7 @@ impl AppendVocab {
             return;
         }
         let k: Arc<[u8]> = key.into();
-        let i = self.keys.len() as u64;
+        let i = self.len();
         self.key_bytes += k.len();
         self.note_key(&k);
         self.keys.push(k.clone());
@@ -4043,7 +4088,7 @@ impl AppendVocab {
     ) -> Result<(u64, bool)> {
         if !C::ACCOUNTS {
             return if positional {
-                let id = self.keys.len() as u64;
+                let id = self.len();
                 self.push_dup(key);
                 Ok((id, true))
             } else {
@@ -4052,7 +4097,7 @@ impl AppendVocab {
         }
         control.check(0)?;
         if self.cold.is_none() {
-            if !self.keys.is_empty()
+            if !self.is_empty()
                 || !self.map.is_empty()
                 || self.keys.capacity() != 0
                 || self.map.capacity() != 0
@@ -4082,7 +4127,7 @@ impl AppendVocab {
             .ok_or_else(|| control.exhausted())?;
         control.charge(bytes)?;
         let owned = cold::copy_with(key, control)?;
-        let id = self.keys.len() as u64;
+        let id = self.len();
         if existing.is_none() {
             self.cold.as_mut().unwrap().insert_with(hash, id, control)?;
         }
@@ -4114,29 +4159,37 @@ impl AppendVocab {
                 },
                 cold::Index::bytes,
             ))
-            .saturating_add(self.key_bytes as u64)
+            .saturating_add(self.suffix_payload() as u64)
             .saturating_add((self.keys.len() as u64).saturating_mul(64))
+            .saturating_add(self.prefix_bytes())
     }
 
     /// Keep the first `n` entries only.
     pub fn truncate(&mut self, n: u64) {
-        while self.keys.len() as u64 > n {
+        while !self.keys.is_empty() && self.len() > n {
             let k = self.keys.pop().expect("longer than n");
             self.key_bytes -= k.len();
-            let i = self.keys.len() as u64;
+            let i = self.len();
             if self.cold.is_none() && self.map.get(&k) == Some(&i) {
                 self.map.remove(&k);
             }
+        }
+        if let Some(prefix) = &mut self.prefix {
+            let old = prefix.payload();
+            prefix.truncate(usize::try_from(n).unwrap_or(usize::MAX));
+            self.key_bytes -= old - prefix.payload();
         }
         if let Some(index) = &mut self.cold {
             index.truncate(n);
         }
     }
     pub fn iter(&self) -> impl Iterator<Item = (u64, &[u8])> {
-        self.keys.iter().enumerate().map(|(i, k)| (i as u64, &**k))
+        (0..self.len()).map(|id| (id, self.get(id).expect("dictionary position")))
     }
     pub fn bytes(&self) -> usize {
-        self.key_bytes + self.keys.len() * 48
+        self.suffix_payload()
+            .saturating_add(self.keys.len().saturating_mul(48))
+            .saturating_add(self.prefix_bytes() as usize)
     }
 }
 

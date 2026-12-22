@@ -507,14 +507,14 @@ impl StageEncoder {
     }
 }
 
-/// A fork rebuilds the append vocabulary, even for an input of one row.
-/// Allow for the growing key vector and hash index as well as the old
-/// permutation keys copied by the merge. Count the entire current vocabulary
-/// as an upper bound on the snapshot prefix copied by fork_memory.
+/// Charge the pinned vocabulary and the private index rebuilt for the
+/// mutable suffix, plus the old permutation keys copied by the merge.
 fn head_bytes(head: &Snapshot) -> u64 {
-    let vocab = head.generation.dvocab.with(|v| v.bytes() as u64);
+    let vocab = head
+        .generation
+        .dvocab
+        .with(|v| v.fork_bytes(head.dvocab_len));
     vocab
-        .saturating_add(head.dvocab_len.saturating_mul(384))
         .saturating_add(delta_bytes(&head.delta))
         .saturating_add(
             (head.delta.ins[Perm::Spo.index()].len() as u64)
