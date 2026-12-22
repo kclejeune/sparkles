@@ -936,7 +936,7 @@ const PARSER_START: usize = 2048;
 
 /// Reserve the borrowed postings and the first owned copy of flat terms.
 /// The caller already owns the input. A subject posting (table growth and
-/// a short index vector), shared predicate postings and flags fit in 256
+/// a contiguous index range), shared predicate postings and flags fit in 256
 /// bytes per row. Allow for a second key for typing or annotation subjects.
 /// Keep the full structural allowance for lists, quoted terms, complex
 /// expressions and diagnostics that can render a whole escaped RDF triple.
@@ -1182,27 +1182,66 @@ fn cmp_key_display(a: KeyRef<'_>, b: KeyRef<'_>) -> std::cmp::Ordering {
     }
 }
 
+/// A single contiguous posting array. The first pass counts selected triples
+/// and assigns each key a disjoint range. The second fills those ranges in
+/// input order, so repeated triples retain their original graph and origin.
+/// Use native offsets throughout, as in Origin and the diagnostic API.
+struct Postings<K> {
+    rows: FxHashMap<K, std::ops::Range<usize>>,
+    ids: Vec<usize>,
+}
+
+impl<K: Eq + std::hash::Hash> Postings<K> {
+    fn build<'a>(t: &'a [Triple], key: impl Fn(&'a Triple) -> Option<K>) -> Self {
+        let mut rows = FxHashMap::default();
+        for k in t.iter().filter_map(&key) {
+            rows.entry(k).or_insert(0..0).end += 1;
+        }
+        let mut len = 0;
+        for row in rows.values_mut() {
+            let count = row.end;
+            *row = len..len;
+            len += count;
+        }
+        let mut ids = vec![0; len];
+        for (i, tr) in t.iter().enumerate() {
+            if let Some(k) = key(tr) {
+                let row = rows.get_mut(&k).unwrap();
+                ids[row.end] = i;
+                row.end += 1;
+            }
+        }
+        Self { rows, ids }
+    }
+
+    fn get<Q: Eq + std::hash::Hash + ?Sized>(&self, key: &Q) -> &[usize]
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.rows
+            .get(key)
+            .map_or(&[], |range| &self.ids[range.clone()])
+    }
+}
+
 /// Immutable borrowed posting indexes over the input triples.
 struct Index<'a> {
     t: &'a [Triple],
     g: &'a [u32],
-    by_s: OnceCell<FxHashMap<KeyRef<'a>, Vec<usize>>>,
-    by_p: FxHashMap<&'a str, Vec<usize>>,
-    /// triples whose object is a blank node, by that node; references through
-    /// `owl:annotatedSource` and `owl:annotatedTarget` are not counted
-    refs: OnceCell<FxHashMap<BlankNodeRef<'a>, Vec<usize>>>,
+    by_s: OnceCell<Postings<KeyRef<'a>>>,
+    by_p: Postings<&'a str>,
+    /// References through annotatedSource and annotatedTarget do not count.
+    refs: OnceCell<Postings<BlankNodeRef<'a>>>,
 }
 
 impl<'a> Index<'a> {
     fn new(t: &'a [Triple], g: &'a [u32], mode: Mode) -> Self {
-        let mut by_p: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
-        for (i, tr) in t.iter().enumerate() {
+        let by_p = Postings::build(t, |tr| {
             let p = tr.predicate.as_str();
             // Only lenient property inference probes arbitrary predicates.
-            if mode == Mode::Lenient || matches!(p, v::RDF_TYPE | v::OWL_ANNOTATED_PROPERTY) {
-                by_p.entry(p).or_default().push(i);
-            }
-        }
+            (mode == Mode::Lenient || matches!(p, v::RDF_TYPE | v::OWL_ANNOTATED_PROPERTY))
+                .then_some(p)
+        });
         Index {
             t,
             g,
@@ -1212,42 +1251,30 @@ impl<'a> Index<'a> {
         }
     }
 
-    fn blank_refs(&self) -> &FxHashMap<BlankNodeRef<'a>, Vec<usize>> {
+    fn blank_refs(&self) -> &Postings<BlankNodeRef<'a>> {
         self.refs.get_or_init(|| {
-            let mut refs = FxHashMap::default();
-            for (i, tr) in self.t.iter().enumerate() {
-                if let Term::BlankNode(b) = &tr.object
-                    && !matches!(
+            Postings::build(self.t, |tr| match &tr.object {
+                Term::BlankNode(b)
+                    if !matches!(
                         tr.predicate.as_str(),
                         v::OWL_ANNOTATED_SOURCE | v::OWL_ANNOTATED_TARGET
-                    )
+                    ) =>
                 {
-                    refs.entry(b.as_ref()).or_insert_with(Vec::new).push(i);
+                    Some(b.as_ref())
                 }
-            }
-            refs
+                _ => None,
+            })
         })
     }
 
     fn pred(&self, p: &str) -> &[usize] {
-        self.by_p.get(p).map(Vec::as_slice).unwrap_or(&[])
+        self.by_p.get(p)
     }
 
     fn about<'b>(&'b self, s: KeyRef<'b>) -> &'b [usize] {
         self.by_s
-            .get_or_init(|| {
-                let mut subjects = FxHashMap::default();
-                for (i, tr) in self.t.iter().enumerate() {
-                    subjects
-                        .entry(tr.subject.as_ref())
-                        .or_insert_with(Vec::new)
-                        .push(i);
-                }
-                subjects
-            })
+            .get_or_init(|| Postings::build(self.t, |tr| Some(tr.subject.as_ref())))
             .get(&s)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
     }
 
     /// The triples `s p ?o`.
@@ -1296,15 +1323,54 @@ impl<'a> Index<'a> {
 
     /// The number of triples that use blank node `b` as their object.
     fn ref_count(&self, b: BlankNodeRef<'_>) -> usize {
-        self.blank_refs().get(&b).map_or(0, Vec::len)
+        self.blank_refs().get(&b).len()
     }
 
     fn ref_triples<'b>(&'b self, b: BlankNodeRef<'b>) -> &'b [usize] {
-        self.blank_refs().get(&b).map(Vec::as_slice).unwrap_or(&[])
+        self.blank_refs().get(&b)
     }
 
     fn graph_of_triples(&self, ts: &[usize]) -> u32 {
         ts.first().map_or(0, |i| self.g[*i])
+    }
+}
+
+/// Pure decisions for named roots after the global typing and annotation
+/// passes. These tags borrow no parser state and require no owned IRIs.
+#[derive(Clone, Copy)]
+enum FlatRoot {
+    Other,
+    Declaration(EntityKind),
+    SubClass,
+}
+
+fn flat_roots(t: &[Triple], typing: &Typing, tags: &mut [FlatRoot]) {
+    let declarations = !typing.is(v::RDF_TYPE, EntityKind::AnnotationProperty);
+    let subclasses = !typing.is(v::RDFS_SUB_CLASS_OF, EntityKind::AnnotationProperty);
+    let mut last = None;
+    for (tr, tag) in t.iter().zip(tags) {
+        let (NamedOrBlankNode::NamedNode(s), Term::NamedNode(o)) = (&tr.subject, &tr.object) else {
+            continue;
+        };
+        match tr.predicate.as_str() {
+            v::RDF_TYPE if declarations => {
+                if let Some(k) = EntityKind::of_rdf_type(o.as_str()) {
+                    *tag = FlatRoot::Declaration(k);
+                }
+            }
+            v::RDFS_SUB_CLASS_OF if subclasses => {
+                if last != Some(s) {
+                    if !typing.is(s.as_str(), EntityKind::Class) {
+                        continue;
+                    }
+                    last = Some(s);
+                }
+                if typing.is(o.as_str(), EntityKind::Class) {
+                    *tag = FlatRoot::SubClass;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1524,15 +1590,21 @@ impl<'a> Parser<'a> {
             }
         }
         self.reification_nodes();
-        self.annotations();
-        if self.refused.get() {
-            return;
+        // Only lenient mode has a complete predicate directory. When
+        // there are no annotation predicates or reification nodes, none
+        // of the three mapping passes can consume an input triple.
+        if self.strict || !self.rind.is_empty() || self.idx.by_p.rows.keys().any(|p| self.is_ap(p))
+        {
+            self.annotations();
+            if self.refused.get() {
+                return;
+            }
+            self.annotated_axioms();
+            if self.refused.get() {
+                return;
+            }
+            self.blank_axioms();
         }
-        self.annotated_axioms();
-        if self.refused.get() {
-            return;
-        }
-        self.blank_axioms();
         if self.refused.get() {
             return;
         }
@@ -1640,8 +1712,17 @@ impl<'a> Parser<'a> {
         // An assertion may point into a terminology list. Only incoming
         // references within the terminology count toward list sharing.
         let _ = self.idx.blank_refs();
-        for refs in self.idx.refs.get_mut().unwrap().values_mut() {
-            refs.retain(|&i| self.reach[i]);
+        let postings = self.idx.refs.get_mut().unwrap();
+        for row in postings.rows.values_mut() {
+            let mut write = row.start;
+            for j in row.clone() {
+                let i = postings.ids[j];
+                if self.reach[i] {
+                    postings.ids[write] = i;
+                    write += 1;
+                }
+            }
+            row.end = write;
         }
     }
 
@@ -4469,26 +4550,77 @@ impl<'a> Parser<'a> {
 
     /// Table 16 for the triples left.
     fn plain_axioms(&mut self) {
-        for i in 0..self.idx.t.len() {
-            if self.refused.get() {
+        const WINDOW: usize = 32 * 1024;
+        let triples = self.idx.t;
+        if triples.len() < WINDOW {
+            for i in 0..triples.len() {
+                if self.refused.get() {
+                    return;
+                }
+                self.plain_root(i, FlatRoot::Other);
+            }
+            return;
+        }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        for (window, chunk) in triples.chunks(WINDOW).enumerate() {
+            // A fixed tag array bounds speculation. Worker ranges can
+            // split a subject because only the frozen typing table is
+            // read. A failed spawn leaves the ordinary serial mapper.
+            let mut tags = [FlatRoot::Other; WINDOW];
+            let typing = &self.typing;
+            let width = chunk.len().div_ceil(workers).max(4096);
+            std::thread::scope(|scope| {
+                let mut parts = chunk
+                    .chunks(width)
+                    .zip(tags[..chunk.len()].chunks_mut(width));
+                let first = parts.next().unwrap();
+                for (ts, out) in parts {
+                    let _ = std::thread::Builder::new()
+                        .spawn_scoped(scope, move || flat_roots(ts, typing, out));
+                }
+                flat_roots(first.0, typing, first.1);
+            });
+            for (offset, &tag) in tags[..chunk.len()].iter().enumerate() {
+                if self.refused.get() {
+                    return;
+                }
+                self.plain_root(window * WINDOW + offset, tag);
+            }
+        }
+    }
+
+    fn plain_root(&mut self, i: usize, tag: FlatRoot) {
+        // A preceding structure may have consumed this row since the
+        // worker inspected it. Commit in order through the same ledger.
+        if self.used[i] {
+            return;
+        }
+        let tr = &self.idx.t[i];
+        if let (NamedOrBlankNode::NamedNode(s), Term::NamedNode(o)) = (&tr.subject, &tr.object) {
+            let kind = match tag {
+                FlatRoot::Declaration(k) => {
+                    Some(AxiomKind::Declaration(Entity::of_kind(k, s.clone())))
+                }
+                FlatRoot::SubClass => Some(AxiomKind::SubClassOf(
+                    ClassExpression::Class(Class(s.clone())),
+                    ClassExpression::Class(Class(o.clone())),
+                )),
+                FlatRoot::Other => None,
+            };
+            if let Some(kind) = kind {
+                self.commit(kind, BTreeSet::new(), vec![i], Some(i));
                 return;
             }
-            if self.used[i] {
-                continue;
-            }
-            let tr = &self.idx.t[i];
-            if let NamedOrBlankNode::BlankNode(b) = &tr.subject
-                && self.rind.contains(&b.as_ref())
-            {
-                continue;
-            }
-            // annotation triples become annotation assertions last
-            if self.is_ap(tr.predicate.as_str()) {
-                continue;
-            }
-            if let Some((kind, ts)) = self.axiom_of_main(i, false) {
-                self.commit(kind, BTreeSet::new(), ts, Some(i));
-            }
+        }
+        if let NamedOrBlankNode::BlankNode(b) = &tr.subject
+            && self.rind.contains(&b.as_ref())
+        {
+            return;
+        }
+        if !self.is_ap(tr.predicate.as_str())
+            && let Some((kind, ts)) = self.axiom_of_main(i, false)
+        {
+            self.commit(kind, BTreeSet::new(), ts, Some(i));
         }
     }
 

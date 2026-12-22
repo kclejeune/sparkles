@@ -1692,3 +1692,41 @@ fn admission_bounds_swrl_declarations_across_graphs_and_repeated_uses() {
     assert_eq!(rules, 2);
     assert_eq!(declarations, 1024);
 }
+
+#[test]
+fn flat_windows_preserve_duplicate_origins_and_mixed_structures() {
+    let mut triples = parse_ttl(":a a owl:Class . :b a owl:Class . :a rdfs:subClassOf :b .");
+    let repeated = triples[2].clone();
+    triples.resize(32769, repeated);
+    triples.extend(parse_ttl(
+        ":p a owl:ObjectProperty . :a rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :b ] . :a rdfs:label \"alpha\" .",
+    ));
+    let graphs: Vec<_> = (0..triples.len()).map(|i| (i % 2) as u32).collect();
+    for mode in [Mode::Lenient, Mode::Strict] {
+        let o = read(
+            triples.clone(),
+            graphs.clone(),
+            &[0, 1],
+            ReadOptions {
+                mode,
+                ..Default::default()
+            },
+        );
+        let origins = o.axioms.values().max_by_key(|v| v.len()).unwrap();
+        assert_eq!(origins.len(), 32767);
+        for (i, origin) in (2..32769).zip(origins) {
+            assert_eq!(origin.main, Some(i));
+            assert_eq!(origin.graph, graphs[i]);
+            assert_eq!(origin.triples, [i]);
+        }
+        assert!(o.axioms.keys().any(|ax| matches!(
+            ax.kind,
+            AxiomKind::SubClassOf(_, ClassExpression::ObjectSomeValuesFrom(..))
+        )));
+        assert!(
+            o.axioms
+                .keys()
+                .any(|ax| matches!(ax.kind, AxiomKind::AnnotationAssertion(..)))
+        );
+    }
+}
