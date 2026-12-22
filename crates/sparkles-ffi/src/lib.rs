@@ -17,15 +17,8 @@ mod admin;
 mod algorithms;
 pub mod encode;
 mod error;
-#[path = "../../sparkles-py/src/live_wire.rs"]
-mod live_wire;
-#[path = "../../sparkles-py/src/services.rs"]
-mod services;
-// Shared binding code lives under sparkles-py so it ships in the Python sdist.
-#[path = "../../sparkles-py/src/export.rs"]
-mod export;
-#[path = "../../sparkles-py/src/inference.rs"]
-mod inference;
+use sparkles::reasoning::policy as inference;
+use sparkles_binding_support::{export, live_wire, services};
 mod patch;
 pub use patch::PatchReport;
 mod advanced;
