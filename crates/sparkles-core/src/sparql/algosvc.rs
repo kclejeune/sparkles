@@ -1608,19 +1608,37 @@ fn pick(
     descending: bool,
     ctl: &Control,
 ) -> Result<Buffer<u32>> {
-    let mut idx = selected(n, |_| true, ctl)?;
-    if let (Some(l), Some(k)) = (limit, key) {
-        ctl.check()?;
-        idx.sort_unstable_by(|&a, &b| {
-            let o = k[a as usize].total_cmp(&k[b as usize]);
-            let o = if descending { o.reverse() } else { o };
-            o.then(a.cmp(&b))
-        });
-        ctl.check()?;
-        idx.truncate(l);
-    } else if let Some(l) = limit {
-        idx.truncate(l);
+    let take = limit.unwrap_or(n).min(n);
+    if key.is_none() || limit.is_none() || take == 0 {
+        return selected(take, |_| true, ctl);
     }
+    let k = key.unwrap();
+    let cmp = |&a: &u32, &b: &u32| {
+        let o = k[a as usize].total_cmp(&k[b as usize]);
+        let o = if descending { o.reverse() } else { o };
+        o.then(a.cmp(&b))
+    };
+    // The explicit algo:limit ranks native scores before RDF conversion.
+    // Keep the best k and one more block of k, with node ID breaking ties.
+    let capacity = take.saturating_mul(2).min(n);
+    let mut idx = Buffer::new("algorithm-pick", capacity, ctl)?;
+    let mut work = Work::new(ctl)?;
+    for i in 0..n {
+        work.tick("algorithm-pick")?;
+        if idx.len() == capacity {
+            ctl.check()?;
+            idx.select_nth_unstable_by(take, cmp);
+            idx.truncate(take);
+        }
+        idx.push(u32::try_from(i).map_err(|_| bad("node index overflows"))?)?;
+    }
+    if idx.len() > take {
+        idx.select_nth_unstable_by(take, cmp);
+        idx.truncate(take);
+    }
+    ctl.check()?;
+    idx.sort_unstable_by(cmp);
+    ctl.check()?;
     Ok(idx)
 }
 
@@ -1719,7 +1737,11 @@ fn rows(
             let r = if spec.algo == Algo::Wcc {
                 algo::components::wcc(g, par, ctl)?
             } else {
-                algo::components::scc(g, ctl)?
+                sparkles_graph::components::scc_parallel(
+                    g.as_view(),
+                    par.as_inner(),
+                    ctl.as_inner(),
+                )?
             };
             let c = b.col(o.component);
             let mut stats = algo::Stats::new();
@@ -1763,7 +1785,12 @@ fn rows(
                 seed: spec.int("seed", 0),
                 max_sweeps: spec.int_u32("maxIterations", 100),
             };
-            let r = algo::community::run(g, &p, ctl)?;
+            let r = sparkles_graph::community::run_parallel(
+                g.as_view(),
+                &p,
+                par.as_inner(),
+                ctl.as_inner(),
+            )?;
             let mut stats = algo::Stats::new();
             stats.insert("levels".into(), r.levels.len().into());
             stats.insert(
@@ -1911,7 +1938,8 @@ fn rows(
             })
         }
         Algo::KCore => {
-            let core = algo::kcore::run(g, ctl)?;
+            let core =
+                sparkles_graph::kcore::run_parallel(g.as_view(), par.as_inner(), ctl.as_inner())?;
             let rank = ranking(&core, |&x| x as f64, ctl)?;
             let c = b.col(o.core);
             let mut stats = algo::Stats::new();
@@ -3894,6 +3922,23 @@ mod projection_capacity_tests {
         assert!(matches!(text.formatted(result), Err(Error::Cancelled)));
     }
     #[test]
+    fn limited_selection_matches_full_order_with_ties() {
+        let key = [1.0_f64, -0.0, 1.0, 0.0, 2.0, -3.0, 2.0, 1.0, 1.0, -1.0];
+        for desc in [true, false] {
+            let mut order: Vec<u32> = (0..key.len() as u32).collect();
+            order.sort_by(|&a, &b| {
+                let cmp = key[a as usize].total_cmp(&key[b as usize]);
+                if desc { cmp.reverse() } else { cmp }
+            });
+            for k in 0..=key.len() + 1 {
+                let picked =
+                    pick(key.len(), Some(k), Some(&key), desc, &Control::unlimited()).unwrap();
+                assert_eq!(&picked[..], &order[..k.min(order.len())]);
+            }
+        }
+    }
+
+    #[test]
     fn actual_service_buffers_and_output_lease_share_one_query_owner() {
         use crate::sparql::pool::QueryPool;
         for case in 0..5 {
@@ -4002,7 +4047,8 @@ mod projection_capacity_tests {
                         .lock()
                         .unwrap()
                         .iter()
-                        .any(|(n, c, _)| *n == "algorithm-pick" && *c == 2)
+                        // An unranked limit admits only the requested prefix.
+                        .any(|(n, c, _)| *n == "algorithm-pick" && *c == 1)
                 );
             }
             if case == 2 {

@@ -288,6 +288,10 @@ where
             expand_or_neighbours(backend, u, forward, banned_nodes.is_some(), charge, loc)?;
         let out_bytes = steps_buf.out_bytes();
         let step_count = steps_buf.len();
+        // Every edge in this row has the same two-word candidate
+        // distance for a constant-weight projection. Reject losing
+        // relaxations before probing bans and summing live capacities.
+        let fixed = backend.spec().fixed_weight().map(|w| d.add(Cost::of(w)));
         for idx in 0..step_count {
             if B::FINE_POLLS && idx.is_multiple_of(4096) {
                 backend.ctx().check()?;
@@ -297,6 +301,11 @@ where
             if settled[side].contains(&y) || banned_nodes.is_some_and(|b| b.contains_key(&y)) {
                 continue;
             }
+            if let Some(nd) = fixed
+                && dist[side].get(&y).is_some_and(|&c| nd >= c)
+            {
+                continue;
+            }
             let e = Edge::oriented(u, y, st, forward);
             if banned_edges.is_some_and(|b| b.contains_key(&e)) {
                 continue;
@@ -304,11 +313,16 @@ where
             let step_outer = outer_bytes
                 .saturating_add(local_bytes(&trees, &dist, &settled, &heaps))
                 .saturating_add(out_bytes);
-            let w = backend.weight(&e, charge, step_outer)?;
-            let nd = d.add(Cost::of(w));
-            if dist[side].get(&y).is_some_and(|&c| nd >= c) {
-                continue;
-            }
+            let nd = if let Some(nd) = fixed {
+                nd
+            } else {
+                let w = backend.weight(&e, charge, step_outer)?;
+                let nd = d.add(Cost::of(w));
+                if dist[side].get(&y).is_some_and(|&c| nd >= c) {
+                    continue;
+                }
+                nd
+            };
             let mut cur_base = backend.base_bytes(step_outer);
             (_, cur_base) = insert_hb_map(&mut dist[side], y, nd, charge, cur_base)?;
             cur_base = trees[side].insert_first(
