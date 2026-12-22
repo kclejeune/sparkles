@@ -81,6 +81,12 @@ pub trait Layers {
     fn entry(&self) -> Option<(u32, usize)>;
     /// Append node `x`'s neighbours on layer `l` to `out`.
     fn links(&self, l: usize, x: u32, out: &mut Vec<u32>);
+    /// Borrow immutable neighbours. Mutable and external layers may use
+    /// the copying interface by leaving this method at its default.
+    #[doc(hidden)]
+    fn borrowed_links(&self, _l: usize, _x: u32) -> Option<&[u32]> {
+        None
+    }
 }
 
 /// A distance and a node, ordered by distance, then node.
@@ -291,51 +297,90 @@ thread_local! {
     /// and the current base stamp (always a non-zero multiple of 4).
     /// Keep only a pointer in the native addon TLS segment. Each vector worker
     /// allocates the arena header on first use and reuses it across searches.
-    static VISITED: Box<RefCell<(Vec<u32>, u32)>> = Box::default();
+    static VISITED: Box<RefCell<(Vec<u32>, u32, bool)>> = Box::default();
+}
+
+// Large searches start with 4096 (node, stamped flags) slots. Above
+// half load, migrate both independent flags to two packed bits per node.
+// Reserve the fallback up front, but allocate it only on transition.
+const VISIT_SLOTS: usize = 4096;
+const SPARSE_FROM: usize = 65536;
+
+fn arena_len(n: usize) -> usize {
+    if n >= SPARSE_FROM { VISIT_SLOTS * 2 } else { n }
+}
+
+fn fallback_bytes(n: usize) -> u64 {
+    if n >= SPARSE_FROM {
+        n.div_ceil(4) as u64
+    } else {
+        0
+    }
 }
 
 struct VisitState<'a> {
     marks: &'a mut [u32],
     base: u32,
+    n: usize,
+    used: usize,
+    packed: Vec<u8>,
 }
 
 impl VisitState<'_> {
     #[inline]
     fn mark_scored(&mut self, i: u32) -> bool {
-        match self.marks.get_mut(i as usize) {
-            Some(m) => {
-                let cur = *m;
-                if (cur & !3) == self.base {
-                    if (cur & 1) != 0 {
-                        return false;
-                    }
-                    *m = cur | 1;
-                } else {
-                    *m = self.base | 1;
-                }
-                true
-            }
-            None => false,
-        }
+        self.mark(i, 1)
     }
 
     #[inline]
     fn mark_two_hop(&mut self, i: u32) -> bool {
-        match self.marks.get_mut(i as usize) {
-            Some(m) => {
-                let cur = *m;
-                if (cur & !3) == self.base {
-                    if (cur & 2) != 0 {
-                        return false;
-                    }
-                    *m = cur | 2;
-                } else {
-                    *m = self.base | 2;
-                }
-                true
-            }
-            None => false,
+        self.mark(i, 2)
+    }
+
+    #[inline]
+    fn mark(&mut self, i: u32, flag: u32) -> bool {
+        let index = i as usize;
+        if index >= self.n {
+            return false;
         }
+        if self.n < SPARSE_FROM {
+            let m = &mut self.marks[index];
+            let flags = if *m & !3 == self.base { *m } else { self.base };
+            *m = flags | flag;
+            return flags & flag == 0;
+        }
+        if self.used < VISIT_SLOTS / 2 {
+            let mut h = (i.wrapping_mul(0x9e37_79b9) >> (32 - VISIT_SLOTS.ilog2())) as usize;
+            loop {
+                let at = 2 * h;
+                let m = self.marks[at + 1];
+                if m & !3 != self.base {
+                    self.marks[at] = i;
+                    self.marks[at + 1] = self.base | flag;
+                    self.used += 1;
+                    return true;
+                }
+                if self.marks[at] == i {
+                    self.marks[at + 1] |= flag;
+                    return m & flag == 0;
+                }
+                h = (h + 1) & (VISIT_SLOTS - 1);
+            }
+        }
+        if self.packed.is_empty() {
+            self.packed = vec![0; self.n.div_ceil(4)];
+            for pair in self.marks.as_chunks::<2>().0 {
+                if pair[1] & !3 == self.base {
+                    let node = pair[0] as usize;
+                    self.packed[node / 4] |= ((pair[1] & 3) as u8) << (node % 4 * 2);
+                }
+            }
+        }
+        let mask = (flag as u8) << (index % 4 * 2);
+        let byte = &mut self.packed[index / 4];
+        let fresh = *byte & mask == 0;
+        *byte |= mask;
+        fresh
     }
 }
 
@@ -344,19 +389,27 @@ impl VisitState<'_> {
 fn ensure_visited(n: usize) {
     VISITED.with(|v| {
         let mut v = v.borrow_mut();
-        let (marks, stamp) = &mut *v;
+        let (marks, stamp, sparse) = &mut *v;
         if marks.len() < n {
             marks.clear();
             marks.resize(n, 0);
+            *sparse = false;
             *stamp = 0;
         }
     });
 }
 
-fn with_visit_state<R>(n: usize, f: impl FnOnce(&mut VisitState<'_>) -> R) -> R {
+fn with_visit_state<R>(nodes: usize, f: impl FnOnce(&mut VisitState<'_>) -> R) -> R {
+    let n = arena_len(nodes);
     VISITED.with(|v| {
         let mut v = v.borrow_mut();
-        let (marks, stamp) = &mut *v;
+        let (marks, stamp, sparse) = &mut *v;
+        let next_sparse = nodes >= SPARSE_FROM;
+        if *sparse && !next_sparse {
+            // Even slots contain arbitrary IDs and cannot be read as stamps.
+            marks[..VISIT_SLOTS * 2].fill(0);
+        }
+        *sparse = next_sparse;
         if marks.len() < n {
             // Construction charges one arena. Discard an undersized one
             // before allocating the replacement, with no geometric slack.
@@ -374,8 +427,11 @@ fn with_visit_state<R>(n: usize, f: impl FnOnce(&mut VisitState<'_>) -> R) -> R 
             *stamp = 4;
         }
         let mut state = VisitState {
-            marks,
+            marks: &mut marks[..n],
             base: *stamp,
+            n: nodes,
+            used: 0,
+            packed: Vec::new(),
         };
         f(&mut state)
     })
@@ -417,8 +473,9 @@ impl Workers {
         desired: usize,
         extra: u64,
     ) -> Result<Self, u64> {
-        let marks = (nodes as u64)
+        let marks = (arena_len(nodes) as u64)
             .checked_mul(size_of::<u32>() as u64)
+            .and_then(|bytes| bytes.checked_add(fallback_bytes(nodes)))
             .ok_or(u64::MAX)?;
         // Two beams of candidates, best hits, entry points and selection.
         let per = (ef.max(m) as u64)
@@ -512,7 +569,10 @@ impl Workers {
                 ef,
                 dist,
                 &|_| {},
-                links,
+                &|x, out| {
+                    links(x, out);
+                    None
+                },
                 &|_| Ok(true),
                 visit,
                 m * 2,
@@ -548,7 +608,10 @@ pub(crate) fn search_layer(
         ef,
         dist,
         &|_| {},
-        links,
+        &|x, out| {
+            links(x, out);
+            None
+        },
         &accept_ok,
         visit,
         64,
@@ -559,14 +622,14 @@ pub(crate) fn search_layer(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn search_layer_admitted(
+fn search_layer_admitted<'g>(
     eps: &[Near],
     ef: usize,
-    dist: &dyn Fn(u32) -> f32,
-    prefetch: &dyn Fn(u32),
-    links: &dyn Fn(u32, &mut Vec<u32>),
-    accept: &dyn Fn(u32) -> crate::error::Result<bool>,
-    visit: &mut dyn FnMut(u32) -> bool,
+    dist: &(impl Fn(u32) -> f32 + ?Sized),
+    prefetch: &(impl Fn(u32) + ?Sized),
+    links: &(impl Fn(u32, &mut Vec<u32>) -> Option<&'g [u32]> + ?Sized),
+    accept: &(impl Fn(u32) -> crate::error::Result<bool> + ?Sized),
+    visit: &mut (impl FnMut(u32) -> bool + ?Sized),
     links_cap: usize,
     check: &dyn Fn() -> crate::error::Result<()>,
     mut admit: impl FnMut(u64) -> crate::error::Result<()>,
@@ -604,17 +667,24 @@ fn search_layer_admitted(
             break;
         }
         buf.clear();
-        links(c.1, &mut buf);
-        for &n in &buf {
-            prefetch(n);
-        }
-        for (i, &n) in buf.iter().enumerate() {
+        let row = links(c.1, &mut buf);
+        let mut fresh = 0;
+        for i in 0..row.map_or(buf.len(), <[u32]>::len) {
             if i % 64 == 63 {
                 check()?;
             }
-            if !visit(n) {
-                continue;
+            let n = row.as_ref().map_or_else(|| buf[i], |r| r[i]);
+            if visit(n) {
+                prefetch(n);
+                if row.is_some() {
+                    buf.push(n);
+                } else {
+                    buf[fresh] = n;
+                }
+                fresh += 1;
             }
+        }
+        for &n in &buf[..fresh] {
             let d = dist(n);
             let bound = best.peek().map_or(f32::INFINITY, |b| b.0);
             if best.len() < ef || d < bound {
@@ -652,12 +722,12 @@ fn search_layer_admitted(
 /// node's direct masked degree falls below `M / 2`, and bridges through rejected nodes only
 /// when the beam is unfilled or locally starved.
 #[allow(clippy::too_many_arguments)]
-fn search_layer_filtered_admitted(
+fn search_layer_filtered_admitted<'g>(
     eps: &[Near],
     ef: usize,
-    dist: &dyn Fn(u32) -> f32,
-    prefetch: &dyn Fn(u32),
-    links: &dyn Fn(u32, &mut Vec<u32>),
+    dist: &(impl Fn(u32) -> f32 + ?Sized),
+    prefetch: &(impl Fn(u32) + ?Sized),
+    links: &(impl Fn(u32, &mut Vec<u32>) -> Option<&'g [u32]> + ?Sized),
     mask: &NodeMask,
     m: usize,
     visit: &mut VisitState<'_>,
@@ -715,11 +785,11 @@ fn search_layer_filtered_admitted(
             break;
         }
         buf.clear();
-        links(c.1, &mut buf);
+        let row = links(c.1, &mut buf).unwrap_or(&buf);
         rejected.clear();
         to_score.clear();
         let mut accepted_1hop = 0usize;
-        for &n in &buf {
+        for &n in row {
             if mask.get(n) {
                 accepted_1hop += 1;
                 if visit.mark_scored(n) {
@@ -761,8 +831,8 @@ fn search_layer_filtered_admitted(
                     continue;
                 }
                 buf2.clear();
-                links(r, &mut buf2);
-                for (i, &z) in buf2.iter().enumerate() {
+                let row2 = links(r, &mut buf2).unwrap_or(&buf2);
+                for (i, &z) in row2.iter().enumerate() {
                     if i % 64 == 63 {
                         check()?;
                     }
@@ -978,11 +1048,11 @@ pub(super) fn search_with_admit(
 /// with both the upper-layer greedy landing point and strided accepted nodes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search_retry(
-    g: &dyn Layers,
-    dist: &dyn Fn(u32) -> f32,
-    prefetch: &dyn Fn(u32),
+    g: &(impl Layers + ?Sized),
+    dist: &(impl Fn(u32) -> f32 + ?Sized),
+    prefetch: &(impl Fn(u32) + ?Sized),
     ef: usize,
-    accept: &dyn Fn(u32) -> crate::error::Result<bool>,
+    accept: &(impl Fn(u32) -> crate::error::Result<bool> + ?Sized),
     mask: Option<&NodeMask>,
     m: usize,
     links_cap: usize,
@@ -1001,6 +1071,7 @@ pub(super) fn search_retry(
     let n = g.len();
     let ef = ef.min(n);
     let (mark_bytes, growth_bytes) = VISITED.with(|v| {
+        let n = arena_len(n);
         let v = v.borrow();
         let cap = v.0.capacity();
         let elem = size_of::<u32>();
@@ -1015,6 +1086,7 @@ pub(super) fn search_retry(
             ((n as u64).saturating_mul(elem as u64), 0)
         }
     });
+    let mark_bytes = mark_bytes.saturating_add(fallback_bytes(n));
     let near_bytes = |n: usize| (n as u64).saturating_mul(size_of::<Near>() as u64);
     admit(
         mark_bytes
@@ -1023,15 +1095,21 @@ pub(super) fn search_retry(
     )?;
     // Perform any visited-arena growth immediately while `growth_bytes` is reserved, so
     // layer-0-only graphs never drop the old-buffer charge before resizing.
-    ensure_visited(n);
+    ensure_visited(arena_len(n));
     if retry.starts.is_none() {
         let mut eps = vec![Near(dist(ep), ep)];
         let all = |_: u32| Ok(true);
         for l in (1..=top).rev() {
             check()?;
-            let links = |x: u32, out: &mut Vec<u32>| g.links(l, x, out);
+            let links = |x: u32, out: &mut Vec<u32>| {
+                let row = g.borrowed_links(l, x);
+                if row.is_none() {
+                    g.links(l, x, out);
+                }
+                row
+            };
             let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
-            eps = with_visited(n, |visit| {
+            eps = with_visit_state(n, |visit| {
                 search_layer_admitted(
                     &eps,
                     1,
@@ -1039,7 +1117,7 @@ pub(super) fn search_retry(
                     prefetch,
                     &links,
                     &all,
-                    visit,
+                    &mut |id| visit.mark_scored(id),
                     links_cap,
                     check,
                     |b| admit(base.saturating_add(b)),
@@ -1073,14 +1151,20 @@ pub(super) fn search_retry(
     }
     let eps = retry.starts.as_deref().expect("greedy descent complete");
     check()?;
-    let links = |x: u32, out: &mut Vec<u32>| g.links(0, x, out);
+    let links = |x: u32, out: &mut Vec<u32>| {
+        let row = g.borrowed_links(0, x);
+        if row.is_none() {
+            g.links(0, x, out);
+        }
+        row
+    };
     let found = if let Some(mask) = mask {
         if mask.count().saturating_mul(2) >= n {
             // High selectivity (>= 50%): standard full-graph traversal with 1-cycle
             // bitmask checks keeps full HNSW connectivity without 2-hop overhead.
             let mask_accept = |x: u32| Ok(mask.get(x));
             let base = mark_bytes.saturating_add(retry.bytes());
-            with_visited(n, |visit| {
+            with_visit_state(n, |visit| {
                 search_layer_admitted(
                     eps,
                     ef.max(1).min(mask.count()),
@@ -1088,7 +1172,7 @@ pub(super) fn search_retry(
                     prefetch,
                     &links,
                     &mask_accept,
-                    visit,
+                    &mut |id| visit.mark_scored(id),
                     links_cap,
                     check,
                     |b| admit(base.saturating_add(b)),
@@ -1114,7 +1198,7 @@ pub(super) fn search_retry(
         }
     } else {
         let base = mark_bytes.saturating_add(retry.bytes());
-        with_visited(n, |visit| {
+        with_visit_state(n, |visit| {
             search_layer_admitted(
                 eps,
                 ef.max(1),
@@ -1122,7 +1206,7 @@ pub(super) fn search_retry(
                 prefetch,
                 &links,
                 accept,
-                visit,
+                &mut |id| visit.mark_scored(id),
                 links_cap,
                 check,
                 |b| admit(base.saturating_add(b)),
@@ -1190,7 +1274,7 @@ impl<'a> Builder<'a> {
             upper: (0..words).map(|_| AtomicU32::new(0)).collect(),
             level0_d: (0..n * (m0 + 1)).map(|_| AtomicU32::new(0)).collect(),
             upper_d: (0..words).map(|_| AtomicU32::new(0)).collect(),
-            locks: (0..n).map(|_| Mutex::new(())).collect(),
+            locks: (0..n.min(4096)).map(|_| Mutex::new(())).collect(),
             levels,
             entry: AtomicU64::new(NO_ENTRY),
         }
@@ -1216,18 +1300,6 @@ impl<'a> Builder<'a> {
             let at = self.upper_at[x as usize] + (l - 1) * w;
             (&self.upper[at..at + w], &self.upper_d[at..at + w])
         }
-    }
-
-    /// Node `x`'s links on layer `l` with their distances (the caller holds `x`'s lock).
-    fn read_near(&self, l: usize, x: u32, out: &mut Vec<Near>) {
-        let (s, d) = self.slots_of(l, x);
-        let c = (s[0].load(Mem::Acquire) as usize).min(s.len() - 1);
-        out.extend((1..=c).map(|j| {
-            Near(
-                f32::from_bits(d[j].load(Mem::Relaxed)),
-                s[j].load(Mem::Relaxed),
-            )
-        }));
     }
 
     /// Append node `x`'s links on layer `l` to `out`.
@@ -1338,7 +1410,7 @@ impl<'a> Builder<'a> {
             w.retain(|x| x.1 != i);
             let chosen = select_near(space, &w, self.p.cap(l));
             {
-                let _g = self.locks[i as usize].lock();
+                let _g = self.locks[i as usize % self.locks.len()].lock();
                 self.write(l, i, &chosen);
             }
             for e in &chosen {
@@ -1358,18 +1430,42 @@ impl<'a> Builder<'a> {
     /// the heuristic when full.
     fn link(&self, l: usize, e: u32, i: Near) {
         let cap = self.p.cap(l);
-        let _g = self.locks[e as usize].lock();
-        let mut list = Vec::with_capacity(cap + 1);
-        self.read_near(l, e, &mut list);
-        if list.iter().any(|x| x.1 == i.1) {
-            return;
+        let _g = self.locks[e as usize % self.locks.len()].lock();
+        // Configured graphs have at most 2 * 128 neighbours. Permit
+        // larger custom Params through the same selection on heap scratch.
+        let mut local = [Near(0.0, 0); 257];
+        let mut heap;
+        let list = if cap < local.len() {
+            &mut local[..]
+        } else {
+            heap = vec![Near(0.0, 0); cap + 1];
+            &mut heap[..]
+        };
+        let (slots, dist) = self.slots_of(l, e);
+        let count = (slots[0].load(Mem::Acquire) as usize).min(cap);
+        for j in 1..=count {
+            let id = slots[j].load(Mem::Relaxed);
+            if id == i.1 {
+                return;
+            }
+            list[j - 1] = Near(f32::from_bits(dist[j].load(Mem::Relaxed)), id);
         }
-        list.push(i);
-        if list.len() > cap {
+        list[count] = i;
+        let list = &mut list[..=count];
+        if count == cap {
             list.sort_unstable();
-            list = select_near(self.space, &list, cap);
+            // Keep selected candidates at the front. Pruned candidates
+            // remain in nearest-first order behind them for backfill.
+            let mut kept = 0;
+            for j in 0..list.len() {
+                let c = list[j];
+                if kept < cap && list[..kept].iter().all(|r| self.space.dist(c.1, r.1) > c.0) {
+                    list[kept..=j].rotate_right(1);
+                    kept += 1;
+                }
+            }
         }
-        self.write(l, e, &list);
+        self.write(l, e, list);
     }
 
     /// Insert `order`'s nodes: the first ones one at a time, so the parallel ones start
@@ -1495,16 +1591,22 @@ impl Graph {
 
     /// Append node `x`'s links on layer `l` to `out`.
     pub fn links(&self, l: usize, x: u32, out: &mut Vec<u32>) {
+        out.extend_from_slice(self.link_slice(l, x));
+    }
+
+    pub(super) fn link_slice(&self, l: usize, x: u32) -> &[u32] {
         if l == 0 {
             let s = (x as usize) * (2 * self.m + 1);
             let c = self.level0[s] as usize;
-            out.extend_from_slice(&self.level0[s + 1..s + 1 + c]);
+            &self.level0[s + 1..s + 1 + c]
         } else if let Some((ns, ls)) = self.upper.get(l - 1)
             && let Ok(j) = ns.binary_search(&x)
         {
             let s = j * (self.m + 1);
             let c = ls[s] as usize;
-            out.extend_from_slice(&ls[s + 1..s + 1 + c]);
+            &ls[s + 1..s + 1 + c]
+        } else {
+            &[]
         }
     }
 
@@ -1543,6 +1645,10 @@ impl Graph {
 }
 
 impl Layers for Graph {
+    fn borrowed_links(&self, l: usize, x: u32) -> Option<&[u32]> {
+        Some(self.link_slice(l, x))
+    }
+
     fn len(&self) -> usize {
         self.nodes
     }
@@ -2046,6 +2152,25 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn sparse_transition_keeps_both_flags_and_resets_between_layers() {
+        for n in [SPARSE_FROM, 128, SPARSE_FROM + 1, 8192] {
+            with_visit_state(n, |marks| {
+                for i in 0..n.min(5000) as u32 {
+                    assert!(marks.mark_scored(i));
+                    if i % 2 == 0 {
+                        assert!(marks.mark_two_hop(i));
+                    }
+                }
+                for i in 0..n.min(5000) as u32 {
+                    assert!(!marks.mark_scored(i));
+                    assert_eq!(marks.mark_two_hop(i), i % 2 != 0);
+                }
+                assert!(!marks.mark_scored(n as u32));
+            });
+        }
     }
 
     #[test]

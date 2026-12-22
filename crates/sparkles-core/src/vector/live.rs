@@ -655,6 +655,14 @@ pub struct View<'a> {
 }
 
 impl Layers for View<'_> {
+    fn borrowed_links(&self, l: usize, x: u32) -> Option<&[u32]> {
+        Some(match self.live.links_of(l, x) {
+            Some(row) => row,
+            None if x < self.live.base => self.graph.link_slice(l, x),
+            None => &[],
+        })
+    }
+
     fn len(&self) -> usize {
         self.graph.nodes + self.live.graph.keys.len()
     }

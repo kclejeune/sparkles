@@ -643,6 +643,14 @@ impl GenerationVectors {
             .map(|(n, c)| (n.clone(), c.clone()))
     }
 
+    /// Parallel searches must not race to pack the same cold predicate.
+    pub(crate) fn ready_for_batch(&self, p: u64) -> bool {
+        if self.by_pred.lock().contains_key(&p) {
+            return true;
+        }
+        self.built.read().values().any(|b| b.pred == Some(p))
+    }
+
     /// Index `name` as built for this generation.
     pub fn built(&self, name: &str) -> Option<Arc<Built>> {
         self.built.read().get(name).cloned()
@@ -893,8 +901,17 @@ fn pack(
     // Keys, old-node lookup, vocabulary ids, raw and parsed headers,
     // and a temporary parallel parse result for each position.
     let _batch = retained.reserve((batch_rows as u64).checked_mul(192).ok_or_else(overflow)?)?;
-    // Both passes use identical decoding, carry and rejection rules on
-    // the pinned base. The first retains no decoded rows across batches.
+    // An unmetered retained pool can reserve a full predicate directly
+    // when it fits the configured budget. Otherwise count accepted rows
+    // first, so rejected literals cannot displace an admissible build.
+    let single = only.is_none_or(|dim| {
+        !retained.bound()
+            && (dim as u64)
+                .saturating_mul(4)
+                .saturating_add(36)
+                .saturating_mul(rows)
+                <= budget.min(256 << 20)
+    });
     type Append<'a> = dyn FnMut([u64; 3], &[f32], f32) -> Result<()> + 'a;
     let scan = |counting: bool, append: &mut Append<'_>| -> Result<(u64, u64)> {
         let mut keys = Vec::with_capacity(batch_rows);
@@ -1057,7 +1074,7 @@ fn pack(
             }
             done += batch.len();
             let fraction = done as f32 / total.max(1) as f32;
-            progress(if only.is_none() {
+            progress(if single {
                 fraction
             } else if counting {
                 fraction * 0.5
@@ -1093,7 +1110,9 @@ fn pack(
             wrong_dim,
         ))
     };
-    let matching = if let Some(dim) = only {
+    let matching = if single {
+        only.map(|_| total)
+    } else if let Some(dim) = only {
         let mut count = 0usize;
         scan(true, &mut |_, _, _| {
             count = count.checked_add(1).ok_or_else(overflow)?;
@@ -1119,7 +1138,7 @@ fn pack(
     let mut mandatory = 0u64;
     let mut lease = retained.reserve(0)?;
     let mut by_dim: FxHashMap<usize, Packing> = FxHashMap::default();
-    // Configured builds know the exact number of accepted rows. Implicit
+    // Configured builds reserve a proven upper bound. Implicit
     // multi-dimension packing grows each partition as it discovers it.
     let mut append = |k: [u64; 3], v: &[f32], norm: f32| -> Result<()> {
         let dim = v.len();

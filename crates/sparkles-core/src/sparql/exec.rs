@@ -16708,32 +16708,51 @@ fn vector_search_batch<'ctx>(
     };
     let mut info_all: Option<vector::SearchInfo> = None;
     let mut searches = 0u64;
-    // Decode one query at a time. Fixed queries cover a contiguous range
-    // and never allocate a list of input positions.
     let searches_len = if matches!(spec.query, VectorQuery::Var(_)) {
         order.len()
     } else {
         1
     };
-    for run in 0..searches_len {
+    let group = |run: usize| {
+        order.get(run).map(|&id| {
+            let h = id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let group = groups
+                .find(h, |g| g.0 == id)
+                .expect("group of each query value");
+            (id, group.1.as_slice())
+        })
+    };
+    // Keep provider calls, limited budgets and candidate joins serial.
+    // For independent local searches a pair bounds live hit buffers.
+    // The result charge travels with each buffer until its ordered rejoin.
+    let parallel = searches_len >= 4
+        && !spec.candidates
+        && ctx.snap.generation.vectors.ready_for_batch(pred.0)
+        && ctx.mem_limit == u64::MAX
+        && ctx.grant().is_none()
+        && rayon::current_num_threads() > 1
+        && !ctx
+            .snap
+            .generation
+            .vectors
+            .configured()
+            .values()
+            .any(|c| c.embedding.is_some());
+    let search = |binding: Option<(Id, &[usize])>| -> Result<_> {
         ctx.check()?;
-        let mut rows = None;
+        let query_id = binding.map(|b| b.0);
+        let rows = binding.map(|b| b.1);
         let query = match &spec.query {
             VectorQuery::Vector(v) => v.clone(),
             VectorQuery::Text(text) => text_vector(ctx, pred, text)?,
             VectorQuery::Entity(e) => {
                 let Some(v) = entity_vector(ctx, spec, pred, *e)? else {
-                    continue;
+                    return Ok(None);
                 };
                 v.into()
             }
             VectorQuery::Var(_) => {
-                let id = order[run];
-                let h = id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let group = groups
-                    .find(h, |g| g.0 == id)
-                    .expect("group of each query value");
-                rows = Some(group.1.as_slice());
+                let id = query_id.expect("variable query id");
                 let decode = ctx.charge(0)?;
                 match ctx.term_checked_into(id, &decode)? {
                     Some(oxrdf::Term::Literal(l))
@@ -16747,13 +16766,13 @@ fn vector_search_batch<'ctx>(
                         let Some(v) = vector::parse_typed(l.value(), l.datatype().as_str())
                             .and_then(|v| v.ok())
                         else {
-                            continue;
+                            return Ok(None);
                         };
                         v.into()
                     }
                     _ => {
                         let Some(v) = entity_vector(ctx, spec, pred, id)? else {
-                            continue;
+                            return Ok(None);
                         };
                         v.into()
                     }
@@ -16762,7 +16781,7 @@ fn vector_search_batch<'ctx>(
         };
         let count = rows.map_or_else(|| input.as_ref().map_or(1, Table::len), <[usize]>::len);
         if count == 0 {
-            continue;
+            return Ok(None);
         }
         let position = |i: usize| rows.map_or(i, |rows| rows[i]);
         let subject = |i: usize| match spec.subject {
@@ -16811,45 +16830,75 @@ fn vector_search_batch<'ctx>(
         })?;
         drop(subjects);
         drop(subject_charge);
-        searches += 1;
-        match &mut info_all {
-            None => info_all = Some(info),
-            Some(a) => {
-                a.scored += info.scored;
-                if a.method != info.method {
-                    a.method = "mixed";
-                }
-            }
-        }
-        ranked_matches(ctx, &hits, count, subject, |i, h| {
-            row.fill(Id::UNDEF);
-            if let Some(inp) = &input {
-                for &(from, to) in in_map.iter() {
-                    row[to] = inp.get(position(i), from);
-                }
-            }
-            let mut set = |c: Option<usize>, id: Id| -> bool {
-                let Some(c) = c else { return true };
-                if !row[c].is_undef() && row[c] != id {
-                    return false;
-                }
-                row[c] = id;
-                true
+        Ok(Some((hits, info, search_charge)))
+    };
+    let width = if parallel { 2 } else { 1 };
+    for run in (0..searches_len).step_by(width) {
+        let first = group(run);
+        let second = if width == 2 && run + 1 < searches_len {
+            group(run + 1)
+        } else {
+            None
+        };
+        let (a, b) = if second.is_some() {
+            rayon::join(|| search(first), || search(second))
+        } else {
+            (search(first), Ok(None))
+        };
+        for (binding, result) in [(first, a), (second, b)] {
+            let Some((hits, info, _search_charge)) = result? else {
+                continue;
             };
-            if !set(cs, Id(h.s)) || !set(cvec, Id(h.o)) || !set(cg, Id(h.g)) {
-                return Ok(());
+            let rows = binding.map(|b| b.1);
+            let count = rows.map_or_else(|| input.as_ref().map_or(1, Table::len), <[usize]>::len);
+            let position = |i: usize| rows.map_or(i, |rows| rows[i]);
+            let subject = |i: usize| match spec.subject {
+                PathEnd::Const(s) => Some(s),
+                PathEnd::Var(_) => input
+                    .as_ref()
+                    .zip(subject_col)
+                    .map(|(inp, c)| inp.get(position(i), c)),
+            };
+            searches += 1;
+            match &mut info_all {
+                None => info_all = Some(info),
+                Some(a) => {
+                    a.scored += info.scored;
+                    if a.method != info.method {
+                        a.method = "mixed";
+                    }
+                }
             }
-            if cscore.is_some() {
-                let score = match Id::from_f64(h.score as f64) {
-                    Some(id) => id,
-                    None => ctx.try_intern_value(&Value::Double((h.score as f64).into()))?,
+            ranked_matches(ctx, &hits, count, subject, |i, h| {
+                row.fill(Id::UNDEF);
+                if let Some(inp) = &input {
+                    for &(from, to) in in_map.iter() {
+                        row[to] = inp.get(position(i), from);
+                    }
+                }
+                let mut set = |c: Option<usize>, id: Id| -> bool {
+                    let Some(c) = c else { return true };
+                    if !row[c].is_undef() && row[c] != id {
+                        return false;
+                    }
+                    row[c] = id;
+                    true
                 };
-                if !set(cscore, score) {
+                if !set(cs, Id(h.s)) || !set(cvec, Id(h.o)) || !set(cg, Id(h.g)) {
                     return Ok(());
                 }
-            }
-            push_vector_row(ctx, &mut t, &row, prior_rows)
-        })?;
+                if cscore.is_some() {
+                    let score = match Id::from_f64(h.score as f64) {
+                        Some(id) => id,
+                        None => ctx.try_intern_value(&Value::Double((h.score as f64).into()))?,
+                    };
+                    if !set(cscore, score) {
+                        return Ok(());
+                    }
+                }
+                push_vector_row(ctx, &mut t, &row, prior_rows)
+            })?;
+        }
     }
     if let Some(i) = info_all {
         counters.insert("method".into(), i.method.into());
