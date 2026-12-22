@@ -301,11 +301,9 @@ call_options!(QueryOptions);
 /// returns an error, so only results read to their end are complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Execution {
-    /// Materialize the whole result before the response starts.
-    Eager,
-    /// Write the result from a cursor as it is computed.
+    /// Write the result from a cursor as it is computed, committing headers early.
     Streaming,
-    /// Stream the plans that measured faster and run the rest eagerly.
+    /// Execute through the cursor executor, buffering small responses before committing headers.
     Auto,
 }
 
@@ -335,7 +333,6 @@ impl AggregateErrors {
 impl Execution {
     fn as_str(self) -> &'static str {
         match self {
-            Execution::Eager => "eager",
             Execution::Streaming => "streaming",
             Execution::Auto => "auto",
         }
@@ -993,15 +990,10 @@ pub(crate) fn message_header(m: &str) -> String {
 /// A successful load may already have committed. Reject ambiguous receipts
 /// after the send loop so a malformed reply never triggers a second write.
 async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Result<Receipt> {
-    checked_receipt(resp, target, preview, false).await
+    checked_receipt(resp, target, preview).await
 }
 
-pub(crate) async fn checked_receipt(
-    resp: Resp,
-    target: &str,
-    preview: bool,
-    compact: bool,
-) -> Result<Receipt> {
+pub(crate) async fn checked_receipt(resp: Resp, target: &str, preview: bool) -> Result<Receipt> {
     let headers = resp.response.headers().clone();
     let request_id = ResponseMeta::of(&resp.response).request_id;
     let unknown = |reason: &str| Error::UnknownReceipt {
@@ -1010,7 +1002,7 @@ pub(crate) async fn checked_receipt(
         request_id: request_id.clone(),
         source: None,
     };
-    let mut result = decode_receipt(resp, compact && !preview)
+    let mut result = decode_receipt(resp)
         .await
         .map_err(|error| Error::UnknownReceipt {
             target: target.to_owned(),
@@ -1032,15 +1024,14 @@ pub(crate) async fn checked_receipt(
     let seq = body["commit"]["seq"]
         .as_u64()
         .ok_or_else(|| unknown("invalid commit"))?;
-    let legacy = compact && !preview && body.get("dataset").is_none() && result.committed.is_some();
-    if !legacy && result.commit.is_none() {
+    if result.commit.is_none() {
         return Err(unknown("invalid commit"));
     }
     let owner = body["datasetId"]
         .as_str()
         .filter(|s| uuid::Uuid::parse_str(s).is_ok())
         .ok_or_else(|| unknown("invalid dataset id"))?;
-    if !(legacy || body["dataset"] == dataset || body["dataset"] == format!("{dataset}@{branch}"))
+    if !(body["dataset"] == dataset || body["dataset"] == format!("{dataset}@{branch}"))
         || body.get("branch").is_some_and(|v| v != branch)
         || (branch != "main"
             && body["dataset"] == dataset
@@ -1144,7 +1135,7 @@ fn preview_head(
 pub(crate) async fn receipt(resp: Resp) -> Result<Receipt> {
     let target = resp.response.url().path().to_owned();
     let request_id = ResponseMeta::of(&resp.response).request_id;
-    decode_receipt(resp, false)
+    decode_receipt(resp)
         .await
         .map_err(|source| Error::UnknownReceipt {
             target,
@@ -1154,7 +1145,7 @@ pub(crate) async fn receipt(resp: Resp) -> Result<Receipt> {
         })
 }
 
-async fn decode_receipt(resp: Resp, compact: bool) -> Result<Receipt> {
+async fn decode_receipt(resp: Resp) -> Result<Receipt> {
     let meta = ResponseMeta::of(&resp.response);
     let dry_run = resp
         .response
@@ -1176,15 +1167,8 @@ async fn decode_receipt(resp: Resp, compact: bool) -> Result<Receipt> {
     } else {
         serde_json::Value::Null
     };
-    let legacy = compact
-        && body.get("dataset").is_none()
-        && body["committed"].is_boolean()
-        && body["commit"]
-            .as_object()
-            .is_some_and(|c| c.keys().all(|k| matches!(k.as_str(), "seq" | "ref")));
     let parsed: Option<ReceiptBody> =
-        if !legacy && !dry_run && (body.get("committed").is_some() || body.get("commit").is_some())
-        {
+        if !dry_run && (body.get("committed").is_some() || body.get("commit").is_some()) {
             Some(serde_json::from_slice(&bytes).map_err(|e| Error::parse("receipt", e))?)
         } else {
             None

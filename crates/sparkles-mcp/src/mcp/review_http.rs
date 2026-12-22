@@ -23,7 +23,7 @@ use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -41,7 +41,6 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/$/memory/{ds}/relink", post(relink))
         .route("/$/memory/{ds}/edit", post(edit))
         .route("/$/ingest/{ds}/profiles", get(list_profiles))
-        .route("/$/ingest/{ds}/settings", put(put_settings))
         .route(
             "/$/ingest/{ds}/profiles/{name}",
             get(get_profile).put(put_profile).delete(delete_profile),
@@ -276,37 +275,6 @@ async fn list_profiles(
         "keepText": s.keep_text,
         "profiles": s.profiles,
     })))
-}
-
-/// `PUT /$/ingest/{ds}/settings`: the `PATCH` of `/$/settings/{ds}/ingest`, so a member
-/// left out keeps its value and `null` falls back to the declared value or the default.
-async fn put_settings(
-    State(st): State<Arc<AppState>>,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-    AdminBody(body): AdminBody,
-) -> ApiResult<Json<Value>> {
-    if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
-    }
-    let ds = main_dataset(&st, &name)?;
-    let r = crate::settings::http::write(
-        st.clone(),
-        ds.clone(),
-        &crate::settings::INGEST,
-        crate::settings::http::Write::Patch(body),
-        &headers,
-    )
-    .await?;
-    let f: crate::settings::IngestFields = r.typed(&ds.name);
-    let mut out = json!({"dataset": ds.name, "keepText": f.keep_text});
-    if let Some(c) = f.confirm_tokens {
-        out["confirmTokens"] = c.into();
-    }
-    if let Some(c) = f.auto_confidence {
-        out["autoConfidence"] = c.into();
-    }
-    Ok(Json(out))
 }
 
 fn profile_name(n: &str) -> ApiResult<()> {

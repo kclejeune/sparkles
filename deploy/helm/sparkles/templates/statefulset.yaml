@@ -178,13 +178,13 @@ spec:
             {{- end }}
             {{- $hasWatchArg := false }}
             {{- range .Values.server.extraArgs }}
-            {{- if or (hasPrefix "--watch-config" .) (hasPrefix "--no-watch-config" .) }}
+            {{- if hasPrefix "--watch-config" . }}
             {{- $hasWatchArg = true }}
             {{- end }}
             {{- end }}
             {{- if not $hasWatchArg }}
             {{- if not .Values.server.watchConfig }}
-            - --no-watch-config
+            - --watch-config=false
             {{- else if $watched }}
             - --watch-config
             {{- end }}

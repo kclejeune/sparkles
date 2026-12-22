@@ -37,9 +37,9 @@ pub struct QueryArgs {
     /// format always prints the full answer. JSON Lines requires a local or live query.
     #[arg(long)]
     pub results: Option<String>,
-    /// Engine execution mode. Streaming text output uses TSV. The full text table
-    /// needs eager execution. Remote queries use the server default when omitted.
-    #[arg(long, value_parser = ["eager", "streaming", "auto"])]
+    /// Engine execution mode. Both `auto` (the default) and `streaming` run through the
+    /// cursor executor. Remote queries use the server default when omitted.
+    #[arg(long, value_parser = ["streaming", "auto"])]
     pub execution: Option<String>,
     /// Print the query plan instead of executing
     #[arg(long)]
@@ -309,26 +309,13 @@ pub fn run(
         plan: explain,
         ..Default::default()
     })?;
-    if explain && mode == ExecutionMode::Eager {
+    if explain && plan_format.as_deref() == Some("text") {
         let (sse, plan) = sparkles::sparql::explain(snap, &q, &qopts)?;
         return report::read_stdout(|out| {
-            if plan_format.as_deref() == Some("json") || (plan_format.is_none() && fmt == "json") {
-                write!(
-                    out,
-                    r#"{{"version":{},"type":"plan","execution":"eager","plan":"#,
-                    report::VERSION
-                )?;
-                serde_json::to_writer(&mut *out, &plan)?;
-                writeln!(out, "}}")?;
-            } else {
-                writeln!(out, "{sse}\n")?;
-                print_plan(&plan, out)?;
-            }
+            writeln!(out, "{sse}\n")?;
+            print_plan(&plan, out)?;
             Ok(())
         });
-    }
-    if plan_format.as_deref() == Some("text") {
-        bail!("a text plan requires eager execution");
     }
     let preview = implicit && !explain && io::stdout().is_terminal();
     let mut options = sparkles::sparql::cursor::CursorOptions::default();
@@ -355,10 +342,8 @@ pub fn run(
         // ASK is a single value. Keep the legacy yes/no rendering when no
         // execution or format was requested, even when stdout is redirected.
         let table = fmt == "text"
-            && (mode == ExecutionMode::Eager && !implicit
-                || implicit
-                    && cursor.kind() == QueryKind::Ask
-                    && (execution.is_none() || mode == ExecutionMode::Eager));
+            && (!implicit && mode == ExecutionMode::Eager
+                || implicit && cursor.kind() == QueryKind::Ask && execution.is_none());
         if preview {
             let mut bounded = Preview::new(out);
             let result = write_answer(&mut cursor, &fmt, table, store, &mut bounded);

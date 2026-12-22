@@ -566,7 +566,7 @@ async fn admin_responses_match_their_schemas() {
     .await;
     until(&app, "/$/vector/h/v1", |j| j["state"] == "ready").await;
     put(
-        "/$/evidence/h/settings",
+        "/$/settings/h/evidence",
         json!({ "format": 1, "profile": 1, "enabled": true,
                 "sourceRecords": ["urn:ev:s"], "proposals": ["urn:ev:p"] }),
     )

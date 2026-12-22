@@ -37,7 +37,8 @@ fn text_dict_install_list_and_search() {
     // a layout that does not suit the name is refused
     expect(
         &[
-            "text-dict",
+            "index",
+            "dict",
             "install",
             "ja-dict",
             "--from",
@@ -50,7 +51,8 @@ fn text_dict_install_list_and_search() {
     );
     expect(
         &[
-            "text-dict",
+            "index",
+            "dict",
             "install",
             "zh-dict",
             "--from",
@@ -63,7 +65,7 @@ fn text_dict_install_list_and_search() {
         dicts,
         0,
     );
-    let o = expect(&["text-dict", "list", "--json", "--dir", dicts], dicts, 0);
+    let o = expect(&["index", "dict", "list", "--json", "--dir", dicts], dicts, 0);
     let rows: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     let rows = rows.as_array().unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -85,7 +87,9 @@ fn text_dict_install_list_and_search() {
     );
     expect(
         &[
-            "text-index",
+            "index",
+            "text",
+            "build",
             "--loc",
             db,
             "--predicate",

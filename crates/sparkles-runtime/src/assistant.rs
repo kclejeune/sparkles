@@ -361,7 +361,7 @@ pub fn ask_status(st: &AppState, s: &AssistantSettings) -> Result<(), &'static s
         return Err("this server has no model providers (serve --model-config)");
     };
     if !s.enabled {
-        return Err("the dataset has no assistant (PUT /$/assistant/{ds} with enabled)");
+        return Err("the dataset has no assistant (PUT /$/settings/{ds}/assistant with enabled)");
     }
     if !s.ask {
         return Err("asking is turned off for the dataset (ask: false)");
@@ -1683,7 +1683,7 @@ pub fn feedback(
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/assistant/{ds}", get(get_settings).put(put_settings))
+        .route("/$/assistant/{ds}", get(get_settings))
         .route("/$/asks/{ds}", get(list_asks).delete(delete_asks))
         .route("/$/asks/{ds}/{id}/feedback", post(post_feedback))
         .route("/$/models/usage", get(usage))
@@ -1760,26 +1760,6 @@ fn settings_json(st: &AppState, s: &AssistantSettings) -> Value {
 async fn get_settings(State(st): St, Path(name): Path<String>) -> ApiResult<Json<Value>> {
     let ds = dataset(&st, &name)?;
     Ok(Json(settings_json(&st, &settings(&st, &ds))))
-}
-
-/// `PUT /$/assistant/{ds}`: the `PUT` of `/$/settings/{ds}/assistant`, with the
-/// answer of `GET`.
-async fn put_settings(
-    State(st): St,
-    Path(name): Path<String>,
-    headers: axum::http::HeaderMap,
-    AdminBody(body): AdminBody,
-) -> ApiResult<Json<Value>> {
-    let ds = dataset(&st, &name)?;
-    let r = crate::settings::http::write(
-        st.clone(),
-        ds.clone(),
-        &crate::settings::ASSISTANT,
-        crate::settings::http::Write::Put(body),
-        &headers,
-    )
-    .await?;
-    Ok(Json(settings_json(&st, &r.typed(&ds.name))))
 }
 
 #[derive(Deserialize, Default)]

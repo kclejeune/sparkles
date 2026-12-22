@@ -206,7 +206,7 @@ pub(crate) use gsp::{lookup_param, tabular_lookup};
 #[cfg(test)]
 pub use params::query_options_for_test;
 use params::{
-    CancelBody, content_type, format_param, query_options, query_reasoning, truthy, update_timeout,
+    content_type, format_param, query_options, query_reasoning, truthy, update_timeout,
 };
 pub use params::{
     OutFormat, Params, SPARKLES_REASONING, WriteDeadline, aggregate_errors_param, author,
@@ -225,8 +225,8 @@ use shacl::{forms_check, forms_model, forms_save, shacl, skos_shapes};
 
 pub use sparql::{QUICK, execute_update, io_profile, run_query, warm_up_query};
 use sparql::{
-    Ran, dataset_root, explain, params_wants_sparkles, query_endpoint, serialize_result,
-    stream_end_log, update_endpoint,
+    dataset_root, explain, params_wants_sparkles, query_endpoint, serialize_result, stream_end_log,
+    update_endpoint,
 };
 
 pub use tasks::{algo_view_metrics, backup, redact_json_paths, redact_paths, task_start_check};

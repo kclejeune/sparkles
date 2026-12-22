@@ -4,7 +4,7 @@ use crate::{RdfFormat, SolutionsFormat, jena_formats};
 #[tokio::test]
 async fn negotiation_respects_exclusions_and_form_across_execution_modes() {
     let s = server();
-    for mode in ["eager", "auto", "streaming"] {
+    for mode in ["auto", "streaming"] {
         let query = |text: &str, accept: &str, extra: &str| {
             Request::post(format!("/ds/sparql?execution={mode}{extra}"))
                 .header(header::CONTENT_TYPE, "application/sparql-query")
@@ -97,7 +97,7 @@ async fn negotiation_respects_exclusions_and_form_across_execution_modes() {
 async fn jena_select_protobuf_falls_back_only_for_a_lone_positive_range() {
     let s = server();
     const PROTOBUF: &str = "application/sparql-results+protobuf";
-    for mode in ["eager", "auto", "streaming"] {
+    for mode in ["auto", "streaming"] {
         let uri = format!("/ds/sparql?execution={mode}&query=SELECT%20*%20%7B%7D");
         let r = get_accept(&s.app, &uri, Some(PROTOBUF)).await;
         assert_eq!(r.status, StatusCode::OK, "{mode} {}", r.text());
@@ -174,7 +174,7 @@ async fn atomic_documents_have_separate_blank_nodes_and_one_commit() {
 #[tokio::test]
 async fn repeated_ranges_and_overrides_choose_the_actual_writer() {
     let s = server();
-    for mode in ["eager", "auto", "streaming"] {
+    for mode in ["auto", "streaming"] {
         let request = |text: &'static str, extra: &str, ranges: &[&str]| {
             let mut req = Request::post(format!("/ds/sparql?execution={mode}{extra}"))
                 .header(header::CONTENT_TYPE, "application/sparql-query");

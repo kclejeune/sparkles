@@ -126,8 +126,13 @@ fn req(method: &str, uri: &str, body: Value) -> Request<Body> {
 }
 
 async fn put_settings(app: &Router, s: Value) -> (StatusCode, Value) {
-    let (st, b) = send(app, req("PUT", "/$/assistant/org", s)).await;
-    (st, serde_json::from_str(&b).unwrap_or(Value::Null))
+    let (st, b) = send(app, req("PUT", "/$/settings/org/assistant", s)).await;
+    let v: Value = serde_json::from_str(&b).unwrap_or(Value::Null);
+    if st.is_success() {
+        (st, v.get("effective").cloned().unwrap_or(v))
+    } else {
+        (st, v)
+    }
 }
 
 /// The events of a server-sent event stream, in order.

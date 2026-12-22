@@ -369,7 +369,7 @@ mod remote {
         let d = tempfile::tempdir().unwrap();
         let (_child, port) = crate::common::ServerProcess::start(
             crate::common::serve()
-                .args(["--mem", "ds", "--idle-release-ms", "0"])
+                .args(["--mem", "ds"])
                 .arg("--data")
                 .arg(d.path().join("data")),
             &d.path().join("server.log"),

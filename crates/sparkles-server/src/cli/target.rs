@@ -339,7 +339,6 @@ impl clap::FromArgMatches for CheckTargets {
                 | "dataset"
                 | "branch"
                 | "index"
-                | "vector"
                 | "memory"
                 | "graphrag"
                 | "views"
@@ -355,8 +354,7 @@ impl clap::FromArgMatches for CheckTargets {
             return Ok(Self);
         }
         let parent = args;
-        let vector =
-            name == "vector" || (name == "index" && args.subcommand_name() == Some("vector"));
+        let vector = name == "index" && args.subcommand_name() == Some("vector");
         while let Some((_, child)) = args.subcommand() {
             args = child;
         }

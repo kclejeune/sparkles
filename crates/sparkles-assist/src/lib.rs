@@ -215,15 +215,15 @@ mod integration_hook_tests {
         .await;
         assert_eq!(s, StatusCode::OK);
         let (s, v) = send(
-            "PUT",
-            "/$/ingest/slurp/settings",
+            "PATCH",
+            "/$/settings/slurp/ingest",
             Some(json!({"keepText": false})),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(
-            v,
-            json!({"dataset": "slurp", "keepText": false, "confirmTokens": 1000})
+            v["effective"],
+            json!({"keepText": false, "confirmTokens": 1000})
         );
         let ds = st.get("slurp").unwrap();
         let file: Value = serde_json::from_slice(
@@ -242,14 +242,14 @@ mod integration_hook_tests {
         assert_eq!(s.confirm_tokens, Some(1000));
         assert!(s.profiles.contains_key("notes"));
         let (_, v) = send(
-            "PUT",
-            "/$/ingest/slurp/settings",
+            "PATCH",
+            "/$/settings/slurp/ingest",
             Some(json!({"confirmTokens": 5, "keepText": null})),
         )
         .await;
         assert_eq!(
-            v,
-            json!({"dataset": "slurp", "keepText": true, "confirmTokens": 5})
+            v["effective"],
+            json!({"keepText": true, "confirmTokens": 5})
         );
         let (s, _) = send("DELETE", "/$/settings/slurp/ingest", None).await;
         assert_eq!(s, StatusCode::OK);
@@ -280,7 +280,7 @@ mod integration_hook_tests {
         let app = crate::router(st);
         let req = Request::builder()
             .method("PUT")
-            .uri("/$/ingest/org/settings")
+            .uri("/$/settings/org/ingest")
             .header("content-type", "application/json")
             .body(Body::from(json!({"keepText": false}).to_string()))
             .unwrap();

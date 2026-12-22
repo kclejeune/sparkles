@@ -231,7 +231,7 @@ fn file_query<'a>(options: &[&'a str], text: &'a str) -> Vec<&'a str> {
 fn query_machine_payloads_and_status() {
     let f = Fixture::new();
 
-    for execution in ["eager", "streaming"] {
+    for execution in ["auto", "streaming"] {
         for (format, expected) in [
             ("json", SELECT_JSON),
             ("application/sparql-results+json", SELECT_JSON),

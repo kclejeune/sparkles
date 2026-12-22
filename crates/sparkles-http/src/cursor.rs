@@ -59,24 +59,6 @@ pub struct AutoRequest<'a> {
     pub quick_key: u64,
 }
 
-/// Outcome of [`run_in_place`] or [`run_auto_pool`].
-#[allow(clippy::large_enum_variant)]
-pub enum AutoOutcome {
-    /// A collected result, which the automatic route no longer produces but whose
-    /// response path the in-place eager route of tests shares.
-    Eager {
-        result: sparkles::sparql::QueryResult,
-        seq: u64,
-        resolved: Option<sparkles::history::Resolved>,
-        t0: Option<std::time::SystemTime>,
-        began: Instant,
-        guard: Registration,
-        prefixes: std::collections::BTreeMap<String, String>,
-    },
-    /// A cursor opened and produced a complete or streaming HTTP response.
-    Responded(axum::response::Response),
-}
-
 /// How an opened execution is answered: everything of [`Request`] except what opening
 /// it needed.
 pub(super) struct Serve {
@@ -507,7 +489,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
     // `Sparkles-Describe-Truncated` as the eager answer does.
     let early = !(options.describe.max_triples.is_some() && names_describe(&query));
     let open_ds = ds.clone();
-    let opened = stream::open_and_serialize_controlled::<(), OpenMeta, OpenState, _, _, _>(
+    let opened = stream::open_and_serialize_controlled::<OpenMeta, OpenState, _, _, _>(
         limit,
         early,
         timeouts,
@@ -544,7 +526,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
                 t0,
                 waits: control.clone(),
             });
-            Ok(stream::Opened::Cursor {
+            Ok(stream::Opened {
                 meta: OpenMeta {
                     seq,
                     resolved,
@@ -599,23 +581,21 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
     .await
     .map_err(|e| with_timeout(e, timeout))?;
 
-    match opened {
-        stream::OpenedSerialized::Eager(()) => unreachable!("streaming never returns eager"),
-        stream::OpenedSerialized::Cursor { meta, serialized } => finish_serialized_response(
-            &ds,
-            &params,
-            &uri,
-            guard,
-            timeout,
-            inferences,
-            meta,
-            None,
-            serialized,
-            &ended,
-            &failed_plan,
-            deferred,
-        ),
-    }
+    let stream::OpenedSerialized { meta, serialized } = opened;
+    finish_serialized_response(
+        &ds,
+        &params,
+        &uri,
+        guard,
+        timeout,
+        inferences,
+        meta,
+        None,
+        serialized,
+        &ended,
+        &failed_plan,
+        deferred,
+    )
 }
 
 /// Pool route for `execution=auto` when not running in place: opens the query's cursor and
@@ -625,7 +605,7 @@ pub(super) async fn run_auto_pool(
     req: AutoRequest<'_>,
     formats: Formats,
     body: axum::body::Bytes,
-) -> ApiResult<AutoOutcome> {
+) -> ApiResult<axum::response::Response> {
     let AutoRequest {
         timeouts,
         query,
@@ -651,7 +631,6 @@ pub(super) async fn run_auto_pool(
         .iter()
         .map(|(a, b)| (a.clone(), b.clone()))
         .collect::<Vec<_>>();
-    let eager_prefixes = prefix_map.clone();
     let dataset_id = ds.store.dataset_id().to_string();
 
     let completed: Arc<parking_lot::Mutex<Option<Ended>>> = Default::default();
@@ -678,66 +657,55 @@ pub(super) async fn run_auto_pool(
             let t0 = sparkles_runtime::otel::start();
             let (snap, resolved) = history::snapshot_for(&open_ds, at.as_ref(), &options)?;
             let seq = snap.commit;
-            let ran = super::sparql::parse_cache::query_execution_with_plan_cached(
+            let cursor = match super::sparql::parse_cache::query_execution_with_plan_cached(
                 snap,
                 &query,
                 &options,
                 &Default::default(),
                 ExecutionMode::Auto,
-            )
-            .map(|execution| match execution {
-                QueryExecution::Eager(r) => Ran::Eager(r.into_result()),
-                cursor => Ran::Cursor(Box::new(cursor)),
+            ) {
+                Ok(cursor) => cursor,
+                Err(f) => return Err(query_failure_error(f, failed_plan_flag, seq)),
+            };
+            #[cfg(test)]
+            route_stats::note_pool_auto(quick_key);
+            let derived = cursor.reasoning();
+            let warning = cursor.read_warning();
+            let algorithmic = cursor.uses_algorithms();
+            let kind = cursor.kind();
+            let fmt = ResolvedFormat::new(kind, formats.check(kind)?);
+            let control = stream::StreamControl::new(
+                cursor.cancellation_token(),
+                cursor.deadline(),
+                cursor.deadline_pause(),
+                timeout,
+            );
+            let began = Instant::now();
+            *report_state_open.lock() = Some(SharedReportState {
+                began,
+                kind,
+                t0,
+                waits: control.clone(),
             });
-            match ran {
-                Ok(Ran::Eager(r)) => {
-                    tracing::debug!(target: "sparkles::http::cursor", "query executed in {:?} ({} results)", t.elapsed(), r.len());
-                    Ok(stream::Opened::Eager((r, seq, resolved, t0, t)))
-                }
-                Ok(Ran::Cursor(cursor)) => {
-                    let cursor = *cursor;
-                    #[cfg(test)]
-                    route_stats::note_pool_auto(quick_key);
-                    let derived = cursor.reasoning();
-                    let warning = cursor.read_warning();
-                    let algorithmic = cursor.uses_algorithms();
-                    let kind = cursor.kind();
-                    let fmt = ResolvedFormat::new(kind, formats.check(kind)?);
-                    let control = stream::StreamControl::new(
-                        cursor.cancellation_token(),
-                        cursor.deadline(),
-                        cursor.deadline_pause(),
-                        timeout,
-                    );
-                    let began = Instant::now();
-                    *report_state_open.lock() = Some(SharedReportState {
-                        began,
-                        kind,
-                        t0,
-                        waits: control.clone(),
-                    });
-                    Ok(stream::Opened::Cursor {
-                        meta: OpenMeta {
-                            seq,
-                            resolved,
-                            derived,
-                            warning,
-                            algorithmic,
-                            fmt,
-                            t0,
-                            quick_began: t,
-                        },
-                        control,
-                        state: OpenState {
-                            cursor,
-                            seq,
-                            fmt,
-                            keep_plan: sparkles_runtime::otel::wants_plan(t0),
-                        },
-                    })
-                }
-                Err(f) => Err(query_failure_error(f, failed_plan_flag, seq)),
-            }
+            Ok(stream::Opened {
+                meta: OpenMeta {
+                    seq,
+                    resolved,
+                    derived,
+                    warning,
+                    algorithmic,
+                    fmt,
+                    t0,
+                    quick_began: t,
+                },
+                control,
+                state: OpenState {
+                    cursor,
+                    seq,
+                    fmt,
+                    keep_plan: sparkles_runtime::otel::wants_plan(t0),
+                },
+            })
         },
         move |mut state, writer| {
             write_cursor_execution(
@@ -780,49 +748,27 @@ pub(super) async fn run_auto_pool(
             return Err(with_timeout(e, timeout));
         }
     };
-    match opened {
-        stream::OpenedSerialized::Eager((result, seq, resolved, t0, began)) => {
-            Ok(AutoOutcome::Eager {
-                result,
-                seq,
-                resolved,
-                t0,
-                began,
-                guard,
-                prefixes: eager_prefixes,
-            })
-        }
-        stream::OpenedSerialized::Cursor { meta, serialized } => {
-            let quick = Some((quick_key, meta.quick_began));
-            let resp = finish_serialized_response(
-                &ds,
-                params,
-                uri,
-                guard,
-                timeout,
-                inferences,
-                meta,
-                quick,
-                serialized,
-                &ended,
-                &failed_plan,
-                deferred,
-            )?;
-            Ok(AutoOutcome::Responded(resp))
-        }
-    }
+    let stream::OpenedSerialized { meta, serialized } = opened;
+    let quick = Some((quick_key, meta.quick_began));
+    finish_serialized_response(
+        &ds,
+        params,
+        uri,
+        guard,
+        timeout,
+        inferences,
+        meta,
+        quick,
+        serialized,
+        &ended,
+        &failed_plan,
+        deferred,
+    )
 }
 
 #[allow(clippy::large_enum_variant)]
 enum InPlaceWork {
     OpenErr(ApiError),
-    Eager(
-        sparkles::sparql::QueryResult,
-        u64,
-        Option<sparkles::history::Resolved>,
-        Option<std::time::SystemTime>,
-        Instant,
-    ),
     CursorWhole {
         body: axum::body::Bytes,
         bytes: u64,
@@ -864,7 +810,7 @@ pub(super) async fn run_in_place(
     ds: Arc<Dataset>,
     req: AutoRequest<'_>,
     formats: Formats,
-) -> ApiResult<AutoOutcome> {
+) -> ApiResult<axum::response::Response> {
     run_in_place_mode(ds, req, ExecutionMode::Auto, Some(formats)).await
 }
 
@@ -873,7 +819,7 @@ pub async fn run_in_place_with_mode(
     ds: Arc<Dataset>,
     req: AutoRequest<'_>,
     mode: ExecutionMode,
-) -> ApiResult<AutoOutcome> {
+) -> ApiResult<axum::response::Response> {
     run_in_place_mode(ds, req, mode, None).await
 }
 
@@ -882,7 +828,7 @@ async fn run_in_place_mode(
     req: AutoRequest<'_>,
     mode: ExecutionMode,
     formats: Option<Formats>,
-) -> ApiResult<AutoOutcome> {
+) -> ApiResult<axum::response::Response> {
     let AutoRequest {
         timeouts,
         query,
@@ -938,14 +884,6 @@ async fn run_in_place_mode(
         ) {
             Ok(exec) => exec,
             Err(f) => return InPlaceWork::OpenErr(query_failure_error(f, failed_plan_flag, seq)),
-        };
-        let execution = match execution {
-            QueryExecution::Eager(r) => {
-                let r = r.into_result();
-                tracing::debug!(target: "sparkles::http::cursor", "query executed in {:?} ({} results)", t.elapsed(), r.len());
-                return InPlaceWork::Eager(r, seq, resolved, t0, t);
-            }
-            other => other,
         };
         let derived = execution.reasoning();
         let warning = execution.read_warning();
@@ -1228,15 +1166,6 @@ async fn run_in_place_mode(
             QUICK.record(quick_key, f64::INFINITY);
             Err(with_timeout(e, timeout))
         }
-        InPlaceWork::Eager(result, seq, resolved, t0, began) => Ok(AutoOutcome::Eager {
-            result,
-            seq,
-            resolved,
-            t0,
-            began,
-            guard,
-            prefixes: prefix_map,
-        }),
         InPlaceWork::CursorWhole {
             body,
             bytes,
@@ -1284,7 +1213,7 @@ async fn run_in_place_mode(
                 Body::from(body),
             );
             response.extensions_mut().insert(deferred);
-            Ok(AutoOutcome::Responded(response))
+            Ok(response)
         }
         InPlaceWork::CursorFailed {
             error,
@@ -1338,7 +1267,7 @@ async fn run_in_place_mode(
             }
             let mut response = api_err.into_response();
             response.extensions_mut().insert(deferred);
-            Ok(AutoOutcome::Responded(response))
+            Ok(response)
         }
         InPlaceWork::CursorHandoff {
             mut writer,
@@ -1429,7 +1358,7 @@ async fn run_in_place_mode(
                 &failed_plan,
                 deferred,
             )?;
-            Ok(AutoOutcome::Responded(resp))
+            Ok(resp)
         }
         InPlaceWork::CursorFallback { cursor, meta } => {
             let resp = serve(
@@ -1453,7 +1382,7 @@ async fn run_in_place_mode(
                 },
             )
             .await?;
-            Ok(AutoOutcome::Responded(resp))
+            Ok(resp)
         }
     }
 }

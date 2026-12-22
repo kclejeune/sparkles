@@ -236,7 +236,7 @@ fn remote_mixed_upload_and_streamed_patches_return_checked_receipts() {
     let p = d.path();
     let (_child, port) = common::ServerProcess::start(
         common::serve()
-            .args(["--mem", "ds", "--idle-release-ms", "0"])
+            .args(["--mem", "ds"])
             .arg("--data")
             .arg(p.join("data")),
         &p.join("server.log"),

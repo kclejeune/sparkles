@@ -219,7 +219,7 @@ async fn a45_model_text_is_checked_against_the_plan() {
     });
     let mock = MockModel::start(move |_, _| (200, mock::openai(&answer.to_string())));
     let (_, app) = app(Some(&mock.url()), 50);
-    let r = Request::put("/$/assistant/org")
+    let r = Request::put("/$/settings/org/assistant")
         .header("content-type", "application/json")
         .body(Body::from(
             json!({ "enabled": true, "explain": true }).to_string(),

@@ -150,25 +150,11 @@ pub(super) fn assist(p: &mut Paths) {
             .see("memory-settings")
             .ok("The effective settings.", "MemorySettings");
 
-        PUT "/$/memory/{ds}" => "putMemorySettings", "Set the memory settings"
-            .doc("Makes the effective memory settings equal to the body, as `PUT /$/settings/{ds}/memory` does.")
-            .see("memory-settings")
-            .json_req("MemorySettings")
-            .ok("The effective settings.", "MemorySettings")
-            .errors(&[400]);
-
         GET "/$/evidence/{ds}/settings" => "getEvidenceSettings", "Get the evidence settings"
             .doc("Needs `admin` on the dataset. Answers the disabled defaults before the first configuration.")
             .see("evidence-settings")
             .ok("The settings and their protection.", "EvidenceSettingsStatus")
             .errors(&[503]);
-
-        PUT "/$/evidence/{ds}/settings" => "putEvidenceSettings", "Set the evidence settings"
-            .doc("Needs `admin` on the dataset. Records complete settings and protects every graph of their roles. A configuration that would stop protecting a graph, change a field locked by `serve --settings` (`locked-by-config`), or race with another change is a `409` that writes nothing.")
-            .see("evidence-settings")
-            .json_req("EvidenceSettings")
-            .ok("The settings and their protection.", "EvidenceSettingsStatus")
-            .errors(&[400, 409, 503]);
 
         POST "/$/evidence/{ds}/detach" => "detachEvidenceGraph", "Stop protecting an evidence graph"
             .doc("Needs `admin` on the dataset. Ordinary writes can change the graph until the settings are recorded again. Refused with `409 locked-by-config` when `serve --settings` locks evidence enabled and locks a role or policy requiring the graph.")
@@ -450,13 +436,6 @@ pub(super) fn assist(p: &mut Paths) {
             .see("ingest-profiles")
             .ok("The settings and profiles.", "IngestProfiles");
 
-        PUT "/$/ingest/{ds}/settings" => "putIngestSettings", "Set the ingest settings"
-            .doc("Changes the settings members of the `ingest` kind as `PATCH /$/settings/{ds}/ingest` does. Needs `admin` on the dataset.")
-            .see("ingest-profiles")
-            .json_req("IngestSettingsRequest")
-            .ok("The stored setting.", "IngestSettingsRequest")
-            .errors(&[400]);
-
         POST "/$/ingest/{ds}" => "startIngest", "Ingest a document"
             .doc("Starts an ingestion task: converts the document, registers it as a source on a review branch, and extracts its facts with the `extract` role into proposals there. A CSV or TSV file gets a C05 mapping draft instead, and nothing is written. Needs `read` on the dataset; every write runs as the caller, so it needs what `register_source` and `assert_facts` need. A PDF that needs OCR on a server without it fails with `needs-ocr` and its pages. In `claims` mode the source is registered and its facts are proposed as claims of one evidence batch in a single commit, which needs what `POST /{ds}/claims` needs.")
             .see("ingestion")
@@ -584,13 +563,6 @@ pub(super) fn assist(p: &mut Paths) {
             .doc("The dataset's effective assistant settings with a `status` that says whether asking works, and why not when it does not.")
             .see("assistant-settings")
             .ok("The settings and their status.", "AssistantSettings");
-
-        PUT "/$/assistant/{ds}" => "putAssistantSettings", "Set the assistant settings"
-            .doc("Makes the effective assistant settings equal to the body, as `PUT /$/settings/{ds}/assistant` does, and answers in the shape of `GET`. Providers and models must be ones the server configuration names, and an `endpoint` or `apiKey` anywhere is refused.")
-            .see("assistant-settings")
-            .json_req("AssistantSettings")
-            .ok("The stored settings and their status.", "AssistantSettings")
-            .errors(&[400]);
 
         GET "/$/graphrag/{ds}" => "getGraphrag", "Read the state of the community reports"
             .doc("The settings in force, the reports by status, the communities by level and the last build. A caller for whom the reports graph is not proven gets `available: false` and nothing derived from the reports. A dataset admin also gets the budget and the accounting anomalies.")

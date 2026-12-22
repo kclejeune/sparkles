@@ -171,13 +171,13 @@ async fn an_algorithm_inside_exists_over_an_empty_pattern_streams() {
             .unwrap();
         let streamed = send(&s.app, req).await;
         assert_eq!(streamed.status, StatusCode::OK, "{q}: {}", streamed.text());
-        let req = Request::post("/ds/sparql?execution=eager")
+        let req = Request::post("/ds/sparql?execution=auto")
             .header(header::CONTENT_TYPE, "application/sparql-query")
             .header(header::ACCEPT, "application/sparql-results+json")
             .body(Body::from(q.to_string()))
             .unwrap();
-        let eager = send(&s.app, req).await;
-        assert_eq!(eager.status, StatusCode::OK, "{q}: {}", eager.text());
+        let auto = send(&s.app, req).await;
+        assert_eq!(auto.status, StatusCode::OK, "{q}: {}", auto.text());
         let rows = |r: &Resp| {
             let mut rows = r.json()["results"]["bindings"]
                 .as_array()
@@ -188,7 +188,7 @@ async fn an_algorithm_inside_exists_over_an_empty_pattern_streams() {
             rows.sort();
             rows
         };
-        assert_eq!(rows(&streamed), rows(&eager), "{q}");
+        assert_eq!(rows(&streamed), rows(&auto), "{q}");
     }
 }
 
@@ -424,12 +424,11 @@ async fn a_quick_budgeted_ask_stays_quick_on_repeated_automatic_http_requests() 
         assert!(crate::QUICK.is_quick(key));
     }
     assert_eq!(crate::inline::ran_by_key(key), 4);
-    // A quick history steers automatic requests only. An eager ASK pulls its keyed join
-    // as an automatic one does (item 827), so a row limit below the join's first reads
-    // refuses it.
-    let eager = budgeted_ask(&s.app, name, "execution=eager&max-rows=1").await;
-    assert_eq!(eager.status, StatusCode::INSUFFICIENT_STORAGE);
-    assert_eq!(eager.json()["budget"], "rows");
+    // A quick history steers automatic requests only. A lowered row budget refuses it
+    // and clears quick history.
+    let limited = budgeted_ask(&s.app, name, "execution=auto&max-rows=1").await;
+    assert_eq!(limited.status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(limited.json()["budget"], "rows");
     assert!(!crate::QUICK.is_quick(key));
     let recovered = budgeted_ask(&s.app, name, "execution=auto&max-rows=1024").await;
     assert_eq!(recovered.status, StatusCode::OK, "{}", recovered.text());
@@ -437,14 +436,14 @@ async fn a_quick_budgeted_ask_stays_quick_on_repeated_automatic_http_requests() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_quick_eager_ask_keeps_auto_when_a_repeated_http_request_lowers_its_budget() {
-    let name = "quick-eager-ask";
+async fn a_quick_auto_ask_keeps_auto_when_a_repeated_http_request_lowers_its_budget() {
+    let name = "quick-auto-ask";
     let s = budgeted_ask_server(name);
     let key = crate::inline::QuickQueries::key(name, BUDGETED_ASK);
     crate::QUICK.ignore_time(key);
-    let eager = budgeted_ask(&s.app, name, "execution=eager&max-rows=8192").await;
-    assert_eq!(eager.status, StatusCode::OK, "{}", eager.text());
-    assert_eq!(eager.json()["boolean"], true);
+    let initial = budgeted_ask(&s.app, name, "execution=auto&max-rows=8192").await;
+    assert_eq!(initial.status, StatusCode::OK, "{}", initial.text());
+    assert_eq!(initial.json()["boolean"], true);
     assert!(crate::QUICK.is_quick(key));
     for run in 0..3 {
         let r = budgeted_ask(&s.app, name, "execution=auto&max-rows=1024").await;
@@ -606,7 +605,7 @@ async fn a_first_run_that_fails_to_answer_sends_the_next_run_to_the_pool() {
     let q = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
     let key = crate::inline::QuickQueries::key("big", q);
     for _ in 0..2 {
-        let r = send(&s.app, request(q, "execution=eager&max-result-mb=1")).await;
+        let r = send(&s.app, request(q, "execution=auto&max-result-mb=1")).await;
         assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
     }
     assert_eq!(

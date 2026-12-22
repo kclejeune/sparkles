@@ -82,10 +82,8 @@ pub struct ProtectionCfg {
     /// prefixes of the pattern
     #[serde(default)]
     pub prefixes: BTreeMap<String, String>,
-    /// hide the graph of materialized inferences from a caller it applies to
-    #[serde(default = "yes")]
-    pub hide_inferences: bool,
-    /// Explicit inference policy takes precedence over the legacy boolean.
+    /// How the protection treats `urn:x-sparkles:inferred`: `"hide"` (default), `"show"`,
+    /// or `"supported"`.
     #[serde(default)]
     pub inferences: Option<Inferences>,
 }
@@ -145,9 +143,9 @@ impl ProtectionCfg {
             },
             pattern: self.pattern.clone(),
             prefixes: self.prefixes.clone(),
-            hide_inferences: self.inferences.map_or(self.hide_inferences, |mode| {
-                matches!(mode, Inferences::Hide)
-            }),
+            hide_inferences: self
+                .inferences
+                .is_none_or(|mode| matches!(mode, Inferences::Hide)),
         }
     }
 
@@ -1269,10 +1267,9 @@ mod tests {
     const HASH: &str = "sha256:6b3a55e0261b0304143f805a24924d0c1c44524821305f31d9277843b8a10f4e";
 
     #[test]
-    fn inference_modes_keep_the_safe_legacy_default() {
+    fn inference_modes_default_to_hide_and_reject_legacy_flag() {
         for (value, hide, supported) in [
             ("", true, false),
-            ("hide_inferences = false", false, false),
             ("inferences = 'hide'", true, false),
             ("inferences = 'show'", false, false),
             ("inferences = 'supported'", false, true),
@@ -1288,6 +1285,8 @@ mod tests {
                 supported
             );
         }
+        let legacy = "version = 1\n[[protections]]\nname = 'private'\ndataset = 'ds'\npredicates = ['urn:p']\nhide_inferences = false";
+        assert!(FileConfig::parse(legacy).is_err());
     }
 
     #[test]

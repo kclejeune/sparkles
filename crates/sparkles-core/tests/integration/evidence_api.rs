@@ -58,8 +58,6 @@ fn evidence_public_api_preserves_core_result_and_control_signatures() {
     ) -> Result<write::Plan> = write::plan;
     let _write_digest: fn(RecordKind, &[Triple], &Control) -> Result<Sha256Digest> =
         write::record_digest;
-    let _write_legacy_digest: fn(RecordKind, &[Triple], &Control) -> Result<Sha256Digest> =
-        write::legacy_record_digest;
     let _planned_matches: fn(&write::PlannedRecord, Sha256Digest, &Control) -> Result<bool> =
         write::PlannedRecord::matches_recorded_digest;
     let _plan_quads: fn(

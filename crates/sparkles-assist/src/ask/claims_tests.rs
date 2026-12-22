@@ -139,7 +139,7 @@ async fn app(url: &str) -> (Arc<AppState>, Router) {
         &router,
         Request::builder()
             .method("PUT")
-            .uri("/$/assistant/org")
+            .uri("/$/settings/org/assistant")
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({ "enabled": true, "send": "rows" }).to_string(),

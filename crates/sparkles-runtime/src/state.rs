@@ -529,8 +529,6 @@ pub struct AppState {
     /// the memory profile and the admission wait of the query memory pool
     pub admission: crate::server_memory::Admission,
     pub default_timeout: std::time::Duration,
-    /// how a query runs when its request names no `execution` (`serve --default-execution`)
-    pub default_execution: sparkles::sparql::ExecutionMode,
     pub read_only: bool,
     /// Permit validated write previews on a read-only server.
     pub allow_dry_runs: bool,
@@ -1456,7 +1454,6 @@ impl AppState {
             started_at: now(),
             store_opts,
             default_timeout,
-            default_execution: Default::default(),
             stream_idle_timeout: std::time::Duration::from_secs(60),
             stream_transfer_timeout: None,
             read_only: false,
@@ -1554,7 +1551,6 @@ impl AppState {
             started_at: now(),
             store_opts,
             default_timeout,
-            default_execution: Default::default(),
             stream_idle_timeout: std::time::Duration::from_secs(60),
             stream_transfer_timeout: None,
             read_only: false,

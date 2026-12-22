@@ -60,7 +60,7 @@ def render(plan, image="sparkles:latest"):
                     continue
                 mounted(file, CONFIG)
 
-    watch = "--watch-config" if server["watchConfig"] else "--no-watch-config"
+    watch = "--watch-config" if server["watchConfig"] else "--watch-config=false"
     common = ["--deployment", DEPLOYMENT]
     stop = grace + 15
     command = [

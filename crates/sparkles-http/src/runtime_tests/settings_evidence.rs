@@ -362,13 +362,13 @@ async fn declared_evidence_drift_refuses_all_typed_operations_until_reconciled()
         assert!(!err_msg.contains("advisories"), "{path}: {err_msg}");
     }
 
-    // Reconcile via PUT /$/evidence/ev/settings (with reversed projection order to check canonicalization).
+    // Reconcile via PUT /$/settings/ev/evidence (with reversed projection order to check canonicalization).
     let mut put_body = full_settings();
     put_body["projections"] = json!(["urn:ev:people", "urn:ev:accepted"]);
-    let (s, v, _) = send(&app, req("PUT", "/$/evidence/ev/settings", Some(put_body))).await;
+    let (s, v, _) = send(&app, req("PUT", "/$/settings/ev/evidence", Some(put_body))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["revision"], 1);
-    assert_eq!(v["managed"].as_array().unwrap().len(), 7);
+    assert_eq!(v["recorded"]["revision"], 1);
+    assert_eq!(v["recorded"]["managed"].as_array().unwrap().len(), 7);
 
     let registry = ds.store.managed_snapshot().unwrap().unwrap();
     assert!(
@@ -506,23 +506,23 @@ async fn locks_prevent_conflicting_mutations_and_allow_unlocked_overrides() {
     // Reconcile to declared settings.
     let (s, v, _) = send(
         &app,
-        req("PUT", "/$/evidence/ev/settings", Some(full_settings())),
+        req("PUT", "/$/settings/ev/evidence", Some(full_settings())),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
 
-    // PUT /$/evidence/ev/settings changing locked sourceRecords -> 409 locked-by-config.
+    // PUT /$/settings/ev/evidence changing locked sourceRecords -> 409 locked-by-config.
     let mut bad_src = full_settings();
     bad_src["sourceRecords"] = json!(["urn:ev:sources", "urn:ev:extra"]);
-    let (s, v, _) = send(&app, req("PUT", "/$/evidence/ev/settings", Some(bad_src))).await;
+    let (s, v, _) = send(&app, req("PUT", "/$/settings/ev/evidence", Some(bad_src))).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["code"], "locked-by-config");
     assert_eq!(v["fields"], json!(["sourceRecords"]));
 
-    // PUT /$/evidence/ev/settings changing locked policy field -> 409 locked-by-config.
+    // PUT /$/settings/ev/evidence changing locked policy field -> 409 locked-by-config.
     let mut bad_pol = full_settings();
     bad_pol["policies"]["advisories"]["conflicts"] = json!("admitLabelled");
-    let (s, v, _) = send(&app, req("PUT", "/$/evidence/ev/settings", Some(bad_pol))).await;
+    let (s, v, _) = send(&app, req("PUT", "/$/settings/ev/evidence", Some(bad_pol))).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["code"], "locked-by-config");
     assert_eq!(v["fields"], json!(["policies.advisories.conflicts"]));
@@ -555,17 +555,17 @@ async fn locks_prevent_conflicting_mutations_and_allow_unlocked_overrides() {
     assert_eq!(v["code"], "locked-by-config");
     assert_eq!(v["fields"], json!(["sourceRecords"]));
 
-    // Unlocked mutation via PUT /$/evidence/ev/settings succeeds and keeps drift == false.
+    // Unlocked mutation via PUT /$/settings/ev/evidence succeeds and keeps drift == false.
     let mut extra_prop = full_settings();
     extra_prop["proposals"] = json!(["urn:ev:claims", "urn:ev:claims2"]);
     let (s, v, _) = send(
         &app,
-        req("PUT", "/$/evidence/ev/settings", Some(extra_prop)),
+        req("PUT", "/$/settings/ev/evidence", Some(extra_prop)),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(
-        v["managed"]
+        v["recorded"]["managed"]
             .as_array()
             .unwrap()
             .iter()
@@ -736,7 +736,7 @@ async fn reload_drift_preserves_protection_and_reconciles_after_explicit_detach(
         &app,
         req(
             "PUT",
-            "/$/evidence/ev/settings",
+            "/$/settings/ev/evidence",
             Some(narrowed_body.clone()),
         ),
     )
@@ -781,11 +781,11 @@ async fn reload_drift_preserves_protection_and_reconciles_after_explicit_detach(
 
     let (s, v, _) = send(
         &app,
-        req("PUT", "/$/evidence/ev/settings", Some(narrowed_body)),
+        req("PUT", "/$/settings/ev/evidence", Some(narrowed_body)),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["managed"], json!(["urn:ev:p1", "urn:ev:s1"]));
+    assert_eq!(v["recorded"]["managed"], json!(["urn:ev:p1", "urn:ev:s1"]));
 
     // Drift is cleared and typed operations resume.
     let (s, v, _) = send(&app, req("GET", "/$/settings/ev/evidence", None)).await;
@@ -976,7 +976,6 @@ async fn unconfigured_disabled_template_refuses_nonempty_runtime_overrides() {
         ("PUT", path, json!({})),
         ("PUT", path, json!({"enabled": false})),
         ("PATCH", path, json!({"decisions": []})),
-        ("PUT", "/$/evidence/ev/settings", evidence::defaults_value()),
     ] {
         let (status, _, rejected_etag) =
             send(&app, req_if_match(method, uri, &etag, Some(body))).await;
@@ -986,7 +985,7 @@ async fn unconfigured_disabled_template_refuses_nonempty_runtime_overrides() {
         assert_eq!(v, before);
         assert_eq!(current_etag.as_deref(), Some(etag.as_str()));
     }
-    assert_eq!(rejected, vec![(StatusCode::BAD_REQUEST, None); 4]);
+    assert_eq!(rejected, vec![(StatusCode::BAD_REQUEST, None); 3]);
 
     for (method, body) in [
         ("PATCH", Some(json!({}))),
@@ -1191,7 +1190,7 @@ async fn interruption_after_registry_commit_and_reset_survive_reopen() {
         );
         let mut changed = full_settings();
         changed["policies"]["advisories"]["admittedKinds"] = json!(["reported", "observation"]);
-        let (s, v, _) = send(&app, req("PUT", "/$/evidence/ev/settings", Some(changed))).await;
+        let (s, v, _) = send(&app, req("PUT", "/$/settings/ev/evidence", Some(changed))).await;
         assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
     }
 

@@ -83,11 +83,11 @@ async fn stored_query_runs_take_the_query_time_reasoning_parameters() {
     // DATA has ex:Student rdfs:subClassOf ex:Person and ex:alice a ex:Student
     let s = server();
     store_query(&s);
-    let (_, stored, _) = answers(&s, "&execution=eager").await;
+    let (_, stored, _) = answers(&s, "&execution=auto").await;
     assert!(!stored);
     let (http, stored, _) = answers(
         &s,
-        "&execution=eager&reasoning=demand&reasoningProfile=rdfs&maxDerived=1000",
+        "&execution=auto&reasoning=demand&reasoningProfile=rdfs&maxDerived=1000",
     )
     .await;
     assert_eq!((http, stored), (true, true));
@@ -129,7 +129,7 @@ async fn graph_scope_pins_union_and_protocol_dataset_across_formats() {
             DATA,
             oxrdfio::RdfFormat::TriG,
         );
-        let (commit, scope, rows) = run(&s, "execution=eager", native).await;
+        let (commit, scope, rows) = run(&s, "execution=auto", native).await;
         assert_eq!(rows.contains("example.org/dave"), union_default_graph);
         assert_eq!(scope, format!("union={union_default_graph}"));
         scopes.push((commit.clone(), scope.clone()));
@@ -138,7 +138,7 @@ async fn graph_scope_pins_union_and_protocol_dataset_across_formats() {
         let (_, selected, rows) = run(&s, graphs, native).await;
         assert!(rows.contains("example.org/dave"));
         assert_ne!(scope, selected);
-        for mode in ["eager", "streaming", "auto"] {
+        for mode in ["streaming", "auto"] {
             let params = format!("at=commit:{commit}&execution={mode}&{graphs}");
             let (at, export, csv) = run(&s, &params, "text/csv").await;
             assert_eq!(commit, at);
@@ -182,7 +182,7 @@ async fn false_disables_both_inference_sources_at_the_requested_commit() {
         format!("/ds/sparql?query={q}"),
         "/ds/queries/people?".into(),
     ] {
-        for execution in ["eager", "streaming", "auto"] {
+        for execution in ["streaming", "auto"] {
             for (history, inferred) in [("".to_owned(), 3), (format!("&at=commit:{at}"), 2)] {
                 for (override_, expected) in [
                     ("", inferred),
@@ -252,7 +252,7 @@ async fn false_excludes_inferred_triples_from_the_default_union() {
                 .len(),
             3
         );
-        for execution in ["eager", "streaming", "auto"] {
+        for execution in ["streaming", "auto"] {
             for (history, expected) in [
                 ("".to_owned(), vec!["urn:b", "urn:c"]),
                 (format!("&at=commit:{at}"), vec!["urn:b"]),

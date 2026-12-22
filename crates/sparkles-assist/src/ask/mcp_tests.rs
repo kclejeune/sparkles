@@ -133,7 +133,7 @@ async fn put_assistant(st: &Arc<AppState>, ds: &str, body: Value) {
     let router = crate::http::router(st.clone());
     let req = Request::builder()
         .method("PUT")
-        .uri(format!("/$/assistant/{ds}"))
+        .uri(format!("/$/settings/{ds}/assistant"))
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
@@ -145,7 +145,7 @@ async fn put_assistant(st: &Arc<AppState>, ds: &str, body: Value) {
     assert_eq!(
         status,
         StatusCode::OK,
-        "PUT /$/assistant/{ds} failed: {}",
+        "PUT /$/settings/{ds}/assistant failed: {}",
         String::from_utf8_lossy(&bytes)
     );
 }
@@ -154,7 +154,7 @@ async fn put_memory(st: &Arc<AppState>, ds: &str, body: Value) {
     let router = crate::http::router(st.clone());
     let req = Request::builder()
         .method("PUT")
-        .uri(format!("/$/memory/{ds}"))
+        .uri(format!("/$/settings/{ds}/memory"))
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
@@ -166,7 +166,7 @@ async fn put_memory(st: &Arc<AppState>, ds: &str, body: Value) {
     assert_eq!(
         status,
         StatusCode::OK,
-        "PUT /$/memory/{ds} failed: {}",
+        "PUT /$/settings/{ds}/memory failed: {}",
         String::from_utf8_lossy(&bytes)
     );
 }

@@ -2110,11 +2110,18 @@ pub fn expire_for_stdio(
     handle: &tokio::runtime::Handle,
     every: Duration,
     clock: Clock,
+    default_ttl: Option<Duration>,
     passes: Option<tokio::sync::mpsc::UnboundedSender<Vec<String>>>,
 ) -> Vec<String> {
-    let gone = sweep(st, None, clock());
+    let gone = sweep(st, default_ttl, clock());
     let _enter = handle.enter();
-    spawn_expiry_with(st.clone(), None, Cadence::Every(every), clock, passes);
+    spawn_expiry_with(
+        st.clone(),
+        default_ttl,
+        Cadence::Every(every),
+        clock,
+        passes,
+    );
     gone
 }
 

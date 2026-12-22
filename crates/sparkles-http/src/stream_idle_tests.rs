@@ -434,7 +434,7 @@ async fn cleanup_waits_for_the_real_producer_not_only_its_released_pool_grant() 
 async fn every_query_mode_and_select_format_aborts_unread_plain_and_gzip_body() {
     let s = server();
     for encoding in ["identity", "gzip"] {
-        for mode in ["eager", "streaming", "auto"] {
+        for mode in ["streaming", "auto"] {
             for format in ["json", "xml", "csv", "tsv", "sparkles"] {
                 let uri = format!(
                     "/ds/sparql?query=SELECT%20%3Fo%20WHERE%20%7B%3Curn%3Alarge%3E%20%3Curn%3Ap%3E%20%3Fo%7D&execution={mode}&format={format}&timeout=30"

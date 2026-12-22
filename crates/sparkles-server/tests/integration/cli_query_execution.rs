@@ -16,7 +16,7 @@ fn run(args: &[&str]) -> String {
 }
 
 #[test]
-fn a_default_local_query_prints_what_an_eager_one_prints() {
+fn a_default_local_query_matches_auto_and_rejects_eager() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data.ttl");
     std::fs::write(&data, "<urn:a> <urn:p> 1 .\n<urn:b> <urn:p> 2 .\n").unwrap();
@@ -24,22 +24,27 @@ fn a_default_local_query_prints_what_an_eager_one_prints() {
     run(&["load", "--create", "--loc", &db, data.to_str().unwrap()]);
     for format in ["json", "tsv", "csv", "xml", "text"] {
         let default = run(&["query", "--loc", &db, "--results", format, SELECT]);
-        let eager = run(&[
+        let auto = run(&[
             "query",
             "--loc",
             &db,
             "--results",
             format,
             "--execution",
-            "eager",
+            "auto",
             SELECT,
         ]);
-        assert_eq!(default, eager, "{format}");
+        assert_eq!(default, auto, "{format}");
     }
+    common::expect_exit(
+        common::cli().args(["query", "--loc", &db, "--execution", "eager", SELECT]),
+        2,
+        &["query", "--execution", "eager"],
+    );
 }
 
 #[test]
-fn a_streamed_local_query_prints_what_an_eager_one_prints() {
+fn a_streamed_local_query_matches_auto() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data.ttl");
     std::fs::write(&data, "<urn:a> <urn:p> 1 .\n<urn:b> <urn:p> 2 .\n").unwrap();
@@ -59,7 +64,7 @@ fn a_streamed_local_query_prints_what_an_eager_one_prints() {
                     query,
                 ])
             };
-            assert_eq!(output("streaming"), output("eager"), "{format} {query}");
+            assert_eq!(output("streaming"), output("auto"), "{format} {query}");
         }
     }
 }

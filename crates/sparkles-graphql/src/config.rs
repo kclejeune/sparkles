@@ -31,9 +31,6 @@ fn yes() -> bool {
 fn is_true(b: &bool) -> bool {
     *b
 }
-fn is_false(b: &bool) -> bool {
-    !*b
-}
 fn is_default_graph(d: &DataGraphSel) -> bool {
     *d == DataGraphSel::default()
 }
@@ -72,8 +69,6 @@ pub struct Config {
     pub reasoning: Option<bool>,
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub introspection: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub persisted_only: bool,
     #[serde(default, skip_serializing_if = "Limits::is_empty")]
     pub limits: Limits,
 }
@@ -85,7 +80,6 @@ impl Config {
             data_graph: DataGraphSel::default(),
             reasoning: None,
             introspection: true,
-            persisted_only: false,
             limits: Limits::default(),
         }
     }
@@ -98,12 +92,6 @@ impl Config {
             )));
         }
         self.data_graph.check()?;
-        if self.persisted_only {
-            return Err(Error::Invalid(
-                "persistedOnly needs stored GraphQL queries, which this version does not have"
-                    .into(),
-            ));
-        }
         let l = &self.limits;
         if l.max_depth == Some(0) || l.max_first == Some(0) || l.max_nodes == Some(0) {
             return Err(Error::Invalid("limits must be positive".into()));

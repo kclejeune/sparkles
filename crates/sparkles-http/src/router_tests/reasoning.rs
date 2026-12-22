@@ -2525,8 +2525,8 @@ async fn live_auto_across_adoption(execution: &str, decided: bool) {
 }
 
 #[tokio::test]
-async fn eager_auto_warns_for_a_superseded_live_pin() {
-    live_auto_across_adoption("eager", false).await;
+async fn auto_warns_for_a_superseded_live_pin() {
+    live_auto_across_adoption("auto", false).await;
 }
 
 #[tokio::test]
@@ -2536,7 +2536,7 @@ async fn streaming_auto_warns_for_a_superseded_live_pin() {
 
 #[tokio::test]
 async fn fresh_auto_does_not_inherit_a_later_replacements_warning() {
-    live_auto_across_adoption("eager", true).await;
+    live_auto_across_adoption("auto", true).await;
 }
 
 #[tokio::test]
@@ -2623,8 +2623,8 @@ async fn check_unknown_auto(execution: &str, foreign: bool) {
 }
 
 #[tokio::test]
-async fn eager_auto_reports_unknown_for_a_legacy_record() {
-    check_unknown_auto("eager", false).await;
+async fn auto_reports_unknown_for_a_legacy_record() {
+    check_unknown_auto("auto", false).await;
 }
 
 #[tokio::test]
@@ -2633,8 +2633,8 @@ async fn streaming_auto_reports_unknown_for_a_legacy_record() {
 }
 
 #[tokio::test]
-async fn eager_auto_reports_unknown_for_a_foreign_record() {
-    check_unknown_auto("eager", true).await;
+async fn auto_reports_unknown_for_a_foreign_record() {
+    check_unknown_auto("auto", true).await;
 }
 
 #[tokio::test]
@@ -2667,8 +2667,8 @@ async fn check_live_reload(execution: &str) {
 }
 
 #[tokio::test]
-async fn eager_auto_omits_the_followed_replacements_count() {
-    check_live_reload("eager").await;
+async fn auto_omits_the_followed_replacements_count() {
+    check_live_reload("auto").await;
 }
 
 #[tokio::test]
@@ -2721,8 +2721,8 @@ async fn check_promotion(execution: &str, decided: bool) {
 }
 
 #[tokio::test]
-async fn eager_promotion_after_auto_preserves_stale() {
-    check_promotion("eager", true).await;
+async fn auto_promotion_after_auto_preserves_stale() {
+    check_promotion("auto", true).await;
 }
 
 #[tokio::test]
@@ -2731,8 +2731,8 @@ async fn streaming_promotion_after_auto_preserves_stale() {
 }
 
 #[tokio::test]
-async fn eager_promotion_before_auto_reports_unknown() {
-    check_promotion("eager", false).await;
+async fn auto_promotion_before_auto_reports_unknown() {
+    check_promotion("auto", false).await;
 }
 
 #[tokio::test]
@@ -2768,8 +2768,8 @@ async fn check_follow_after_unknown(execution: &str) {
 }
 
 #[tokio::test]
-async fn eager_lineage_adoption_keeps_the_original_unknown_warning() {
-    check_follow_after_unknown("eager").await;
+async fn auto_lineage_adoption_keeps_the_original_unknown_warning() {
+    check_follow_after_unknown("auto").await;
 }
 
 #[tokio::test]
@@ -2809,8 +2809,8 @@ async fn check_warning_reload(execution: &str, original_unknown: bool) {
 }
 
 #[tokio::test]
-async fn eager_reload_keeps_the_original_unknown_warning() {
-    check_warning_reload("eager", true).await;
+async fn auto_reload_keeps_the_original_unknown_warning() {
+    check_warning_reload("auto", true).await;
 }
 
 #[tokio::test]
@@ -2819,8 +2819,8 @@ async fn streaming_reload_keeps_the_original_unknown_warning() {
 }
 
 #[tokio::test]
-async fn eager_reload_to_legacy_keeps_the_original_stale_warning() {
-    check_warning_reload("eager", false).await;
+async fn auto_reload_to_legacy_keeps_the_original_stale_warning() {
+    check_warning_reload("auto", false).await;
 }
 
 #[tokio::test]

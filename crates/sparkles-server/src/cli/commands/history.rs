@@ -39,9 +39,9 @@ pub struct HistoryArgs {
     /// newest commits first
     #[arg(long)]
     pub desc: bool,
-    /// Legacy json writes one change per line. jsonl also ends with a coverage summary
-    /// and exits 4 when the limit or missing records leave the answer partial.
-    #[arg(long, default_value = "text", value_parser = report::with_lines)]
+    /// Output format: `text`, or `jsonl` (one JSON record per line ending with a
+    /// coverage summary; exits 4 when the limit or missing records leave the answer partial).
+    #[arg(long, default_value = "text", value_parser = ["text", "jsonl"])]
     pub format: String,
 }
 

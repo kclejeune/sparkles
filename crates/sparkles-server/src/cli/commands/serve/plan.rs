@@ -60,7 +60,7 @@ struct Server {
     format_timeout: Option<f64>,
     spill_max_mb: Option<u64>,
     query_spill_mb: Option<u64>,
-    views_memory: Option<u64>,
+    views_memory_mb: Option<u64>,
     reason_cache_triples: Option<usize>,
     geo_mb: Option<u64>,
     min_free_disk_mb: Option<u64>,
@@ -477,7 +477,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
                 s.$field.map(Into::into)
             );
             let value = json!($target.$field);
-            if $key.ends_with("Mb") || $key == "viewsMemory" {
+            if $key.ends_with("Mb") {
                 ensure!(
                     value.as_u64().is_none_or(|n| n <= u64::MAX >> 20),
                     "{} overflows bytes",
@@ -519,7 +519,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     limit!("formatTimeout", a.format_timeout);
     limit!("spillMaxMb", a.spill_max_mb);
     limit!("querySpillMb", a.query_spill_mb);
-    limit!("viewsMemory", a.views_memory);
+    limit!("viewsMemoryMb", a.views_memory_mb);
     limit!("reasonCacheTriples", a.reason_cache_triples);
     limit!("geoMb", a.geo_mb);
     limit!("minFreeDiskMb", a.min_free_disk_mb);
@@ -634,17 +634,9 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         a.fuseki_config,
         s.fuseki_config.map(Some)
     );
-    if a.no_watch_config {
-        a.watch_config = Some(false);
-    }
-    let watch_id = if a.no_watch_config {
-        "no_watch_config"
-    } else {
-        "watch_config"
-    };
     layer!(
         "watchConfig",
-        watch_id,
+        "watch_config",
         a.watch_config,
         s.watch_config.map(Some)
     );
@@ -802,7 +794,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     // every later settings reload, including when a deployment overrides it.
     settings::prefixes::set_max(store.max_prefixes);
     let files = validate_files(a, generated_auth)?;
-    let watch = watch_config_enabled(a.watch_config, a.no_watch_config, !files.is_empty());
+    let watch = watch_config_enabled(a.watch_config, !files.is_empty());
     let caches = server_memory::cache_sizes(&flags);
     let derived_tables = server_memory::derived_table_cache_bytes(&flags);
     let pool = server_memory::pool_capacity(
@@ -905,7 +897,6 @@ mod tests {
                 .chain(args.iter().copied()),
         )?;
         let serve = m.subcommand_matches("serve").unwrap();
-        check_watch_flags(serve).map_err(anyhow::Error::msg)?;
         let mut cli = crate::Cli::from_arg_matches(&m)?;
         compile(&mut cli, serve)
     }
@@ -1057,7 +1048,7 @@ mod tests {
             path,
             "--port",
             "3030",
-            "--no-watch-config",
+            "--watch-config=false",
             "--model-secret",
             "hidden=env:DO_NOT_PRINT",
         ])

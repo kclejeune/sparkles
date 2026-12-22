@@ -70,18 +70,6 @@ pub fn record_digest(
     ))
 }
 
-/// The v1 content digest before stored-fact blank-node canonicalization, kept for
-/// re-authentication of legacy records.
-pub fn legacy_record_digest(
-    kind: RecordKind,
-    triples: &[Triple],
-    control: &Control,
-) -> Result<Sha256Digest> {
-    Ok(Sha256Digest::from_evidence(
-        sparkles_evidence::write::legacy_record_digest(kind, triples, control)?,
-    ))
-}
-
 /// Turn a prepared proposal into deterministic records and their immutable content.
 pub fn plan<'i>(
     prepared: &PreparedInput<'i>,
