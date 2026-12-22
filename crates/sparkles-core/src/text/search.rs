@@ -25,8 +25,8 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 use tantivy::columnar::BytesColumn;
 use tantivy::query::{
-    Bm25StatisticsProvider, BooleanQuery, ConstScoreQuery, EnableScoring, Occur, Query, TermQuery,
-    TermSetQuery,
+    Bm25StatisticsProvider, Bm25Weight, BooleanQuery, ConstScoreQuery, EnableScoring, Occur, Query,
+    TermQuery, TermSetQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocAddress, DocId, DocSet, Score, Searcher, TERMINATED, Term};
@@ -584,6 +584,34 @@ impl<K: Ord + Copy> DistinctHits<K> {
     }
 }
 
+/// A bound under the *query's* statistics. At fixed frequency BM25's
+/// denominator is nondecreasing in the fieldnorm id, including f32 rounding.
+/// Take the minimum norm separately for each observed frequency. A segment's
+/// stored winning pair can lose under another corpus average. Unusual
+/// frequencies and nonfinite scores simply decline pruning.
+fn term_block_bound(
+    weight: &Bm25Weight,
+    freqs: &[u32],
+    norms: impl Iterator<Item = u8>,
+) -> Option<Score> {
+    let mut mins = [None::<u8>; 8];
+    for (&tf, norm) in freqs.iter().zip(norms) {
+        let slot = mins.get_mut(tf.checked_sub(1)? as usize)?;
+        *slot = Some(slot.map_or(norm, |prev| prev.min(norm)));
+    }
+    let mut upper = 0.0f32;
+    for (i, norm) in mins.into_iter().enumerate() {
+        if let Some(norm) = norm {
+            let score = weight.score(norm, i as u32 + 1);
+            if !score.is_finite() {
+                return None;
+            }
+            upper = upper.max(score);
+        }
+    }
+    Some(upper)
+}
+
 impl Adjusted<'_> {
     /// Collect only actual visible hits. The committed searcher can retain later
     /// additions and earlier removals from its batch, so a hit must belong to the
@@ -712,9 +740,34 @@ impl Adjusted<'_> {
             } else {
                 EnableScoring::enabled_from_searcher(searcher)
             };
-            let weight = self.query.weight(scoring);
+            // Only the literal parser's bare text term has this scoring
+            // contract. Boolean scopes, phrases and unlimited hit counting
+            // stay on the ordinary scorer.
+            let term = self
+                .query
+                .downcast_ref::<TermQuery>()
+                .map(TermQuery::term)
+                .filter(|t| top.is_some() && t.field() == self.field);
+            let term_weight = if let Some(t) = term {
+                let provider: &dyn Bm25StatisticsProvider = if resolved.adjusted || local.is_some()
+                {
+                    stats
+                } else {
+                    searcher
+                };
+                Some((
+                    t,
+                    Bm25Weight::for_terms(provider, std::slice::from_ref(t)).map_err(text_err)?,
+                ))
+            } else {
+                None
+            };
+            let weight = if term_weight.is_none() {
+                Some(self.query.weight(scoring).map_err(text_err)?)
+            } else {
+                None
+            };
             ctx.check()?;
-            let weight = weight.map_err(text_err)?;
             for reader in searcher.segment_readers() {
                 ctx.check()?;
                 // Tantivy packs documents in 64-bit buckets, including deleted
@@ -724,39 +777,111 @@ impl Adjusted<'_> {
                     self.scorer_bitsets,
                     words * size_of::<u64>() as u64,
                 )?)?;
-                let mut scorer = weight.scorer(reader, 1.0).map_err(text_err)?;
-                ctx.check()?;
                 let alive = reader.alive_bitset();
-                let mut doc = scorer.doc();
-                let mut visited = 0u64;
-                while doc != TERMINATED {
-                    if visited.is_multiple_of(CHECK_PAGE as u64) {
-                        ctx.check()?;
-                    }
-                    visited += 1;
-                    if alive.is_none_or(|set| set.is_alive(doc))
+                let visible = |doc| {
+                    alive.is_none_or(|set| set.is_alive(doc))
                         && self
                             .visible
                             .as_ref()
                             .is_none_or(|v| v.contains(segment as usize, doc))
+                };
+                let mut emit = |doc,
+                                score,
+                                collector: &mut AdjustedTopK<'_, K>,
+                                distinct: &mut DistinctHits<K>|
+                 -> Result<()> {
+                    let address = DocAddress::new(segment, doc);
+                    if !decode {
+                        collector.admit(RankedHit(score, address, K::default()))?;
+                    } else if distinct.rejects(collector, RankedHit(score, address, K::default())) {
+                        #[cfg(test)]
+                        ADJUSTED_SCORE_GATED.with(|n| n.set(n.get() + 1));
+                    } else {
+                        page.push((score, address));
+                        if page.len() == CHECK_PAGE {
+                            flush(&mut page, committed, collector, distinct)?;
+                        }
+                    }
+                    Ok(())
+                };
+                if let Some((term, bm25)) = &term_weight {
+                    let inv = reader.inverted_index(self.field).map_err(text_err)?;
+                    if let Some(mut block) = inv
+                        .read_block_postings(term, IndexRecordOption::WithFreqs)
+                        .map_err(text_err)?
                     {
-                        let score = scorer.score();
-                        let address = DocAddress::new(segment, doc);
-                        if !decode {
-                            collector.admit(RankedHit(score, address, K::default()))?;
-                        } else if distinct
-                            .rejects(&collector, RankedHit(score, address, K::default()))
-                        {
-                            #[cfg(test)]
-                            ADJUSTED_SCORE_GATED.with(|n| n.set(n.get() + 1));
-                        } else {
-                            page.push((score, address));
-                            if page.len() == CHECK_PAGE {
-                                flush(&mut page, committed, &mut collector, &mut distinct)?;
+                        let norms = reader.get_fieldnorms_reader(self.field).map_err(text_err)?;
+                        let mut left = block.doc_freq() as usize;
+                        while left != 0 {
+                            ctx.check()?;
+                            let n = block.block_len();
+                            if n == 0 || n > left {
+                                return Err(text_err("invalid text posting block"));
+                            }
+                            let docs = &block.docs()[..n];
+                            let freqs = &block.freqs()[..n];
+                            let worst = if self.dedup {
+                                distinct
+                                    .order
+                                    .last()
+                                    .filter(|_| distinct.order.len() == cap)
+                                    .map(|(h, _)| h.0)
+                            } else {
+                                collector
+                                    .hits
+                                    .peek()
+                                    .filter(|_| collector.hits.len() == cap)
+                                    .map(|h| h.0)
+                            };
+                            // Equal scores still need their logical key / address,
+                            // and only admitted visible hits define this threshold.
+                            let skip = worst.is_some_and(|cut| {
+                                term_block_bound(
+                                    bm25,
+                                    freqs,
+                                    docs.iter().map(|&d| norms.fieldnorm_id(d)),
+                                )
+                                .is_some_and(|upper| upper < cut)
+                            });
+                            if skip {
+                                #[cfg(test)]
+                                ADJUSTED_SCORE_GATED.with(|v| v.set(v.get() + n as u64));
+                            } else {
+                                for (&doc, &tf) in docs.iter().zip(freqs) {
+                                    if visible(doc) {
+                                        emit(
+                                            doc,
+                                            bm25.score(norms.fieldnorm_id(doc), tf),
+                                            &mut collector,
+                                            &mut distinct,
+                                        )?;
+                                    }
+                                }
+                            }
+                            left -= n;
+                            if left != 0 {
+                                block.advance();
                             }
                         }
                     }
-                    doc = scorer.advance();
+                } else {
+                    let mut scorer = weight
+                        .as_ref()
+                        .expect("ordinary scorer")
+                        .scorer(reader, 1.0)
+                        .map_err(text_err)?;
+                    let mut doc = scorer.doc();
+                    let mut visited = 0usize;
+                    while doc != TERMINATED {
+                        if visited.is_multiple_of(CHECK_PAGE) {
+                            ctx.check()?;
+                        }
+                        visited += 1;
+                        if visible(doc) {
+                            emit(doc, scorer.score(), &mut collector, &mut distinct)?;
+                        }
+                        doc = scorer.advance();
+                    }
                 }
                 if !page.is_empty() {
                     flush(&mut page, committed, &mut collector, &mut distinct)?;
@@ -2301,6 +2426,23 @@ mod tests {
         // Every tied candidate needs its logical key. Only the four
         // strictly lower scores can be skipped before decoding.
         assert!((504..=508).contains(&decoded));
+    }
+
+    #[test]
+    fn term_block_bounds_follow_query_statistics() {
+        let freqs = [1, 2, 1, 8, 2];
+        let norms = [3, 18, 5, 220, 24];
+        for average in [0.01, 1.0, 10.0, 10_000.0] {
+            let w = Bm25Weight::for_one_term(9, 100, average);
+            let best = term_block_bound(&w, &freqs, norms.into_iter()).unwrap();
+            let exact = norms
+                .into_iter()
+                .zip(freqs)
+                .map(|(n, f)| w.score(n, f))
+                .fold(0.0f32, f32::max);
+            assert_eq!(best.to_bits(), exact.to_bits());
+            assert!(term_block_bound(&w, &[9], [0].into_iter()).is_none());
+        }
     }
 
     #[test]
