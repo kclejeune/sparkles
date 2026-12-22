@@ -16386,16 +16386,16 @@ fn text_bound(
         .filter(|_| ctx.opt.text_subject_pushdown)
         .and_then(|sv| input.col_of(sv));
     let (mut searches, mut restricted) = (0u64, 0u64);
-    for id in order {
+    let search = |id| -> Result<Option<(Table, bool)>> {
         ctx.check()?;
         let decode = ctx.charge(0)?;
         let Some(oxrdf::Term::Literal(l)) = ctx.term_checked_into(id, &decode)? else {
-            continue;
+            return Ok(None);
         };
         let lang = match l.language() {
             Some(t) => Some(t.to_ascii_lowercase()),
             None if l.datatype() == oxrdf::vocab::xsd::STRING => None,
-            None => continue,
+            None => return Ok(None),
         };
         decode.add(l.value().len() as u64)?;
         let mut one = spec.clone();
@@ -16407,15 +16407,39 @@ fn text_bound(
             let rows = &by_value[&id];
             distinct_bound(input, c, &mut rows.iter().copied(), TEXT_PUSHDOWN_SUBJECTS)
         });
-        restricted += subjects.is_some() as u64;
+
         let mut t = crate::text::search_in(ctx, &one, &svars, subjects.as_deref(), true)?;
         drop(one);
         drop(decode);
-        searches += 1;
+
         t.vars.push(qv);
         t.cols.push(vec![id; t.len()]);
-        hits.append(t);
-        ctx.check_rows(hits.len())?;
+        Ok(Some((t, subjects.is_some())))
+    };
+    // Keep a bounded wave and collect results in first-input order.
+    // Finite grants and entity searches retain serial admission.
+    let width = if !spec.entity && ctx.mem_limit == u64::MAX && ctx.grant().is_none() {
+        rayon::current_num_threads().min(4)
+    } else {
+        1
+    };
+    let mut add = |result: Option<(Table, bool)>| -> Result<()> {
+        if let Some((t, filtered)) = result {
+            restricted += u64::from(filtered);
+            searches += 1;
+            hits.append(t);
+            ctx.check_rows(hits.len())?;
+        }
+        Ok(())
+    };
+    for wave in order.chunks(width) {
+        if let [id] = wave {
+            add(search(*id)?)?;
+        } else {
+            for result in wave.par_iter().map(|&id| search(id)).collect::<Vec<_>>() {
+                add(result?)?;
+            }
+        }
     }
     let t = join_noted(ctx, input, &hits, false, note)?;
     *note = Some(format!(

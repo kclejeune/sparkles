@@ -8,6 +8,15 @@
 //! predicate and graph columns are read only for the property and graph outputs. The
 //! output is built column by column.
 
+impl super::TextView {
+    // An unlimited or over-limit search must still report max_hits
+    // overflow. Planning must never resolve a pending or historical view.
+    pub(crate) fn accepts_prefix(&self, limit: Option<usize>) -> bool {
+        matches!((&self.source,limit),(super::ViewSource::Ready(view),Some(n))
+            if self.overlay_base.is_none() && n<=view.index.config.max_hits)
+    }
+}
+
 mod visible;
 pub(crate) use visible::Visible;
 

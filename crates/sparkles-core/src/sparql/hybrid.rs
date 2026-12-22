@@ -588,15 +588,31 @@ fn add_count(counters: &mut Counters, name: &str, n: usize) {
 /// Evaluate a `spk:hybridSearch` call.
 pub(super) fn search(ctx: &Ctx, spec: &HybridSpec, vars: &[VarId]) -> Result<(Table, Counters)> {
     let mut counters = serde_json::Map::new();
-    let text = match &spec.text {
-        Some(t) => text_ranks(ctx, spec, t, false, &mut counters)?,
-        None => Ranks::default(),
+    // A finite grant may fit either leg alone but not their concurrent
+    // scratch. Keep serial admission and error order in that case.
+    let mut vector_counts = Counters::new();
+    let mut text_leg = || match &spec.text {
+        Some(t) => text_ranks(ctx, spec, t, false, &mut counters),
+        None => Ok(Ranks::default()),
     };
-    ctx.check()?;
-    let vector = match &spec.vector {
-        Some(v) => vector_ranks(ctx, spec, v, None, &mut counters)?,
-        None => Ranks::default(),
+    let mut vector_leg = || match &spec.vector {
+        Some(v) => vector_ranks(ctx, spec, v, None, &mut vector_counts),
+        None => Ok(Ranks::default()),
     };
+    let (text, vector) = if spec.text.is_some()
+        && spec.vector.is_some()
+        && ctx.mem_limit == u64::MAX
+        && ctx.grant().is_none()
+        && rayon::current_num_threads() > 1
+    {
+        let (t, v) = rayon::join(text_leg, vector_leg);
+        (t?, v?)
+    } else {
+        let t = text_leg()?;
+        ctx.check()?;
+        (t, vector_leg()?)
+    };
+    counters.extend(vector_counts);
     ctx.check()?;
     let t = fuse(
         ctx,
@@ -702,23 +718,44 @@ pub(super) fn search_bound(
     }
     let hits_credit = ctx.charge(0)?;
     let mut hits = Table::new(hvars.clone());
-    for (t, v) in order {
+    // Cache only repeated inputs, through their last fusion. Ranks own
+    // their retained credit. A candidate list varies by pair, so never
+    // reuse that vector ranking. Keep bounded-grant execution streaming.
+    let reuse = qt.is_some()
+        && qv.is_some()
+        && order.len() > 1
+        && ctx.mem_limit == u64::MAX
+        && ctx.grant().is_none();
+    let mut text_cache = FxHashMap::default();
+    let mut vector_cache = FxHashMap::default();
+    let _cache_credit = if reuse {
+        let held = ctx.charge(map_bytes::<(Id, Ranks<'_>)>(order.len()).saturating_mul(2))?;
+        text_cache.reserve(order.len());
+        vector_cache.reserve(order.len());
+        Some(held)
+    } else {
+        None
+    };
+    for (index, &(t, v)) in order.iter().enumerate() {
         ctx.check()?;
         let rows = &groups[&(t, v)];
-        let bound_text_ranks;
-        let text = match (&fixed_text, &spec.text) {
+        let mut bound_text_ranks = None;
+        let text = match (
+            fixed_text.as_ref().or_else(|| text_cache.get(&t)),
+            &spec.text,
+        ) {
             (Some(r), _) => r,
-            (None, Some(ts)) => {
-                bound_text_ranks = match bound_text(ctx, ts, t)? {
-                    Some(one) => text_ranks(ctx, spec, &one, true, &mut counters)?,
-                    None => Ranks::default(),
-                };
-                &bound_text_ranks
-            }
+            (None, Some(ts)) => bound_text_ranks.insert(match bound_text(ctx, ts, t)? {
+                Some(one) => text_ranks(ctx, spec, &one, true, &mut counters)?,
+                None => Ranks::default(),
+            }),
             (None, None) => unreachable!("a missing text list is fixed"),
         };
-        let bound_vector_ranks;
-        let vector = match (&fixed_vector, &spec.vector) {
+        let mut bound_vector_ranks = None;
+        let vector = match (
+            fixed_vector.as_ref().or_else(|| vector_cache.get(&v)),
+            &spec.vector,
+        ) {
             (Some(r), _) => r,
             (None, Some(vs)) => {
                 // the search's own input: the query value and the candidate subjects
@@ -748,8 +785,7 @@ pub(super) fn search_bound(
                     }
                     sub.push_row(&row);
                 }
-                bound_vector_ranks = vector_ranks(ctx, spec, vs, Some(sub), &mut counters)?;
-                &bound_vector_ranks
+                &*bound_vector_ranks.insert(vector_ranks(ctx, spec, vs, Some(sub), &mut counters)?)
             }
             (None, None) => unreachable!("a missing vector list is fixed"),
         };
@@ -761,6 +797,21 @@ pub(super) fn search_bound(
             &own,
             &mut counters,
         )?;
+        if reuse {
+            let later = &order[index + 1..];
+            if !later.iter().any(|&(id, _)| id == t) {
+                text_cache.remove(&t);
+            } else if let Some(ranks) = bound_text_ranks {
+                text_cache.insert(t, ranks);
+            }
+            if !candidates {
+                if !later.iter().any(|&(_, id)| id == v) {
+                    vector_cache.remove(&v);
+                } else if let Some(ranks) = bound_vector_ranks {
+                    vector_cache.insert(v, ranks);
+                }
+            }
+        }
         // Keep both the transient group and earlier groups admitted while
         // growing the join input. All columns start with equal capacity.
         let capacity = fused.cols.first().map_or(fused.len(), Vec::capacity);

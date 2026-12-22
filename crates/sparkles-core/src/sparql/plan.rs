@@ -9514,6 +9514,74 @@ fn project_described(n: Node, vars: Vec<VarId>, desc: String) -> Node {
     p
 }
 
+// A single descending score key preserves the search's own order. Keep
+// the outer TopK and Slice, including their OFFSET and tie semantics.
+// A repeated output variable can reject rows after ranking. A second key
+// can reorder an entire tied group at the boundary.
+fn push_ranked_prefix(order: &mut Node, ctx: &Ctx) {
+    let Kind::OrderBy {
+        keys,
+        limit: Some(k),
+    } = &order.kind
+    else {
+        return;
+    };
+    let [(Expr::Var(v), false)] = keys.as_slice() else {
+        return;
+    };
+    let [leaf] = order.children.as_mut_slice() else {
+        return;
+    };
+    if *k == 0 || !leaf.children.is_empty() || ctx.calls_extensions {
+        return;
+    }
+    let subject = |s: &PathEnd| match *s {
+        PathEnd::Var(v) => Some(v),
+        _ => None,
+    };
+    let unique = |slots: &[Option<VarId>]| slots.iter().flatten().count() == leaf.vars.len();
+    match &mut leaf.kind {
+        Kind::HybridSearch(s)
+            if s.score == Some(*v)
+                && !s.needs_input()
+                && unique(&[
+                    subject(&s.subject),
+                    s.score,
+                    s.text_rank,
+                    s.vector_rank,
+                    s.graph_var,
+                ]) =>
+        {
+            s.limit = s.limit.min(*k);
+        }
+        #[cfg(feature = "text")]
+        Kind::TextSearch(s)
+            if s.score == Some(*v)
+                && !s.needs_input()
+                && s.highlight.is_none()
+                && !s.entity
+                && unique(&[
+                    subject(&s.subject),
+                    s.score,
+                    s.literal,
+                    s.graph_out,
+                    s.prop,
+                    s.rank,
+                    s.graph_var,
+                ])
+                && ctx
+                    .snap
+                    .text
+                    .as_ref()
+                    .is_some_and(|view| view.accepts_prefix(s.limit)) =>
+        {
+            s.limit = Some(s.limit.unwrap().min(*k));
+        }
+        _ => return,
+    }
+    leaf.est = leaf.est.min(*k as f64);
+}
+
 fn slice(child: Node, start: usize, length: Option<usize>, ctx: &Ctx) -> Result<Node> {
     // ORDER BY + LIMIT → top-k (also through a projection), over a single scan read in
     // value order when that is cheaper
@@ -9547,6 +9615,7 @@ fn slice(child: Node, start: usize, length: Option<usize>, ctx: &Ctx) -> Result<
             if let Kind::OrderBy { limit, .. } = &mut n.kind {
                 *limit = Some(k);
             }
+            push_ranked_prefix(&mut n, ctx);
             push_topk_into_left_join(&mut n, ctx);
             ordered_topk(
                 super::geojoin::spatial_knn(super::vectortopk::vector_topk(n, ctx)?, ctx)?,
@@ -9562,6 +9631,7 @@ fn slice(child: Node, start: usize, length: Option<usize>, ctx: &Ctx) -> Result<
                 *limit = Some(k);
             }
             let mut order = n.children.pop().unwrap();
+            push_ranked_prefix(&mut order, ctx);
             push_topk_into_left_join(&mut order, ctx);
             n.children.push(ordered_topk(
                 super::geojoin::spatial_knn(super::vectortopk::vector_topk(order, ctx)?, ctx)?,
