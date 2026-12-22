@@ -759,7 +759,9 @@ fn slot_task(
     let id = st.next_task_id();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let b = st.backup.clone().unwrap();
-    st.start_task_opts(id.clone(), "test", "ds", None, true, move |h| {
+    // Backup tasks use the `backup-` prefix so they queue on `--backup-max-tasks`
+    // slots instead of consuming the general `task_queue` slots (default 2 on <=4 cores).
+    st.start_task_opts(id.clone(), "backup-test", "ds", None, true, move |h| {
         let _slot = b.slots.acquire(h, Some(tx)).map_err(anyhow::Error::new)?;
         while !release.load(Ordering::Relaxed) {
             if h.is_cancelled() {
@@ -778,6 +780,8 @@ async fn tasks_queue_for_slots_and_can_be_cancelled_while_queued() {
         max_tasks: 1,
         ..Default::default()
     });
+    // Guard against backup slot tasks accidentally consuming general task_queue slots.
+    s.st.task_queue.set_max(1);
     let b = s.b();
     let release = Arc::new(AtomicBool::new(false));
     let (a, rx) = slot_task(&s.st, release.clone());

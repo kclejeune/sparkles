@@ -1126,7 +1126,10 @@ fn cache_admission_accounts_for_graph_iri_metadata_and_shacl_blocked() {
     assert_eq!(pool.domain_stats().retained_reserved, 0);
 
     // A ceiling above closure_only but below closure_only + metadata must decline retention.
-    let tight_cap = total_retained - 1;
+    // Pick the midpoint so small per-run variance in `Terms::now`'s lexical formatting
+    // (trailing fractional zeros stripped by `DateTime::now().to_string()`) cannot push
+    // the second run below the ceiling.
+    let tight_cap = closure_only + (total_retained - closure_only) / 2;
     let tight_cache = Cache::default()
         .with_max_bytes(tight_cap)
         .with_retained_parent(Some(pool.retained_parent()));
