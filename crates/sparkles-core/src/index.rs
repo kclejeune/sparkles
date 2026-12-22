@@ -3,11 +3,12 @@
 //! Every quad `(s, p, o, g)` is stored in several *permutations*, each a fully sorted
 //! sequence of 4-column keys. A permutation file is a sequence of blocks of up to
 //! [`BLOCK_ROWS`] rows. Each block stores its four columns separately
-//! (delta + zig-zag varint, then LZ4). Block metadata (first/last key, row offset, byte
-//! range) is kept in RAM, so a scan with a bound prefix touches only the blocks that can
+//! with LZ4-compressed delta varints or the optional Format 6 BP01 codec. Block
+//! metadata holds the first and last keys, row offset and byte range in memory.
+//! A scan with a bound prefix touches only the blocks that can
 //! contain it, and exact range counts need at most two block decodes.
 //!
-//! Since index format 3 a column is a run of independent LZ4 frames, one per segment of
+//! Since index format 3 a column is a run of independent frames, one per segment of
 //! [`SEG_ROWS`] rows, and `<perm>.seg` holds each segment's first key and frame lengths
 //! (spec X07 §6.5). A reader of a few rows of a block decodes only the segments that can
 //! hold them, and a reader of whole blocks decodes every frame into one column. The
@@ -24,6 +25,8 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+mod bp128;
+mod patch;
 pub(crate) mod ranges;
 pub const BLOCK_ROWS: usize = 32 * 1024;
 
@@ -40,7 +43,8 @@ pub(crate) fn supported_segment_rows(n: usize) -> bool {
     (MIN_SEG_ROWS..=MAX_SEG_ROWS).contains(&n) && BLOCK_ROWS.is_multiple_of(n)
 }
 const SEG_MAGIC: &[u8; 8] = b"SPKSEG01";
-/// Bytes of the `.seg` header: the magic, the segment size and four reserved bytes.
+/// The segment header holds the magic, the segment size and the codec version.
+/// Zero denotes legacy LZ4. Only Format 6 permits the BP01 extension.
 const SEG_HEADER: usize = 16;
 /// Bytes of one segment's directory entry: its first key and its frame length in each
 /// column.
@@ -800,9 +804,12 @@ pub(crate) fn decode_column(bytes: &[u8], rows: usize) -> Result<Col> {
     Ok(Col::new(col))
 }
 
-/// Decode the frame `bytes` (a size prefix, then LZ4 of zig-zag delta varints starting
-/// from 0) into all of `out`, with the checks of [`decode_column`].
+/// Decode a tagged BP01 frame or a size-prefixed legacy LZ4 frame into all
+/// of `out`, with the checks of [`decode_column`].
 pub(crate) fn decode_frame_into(bytes: &[u8], out: &mut [u64]) -> Result<()> {
+    if bp128::tagged(bytes) {
+        return bp128::decode(bytes, out);
+    }
     // The varints are decompressed into a buffer each thread keeps. A fresh one per
     // column made every cold block decode fault in new pages, which was a tenth of a
     // cold point lookup. A thread keeps at most one column's varints, BLOCK_ROWS * 10
@@ -858,6 +865,16 @@ fn decode_point_column_with<C: crate::budgeted::Control>(
     admitted: u64,
 ) -> Result<Col> {
     limit.check(admitted)?;
+    if bp128::tagged(bytes) {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(rows)
+            .map_err(|_| limit.refused())?;
+        values.resize(rows, 0);
+        bp128::decode(bytes, &mut values)?;
+        limit.check(admitted)?;
+        return Ok(Col::from(values));
+    }
     let bad = |message: &str| Error::Corrupt(format!("block column: {message}"));
     let size = bytes
         .get(..4)
@@ -1010,6 +1027,7 @@ pub(crate) fn read_varint_checked(buf: &[u8], pos: &mut usize) -> Option<u64> {
 /// Streaming writer for one permutation. Keys must arrive sorted and deduplicated.
 pub struct PermWriter {
     pub(crate) shift: u8,
+    packed: bool,
     data: BufWriter<crate::disk::WritebackFile>,
     /// the segment directory (`<perm>.seg`), `None` for an unsegmented (format 2) index
     seg: Option<BufWriter<File>>,
@@ -1048,6 +1066,7 @@ impl PermWriter {
         };
         Ok(PermWriter {
             shift: 0,
+            packed: *bp128::WRITE,
             data: BufWriter::with_capacity(
                 1 << 20,
                 crate::disk::WritebackFile::output(
@@ -1085,6 +1104,10 @@ impl PermWriter {
     }
 
     fn flush_block(&mut self) -> Result<()> {
+        self.flush_reusing(None)
+    }
+
+    fn flush_reusing(&mut self, reuse: Option<patch::Reuse<'_>>) -> Result<()> {
         let n = self.buf[0].len();
         if n == 0 {
             return Ok(());
@@ -1103,20 +1126,47 @@ impl PermWriter {
         ];
         let mut col_len = [0u32; 4];
         let offset = self.pos;
-        for ((col, lens), len) in self.buf.iter().zip(&mut self.lens).zip(&mut col_len) {
+        for (c, ((col, lens), len)) in self
+            .buf
+            .iter()
+            .zip(&mut self.lens)
+            .zip(&mut col_len)
+            .enumerate()
+        {
             self.enc.clear();
             lens.clear();
             if self.seg.is_some() {
-                if self.shift != 0 {
-                    for frame in col.chunks(SEG_ROWS) {
-                        self.scratch.clear();
-                        encode_deltas(
-                            frame.iter().map(|&v| ranges::rotate(v, self.shift)),
-                            &mut self.scratch,
-                        );
-                        let data = lz4_flex::compress_prepend_size(&self.scratch);
-                        lens.push(data.len() as u32);
-                        self.enc.extend_from_slice(&data);
+                if self.shift != 0 || reuse.is_some() {
+                    for (s, frame) in col.chunks(SEG_ROWS).enumerate() {
+                        let from = self.enc.len();
+                        if let Some(r) = &reuse
+                            && r.mask & (1 << s) != 0
+                        {
+                            let bytes =
+                                r.source.bounded_frame(&r.data, r.block, c, s, || Ok(()))?;
+                            // A directory length is untrusted. Keep a raw
+                            // copy inside the ordinary writer's frame bound.
+                            if bytes.len()
+                                > 4 + lz4_flex::block::get_maximum_output_size(SEG_ROWS * 10)
+                            {
+                                return Err(Error::Corrupt("oversized patch frame".into()));
+                            }
+                            self.enc.extend_from_slice(bytes);
+                        } else if self.shift != 0 && self.packed {
+                            bp128::encode(frame, self.shift, &mut self.enc);
+                        } else if self.shift != 0 {
+                            self.scratch.clear();
+                            encode_deltas(
+                                frame.iter().map(|&v| ranges::rotate(v, self.shift)),
+                                &mut self.scratch,
+                            );
+                            self.enc
+                                .extend_from_slice(&lz4_flex::compress_prepend_size(&self.scratch));
+                        } else {
+                            self.enc
+                                .extend_from_slice(&encode_column(frame, &mut self.scratch));
+                        }
+                        lens.push((self.enc.len() - from) as u32);
                     }
                 } else {
                     encode_segmented(col, SEG_ROWS, &mut self.scratch, &mut self.enc, lens);
@@ -1207,6 +1257,13 @@ impl PermWriter {
         self.data.flush()?;
         self.data.get_ref().get_ref().sync_all()?;
         if let Some(mut seg) = self.seg.take() {
+            if self.shift != 0 && self.packed {
+                // Legacy Format 6 readers require zero here and refuse the
+                // range before any query or compaction can use its frames.
+                use std::io::{Seek, SeekFrom};
+                seg.seek(SeekFrom::Start(12))?;
+                seg.write_all(&bp128::VERSION)?;
+            }
             seg.flush()?;
             seg.get_ref().sync_all()?;
         }
@@ -1286,6 +1343,12 @@ impl Segments {
         };
         if map.len() < SEG_HEADER || &map[..8] != SEG_MAGIC {
             return Err(bad("not a segment directory".into()));
+        }
+        let version = &map[12..16];
+        if version != [0; 4] && (descriptor.is_none() || version != bp128::VERSION) {
+            return Err(bad(format!(
+                "unsupported segment codec version {version:?}"
+            )));
         }
         let seg_rows = u32::from_le_bytes(map[8..12].try_into().unwrap()) as usize;
         if !supported_segment_rows(seg_rows) {
@@ -1403,6 +1466,24 @@ impl Segments {
     fn child(&self, b: usize) -> &(usize, Self) {
         &self.children[self.children.partition_point(|(start, _)| *start <= b) - 1]
     }
+    fn packed(&self, b: usize) -> bool {
+        let local = if self.children.is_empty() {
+            self
+        } else {
+            &self.child(b).1
+        };
+        local.map.as_slice().get(12..16) == Some(&bp128::VERSION[..])
+    }
+
+    fn check_codec(&self, b: usize, frame: &[u8]) -> Result<()> {
+        if self.packed(b) != bp128::tagged(frame) {
+            return Err(Error::Corrupt(
+                "unsupported or mismatched segment frame version".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The directory entries of block `b`.
     pub(crate) fn entries(&self, b: usize) -> Result<&[u8]> {
         if !self.children.is_empty() {
@@ -1805,6 +1886,7 @@ impl PermIndex {
             crate::ioacct::fault_in(bytes);
         }
         let _decode = crate::ioacct::timer(crate::ioacct::Phase::IndexDecode);
+        self.segs.check_codec(b, bytes)?;
         self.restore_column(decode_column(bytes, r1 - r0)?)
     }
 
@@ -1941,6 +2023,7 @@ impl PermIndex {
                     self.perm.name()
                 ))
             })?;
+            d.check_codec(b, frame)?;
             decode_frame_into(frame, out)?;
             ranges::restore(out, self.shift);
             at += len;
@@ -3210,8 +3293,11 @@ impl PermIndex {
         let end = offset
             .checked_add(len)
             .ok_or_else(|| Error::Corrupt("segment length overflow".into()))?;
-        data.get(offset..end)
-            .ok_or_else(|| Error::Corrupt("segment ends past the index".into()))
+        let frame = data
+            .get(offset..end)
+            .ok_or_else(|| Error::Corrupt("segment ends past the index".into()))?;
+        self.segs.check_codec(b, frame)?;
+        Ok(frame)
     }
 
     /// Decode one admitted segment with only the columns in `mask` under
@@ -4494,6 +4580,7 @@ mod tests {
         for bad in [
             good[..good.len() - 1].to_vec(),
             [b"SPKSEG09".as_slice(), &good[8..]].concat(),
+            [&good[..12], b"BP99", &good[16..]].concat(),
             [&good[..8], &100u32.to_le_bytes()[..], &good[12..]].concat(),
         ] {
             std::fs::write(&seg, &bad).unwrap();

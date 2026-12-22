@@ -357,6 +357,51 @@ impl Candidate<'_> {
                 };
                 for block in lo..hi {
                     (b.interrupt)()?;
+                    // A range still packs every non-final block to capacity.
+                    // Reuse aligned frames while both inputs start a block.
+                    if sink
+                        .pending
+                        .as_ref()
+                        .is_none_or(|p| p.rows.is_multiple_of(BLOCK_ROWS as u64))
+                        && idx.patchable(block, b.shift)
+                    {
+                        let m = &idx.blocks[block];
+                        let from = if block == lo {
+                            lower
+                        } else {
+                            Excluded(idx.blocks[block - 1].last)
+                        };
+                        let to = if block + 1 == hi {
+                            upper
+                        } else {
+                            Included(m.last)
+                        };
+                        let rows = (m.rows as usize + ins.count_range((from, to)))
+                            .checked_sub(del.count_range((from, to)))
+                            .ok_or_else(|| bad("negative patch count"))?;
+                        if rows == BLOCK_ROWS
+                            || (block + 1 == hi && (1..BLOCK_ROWS).contains(&rows))
+                        {
+                            let pending = sink.start(m.first)?;
+                            let (first, last) = pending.writer.patch_block(
+                                idx,
+                                block,
+                                rows,
+                                &mut add,
+                                &mut remove,
+                                b.interrupt,
+                            )?;
+                            if pending.rows == 0 {
+                                pending.first = first;
+                            }
+                            pending.last = last;
+                            pending.rows += rows as u64;
+                            if pending.rows == width * BLOCK_ROWS as u64 {
+                                sink.flush()?;
+                            }
+                            continue;
+                        }
+                    }
                     let data = idx.decode_block(block)?;
                     for row in 0..data.len() {
                         if row.is_multiple_of(4096) {
@@ -407,7 +452,7 @@ struct Sink<'a, 'b> {
     pending: Option<Pending>,
 }
 impl Sink<'_, '_> {
-    fn push(&mut self, k: Key) -> Result<()> {
+    fn start(&mut self, k: Key) -> Result<&mut Pending> {
         let b = &self.candidate.build;
         if self.pending.is_none() {
             let mut writer = PermWriter::create(b.scratch, self.perm)?;
@@ -419,14 +464,19 @@ impl Sink<'_, '_> {
                 rows: 0,
             });
         }
-        let p = self.pending.as_mut().unwrap();
+        Ok(self.pending.as_mut().unwrap())
+    }
+    fn push(&mut self, k: Key) -> Result<()> {
+        let interrupt = self.candidate.build.interrupt;
+        let blocks = self.blocks;
+        let p = self.start(k)?;
         if p.rows.is_multiple_of(4096) {
-            (b.interrupt)()?;
+            interrupt()?;
         }
         p.writer.push(k)?;
         p.last = k;
         p.rows += 1;
-        if p.rows == self.blocks * BLOCK_ROWS as u64 {
+        if p.rows == blocks * BLOCK_ROWS as u64 {
             self.flush()?;
         }
         Ok(())

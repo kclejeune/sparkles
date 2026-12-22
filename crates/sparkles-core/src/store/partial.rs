@@ -513,6 +513,10 @@ fn rewrite(
                 }
             }
             Seg::Run { lo, hi, rows } => {
+                if hi == lo + 1 && (1..=BLOCK_ROWS as u64).contains(&rows) && idx.patchable(lo, 0) {
+                    w.patch_block(idx, lo, rows as usize, &mut ins, &mut del, &**interrupt)?;
+                    continue;
+                }
                 let mut cuts = Cuts::new(rows);
                 let mut written = 0u64;
                 let mut emit = |w: &mut PermWriter, k: Key| -> Result<()> {

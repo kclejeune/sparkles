@@ -287,7 +287,7 @@ impl PermIndex {
             if start == 0 {
                 segments.seg_rows = child.seg_rows;
             }
-            if child.seg_rows != segments.seg_rows || child.map.as_slice()[12..16] != [0; 4] {
+            if child.seg_rows != segments.seg_rows {
                 return Err(bad("segment header"));
             }
 
@@ -399,5 +399,104 @@ impl PermIndex {
                 .map(|m| m.physical.descriptor.dat.bytes + m.physical.descriptor.seg.bytes)
                 .sum()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budgeted::Unlimited;
+    use crate::format6::{File as Descriptor, Origin, Permutations};
+
+    #[test]
+    fn format6_codec_versions_and_mixed_ranges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let build = uuid::Uuid::new_v4();
+        let shift = 40;
+        let mut permutations = Permutations::default();
+        for slot in 0..2 {
+            let owner = Origin {
+                dataset: build,
+                generation: 1,
+                build,
+                slot,
+            };
+            let stem = dir.join(owner.stem("spo"));
+            let mut writer = PermWriter::create(dir, Perm::Spo).unwrap();
+            // With no vocabulary IDs the rotation is the identity. Write
+            // one legacy LZ4 range and one BP01 range in the same directory.
+            writer.shift = shift;
+            writer.packed = slot == 1;
+            let key = |i: u64| {
+                [
+                    Id::delta(slot as u64 * 5000 + i).0,
+                    Id::delta(1).0,
+                    Id::delta(i % 17).0,
+                    Id::DEFAULT_GRAPH.0,
+                ]
+            };
+            for i in 0..4100 {
+                writer.push(key(i)).unwrap();
+            }
+            writer.finish(dir, Perm::Spo).unwrap();
+            let install = |ext| {
+                let path = stem.with_extension(ext);
+                std::fs::rename(dir.join("spo").with_extension(ext), &path).unwrap();
+                Descriptor::read(&path, || Ok(())).unwrap()
+            };
+            permutations.spo.push(Range {
+                owner,
+                first: key(0),
+                last: key(4099),
+                rows: 4100,
+                blocks: 1,
+                dat: install("dat"),
+                meta: install("meta"),
+                seg: install("seg"),
+            });
+        }
+        let mut d = Directory {
+            build,
+            shift,
+            partitions: vec![],
+            stats: permutations.spo[0].meta.clone(),
+            permutations,
+            stats_binary: None,
+            patterns_file: None,
+            reifiers_file: None,
+        };
+        let open = |d: &Directory| PermIndex::open_ranges(dir, Perm::Spo, d, &mut Unlimited);
+        {
+            let idx = open(&d).unwrap();
+            let again = open(&d).unwrap();
+            assert!(Arc::ptr_eq(&idx.blocks, &again.blocks));
+            assert_eq!(idx.blocks.capacity(), 2);
+            for b in 0..2 {
+                let block = idx.decode_block(b).unwrap();
+                assert_eq!(block.key(0), d.permutations.spo[b].first);
+                assert_eq!(block.key(4099), d.permutations.spo[b].last);
+                for c in 0..4 {
+                    assert_eq!(
+                        &*idx.decode_segment(b, c, 1, false).unwrap(),
+                        &block.cols[c][2048..4096]
+                    );
+                }
+            }
+        }
+        let r = &mut d.permutations.spo[1];
+        let path = dir.join(r.owner.stem("spo")).with_extension("seg");
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[12..16], &bp128::VERSION);
+        bytes[12..16].copy_from_slice(b"BP02");
+        std::fs::write(&path, bytes).unwrap();
+        r.seg = Descriptor::read(&path, || Ok(())).unwrap();
+        let error = open(&d).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported segment codec version"),
+            "{error}"
+        );
     }
 }
