@@ -43,8 +43,8 @@ between commits without a migration path.
 |---|---|---|
 | `crates/sparkles-core` | Engine: IDs, vocabulary, indexes, bulk builder, MVCC store, WAL, SPARQL and derived-index lifecycles | jena-core, jena-arq, jena-tdb2 |
 | `crates/sparkles-io` | RDF/SPARQL syntax registry, compression codecs, nesting guards, Jena binary/XML formats and parallel/streaming RDF I/O | jena-arq RIOT |
-| `crates/sparkles` | Application library: `Dataset`, `Catalog`, admin handles, transport-free `AgentMemory`, canonical `ErrorCategory` and query builder | jena-querybuilder, in-process RDFConnection |
-| `crates/sparkles-binding-support` | Shared FFI, transaction-worker and error-mapping helpers for Python, JVM and Node.js bindings | — |
+| `crates/sparkles` | Application library: `Dataset`, `Catalog`, admin handles, transport-free `AgentMemory`, `TxnWorker`, canonical `ErrorCategory` and query builder | jena-querybuilder, in-process RDFConnection |
+| `crates/sparkles-binding-support` | Shared exports, live events and services for Python, JVM and Node.js bindings | — |
 | `crates/sparkles-server` | `sparkles` CLI, web UI embedding and full HTTP router assembly | jena-fuseki2, jena-cmds |
 | `crates/sparkles-http` | HTTP router, middleware, SPARQL Protocol, Graph Store Protocol and Fuseki admin endpoints | jena-fuseki2 |
 | `crates/sparkles-runtime` | Core server runtime state, auth, replication, backup, settings and observability | jena-fuseki2 |

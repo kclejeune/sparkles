@@ -44,7 +44,7 @@
   `imports=fetch` cancellation, preserved paused views in in-memory clones, added local
   `load`/`patch`/`infer` previews and general `If-Match` commit preconditions for SPARQL
   Update, added remote branch relinking and archive clone transfers, restored snapshot
-  text indexes from history-enabled backups, and added CSVW `warn` and `fail` error
+  text indexes from history-enabled backups, and added CSVW `strict` and `warn` error
   modes.
 - **Release gate replay and UI screenshots (`F8`, `F9` Part 1).** Added functional
   multi-dataset catalog recovery replay (`restore.py`) verifying branches, pinned C25

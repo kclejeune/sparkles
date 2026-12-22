@@ -167,7 +167,7 @@ workflows.
 | `/.well-known/oauth-protected-resource` | `GET` | `public` | OAuth protected-resource metadata for MCP clients. |
 | `/{ds}/ask`, `/{ds}/sparql/explain` | `POST` | `read` | Run natural-language question answering or explain a SPARQL query with the configured model. |
 | `/$/asks/{ds}`, `/$/asks/{ds}/{id}/feedback` | `GET`, `POST`, `DELETE` | `read` | List, clear, or submit feedback on recorded Ask sessions. |
-| `/{ds}/recall`, `/{ds}/memory/brief`, `/$/memory/{ds}` | `GET`, `POST` | `read` | Recall grounded agent memory (`POST`), generate session briefs (`POST`), and read memory status and review inbox (`GET`; configure memory settings through `/$/settings/{ds}/memory`). |
+| `/{ds}/recall`, `/{ds}/memory/brief`, `/$/memory/{ds}`, `/$/memory/{ds}/inbox` | `GET`, `POST` | `read` | Recall grounded agent memory (`POST`), generate session briefs (`POST`), read memory status (`GET /$/memory/{ds}`; configure through `/$/settings/{ds}/memory`), and inspect the review inbox (`GET /$/memory/{ds}/inbox`). |
 
 See [Authentication and access control](../API.md#authentication-and-access-control),
 [MCP server](../API.md#mcp-server), and [Natural-language questions](../API.md#natural-language-questions).
