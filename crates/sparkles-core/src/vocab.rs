@@ -1251,6 +1251,20 @@ impl Vocab {
         }
     }
 
+    /// A strictly increasing slice between two occupied Format 5 ids contains
+    /// only singleton runs of valid ranks. Format 6 labels can have holes.
+    pub(crate) fn distinct_dense_ranks(&self, ids: &[u64]) -> Option<Vec<u64>> {
+        if self.labels.is_some() {
+            return None;
+        }
+        self.rank(Id(*ids.first()?))?;
+        self.rank(Id(*ids.last()?))?;
+        if !ids.windows(2).all(|w| w[0] < w[1]) {
+            return None;
+        }
+        Some(ids.iter().map(|&id| Id(id).payload()).collect())
+    }
+
     /// Missing identifiers must fail a point read, including a batched read.
     /// The exclusive end is outside every key and numeric column.
     #[inline]
@@ -4212,6 +4226,18 @@ mod tests {
             Some((v.id_for_rank(VocabRank(1)), v.id_for_rank(VocabRank(2))))
         );
         assert_eq!(v.prefix_ids(b"<urn:z"), None);
+        let [a, b, c] = [0, 1, 2].map(|i| v.id_for_rank(VocabRank(i)).0);
+        assert_eq!(v.distinct_dense_ranks(&[a, c]), Some(vec![0, 2]));
+        assert_eq!(v.distinct_dense_ranks(&[b]), Some(vec![1]));
+        for ids in [
+            &[][..],
+            &[a, b, b, c],
+            &[a, c, b],
+            &[a, c + 1],
+            &[a, Id::UNDEF.0, c],
+        ] {
+            assert_eq!(v.distinct_dense_ranks(ids), None);
+        }
         let end = VocabRank(v.len());
         assert_eq!(v.id_at(end), None);
         assert_eq!(v.bound(end), Id::delta(0));

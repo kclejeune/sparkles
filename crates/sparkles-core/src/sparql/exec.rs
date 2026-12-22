@@ -2672,11 +2672,23 @@ fn column_note(spec: &ScanSpec) -> Option<String> {
 /// checks, so the slice can be taken column-wise (for a default-graph query over a store
 /// with few or no named graphs, this is one pass over the graph column).
 pub(super) fn block_passes(spec: &ScanSpec, b: &Block, s: usize, e: usize) -> bool {
-    spec.eqs.is_empty()
-        && (matches!(spec.graph, GraphFilter::All)
-            || b.cols[spec.graph_col][s..e]
+    if !spec.eqs.is_empty() {
+        return false;
+    }
+    let graph = match spec.graph {
+        GraphFilter::All => return true,
+        GraphFilter::Default => Id::DEFAULT_GRAPH.0,
+        GraphFilter::One(g) => g,
+        _ => {
+            return b.cols[spec.graph_col][s..e]
                 .iter()
-                .all(|&g| spec.graph.accepts(g)))
+                .all(|&g| spec.graph.accepts(g));
+        }
+    };
+    // Check uniform graph columns a cache line at a time, retaining the
+    // early exit on mixed blocks. The scan may start or end inside a block.
+    let (lines, tail) = b.cols[spec.graph_col][s..e].as_chunks::<8>();
+    lines.iter().all(|line| *line == [graph; 8]) && tail.iter().all(|&g| g == graph)
 }
 
 /// Counts per key from the index statistics (exact for the snapshot), in key order like
@@ -2935,14 +2947,23 @@ fn par_count_on_keys(
                 };
                 // Reserve required work before optional worker-local regex caches.
                 let kf = kf.clone();
-                let (mut ids, mut counts): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
-                block_runs(spec, b, s, e, |k, n| {
-                    if Id(k).tag() == crate::id::Tag::Vocab {
-                        ids.push(vocab.rank_or_end(Id(k)).0);
-                        counts.push(n);
-                    } else {
-                        out.other.push((Id(k), n));
-                    }
+                // When every row is a distinct base key, the pass mask also
+                // counts rows. Keep the run path for mixed or filtered pieces.
+                let singletons = block_passes(spec, b, s, e)
+                    .then(|| vocab.distinct_dense_ranks(&b.cols[spec.cols[0].0][s..e]))
+                    .flatten();
+                let mut counts = Vec::new();
+                let ids = singletons.unwrap_or_else(|| {
+                    let mut ids = Vec::new();
+                    block_runs(spec, b, s, e, |k, n| {
+                        if Id(k).tag() == crate::id::Tag::Vocab {
+                            ids.push(vocab.rank_or_end(Id(k)).0);
+                            counts.push(n);
+                        } else {
+                            out.other.push((Id(k), n));
+                        }
+                    });
+                    ids
                 });
                 let mut pass = vec![false; ids.len()];
                 let bound = kf.bind();
@@ -2952,10 +2973,15 @@ fn par_count_on_keys(
                     ids.len()
                 };
                 bound.test_vocab_payloads(ctx, vocab, &ids[..end], block_pf, &mut pass[..end])?;
-                for (h, n) in pass.iter().zip(&counts) {
-                    if *h {
-                        out.rows += n;
-                        out.passed += 1;
+                if counts.is_empty() {
+                    out.passed = pass.iter().filter(|&&hit| hit).count() as u64;
+                    out.rows = out.passed;
+                } else {
+                    for (h, n) in pass.iter().zip(&counts) {
+                        if *h {
+                            out.rows += n;
+                            out.passed += 1;
+                        }
                     }
                 }
                 out.tested = ids.len() as u64;
