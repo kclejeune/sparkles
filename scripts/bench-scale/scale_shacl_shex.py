@@ -21,7 +21,6 @@ import http.client
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -133,12 +132,28 @@ def stream_data_nt(n_entities: int, viol_every: int) -> tuple[Iterator[str], int
     return _gen(), expected_bad
 
 
-def _run_sparkles_cli_validation(cmd: list[str], log_path: Path, timeout_s: float) -> tuple[int, str, float]:
-    t0 = time.perf_counter()
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
-    elapsed_s = time.perf_counter() - t0
-    log_path.write_text(f"exit={res.returncode}\n--- stdout ---\n{res.stdout}\n--- stderr ---\n{res.stderr}\n", encoding="utf-8")
-    return res.returncode, res.stdout, elapsed_s
+def _run_sparkles_cli_validation(
+    cmd: list[str],
+    log_path: Path,
+    *,
+    timeout_s: float,
+    memory_cap_gb: int,
+    use_systemd: bool,
+    allow_uncapped: bool,
+    unit_name: str,
+) -> tuple[int, str, float, str]:
+    res = sc.run_managed_command(
+        cmd,
+        log_path,
+        timeout_s=timeout_s,
+        memory_cap_gb=memory_cap_gb,
+        use_systemd=use_systemd,
+        allow_uncapped=allow_uncapped,
+        unit_name=unit_name,
+    )
+    out = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+    rc = res.exit_code if res.exit_code is not None else -1
+    return rc, out, res.elapsed_s, res.status
 
 
 def _post_validation(url: str, body: str, content_type: str, timeout_s: float) -> tuple[int, bytes, float]:
@@ -203,10 +218,16 @@ def _eval_sparkles(
     logs = out_dir / "logs"
     use_systemd = sc.enforce_memory_cap_policy(args)
     allow_uncapped = args.allow_uncapped
-    shapes_path = out_dir / "shapes.ttl"
-    shex_path = out_dir / "schema.shex"
-    shapes_path.write_text(SHACL_SHAPES, encoding="utf-8")
-    shex_path.write_text(SHEX_SCHEMA, encoding="utf-8")
+    with tempfile.NamedTemporaryFile(
+        prefix="shapes-", suffix=".ttl", dir=str(out_dir), mode="w", encoding="utf-8", delete=False
+    ) as sf:
+        sf.write(SHACL_SHAPES)
+        shapes_path = Path(sf.name)
+    with tempfile.NamedTemporaryFile(
+        prefix="schema-", suffix=".shex", dir=str(out_dir), mode="w", encoding="utf-8", delete=False
+    ) as xf:
+        xf.write(SHEX_SCHEMA)
+        shex_path = Path(xf.name)
     errors: list[str] = []
     metrics: dict[str, Any] = {}
 
@@ -234,31 +255,46 @@ def _eval_sparkles(
             return {"name": "sparkles", "status": load_res.status, "note": load_res.note, "metrics": metrics, "answer_digests": {}}
 
         # Full SHACL CLI validation (expects exit 1 = nonconformant)
-        rc_sh, out_sh, el_sh = _run_sparkles_cli_validation(
+        rc_sh, out_sh, el_sh, st_sh = _run_sparkles_cli_validation(
             sc.apply_core_pin([bin_path, "shacl", "validate", "--loc", str(store), "--shapes", str(shapes_path), "--format", "json"], core_pin),
             logs / "val-shacl-cli.log",
-            float(args.timeout_s),
+            timeout_s=float(args.timeout_s),
+            memory_cap_gb=args.memory_cap_gb,
+            use_systemd=use_systemd,
+            allow_uncapped=allow_uncapped,
+            unit_name="val-shacl-cli",
         )
         conforms_sh = _parse_shacl_conforms(out_sh)
-        if rc_sh not in (0, 1):
-            errors.append(f"shacl cli exit {rc_sh}")
+        if st_sh in (sc.STATUS_OOM, sc.STATUS_TIMEOUT) or rc_sh not in (0, 1):
+            errors.append(f"shacl cli exit {rc_sh} (status={st_sh})")
         elif conforms_sh is not False:
             errors.append(f"shacl cli expected conforms=false, got {conforms_sh} (exit={rc_sh})")
         metrics["shacl_full_cli"] = {"exit_code": rc_sh, "conforms": conforms_sh, "elapsed_s": round(el_sh, 4), "expected_bad_nodes": expected_bad}
 
         # Full ShEx CLI validation (expects exit 1 = nonconformant)
         shex_map = f"{{FOCUS a <{EX}Person>}}@<{EX}PersonShape>"
-        rc_sx, out_sx, el_sx = _run_sparkles_cli_validation(
+        rc_sx, out_sx, el_sx, st_sx = _run_sparkles_cli_validation(
             sc.apply_core_pin([bin_path, "shex", "validate", "--loc", str(store), "--schema", str(shex_path), "--shape-map", shex_map, "--format", "json"], core_pin),
             logs / "val-shex-cli.log",
-            float(args.timeout_s),
+            timeout_s=float(args.timeout_s),
+            memory_cap_gb=args.memory_cap_gb,
+            use_systemd=use_systemd,
+            allow_uncapped=allow_uncapped,
+            unit_name="val-shex-cli",
         )
         nonconf_sx = _parse_shex_nonconformant(out_sx)
-        if rc_sx not in (0, 1):
-            errors.append(f"shex cli exit {rc_sx}")
+        if st_sx in (sc.STATUS_OOM, sc.STATUS_TIMEOUT) or rc_sx not in (0, 1):
+            errors.append(f"shex cli exit {rc_sx} (status={st_sx})")
         elif rc_sx != 1:
             errors.append(f"shex cli expected exit 1 (nonconformant), got {rc_sx}")
-        metrics["shex_full_cli"] = {"exit_code": rc_sx, "nonconformant_count": nonconf_sx, "elapsed_s": round(el_sx, 4)}
+        elif nonconf_sx != expected_bad:
+            errors.append(f"shex cli nonconformant count mismatch: expected {expected_bad}, got {nonconf_sx}")
+        metrics["shex_full_cli"] = {
+            "exit_code": rc_sx,
+            "nonconformant_count": nonconf_sx,
+            "expected_bad_nodes": expected_bad,
+            "elapsed_s": round(el_sx, 4),
+        }
 
         # HTTP incremental / targeted SHACL & ShEx validation
         srv = sc.start_managed_server(
@@ -301,9 +337,16 @@ def _eval_sparkles(
                     f"http://127.0.0.1:{port}/bench/shex?{sx_qs}",
                     SHEX_SCHEMA, "text/shex", float(args.timeout_s),
                 )
+                sxi_nonconf = _parse_shex_nonconformant(b_sxi.decode("utf-8", errors="replace"))
                 if c_sxi != 200:
                     errors.append(f"shex incremental HTTP {c_sxi}: {b_sxi[:120].decode('utf-8', errors='replace')}")
-                metrics["shex_incremental_http"] = {"http_status": c_sxi, "elapsed_ms": round(ms_sxi, 3)}
+                elif sxi_nonconf != 1:
+                    errors.append(f"shex incremental expected 1 nonconformant verdict for p/0, got {sxi_nonconf}")
+                metrics["shex_incremental_http"] = {
+                    "http_status": c_sxi,
+                    "nonconformant_count": sxi_nonconf,
+                    "elapsed_ms": round(ms_sxi, 3),
+                }
         finally:
             metrics["serve_resources"] = srv.stop()
     finally:

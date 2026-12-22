@@ -132,44 +132,46 @@ def _eval_sparkles(
 
         sec_port = sc.pick_free_port(port + 1)
         dead_port = sc.pick_free_port(sec_port + 2)
-        sec_srv = sc.start_managed_server(
-            "uf-secondary",
-            sc.apply_core_pin(
-                [
-                    bin_path, "--result-cache-mb", "0", "serve",
-                    "--data", str(sec_data),
-                    "--loc", f"ext={sec_store}", "--host", "127.0.0.1", "--port", str(sec_port),
-                    "--timeout", str(args.timeout_s),
-                ],
-                core_pin,
-            ),
-            sec_port,
-            f"http://127.0.0.1:{sec_port}/ext/sparql",
-            f"http://127.0.0.1:{sec_port}/$/ready",
-            logs / "uf-serve-secondary.log",
-            memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped,
-            disk_paths=[sec_store],
-        )
-        pri_srv = sc.start_managed_server(
-            "uf-primary",
-            sc.apply_core_pin(
-                [
-                    bin_path, "--result-cache-mb", "0", "serve",
-                    "--data", str(pri_data),
-                    "--outbound-allow-private",
-                    "--loc", f"main={pri_store}", "--host", "127.0.0.1", "--port", str(port),
-                    "--timeout", str(args.timeout_s),
-                ],
-                core_pin,
-            ),
-            port,
-            f"http://127.0.0.1:{port}/main/sparql",
-            f"http://127.0.0.1:{port}/$/ready",
-            logs / "uf-serve-primary.log",
-            memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped,
-            disk_paths=[pri_store],
-        )
+        sec_srv: sc.ManagedServer | None = None
+        pri_srv: sc.ManagedServer | None = None
         try:
+            sec_srv = sc.start_managed_server(
+                "uf-secondary",
+                sc.apply_core_pin(
+                    [
+                        bin_path, "--result-cache-mb", "0", "serve",
+                        "--data", str(sec_data),
+                        "--loc", f"ext={sec_store}", "--host", "127.0.0.1", "--port", str(sec_port),
+                        "--timeout", str(args.timeout_s),
+                    ],
+                    core_pin,
+                ),
+                sec_port,
+                f"http://127.0.0.1:{sec_port}/ext/sparql",
+                f"http://127.0.0.1:{sec_port}/$/ready",
+                logs / "uf-serve-secondary.log",
+                memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+                disk_paths=[sec_store],
+            )
+            pri_srv = sc.start_managed_server(
+                "uf-primary",
+                sc.apply_core_pin(
+                    [
+                        bin_path, "--result-cache-mb", "0", "serve",
+                        "--data", str(pri_data),
+                        "--outbound-allow-private",
+                        "--loc", f"main={pri_store}", "--host", "127.0.0.1", "--port", str(port),
+                        "--timeout", str(args.timeout_s),
+                    ],
+                    core_pin,
+                ),
+                port,
+                f"http://127.0.0.1:{port}/main/sparql",
+                f"http://127.0.0.1:{port}/$/ready",
+                logs / "uf-serve-primary.log",
+                memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+                disk_paths=[pri_store],
+            )
             ok1, st1 = sec_srv.wait_ready(timeout_s=min(300.0, float(args.timeout_s)))
             ok2, st2 = pri_srv.wait_ready(timeout_s=min(300.0, float(args.timeout_s)))
             if not (ok1 and ok2):
@@ -268,8 +270,10 @@ def _eval_sparkles(
             fed_metrics["service_unreachable_nonsilent"] = {"http_status": fc, "failed_as_expected": fc != 200, "elapsed_ms": round(fms, 3)}
             metrics["federation"] = fed_metrics
         finally:
-            metrics["primary_resources"] = pri_srv.stop()
-            metrics["secondary_resources"] = sec_srv.stop()
+            if pri_srv is not None:
+                metrics["primary_resources"] = pri_srv.stop()
+            if sec_srv is not None:
+                metrics["secondary_resources"] = sec_srv.stop()
     finally:
         if not args.keep_data:
             shutil.rmtree(pri_store, ignore_errors=True)

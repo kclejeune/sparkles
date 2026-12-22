@@ -299,11 +299,17 @@ def _eval_graphdb(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, An
     if not gdb["available"]:
         return sc.unavailable_entry("graphdb", gdb["reason"])
     metrics: dict[str, Any] = {"tiers": [], "edition": gdb["edition"]}
-    payload = "".join(stream_seed_ntriples(cfg["entities"], args.seed)).encode("utf-8")
     try:
-        sc.graphdb_clear_repo(gdb["statements_url"], timeout_s=float(args.timeout_s))
-        code, body, load_ms = sc.graphdb_load_bytes(
-            gdb["statements_url"], payload, content_type="application/n-triples", timeout_s=float(args.load_timeout_s)
+        sc.graphdb_clear_repo(
+            gdb["statements_url"],
+            allow_wipe=bool(getattr(args, "graphdb_allow_wipe", False)),
+            timeout_s=float(args.timeout_s),
+        )
+        code, body, load_ms = sc.graphdb_load_stream(
+            gdb["statements_url"],
+            stream_seed_ntriples(cfg["entities"], args.seed),
+            content_type="application/n-triples",
+            timeout_s=float(args.load_timeout_s),
         )
     except Exception as exc:  # noqa: BLE001
         return {"name": "graphdb", "status": sc.STATUS_ERROR, "note": str(exc), "metrics": metrics, "answer_digests": {}}

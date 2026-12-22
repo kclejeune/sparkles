@@ -74,19 +74,19 @@ while [ $# -gt 0 ]; do
       ;;
     --no-systemd)
       NO_SYSTEMD=1
-      shift 2
+      shift 1
       ;;
     --allow-uncapped)
       ALLOW_UNCAPPED=1
-      shift 2
+      shift 1
       ;;
     --keep-data)
       KEEP_DATA=1
-      shift 2
+      shift 1
       ;;
     --dry-run)
       DRY_RUN=1
-      shift 2
+      shift 1
       ;;
     -h | --help)
       usage

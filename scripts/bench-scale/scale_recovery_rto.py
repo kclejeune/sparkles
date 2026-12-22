@@ -93,7 +93,7 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     store = sc.allocate_store_dir(out_dir, "rto-store")
     srv_data = sc.allocate_store_dir(out_dir, "rto-srv-data")
     repo_dir = sc.allocate_store_dir(out_dir, "rto-repo")
-    restore_dir = out_dir / "stores" / "rto-restore"
+    restore_dir = sc.allocate_store_dir(out_dir, "rto-restore")
     logs = out_dir / "logs"
     use_systemd = sc.enforce_memory_cap_policy(args)
     allow_uncapped = args.allow_uncapped
@@ -131,6 +131,8 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
             disk_paths=[store],
         )
         acked = 0
+        submitted = 0
+        sigkill_sent = False
         try:
             ok, st = srv1.wait_ready(timeout_s=min(300.0, float(args.timeout_s)))
             if not ok:
@@ -143,6 +145,7 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
             # ---- Phase B: Mid-write burst SIGKILL crash ----
             for step in range(cfg["burst_commits"]):
                 upd = f'INSERT DATA {{ <{EX}w/{step}> <{EX}committed> "{step}"^^<http://www.w3.org/2001/XMLSchema#integer> . }}'
+                submitted += 1
                 try:
                     code, _, _, _ = sc.sparql_request(
                         f"http://127.0.0.1:{port}/bench/update", upd, is_update=True, timeout_s=float(args.timeout_s)
@@ -155,15 +158,24 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"burst write {step} failed: {exc}")
                     break
-                if step + 1 == cfg["kill_at"] and srv1.proc is not None:
+                if step + 1 == cfg["kill_at"]:
+                    if srv1.proc is None:
+                        errors.append("cannot send SIGKILL: server process handle missing")
+                        break
                     sc.log(f"sending SIGKILL to sparkles pgid={srv1.proc.pid} after {acked} acked commits")
                     try:
                         os.killpg(srv1.proc.pid, signal.SIGKILL)
-                    except OSError:
-                        pass
-                    srv1.proc.wait(timeout=10.0)
+                        sigkill_sent = True
+                    except OSError as exc:
+                        errors.append(f"SIGKILL failed for pgid={srv1.proc.pid}: {exc}")
+                        break
+                    rc_kill = srv1.proc.wait(timeout=10.0)
                     sc._unregister_pgid(srv1.proc.pid)
+                    if rc_kill not in (-signal.SIGKILL, 137):
+                        errors.append(f"expected SIGKILL termination, got returncode={rc_kill}")
                     break
+            if not sigkill_sent and acked >= cfg["kill_at"]:
+                errors.append("SIGKILL phase did not execute")
         finally:
             srv1.stop()
 
@@ -193,12 +205,21 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
                 recovered_cnt, rec_q_ms, r_err = _query_count(
                     f"http://127.0.0.1:{rto_port}/bench/sparql", f"{EX}committed", float(args.timeout_s)
                 )
-                durability_ok = (recovered_cnt is not None and recovered_cnt >= acked)
+                durability_ok = (
+                    recovered_cnt is not None
+                    and acked <= recovered_cnt <= submitted
+                    and sigkill_sent
+                )
                 if not durability_ok:
-                    errors.append(f"durability violation: acked={acked}, recovered={recovered_cnt} ({r_err})")
+                    errors.append(
+                        f"durability violation: acked={acked}, submitted={submitted}, "
+                        f"recovered={recovered_cnt}, sigkill_sent={sigkill_sent} ({r_err})"
+                    )
                 metrics["crash_recovery"] = {
                     "acked_commits": acked,
+                    "submitted_commits": submitted,
                     "recovered_commits": recovered_cnt,
+                    "sigkill_sent": sigkill_sent,
                     "durability_ok": durability_ok,
                     "rto_ready_s": srv2.ready_s,
                     "verify_query_ms": round(rec_q_ms, 3),

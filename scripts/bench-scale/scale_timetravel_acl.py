@@ -28,6 +28,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -341,7 +342,10 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
         if acl_load.status != sc.STATUS_OK:
             return {"name": "sparkles", "status": acl_load.status, "note": f"acl load failed: {acl_load.note}", "metrics": metrics, "answer_digests": {}}
 
-        auth_cfg_path = out_dir / "acl-auth.toml"
+        with tempfile.NamedTemporaryFile(
+            prefix="acl-auth-", suffix=".toml", dir=str(out_dir), delete=False
+        ) as af:
+            auth_cfg_path = Path(af.name)
         tokens = _write_acl_auth_config(auth_cfg_path)
         acl_port = sc.pick_free_port(port + 1)
         acl_srv = sc.start_managed_server(

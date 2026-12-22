@@ -15,10 +15,12 @@ Comparators: sparkles, oxigraph, jena, and opt-in graphdb
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
@@ -151,16 +153,68 @@ def _query_count(endpoint_url: str, timeout_s: float) -> tuple[int | None, str]:
         return None, f"unparseable count: {lines[1]!r}"
 
 
-def _trigger_compact(url: str, timeout_s: float) -> dict[str, Any]:
+def _trigger_compact(url: str, timeout_s: float, *, poll_interval_s: float = 0.05) -> dict[str, Any]:
     req = urllib.request.Request(url, data=b"", method="POST")
     t0 = time.perf_counter()
+    deadline = t0 + max(1.0, timeout_s)
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            body = resp.read()
-            elapsed = time.perf_counter() - t0
-            return {"status": sc.STATUS_OK if 200 <= resp.status < 300 else sc.STATUS_ERROR, "http_status": resp.status, "elapsed_s": round(elapsed, 4), "note": body[:120].decode("utf-8", errors="replace")}
+            raw = resp.read()
+            http_status = resp.status
     except Exception as exc:  # noqa: BLE001
         return {"status": sc.STATUS_ERROR, "elapsed_s": round(time.perf_counter() - t0, 4), "note": str(exc)}
+    text = raw.decode("utf-8", errors="replace")
+    if http_status == 202:
+        try:
+            task = json.loads(text)
+        except Exception as exc:  # noqa: BLE001
+            return {"status": sc.STATUS_ERROR, "http_status": 202, "elapsed_s": round(time.perf_counter() - t0, 4), "note": f"invalid 202 task JSON: {exc}"}
+        task_id = task.get("id") if isinstance(task, dict) else None
+        if not task_id:
+            return {"status": sc.STATUS_ERROR, "http_status": 202, "elapsed_s": round(time.perf_counter() - t0, 4), "note": f"missing task id in 202 response: {text[:120]}"}
+        parsed = urllib.parse.urlparse(url)
+        task_url = f"{parsed.scheme}://{parsed.netloc}/$/tasks/{urllib.parse.quote(str(task_id), safe='')}"
+        while time.monotonic() < deadline:
+            rem = max(1.0, deadline - time.monotonic())
+            try:
+                with urllib.request.urlopen(task_url, timeout=min(10.0, rem)) as tresp:
+                    tbody = json.loads(tresp.read().decode("utf-8", errors="replace"))
+            except Exception as exc:  # noqa: BLE001
+                return {"status": sc.STATUS_ERROR, "http_status": 202, "task_id": task_id, "elapsed_s": round(time.perf_counter() - t0, 4), "note": f"task poll failed: {exc}"}
+            state = str(tbody.get("state", "")).lower()
+            if state == "done":
+                ok = tbody.get("success", True) is not False
+                return {
+                    "status": sc.STATUS_OK if ok else sc.STATUS_ERROR,
+                    "http_status": 202,
+                    "task_id": task_id,
+                    "task_state": state,
+                    "elapsed_s": round(time.perf_counter() - t0, 4),
+                    "note": str(tbody.get("message") or ""),
+                }
+            if state in ("failed", "cancelled", "canceled"):
+                return {
+                    "status": sc.STATUS_ERROR,
+                    "http_status": 202,
+                    "task_id": task_id,
+                    "task_state": state,
+                    "elapsed_s": round(time.perf_counter() - t0, 4),
+                    "note": str(tbody.get("message") or f"task ended in state={state}"),
+                }
+            time.sleep(poll_interval_s)
+        return {
+            "status": sc.STATUS_TIMEOUT,
+            "http_status": 202,
+            "task_id": task_id,
+            "elapsed_s": round(time.perf_counter() - t0, 4),
+            "note": f"compaction task {task_id} timed out after {timeout_s}s",
+        }
+    return {
+        "status": sc.STATUS_OK if 200 <= http_status < 300 else sc.STATUS_ERROR,
+        "http_status": http_status,
+        "elapsed_s": round(time.perf_counter() - t0, 4),
+        "note": text[:120],
+    }
 
 
 def _run_waves(
@@ -255,6 +309,9 @@ def _run_waves(
         "post_logical_bytes": wp_bytes,
     }
     total_errors = w1_err + w10_err + wp_err
+    compact_ok = compact_info.get("status") in (sc.STATUS_OK, sc.STATUS_SKIPPED)
+    if not compact_ok:
+        return metrics, sc.STATUS_ERROR, f"compaction failed: {compact_info.get('note', compact_info.get('status'))}"
     if not count_ok:
         return metrics, sc.STATUS_ERROR, f"final count mismatch: expected {expected_final}, got {got_count} ({count_err})"
     if total_errors > 0:
@@ -290,11 +347,17 @@ def _run_comparator(
     core_pin: str | None = None,
 ) -> dict[str, Any]:
     if comp == "graphdb":
-        payload = "".join(stream_base_nt(cfg["base_entities"])).encode("utf-8")
         try:
-            sc.graphdb_clear_repo(tools["statements_url"], timeout_s=float(args.timeout_s))
-            code, body, load_ms = sc.graphdb_load_bytes(
-                tools["statements_url"], payload, content_type="application/n-triples", timeout_s=float(args.load_timeout_s)
+            sc.graphdb_clear_repo(
+                tools["statements_url"],
+                allow_wipe=bool(getattr(args, "graphdb_allow_wipe", False)),
+                timeout_s=float(args.timeout_s),
+            )
+            code, body, load_ms = sc.graphdb_load_stream(
+                tools["statements_url"],
+                stream_base_nt(cfg["base_entities"]),
+                content_type="application/n-triples",
+                timeout_s=float(args.load_timeout_s),
             )
         except Exception as exc:  # noqa: BLE001
             return {"name": comp, "status": sc.STATUS_ERROR, "note": str(exc), "metrics": {}, "answer_digests": {}}

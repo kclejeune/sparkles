@@ -21,7 +21,6 @@ import http.client
 import os
 import shutil
 import sys
-import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -161,13 +160,22 @@ def stream_sparql_measure(
                 "http_status": status_code,
                 "note": err_body.decode("utf-8", errors="replace"),
             }
+        # Measure true first-byte TTFB before entering the 64 KiB streaming loop.
+        first_byte = resp.read(1)
+        if first_byte:
+            ttfb_ms = (time.perf_counter() - t0) * 1000.0
+            total_bytes += len(first_byte)
+            h.update(first_byte)
+            if is_json:
+                _count_json_bindings_chunk(first_byte, jstate)
+            else:
+                tsv_newlines += first_byte.count(b"\n")
+                last_byte = first_byte
         chunks = 0
-        while True:
+        while first_byte:
             chunk = resp.read(chunk_size)
             if not chunk:
                 break
-            if ttfb_ms is None:
-                ttfb_ms = (time.perf_counter() - t0) * 1000.0
             total_bytes += len(chunk)
             h.update(chunk)
             if is_json:
@@ -247,21 +255,20 @@ def _run_comparator(
         gdb = sc.graphdb_resolve_config(args)
         if not gdb["available"]:
             return sc.unavailable_entry(comp, gdb["reason"])
-        with tempfile.NamedTemporaryFile(prefix="stream-", suffix=".nt", dir=str(out_dir), delete=False) as tf:
-            tpath = Path(tf.name)
-            try:
-                for line in stream_rows_nt(cfg["rows"]):
-                    tf.write(line.encode("utf-8"))
-            except BaseException:
-                tpath.unlink(missing_ok=True)
-                raise
         try:
-            sc.graphdb_clear_repo(gdb["statements_url"], timeout_s=float(args.timeout_s))
-            code, body, load_ms = sc.graphdb_load_bytes(
-                gdb["statements_url"], tpath.read_bytes(), content_type="application/n-triples", timeout_s=float(args.load_timeout_s)
+            sc.graphdb_clear_repo(
+                gdb["statements_url"],
+                allow_wipe=bool(getattr(args, "graphdb_allow_wipe", False)),
+                timeout_s=float(args.timeout_s),
             )
-        finally:
-            tpath.unlink(missing_ok=True)
+            code, body, load_ms = sc.graphdb_load_stream(
+                gdb["statements_url"],
+                stream_rows_nt(cfg["rows"]),
+                content_type="application/n-triples",
+                timeout_s=float(args.load_timeout_s),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"name": comp, "status": sc.STATUS_ERROR, "note": str(exc), "metrics": {}, "answer_digests": {}}
         if not (200 <= code < 300):
             return {"name": comp, "status": sc.STATUS_ERROR, "note": body[:200].decode("utf-8", errors="replace"), "metrics": {}, "answer_digests": {}}
         streams, status, note = _measure_endpoint(gdb["endpoint_url"], cfg, float(args.timeout_s))

@@ -53,6 +53,7 @@ QUERIES: dict[str, str] = {
 SELECT ?s WHERE {
   ?s wdt:P31 wd:Q5 .
 }
+ORDER BY ASC(?s)
 LIMIT 500
 """,
     "wdb-star-join": PREFIXES + """
@@ -62,6 +63,7 @@ SELECT ?s ?occ ?ctry ?place WHERE {
      wdt:P27 ?ctry ;
      wdt:P19 ?place .
 }
+ORDER BY ASC(?s) ASC(?occ) ASC(?ctry) ASC(?place)
 LIMIT 500
 """,
     "wdb-optional-multilang": PREFIXES + """
@@ -98,6 +100,7 @@ SELECT ?a ?b ?c WHERE {
   ?b wdt:P47 ?c .
   ?c wdt:P47 ?a .
 }
+ORDER BY ASC(?a) ASC(?b) ASC(?c)
 LIMIT 500
 """,
     "wcoj-4-clique": PREFIXES + """
@@ -106,6 +109,7 @@ SELECT ?a ?b ?c ?d WHERE {
   ?b wdt:P47 ?c ; wdt:P47 ?d .
   ?c wdt:P47 ?d .
 }
+ORDER BY ASC(?a) ASC(?b) ASC(?c) ASC(?d)
 LIMIT 200
 """,
     "wcoj-diamond": PREFIXES + """
@@ -116,6 +120,7 @@ SELECT ?a ?b ?c ?d WHERE {
   ?b wdt:P47 ?c .
   FILTER(?a != ?d)
 }
+ORDER BY ASC(?a) ASC(?b) ASC(?c) ASC(?d)
 LIMIT 500
 """,
     "rpq-star": PREFIXES + """
@@ -333,11 +338,18 @@ def _run_comparator(
             return sc.unavailable_entry(comp, "graphdb requires materialized data (--materialize-data or automatic temp file)")
         metrics: dict[str, Any] = {"edition": tools["edition"]}
         try:
-            sc.graphdb_clear_repo(tools["statements_url"], timeout_s=float(args.timeout_s))
-            code, body, load_ms = sc.graphdb_load_bytes(
-                tools["statements_url"], data_file.read_bytes(),
-                content_type="application/n-triples", timeout_s=float(args.load_timeout_s),
+            sc.graphdb_clear_repo(
+                tools["statements_url"],
+                allow_wipe=bool(getattr(args, "graphdb_allow_wipe", False)),
+                timeout_s=float(args.timeout_s),
             )
+            with data_file.open("r", encoding="utf-8") as fh:
+                code, body, load_ms = sc.graphdb_load_stream(
+                    tools["statements_url"],
+                    fh,
+                    content_type="application/n-triples",
+                    timeout_s=float(args.load_timeout_s),
+                )
         except Exception as exc:  # noqa: BLE001
             return {"name": comp, "status": sc.STATUS_ERROR, "note": str(exc), "metrics": metrics, "answer_digests": {}}
         metrics["load"] = {"status": sc.STATUS_OK if 200 <= code < 300 else sc.STATUS_ERROR, "elapsed_s": round(load_ms / 1000.0, 4), "http_status": code}

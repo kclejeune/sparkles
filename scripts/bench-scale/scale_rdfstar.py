@@ -52,6 +52,7 @@ QUERIES: dict[str, str] = {
 SELECT ?person ?org WHERE {
   ?person wdt:P108 ?org .
 }
+ORDER BY ASC(?person) ASC(?org)
 LIMIT 500
 """,
     "rdf12-qualifier-range": PREFIXES + """
@@ -61,6 +62,7 @@ SELECT ?person ?org ?start ?end WHERE {
      pq:P582 ?end .
   FILTER(?start >= 2010 && ?end <= 2022)
 }
+ORDER BY ASC(?person) ASC(?org) ASC(?start) ASC(?end)
 LIMIT 500
 """,
     "rdf12-provenance-agg": PREFIXES + """
@@ -78,6 +80,7 @@ SELECT ?person ?org ?role ?src WHERE {
      pq:P3831 ?role ;
      prov:wasDerivedFrom ?src .
 }
+ORDER BY ASC(?person) ASC(?org) ASC(?role) ASC(?src)
 LIMIT 500
 """,
     "rdf12-point-annotations": PREFIXES + """
@@ -169,11 +172,27 @@ def _run_comparator(
         gdb = sc.graphdb_resolve_config(args)
         if not gdb["available"]:
             return sc.unavailable_entry(comp, gdb["reason"])
-        payload = "".join(stream_rdf12_ttl(cfg["statements"], args.seed)).encode("utf-8")
+        header = (
+            f"@prefix wd: <{WD}> .\n"
+            f"@prefix wdt: <{WDT}> .\n"
+            f"@prefix pq: <{PQ}> .\n"
+            f"@prefix prov: <{PROV}> .\n"
+            "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n"
+            "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\n"
+        )
+        body_chunks = (ln for ln in stream_rdf12_ttl(cfg["statements"], args.seed) if not ln.startswith("@prefix") and ln != "\n")
         try:
-            sc.graphdb_clear_repo(gdb["statements_url"], timeout_s=float(args.timeout_s))
-            code, body, load_ms = sc.graphdb_load_bytes(
-                gdb["statements_url"], payload, content_type="text/turtle", timeout_s=float(args.load_timeout_s)
+            sc.graphdb_clear_repo(
+                gdb["statements_url"],
+                allow_wipe=bool(getattr(args, "graphdb_allow_wipe", False)),
+                timeout_s=float(args.timeout_s),
+            )
+            code, body, load_ms = sc.graphdb_load_stream(
+                gdb["statements_url"],
+                body_chunks,
+                content_type="text/turtle",
+                header=header,
+                timeout_s=float(args.load_timeout_s),
             )
         except Exception as exc:  # noqa: BLE001
             return {"name": comp, "status": sc.STATUS_ERROR, "note": str(exc), "metrics": {}, "answer_digests": {}}

@@ -1088,7 +1088,7 @@ def parse_comparators(raw: str, allowed: Sequence[str]) -> list[str]:
         if low == "fuseki":
             low = "jena"
         if low == "all":
-            return list(allowed)
+            return [c for c in allowed if c != "graphdb"]
         if low not in allowed:
             raise SystemExit(
                 f"error: unknown comparator {tok!r} (allowed: {', '.join(allowed)})"
@@ -1229,6 +1229,11 @@ def add_graphdb_args(parser: argparse.ArgumentParser) -> None:
         default=os.environ.get("GRAPHDB_LICENSE_FILE", ""),
         help="optional path to GraphDB license file (defaults to GRAPHDB_LICENSE_FILE env var)",
     )
+    grp.add_argument(
+        "--graphdb-allow-wipe",
+        action="store_true",
+        help="explicitly authorize deleting all statements from the target --graphdb-repo before loading",
+    )
 
 
 def graphdb_enabled(comparators: Sequence[str]) -> bool:
@@ -1337,8 +1342,21 @@ def graphdb_load_bytes(
         conn.close()
 
 
-def graphdb_clear_repo(statements_url: str, timeout_s: float = 120.0) -> int:
-    """Clear all statements in a GraphDB repository via DELETE /statements."""
+def graphdb_clear_repo(
+    statements_url: str,
+    *,
+    allow_wipe: bool = False,
+    timeout_s: float = 120.0,
+) -> int:
+    """Clear all statements in a GraphDB repository via DELETE /statements.
+
+    Refuses unless allow_wipe=True so a user-supplied repository is never wiped silently.
+    Raises RuntimeError on non-2xx HTTP responses.
+    """
+    if not allow_wipe:
+        raise RuntimeError(
+            "refusing to wipe target GraphDB repository without explicit --graphdb-allow-wipe"
+        )
     parsed = urllib.parse.urlparse(statements_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -1348,10 +1366,51 @@ def graphdb_clear_repo(statements_url: str, timeout_s: float = 120.0) -> int:
     try:
         conn.request("DELETE", path)
         resp = conn.getresponse()
-        resp.read()
+        body = resp.read()
+        if not (200 <= resp.status < 300):
+            snippet = body[:200].decode("utf-8", errors="replace")
+            raise RuntimeError(f"GraphDB DELETE /statements failed with HTTP {resp.status}: {snippet}")
         return resp.status
     finally:
         conn.close()
+
+
+def graphdb_load_stream(
+    statements_url: str,
+    chunks_iter: Iterable[str],
+    *,
+    content_type: str = "application/n-triples",
+    header: str = "",
+    batch_items: int = 10_000,
+    timeout_s: float = 600.0,
+) -> tuple[int, bytes, float]:
+    """Stream RDF chunks to GraphDB /statements in bounded POST batches."""
+    t0 = time.perf_counter()
+    batch: list[str] = []
+    last_code = 204
+    batch_n = max(1, batch_items)
+
+    def _flush() -> tuple[int, bytes]:
+        if not batch:
+            return 204, b""
+        payload = (header + "".join(batch)).encode("utf-8")
+        batch.clear()
+        code, body, _ = graphdb_load_bytes(
+            statements_url, payload, content_type=content_type, timeout_s=timeout_s
+        )
+        return code, body
+
+    for item in chunks_iter:
+        batch.append(item)
+        if len(batch) >= batch_n:
+            last_code, body = _flush()
+            if not (200 <= last_code < 300):
+                return last_code, body, (time.perf_counter() - t0) * 1000.0
+    if batch:
+        last_code, body = _flush()
+        if not (200 <= last_code < 300):
+            return last_code, body, (time.perf_counter() - t0) * 1000.0
+    return last_code, b"", (time.perf_counter() - t0) * 1000.0
 
 
 def skipped_entry(name: str, reason: str, *, extra: dict[str, Any] | None = None) -> dict[str, Any]:

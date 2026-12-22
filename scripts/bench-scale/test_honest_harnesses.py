@@ -146,5 +146,124 @@ class SafetyAndFailurePropagationTests(unittest.TestCase):
         self.assertEqual(bad, 2)
 
 
+class R2ReviewFixTests(unittest.TestCase):
+    def test_comparators_all_excludes_graphdb(self) -> None:
+        for mod in (*HONEST_MODULES, scale_concurrency):
+            parsed = sc.parse_comparators("all", mod.ALLOWED_COMPARATORS)
+            self.assertNotIn("graphdb", parsed, msg=mod.__name__)
+        # Explicit opt-in still includes graphdb when allowed
+        explicit = sc.parse_comparators("sparkles,graphdb", scale_wdbench.ALLOWED_COMPARATORS)
+        self.assertEqual(explicit, ["sparkles", "graphdb"])
+
+    def test_graphdb_clear_repo_requires_allow_wipe_and_checks_status(self) -> None:
+        with self.assertRaises(RuntimeError):
+            sc.graphdb_clear_repo("http://127.0.0.1:1/repositories/x/statements", allow_wipe=False)
+
+        fake_resp = mock.MagicMock(status=403)
+        fake_resp.read.return_value = b"forbidden"
+        fake_conn = mock.MagicMock()
+        fake_conn.getresponse.return_value = fake_resp
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn):
+            with self.assertRaises(RuntimeError):
+                sc.graphdb_clear_repo("http://127.0.0.1:1/repositories/x/statements", allow_wipe=True)
+
+    def test_allocate_store_dir_is_exclusive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d1 = sc.allocate_store_dir(root, "rto-restore")
+            d2 = sc.allocate_store_dir(root, "rto-restore")
+            self.assertNotEqual(d1, d2)
+            self.assertTrue(d1.is_dir() and d2.is_dir())
+
+    def test_run_all_scale_boolean_flag_parsing(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(HERE / "run-all-scale.sh"),
+                    "--suite", "wdbench",
+                    "--scale", "smoke",
+                    "--no-systemd",
+                    "--allow-uncapped",
+                    "--keep-data",
+                    "--dry-run",
+                    "--out", td,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertTrue((Path(td) / "wdbench" / "record.json").is_file())
+
+    def test_streaming_ttfb_reads_first_byte_before_chunks(self) -> None:
+        import io
+        read_sizes: list[int] = []
+        raw_tsv = b"?s\n<http://ex/1>\n<http://ex/2>\n"
+
+        class _FakeResp:
+            status = 200
+
+            def __init__(self, data: bytes) -> None:
+                self._buf = io.BytesIO(data)
+
+            def read(self, n: int = -1) -> bytes:
+                read_sizes.append(n)
+                return self._buf.read(n)
+
+        fake_conn = mock.MagicMock()
+        fake_conn.getresponse.return_value = _FakeResp(raw_tsv)
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn):
+            res = scale_streaming.stream_sparql_measure(
+                "http://127.0.0.1:9999/sparql",
+                "SELECT ?s WHERE { ?s ?p ?o }",
+                "text/tab-separated-values",
+                is_json=False,
+                timeout_s=5.0,
+            )
+        self.assertEqual(res["status"], sc.STATUS_OK)
+        self.assertEqual(res["rows"], 2)
+        self.assertEqual(read_sizes[0], 1)
+        self.assertGreater(read_sizes[1], 1)
+
+    def test_async_compact_202_polling(self) -> None:
+        import io
+        import json
+
+        class _FakeResp:
+            def __init__(self, status: int, payload: dict[str, object]) -> None:
+                self.status = status
+                self._data = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._data
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+        seq_ok = [
+            _FakeResp(202, {"id": "t1", "state": "queued"}),
+            _FakeResp(200, {"id": "t1", "state": "running"}),
+            _FakeResp(200, {"id": "t1", "state": "done", "success": True}),
+        ]
+        with mock.patch("urllib.request.urlopen", side_effect=seq_ok):
+            out = scale_write_churn._trigger_compact("http://127.0.0.1:1/$/compact/bench", 5.0, poll_interval_s=0.001)
+        self.assertEqual(out["status"], sc.STATUS_OK)
+        self.assertEqual(out["task_id"], "t1")
+
+        seq_fail = [
+            _FakeResp(202, {"id": "t2", "state": "queued"}),
+            _FakeResp(200, {"id": "t2", "state": "failed", "message": "disk full"}),
+        ]
+        with mock.patch("urllib.request.urlopen", side_effect=seq_fail):
+            out_fail = scale_write_churn._trigger_compact("http://127.0.0.1:1/$/compact/bench", 5.0, poll_interval_s=0.001)
+        self.assertEqual(out_fail["status"], sc.STATUS_ERROR)
+        self.assertIn("disk full", out_fail["note"])
+
+
 if __name__ == "__main__":
     unittest.main()
