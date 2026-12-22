@@ -100,6 +100,13 @@ pub fn run(ds: &Dataset, op: &str, a: &Value, ctl: &Control) -> Result<Value> {
     run_with_cancellation(ds, op, a, ctl, None)
 }
 
+fn combine_cancellation(
+    primary: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    extra: Option<&sparkles::task::Cancellation>,
+) -> Option<sparkles::task::Cancellation> {
+    extra.map(|e| sparkles::task::Cancellation::from_flags([primary]).combine(e))
+}
+
 pub fn run_with_cancellation(
     ds: &Dataset,
     op: &str,
@@ -111,8 +118,10 @@ pub fn run_with_cancellation(
     if let Some(c) = &cancellation {
         c.check()?;
     }
+    let primary_flag = ctl.cancel.flag();
+    let cancellation = combine_cancellation(primary_flag.clone(), cancellation.as_ref());
     let _bridge = match &cancellation {
-        Some(extra) => Some(CancelBridge::new(ctl.cancel.flag(), extra.clone())?),
+        Some(extra) => Some(CancelBridge::new(primary_flag, extra.clone())?),
         None => None,
     };
     let bridged_ctl = match &_bridge {
@@ -319,6 +328,26 @@ mod tests {
         std::thread::sleep(Duration::from_millis(15));
         assert!(bridge.merged.load(Ordering::Relaxed));
         assert!(!primary.load(Ordering::Relaxed));
+        drop(bridge);
+    }
+
+    #[test]
+    fn combined_cancellation_observes_primary_immediately_without_bridge_poll() {
+        let primary = std::sync::Arc::new(AtomicBool::new(false));
+        let caller = std::sync::Arc::new(AtomicBool::new(false));
+        let extra = sparkles::task::Cancellation::from_flags([caller.clone()]);
+        let combined = combine_cancellation(primary.clone(), Some(&extra));
+        let bridge = CancelBridge::new(primary.clone(), extra).unwrap();
+        let write = sparkles::guard::WriteOptions {
+            cancel: Some(bridge.merged.clone()),
+            cancellation: combined,
+            ..Default::default()
+        };
+        assert!(write.check().is_ok());
+        // Setting the original primary flag must fail write.check() synchronously
+        // even before the 2 ms bridge poll thread updates bridge.merged.
+        primary.store(true, Ordering::Relaxed);
+        assert!(matches!(write.check(), Err(Error::Cancelled)));
         drop(bridge);
     }
 }
