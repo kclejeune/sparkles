@@ -1260,3 +1260,11 @@ The `base` member of the response shows the values from the default and declared
 layers for the selected branch.
 [X11](X11-index-compression-and-predicate-patterns.md#dataset-local-settings)
 describes how builds and compactions take these settings.
+
+### Pre-v1 removal of duplicate legacy `PUT` settings routes
+
+Pre-v1 simplification S5 removed duplicate pre-C19 `PUT` settings endpoints (including
+`PUT /$/assistant/{ds}`, `PUT /$/memory/{ds}`, `PUT /$/validation/{ds}`,
+`PUT /$/prefixes/{ds}`, `PUT /$/notifications` and `PUT /$/temporal/{ds}`) in favor of
+the unified layered settings API at `/$/settings/{ds}/{kind}` and `/$/settings/server/{kind}`.
+Read-only status routes such as `GET /$/assistant/{ds}` and `GET /$/memory/{ds}` remain.

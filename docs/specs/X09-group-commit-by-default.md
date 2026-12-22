@@ -2048,3 +2048,9 @@ Wave E11 (`1f2f6da42`, commit `75549aed2`, item 1490) skipped redundant prealloc
 promises and volume reservations for unannotated WAL fences whose WAL and delta
 dictionary fit within existing allocated padding while preserving durability ordering.
 Quiet Intel timing confirmations for items 1490, 996, 600, 448 and 170 remain open.
+
+### Opt-out flag cleanup
+
+Pre-v1 simplification S5 removed the legacy `--no-group-commit` server CLI flag,
+retaining `SPARKLES_GROUP_COMMIT=off` as the single opt-out switch for diagnostics and
+benchmark comparisons.

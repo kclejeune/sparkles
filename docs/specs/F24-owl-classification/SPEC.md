@@ -13536,3 +13536,9 @@ walks and defers unused reader and range indexes (`5e252d7c4`, `d06c75658`). Ret
 classification paths share coverage transition decisions and release optional state on
 refusal (`c236acc6f`), and the forge OWL 2 DL benchmark record was refreshed for
 `daed58f82` (`adcc0d425`, `236fbb98a`).
+
+### Pre-v1 runtime toggle cleanup
+
+Pre-v1 simplification S3 removed eight undocumented classifier runtime environment
+variable toggles and tightened `Limits` defaults so classification behaviour is
+controlled solely through explicit options and budgets.

@@ -602,6 +602,12 @@ are the best of three runs, and every arm returned the same 200 or 20,100 rows.
 With 5 ms per request, `parallel+4` cuts the top-label loop 3.8 times, which meets the
 acceptance of at least 3 times in the sketch below.
 
+**Wave F2 Part 2 and pre-v1 simplification S2.** Wave F2 Part 2 (`513dc1c37`, items
+`1340`, `1342`, `1349`) added the `SERVICE` cache admin route, cache metrics and
+`imports=fetch` cancellation. Pre-v1 simplification S2 unified eager `SERVICE` decoding
+onto the streaming cursor reader and tightened default `OutboundPolicy` response and
+query byte caps from `256 MiB` / `1024 MiB` to `32 MiB` / `128 MiB`.
+
 ### Roadmap follow-ups (2026-10-12)
 
 **Cache, parallel requests and metrics** (item 38, Tier 4, [ROADMAP](../ROADMAP.md)).

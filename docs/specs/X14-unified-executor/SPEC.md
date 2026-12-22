@@ -3024,3 +3024,16 @@ in `1c0c1e065`). X19 records the subsequent writer and filter audits.
   calls (`afn:system-timezone()`, `afn:nowtz()`) are excluded from expression-cache
   reuse (`e389a111c`); and RDFS initial bindings apply only to original query variables
   (`9fd93a818`).
+
+### Wave D10 mode removal, pre-v1 simplification and Perf Recovery #1
+
+Wave D10 (`0f7e97027`, item `453`) retired the legacy split execution mode switch so
+queries execute through the unified pull executor, leaving quiet Intel 12-thread and
+X19 confirmations open under D10. Pre-v1 simplification S2 and S5 unified eager
+`SERVICE` decoding onto the streaming cursor reader, streamed `Auto` queries with
+initial bindings directly (`a96510ba9`), and removed `execution=eager` and
+`--default-execution`. Perf Recovery #1 (`271186f95`) recovered cursor overhead across
+spill frame settlement before `ORDER BY` expressions, fixed star/key prefix probe
+bounds, single-ID group probes and per-chunk integer tag extrema, vocabulary scratch
+under the live spill frame, inline dense vocabulary rank checks and pinned guard
+disclosure scan deduplication.

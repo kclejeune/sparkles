@@ -1,7 +1,5 @@
 # Provenance index
 
-<a id="provenance-of-adopted-designs-and-dependencies"></a>
-
 This index locates Sparkles' design sources, dependency and license records, and
 adoption decisions. Short records live in a spec's Provenance section. Substantial
 records live in its bundle's `PROVENANCE.md`, linked from that section. Shared
@@ -272,6 +270,10 @@ Read the [provenance record](F20-local-first-engine.md#provenance).
 
 Read the [provenance record](C22-graph-rag-community-summaries.md#provenance).
 
+## Reports for distinct audiences
+
+Read the [provenance record](C22b-report-configurations.md#provenance).
+
 ## Batched updates and commit triggers
 
 Read the [provenance record](C23-batched-updates-and-triggers.md#provenance).
@@ -337,9 +339,11 @@ Read the [provenance record](A01-shared-entity-representation/SPEC.md#provenance
 
 ## Evidence, durable work and maintained analysis
 
-Read the [provenance record](shared/PROVENANCE.md#evidence-durable-work-and-maintained-analysis).
-[C27](C27-valid-time-profiles.md#provenance) also records the pinned temporal fixture
-sources and their resource-only scope.
+Read the [shared provenance record](shared/PROVENANCE.md#evidence-durable-work-and-maintained-analysis)
+alongside the spec-local records in [C25](C25-evidence-and-assessments.md#provenance),
+[C26](C26-durable-jobs-and-delivery.md#provenance),
+[C27](C27-valid-time-profiles.md#provenance) (pinned temporal fixture sources and
+resource-only scope) and [F22](F22-analysis-lifecycle.md#provenance).
 
 ## Personal ChatGPT-plan model access
 

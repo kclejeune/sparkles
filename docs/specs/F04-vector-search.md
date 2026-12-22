@@ -1409,6 +1409,9 @@ The outer SPARQL result cache skips vector and hybrid plans. Live dataset
 statistics include vector row, node, delta, pending and memory counts when the
 sample and the dataset snapshot share the same head.
 
+**CLI consolidation (pre-v1 simplification S5).** Removed the legacy top-level
+`sparkles vector` subcommand alias in favor of `sparkles index vector`.
+
 #### Search depth workstream
 
 These phases belong to [ROADMAP](../ROADMAP.md) item 464, the search depth workstream. Each phase gets its own numbered item when it is ready to start.

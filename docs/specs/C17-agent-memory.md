@@ -1660,6 +1660,14 @@ lookup is needed. It does not change `exact` or `ambiguous` advice, suppress cla
 or authorize merging entities. Item 263 keeps contextual resolution and end-to-end
 accuracy and latency evaluation open.
 
+### Transport-free `AgentMemory` extraction and route cleanup
+
+Pre-v1 simplification S5 and S6 extracted the transport-free `AgentMemory` service into
+`sparkles::agent_memory`, decoupling `sparkles-py`, `sparkles-node` and other embedded
+callers from `sparkles-mcp`. The duplicate pre-C19 `PUT /$/memory/{ds}` route was removed
+in favor of layered settings at `PUT /$/settings/{ds}/memory`, while `GET /$/memory/{ds}`,
+`POST /{ds}/recall` and `POST /{ds}/memory/brief` remain active.
+
 ### Scope changes
 
 **Stored-query proposals under review.** The rejected alternative in §12 kept agents from saving stored queries, so that a person adds each one as an `admin` operation. Stored-query proposals that a person reviews are now planned under [ROADMAP](../ROADMAP.md) item 462 in this spec's Roadmap follow-ups.

@@ -1688,6 +1688,16 @@ missing prerequisite for the delivered native and remote clients. Any decision t
 remove an accepted requirement must be approved by the maintainer and recorded in
 this Outcome before declaring that scope complete.
 
+### Wave F and pre-v1 simplification parity
+
+Wave F1 and F7 Part 2 added views and live-query handles (`425`), kept-classification
+selectors (`1339`), durable job read, submit and cancel controls, gate controls,
+query-time reasoning settings and shared transaction snapshot statistics (`8`,
+`d203963dd`). Pre-v1 simplification (S4–S6) unified Node.js error classification on
+canonical `sparkles::error_class::ErrorCategory`, shared common binding helpers through
+`crates/sparkles-binding-support`, and decoupled `sparkles-node` from `sparkles-mcp` by
+calling transport-free `sparkles::agent_memory::AgentMemory`.
+
 ### Roadmap follow-ups
 
 #### Developer ecosystem and UI workstream
