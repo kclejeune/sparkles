@@ -90,8 +90,119 @@ const DERIVED_TABLES_DEFAULT: u64 = 256 << 20;
 const DERIVED_TABLES_SMALL: u64 = 64 << 20;
 
 /// A conservative sizing assumption when neither memory source is readable.
-const FALLBACK_CAPACITY: u64 = 512 << 20;
+pub const FALLBACK_CAPACITY: u64 = 512 << 20;
 const MIB: u64 = 1 << 20;
+
+/// Resolve a dynamic MiB default scaled by `available / divisor`, clamped to `[min_mb, max_mb]`.
+fn scaled_mb(available: Option<u64>, divisor: u64, min_mb: u64, max_mb: u64) -> u64 {
+    let cap = available.unwrap_or(FALLBACK_CAPACITY);
+    (cap / divisor / MIB).clamp(min_mb, max_mb)
+}
+
+/// Resolve the per-query memory budget in bytes (`None` means unlimited).
+/// An explicit flag wins (`0` disables the limit). Otherwise, cap the profile's default
+/// by the query pool (or half of available memory when pooling is disabled), never
+/// silently turning an automatically exhausted budget into unlimited memory.
+pub fn query_memory_bytes_for(
+    flag_mb: Option<u64>,
+    profile: Profile,
+    pool_bytes: Option<u64>,
+    available: Option<u64>,
+) -> Option<u64> {
+    if let Some(mb) = flag_mb {
+        return (mb > 0).then(|| mb.saturating_mul(MIB));
+    }
+    let profile_bytes = profile.query_memory_mb().saturating_mul(MIB);
+    let ceiling = pool_bytes.unwrap_or_else(|| available.unwrap_or(FALLBACK_CAPACITY) / 2);
+    Some(profile_bytes.min(ceiling).max(MIB))
+}
+
+pub fn query_memory_bytes(
+    flag_mb: Option<u64>,
+    profile: Profile,
+    pool_bytes: Option<u64>,
+) -> Option<u64> {
+    query_memory_bytes_for(flag_mb, profile, pool_bytes, available_memory())
+}
+
+/// Resolved per-query memory budget in MiB for logging and deployment plans (`0` = unlimited).
+pub fn query_memory_mb(flag_mb: Option<u64>, profile: Profile, pool_bytes: Option<u64>) -> u64 {
+    query_memory_bytes(flag_mb, profile, pool_bytes).map_or(0, |b| b / MIB)
+}
+
+pub fn default_vector_memory_mb_for(available: Option<u64>) -> u64 {
+    scaled_mb(available, 4, 1, 4096)
+}
+
+pub fn default_vector_memory_mb() -> u64 {
+    default_vector_memory_mb_for(available_memory())
+}
+
+pub fn default_geo_mb_for(available: Option<u64>) -> u64 {
+    scaled_mb(available, 4, 1, 4096)
+}
+
+pub fn default_geo_mb() -> u64 {
+    default_geo_mb_for(available_memory())
+}
+
+pub fn default_max_mem_dataset_mb_for(available: Option<u64>) -> u64 {
+    scaled_mb(available, 2, 1, 4096)
+}
+
+pub fn default_max_mem_dataset_mb() -> u64 {
+    default_max_mem_dataset_mb_for(available_memory())
+}
+
+pub fn default_pattern_memory_mb_for(available: Option<u64>) -> usize {
+    scaled_mb(available, 8, 1, 1024) as usize
+}
+
+pub fn default_pattern_memory_mb() -> usize {
+    default_pattern_memory_mb_for(available_memory())
+}
+
+pub fn default_format_memory_mb_for(available: Option<u64>) -> u64 {
+    scaled_mb(available, 8, 1, 512)
+}
+
+pub fn default_format_memory_mb() -> u64 {
+    default_format_memory_mb_for(available_memory())
+}
+
+pub fn default_algo_cache_mb_for(available: Option<u64>) -> u64 {
+    scaled_mb(available, 16, 1, 256)
+}
+
+pub fn default_algo_cache_mb() -> u64 {
+    default_algo_cache_mb_for(available_memory())
+}
+
+pub fn default_projection_keep_bytes_for(available: Option<u64>) -> u64 {
+    let cap = available.unwrap_or(FALLBACK_CAPACITY);
+    (cap / 8).clamp(16 << 20, crate::projection::KEEP_BYTES)
+}
+
+pub fn default_projection_keep_bytes() -> u64 {
+    default_projection_keep_bytes_for(available_memory())
+}
+
+pub fn default_algo_view_bytes_for(available: Option<u64>, max_bytes: u64) -> u64 {
+    let cap = available.unwrap_or(FALLBACK_CAPACITY);
+    (cap / 8).clamp(16 << 20, max_bytes)
+}
+
+pub fn default_algo_view_bytes(max_bytes: u64) -> u64 {
+    default_algo_view_bytes_for(available_memory(), max_bytes)
+}
+
+pub fn default_compaction_max_delta_mb_for(available: Option<u64>) -> u64 {
+    scaled_mb(available, 8, 16, 512)
+}
+
+pub fn default_compaction_max_delta_mb() -> u64 {
+    default_compaction_max_delta_mb_for(available_memory())
+}
 
 /// Reserve explicit sizes first. All automatic tiers share the remaining
 /// quarter, even on hosts too small for the small profile.
@@ -1032,6 +1143,57 @@ mod tests {
         assert_eq!(
             pool_capacity_for_memory(u64::MAX, &CacheSizes::default(), u64::MAX),
             0
+        );
+    }
+
+    #[test]
+    fn dynamic_memory_caps_scale_from_headroom_and_preserve_overrides() {
+        // Unknown memory uses FALLBACK_CAPACITY (512 MiB).
+        assert_eq!(
+            default_vector_memory_mb_for(None),
+            default_vector_memory_mb_for(Some(FALLBACK_CAPACITY))
+        );
+        assert_eq!(default_vector_memory_mb_for(Some(512 << 20)), 128);
+        assert_eq!(default_geo_mb_for(Some(512 << 20)), 128);
+        assert_eq!(default_max_mem_dataset_mb_for(Some(512 << 20)), 256);
+        assert_eq!(default_pattern_memory_mb_for(Some(512 << 20)), 64);
+        assert_eq!(default_format_memory_mb_for(Some(512 << 20)), 64);
+        assert_eq!(default_algo_cache_mb_for(Some(512 << 20)), 32);
+        assert_eq!(default_projection_keep_bytes_for(Some(512 << 20)), 64 << 20);
+        assert_eq!(default_compaction_max_delta_mb_for(Some(512 << 20)), 64);
+
+        // Large hosts reach the full upper caps.
+        assert_eq!(default_vector_memory_mb_for(Some(32 << 30)), 4096);
+        assert_eq!(default_geo_mb_for(Some(32 << 30)), 4096);
+        assert_eq!(default_max_mem_dataset_mb_for(Some(32 << 30)), 4096);
+        assert_eq!(default_pattern_memory_mb_for(Some(32 << 30)), 1024);
+        assert_eq!(default_format_memory_mb_for(Some(32 << 30)), 512);
+        assert_eq!(default_algo_cache_mb_for(Some(32 << 30)), 256);
+        assert_eq!(
+            default_projection_keep_bytes_for(Some(32 << 30)),
+            crate::projection::KEEP_BYTES
+        );
+
+        // Per-query budget caps to the pool on small hosts and respects explicit 0 (unlimited).
+        assert_eq!(
+            query_memory_bytes_for(None, Profile::Default, Some(192 << 20), Some(512 << 20)),
+            Some(192 << 20)
+        );
+        assert_eq!(
+            query_memory_bytes_for(None, Profile::Default, Some(0), Some(512 << 20)),
+            Some(MIB)
+        );
+        assert_eq!(
+            query_memory_bytes_for(Some(0), Profile::Default, Some(192 << 20), Some(512 << 20)),
+            None
+        );
+        assert_eq!(
+            query_memory_bytes_for(None, Profile::Default, Some(16 << 30), Some(32 << 30)),
+            Some(8192 << 20)
+        );
+        assert_eq!(
+            query_memory_bytes_for(None, Profile::Small, Some(2048 << 20), Some(32 << 30)),
+            Some(1024 << 20)
         );
     }
 }

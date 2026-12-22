@@ -791,10 +791,11 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub format_max_mb: u64,
-    /// Estimated workspace and output per format or lint request, in MiB (0: pool only)
+    /// Estimated workspace and output per format or lint request, in MiB (0: pool only;
+    /// default: 1/8 of available memory, up to 512)
     #[cfg(feature = "fmt")]
-    #[arg(long, default_value_t = 512, help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
-    pub format_memory_mb: u64,
+    #[arg(long, help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
+    pub format_memory_mb: Option<u64>,
     /// Seconds a POST /$/format request may take, waiting for a slot included
     #[cfg(feature = "fmt")]
     #[arg(
@@ -843,14 +844,14 @@ pub struct ServeArgs {
     )]
     pub reason_cache_triples: usize,
     /// Memory for each dataset's spatial index, in MiB; a build that would exceed it
-    /// is refused and queries run without the index
+    /// is refused and queries run without the index (default: a quarter of available
+    /// memory, up to 4096)
     #[arg(
         long,
-        default_value_t = 4096,
         help_heading = ADVANCED_MEMORY_LIMITS,
         hide_short_help = true
     )]
-    pub geo_mb: u64,
+    pub geo_mb: Option<u64>,
     /// Refuse (507) to spool a request body to the temporary directory, and to commit
     /// to a persistent dataset or write an N-Quads backup in the data directory,
     /// once that would leave less than this much free disk space, in MiB (0: no
@@ -863,38 +864,37 @@ pub struct ServeArgs {
     )]
     pub min_free_disk_mb: u64,
     /// Largest size of an in-memory dataset, in MiB: a commit that would grow one
-    /// past it is refused with 507 (0: unlimited)
+    /// past it is refused with 507 (0: unlimited; default: half of available memory,
+    /// up to 4096)
     #[arg(
         long,
-        default_value_t = 4096,
         help_heading = ADVANCED_MEMORY_LIMITS,
         hide_short_help = true
     )]
-    pub max_mem_dataset_mb: u64,
+    pub max_mem_dataset_mb: Option<u64>,
     /// Default storage quota of a persistent dataset, in MiB of its directory on
     /// disk: a write that would take a dataset past it is refused with 507 (0:
     /// unlimited); PUT /$/quota/{ds} or `sparkles quota` sets one per dataset
     #[arg(long, default_value_t = 0, help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
     pub max_dataset_mb: u64,
     /// Background tasks (compaction, clones, reasoning, full-text builds, N-Quads
-    /// backups) that run at once; more wait, queued (0: no limit). Backup repository
-    /// tasks have their own --backup-max-tasks
+    /// backups) that run at once; more wait, queued (0: no limit; default: half the
+    /// cores, clamped to 2..=8). Backup repository tasks have their own
+    /// --backup-max-tasks
     #[arg(
         long,
-        default_value_t = state::DEFAULT_MAX_TASKS,
         help_heading = ADVANCED_CONCURRENCY,
         hide_short_help = true
     )]
-    pub max_tasks: usize,
+    pub max_tasks: Option<usize>,
     /// Clones that run at once, within --max-tasks; more wait, queued (0: only
-    /// --max-tasks limits them)
+    /// --max-tasks limits them; default: half of --max-tasks, at least 1)
     #[arg(
         long,
-        default_value_t = state::DEFAULT_MAX_CLONES,
         help_heading = ADVANCED_CONCURRENCY,
         hide_short_help = true
     )]
-    pub max_clones: usize,
+    pub max_clones: Option<usize>,
     /// Datasets opened at once at startup (default: the number of cores, at most 4)
     #[arg(
         long,
@@ -912,9 +912,10 @@ pub struct ServeArgs {
           help_heading = ADVANCED_CONCURRENCY, hide_short_help = true)]
     pub idle_unload: Option<u32>,
     /// Backup, restore, verify and GC tasks that run at once; more wait, queued
+    /// (default: a quarter of the cores, clamped to 1..=4)
     #[cfg(feature = "backup")]
-    #[arg(long, default_value_t = 2, help_heading = ADVANCED_CONCURRENCY, hide_short_help = true)]
-    pub backup_max_tasks: usize,
+    #[arg(long, help_heading = ADVANCED_CONCURRENCY, hide_short_help = true)]
+    pub backup_max_tasks: Option<usize>,
     /// Threads that materializations evaluate rules on, shared by all runs (default:
     /// half the cores; 0: all of them, on the pool queries also use)
     #[arg(
@@ -1208,6 +1209,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     {
         opts.aggregate_errors = m;
     }
+    let max_mem_dataset_mb = max_mem_dataset_mb.unwrap_or_else(server_memory::default_max_mem_dataset_mb);
+    let geo_mb = geo_mb.unwrap_or_else(server_memory::default_geo_mb);
     opts.min_free_disk_bytes = (min_free_disk_mb > 0).then_some(min_free_disk_mb << 20);
     opts.max_memory_bytes = (max_mem_dataset_mb > 0).then_some(max_mem_dataset_mb << 20);
     // persistent datasets without a quota of their own get this one
@@ -1264,7 +1267,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         cli_derived_table_cache_bytes >> 20,
         caches.service >> 20,
         caches.history >> 20,
-        query_memory_mb.unwrap_or_else(|| cli_memory_profile.query_memory_mb()),
+        server_memory::query_memory_mb(query_memory_mb, cli_memory_profile, pool_bytes),
         pool_bytes.map_or("off".to_string(), |b| format!("{} MiB", b >> 20)),
     );
     // the registered persistent datasets open after the listener is bound
@@ -1329,6 +1332,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     }
     #[cfg(feature = "backup")]
     {
+        let backup_max_tasks = backup_max_tasks.unwrap_or_else(state::default_backup_max_tasks);
         let mut b = backup::BackupState::new(&data, backup_config, backup_max_tasks)?;
         if let Some(f) = &auth_config {
             b.forbid_config_dir(f);
@@ -1415,15 +1419,25 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     st.metrics.fuseki_names = metrics_fuseki_names;
     st.default_execution = sparkles::sparql::ExecutionMode::parse(&default_execution)
         .unwrap_or(sparkles::sparql::ExecutionMode::Auto);
-    st.task_queue.set_max(max_tasks);
-    st.task_queue.set_kind_max("clone", max_clones);
+    let resolved_max_tasks = max_tasks.unwrap_or_else(state::default_max_tasks);
+    let resolved_max_clones = max_clones.unwrap_or_else(|| {
+        if resolved_max_tasks == 0 {
+            state::default_max_clones()
+        } else {
+            state::default_max_clones_for(resolved_max_tasks)
+        }
+    });
+    st.task_queue.set_max(resolved_max_tasks);
+    st.task_queue.set_kind_max("clone", resolved_max_clones);
     st.compaction = auto_compact.state()?;
     let mib = |m: u64| (m > 0).then_some(m << 20);
     st.limits = state::Limits {
         classify_memory_bytes: classify_memory_mb.map(|m| m << 20),
         max_ontology_triples,
-        query_memory_bytes: mib(
-            query_memory_mb.unwrap_or_else(|| cli_memory_profile.query_memory_mb())
+        query_memory_bytes: server_memory::query_memory_bytes(
+            query_memory_mb,
+            cli_memory_profile,
+            pool_bytes,
         ),
         max_result_bytes: mib(max_result_mb),
         max_export_bytes: mib(max_export_mb),
@@ -1448,6 +1462,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         if !(format_timeout.is_finite() && format_timeout > 0.0) {
             bail!("--format-timeout expects a positive number of seconds");
         }
+        let format_memory_mb =
+            format_memory_mb.unwrap_or_else(server_memory::default_format_memory_mb);
         st.format = state::FormatConf {
             endpoint: format_endpoint,
             max_bytes: mib(format_max_mb),
@@ -2601,12 +2617,12 @@ mod advanced_flag_tests {
                 assert_eq!(s.query_spill_mb, 30);
                 assert_eq!(s.views_memory, Some(31));
                 assert_eq!(s.reason_cache_triples, 32);
-                assert_eq!(s.geo_mb, 33);
+                assert_eq!(s.geo_mb, Some(33));
                 assert_eq!(s.min_free_disk_mb, 34);
-                assert_eq!(s.max_mem_dataset_mb, 35);
+                assert_eq!(s.max_mem_dataset_mb, Some(35));
                 assert_eq!(s.max_dataset_mb, 36);
-                assert_eq!(s.max_tasks, 37);
-                assert_eq!(s.max_clones, 38);
+                assert_eq!(s.max_tasks, Some(37));
+                assert_eq!(s.max_clones, Some(38));
                 assert_eq!(s.open_threads, Some(39));
                 assert!(s.lazy_open);
                 assert_eq!(s.idle_unload, Some(120));
@@ -2618,10 +2634,10 @@ mod advanced_flag_tests {
                 {
                     assert_eq!(s.format_max_mb, 44);
                     assert_eq!(s.format_timeout, 45.0);
-                    assert_eq!(s.format_memory_mb, 47);
+                    assert_eq!(s.format_memory_mb, Some(47));
                 }
                 #[cfg(feature = "backup")]
-                assert_eq!(s.backup_max_tasks, 46);
+                assert_eq!(s.backup_max_tasks, Some(46));
             })
             .unwrap()
             .join()

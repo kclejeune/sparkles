@@ -764,7 +764,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         flags.service_cache_mb,
         flags.history_cache_mb,
         #[cfg(feature = "fmt")]
-        Some(a.format_memory_mb),
+        a.format_memory_mb,
     ]
     .into_iter()
     .flatten()
@@ -812,11 +812,15 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         derived_tables,
     );
     if let Some(work) = pool {
+        let vector_mb = store
+            .vector_memory_mb
+            .unwrap_or_else(server_memory::default_vector_memory_mb);
+        let geo_mb = a.geo_mb.unwrap_or_else(server_memory::default_geo_mb);
         let retained = server_memory::checked_retained_capacity(
             &caches,
             derived_tables,
-            store.vector_memory_mb << 20,
-            a.geo_mb << 20,
+            vector_mb << 20,
+            geo_mb << 20,
         )?;
         // QueryPool::with_retained_capacity also checks the final sum.
         ensure!(
@@ -868,7 +872,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         "provenance": provenance, "locked": deployment.locked,
         "memory": {
             "overrides": overrides,
-            "queryMemoryMb": a.query_memory_mb.unwrap_or_else(|| flags.memory_profile.query_memory_mb()),
+            "queryMemoryMb": server_memory::query_memory_mb(a.query_memory_mb, flags.memory_profile, pool),
             "poolBytes": pool, "blockCacheBytes": caches.blocks, "resultCacheBytes": caches.results
         },
         "skipped": ["bind listeners", "acquire catalog and store locks", "open registered datasets",

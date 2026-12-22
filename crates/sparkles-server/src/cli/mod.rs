@@ -290,9 +290,9 @@ pub(crate) struct StoreArgs {
     #[arg(long, global = true)]
     pub(crate) history_cache_mb: Option<u64>,
     /// Memory for packed vectors and HNSW graphs (`spk:vectorSearch`, vector indexes),
-    /// per index generation, in MiB
-    #[arg(long, global = true, default_value_t = 4096)]
-    pub(crate) vector_memory_mb: u64,
+    /// per index generation, in MiB (default: a quarter of available memory, up to 4096)
+    #[arg(long, global = true)]
+    pub(crate) vector_memory_mb: Option<u64>,
     /// Threads that graph algorithms (`SERVICE algo:…`) may use together, shared by all
     /// calls (0: half the cores)
     #[arg(long, global = true, default_value_t = 0)]
@@ -301,9 +301,9 @@ pub(crate) struct StoreArgs {
     #[arg(long, global = true, default_value_t = 4)]
     pub(crate) algo_max_threads_per_call: usize,
     /// Memory for built projections of graph algorithms, shared by all datasets, in MiB (0
-    /// disables the cache)
-    #[arg(long, global = true, default_value_t = 256)]
-    pub(crate) algo_cache_mb: u64,
+    /// disables the cache; default: 1/16 of available memory, up to 256)
+    #[arg(long, global = true)]
+    pub(crate) algo_cache_mb: Option<u64>,
     /// Most nodes `algo:betweenness` runs on without `algo:samples`
     #[arg(long, global = true, default_value_t = 100_000)]
     pub(crate) algo_exact_betweenness_max: usize,
@@ -337,9 +337,10 @@ pub(crate) struct StoreArgs {
     #[arg(long, global = true)]
     pub(crate) no_patterns: bool,
     /// Memory in MiB for the distinct predicate patterns while a generation is built; a
-    /// generation that needs more is built without them
-    #[arg(long, global = true, default_value_t = 1024)]
-    pub(crate) pattern_memory_mb: usize,
+    /// generation that needs more is built without them (default: 1/8 of available memory,
+    /// up to 1024)
+    #[arg(long, global = true)]
+    pub(crate) pattern_memory_mb: Option<usize>,
     /// Default vocabulary codec for new generations: `front` or `fsst`. Dataset settings
     /// can override it. Standalone rebuilds without a codec setting keep the current codec
     #[arg(long, global = true)]

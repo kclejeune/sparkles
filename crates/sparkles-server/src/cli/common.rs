@@ -55,10 +55,16 @@ pub(crate) fn store_opts(cli: &StoreArgs) -> StoreOptions {
     let flags = cache_flags(cli);
     #[cfg(feature = "reasoning")]
     sparkles_reasoner::tables::set_capacity(server_memory::derived_table_cache_bytes(&flags));
-    sparkles::vector::set_budget(cli.vector_memory_mb << 20);
+    let vector_memory_mb = cli
+        .vector_memory_mb
+        .unwrap_or_else(server_memory::default_vector_memory_mb);
+    sparkles::vector::set_budget(vector_memory_mb << 20);
     let sizes = server_memory::cache_sizes(&flags);
     sparkles::algo::pool::configure(cli.algo_threads, cli.algo_max_threads_per_call);
-    sparkles::algo::cache::set_limit(cli.algo_cache_mb << 20);
+    let algo_cache_mb = cli
+        .algo_cache_mb
+        .unwrap_or_else(server_memory::default_algo_cache_mb);
+    sparkles::algo::cache::set_limit(algo_cache_mb << 20);
     sparkles::algo::pool::set_exact_betweenness_max(cli.algo_exact_betweenness_max);
     auth::set_service_cache_mgmt(cli.service_cache_mgmt);
     StoreOptions {
@@ -95,7 +101,10 @@ pub(crate) fn store_opts(cli: &StoreArgs) -> StoreOptions {
         change_log_max_bytes: cli.change_log_mb << 20,
         build: sparkles::builder::BuildOptions {
             patterns: !cli.no_patterns,
-            pattern_bytes: cli.pattern_memory_mb << 20,
+            pattern_bytes: cli
+                .pattern_memory_mb
+                .unwrap_or_else(server_memory::default_pattern_memory_mb)
+                << 20,
             vocab_codec: cli.vocab_codec,
             ..Default::default()
         },
