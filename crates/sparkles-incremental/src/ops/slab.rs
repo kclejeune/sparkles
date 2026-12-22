@@ -4,7 +4,7 @@
 
 use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHasher};
-use sparkles_budget::sizes::{table_bytes_for, table_grown, vec_grown};
+use sparkles_budget::sizes::{table_bytes_for, table_capacity, table_grown, vec_grown};
 use sparkles_core::id::Id;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem::size_of;
@@ -68,7 +68,9 @@ fn table_growth(t: &HashTable<usize>) -> usize {
         return 0;
     }
     // Tombstones can reduce capacity below the physical bucket count.
-    let mut cap = t.capacity();
+    // Round back up to the nominal load limit even when reported
+    // capacity and physical capacity map to the same allocation.
+    let mut cap = table_capacity(t.capacity());
     while table_bytes_for::<usize>(cap) < t.allocation_size() {
         cap = table_grown(cap, cap, 1);
     }
@@ -143,6 +145,20 @@ impl<V: Copy + Default> RowSlab<V> {
         }
         n as u64
     }
+    /// Only an insertion can need additional space. When spare capacity
+    /// already covers it, avoid probing the row index a second time.
+    pub(super) fn growth_for(&self, row: &[Id], present: bool) -> u64 {
+        if !present {
+            return 0;
+        }
+        let growth = self.growth();
+        if growth != 0 && self.find(row).is_some() {
+            0
+        } else {
+            growth
+        }
+    }
+
     pub fn set(&mut self, r: &[Id], value: Option<V>) {
         assert_eq!(r.len(), self.width);
         match (self.find(r), value) {
@@ -256,4 +272,37 @@ fn slab_moves_repair_both_indexes() {
     assert_eq!(empty.bucket(&[]).next(), Some((&[][..], -1)));
     empty.set(&[], None);
     assert!(empty.is_empty());
+}
+
+#[test]
+fn tombstones_admit_the_full_replacement_table() {
+    for heads in [false, true] {
+        let mut slab = RowSlab::new(1, Some(vec![0]));
+        let hash = |id| {
+            if heads {
+                key_hash([id].into_iter())
+            } else {
+                FxBuildHasher.hash_one(&[id][..])
+            }
+        };
+        // Force one long cluster, then erase from its middle so the
+        // deleted slot cannot become EMPTY.
+        let ids: Vec<_> = (0..)
+            .map(Id)
+            .filter(|&id| hash(id) & 31 == 0)
+            .take(28)
+            .collect();
+        for &id in &ids {
+            slab.set(&[id], Some(1));
+        }
+        slab.set(&[ids[12]], None);
+        let index = if heads { &slab.heads } else { &slab.rows };
+        assert_eq!(index.capacity(), 27);
+        let admitted = table_growth(index);
+        let replacement = (0..).map(Id).find(|&id| hash(id) & 31 == 30).unwrap();
+        slab.set(&[replacement], Some(1));
+        let index = if heads { &slab.heads } else { &slab.rows };
+        assert_eq!(index.capacity(), 56);
+        assert!(admitted >= index.allocation_size(), "heads={heads}");
+    }
 }

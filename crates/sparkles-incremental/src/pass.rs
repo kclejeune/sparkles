@@ -38,6 +38,42 @@ use std::time::{Duration, Instant};
 /// An estimate's snapshot (`true`: the new one), permutation and key prefix.
 type EstimateKey = (bool, Perm, Prefix);
 
+/// Estimates are optional hints. The pass never inserts more than this
+/// many distinct prefixes, even without a configured memory ceiling.
+const MAX_ESTIMATES: usize = 4096;
+
+#[derive(Default)]
+struct Estimates {
+    map: hashbrown::HashMap<EstimateKey, u64, rustc_hash::FxBuildHasher>,
+    lease: Option<ScratchLease>,
+}
+
+impl Estimates {
+    fn remember(&mut self, p: &Pass, key: EstimateKey, n: u64) {
+        if self.map.len() == MAX_ESTIMATES {
+            return;
+        }
+        if self.map.len() == self.map.capacity() {
+            // The cache never deletes entries. The reported capacity
+            // therefore identifies its current physical table exactly.
+            let lease = self.lease.get_or_insert_with(|| p.scratch_lease());
+            let old = lease.bytes();
+            let next = sparkles_budget::sizes::table_capacity(self.map.len() + 1);
+            let bytes = sparkles_budget::sizes::table_bytes_for::<(EstimateKey, u64)>(next) as u64;
+            if lease.try_reserve(bytes).is_err() {
+                return;
+            }
+            if self.map.try_reserve(1).is_err() {
+                lease.release(bytes);
+                return;
+            }
+            debug_assert_eq!(self.map.allocation_size() as u64, bytes);
+            lease.release(old);
+        }
+        self.map.insert(key, n);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Prefix([u64; 3], usize);
 
@@ -186,7 +222,7 @@ pub struct Pass<'a> {
     pub scanned: std::cell::Cell<u64>,
     /// the estimates read so far, by snapshot (`true`: the new one), permutation and
     /// prefix, since an estimate walks the metadata of every block in its range
-    estimates: RefCell<FxHashMap<EstimateKey, u64>>,
+    estimates: RefCell<Estimates>,
     /// the estimates computed rather than found, for tests
     #[cfg(test)]
     pub estimated: std::cell::Cell<u64>,
@@ -557,8 +593,7 @@ impl<'a> Pass<'a> {
     }
 
     /// The index's estimate of the quads [`scan`](Self::scan) visits, without decoding
-    /// a block. A pass keeps each estimate, so a prefix that many bindings share is
-    /// estimated once.
+    /// a block. Repeated prefixes reuse the estimate while space permits.
     pub fn estimate(
         &self,
         w: Which,
@@ -569,13 +604,13 @@ impl<'a> Pass<'a> {
     ) -> u64 {
         let (perm, prefix) = scan_prefix(s, p, o, g);
         let key = (matches!(w, Which::New), perm, prefix);
-        if let Some(&n) = self.estimates.borrow().get(&key) {
+        if let Some(&n) = self.estimates.borrow().map.get(&key) {
             return n;
         }
         #[cfg(test)]
         self.estimated.set(self.estimated.get() + 1);
         let n = self.snap(w).estimate(perm, prefix.ids());
-        self.estimates.borrow_mut().insert(key, n);
+        self.estimates.borrow_mut().remember(self, key, n);
         n
     }
 
@@ -1179,4 +1214,47 @@ fn pass_refuses_decoding_a_locally_bound_result() {
             );
         }
     }
+}
+
+#[test]
+fn estimates_are_optional_charged_and_bounded() {
+    use sparkles_core::store::{Store, StoreOptions};
+    let snap = Store::in_memory(StoreOptions::default()).snapshot();
+    let vis = Vis::new(None, &snap);
+    let control = Control::none();
+    let mut terms = Terms::default();
+    let budget = crate::budget::ViewBudget::new(Some(1), None);
+    let mut p = Pass::new(snap, None, &[], &[], &mut terms, &vis, None, &control, &[]);
+    p.budget = Some(budget.handle());
+    let estimate = |i| p.estimate(Which::New, Some(Id(i)), None, None, GraphSel::Default);
+    assert_eq!(estimate(1), estimate(1));
+    assert_eq!(p.estimated.get(), 2);
+    budget.set_local_limit(Some(1 << 20));
+    assert_eq!(estimate(1), estimate(1));
+    assert_eq!(p.estimated.get(), 3);
+    // Three entries fill the first table. A replacement alone would fit,
+    // but it must coexist with the original until rehashing completes.
+    estimate(2);
+    estimate(3);
+    let old = p.estimates.borrow().map.allocation_size() as u64;
+    let next = sparkles_budget::sizes::table_bytes_for::<(EstimateKey, u64)>(7) as u64;
+    budget.set_local_limit(Some(old + next - 1));
+    estimate(4);
+    assert_eq!(p.estimates.borrow().map.len(), 3);
+    assert_eq!(budget.handle().remaining_local(), Some(next - 1));
+    budget.set_local_limit(Some(1 << 20));
+    for i in 4..8192 {
+        estimate(i);
+    }
+    let left = budget.handle().remaining_local().unwrap();
+    assert_eq!(p.estimates.borrow().map.len(), MAX_ESTIMATES);
+    assert_eq!(
+        left + p.estimates.borrow().map.allocation_size() as u64,
+        1 << 20
+    );
+    let before = p.estimated.get();
+    estimate(8191);
+    assert_eq!(p.estimated.get(), before + 1);
+    drop(p);
+    assert_eq!(budget.handle().remaining_local(), Some(1 << 20));
 }

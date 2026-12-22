@@ -52,6 +52,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+use sparkles_core::access::{Preparation, Reservation};
 use sparkles_core::commit::{CommitInfo, CommitKind};
 pub use sparkles_core::guard::config::BaselinePolicy;
 use sparkles_core::guard::config::{
@@ -325,28 +326,44 @@ impl Model {
     }
 }
 
-/// The typing of the head: every pair the validations of its shape map discovered,
-/// with its value. It is exact for the head, and closed: the pairs any of its pairs
-/// reads are in it. Kept for schemas whose references follow arcs, so a write can
-/// propagate only the typings it changes ([`ShexEngine::propagated`]).
-#[derive(Clone)]
+// The guard callbacks for publication, close and rekey have no caller
+// memory handle. Bound this optional cache independently per guard,
+// including live reader pins, replacement storage and persistence scratch.
+const TYPING_BYTES: u64 = 256 << 20;
+
+fn typing_memory() -> sparkles_core::Result<Preparation> {
+    Preparation::new(sparkles_core::task::Control::none(), TYPING_BYTES)
+}
+
+type NodePairs = smallvec::SmallVec<[(PairKind, Verdict); 2]>;
+
+/// The typing of the head is exact and closed under pair dependencies.
+/// On admission refusal the guard drops the entire optional typing.
 struct HeadTyping {
     commit: u64,
-    /// the generation whose ids it uses (a compaction renumbers terms)
     generation: u64,
-    // Sorted by the full-width pair kind, also the persistent wire order.
-    by_node: FxHashMap<Id, smallvec::SmallVec<[(PairKind, Verdict); 2]>>,
+    // Sorted by full-width pair kind in persistent wire order.
+    by_node: FxHashMap<Id, NodePairs>,
+    charge: Reservation,
 }
 
 impl HeadTyping {
-    fn new(commit: u64, generation: u64, values: PairValues) -> HeadTyping {
-        let mut t = HeadTyping {
+    fn try_new(
+        memory: &Preparation,
+        commit: u64,
+        generation: u64,
+        values: PairValues,
+    ) -> Option<Self> {
+        let mut t = Self {
             commit,
             generation,
             by_node: FxHashMap::default(),
+            charge: memory
+                .reserve((size_of::<Self>() + 2 * size_of::<usize>()) as u64)
+                .ok()?,
         };
-        t.apply(values);
-        t
+        t.apply(values)?;
+        Some(t)
     }
 
     fn get(&self, (n, k): (Id, PairKind)) -> Option<Verdict> {
@@ -355,22 +372,85 @@ impl HeadTyping {
         Some(pairs[index].1)
     }
 
-    fn insert(&mut self, n: Id, k: PairKind, v: Verdict) {
-        // Missing selectors acquire call-local slots, which may be reused.
+    // Like typing::map_table_bytes, allow a full control group after
+    // the buckets. Entries are never removed from a published typing.
+    fn table_bytes(items: usize) -> Option<u64> {
+        let buckets = match items {
+            0 => return Some(0),
+            1..=3 => 4,
+            4..=7 => 8,
+            n => n.checked_mul(8)?.div_ceil(7).checked_next_power_of_two()?,
+        };
+        let bytes = buckets
+            .checked_mul(size_of::<(Id, NodePairs)>() + 1)?
+            .checked_add(16)?;
+        u64::try_from(bytes).ok()
+    }
+
+    fn insert(&mut self, n: Id, k: PairKind, v: Verdict) -> Option<()> {
         if n.tag() == sparkles_core::id::Tag::Local {
-            return;
+            return Some(());
+        }
+        let cap = self.by_node.capacity();
+        if self.by_node.len() == cap && !self.by_node.contains_key(&n) {
+            let old = Self::table_bytes(cap)?;
+            let replacement = Self::table_bytes(cap.checked_add(1)?)?;
+            self.charge.grow_by(replacement).ok()?;
+            self.by_node.try_reserve(1).ok()?;
+            debug_assert_eq!(
+                Self::table_bytes(self.by_node.capacity()),
+                Some(replacement)
+            );
+            self.charge.release_to(self.charge.bytes() - old);
         }
         let pairs = self.by_node.entry(n).or_default();
         match pairs.binary_search_by_key(&k, |p| p.0) {
             Ok(i) => pairs[i].1 = v,
-            Err(i) => pairs.insert(i, (k, v)),
+            Err(i) => {
+                if pairs.len() == pairs.capacity() {
+                    let cap = pairs.capacity();
+                    let old = if pairs.spilled() { cap } else { 0 };
+                    let width = size_of::<(PairKind, Verdict)>();
+                    let bytes = cap.checked_mul(2)?.checked_mul(width)?;
+                    self.charge.grow_by(bytes as u64).ok()?;
+                    pairs.try_reserve_exact(cap).ok()?;
+                    self.charge
+                        .release_to(self.charge.bytes() - (old * width) as u64);
+                }
+                pairs.insert(i, (k, v));
+            }
         }
+        Some(())
     }
 
-    fn apply(&mut self, values: PairValues) {
+    fn apply(&mut self, values: PairValues) -> Option<()> {
         for ((n, k), v) in values {
-            self.insert(n, k, v);
+            self.insert(n, k, v)?;
         }
+        Some(())
+    }
+
+    /// A reader may pin the previous head. Admit its replacement before
+    /// copying, and install only once every changed pair has been applied.
+    fn advance(
+        mut current: Arc<Self>,
+        memory: &Preparation,
+        seq: u64,
+        values: PairValues,
+    ) -> Option<Arc<Self>> {
+        if let Some(t) = Arc::get_mut(&mut current) {
+            t.apply(values)?;
+            t.commit = seq;
+            return Some(current);
+        }
+        let mut next = Self::try_new(memory, seq, current.generation, Vec::new())?;
+        for (&n, pairs) in &current.by_node {
+            for &(k, v) in pairs {
+                next.insert(n, k, v)?;
+            }
+        }
+        next.apply(values)?;
+        Some(Arc::new(next))
     }
 }
 
@@ -389,6 +469,7 @@ enum TypingUpdate {
 struct ShexEngine {
     cfg: ShexValidationConfig,
     typing: Mutex<Option<Arc<HeadTyping>>>,
+    typing_memory: Preparation,
     /// the commit whose typing `validation-typing.bin` holds (see [`persist`]), while it
     /// is there
     saved: Mutex<Option<u64>>,
@@ -426,6 +507,7 @@ impl ShexGuard {
         let engine = ShexEngine {
             cfg,
             typing: Mutex::new(None),
+            typing_memory: typing_memory()?,
             saved: Mutex::new(None),
             associations: AtomicU64::new(u64::MAX),
             warnings: Mutex::new(Vec::new()),
@@ -457,6 +539,7 @@ impl ShexGuard {
         let engine = ShexEngine {
             cfg: eng.cfg.clone(),
             typing: Mutex::new(None),
+            typing_memory: typing_memory()?,
             saved: Mutex::new(None),
             associations: AtomicU64::new(u64::MAX),
             warnings: Mutex::new(Vec::new()),
@@ -1453,24 +1536,20 @@ impl GuardEngine for ShexEngine {
             self.graph_dirty.store(false, Ordering::Relaxed);
         }
         let mut typing = self.typing.lock();
-        match typing_update {
-            TypingUpdate::Keep => match typing.as_mut() {
-                Some(t) if t.commit + 1 == seq => Arc::make_mut(t).commit = seq,
-                _ => *typing = None,
-            },
+        let previous = typing.take();
+        *typing = match typing_update {
+            TypingUpdate::Keep => previous
+                .filter(|t| t.commit + 1 == seq)
+                .and_then(|t| HeadTyping::advance(t, &self.typing_memory, seq, Vec::new())),
             TypingUpdate::Replace(generation, values) => {
-                *typing = Some(Arc::new(HeadTyping::new(seq, generation, values)))
+                drop(previous);
+                HeadTyping::try_new(&self.typing_memory, seq, generation, values).map(Arc::new)
             }
-            TypingUpdate::Delta { generation, values } => match typing.as_mut() {
-                Some(t) if t.commit + 1 == seq && t.generation == generation => {
-                    let t = Arc::make_mut(t);
-                    t.apply(values);
-                    t.commit = seq;
-                }
-                _ => *typing = None,
-            },
-            TypingUpdate::Drop => *typing = None,
-        }
+            TypingUpdate::Delta { generation, values } => previous
+                .filter(|t| t.commit + 1 == seq && t.generation == generation)
+                .and_then(|t| HeadTyping::advance(t, &self.typing_memory, seq, values)),
+            TypingUpdate::Drop => None,
+        };
     }
 
     fn on_committed_unknown(&self, _seq: u64, persist: Option<&(PathBuf, String)>) {
@@ -1946,8 +2025,10 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShexGuard>>> {
         g.inner
             .set_baseline(Some(generic::baseline_of(&summary, head)));
         if model.keeps_typing() {
-            *g.inner.engine().typing.lock() =
-                Some(Arc::new(HeadTyping::new(head, snap.generation.uid, typing)));
+            let engine = g.inner.engine();
+            *engine.typing.lock() =
+                HeadTyping::try_new(&engine.typing_memory, head, snap.generation.uid, typing)
+                    .map(Arc::new);
         }
     } else if let Some(b) = StatusFile::read(root, head, &hash) {
         g.inner.set_exact(Some(Exact {
@@ -2140,8 +2221,10 @@ fn prepare(
             .inner
             .set_baseline(Some(generic::baseline_of(&summary, head)));
         if model.keeps_typing() {
-            *guard.inner.engine().typing.lock() =
-                Some(Arc::new(HeadTyping::new(head, snap.generation.uid, typing)));
+            let engine = guard.inner.engine();
+            *engine.typing.lock() =
+                HeadTyping::try_new(&engine.typing_memory, head, snap.generation.uid, typing)
+                    .map(Arc::new);
         }
         summary
     } else {
@@ -2168,6 +2251,7 @@ impl ShexGuard {
         let engine = ShexEngine {
             cfg: eng.cfg.clone(),
             typing: Mutex::new(eng.typing.lock().take()),
+            typing_memory: eng.typing_memory.clone(),
             saved: Mutex::new(None),
             associations: AtomicU64::new(eng.associations.load(Ordering::Relaxed)),
             warnings: Mutex::new(eng.warnings.lock().clone()),

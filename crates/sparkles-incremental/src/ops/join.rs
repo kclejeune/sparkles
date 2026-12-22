@@ -74,14 +74,13 @@ impl Join {
         let mut tracked = self.bytes();
         let lw = self.left.schema.len();
         let rw = self.right.schema.len();
-        let key_w = self.m.key.len();
         let l = if let (Some(larr), Some(lann)) = (&mut self.larr, &mut self.lann) {
             let other = self.rarr.as_ref().map_or(0, |a| a.bytes())
                 + self.rann.as_ref().map_or(0, |m| prov::map_bytes(m, rw));
             larr.clear();
             lann.clear();
             p.sync_op_state(&mut tracked, other)?;
-            let per_row = row_bytes(lw) * 2 + row_bytes(key_w);
+            let per_row = row_bytes(lw);
             let mut eff = EffectiveChanges::new(p);
             for (idx, (row, w, a)) in l.into_iter().enumerate() {
                 if idx % 1024 == 1023 {
@@ -89,7 +88,7 @@ impl Join {
                 }
                 let est = other
                     + larr.bytes()
-                    + larr.growth()
+                    + larr.growth_for(&row, w)
                     + prov::map_bytes(lann, lw)
                     + per_row
                     + a.bytes();
@@ -116,7 +115,7 @@ impl Join {
             rarr.clear();
             rann.clear();
             p.sync_op_state(&mut tracked, other)?;
-            let per_row = row_bytes(rw) * 2 + row_bytes(key_w);
+            let per_row = row_bytes(rw);
             let mut eff = EffectiveChanges::new(p);
             for (idx, (row, w, a)) in r.into_iter().enumerate() {
                 if idx % 1024 == 1023 {
@@ -124,7 +123,7 @@ impl Join {
                 }
                 let est = other
                     + rarr.bytes()
-                    + rarr.growth()
+                    + rarr.growth_for(&row, w)
                     + prov::map_bytes(rann, rw)
                     + per_row
                     + a.bytes();
@@ -200,11 +199,10 @@ impl Join {
         let mut tracked = self.bytes();
         let lw = self.left.schema.len();
         let rw = self.right.schema.len();
-        let key_w = self.m.key.len();
         let (dl, dl_lease) = if let (Some(larr), Some(lann)) = (&mut self.larr, &mut self.lann) {
             let other = self.rarr.as_ref().map_or(0, |a| a.bytes())
                 + self.rann.as_ref().map_or(0, |m| prov::map_bytes(m, rw));
-            let per_row = row_bytes(lw) * 2 + row_bytes(key_w);
+            let per_row = row_bytes(lw);
             let mut eff = EffectiveChanges::new(p);
             for (idx, (row, w, a)) in dl.into_iter().enumerate() {
                 if idx % 1024 == 1023 {
@@ -212,7 +210,7 @@ impl Join {
                 }
                 let est = other
                     + larr.bytes()
-                    + larr.growth()
+                    + larr.growth_for(&row, w)
                     + prov::map_bytes(lann, lw)
                     + per_row
                     + a.bytes();
@@ -270,7 +268,7 @@ impl Join {
         let (dr, dr_lease) = if let (Some(rarr), Some(rann)) = (&mut self.rarr, &mut self.rann) {
             let other = self.larr.as_ref().map_or(0, |a| a.bytes())
                 + self.lann.as_ref().map_or(0, |m| prov::map_bytes(m, lw));
-            let per_row = row_bytes(rw) * 2 + row_bytes(key_w);
+            let per_row = row_bytes(rw);
             let mut eff = EffectiveChanges::new(p);
             for (idx, (row, w, a)) in dr.into_iter().enumerate() {
                 if idx % 1024 == 1023 {
@@ -278,7 +276,7 @@ impl Join {
                 }
                 let est = other
                     + rarr.bytes()
-                    + rarr.growth()
+                    + rarr.growth_for(&row, w)
                     + prov::map_bytes(rann, rw)
                     + per_row
                     + a.bytes();
@@ -352,17 +350,15 @@ impl Join {
                 .rann
                 .as_ref()
                 .map_or(0, |m| prov::map_bytes(m, self.right.schema.len()));
-        let key_w = self.m.key.len();
         if let Some(larr) = &mut self.larr {
             let other = self.rarr.as_ref().map_or(0, |a| a.bytes()) + ann_other;
-            let per_row = row_bytes(self.left.schema.len()) + row_bytes(key_w);
             larr.clear();
             p.sync_op_state(&mut tracked, other)?;
             for (idx, (row, w)) in l.iter().enumerate() {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + larr.bytes() + larr.growth() + per_row;
+                let est = other + larr.bytes() + larr.growth_for(row, *w);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -372,14 +368,13 @@ impl Join {
         }
         if let Some(rarr) = &mut self.rarr {
             let other = self.larr.as_ref().map_or(0, |a| a.bytes()) + ann_other;
-            let per_row = row_bytes(self.right.schema.len()) + row_bytes(key_w);
             rarr.clear();
             p.sync_op_state(&mut tracked, other)?;
             for (idx, (row, w)) in r.iter().enumerate() {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + rarr.bytes() + rarr.growth() + per_row;
+                let est = other + rarr.bytes() + rarr.growth_for(row, *w);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -601,15 +596,13 @@ impl Join {
                 .rann
                 .as_ref()
                 .map_or(0, |m| prov::map_bytes(m, self.right.schema.len()));
-        let key_w = self.m.key.len();
         if let Some(larr) = &mut self.larr {
             let other = self.rarr.as_ref().map_or(0, |a| a.bytes()) + ann_other;
-            let per_row = row_bytes(self.left.schema.len()) + row_bytes(key_w);
             for (idx, (row, w)) in dl.iter().enumerate() {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + larr.bytes() + larr.growth() + per_row;
+                let est = other + larr.bytes() + larr.growth_for(row, *w);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -623,12 +616,11 @@ impl Join {
         self.probe_delta(p, &mut dr, false, &mut out, &mut out_lease)?;
         if let Some(rarr) = &mut self.rarr {
             let other = self.larr.as_ref().map_or(0, |a| a.bytes()) + ann_other;
-            let per_row = row_bytes(self.right.schema.len()) + row_bytes(key_w);
             for (idx, (row, w)) in dr.iter().enumerate() {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + rarr.bytes() + rarr.growth() + per_row;
+                let est = other + rarr.bytes() + rarr.growth_for(row, *w);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }

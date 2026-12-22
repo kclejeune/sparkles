@@ -268,7 +268,7 @@ impl MatchOp {
             rarr.clear();
             rann.clear();
             p.sync_op_state(&mut tracked, other)?;
-            let per_row = row_bytes(rw) * 2 + row_bytes(self.m.key.len());
+            let per_row = row_bytes(rw);
             let mut eff = EffectiveChanges::new(p);
             for (idx, (row, w, a)) in r.into_iter().enumerate() {
                 if idx % 1024 == 1023 {
@@ -276,7 +276,7 @@ impl MatchOp {
                 }
                 let est = other
                     + rarr.bytes()
-                    + rarr.growth()
+                    + rarr.growth_for(&row, w)
                     + prov::map_bytes(rann, rw)
                     + per_row
                     + a.bytes();
@@ -328,7 +328,7 @@ impl MatchOp {
             let ann_est = self.bytes()
                 + prov::map_bytes(&lann, lw)
                 + sann.as_ref().map_or(0, |s| prov::map_bytes(s, lw))
-                + self.lstate.growth()
+                + self.lstate.growth_for(&a, wa != 0)
                 + per_left
                 + row_bytes(lw)
                 + aa.bytes();
@@ -599,7 +599,7 @@ impl MatchOp {
             let other = self.lstate.bytes()
                 + prov::map_bytes(&lann, lw)
                 + sann.as_ref().map_or(0, |s| prov::map_bytes(s, lw));
-            let per_row = row_bytes(rw) * 2 + row_bytes(self.m.key.len());
+            let per_row = row_bytes(rw);
             let mut eff = EffectiveChanges::new(p);
             for (idx, (row, w, a)) in dr.into_iter().enumerate() {
                 if idx % 1024 == 1023 {
@@ -607,7 +607,7 @@ impl MatchOp {
                 }
                 let est = other
                     + rarr.bytes()
-                    + rarr.growth()
+                    + rarr.growth_for(&row, w)
                     + prov::map_bytes(rann, rw)
                     + per_row
                     + a.bytes();
@@ -762,11 +762,15 @@ impl MatchOp {
         if scratch_bytes < scratch_lease.bytes() {
             scratch_lease.release(scratch_lease.bytes() - scratch_bytes);
         }
-        let per_left = row_bytes(lw) + 8 + row_bytes(self.m.key.len());
-        for (idx, (a, _, v)) in new.iter().enumerate() {
+        for (idx, (a, (old, _), v)) in new.iter().enumerate() {
+            let growth = if *old == 0 && v.0 != 0 {
+                self.lstate.growth()
+            } else {
+                0
+            };
             let ann_b =
                 prov::map_bytes(&lann, lw) + sann.as_ref().map_or(0, |s| prov::map_bytes(s, lw));
-            let est = self.bytes() + ann_b + self.lstate.growth() + per_left;
+            let est = self.bytes() + ann_b + growth;
             if est > tracked {
                 p.sync_op_state(&mut tracked, est)?;
             }
@@ -1034,14 +1038,13 @@ impl MatchOp {
                     .map(|m| prov::map_bytes(m, lw))
                     .sum::<u64>()
                 + self.rann.as_ref().map_or(0, |m| prov::map_bytes(m, rw));
-            let per_row = row_bytes(rw) + row_bytes(self.m.key.len());
             rarr.clear();
             p.sync_op_state(&mut tracked, other)?;
             for (idx, (row, w)) in r.iter().enumerate() {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + rarr.bytes() + rarr.growth() + per_row;
+                let est = other + rarr.bytes() + rarr.growth_for(row, *w);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -1056,7 +1059,7 @@ impl MatchOp {
             let mut rindex = Arrangement::new(self.m.key.iter().map(|k| k.1).collect(), rw);
             for (row, w) in &r {
                 p.tick()?;
-                let peak = rindex.bytes() + rindex.growth();
+                let peak = rindex.bytes() + rindex.growth_for(row, *w);
                 if peak > rindex_lease.bytes() {
                     rindex_lease.try_set(peak)?;
                 }
@@ -1074,8 +1077,6 @@ impl MatchOp {
         } else {
             self.left.schema.len()
         };
-        let lw = self.left.schema.len();
-        let per_left = row_bytes(lw) + 8 + row_bytes(self.m.key.len());
         let mut out = Changes::new();
         let mut out_lease = p.scratch_lease();
         let mut expr_lease = p.scratch_lease();
@@ -1130,7 +1131,7 @@ impl MatchOp {
                     }
                 }
             }
-            let est = self.bytes() + self.lstate.growth() + per_left;
+            let est = self.bytes() + self.lstate.growth_for(a, *wa != 0);
             if est > tracked {
                 p.sync_op_state(&mut tracked, est)?;
             }
@@ -1214,12 +1215,11 @@ impl MatchOp {
                     .map(|m| prov::map_bytes(m, lw))
                     .sum::<u64>()
                 + self.rann.as_ref().map_or(0, |m| prov::map_bytes(m, rw));
-            let per_row = row_bytes(rw) + row_bytes(self.m.key.len());
             for (idx, (row, w)) in dr.iter().enumerate() {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + rarr.bytes() + rarr.growth() + per_row;
+                let est = other + rarr.bytes() + rarr.growth_for(row, *w);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -1284,9 +1284,13 @@ impl MatchOp {
         if scratch_bytes < scratch_lease.bytes() {
             scratch_lease.release(scratch_lease.bytes() - scratch_bytes);
         }
-        let per_left = row_bytes(lw) + 8 + row_bytes(self.m.key.len());
-        for (idx, (a, _, v)) in new.iter().enumerate() {
-            let est = self.bytes() + self.lstate.growth() + per_left;
+        for (idx, (a, (old, _), v)) in new.iter().enumerate() {
+            let growth = if *old == 0 && v.0 != 0 {
+                self.lstate.growth()
+            } else {
+                0
+            };
+            let est = self.bytes() + growth;
             if est > tracked {
                 p.sync_op_state(&mut tracked, est)?;
             }
@@ -1391,7 +1395,7 @@ impl MatchOp {
             }
             let w = r.i64()?;
             let m = r.i64()?;
-            let next = self.lstate.bytes() + self.lstate.growth();
+            let next = self.lstate.bytes() + self.lstate.growth_for(&a, w != 0);
             if next > charged {
                 r.charge_state(next - charged)?;
                 charged = next;

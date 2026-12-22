@@ -602,7 +602,7 @@ impl ArrangementPool {
         let slab = &arr.0;
         // Bound both the comparison under the round lock and the cost
         // of detaching an arrangement whose input changes frequently.
-        if slab.is_empty() || slab.bytes() > 1024 * 1024 {
+        if slab.is_empty() || arr.bytes() > 1024 * 1024 {
             return;
         }
         slab.width.hash(&mut h);
@@ -654,8 +654,14 @@ impl ArrangementPool {
 }
 
 /// Rows with their weights, indexed by a key of some of their columns (spec F13 §3.5).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Arrangement(Arc<RowSlab<i64>>);
+
+impl Default for Arrangement {
+    fn default() -> Self {
+        Self::new(Vec::new(), 0)
+    }
+}
 
 impl Arrangement {
     pub fn new(key: Vec<usize>, width: usize) -> Arrangement {
@@ -705,15 +711,26 @@ impl Arrangement {
                 .as_ref()
                 .map_or(0, |key| (key.capacity() * size_of::<usize>()) as u64)
     }
-    pub fn growth(&mut self) -> u64 {
-        // A Weak reference in another build may upgrade during this pass.
+    fn detach_bytes(&mut self) -> u64 {
+        // A weak reference in another build may upgrade during this pass.
         // Only a unique allocation is certain to stay private until add.
-        let detach = if Arc::get_mut(&mut self.0).is_none() {
+        if Arc::get_mut(&mut self.0).is_none() {
             self.bytes()
         } else {
             0
-        };
-        self.0.growth() + detach
+        }
+    }
+
+    pub fn growth(&mut self) -> u64 {
+        self.detach_bytes() + self.0.growth()
+    }
+
+    /// Weight changes and removals can detach, but never insert a row.
+    fn growth_for(&mut self, row: &[Id], weight: i64) -> u64 {
+        if weight == 0 {
+            return 0;
+        }
+        self.detach_bytes() + self.0.growth_for(row, true)
     }
     pub fn save(&self, w: &mut Writer) -> Result<()> {
         w.u64(self.0.len() as u64);
@@ -735,7 +752,7 @@ impl Arrangement {
                 ));
             }
             let w = r.i64()?;
-            let next = self.bytes() + self.growth();
+            let next = self.bytes() + self.growth_for(&row, w);
             if next > charged {
                 r.charge_state(next - charged)?;
                 charged = next;
@@ -913,4 +930,45 @@ fn shared_arrangements_check_generation_and_detach_on_write_or_clear() {
     a.clear();
     assert_eq!(b.iter().next().unwrap().1, 3);
     assert_eq!(a.iter().count(), 0);
+}
+
+#[test]
+fn default_arrangement_has_an_empty_key() {
+    let mut a = Arrangement::default();
+    assert_eq!(a.get(&[]).count(), 0);
+    a.add(&[], 2);
+    assert_eq!(a.get(&[]).next(), Some((&[][..], 2)));
+    a.add(&[], -2);
+    assert_eq!(a.get(&[]).count(), 0);
+}
+
+#[test]
+fn sharing_limit_includes_the_key() {
+    let mut pool = ArrangementPool::default();
+    let mut a = Arrangement::new(Vec::with_capacity(1024 * 1024 / size_of::<usize>()), 1);
+    a.add(&[Id(1)], 1);
+    assert!(a.bytes() > 1024 * 1024);
+    pool.intern(1, &mut a);
+    assert!(pool.entries.is_empty());
+}
+
+#[test]
+fn full_arrangement_edits_only_require_detachment_when_shared() {
+    let mut a = Arrangement::new(vec![0], 1);
+    for i in 0..28 {
+        a.add(&[Id(i)], 1);
+    }
+    let budget = crate::budget::ViewBudget::new(Some(a.bytes()), None);
+    budget.try_set_state(a.bytes()).unwrap();
+    let mut scratch = budget.scratch_lease();
+    assert!(scratch.try_set(a.growth_for(&[Id(30)], 1)).is_err());
+    for w in [1, -2] {
+        scratch.try_set(a.growth_for(&[Id(1)], w)).unwrap();
+        a.add(&[Id(1)], w);
+    }
+    assert_eq!(a.get(&[Id(1)]).count(), 0);
+    let reader = a.clone();
+    assert_eq!(a.growth_for(&[Id(2)], -1), a.bytes());
+    a.add(&[Id(2)], -1);
+    assert_eq!(reader.get(&[Id(2)]).count(), 1);
 }

@@ -135,7 +135,7 @@ impl Distinct {
                 ));
             }
             let n = self.weights.get(&row).unwrap_or_default() + r.i64()?;
-            let next = self.bytes() + self.weights.growth();
+            let next = self.bytes() + self.weights.growth_for(&row, n != 0);
             if next > charged {
                 r.charge_state(next - charged)?;
                 charged = next;

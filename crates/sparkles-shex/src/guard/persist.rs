@@ -26,7 +26,7 @@
 //! blank node's id is derived from its label). A compaction renumbers the ids of the
 //! typing in memory instead ([`rekey`]).
 
-use super::{HeadTyping, Model, ShexEngine};
+use super::{HeadTyping, Model, NodePairs, Preparation, ShexEngine};
 use crate::ir::{Ir, PairKind};
 use crate::typing::Verdict;
 use sha2::{Digest, Sha256};
@@ -35,7 +35,7 @@ use sparkles_core::formats::VALIDATION_TYPING;
 use sparkles_core::guard::config::TYPING_FILE;
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::store::Snapshot;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -85,12 +85,53 @@ pub(super) fn fingerprint(ir: &Ir, schema_digest: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
-fn varint(out: &mut Vec<u8>, mut v: u64) {
+fn varint(out: &mut impl Write, mut v: u64) -> std::io::Result<()> {
+    let mut bytes = [0; 10];
+    let mut len = 0;
     while v >= 0x80 {
-        out.push((v as u8 & 0x7f) | 0x80);
+        bytes[len] = (v as u8 & 0x7f) | 0x80;
+        len += 1;
         v >>= 7;
     }
-    out.push(v as u8);
+    bytes[len] = v as u8;
+    out.write_all(&bytes[..=len])
+}
+
+/// Borrow a pinned delta key or reconstruct a vocabulary key with
+/// admission for both buffers during growth. No lexical copy survives
+/// the callback.
+fn with_key<T>(
+    memory: &Preparation,
+    snap: &Snapshot,
+    n: Id,
+    read: impl FnMut(&[u8]) -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    if n.tag() == Tag::Delta {
+        if n.payload() >= snap.dvocab_len {
+            return Ok(None);
+        }
+        return snap
+            .generation
+            .dvocab
+            .with_unlocked_key(n.payload(), read)
+            .transpose();
+    }
+    let vocab = &snap.generation.vocab;
+    let scratch = std::cell::RefCell::new(memory.reserve(0)?);
+    vocab.get_with_controlled_capacity(
+        vocab.rank_or_end(n),
+        |old, new| {
+            scratch
+                .borrow_mut()
+                .grow_to(old.saturating_add(new) as u64)?;
+            Ok(())
+        },
+        |cap| {
+            scratch.borrow_mut().release_to(cap as u64);
+            Ok(())
+        },
+        read,
+    )
 }
 
 /// A writer that hashes what passes through it.
@@ -114,72 +155,74 @@ impl<W: Write> Write for Hashing<W> {
 /// synced: a missing or stale file only makes the typing unknown). Nodes that stand for
 /// no stored term, and the typing's local ids, are left out. They have no arcs, so no
 /// pair reads their pairs.
-pub(super) fn write(
+fn write(
     root: &Path,
     snap: &Snapshot,
     t: &HeadTyping,
     head: &Header<'_>,
-) -> std::io::Result<()> {
+    memory: &Preparation,
+) -> anyhow::Result<()> {
+    const BUFFER: usize = 64 << 10;
+    let entries = crate::typing::allocation_bytes::<(&Id, &NodePairs)>(t.by_node.len())?;
+    let _scratch = memory.reserve(entries.saturating_add(BUFFER as u64))?;
+    let mut nodes = Vec::new();
+    nodes.try_reserve_exact(t.by_node.len())?;
+    for (n, pairs) in &t.by_node {
+        let valid = match n.tag() {
+            Tag::Vocab | Tag::Delta => with_key(memory, snap, *n, |_| Ok(()))?.is_some(),
+            Tag::Local | Tag::Undef | Tag::Special => false,
+            _ => true,
+        };
+        if valid {
+            nodes.push((n, pairs));
+        }
+    }
+    nodes.sort_unstable_by_key(|(n, _)| **n);
     let tmp = root.join(format!("{TYPING_FILE}.tmp"));
     let file = std::fs::File::create(&tmp)?;
     let mut w = Hashing {
-        inner: std::io::BufWriter::with_capacity(1 << 20, file),
+        inner: std::io::BufWriter::with_capacity(BUFFER, file),
         hash: Sha256::new(),
     };
-    let mut buf: Vec<u8> = Vec::with_capacity(256);
-    buf.extend_from_slice(MAGIC);
-    buf.extend_from_slice(&TYPING_FORMAT.to_le_bytes());
-    buf.extend_from_slice(&head.dataset);
-    buf.extend_from_slice(&head.commit.to_le_bytes());
-    buf.extend_from_slice(&head.timestamp_ms.to_le_bytes());
-    buf.extend_from_slice(&head.quads.to_le_bytes());
-    varint(&mut buf, head.config_hash.len() as u64);
-    buf.extend_from_slice(head.config_hash.as_bytes());
-    buf.extend_from_slice(&head.fingerprint);
-    // nodes with something to write, in id order
-    // Count only encodable nodes before writing the header. Keep references
-    // into the pinned typing, never the complete dictionary key payload.
-    let mut nodes: Vec<_> = t
-        .by_node
-        .iter()
-        .filter(|(n, _)| match n.tag() {
-            Tag::Vocab | Tag::Delta => snap.key(**n).is_some(),
-            Tag::Local | Tag::Undef | Tag::Special => false,
-            _ => true,
-        })
-        .collect();
-    nodes.sort_unstable_by_key(|(n, _)| **n);
-    varint(&mut buf, nodes.len() as u64);
-    w.write_all(&buf)?;
+    w.write_all(MAGIC)?;
+    w.write_all(&TYPING_FORMAT.to_le_bytes())?;
+    w.write_all(&head.dataset)?;
+    w.write_all(&head.commit.to_le_bytes())?;
+    w.write_all(&head.timestamp_ms.to_le_bytes())?;
+    w.write_all(&head.quads.to_le_bytes())?;
+    varint(&mut w, head.config_hash.len() as u64)?;
+    w.write_all(head.config_hash.as_bytes())?;
+    w.write_all(&head.fingerprint)?;
+    varint(&mut w, nodes.len() as u64)?;
     for (n, pairs) in nodes {
-        buf.clear();
         if matches!(n.tag(), Tag::Vocab | Tag::Delta) {
-            let key = snap
-                .key(*n)
-                .ok_or_else(|| std::io::Error::other("missing ShEx typing key"))?;
-            buf.push(NODE_KEY);
-            varint(&mut buf, key.len() as u64);
-            buf.extend_from_slice(&key);
+            with_key(memory, snap, *n, |key| {
+                w.write_all(&[NODE_KEY])?;
+                varint(&mut w, key.len() as u64)?;
+                w.write_all(key)?;
+                Ok(())
+            })?
+            .ok_or_else(|| std::io::Error::other("missing ShEx typing key"))?;
         } else {
-            buf.push(NODE_RAW);
-            buf.extend_from_slice(&n.0.to_le_bytes());
+            w.write_all(&[NODE_RAW])?;
+            w.write_all(&n.0.to_le_bytes())?;
         }
-        varint(&mut buf, pairs.len() as u64);
+        varint(&mut w, pairs.len() as u64)?;
         for &(k, v) in pairs {
-            varint(&mut buf, k.0 as u64);
-            buf.push(match v {
+            varint(&mut w, k.0 as u64)?;
+            w.write_all(&[match v {
                 Verdict::False => 0,
                 Verdict::True => 1,
                 Verdict::AlwaysFalse => 2,
-            });
+            }])?;
         }
-        w.write_all(&buf)?;
     }
     let digest = w.hash.clone().finalize();
     w.inner.write_all(&digest)?;
     w.inner.flush()?;
     drop(w);
-    std::fs::rename(&tmp, root.join(TYPING_FILE))
+    std::fs::rename(&tmp, root.join(TYPING_FILE))?;
+    Ok(())
 }
 
 struct Cursor<'a> {
@@ -222,26 +265,45 @@ impl<'a> Cursor<'a> {
 /// The typing in the file of `root`, if it is the typing of the head `head` names (with
 /// the pair kinds of `pairs` kinds) read in `snap`. A file that does not parse, that is
 /// of another head or configuration, or that fails its digest, is removed.
-pub(super) fn read(
+fn read(
     root: &Path,
     snap: &Snapshot,
     head: &Header<'_>,
     pairs: usize,
+    memory: &Preparation,
 ) -> Option<HeadTyping> {
     let path = root.join(TYPING_FILE);
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(_) => return None,
-    };
-    let t = parse(&bytes, snap, head, pairs);
-    drop(bytes);
-    if t.is_none() {
+    let mut file = std::fs::File::open(&path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let _input = memory.reserve(len).ok()?;
+    let len = usize::try_from(len).ok()?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    file.read_exact(&mut bytes).ok()?;
+    if file.read(&mut [0]).ok()? != 0 {
+        return None;
+    }
+    let mut t = Some(HeadTyping::try_new(
+        memory,
+        head.commit,
+        snap.generation.uid,
+        Vec::new(),
+    )?);
+    if parse(&bytes, snap, head, pairs, &mut t).is_none() {
         let _ = std::fs::remove_file(&path);
+        return None;
     }
     t
 }
 
-fn parse(bytes: &[u8], snap: &Snapshot, head: &Header<'_>, pairs: usize) -> Option<HeadTyping> {
+fn parse(
+    bytes: &[u8],
+    snap: &Snapshot,
+    head: &Header<'_>,
+    pairs: usize,
+    typing: &mut Option<HeadTyping>,
+) -> Option<()> {
     // the version comes first: a layout this build does not know cannot be checked by its
     // trailing digest, and is a rebuild and not damage
     if bytes.get(..8)? != MAGIC {
@@ -275,7 +337,6 @@ fn parse(bytes: &[u8], snap: &Snapshot, head: &Header<'_>, pairs: usize) -> Opti
         return None;
     }
     let nodes = c.varint()? as usize;
-    let mut typing = HeadTyping::new(head.commit, snap.generation.uid, Vec::new());
     for _ in 0..nodes {
         let id = match c.u8()? {
             NODE_RAW => {
@@ -313,29 +374,43 @@ fn parse(bytes: &[u8], snap: &Snapshot, head: &Header<'_>, pairs: usize) -> Opti
             if k >= pairs {
                 return None;
             }
-            if let Some(id) = id {
-                typing.insert(id, PairKind(k.try_into().ok()?), v);
+            if let Some(id) = id
+                && let Some(t) = typing
+                && t.insert(id, PairKind(k.try_into().ok()?), v).is_none()
+            {
+                // Continue validating the wire body. A refused allocation
+                // discards the private table without deleting a valid file.
+                *typing = None;
             }
         }
     }
-    (c.at == data.len()).then_some(typing)
+    (c.at == data.len()).then_some(())
 }
 
 /// The typing translated to the ids of `new`, which holds the data of `old` renumbered
 /// (a compaction); `None` when it is not the typing of `old`.
-pub(super) fn translate(t: &HeadTyping, old: &Snapshot, new: &Snapshot) -> Option<HeadTyping> {
+fn translate(
+    t: &HeadTyping,
+    old: &Snapshot,
+    new: &Snapshot,
+    memory: &Preparation,
+) -> Option<HeadTyping> {
     if t.generation != old.generation.uid || t.commit != new.commit {
         return None;
     }
-    let mut typing = HeadTyping::new(t.commit, new.generation.uid, Vec::new());
+    let mut typing = HeadTyping::try_new(memory, t.commit, new.generation.uid, Vec::new())?;
     for (&n, pairs) in &t.by_node {
         let to = match n.tag() {
-            Tag::Vocab | Tag::Delta => old.key(n).and_then(|key| new.lookup_key(&key)),
+            Tag::Vocab | Tag::Delta => with_key(memory, old, n, |key| Ok(new.lookup_key(key)))
+                .ok()?
+                .flatten(),
             Tag::Local | Tag::Undef | Tag::Special => None,
             _ => Some(n),
         };
         if let Some(to) = to {
-            typing.by_node.insert(to, pairs.clone());
+            for &(k, v) in pairs {
+                typing.insert(to, k, v)?;
+            }
         }
     }
     Some(typing)
@@ -375,7 +450,13 @@ impl ShexEngine {
             return;
         }
         let h = Self::header(model, snap, head, hash);
-        if let Some(t) = read(root, snap, &h, model.schema.ir().pairs.len()) {
+        if let Some(t) = read(
+            root,
+            snap,
+            &h,
+            model.schema.ir().pairs.len(),
+            &self.typing_memory,
+        ) {
             *self.saved.lock() = Some(t.commit);
             *self.typing.lock() = Some(Arc::new(t));
         }
@@ -418,7 +499,7 @@ impl ShexEngine {
             return;
         }
         let h = Self::header(model, snap, head, hash);
-        match write(root, snap, t, &h) {
+        match write(root, snap, t, &h, &self.typing_memory) {
             Ok(()) => *saved = Some(head.seq),
             Err(e) => {
                 tracing::warn!("cannot write {TYPING_FILE}: {e}");
@@ -431,7 +512,56 @@ impl ShexEngine {
     pub(super) fn rekey_typing(&self, old: &Snapshot, new: &Snapshot) {
         let mut typing = self.typing.lock();
         if let Some(t) = typing.as_ref() {
-            *typing = translate(t, old, new).map(Arc::new);
+            *typing = translate(t, old, new, &self.typing_memory).map(Arc::new);
         }
     }
+}
+
+#[test]
+fn cache_refusal_never_installs_a_partial_typing_or_damages_the_file() {
+    use sparkles_core::store::{Store, StoreOptions};
+    let snap = Store::in_memory(StoreOptions::default()).snapshot();
+    let head = Header {
+        dataset: *snap.dataset_id.as_bytes(),
+        commit: snap.commit,
+        timestamp_ms: 0,
+        quads: 0,
+        config_hash: "test",
+        fingerprint: [3; 32],
+    };
+    let memory = super::typing_memory().unwrap();
+    let baseline = memory.used();
+    let n = Id::from_i64(4).unwrap();
+    let pairs = (0..5).map(|k| ((n, PairKind(k)), Verdict::True)).collect();
+    let t = HeadTyping::try_new(&memory, head.commit, snap.generation.uid, pairs).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(TYPING_FILE);
+    write(dir.path(), &snap, &t, &head, &memory).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let retained = memory.used();
+    let block = memory
+        .reserve(memory.available_bytes() - (1 << 16))
+        .unwrap();
+    assert!(write(dir.path(), &snap, &t, &head, &memory).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    drop(block);
+    for available in [
+        bytes.len() as u64 - 1,
+        bytes.len() as u64 + t.charge.bytes() - 1,
+    ] {
+        let block = memory
+            .reserve(memory.available_bytes() - available)
+            .unwrap();
+        assert!(read(dir.path(), &snap, &head, 5, &memory).is_none());
+        drop(block);
+        assert_eq!(memory.used(), retained);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    let restored = read(dir.path(), &snap, &head, 5, &memory).unwrap();
+    assert_eq!(t.by_node, restored.by_node);
+    drop(restored);
+    let block = memory.reserve(memory.available_bytes() - 1).unwrap();
+    assert!(translate(&t, &snap, &snap, &memory).is_none());
+    drop((block, t));
+    assert_eq!(memory.used(), baseline);
 }

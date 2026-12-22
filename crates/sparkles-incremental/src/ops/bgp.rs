@@ -372,16 +372,10 @@ impl Bgp {
                 Self::sources(p, which(j), rp, bounds, annotated, &mut visit)?;
             } else {
                 // Limit simultaneously pinned scans for very deep joins.
-                let mut rows = Vec::new();
                 let mut lease = p.scratch_lease();
+                let mut rows = Vec::new();
                 Self::sources(p, which(j), rp, bounds, annotated, &mut |src| {
-                    if rows.len() == rows.capacity() {
-                        let cap =
-                            sparkles_budget::sizes::vec_grown(rows.capacity(), rows.len(), 1, 32);
-                        lease.try_set((cap as u64) * 32)?;
-                    }
-                    rows.push(src);
-                    Ok(())
+                    push_buffered(&mut rows, &mut lease, src)
                 })?;
                 for src in rows {
                     visit(src)?;
@@ -1259,4 +1253,33 @@ fn in_merge(p: &Pass, w: Which, graphs: &[Id], t: [Id; 3]) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+fn push_buffered(rows: &mut Vec<[Id; 4]>, lease: &mut ScratchLease, src: [Id; 4]) -> Result<()> {
+    if rows.len() == rows.capacity() {
+        let width = size_of::<[Id; 4]>();
+        let old = rows.capacity();
+        let cap = sparkles_budget::sizes::vec_grown(old, rows.len(), 1, width);
+        lease.try_reserve((cap * width) as u64)?;
+        rows.reserve_exact(cap - rows.len());
+        lease.release((old * width) as u64);
+    }
+    rows.push(src);
+    Ok(())
+}
+
+#[test]
+fn deep_join_reserves_both_buffers() {
+    let budget = crate::budget::ViewBudget::new(Some(383), None);
+    let mut lease = budget.scratch_lease();
+    let mut rows = Vec::new();
+    for _ in 0..4 {
+        push_buffered(&mut rows, &mut lease, [Id(1); 4]).unwrap();
+    }
+    assert!(push_buffered(&mut rows, &mut lease, [Id(1); 4]).is_err());
+    assert_eq!(rows.len(), 4);
+    assert_eq!(lease.bytes(), 128);
+    budget.set_local_limit(Some(384));
+    push_buffered(&mut rows, &mut lease, [Id(1); 4]).unwrap();
+    assert_eq!(lease.bytes(), 256);
 }

@@ -2437,11 +2437,9 @@ fn i15_pinned_typing_survives_publication_and_stale_generation_is_discarded() {
         installed(set_config(&store, Some(cfg("warn", SCHEMA, MAP)), &NoImports).unwrap());
     let engine = guard.inner.engine();
     let pair = (Id(17), PairKind(0));
-    *engine.typing.lock() = Some(Arc::new(HeadTyping::new(
-        5,
-        31,
-        vec![(pair, Verdict::True)],
-    )));
+    *engine.typing.lock() = Some(Arc::new(
+        HeadTyping::try_new(&engine.typing_memory, 5, 31, vec![(pair, Verdict::True)]).unwrap(),
+    ));
     let pinned = engine.typing.lock().clone().unwrap();
     engine.on_committed(
         6,
@@ -2748,7 +2746,7 @@ fn missing_reader_and_negative_closures_use_explicit_budget_fallback() {
         let id = store.snapshot().lookup_iri(&format!("{EX}x")).unwrap();
         {
             let mut head = guard.typing().lock();
-            let typing = Arc::make_mut(head.as_mut().unwrap());
+            let typing = Arc::get_mut(head.as_mut().unwrap()).unwrap();
             typing.by_node.remove(&id);
         }
         for write in [
@@ -2903,7 +2901,7 @@ fn dependency_fix_partial_typing_keeps_other_kind() {
     let other = model.schema.label(&format!("{EX}Other")).unwrap();
     {
         let mut head = guard.typing().lock();
-        let t = Arc::make_mut(head.as_mut().unwrap());
+        let t = Arc::get_mut(head.as_mut().unwrap()).unwrap();
         assert!(t.get((x, leaf)).is_some());
         t.by_node.get_mut(&x).unwrap().retain(|pair| pair.0 != leaf);
         assert!(t.get((x, other)).is_some());
@@ -2977,7 +2975,8 @@ fn dependency_fix_extra_seed_buffer_pre_admits_and_releases() {
 fn head_typing_preserves_full_pair_kind_and_all_three_verdicts() {
     let node = Id::from_i64(13).unwrap();
     let kinds = [PairKind(0), PairKind(1 << 30), PairKind(u32::MAX)];
-    let mut t = HeadTyping::new(
+    let mut t = HeadTyping::try_new(
+        &typing_memory().unwrap(),
         1,
         2,
         vec![
@@ -2986,13 +2985,79 @@ fn head_typing_preserves_full_pair_kind_and_all_three_verdicts() {
             ((node, kinds[0]), Verdict::False),
             ((Id::local(0), kinds[1]), Verdict::True),
         ],
-    );
+    )
+    .unwrap();
     assert_eq!(t.by_node.len(), 1);
     assert_eq!(t.get((node, kinds[0])), Some(Verdict::False));
     assert_eq!(t.get((node, kinds[1])), Some(Verdict::True));
     assert_eq!(t.get((node, kinds[2])), Some(Verdict::AlwaysFalse));
-    t.insert(node, kinds[1], Verdict::False);
+    t.insert(node, kinds[1], Verdict::False).unwrap();
     assert_eq!(t.by_node[&node].len(), 3);
     assert!(t.by_node[&node].iter().map(|x| x.0).eq(kinds));
     assert_eq!(t.get((node, kinds[1])), Some(Verdict::False));
+}
+
+#[test]
+fn refused_cache_delta_preserves_readers_and_drops_the_private_copy() {
+    let store = Store::in_memory(StoreOptions::default());
+    let (guard, _) =
+        installed(set_config(&store, Some(cfg("warn", SCHEMA, MAP)), &NoImports).unwrap());
+    let engine = guard.inner.engine();
+    let memory = &engine.typing_memory;
+    *engine.typing.lock() = None;
+    let baseline = memory.used();
+    let n = Id::from_i64(9).unwrap();
+    let pairs = (0..2).map(|k| ((n, PairKind(k)), Verdict::True)).collect();
+    let old = Arc::new(HeadTyping::try_new(memory, 1, 1, pairs).unwrap());
+    *engine.typing.lock() = Some(old.clone());
+    // Admit the private copy and refuse the first spilled pair array.
+    let block = memory
+        .reserve(memory.available_bytes() - old.charge.bytes())
+        .unwrap();
+    engine.on_committed(
+        2,
+        TypingUpdate::Delta {
+            generation: 1,
+            values: vec![
+                ((n, PairKind(0)), Verdict::False),
+                ((n, PairKind(2)), Verdict::True),
+            ],
+        },
+        false,
+        None,
+    );
+    assert!(engine.typing.lock().is_none());
+    assert_eq!(old.get((n, PairKind(0))), Some(Verdict::True));
+    assert_eq!(old.commit, 1);
+    drop((block, old));
+    assert_eq!(memory.used(), baseline);
+}
+
+#[test]
+fn rehash_and_pair_spills_admit_the_replacement_before_retirement() {
+    let memory = typing_memory().unwrap();
+    let mut t = HeadTyping::try_new(&memory, 1, 1, Vec::new()).unwrap();
+    for i in 0..3 {
+        t.insert(Id::from_i64(i).unwrap(), PairKind(0), Verdict::False)
+            .unwrap();
+    }
+    let before = memory.used();
+    let block = memory
+        .reserve(memory.available_bytes() - HeadTyping::table_bytes(4).unwrap() + 1)
+        .unwrap();
+    let n = Id::from_i64(4).unwrap();
+    assert!(t.insert(n, PairKind(0), Verdict::True).is_none());
+    drop(block);
+    assert_eq!(memory.used(), before);
+    for k in 0..4 {
+        t.insert(n, PairKind(k), Verdict::True).unwrap();
+    }
+    let before = memory.used();
+    let block = memory
+        .reserve(memory.available_bytes() - (8 * size_of::<(PairKind, Verdict)>()) as u64 + 1)
+        .unwrap();
+    assert!(t.insert(n, PairKind(4), Verdict::True).is_none());
+    drop(block);
+    assert_eq!(memory.used(), before);
+    assert_eq!(t.by_node[&n].len(), 4);
 }
