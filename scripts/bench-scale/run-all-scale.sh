@@ -13,8 +13,8 @@
 #   --binary <path>             Path to sparkles binary (default: target/release/sparkles)
 #   --memory-cap-gb <N>         systemd MemoryMax cap in GiB (default: 28)
 #   --suites <list>             Comma-separated subset (default: core,text,graphrag,geo,graph,reasoning,incremental,concurrency)
-#   --durability <mode>         fsync|group-commit|buffered|memory (default: fsync)
 #   --no-systemd                Disable systemd-run MemoryMax wrapping
+#   --allow-uncapped            Allow running uncapped when systemd-run user scope is unavailable
 #   --keep-data                 Keep generated data and stores in each suite directory
 #   --dry-run                   Validate harnesses and emit dry-run manifest/record files
 #   -h, --help                  Show this help message
@@ -28,8 +28,8 @@ OUT_DIR=""
 BINARY="${SPARKLES:-$REPO_ROOT/target/release/sparkles}"
 MEMORY_CAP_GB="28"
 SUITES="core,text,graphrag,geo,graph,reasoning,incremental,concurrency"
-DURABILITY="fsync"
 NO_SYSTEMD=0
+ALLOW_UNCAPPED=0
 KEEP_DATA=0
 DRY_RUN=0
 
@@ -59,12 +59,12 @@ while [ $# -gt 0 ]; do
       SUITES="$2"
       shift 2
       ;;
-    --durability)
-      DURABILITY="$2"
-      shift 2
-      ;;
     --no-systemd)
       NO_SYSTEMD=1
+      shift
+      ;;
+    --allow-uncapped)
+      ALLOW_UNCAPPED=1
       shift
       ;;
     --keep-data)
@@ -105,10 +105,12 @@ COMMON_ARGS=(
   --scale "$SCALE"
   --binary "$BINARY"
   --memory-cap-gb "$MEMORY_CAP_GB"
-  --durability "$DURABILITY"
 )
 if [ "$NO_SYSTEMD" -eq 1 ]; then
   COMMON_ARGS+=(--no-systemd)
+fi
+if [ "$ALLOW_UNCAPPED" -eq 1 ]; then
+  COMMON_ARGS+=(--allow-uncapped)
 fi
 if [ "$KEEP_DATA" -eq 1 ]; then
   COMMON_ARGS+=(--keep-data)

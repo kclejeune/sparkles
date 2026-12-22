@@ -55,16 +55,33 @@ def format_vec_literal(vec: list[float]) -> str:
     return "[" + ",".join(f"{v:.5g}" for v in vec) + "]"
 
 
-def stream_graphrag_ntriples(n_vectors: int, dim: int, n_entities: int, seed: int) -> Iterator[str]:
+def _iter_vectors(n_vectors: int, dim: int, seed: int, vectors_file: Path | None) -> Iterator[list[float]]:
+    if vectors_file is not None:
+        if not vectors_file.is_file():
+            raise FileNotFoundError(f"vectors file not found: {vectors_file}")
+        count = 0
+        for vec in _read_f32_vectors(vectors_file, dim, n_vectors):
+            count += 1
+            yield vec
+        if count < n_vectors:
+            raise ValueError(f"vectors file {vectors_file} yielded {count} vectors (< requested {n_vectors}) for dim={dim}")
+        return
     rng = sc.SplitMix64(seed)
+    for _ in range(n_vectors):
+        yield make_unit_vector(rng, dim)
+
+
+def stream_graphrag_ntriples(
+    n_vectors: int, dim: int, n_entities: int, seed: int, vectors_file: Path | None = None
+) -> Iterator[str]:
+    rng = sc.SplitMix64(seed ^ 0x51F15EED)
     acl_groups = ("public", "team-a", "team-b", "restricted")
-    for i in range(n_vectors):
+    for i, vec in enumerate(_iter_vectors(n_vectors, dim, seed, vectors_file)):
         chunk = f"<http://example.org/chunk/{i}>"
         ent = i % max(1, n_entities)
         cited = rng.next_int(max(1, n_vectors))
         acl = acl_groups[rng.next_int(len(acl_groups))]
         src = rng.next_int(max(1, n_entities // 4))
-        vec = make_unit_vector(rng, dim)
         yield f"{chunk} <{MENTIONS_PRED}> <http://example.org/entity/{ent}> .\n"
         yield f"{chunk} <{CITES_PRED}> <http://example.org/chunk/{cited}> .\n"
         yield f'{chunk} <{ACL_PRED}> "{acl}" .\n'
@@ -73,9 +90,11 @@ def stream_graphrag_ntriples(n_vectors: int, dim: int, n_entities: int, seed: in
         yield f'{chunk} <{VEC_PRED}> "{format_vec_literal(vec)}"^^<urn:x-sparkles:vector> .\n'
 
 
-def feed_graphrag(pipe: Any, n_vectors: int, dim: int, n_entities: int, seed: int) -> None:
+def feed_graphrag(
+    pipe: Any, n_vectors: int, dim: int, n_entities: int, seed: int, vectors_file: Path | None = None
+) -> None:
     buf: list[str] = []
-    for line in stream_graphrag_ntriples(n_vectors, dim, n_entities, seed):
+    for line in stream_graphrag_ntriples(n_vectors, dim, n_entities, seed, vectors_file=vectors_file):
         buf.append(line)
         if len(buf) >= 256:
             pipe.write("".join(buf).encode("utf-8"))
@@ -133,32 +152,41 @@ def _eval_sparkles(
     args: argparse.Namespace,
     out_dir: Path,
     port: int,
+    vectors_file: Path | None,
 ) -> dict[str, Any]:
     store = out_dir / "stores" / "sparkles"
     store.mkdir(parents=True, exist_ok=True)
     logs = out_dir / "logs"
-    use_systemd = not args.no_systemd
+    use_systemd = sc.enforce_memory_cap_policy(args)
+    allow_uncapped = args.allow_uncapped
     bin_path = sc.stage_binary(tools["bin"], out_dir)
-    metrics: dict[str, Any] = {}
+    metrics: dict[str, Any] = {"vectors_source": str(vectors_file) if vectors_file else f"synthetic:seed={args.seed}"}
 
     load_res = sc.run_managed_command(
-        [bin_path, "load", "--create", "--loc", str(store), "-"],
+        [bin_path, "load", "--create", "--format", "nt", "--loc", str(store), "-"],
         logs / "graphrag-load-sparkles.log",
         timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-        use_systemd=use_systemd, unit_name="graphrag-load-sparkles", disk_paths=[store],
-        feeder=lambda p: feed_graphrag(p, cfg["vectors"], cfg["dim"], cfg["kg_entities"], args.seed),
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+        unit_name="graphrag-load-sparkles", disk_paths=[store],
+        feeder=lambda p: feed_graphrag(p, cfg["vectors"], cfg["dim"], cfg["kg_entities"], args.seed, vectors_file=vectors_file),
     )
     metrics["load"] = {"status": load_res.status, "elapsed_s": load_res.elapsed_s, "resources": load_res.resources}
     if load_res.status != sc.STATUS_OK:
+        if not args.keep_data:
+            shutil.rmtree(store, ignore_errors=True)
         return {"name": "sparkles", "status": load_res.status, "note": load_res.note, "metrics": metrics, "answer_digests": {}}
 
     text_res = sc.run_managed_command(
         [bin_path, "index", "text", "build", "--loc", str(store), "--predicate", TEXT_PRED, "--language", "en"],
         logs / "graphrag-text-sparkles.log",
         timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-        use_systemd=use_systemd, disk_paths=[store],
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
     )
     metrics["text_index"] = {"status": text_res.status, "elapsed_s": text_res.elapsed_s, "resources": text_res.resources}
+    if text_res.status != sc.STATUS_OK:
+        if not args.keep_data:
+            shutil.rmtree(store, ignore_errors=True)
+        return {"name": "sparkles", "status": text_res.status, "note": f"text index failed: {text_res.note}", "metrics": metrics, "answer_digests": {}}
 
     vec_mem_mb = max(1024, (args.memory_cap_gb - 4) * 1024)
     vec_res = sc.run_managed_command(
@@ -170,10 +198,13 @@ def _eval_sparkles(
         ],
         logs / "graphrag-hnsw-sparkles.log",
         timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-        use_systemd=use_systemd, unit_name="graphrag-hnsw-sparkles", disk_paths=[store],
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+        unit_name="graphrag-hnsw-sparkles", disk_paths=[store],
     )
     metrics["hnsw_build"] = {"status": vec_res.status, "elapsed_s": vec_res.elapsed_s, "resources": vec_res.resources}
     if vec_res.status != sc.STATUS_OK:
+        if not args.keep_data:
+            shutil.rmtree(store, ignore_errors=True)
         return {"name": "sparkles", "status": vec_res.status, "note": vec_res.note, "metrics": metrics, "answer_digests": {}}
 
     serve_cmd = [
@@ -186,12 +217,12 @@ def _eval_sparkles(
     srv = sc.start_managed_server(
         "graphrag-sparkles", serve_cmd, port, endpoint, ready,
         logs / "graphrag-serve-sparkles.log",
-        memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, disk_paths=[store],
+        memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+        disk_paths=[store],
     )
     try:
         ok, st = srv.wait_ready(timeout_s=min(600.0, float(args.timeout_s)))
         if not ok:
-            metrics["serve_resources"] = srv.stop()
             return {"name": "sparkles", "status": st, "note": f"server not ready ({st})", "metrics": metrics, "answer_digests": {}}
 
         qvecs = build_query_vectors(cfg["queries"], cfg["dim"], args.seed)
@@ -201,6 +232,7 @@ def _eval_sparkles(
         hnsw_sets: list[set[str]] = []
         hnsw_ms: list[float] = []
         rag_ms: list[float] = []
+        rag_errors = 0
 
         for vl in qvecs:
             c1, b1, ms1, _ = sc.sparql_request(endpoint, _sparkles_vector_query(vl, k, "exact:true"), timeout_s=args.timeout_s)
@@ -208,14 +240,20 @@ def _eval_sparkles(
                 rows = set(b1.decode("utf-8", errors="replace").splitlines()[1:]) - {""}
                 truth_sets.append(rows)
                 exact_ms.append(ms1)
+            else:
+                rag_errors += 1
             c2, b2, ms2, _ = sc.sparql_request(endpoint, _sparkles_vector_query(vl, k, f"ef:{ef}"), timeout_s=args.timeout_s)
             if c2 == 200:
                 rows = set(b2.decode("utf-8", errors="replace").splitlines()[1:]) - {""}
                 hnsw_sets.append(rows)
                 hnsw_ms.append(ms2)
+            else:
+                rag_errors += 1
             c3, _, ms3, _ = sc.sparql_request(endpoint, _sparkles_graphrag_query(vl, k, ef), timeout_s=args.timeout_s)
             if c3 == 200:
                 rag_ms.append(ms3)
+            else:
+                rag_errors += 1
 
         hits = sum(len(a & b) for a, b in zip(hnsw_sets, truth_sets))
         denom = sum(len(b) for b in truth_sets) or 1
@@ -225,11 +263,13 @@ def _eval_sparkles(
         metrics["exact_latency"] = sc.latency_summary(exact_ms)
         metrics["hnsw_latency"] = sc.latency_summary(hnsw_ms)
         metrics["graphrag_e2e_latency"] = sc.latency_summary(rag_ms)
-        metrics["serve_resources"] = srv.stop()
+        metrics["query_errors"] = rag_errors
+        q_status = sc.STATUS_OK if rag_errors == 0 else "partial"
     finally:
+        metrics["serve_resources"] = srv.stop()
         if not args.keep_data:
             shutil.rmtree(store, ignore_errors=True)
-    return {"name": "sparkles", "status": sc.STATUS_OK, "note": "", "metrics": metrics, "answer_digests": {}}
+    return {"name": "sparkles", "status": q_status, "note": "" if rag_errors == 0 else f"{rag_errors} query errors", "metrics": metrics, "answer_digests": {}}
 
 
 def _check_qdrant(endpoint: str) -> bool:
@@ -242,7 +282,7 @@ def _check_qdrant(endpoint: str) -> bool:
         return False
 
 
-def _run_qdrant(endpoint: str, cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+def _run_qdrant(endpoint: str, cfg: dict[str, Any], args: argparse.Namespace, vectors_file: Path | None) -> dict[str, Any]:
     base = endpoint.rstrip("/")
     coll = f"sparkles_bench_{args.scale}"
     req = urllib.request.Request(
@@ -254,13 +294,21 @@ def _run_qdrant(endpoint: str, cfg: dict[str, Any], args: argparse.Namespace) ->
     t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=args.timeout_s) as resp:
         _ = resp.read()
-    rng = sc.SplitMix64(args.seed)
     batch_sz = 100
-    for lo in range(0, min(cfg["vectors"], 50_000 if args.scale == "smoke" else cfg["vectors"]), batch_sz):
-        pts = [
-            {"id": lo + j, "vector": make_unit_vector(rng, cfg["dim"])}
-            for j in range(min(batch_sz, cfg["vectors"] - lo))
-        ]
+    pts: list[dict[str, Any]] = []
+    for idx, vec in enumerate(_iter_vectors(cfg["vectors"], cfg["dim"], args.seed, vectors_file)):
+        pts.append({"id": idx, "vector": vec})
+        if len(pts) >= batch_sz:
+            ureq = urllib.request.Request(
+                f"{base}/collections/{coll}/points?wait=true",
+                data=json.dumps({"points": pts}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="PUT",
+            )
+            with urllib.request.urlopen(ureq, timeout=args.timeout_s) as resp:
+                _ = resp.read()
+            pts.clear()
+    if pts:
         ureq = urllib.request.Request(
             f"{base}/collections/{coll}/points?wait=true",
             data=json.dumps({"points": pts}).encode("utf-8"),
@@ -287,7 +335,7 @@ def _run_qdrant(endpoint: str, cfg: dict[str, Any], args: argparse.Namespace) ->
     return {
         "name": "qdrant",
         "status": sc.STATUS_OK,
-        "note": "vector-only comparator hook",
+        "note": "vector-only comparator using identical vector stream",
         "metrics": {"build_s": round(build_s, 3), "hnsw_latency": sc.latency_summary(search_ms)},
         "answer_digests": {},
     }
@@ -323,8 +371,9 @@ def main(argv: list[str] | None = None) -> int:
     comps = sc.parse_comparators(args.comparators, ALLOWED_COMPARATORS)
     cfg = dict(SCALES[args.scale])
     out_dir = sc.prepare_out_dir("graphrag", args.scale, args.out, allow_overwrite=args.allow_overwrite)
-    if args.vectors:
-        cfg["external_vectors"] = str(Path(args.vectors).expanduser().resolve())
+    vectors_file = Path(args.vectors).expanduser().resolve() if args.vectors else None
+    if vectors_file is not None:
+        cfg["external_vectors"] = str(vectors_file)
 
     if args.dry_run:
         s1 = list(stream_graphrag_ntriples(2, 16, 10, args.seed))
@@ -335,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
             if comp == "sparkles":
                 avail = sc.find_tool(args.binary) is not None
                 cmds = [
-                    "sparkles load --create --loc <store> -  # streamed KG + 768-dim vectors",
+                    "sparkles load --create --format nt --loc <store> -  # streamed KG + 768-dim vectors",
                     "sparkles index text build --loc <store> --predicate http://schema.org/text",
                     f"sparkles index vector create --dim {cfg['dim']} --m {args.hnsw_m} --ef-construction {args.ef_construction}",
                 ]
@@ -349,25 +398,26 @@ def main(argv: list[str] | None = None) -> int:
                 avail = sc.find_tool(os.environ.get("QSERVER", ""), "qlever-server") is not None
                 cmds = ["qlever KG-only 2-3 hop citation traversal"]
             results[comp] = sc.dry_run_entry(comp, avail, cmds)
-        rec, man = sc.write_run_record(
+        rec, man, status = sc.write_run_record(
             out_dir, suite="graphrag", scale=args.scale, args=args,
             scale_config=cfg, comparators=results,
             extra={"sample_lines": len(s1)},
         )
         sc.log(f"[dry-run] graphrag ({args.scale}) wrote {rec} and {man}")
-        return 0
+        return sc.exit_code_for_status(status)
 
+    sc.enforce_memory_cap_policy(args)
     results = {}
     for i, comp in enumerate(comps):
         if comp == "sparkles":
             b = sc.find_tool(args.binary)
             results[comp] = (
-                _eval_sparkles({"bin": b}, cfg, args, out_dir, args.port_base + i + 1)
+                _eval_sparkles({"bin": b}, cfg, args, out_dir, args.port_base + i + 1, vectors_file)
                 if b else sc.unavailable_entry(comp, "sparkles binary not found")
             )
         elif comp == "qdrant":
             results[comp] = (
-                _run_qdrant(args.qdrant_url, cfg, args)
+                _run_qdrant(args.qdrant_url, cfg, args, vectors_file)
                 if _check_qdrant(args.qdrant_url)
                 else sc.unavailable_entry(comp, "set --qdrant-url to a running Qdrant instance")
             )
@@ -380,12 +430,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             results[comp] = sc.unavailable_entry(comp, "qlever KG-only hook requires pre-materialized KG dump via scale_core.py")
 
-    rec, man = sc.write_run_record(
+    rec, man, status = sc.write_run_record(
         out_dir, suite="graphrag", scale=args.scale, args=args,
         scale_config=cfg, comparators=results,
     )
-    sc.log(f"graphrag ({args.scale}) complete -> {rec} ({man})")
-    return 0
+    sc.log(f"graphrag ({args.scale}) status={status} -> {rec} ({man})")
+    return sc.exit_code_for_status(status)
 
 
 if __name__ == "__main__":

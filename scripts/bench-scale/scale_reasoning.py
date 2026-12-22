@@ -24,12 +24,12 @@ import scale_common as sc  # noqa: E402
 ALLOWED_COMPARATORS = ("sparkles", "nemo", "elk", "konclude", "hermit")
 DEFAULT_COMPARATORS = ("sparkles", "nemo", "elk", "konclude", "hermit")
 
-# LUBM-shaped: ~100K triples/university. 1,000 ~ 100M, 10,000 ~ 1B.
+# Exact generator yield per university: 1 + 15 * (2 + 25*3 + 400*3) = 19,156 triples (+ 13 TBox).
 SCALES: dict[str, dict[str, Any]] = {
     "smoke": {"universities": 1, "target_triples": 10_000, "est_nt_gib": 0.01, "dl_tail_budget_s": 5.0},
-    "100m": {"universities": 1_000, "target_triples": 100_000_000, "est_nt_gib": 14.0, "dl_tail_budget_s": 5.0},
-    "1b": {"universities": 10_000, "target_triples": 1_000_000_000, "est_nt_gib": 140.0, "dl_tail_budget_s": 5.0},
-    "10b": {"universities": 100_000, "target_triples": 10_000_000_000, "est_nt_gib": 1400.0, "dl_tail_budget_s": 5.0},
+    "100m": {"universities": 5_221, "target_triples": 100_000_000, "est_nt_gib": 14.0, "dl_tail_budget_s": 5.0},
+    "1b": {"universities": 52_203, "target_triples": 1_000_000_000, "est_nt_gib": 140.0, "dl_tail_budget_s": 5.0},
+    "10b": {"universities": 522_030, "target_triples": 10_000_000_000, "est_nt_gib": 1400.0, "dl_tail_budget_s": 5.0},
 }
 
 UB = "http://swat.cse.lehigh.edu/onto/univ-bench.owl#"
@@ -121,34 +121,37 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     store = out_dir / "stores" / "sparkles"
     store.mkdir(parents=True, exist_ok=True)
     logs = out_dir / "logs"
-    use_systemd = not args.no_systemd
+    use_systemd = sc.enforce_memory_cap_policy(args)
+    allow_uncapped = args.allow_uncapped
     smoke_cap = cfg["target_triples"] if args.scale == "smoke" else None
     metrics: dict[str, Any] = {}
 
     load_res = sc.run_managed_command(
-        [bin_path, "load", "--create", "--loc", str(store), "-"],
+        [bin_path, "load", "--create", "--format", "nt", "--loc", str(store), "-"],
         logs / "reason-load-sparkles.log",
         timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-        use_systemd=use_systemd, disk_paths=[store],
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
         feeder=lambda p: feed_reasoning(p, cfg["universities"], args.seed, smoke_cap),
     )
     metrics["load"] = {"status": load_res.status, "elapsed_s": load_res.elapsed_s, "resources": load_res.resources}
     if load_res.status != sc.STATUS_OK:
+        if not args.keep_data:
+            shutil.rmtree(store, ignore_errors=True)
         return {"name": "sparkles", "status": load_res.status, "note": load_res.note, "metrics": metrics, "answer_digests": {}}
 
-    # Materialize OWL 2 RL profile with --storage layer so base facts stay isolated.
+    # Materialize with --storage layer so base facts stay isolated.
     mat_res = sc.run_managed_command(
         [bin_path, "infer", "run", "--loc", str(store), "--profile", args.profile, "--storage", "layer"],
         logs / "reason-mat-sparkles.log",
         timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-        use_systemd=use_systemd, unit_name="reason-mat-sparkles", disk_paths=[store],
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped, unit_name="reason-mat-sparkles", disk_paths=[store],
     )
     metrics["materialize"] = {
-        "profile": args.profile, "status": mat_res.status,
+        "profile": args.profile, "storage": "layer", "status": mat_res.status,
         "elapsed_s": mat_res.elapsed_s, "resources": mat_res.resources, "note": mat_res.note,
     }
 
-    # Incremental edit probe: add one new GraduateStudent triple and refresh inference.
+    # Incremental edit probe: keep --storage layer consistent across refresh.
     edit_file = out_dir / "inc-edit.ru"
     edit_file.write_text(
         f"INSERT DATA {{ <http://example.org/inc/s0> <{RDF_TYPE}> <{UB}GraduateStudent> . "
@@ -157,38 +160,73 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     )
     upd_res = sc.run_managed_command(
         [bin_path, "update", "--loc", str(store), "--update", str(edit_file)],
-        logs / "reason-inc-update.log", timeout_s=args.timeout_s, memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd,
+        logs / "reason-inc-update.log",
+        timeout_s=args.timeout_s, memory_cap_gb=args.memory_cap_gb,
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped,
     )
     inc_res = sc.run_managed_command(
-        [bin_path, "infer", "run", "--loc", str(store), "--profile", args.profile],
-        logs / "reason-inc-refresh.log", timeout_s=args.timeout_s, memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd,
+        [bin_path, "infer", "run", "--loc", str(store), "--profile", args.profile, "--storage", "layer"],
+        logs / "reason-inc-refresh.log",
+        timeout_s=args.timeout_s, memory_cap_gb=args.memory_cap_gb,
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped,
     )
     metrics["incremental_edit"] = {
-        "update_elapsed_s": upd_res.elapsed_s, "refresh_status": inc_res.status,
-        "refresh_elapsed_s": inc_res.elapsed_s, "resources": inc_res.resources,
+        "update_status": upd_res.status,
+        "update_elapsed_s": upd_res.elapsed_s,
+        "refresh_status": inc_res.status,
+        "refresh_elapsed_s": inc_res.elapsed_s,
+        "storage": "layer",
+        "resources": inc_res.resources,
     }
 
-    # Query-time demand check
+    # Query-time demand check via --query-reasoning + ?reasoning=demand
+    qr_profile = "owl-rl" if args.profile == "auto" else args.profile
     srv = sc.start_managed_server(
         "reason-sparkles",
-        [bin_path, "--result-cache-mb", "0", "serve", "--loc", f"bench={store}", "--host", "127.0.0.1", "--port", str(port)],
+        [
+            bin_path, "--result-cache-mb", "0", "serve",
+            "--loc", f"bench={store}",
+            "--query-reasoning", f"bench={qr_profile}",
+            "--host", "127.0.0.1", "--port", str(port),
+        ],
         port, f"http://127.0.0.1:{port}/bench/sparql", f"http://127.0.0.1:{port}/$/ready",
-        logs / "reason-serve-sparkles.log", memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, disk_paths=[store],
+        logs / "reason-serve-sparkles.log",
+        memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
     )
     try:
         ok, st = srv.wait_ready(timeout_s=min(300.0, float(args.timeout_s)))
         if ok:
-            code, body, ms, _ = sc.sparql_request(f"http://127.0.0.1:{port}/bench/sparql", DEMAND_QUERY, timeout_s=args.timeout_s)
-            metrics["demand_query"] = {"status": sc.STATUS_OK if code == 200 else sc.STATUS_ERROR, "elapsed_ms": round(ms, 3)}
+            code, body, ms, _ = sc.sparql_request(
+                f"http://127.0.0.1:{port}/bench/sparql?reasoning=demand",
+                DEMAND_QUERY, timeout_s=args.timeout_s,
+            )
+            metrics["demand_query"] = {
+                "status": sc.STATUS_OK if code == 200 else sc.STATUS_ERROR,
+                "elapsed_ms": round(ms, 3),
+                "http_status": code,
+                "profile": qr_profile,
+            }
             digests = {"demand": sc.digest_tsv_answer(body)} if code == 200 else {}
         else:
             metrics["demand_query"] = {"status": st}
             digests = {}
-        metrics["serve_resources"] = srv.stop()
     finally:
+        metrics["serve_resources"] = srv.stop()
         if not args.keep_data:
             shutil.rmtree(store, ignore_errors=True)
-    return {"name": "sparkles", "status": mat_res.status, "note": "", "metrics": metrics, "answer_digests": digests}
+    all_ok = (
+        mat_res.status == sc.STATUS_OK
+        and upd_res.status == sc.STATUS_OK
+        and inc_res.status == sc.STATUS_OK
+        and metrics["demand_query"].get("status") == sc.STATUS_OK
+    )
+    return {
+        "name": "sparkles",
+        "status": sc.STATUS_OK if all_ok else "partial",
+        "note": "" if all_ok else "one or more reasoning steps failed",
+        "metrics": metrics,
+        "answer_digests": digests,
+    }
 
 
 def _eval_nemo(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
@@ -229,7 +267,7 @@ def build_parser() -> argparse.ArgumentParser:
         default_comparators=DEFAULT_COMPARATORS,
         allowed_comparators=ALLOWED_COMPARATORS,
     )
-    p.add_argument("--profile", default="owl-rl", choices=("rdfs", "owl-rl", "owl-el", "owl-ql"), help="Sparkles reasoning profile (default: owl-rl)")
+    p.add_argument("--profile", default="owl-rl", choices=("rdfs", "rdfs-simple", "owl-rl", "auto"), help="Sparkles materialization profile (default: owl-rl)")
     p.add_argument("--dl-ontology", default="", help="optional SNOMED/ChEBI/ORE 2015 ontology file for DL <5s tail probe")
     p.add_argument("--dl-timeout-s", type=float, default=5.0, help="tail timeout budget for DL classification probe (default: 5.0)")
     return p
@@ -249,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
         for comp in comps:
             if comp == "sparkles":
                 avail = sc.find_tool(args.binary) is not None
-                cmds = ["sparkles load --create --loc <store> -", f"sparkles infer run --profile {args.profile} --storage layer", "incremental edit + refresh + demand query"]
+                cmds = ["sparkles load --create --format nt --loc <store> -", f"sparkles infer run --profile {args.profile} --storage layer", "incremental edit + refresh (--storage layer) + demand query (?reasoning=demand)"]
             elif comp == "nemo":
                 avail = sc.find_tool(os.environ.get("NMO", ""), "nmo") is not None
                 cmds = ["nmo <rules.rls>"]
@@ -263,14 +301,15 @@ def main(argv: list[str] | None = None) -> int:
                 avail = sc.find_tool(os.environ.get("HERMIT_JAR", ""), "hermit") is not None
                 cmds = ["java -jar HermiT.jar -c <ontology.owl>"]
             results[comp] = sc.dry_run_entry(comp, avail, cmds)
-        rec, man = sc.write_run_record(
+        rec, man, status = sc.write_run_record(
             out_dir, suite="reasoning", scale=args.scale, args=args,
             scale_config=cfg, comparators=results,
             extra={"profile": args.profile, "sample_lines": len(s1)},
         )
         sc.log(f"[dry-run] reasoning ({args.scale}) wrote {rec} and {man}")
-        return 0
+        return sc.exit_code_for_status(status)
 
+    sc.enforce_memory_cap_policy(args)
     results = {}
     for i, comp in enumerate(comps):
         if comp == "sparkles":
@@ -284,12 +323,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             results[comp] = sc.unavailable_entry(comp, "set HERMIT_JAR and --dl-ontology to run HermiT classification")
 
-    rec, man = sc.write_run_record(
+    rec, man, status = sc.write_run_record(
         out_dir, suite="reasoning", scale=args.scale, args=args,
         scale_config=cfg, comparators=results,
     )
-    sc.log(f"reasoning ({args.scale}) complete -> {rec} ({man})")
-    return 0
+    sc.log(f"reasoning ({args.scale}) status={status} -> {rec} ({man})")
+    return sc.exit_code_for_status(status)
 
 
 if __name__ == "__main__":

@@ -323,6 +323,69 @@ def dir_bytes(path: Path) -> int:
     return total
 
 
+# --------------------------------------------------------------------------- process-group registry & signals
+
+_ACTIVE_PGIDS_LOCK = threading.Lock()
+_ACTIVE_PGIDS: set[int] = set()
+_SIGNAL_HANDLERS_INSTALLED = False
+
+
+def _register_pgid(pgid: int) -> None:
+    with _ACTIVE_PGIDS_LOCK:
+        _ACTIVE_PGIDS.add(pgid)
+
+
+def _unregister_pgid(pgid: int) -> None:
+    with _ACTIVE_PGIDS_LOCK:
+        _ACTIVE_PGIDS.discard(pgid)
+
+
+def cleanup_all_process_groups(timeout_s: float = 10.0) -> None:
+    with _ACTIVE_PGIDS_LOCK:
+        pgids = list(_ACTIVE_PGIDS)
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            _unregister_pgid(pgid)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        alive = []
+        for pgid in pgids:
+            try:
+                os.killpg(pgid, 0)
+                alive.append(pgid)
+            except ProcessLookupError:
+                _unregister_pgid(pgid)
+            except PermissionError:
+                alive.append(pgid)
+        if not alive:
+            return
+        pgids = alive
+        time.sleep(0.1)
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        _unregister_pgid(pgid)
+
+
+def install_signal_handlers() -> None:
+    global _SIGNAL_HANDLERS_INSTALLED
+    if _SIGNAL_HANDLERS_INSTALLED or threading.current_thread() is not threading.main_thread():
+        return
+
+    def _handle(signum: int, _frame: Any) -> None:
+        log(f"received signal {signum}; terminating owned process groups")
+        cleanup_all_process_groups(timeout_s=8.0)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGINT, _handle)
+    signal.signal(signal.SIGTERM, _handle)
+    _SIGNAL_HANDLERS_INSTALLED = True
+
+
 # --------------------------------------------------------------------------- systemd-run memory cap
 
 
@@ -341,18 +404,47 @@ def check_systemd_scope_available() -> bool:
         return False
 
 
+def enforce_memory_cap_policy(args: argparse.Namespace) -> bool:
+    """Validate memory cap requirements before launching workloads.
+
+    Returns True if systemd-run cgroup enforcement should be used, False if
+    explicitly disabled via --no-systemd or permitted via --allow-uncapped.
+    Exits with code 2 when a positive cap is requested without systemd-run.
+    """
+    if getattr(args, "no_systemd", False) or getattr(args, "memory_cap_gb", 0) <= 0:
+        return False
+    if check_systemd_scope_available():
+        return True
+    if getattr(args, "allow_uncapped", False):
+        log(
+            f"warning: systemd-run user scope unavailable; continuing uncapped due to --allow-uncapped "
+            f"(requested {args.memory_cap_gb} GiB cap is NOT enforced)"
+        )
+        return False
+    raise SystemExit(
+        f"error: --memory-cap-gb {args.memory_cap_gb} requires a working systemd-run --user --scope; "
+        "fix systemd user access or pass --allow-uncapped (or --no-systemd) explicitly"
+    )
+
+
 def wrap_memory_cap(
     cmd: Sequence[str],
     memory_cap_gb: int,
     *,
     unit_name: str | None = None,
     use_systemd: bool = True,
+    allow_uncapped: bool = False,
 ) -> tuple[list[str], bool]:
     """Wrap command in a transient systemd user scope with MemoryMax and MemorySwapMax=0."""
     if not use_systemd or memory_cap_gb <= 0:
         return list(cmd), False
     if not check_systemd_scope_available():
-        return list(cmd), False
+        if allow_uncapped:
+            return list(cmd), False
+        raise RuntimeError(
+            f"systemd-run --user --scope unavailable for requested MemoryMax={memory_cap_gb}G "
+            "(pass --allow-uncapped to run without cgroup memory enforcement)"
+        )
     cap_cmd = [
         "systemd-run",
         "--user",
@@ -602,24 +694,40 @@ def stop_process_group(proc: subprocess.Popen[Any] | None, timeout_s: float = 15
     if proc is None:
         return
     pgid = proc.pid
+
+    def _pg_alive() -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
     try:
         os.killpg(pgid, signal.SIGTERM)
     except OSError:
         pass
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        proc.poll()
+        if not _pg_alive():
             break
         time.sleep(0.1)
-    if proc.poll() is None:
+    if _pg_alive():
         try:
             os.killpg(pgid, signal.SIGKILL)
         except OSError:
             pass
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            pass
+        kill_deadline = time.monotonic() + 5.0
+        while time.monotonic() < kill_deadline and _pg_alive():
+            proc.poll()
+            time.sleep(0.05)
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        pass
+    _unregister_pgid(pgid)
 
 
 def run_managed_command(
@@ -629,6 +737,7 @@ def run_managed_command(
     timeout_s: float = 3600.0,
     memory_cap_gb: int = DEFAULT_MEMORY_CAP_GB,
     use_systemd: bool = True,
+    allow_uncapped: bool = True,
     unit_name: str | None = None,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
@@ -642,6 +751,7 @@ def run_managed_command(
         memory_cap_gb,
         unit_name=unit_name,
         use_systemd=use_systemd,
+        allow_uncapped=allow_uncapped,
     )
     t0 = time.monotonic()
     timed_out = False
@@ -657,6 +767,7 @@ def run_managed_command(
             env=env,
             start_new_session=True,
         )
+        _register_pgid(proc.pid)
         sampler = ResourceSampler(pid=proc.pid, disk_paths=disk_paths).start()
         feeder_thread: threading.Thread | None = None
         if feeder is not None and proc.stdin is not None:
@@ -682,10 +793,14 @@ def run_managed_command(
         except subprocess.TimeoutExpired:
             timed_out = True
             stop_process_group(proc, timeout_s=10.0)
+        except BaseException:
+            stop_process_group(proc, timeout_s=10.0)
+            raise
         finally:
             if feeder_thread is not None:
                 feeder_thread.join(timeout=5.0)
             sampler.stop()
+            _unregister_pgid(proc.pid)
     elapsed = time.monotonic() - t0
     tail = _tail_text(log_path)
     status = classify_exit(proc.returncode, tail, sampler.oom_kills_seen, timed_out)
@@ -796,6 +911,7 @@ def start_managed_server(
     *,
     memory_cap_gb: int = DEFAULT_MEMORY_CAP_GB,
     use_systemd: bool = True,
+    allow_uncapped: bool = True,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     disk_paths: Sequence[Path] = (),
@@ -808,6 +924,7 @@ def start_managed_server(
         memory_cap_gb,
         unit_name=f"sparkles-scale-{name}-{port}",
         use_systemd=use_systemd,
+        allow_uncapped=allow_uncapped,
     )
     lf = log_path.open("w", encoding="utf-8")
     try:
@@ -822,6 +939,7 @@ def start_managed_server(
         )
     finally:
         lf.close()
+    _register_pgid(proc.pid)
     sampler = ResourceSampler(pid=proc.pid, disk_paths=disk_paths).start()
     return ManagedServer(
         name=name,
@@ -1013,7 +1131,12 @@ def add_standard_args(
     parser.add_argument(
         "--no-systemd",
         action="store_true",
-        help="disable systemd-run MemoryMax wrapping (still recorded in record.json)",
+        help="explicitly disable systemd-run MemoryMax wrapping (still recorded in record.json)",
+    )
+    parser.add_argument(
+        "--allow-uncapped",
+        action="store_true",
+        help="allow running without cgroup memory enforcement when systemd-run user scope is unavailable",
     )
     parser.add_argument(
         "--out",
@@ -1029,12 +1152,6 @@ def add_standard_args(
         "--comparators",
         default=",".join(default_comparators),
         help=f"comma-separated comparators (allowed: {', '.join(allowed_comparators)}; unavailable tools are skipped cleanly)",
-    )
-    parser.add_argument(
-        "--durability",
-        default="fsync",
-        choices=("fsync", "group-commit", "buffered", "memory"),
-        help="durability mode recorded in record.json (default: fsync)",
     )
     parser.add_argument(
         "--seed",
@@ -1078,6 +1195,7 @@ def add_standard_args(
 
 
 def prepare_out_dir(suite_name: str, scale: str, explicit: str | None, allow_overwrite: bool = False) -> Path:
+    install_signal_handlers()
     if explicit:
         out_dir = Path(explicit).expanduser().resolve()
     else:
@@ -1092,6 +1210,10 @@ def prepare_out_dir(suite_name: str, scale: str, explicit: str | None, allow_ove
     return out_dir
 
 
+def exit_code_for_status(status: str) -> int:
+    return 0 if status in (STATUS_OK, STATUS_DRY_RUN) else 1
+
+
 def write_run_record(
     out_dir: Path,
     *,
@@ -1103,22 +1225,28 @@ def write_run_record(
     verification: dict[str, Any] | None = None,
     extra: dict[str, Any] | None = None,
     overall_status: str | None = None,
-) -> tuple[Path, Path]:
-    """Write immutable record.json and human-readable manifest.txt into out_dir."""
+) -> tuple[Path, Path, str]:
+    """Write immutable record.json and human-readable manifest.txt into out_dir.
+
+    Returns (record_path, manifest_path, overall_status).
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     bin_meta = binary_info(getattr(args, "binary", None))
     host = probe_host(out_dir)
     commit = git_commit_sha()
     dirty = git_is_dirty()
     systemd_ok = (not getattr(args, "no_systemd", False)) and check_systemd_scope_available()
+    ver = verification or {"checked": 0, "mismatches": [], "ok": True}
     statuses = [v.get("status", STATUS_ERROR) for v in comparators.values()]
     if overall_status is None:
         if getattr(args, "dry_run", False):
             overall_status = STATUS_DRY_RUN
+        elif not ver.get("ok", True):
+            overall_status = "verification_failed"
+        elif any(s in (STATUS_OOM, STATUS_TIMEOUT, STATUS_ERROR, "partial") for s in statuses):
+            overall_status = "partial" if STATUS_OK in statuses else STATUS_ERROR
         elif STATUS_OK in statuses and all(s in (STATUS_OK, STATUS_UNAVAILABLE, STATUS_SKIPPED) for s in statuses):
             overall_status = STATUS_OK
-        elif STATUS_OOM in statuses or STATUS_TIMEOUT in statuses or STATUS_ERROR in statuses:
-            overall_status = "partial" if STATUS_OK in statuses else STATUS_ERROR
         else:
             overall_status = STATUS_UNAVAILABLE
 
@@ -1135,11 +1263,12 @@ def write_run_record(
         "status": overall_status,
         "git": {"commit": commit, "dirty": dirty},
         "binary": bin_meta,
-        "durability_mode": getattr(args, "durability", "fsync"),
+        "durability_mode": "engine-default-durable-wal",
         "memory_cap": {
             "requested_gb": getattr(args, "memory_cap_gb", DEFAULT_MEMORY_CAP_GB),
             "systemd_enabled": not getattr(args, "no_systemd", False),
             "systemd_available": systemd_ok,
+            "allow_uncapped": bool(getattr(args, "allow_uncapped", False)),
         },
         "seed": getattr(args, "seed", 42),
         "timeout_s": getattr(args, "timeout_s", 600),
@@ -1148,7 +1277,7 @@ def write_run_record(
         "scale_config": scale_config,
         "comparators": comparators,
         "answer_checksums": answer_checksums,
-        "verification": verification or {"checked": 0, "mismatches": [], "ok": True},
+        "verification": ver,
     }
     if extra:
         record["extra"] = extra
@@ -1169,7 +1298,8 @@ def write_run_record(
         f"git_commit: {commit} (dirty={dirty})",
         f"binary: {bin_meta.get('path')} sha256={bin_meta.get('sha256')}",
         f"durability_mode: {record['durability_mode']}",
-        f"memory_cap_gb: {record['memory_cap']['requested_gb']} (systemd_available={systemd_ok})",
+        f"memory_cap_gb: {record['memory_cap']['requested_gb']} (systemd_available={systemd_ok}, allow_uncapped={record['memory_cap']['allow_uncapped']})",
+        f"verification_ok: {ver.get('ok', True)} (checked={ver.get('checked', 0)}, mismatches={len(ver.get('mismatches', []))})",
         f"record_json_sha256: {rec_sha}",
         "comparators:",
     ]
@@ -1187,7 +1317,7 @@ def write_run_record(
 
     man_path = out_dir / "manifest.txt"
     man_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
-    return rec_path, man_path
+    return rec_path, man_path, overall_status
 
 
 def unavailable_entry(name: str, reason: str) -> dict[str, Any]:

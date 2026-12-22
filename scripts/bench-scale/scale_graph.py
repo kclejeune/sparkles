@@ -38,10 +38,10 @@ ALGORITHMS: dict[str, dict[str, Any]] = {
     "scc": {"params": []},
     "sssp": {"params": ["source=http://example.org/v/0"]},
     "bfs": {"params": ["source=http://example.org/v/0"]},
-    "cdlp": {"params": ["maxIterations=10"]},
-    "lcc": {"params": []},
-    "triangles": {"params": []},
-    "fastRP": {"params": ["embeddingDimension=64"]},
+    "labelPropagation": {"params": ["maxIterations=10"]},
+    "clustering": {"params": []},
+    "triangleCount": {"params": []},
+    "fastRP": {"params": ["dimension=64"]},
 }
 
 K_SHORTEST_QUERY = (
@@ -107,7 +107,8 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     store = out_dir / "stores" / "sparkles"
     store.mkdir(parents=True, exist_ok=True)
     logs = out_dir / "logs"
-    use_systemd = not args.no_systemd
+    use_systemd = sc.enforce_memory_cap_policy(args)
+    allow_uncapped = args.allow_uncapped
     metrics: dict[str, Any] = {"algorithms": {}}
 
     if edges_file is not None:
@@ -115,36 +116,38 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
             [bin_path, "load", "--create", "--loc", str(store), str(edges_file)],
             logs / "graph-load-sparkles.log",
             timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, disk_paths=[store],
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
         )
     else:
         load_res = sc.run_managed_command(
-            [bin_path, "load", "--create", "--loc", str(store), "-"],
+            [bin_path, "load", "--create", "--format", "nt", "--loc", str(store), "-"],
             logs / "graph-load-sparkles.log",
             timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, disk_paths=[store],
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
             feeder=lambda p: feed_edges_nt(p, cfg["log2_vertices"], cfg["edges"], args.seed),
         )
     metrics["load"] = {"status": load_res.status, "elapsed_s": load_res.elapsed_s, "resources": load_res.resources}
     if load_res.status != sc.STATUS_OK:
+        if not args.keep_data:
+            shutil.rmtree(store, ignore_errors=True)
         return {"name": "sparkles", "status": load_res.status, "note": load_res.note, "metrics": metrics, "answer_digests": {}}
 
     proj_res = sc.run_managed_command(
         [bin_path, "algo", "projections", "put", "--loc", str(store), "rmat", "--predicate", EDGE_PRED],
         logs / "graph-proj-sparkles.log",
         timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-        use_systemd=use_systemd, disk_paths=[store],
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
     )
-    metrics["projection_build"] = {"status": proj_res.status, "elapsed_s": proj_res.elapsed_s, "resources": proj_res.resources}
+    metrics["projection_build"] = {"status": proj_res.status, "elapsed_s": proj_res.elapsed_s, "resources": proj_res.resources, "note": proj_res.note}
 
     for algo, spec in ALGORITHMS.items():
-        cmd = [bin_path, "algo", "run", "--loc", str(store), algo, "--predicate", EDGE_PRED]
+        cmd = [bin_path, "algo", "run", "--loc", str(store), algo, "--predicate", EDGE_PRED, "--summary"]
         for p in spec["params"]:
             cmd += ["--param", p]
         res = sc.run_managed_command(
             cmd, logs / f"graph-algo-{algo}-sparkles.log",
             timeout_s=args.timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, unit_name=f"graph-{algo}",
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped, unit_name=f"graph-{algo}",
         )
         metrics["algorithms"][algo] = {
             "status": res.status, "elapsed_s": res.elapsed_s, "resources": res.resources, "note": res.note,
@@ -155,7 +158,8 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
         "graph-sparkles",
         [bin_path, "--result-cache-mb", "0", "serve", "--loc", f"bench={store}", "--host", "127.0.0.1", "--port", str(port)],
         port, f"http://127.0.0.1:{port}/bench/sparql", f"http://127.0.0.1:{port}/$/ready",
-        logs / "graph-serve-sparkles.log", memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, disk_paths=[store],
+        logs / "graph-serve-sparkles.log",
+        memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
     )
     try:
         ok, st = srv.wait_ready(timeout_s=min(300.0, float(args.timeout_s)))
@@ -164,12 +168,22 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
             metrics["algorithms"]["kShortest"] = {"status": sc.STATUS_OK if code == 200 else sc.STATUS_ERROR, "elapsed_ms": round(ms, 3), "http_status": code}
         else:
             metrics["algorithms"]["kShortest"] = {"status": st, "note": "server not ready"}
-        metrics["serve_resources"] = srv.stop()
     finally:
+        metrics["serve_resources"] = srv.stop()
         if not args.keep_data:
             shutil.rmtree(store, ignore_errors=True)
 
-    return {"name": "sparkles", "status": sc.STATUS_OK, "note": "", "metrics": metrics, "answer_digests": {}}
+    all_ok = (
+        proj_res.status == sc.STATUS_OK
+        and all(v.get("status") == sc.STATUS_OK for v in metrics["algorithms"].values())
+    )
+    return {
+        "name": "sparkles",
+        "status": sc.STATUS_OK if all_ok else "partial",
+        "note": "" if all_ok else "one or more projection/algorithm runs failed",
+        "metrics": metrics,
+        "answer_digests": {},
+    }
 
 
 def _eval_gapbs(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path, edges_file: Path | None) -> dict[str, Any]:
@@ -217,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         for comp in comps:
             if comp == "sparkles":
                 avail = sc.find_tool(args.binary) is not None
-                cmds = ["sparkles load --create --loc <store> -", "sparkles algo projections put", f"sparkles algo run [{', '.join(ALGORITHMS.keys())}] + path:kShortest"]
+                cmds = ["sparkles load --create --format nt --loc <store> -", "sparkles algo projections put", f"sparkles algo run [{', '.join(ALGORITHMS.keys())}] + path:kShortest"]
             elif comp == "gapbs":
                 gapbs_dir = os.environ.get("GAPBS_DIR", "")
                 avail = sc.find_tool(str(Path(gapbs_dir) / "pr") if gapbs_dir else "", "pr") is not None
@@ -229,14 +243,15 @@ def main(argv: list[str] | None = None) -> int:
                 avail = sc.find_tool(os.environ.get("KUZU_BIN", ""), "kuzu") is not None
                 cmds = ["kuzu Cypher graph projection + algorithms"]
             results[comp] = sc.dry_run_entry(comp, avail, cmds)
-        rec, man = sc.write_run_record(
+        rec, man, status = sc.write_run_record(
             out_dir, suite="graph", scale=args.scale, args=args,
             scale_config=cfg, comparators=results,
             extra={"algorithms": list(ALGORITHMS.keys()) + ["kShortest"], "sample_edges": len(s1)},
         )
         sc.log(f"[dry-run] graph ({args.scale}) wrote {rec} and {man}")
-        return 0
+        return sc.exit_code_for_status(status)
 
+    sc.enforce_memory_cap_policy(args)
     results = {}
     for i, comp in enumerate(comps):
         if comp == "sparkles":
@@ -248,12 +263,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             results[comp] = sc.unavailable_entry(comp, "kuzu comparator hook requires installed kuzu CLI/package and preloaded edge file")
 
-    rec, man = sc.write_run_record(
+    rec, man, status = sc.write_run_record(
         out_dir, suite="graph", scale=args.scale, args=args,
         scale_config=cfg, comparators=results,
     )
-    sc.log(f"graph ({args.scale}) complete -> {rec} ({man})")
-    return 0
+    sc.log(f"graph ({args.scale}) status={status} -> {rec} ({man})")
+    return sc.exit_code_for_status(status)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,8 @@ import json
 import os
 import shutil
 import sys
+import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -71,7 +73,7 @@ SPARKLES_QUERIES: dict[str, str] = {
     "entity-fuzzy-typeahead": (
         "PREFIX text: <http://jena.apache.org/text#>\n"
         "SELECT ?s ?score ?rank WHERE {\n"
-        '  (?s ?score ?rank) text:entity ("name:quoka~1 AND body:marsupial" 20) .\n'
+        '  (?s ?score ?rank) text:entity ("name:quokka AND body:marsupial" 20) .\n'
         "}\n"
     ),
     "filtered-sparql-text-join": (
@@ -226,6 +228,48 @@ def _run_queries(endpoint: str, queries: dict[str, str], runs: int, timeout_s: i
     return timings, digests, st
 
 
+def _configure_sparkles_text_entities(base_url: str, language: str, timeout_s: float) -> tuple[bool, float, str]:
+    """Configure Sparkles full-text + multi-field entities index via PUT /$/text/bench and wait for ready."""
+    cfg_payload = {
+        "predicates": [SCHEMA_NAME, RDFS_LABEL, SCHEMA_DESC],
+        "languages": [language] if language else ["en"],
+        "entities": {
+            "fields": [
+                {"name": "name", "predicates": [SCHEMA_NAME, RDFS_LABEL], "boost": 2.0},
+                {"name": "body", "predicates": [SCHEMA_DESC]},
+            ]
+        },
+    }
+    t0 = time.monotonic()
+    req = urllib.request.Request(
+        f"{base_url}/$/text/bench",
+        data=json.dumps(cfg_payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="PUT",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=min(60.0, timeout_s)) as resp:
+            if resp.status not in (200, 201, 202):
+                return False, time.monotonic() - t0, f"PUT /$/text/bench returned HTTP {resp.status}"
+    except Exception as exc:  # noqa: BLE001
+        return False, time.monotonic() - t0, str(exc)
+
+    deadline = t0 + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"{base_url}/$/text/bench", timeout=5.0) as resp:
+                if resp.status == 200:
+                    st = json.loads(resp.read().decode("utf-8"))
+                    if st.get("enabled") and st.get("state") == "ready":
+                        return True, round(time.monotonic() - t0, 3), ""
+                    if st.get("state") == "failed":
+                        return False, round(time.monotonic() - t0, 3), st.get("message", "text rebuild failed")
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.25)
+    return False, round(time.monotonic() - t0, 3), "timeout waiting for text index ready"
+
+
 def _run_comparator(
     comp: str,
     tools: dict[str, str],
@@ -238,7 +282,8 @@ def _run_comparator(
     store = out_dir / "stores" / comp
     store.mkdir(parents=True, exist_ok=True)
     logs_dir = out_dir / "logs"
-    use_systemd = not args.no_systemd
+    use_systemd = sc.enforce_memory_cap_policy(args)
+    allow_uncapped = args.allow_uncapped
     metrics: dict[str, Any] = {}
     env = os.environ.copy()
 
@@ -250,36 +295,23 @@ def _run_comparator(
             load_res = sc.run_managed_command(
                 load_cmd, logs_dir / "text-load-sparkles.log",
                 timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-                use_systemd=use_systemd, unit_name="text-load-sparkles", disk_paths=[store],
+                use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+                unit_name="text-load-sparkles", disk_paths=[store],
             )
         else:
-            load_cmd.append("-")
+            load_cmd += ["--format", "nt", "-"]
             load_res = sc.run_managed_command(
                 load_cmd, logs_dir / "text-load-sparkles.log",
                 timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-                use_systemd=use_systemd, unit_name="text-load-sparkles", disk_paths=[store],
+                use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+                unit_name="text-load-sparkles", disk_paths=[store],
                 feeder=lambda p: feed_text(p, cfg["entities"], args.seed),
             )
         metrics["load"] = {"status": load_res.status, "elapsed_s": load_res.elapsed_s, "resources": load_res.resources}
         if load_res.status != sc.STATUS_OK:
+            if not args.keep_data:
+                shutil.rmtree(store, ignore_errors=True)
             return {"name": comp, "status": load_res.status, "note": load_res.note, "metrics": metrics, "answer_digests": {}}
-
-        build_cmd = [
-            bin_path, "index", "text", "build", "--loc", str(store),
-            "--predicate", SCHEMA_NAME, "--predicate", RDFS_LABEL, "--predicate", SCHEMA_DESC,
-            "--language", args.language,
-        ]
-        build_res = sc.run_managed_command(
-            build_cmd, logs_dir / "text-build-sparkles.log",
-            timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, unit_name="text-build-sparkles", disk_paths=[store / "text"],
-        )
-        metrics["index_build"] = {
-            "status": build_res.status, "elapsed_s": build_res.elapsed_s,
-            "index_bytes": sc.dir_bytes(store / "text"), "resources": build_res.resources,
-        }
-        if build_res.status != sc.STATUS_OK:
-            return {"name": comp, "status": build_res.status, "note": build_res.note, "metrics": metrics, "answer_digests": {}}
 
         serve_cmd = [
             bin_path, "--result-cache-mb", "0", "serve",
@@ -364,18 +396,30 @@ def _run_comparator(
 
     srv = sc.start_managed_server(
         f"text-{comp}", serve_cmd, port, endpoint, ready, logs_dir / f"text-serve-{comp}.log",
-        memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd,
+        memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped,
         cwd=store if comp == "qlever" else None, env=env, disk_paths=[store],
     )
     try:
         ok, st = srv.wait_ready(timeout_s=min(600.0, float(args.timeout_s)))
         if not ok:
-            metrics["serve_resources"] = srv.stop()
             return {"name": comp, "status": st, "note": f"server not ready ({st})", "metrics": metrics, "answer_digests": {}}
+        if comp == "sparkles":
+            tok, elapsed_s, note = _configure_sparkles_text_entities(
+                f"http://127.0.0.1:{port}", args.language, float(args.load_timeout_s)
+            )
+            metrics["index_build"] = {
+                "status": sc.STATUS_OK if tok else sc.STATUS_ERROR,
+                "elapsed_s": elapsed_s,
+                "index_bytes": sc.dir_bytes(store / "text"),
+                "entities_configured": tok,
+                "note": note,
+            }
+            if not tok:
+                return {"name": comp, "status": sc.STATUS_ERROR, "note": f"text index config failed: {note}", "metrics": metrics, "answer_digests": {}}
         timings, digests, q_st = _run_queries(endpoint, queries, cfg["warm_runs"], args.timeout_s, extra=extra)
         metrics["queries"] = timings
-        metrics["serve_resources"] = srv.stop()
     finally:
+        metrics["serve_resources"] = srv.stop()
         if not args.keep_data:
             shutil.rmtree(store, ignore_errors=True)
     return {"name": comp, "status": q_st, "note": "", "metrics": metrics, "answer_digests": digests}
@@ -418,14 +462,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"{comp}: serve on port {args.port_base + i + 1} and run {len(SPARKLES_QUERIES if comp == 'sparkles' else QLEVER_QUERIES)} queries",
             ]
             results[comp] = sc.dry_run_entry(comp, tools is not None, cmds)
-        rec, man = sc.write_run_record(
+        rec, man, status = sc.write_run_record(
             out_dir, suite="text", scale=args.scale, args=args,
             scale_config=cfg, comparators=results,
             extra={"sparkles_queries": list(SPARKLES_QUERIES.keys()), "sample_lines": len(s1)},
         )
         sc.log(f"[dry-run] text ({args.scale}) wrote {rec} and {man}")
-        return 0
+        return sc.exit_code_for_status(status)
 
+    sc.enforce_memory_cap_policy(args)
     results = {}
     for i, comp in enumerate(comps):
         tools = _resolve_tool(comp, args)
@@ -435,12 +480,12 @@ def main(argv: list[str] | None = None) -> int:
         results[comp] = _run_comparator(comp, tools, cfg, args, out_dir, args.port_base + i + 1, input_file)
 
     verification = sc.verify_answer_digests(results, reference="sparkles")
-    rec, man = sc.write_run_record(
+    rec, man, status = sc.write_run_record(
         out_dir, suite="text", scale=args.scale, args=args,
         scale_config=cfg, comparators=results, verification=verification,
     )
-    sc.log(f"text ({args.scale}) complete -> {rec} ({man})")
-    return 0
+    sc.log(f"text ({args.scale}) status={status} -> {rec} ({man})")
+    return sc.exit_code_for_status(status)
 
 
 if __name__ == "__main__":

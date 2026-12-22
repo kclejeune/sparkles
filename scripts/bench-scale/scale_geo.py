@@ -172,7 +172,8 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     store = out_dir / "stores" / "sparkles"
     store.mkdir(parents=True, exist_ok=True)
     logs = out_dir / "logs"
-    use_systemd = not args.no_systemd
+    use_systemd = sc.enforce_memory_cap_policy(args)
+    allow_uncapped = args.allow_uncapped
     metrics: dict[str, Any] = {}
 
     if input_file is not None:
@@ -180,28 +181,32 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
             [bin_path, "load", "--create", "--loc", str(store), str(input_file)],
             logs / "geo-load-sparkles.log",
             timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, disk_paths=[store],
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
         )
     else:
         load_res = sc.run_managed_command(
-            [bin_path, "load", "--create", "--loc", str(store), "-"],
+            [bin_path, "load", "--create", "--format", "nt", "--loc", str(store), "-"],
             logs / "geo-load-sparkles.log",
             timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, disk_paths=[store],
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
             feeder=lambda p: feed_geo(p, cfg["points"], cfg["polygons"], args.seed),
         )
     metrics["load"] = {"status": load_res.status, "elapsed_s": load_res.elapsed_s, "resources": load_res.resources}
     if load_res.status != sc.STATUS_OK:
+        if not args.keep_data:
+            shutil.rmtree(store, ignore_errors=True)
         return {"name": "sparkles", "status": load_res.status, "note": load_res.note, "metrics": metrics, "answer_digests": {}}
 
     build_res = sc.run_managed_command(
         [bin_path, "index", "geo", "build", "--loc", str(store)],
         logs / "geo-build-sparkles.log",
         timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-        use_systemd=use_systemd, disk_paths=[store],
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
     )
     metrics["spatial_index_build"] = {"status": build_res.status, "elapsed_s": build_res.elapsed_s, "resources": build_res.resources}
     if build_res.status != sc.STATUS_OK:
+        if not args.keep_data:
+            shutil.rmtree(store, ignore_errors=True)
         return {"name": "sparkles", "status": build_res.status, "note": build_res.note, "metrics": metrics, "answer_digests": {}}
 
     serve_cmd = [
@@ -212,17 +217,16 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     ready = f"http://127.0.0.1:{port}/$/geo/bench"
     srv = sc.start_managed_server(
         "geo-sparkles", serve_cmd, port, endpoint, ready, logs / "geo-serve-sparkles.log",
-        memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, disk_paths=[store],
+        memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
     )
     try:
         ok, st = srv.wait_ready(timeout_s=min(600.0, float(args.timeout_s)))
         if not ok:
-            metrics["serve_resources"] = srv.stop()
             return {"name": "sparkles", "status": st, "note": f"server not ready ({st})", "metrics": metrics, "answer_digests": {}}
         timings, digests, q_st = _run_sparql_suite(endpoint, cfg["warm_runs"], args.timeout_s)
         metrics["queries"] = timings
-        metrics["serve_resources"] = srv.stop()
     finally:
+        metrics["serve_resources"] = srv.stop()
         if not args.keep_data:
             shutil.rmtree(store, ignore_errors=True)
     return {"name": "sparkles", "status": q_st, "note": "", "metrics": metrics, "answer_digests": digests}
@@ -316,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
         for comp in comps:
             if comp == "sparkles":
                 avail = sc.find_tool(args.binary) is not None
-                cmds = ["sparkles load --create --loc <store> -", "sparkles index geo build --loc <store>"]
+                cmds = ["sparkles load --create --format nt --loc <store> -", "sparkles index geo build --loc <store>"]
             elif comp == "postgis":
                 avail = bool((args.postgis_dsn or os.environ.get("POSTGIS_DSN")) and sc.find_tool("psql"))
                 cmds = ["psql <dsn> ST_Within / ST_Touches / ST_Intersects / <-> kNN"]
@@ -324,14 +328,15 @@ def main(argv: list[str] | None = None) -> int:
                 avail = bool(sc.find_tool(os.environ.get("QINDEX", ""), "qlever-index") and sc.find_tool(os.environ.get("QSERVER", ""), "qlever-server"))
                 cmds = ["qlever-index + qlever-server GeoSPARQL queries"]
             results[comp] = sc.dry_run_entry(comp, avail, cmds)
-        rec, man = sc.write_run_record(
+        rec, man, status = sc.write_run_record(
             out_dir, suite="geo", scale=args.scale, args=args,
             scale_config=cfg, comparators=results,
             extra={"queries": list(QUERIES.keys()), "sample_lines": len(s1)},
         )
         sc.log(f"[dry-run] geo ({args.scale}) wrote {rec} and {man}")
-        return 0
+        return sc.exit_code_for_status(status)
 
+    sc.enforce_memory_cap_policy(args)
     results = {}
     for i, comp in enumerate(comps):
         if comp == "sparkles":
@@ -342,12 +347,12 @@ def main(argv: list[str] | None = None) -> int:
             results[comp] = _eval_qlever_geo(cfg, args, out_dir, args.port_base + i + 1, input_file)
 
     verification = sc.verify_answer_digests(results, reference="sparkles")
-    rec, man = sc.write_run_record(
+    rec, man, status = sc.write_run_record(
         out_dir, suite="geo", scale=args.scale, args=args,
         scale_config=cfg, comparators=results, verification=verification,
     )
-    sc.log(f"geo ({args.scale}) complete -> {rec} ({man})")
-    return 0
+    sc.log(f"geo ({args.scale}) status={status} -> {rec} ({man})")
+    return sc.exit_code_for_status(status)
 
 
 if __name__ == "__main__":

@@ -64,7 +64,7 @@ LIMIT 1000
 SELECT ?student ?advisor ?pub WHERE {
   ?student ub:advisor ?advisor .
   ?advisor ub:worksFor ?dept .
-  ?dept ub:subOrganizationOf <http://example.org/univ/1> .
+  ?dept ub:subOrganizationOf <http://example.org/univ/0> .
   ?pub ub:publicationAuthor ?student .
 }
 LIMIT 1000
@@ -238,7 +238,7 @@ def _plan_commands(comp: str, cfg: dict[str, Any], out_dir: Path, port: int, too
     if comp == "sparkles":
         b = tools["bin"] if tools else "sparkles"
         return [
-            f"{b} load --create --loc {store} -  # streamed N-Triples ({cfg['target_triples']:,} target triples)",
+            f"{b} load --create --format nt --loc {store} -  # streamed N-Triples ({cfg['target_triples']:,} target triples)",
             f"{b} --result-cache-mb 0 serve --loc bench={store} --port {port} --timeout 600",
         ]
     if comp == "qlever":
@@ -280,7 +280,8 @@ def _run_comparator(
     store = out_dir / "stores" / comp
     store.mkdir(parents=True, exist_ok=True)
     logs_dir = out_dir / "logs"
-    use_systemd = not args.no_systemd
+    use_systemd = sc.enforce_memory_cap_policy(args)
+    allow_uncapped = args.allow_uncapped
     metrics: dict[str, Any] = {}
     env = os.environ.copy()
 
@@ -293,14 +294,16 @@ def _run_comparator(
             load_res = sc.run_managed_command(
                 load_cmd, logs_dir / "core-load-sparkles.log",
                 timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-                use_systemd=use_systemd, unit_name="core-load-sparkles", disk_paths=[store],
+                use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+                unit_name="core-load-sparkles", disk_paths=[store],
             )
         else:
-            load_cmd.append("-")
+            load_cmd += ["--format", "nt", "-"]
             load_res = sc.run_managed_command(
                 load_cmd, logs_dir / "core-load-sparkles.log",
                 timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-                use_systemd=use_systemd, unit_name="core-load-sparkles", disk_paths=[store],
+                use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+                unit_name="core-load-sparkles", disk_paths=[store],
                 feeder=lambda p: feed_ntriples(p, cfg["entities"], args.seed),
             )
         serve_cmd = [
@@ -409,7 +412,7 @@ def _run_comparator(
     srv = sc.start_managed_server(
         f"core-{comp}", serve_cmd, port, endpoint_url, ready_url,
         logs_dir / f"core-serve-{comp}.log",
-        memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd,
+        memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped,
         cwd=store if comp in ("qlever", "fluree") else None,
         env=env, disk_paths=[store],
     )
@@ -417,16 +420,11 @@ def _run_comparator(
         ok, st = srv.wait_ready(timeout_s=min(600.0, float(args.timeout_s)))
         metrics["cold_open"] = {"status": st, "ready_s": srv.ready_s, "evicted_files": evicted}
         if not ok:
-            res_sum = srv.stop()
-            metrics["serve_resources"] = res_sum
             return {"name": comp, "status": st, "note": f"server failed to become ready ({st})", "metrics": metrics, "answer_digests": {}}
         timings, digests, q_status = _measure_queries(endpoint_url, cfg["warm_runs"], args.timeout_s, extra_fields=extra_fields)
         metrics["queries"] = timings
-        metrics["serve_resources"] = srv.stop()
-    except Exception:
-        metrics["serve_resources"] = srv.stop()
-        raise
     finally:
+        metrics["serve_resources"] = srv.stop()
         if not args.keep_data:
             shutil.rmtree(store, ignore_errors=True)
 
@@ -478,13 +476,15 @@ def main(argv: list[str] | None = None) -> int:
             tools = _resolve_tool(comp, args)
             cmds = _plan_commands(comp, cfg, out_dir, args.port_base + i + 1, tools)
             results[comp] = sc.dry_run_entry(comp, tools is not None, cmds)
-        rec, man = sc.write_run_record(
+        rec, man, status = sc.write_run_record(
             out_dir, suite="core", scale=args.scale, args=args,
             scale_config=cfg, comparators=results,
             extra={"queries": list(QUERIES.keys()), "sample_lines": len(sample_a)},
         )
         sc.log(f"[dry-run] core ({args.scale}) wrote {rec} and {man}")
-        return 0
+        return sc.exit_code_for_status(status)
+
+    sc.enforce_memory_cap_policy(args)
 
     data_file: Path | None = None
     created_data = False
@@ -517,13 +517,13 @@ def main(argv: list[str] | None = None) -> int:
             data_file.unlink(missing_ok=True)
 
     verification = sc.verify_answer_digests(results, reference="sparkles")
-    rec, man = sc.write_run_record(
+    rec, man, status = sc.write_run_record(
         out_dir, suite="core", scale=args.scale, args=args,
         scale_config=cfg, comparators=results, verification=verification,
         extra={"queries": list(QUERIES.keys())},
     )
-    sc.log(f"core ({args.scale}) complete -> {rec} ({man})")
-    return 0
+    sc.log(f"core ({args.scale}) status={status} -> {rec} ({man})")
+    return sc.exit_code_for_status(status)
 
 
 if __name__ == "__main__":

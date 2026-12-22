@@ -152,6 +152,34 @@ def _fetch_json(url: str, timeout_s: float = 10.0) -> dict[str, Any] | None:
     return None
 
 
+def _wait_views_current(base_url: str, expected: int, timeout_s: float) -> tuple[bool, int, int]:
+    """Poll GET /$/views/bench until all views are current (commits==0) or timeout.
+
+    Returns (all_current, total_state_bytes, suspended_or_failed_count).
+    """
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        data = _fetch_json(f"{base_url}/$/views/bench", timeout_s=10.0)
+        if data and isinstance(data.get("views"), list):
+            views = data["views"]
+            bad = sum(1 for v in views if v.get("state") in ("suspended", "failed"))
+            state_bytes = sum(int(v.get("stateBytes") or 0) for v in views)
+            pending = sum(
+                1 for v in views
+                if v.get("state") in ("building", "behind") or int(v.get("commits") or 0) > 0
+            )
+            if len(views) >= expected and pending == 0 and bad == 0:
+                return True, state_bytes, bad
+            if bad > 0 and pending == 0:
+                return False, state_bytes, bad
+        time.sleep(0.05)
+    data = _fetch_json(f"{base_url}/$/views/bench", timeout_s=10.0)
+    views = data.get("views", []) if data else []
+    bad = sum(1 for v in views if v.get("state") in ("suspended", "failed"))
+    state_bytes = sum(int(v.get("stateBytes") or 0) for v in views)
+    return False, state_bytes, bad
+
+
 def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path, port: int) -> dict[str, Any]:
     b = sc.find_tool(args.binary)
     if not b:
@@ -160,19 +188,31 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     store = out_dir / "stores" / "sparkles"
     store.mkdir(parents=True, exist_ok=True)
     logs = out_dir / "logs"
-    use_systemd = not args.no_systemd
+    use_systemd = sc.enforce_memory_cap_policy(args)
+    allow_uncapped = args.allow_uncapped
     metrics: dict[str, Any] = {}
 
     load_res = sc.run_managed_command(
-        [bin_path, "load", "--create", "--loc", str(store), "-"],
+        [bin_path, "load", "--create", "--format", "nt", "--loc", str(store), "-"],
         logs / "inc-load-sparkles.log",
         timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-        use_systemd=use_systemd, disk_paths=[store],
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
         feeder=lambda p: feed_base(p, cfg["base_entities"], args.seed),
     )
     metrics["load"] = {"status": load_res.status, "elapsed_s": load_res.elapsed_s, "resources": load_res.resources}
     if load_res.status != sc.STATUS_OK:
+        if not args.keep_data:
+            shutil.rmtree(store, ignore_errors=True)
         return {"name": "sparkles", "status": load_res.status, "note": load_res.note, "metrics": metrics, "answer_digests": {}}
+
+    # Enable RDFS entailment schema file for entailed_rdfs views
+    rdfs_file = out_dir / "rdfs-schema.ttl"
+    rdfs_file.write_text(
+        f"@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
+        f"@prefix ex: <{EX}> .\n"
+        f"ex:Item rdfs:subClassOf ex:SuperItem .\n",
+        encoding="utf-8",
+    )
 
     # Enable SHACL write guard (reject mode)
     shapes_file = out_dir / "guard-shapes.ttl"
@@ -180,7 +220,8 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     guard_res = sc.run_managed_command(
         [bin_path, "validation", "--loc", str(store), "--mode", "reject", "--timeout", "60", "--shapes", str(shapes_file)],
         logs / "inc-guard-sparkles.log",
-        timeout_s=args.timeout_s, memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd,
+        timeout_s=args.timeout_s, memory_cap_gb=args.memory_cap_gb,
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped,
     )
     metrics["guard_enable"] = {"status": guard_res.status, "elapsed_s": guard_res.elapsed_s, "note": guard_res.note}
 
@@ -192,37 +233,49 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
         vr = sc.run_managed_command(
             [bin_path, "views", "put", "--loc", str(store), vname, vq],
             logs / "inc-views-put.log",
-            timeout_s=args.timeout_s, memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd,
+            timeout_s=args.timeout_s, memory_cap_gb=args.memory_cap_gb,
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped,
         )
         if vr.status == sc.STATUS_OK:
             reg_ok += 1
     metrics["views_registered"] = {"requested": len(views), "succeeded": reg_ok, "elapsed_s": round(time.monotonic() - t_reg0, 3)}
 
+    # --views-memory-mb and --rdfs belong AFTER `serve`.
     views_mem_mb = max(512, (args.memory_cap_gb - 6) * 256)
     serve_cmd = [
-        bin_path, "--result-cache-mb", "0", "--views-memory-mb", str(views_mem_mb),
-        "serve", "--loc", f"bench={store}", "--host", "127.0.0.1", "--port", str(port),
+        bin_path, "--result-cache-mb", "0",
+        "serve", "--loc", f"bench={store}",
+        "--rdfs", f"bench={rdfs_file}",
+        "--views-memory-mb", str(views_mem_mb),
+        "--host", "127.0.0.1", "--port", str(port),
     ]
-    upd_url = f"http://127.0.0.1:{port}/bench/update"
-    sparql_url = f"http://127.0.0.1:{port}/bench/sparql"
-    ready_url = f"http://127.0.0.1:{port}/$/ready"
+    base_url = f"http://127.0.0.1:{port}"
+    upd_url = f"{base_url}/bench/update"
+    sparql_url = f"{base_url}/bench/sparql"
+    ready_url = f"{base_url}/$/ready"
     srv = sc.start_managed_server(
         "inc-sparkles", serve_cmd, port, sparql_url, ready_url,
-        logs / "inc-serve-sparkles.log", memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, disk_paths=[store],
+        logs / "inc-serve-sparkles.log",
+        memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
     )
     try:
         ok, st = srv.wait_ready(timeout_s=min(300.0, float(args.timeout_s)))
         if not ok:
-            metrics["serve_resources"] = srv.stop()
             return {"name": "sparkles", "status": st, "note": f"server not ready ({st})", "metrics": metrics, "answer_digests": {}}
 
-        # Drive paced write burst at target TPS (4 triples per item)
+        init_ok, init_bytes, init_bad = _wait_views_current(base_url, reg_ok, min(120.0, float(args.timeout_s)))
+        metrics["initial_views_sync"] = {"all_current": init_ok, "state_bytes": init_bytes, "bad_views": init_bad}
+
+        # Drive paced write burst at target TPS (4 triples per item) and measure true commit-to-view latency.
         items_per_batch = max(1, cfg["batch_triples"] // 4)
         batches_per_s = max(1.0, cfg["write_tps"] / (items_per_batch * 4))
         interval_s = 1.0 / batches_per_s
-        commit_ms: list[float] = []
+        ack_ms: list[float] = []
+        c2v_ms: list[float] = []
         errors = 0
+        catchup_timeouts = 0
         triples_sent = 0
+        last_state_bytes = init_bytes
         t_end = time.monotonic() + cfg["burst_s"]
         seq = 0
         while time.monotonic() < t_end:
@@ -230,10 +283,17 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
             upd = _make_insert_batch(seq * items_per_batch, items_per_batch, args.seed)
             seq += 1
             try:
+                t_send = time.perf_counter()
                 code, _, ms, _ = sc.sparql_request(upd_url, upd, is_update=True, timeout_s=args.timeout_s)
                 if 200 <= code < 300:
-                    commit_ms.append(ms)
+                    ack_ms.append(ms)
                     triples_sent += items_per_batch * 4
+                    synced, sb, bad = _wait_views_current(base_url, reg_ok, min(30.0, float(args.timeout_s)))
+                    last_state_bytes = sb
+                    if synced:
+                        c2v_ms.append((time.perf_counter() - t_send) * 1000.0)
+                    else:
+                        catchup_timeouts += 1
                 else:
                     errors += 1
             except Exception:  # noqa: BLE001
@@ -247,23 +307,42 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
             "PREFIX view: <urn:x-sparkles:view#>\n"
             'SELECT * WHERE { SERVICE view:read { [] view:name "v_groupby_002" ; view:bind ?bucket, ?cnt, ?tot } }\n'
         )
-        _, _, inc_read_ms, _ = sc.sparql_request(sparql_url, view_read_q, timeout_s=args.timeout_s)
-        _, _, recompute_ms, _ = sc.sparql_request(sparql_url, views[2][2], timeout_s=args.timeout_s)
-        stats = _fetch_json(f"http://127.0.0.1:{port}/$/stats/bench")
+        c_vr, _, inc_read_ms, _ = sc.sparql_request(sparql_url, view_read_q, timeout_s=args.timeout_s)
+        c_fr, _, recompute_ms, _ = sc.sparql_request(sparql_url, views[2][2], timeout_s=args.timeout_s)
+        stats = _fetch_json(f"{base_url}/$/stats/bench")
         metrics["burst"] = {
             "triples_committed": triples_sent,
             "batches": seq,
             "errors": errors,
-            "commit_to_view_latency": sc.latency_summary(commit_ms),
+            "catchup_timeouts": catchup_timeouts,
+            "update_ack_latency": sc.latency_summary(ack_ms),
+            "commit_to_view_latency": sc.latency_summary(c2v_ms),
+            "view_state_bytes": last_state_bytes,
+            "view_read_status": c_vr,
             "view_read_ms": round(inc_read_ms, 3),
+            "full_recompute_status": c_fr,
             "full_recompute_ms": round(recompute_ms, 3),
             "server_stats": stats,
         }
-        metrics["serve_resources"] = srv.stop()
     finally:
+        metrics["serve_resources"] = srv.stop()
         if not args.keep_data:
             shutil.rmtree(store, ignore_errors=True)
-    return {"name": "sparkles", "status": sc.STATUS_OK, "note": "", "metrics": metrics, "answer_digests": {}}
+    all_ok = (
+        guard_res.status == sc.STATUS_OK
+        and reg_ok == len(views)
+        and errors == 0
+        and catchup_timeouts == 0
+        and c_vr == 200
+        and c_fr == 200
+    )
+    return {
+        "name": "sparkles",
+        "status": sc.STATUS_OK if all_ok else "partial",
+        "note": "" if all_ok else f"reg_ok={reg_ok}/{len(views)} errors={errors} catchup_timeouts={catchup_timeouts}",
+        "metrics": metrics,
+        "answer_digests": {},
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -297,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
         for comp in comps:
             if comp == "sparkles":
                 avail = sc.find_tool(args.binary) is not None
-                cmds = ["sparkles load --create -", "sparkles validation --mode reject", f"register {len(views)} views + {cfg['write_tps']} triples/s burst"]
+                cmds = ["sparkles load --create --format nt -", "sparkles validation --mode reject", f"register {len(views)} views + {cfg['write_tps']} triples/s burst (serve --rdfs --views-memory-mb)"]
             elif comp == "feldera":
                 avail = sc.find_tool(os.environ.get("FELDERA_BIN", ""), "fda", "pipeline-manager") is not None
                 cmds = ["feldera SQL materialized view pipeline comparison"]
@@ -308,14 +387,15 @@ def main(argv: list[str] | None = None) -> int:
                 avail = sc.find_tool(os.environ.get("FUSEKI", ""), "fuseki-server") is not None
                 cmds = ["fuseki full-recompute baseline (no native incremental views)"]
             results[comp] = sc.dry_run_entry(comp, avail, cmds)
-        rec, man = sc.write_run_record(
+        rec, man, status = sc.write_run_record(
             out_dir, suite="incremental", scale=args.scale, args=args,
             scale_config=cfg, comparators=results,
             extra={"view_families": fam_counts, "sample_lines": len(s1)},
         )
         sc.log(f"[dry-run] incremental ({args.scale}) wrote {rec} and {man}")
-        return 0
+        return sc.exit_code_for_status(status)
 
+    sc.enforce_memory_cap_policy(args)
     results = {}
     for i, comp in enumerate(comps):
         if comp == "sparkles":
@@ -325,12 +405,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             results[comp] = sc.unavailable_entry(comp, f"{comp} lacks native incremental SPARQL views; run full-recompute baseline via scale_core.py")
 
-    rec, man = sc.write_run_record(
+    rec, man, status = sc.write_run_record(
         out_dir, suite="incremental", scale=args.scale, args=args,
         scale_config=cfg, comparators=results,
     )
-    sc.log(f"incremental ({args.scale}) complete -> {rec} ({man})")
-    return 0
+    sc.log(f"incremental ({args.scale}) status={status} -> {rec} ({man})")
+    return sc.exit_code_for_status(status)
 
 
 if __name__ == "__main__":

@@ -60,24 +60,27 @@ directly into loaders without writing multi-hundred-gigabyte intermediate files 
 explicit file option is passed.
 
 Each suite accepts `--scale smoke|100m|1b|10b`, `--memory-cap-gb 28`, `--out <dir>`,
-`--binary <path>`, `--comparators <list>`, `--durability <mode>`, `--no-systemd`, `--keep-data`,
-and `--dry-run`. Every run writes immutable `manifest.txt`, `record.json` (schema
+`--binary <path>`, `--comparators <list>`, `--no-systemd`, `--allow-uncapped`, `--keep-data`,
+and `--dry-run`. Sparkles runs with its built-in durable group-commit WAL, which is recorded
+in `record.json`. When `--memory-cap-gb` is greater than zero and `systemd-run --user --scope`
+is unavailable, the harnesses refuse to run unless `--allow-uncapped` or `--no-systemd` is
+passed. Every run writes immutable `manifest.txt`, `record.json` (schema
 `sparkles-bench-scale-v1`), and raw logs under `logs/`. Existing directories containing
 `record.json` are not overwritten unless `--allow-overwrite` is passed. Unavailable
-comparators are recorded with status `unavailable`, and memory exhaustion or timeouts are
-recorded cleanly as `oom` or `timeout`.
+comparators are recorded with status `unavailable`, and memory exhaustion, timeouts, partial
+failures, or verification mismatches exit non-zero and are recorded in `record.json`.
 
-| Suite | Script | Target Scale | Comparators |
+| Suite | Script | Target Scale | Comparators (Implemented vs External Hook) |
 |---|---|---|---|
 | Shared utilities | `scripts/bench-scale/scale_common.py` | Host/NVMe probe, `systemd-run` caps, `VmHWM`/disk sampler, RNG, HTTP SPARQL, record writer | Not applicable |
-| Core SPARQL | `scripts/bench-scale/scale_core.py` | 100M to 10B+ LUBM/WatDiv-shaped triples, load, cold-open, warm/cold queries | `sparkles`, `qlever`, `jena`, `oxigraph`, `fluree` |
-| Full-Text and Entity | `scripts/bench-scale/scale_text.py` | 100M to 1B+ multilingual literals, `text:query` BM25, `text:entity` prefix/fuzzy | `sparkles`, `qlever`, `jena` |
-| Vector and GraphRAG | `scripts/bench-scale/scale_graphrag.py` | 10M to 100M 768-dim vectors + KG, HNSW recall@10, QPS, hybrid GraphRAG | `sparkles`, `qdrant`, `faiss`, `qlever` |
-| GeoSPARQL | `scripts/bench-scale/scale_geo.py` | 100M to 1B+ WKT points and multi-ring polygons, PIP, `sfTouches`, `sfIntersects`, kNN | `sparkles`, `postgis`, `qlever` |
-| Graph Algorithms | `scripts/bench-scale/scale_graph.py` | 100M to 1B+ RMAT edges, PageRank, WCC, SCC, SSSP, BFS, CDLP, LCC, Triangles, FastRP, k-shortest | `sparkles`, `gapbs`, `neo4j-gds`, `kuzu` |
-| Reasoning | `scripts/bench-scale/scale_reasoning.py` | 100M to 1B+ LUBM/OWL2Bench ABox, demand queries, DL `< 5s` tail probe, incremental edits | `sparkles`, `nemo`, `elk`, `konclude`, `hermit` |
-| Incremental Views | `scripts/bench-scale/scale_incremental.py` | 100 active views across five families plus SHACL guards under 1K to 10K triples/s bursts | `sparkles`, `feldera`, `oxigraph`, `jena` |
-| High Concurrency | `scripts/bench-scale/scale_concurrency.py` | 100 to 1,000 clients mixing reads, durable writes, and adversarial queries (`0` OOMs, `503` counts) | `sparkles`, `qlever`, `jena`, `oxigraph`, `fluree` |
+| Core SPARQL | `scripts/bench-scale/scale_core.py` | 100M to 10B+ LUBM/WatDiv-shaped triples, load, cold-open, warm/cold queries | Implemented: `sparkles`, `oxigraph`, `qlever`, `jena`, `fluree` (file-based peers require `--data-file` or `--materialize-data`) |
+| Full-Text and Entity | `scripts/bench-scale/scale_text.py` | 100M to 1B+ multilingual literals, `text:query` BM25, `text:entity` prefix/fuzzy | Implemented: `sparkles`, `qlever`, `jena` (peers require `--input`) |
+| Vector and GraphRAG | `scripts/bench-scale/scale_graphrag.py` | 10M to 100M 768-dim vectors + KG, HNSW recall@10, QPS, hybrid GraphRAG | Implemented: `sparkles`, `qdrant` (requires `--qdrant-url`). Hook-only: `faiss`, `qlever` |
+| GeoSPARQL | `scripts/bench-scale/scale_geo.py` | 100M to 1B+ WKT points and multi-ring polygons, PIP, `sfTouches`, `sfIntersects`, kNN | Implemented: `sparkles`, `qlever` (requires `--input`), `postgis` (requires `--postgis-dsn` and preloaded tables) |
+| Graph Algorithms | `scripts/bench-scale/scale_graph.py` | 100M to 1B+ RMAT edges, `pageRank`, `wcc`, `scc`, `sssp`, `bfs`, `labelPropagation`, `clustering`, `triangleCount`, `fastRP`, k-shortest | Implemented: `sparkles`, `gapbs` (PageRank only, requires `--edges`). Hook-only: `neo4j-gds`, `kuzu` |
+| Reasoning | `scripts/bench-scale/scale_reasoning.py` | 100M to 1B+ LUBM-shaped ABox, `--storage layer` refresh, `?reasoning=demand`, optional DL tail probe | Implemented: `sparkles`, `nemo` (`--dl-ontology`), `konclude` (`--dl-ontology`). Hook-only: `elk`, `hermit` |
+| Incremental Views | `scripts/bench-scale/scale_incremental.py` | 100 active views across five families with `--rdfs` and SHACL guards under write bursts | Implemented: `sparkles`. Hook-only: `feldera`, `oxigraph`, `jena` |
+| High Concurrency | `scripts/bench-scale/scale_concurrency.py` | 100 to 1,000 clients mixing reads, durable writes, and adversarial queries (`0` OOMs, `503` counts) | Implemented: `sparkles`. Hook-only: `qlever`, `jena`, `oxigraph`, `fluree` |
 
 ### Running on `stanley` (32 GiB RAM / 2 TB NVMe)
 

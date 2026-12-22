@@ -191,18 +191,21 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     store = out_dir / "stores" / "sparkles"
     store.mkdir(parents=True, exist_ok=True)
     logs = out_dir / "logs"
-    use_systemd = not args.no_systemd
+    use_systemd = sc.enforce_memory_cap_policy(args)
+    allow_uncapped = args.allow_uncapped
     metrics: dict[str, Any] = {"tiers": []}
 
     load_res = sc.run_managed_command(
-        [bin_path, "load", "--create", "--loc", str(store), "-"],
+        [bin_path, "load", "--create", "--format", "nt", "--loc", str(store), "-"],
         logs / "cc-load-sparkles.log",
         timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-        use_systemd=use_systemd, disk_paths=[store],
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
         feeder=lambda p: feed_seed(p, cfg["entities"], args.seed),
     )
     metrics["load"] = {"status": load_res.status, "elapsed_s": load_res.elapsed_s, "resources": load_res.resources}
     if load_res.status != sc.STATUS_OK:
+        if not args.keep_data:
+            shutil.rmtree(store, ignore_errors=True)
         return {"name": "sparkles", "status": load_res.status, "note": load_res.note, "metrics": metrics, "answer_digests": {}}
 
     serve_cmd = [
@@ -215,12 +218,12 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     r_url = f"http://127.0.0.1:{port}/$/ready"
     srv = sc.start_managed_server(
         "cc-sparkles", serve_cmd, port, q_url, r_url,
-        logs / "cc-serve-sparkles.log", memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, disk_paths=[store],
+        logs / "cc-serve-sparkles.log",
+        memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
     )
     try:
         ok, st = srv.wait_ready(timeout_s=min(300.0, float(args.timeout_s)))
         if not ok:
-            metrics["serve_resources"] = srv.stop()
             return {"name": "sparkles", "status": st, "note": f"server not ready ({st})", "metrics": metrics, "answer_digests": {}}
         for n_clients in cfg["tiers"]:
             tier = _run_tier(
@@ -229,22 +232,21 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
             )
             metrics["tiers"].append(tier)
             if srv.proc is not None and srv.proc.poll() is not None:
-                metrics["serve_resources"] = srv.stop()
                 return {
                     "name": "sparkles",
                     "status": sc.STATUS_OOM if srv.sampler.oom_kills_seen > 0 or srv.proc.returncode in (137, -9) else sc.STATUS_ERROR,
                     "note": f"server exited during {n_clients}-client tier (rc={srv.proc.returncode})",
                     "metrics": metrics, "answer_digests": {},
                 }
-        metrics["serve_resources"] = srv.stop()
-        oom_kills = metrics["serve_resources"].get("oom_kills_seen", 0)
-        metrics["zero_oom_kills"] = oom_kills == 0
     finally:
+        metrics["serve_resources"] = srv.stop()
         if not args.keep_data:
             shutil.rmtree(store, ignore_errors=True)
+    oom_kills = metrics["serve_resources"].get("oom_kills_seen", 0)
+    metrics["zero_oom_kills"] = oom_kills == 0
     return {
         "name": "sparkles",
-        "status": sc.STATUS_OK if metrics.get("zero_oom_kills", True) else sc.STATUS_OOM,
+        "status": sc.STATUS_OK if metrics["zero_oom_kills"] else sc.STATUS_OOM,
         "note": "",
         "metrics": metrics,
         "answer_digests": {},
@@ -299,14 +301,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"{comp}: verify 0 OOM kills and record 503 Retry-After admission/spill counts",
             ]
             results[comp] = sc.dry_run_entry(comp, avail, cmds)
-        rec, man = sc.write_run_record(
+        rec, man, status = sc.write_run_record(
             out_dir, suite="concurrency", scale=args.scale, args=args,
             scale_config=cfg, comparators=results,
             extra={"sample_lines": len(s1)},
         )
         sc.log(f"[dry-run] concurrency ({args.scale}) wrote {rec} and {man}")
-        return 0
+        return sc.exit_code_for_status(status)
 
+    sc.enforce_memory_cap_policy(args)
     results = {}
     for i, comp in enumerate(comps):
         if comp == "sparkles":
@@ -316,12 +319,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             results[comp] = sc.unavailable_entry(comp, f"{comp} peer concurrency hook expects pre-loaded store via scale_core.py --keep-data")
 
-    rec, man = sc.write_run_record(
+    rec, man, status = sc.write_run_record(
         out_dir, suite="concurrency", scale=args.scale, args=args,
         scale_config=cfg, comparators=results,
     )
-    sc.log(f"concurrency ({args.scale}) complete -> {rec} ({man})")
-    return 0
+    sc.log(f"concurrency ({args.scale}) status={status} -> {rec} ({man})")
+    return sc.exit_code_for_status(status)
 
 
 if __name__ == "__main__":
