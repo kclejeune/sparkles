@@ -51,3 +51,57 @@ BSBM tools v0.2 are licensed under GPL-3.0. In `scale_classic.py` and the Tier-1
 schedule, `bsbm-explore` and `bsbm-bi` are skipped with a notice unless
 `SPARKLES_ALLOW_GPL_BENCHMARK=1` is set in the environment. Set `SPARKLES_ALLOW_GPL_BENCHMARK=1`
 to include BSBM alongside WatDiv and SP2Bench.
+
+## 1B-10B+ Stress-Test Suite
+
+The `scale_*.py` harnesses and `run-all-scale.sh` test Sparkles and peer engines under strict
+memory caps using only the Python 3.10+ standard library. Generators stream deterministic data
+directly into loaders without writing multi-hundred-gigabyte intermediate files unless an
+explicit file option is passed.
+
+Each suite accepts `--scale smoke|100m|1b|10b`, `--memory-cap-gb 28`, `--out <dir>`,
+`--binary <path>`, `--comparators <list>`, `--durability <mode>`, `--no-systemd`, `--keep-data`,
+and `--dry-run`. Every run writes immutable `manifest.txt`, `record.json` (schema
+`sparkles-bench-scale-v1`), and raw logs under `logs/`. Existing directories containing
+`record.json` are not overwritten unless `--allow-overwrite` is passed. Unavailable
+comparators are recorded with status `unavailable`, and memory exhaustion or timeouts are
+recorded cleanly as `oom` or `timeout`.
+
+| Suite | Script | Target Scale | Comparators |
+|---|---|---|---|
+| Shared utilities | `scripts/bench-scale/scale_common.py` | Host/NVMe probe, `systemd-run` caps, `VmHWM`/disk sampler, RNG, HTTP SPARQL, record writer | Not applicable |
+| Core SPARQL | `scripts/bench-scale/scale_core.py` | 100M to 10B+ LUBM/WatDiv-shaped triples, load, cold-open, warm/cold queries | `sparkles`, `qlever`, `jena`, `oxigraph`, `fluree` |
+| Full-Text and Entity | `scripts/bench-scale/scale_text.py` | 100M to 1B+ multilingual literals, `text:query` BM25, `text:entity` prefix/fuzzy | `sparkles`, `qlever`, `jena` |
+| Vector and GraphRAG | `scripts/bench-scale/scale_graphrag.py` | 10M to 100M 768-dim vectors + KG, HNSW recall@10, QPS, hybrid GraphRAG | `sparkles`, `qdrant`, `faiss`, `qlever` |
+| GeoSPARQL | `scripts/bench-scale/scale_geo.py` | 100M to 1B+ WKT points and multi-ring polygons, PIP, `sfTouches`, `sfIntersects`, kNN | `sparkles`, `postgis`, `qlever` |
+| Graph Algorithms | `scripts/bench-scale/scale_graph.py` | 100M to 1B+ RMAT edges, PageRank, WCC, SCC, SSSP, BFS, CDLP, LCC, Triangles, FastRP, k-shortest | `sparkles`, `gapbs`, `neo4j-gds`, `kuzu` |
+| Reasoning | `scripts/bench-scale/scale_reasoning.py` | 100M to 1B+ LUBM/OWL2Bench ABox, demand queries, DL `< 5s` tail probe, incremental edits | `sparkles`, `nemo`, `elk`, `konclude`, `hermit` |
+| Incremental Views | `scripts/bench-scale/scale_incremental.py` | 100 active views across five families plus SHACL guards under 1K to 10K triples/s bursts | `sparkles`, `feldera`, `oxigraph`, `jena` |
+| High Concurrency | `scripts/bench-scale/scale_concurrency.py` | 100 to 1,000 clients mixing reads, durable writes, and adversarial queries (`0` OOMs, `503` counts) | `sparkles`, `qlever`, `jena`, `oxigraph`, `fluree` |
+
+### Running on `stanley` (32 GiB RAM / 2 TB NVMe)
+
+Run the suite inside a `28G` systemd user scope with swap disabled, leaving headroom for the
+OS and page cache:
+
+```sh
+scripts/bench-scale/run-all-scale.sh \
+  --scale 1b \
+  --memory-cap-gb 28 \
+  --binary target/release/sparkles \
+  --out .artifacts/bench-scale-10b/stanley-1b
+```
+
+Verify all harnesses locally with no Rust build or external tools:
+
+```sh
+scripts/bench-scale/run-all-scale.sh --scale smoke --dry-run --out .artifacts/bench-scale-10b/smoke-dry
+```
+
+### Comparator Setup
+
+Peer tools are discovered from `PATH` or environment overrides (`QINDEX`, `QSERVER`,
+`TDBLOADER`, `FUSEKI`, `OXIGRAPH`, `FLUREE`, `QDRANT_URL`, `POSTGIS_DSN`, `GAPBS_DIR`, `NMO`,
+`KONCLUDE`, `ELK_JAR`, `HERMIT_JAR`, `FELDERA_URL`). File-based loaders in `scale_core.py`,
+`scale_text.py`, and `scale_geo.py` accept `--data-file` or `--input` on NVMe when comparing
+against engines that cannot ingest an anonymous stdin stream.
