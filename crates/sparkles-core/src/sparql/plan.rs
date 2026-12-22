@@ -6199,6 +6199,18 @@ impl<'a> Planner<'a> {
                 self.planning_scratch(|layout| layout.slots::<Vec<Node>>(members.len()))?;
             let items: Vec<Vec<Node>> =
                 members.iter().map(|&i| leaves[i].take().unwrap()).collect();
+            #[cfg(feature = "geo")]
+            let mut items = items;
+            #[cfg(feature = "geo")]
+            if (preparation.is_none()
+                || (self.ctx.mem_limit == u64::MAX && self.ctx.grant().is_none()))
+                && items.len() == 2
+                && filters.len() == 1
+                && let Some(joined) = super::geojoin::joined_filter(&mut items, filters, self.ctx)?
+            {
+                parts.push(self.place_filters(joined, settled)?);
+                continue;
+            }
             let plan = if items.len() == 1 {
                 // filters can change which access path is cheapest (range pushdown)
                 let opts = items.into_iter().next().unwrap();

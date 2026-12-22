@@ -25,7 +25,7 @@ use super::tree::{PackedTree, SubtreeEvent};
 use crate::error::{Budget, BudgetKind, Error, Result};
 use crate::id::Id;
 use crate::sparql::ctx::{Charge, Ctx};
-use crate::sparql::geojoin::{JoinSide, JoinTest, SpatialJoinSpec};
+use crate::sparql::geojoin::{JoinSide, JoinTest, OutputMap, SpatialJoinSpec};
 use crate::sparql::geopf::ScanShape;
 use crate::sparql::plan::{PathEnd, ScanSpec};
 use crate::sparql::table::{Table, VarId};
@@ -2478,13 +2478,7 @@ fn try_dual_tree_index_index_inner(
     ctx.check_output(matched.len(), vars.len())?;
     let _table_charge =
         ctx.charge((matched.len().saturating_mul(vars.len()) * size_of::<Id>()) as u64)?;
-    let cols: Vec<(bool, Option<u8>)> = vars
-        .iter()
-        .map(|v| match l.vars.iter().position(|x| x == v) {
-            Some(c) => (true, Some(l.cols[c])),
-            None => (false, r.vars.iter().position(|x| x == v).map(|c| r.cols[c])),
-        })
-        .collect();
+    let map = OutputMap::new(vars, &l.vars, &r.vars);
     let mut t = Table::new(vars.to_vec());
     for col in &mut t.cols {
         col.reserve(matched.len());
@@ -2500,14 +2494,7 @@ fn try_dual_tree_index_index_inner(
         }
         let ra = &base.rows[ia as usize];
         let rb = &base.rows[ib as usize];
-        for (x, &(is_left, c)) in t.cols.iter_mut().zip(&cols) {
-            x.push(match (is_left, c) {
-                (true, Some(c)) => val_of(ra, c),
-                (false, Some(c)) => val_of(rb, c),
-                _ => Id::UNDEF,
-            });
-        }
-        t.len += 1;
+        map.append(|i| val_of(ra, l.cols[i]), |j| val_of(rb, r.cols[j]), &mut t);
     }
     let npairs = matched.len();
     drop(matched);
@@ -2557,18 +2544,33 @@ fn assemble(
     found: &[Pair],
     vars: &[VarId],
 ) -> Result<Table> {
-    let total: usize = found
-        .iter()
-        .map(|&(a, b)| l.rows[a as usize].len() * r.rows[b as usize].len())
-        .sum();
+    // Both inputs are scans when they share keys, so every key is bound.
+    // Count compatible rows before reserving memory, including duplicates.
+    let map = OutputMap::new(vars, &l.table.vars, &r.table.vars);
+    let left_id = |row: u32, i: usize| l.table.cols[i][row as usize];
+    let right_id = |row: u32, i: usize| r.table.cols[i][row as usize];
+    let mut total = 0usize;
+    let mut ticks = 0usize;
+    for &(a, b) in found {
+        let left = &l.rows[a as usize];
+        let right = &r.rows[b as usize];
+        if !map.shared() {
+            total = total.saturating_add(left.len().saturating_mul(right.len()));
+        } else {
+            for &lr in left {
+                for &rr in right {
+                    ticks += 1;
+                    if ticks.is_multiple_of(CHECK_CANDIDATES as usize) {
+                        ctx.check()?;
+                    }
+                    total = total.saturating_add(usize::from(
+                        map.matches(|i| left_id(lr, i), |j| right_id(rr, j)),
+                    ));
+                }
+            }
+        }
+    }
     ctx.check_output(total, vars.len())?;
-    let cols: Vec<(bool, Option<usize>)> = vars
-        .iter()
-        .map(|v| match l.table.col_of(*v) {
-            Some(c) => (true, Some(c)),
-            None => (false, r.table.col_of(*v)),
-        })
-        .collect();
     let mut t = Table::new(vars.to_vec());
     for col in &mut t.cols {
         col.reserve(total);
@@ -2579,14 +2581,13 @@ fn assemble(
         }
         for &lr in &l.rows[a as usize] {
             for &rr in &r.rows[b as usize] {
-                for (x, &(left, c)) in t.cols.iter_mut().zip(&cols) {
-                    x.push(match (left, c) {
-                        (true, Some(c)) => l.table.cols[c][lr as usize],
-                        (false, Some(c)) => r.table.cols[c][rr as usize],
-                        _ => Id::UNDEF,
-                    });
+                if map.shared() {
+                    ticks += 1;
+                    if ticks.is_multiple_of(CHECK_CANDIDATES as usize) {
+                        ctx.check()?;
+                    }
                 }
-                t.len += 1;
+                map.append(|i| left_id(lr, i), |j| right_id(rr, j), &mut t);
             }
         }
     }

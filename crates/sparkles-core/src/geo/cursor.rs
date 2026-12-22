@@ -30,7 +30,7 @@ use crate::id::{Id, Tag};
 use crate::index::Perm;
 use crate::sparql::ctx::{Charge, Ctx, OwnedCharge};
 use crate::sparql::expr::{Row as ExprRow, ebv};
-use crate::sparql::geojoin::{JoinSide, JoinTest, SpatialJoinSpec};
+use crate::sparql::geojoin::{JoinSide, JoinTest, OutputMap, SpatialJoinSpec};
 use crate::sparql::geopf::{ScanShape, SpatialPfSpec, SpatialScanSpec, SpatialTest};
 use crate::sparql::georewrite::{RelateEnd, RewriteOp, SpatialRelateSpec};
 use crate::sparql::plan::{GraphFilter, PathEnd, ScanSpec};
@@ -3718,35 +3718,6 @@ impl JoinSideData {
     }
 }
 
-/// Column mapping from `(left_row, right_row)` into the join's output `vars`.
-struct OutputMap {
-    /// For each output column: `(from_left, col_index)`.
-    cols: Vec<(bool, Option<usize>)>,
-}
-
-impl OutputMap {
-    fn new(vars: &[VarId], left_vars: &[VarId], right_vars: &[VarId]) -> Self {
-        let cols = vars
-            .iter()
-            .map(|v| match left_vars.iter().position(|x| x == v) {
-                Some(c) => (true, Some(c)),
-                None => (false, right_vars.iter().position(|x| x == v)),
-            })
-            .collect();
-        Self { cols }
-    }
-
-    fn write_row(&self, lrow: &[Id], rrow: &[Id], dst: &mut [Id]) {
-        for (x, &(is_left, col)) in dst.iter_mut().zip(&self.cols) {
-            *x = match (is_left, col) {
-                (true, Some(c)) => lrow[c],
-                (false, Some(c)) => rrow[c],
-                _ => Id::UNDEF,
-            };
-        }
-    }
-}
-
 /// Streaming probe cursor for one outer geometry against an indexed `OwnedIndexSide`.
 struct ActiveProbe {
     item_idx: usize,
@@ -4597,12 +4568,15 @@ impl SpatialJoinEngine {
                     for (col, dst) in build_row.iter_mut().enumerate() {
                         *dst = side.table.cols[col][br as usize];
                     }
-                    if probe.probe_is_left {
+                    let compatible = if probe.probe_is_left {
                         sink.map
-                            .write_row(&probe.probe_row, &build_row, &mut out_row);
+                            .write_row(&probe.probe_row, &build_row, &mut out_row)
                     } else {
                         sink.map
-                            .write_row(&build_row, &probe.probe_row, &mut out_row);
+                            .write_row(&build_row, &probe.probe_row, &mut out_row)
+                    };
+                    if !compatible {
+                        continue;
                     }
                     let active_bytes = probe.retained_bytes();
                     sink.push_pending_row(out_row.clone(), active_bytes)?;
@@ -4774,10 +4748,13 @@ impl SpatialJoinEngine {
                         for (col, dst) in build_row.iter_mut().enumerate() {
                             *dst = build.table.cols[col][br];
                         }
-                        if state.probe_is_left {
-                            sink.map.write_row(&probe_row, &build_row, &mut out_row);
+                        let compatible = if state.probe_is_left {
+                            sink.map.write_row(&probe_row, &build_row, &mut out_row)
                         } else {
-                            sink.map.write_row(&build_row, &probe_row, &mut out_row);
+                            sink.map.write_row(&build_row, &probe_row, &mut out_row)
+                        };
+                        if !compatible {
+                            continue;
                         }
                         let active_bytes = state.retained_bytes();
                         sink.push_pending_row(out_row.clone(), active_bytes)?;

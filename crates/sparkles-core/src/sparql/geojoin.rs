@@ -164,20 +164,104 @@ pub struct SpatialKnnJoinSpec {
     pub key: u64,
 }
 
-/// Join components of one group that a spatial conjunct of `filters` connects (the
-/// conjunct moves into the join).
+// Both execution modes consume the same SpatialJoinSpec.
+#[cfg(feature = "geo")]
+pub(super) use on::{joined_filter, spatial_joins};
+
+#[cfg(not(feature = "geo"))]
 pub(super) fn spatial_joins(
-    parts: &mut Vec<Node>,
-    filters: &mut Vec<Expr>,
-    ctx: &Ctx,
+    _: &mut Vec<Node>,
+    _: &mut Vec<Expr>,
+    _: &Ctx,
 ) -> crate::error::Result<()> {
-    #[cfg(not(feature = "geo"))]
-    {
-        let _ = (parts, filters, ctx);
-        Ok(())
+    Ok(())
+}
+
+#[cfg(feature = "geo")]
+fn shared_columns<'a>(
+    left: &'a [VarId],
+    right: &'a [VarId],
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    left.iter()
+        .enumerate()
+        .filter_map(move |(i, v)| right.iter().position(|x| x == v).map(|j| (i, j)))
+}
+
+/// One column map for eager and streaming joins. The first entries project
+/// output columns and the suffix holds equality keys, including keys that
+/// the caller does not project. Only ordinary scans can share variables,
+/// so a shared key is always bound. Index sides have disjoint schemas.
+#[cfg(feature = "geo")]
+pub(crate) struct OutputMap {
+    columns: Vec<(usize, usize)>,
+    width: usize,
+}
+
+#[cfg(feature = "geo")]
+impl OutputMap {
+    const ABSENT: usize = usize::MAX;
+
+    pub(crate) fn new(vars: &[VarId], left: &[VarId], right: &[VarId]) -> Self {
+        let width = vars.len();
+        let mut columns = Vec::with_capacity(width + shared_columns(left, right).count());
+        for v in vars {
+            let index = |side: &[VarId]| side.iter().position(|x| x == v).unwrap_or(Self::ABSENT);
+            columns.push((index(left), index(right)));
+        }
+        columns.extend(shared_columns(left, right));
+        Self { columns, width }
     }
-    #[cfg(feature = "geo")]
-    on::spatial_joins(parts, filters, ctx)
+
+    pub(crate) fn shared(&self) -> bool {
+        self.columns.len() != self.width
+    }
+
+    pub(crate) fn matches(&self, left: impl Fn(usize) -> Id, right: impl Fn(usize) -> Id) -> bool {
+        self.columns[self.width..]
+            .iter()
+            .all(|&(l, r)| left(l) == right(r))
+    }
+
+    // A rejected pair must never leave a partially appended row. Callers
+    // retain their own output admission, cancellation and resumption state.
+    fn emit(
+        &self,
+        left: impl Fn(usize) -> Id,
+        right: impl Fn(usize) -> Id,
+        mut put: impl FnMut(usize, Id),
+    ) -> bool {
+        if !self.matches(&left, &right) {
+            return false;
+        }
+        for (i, &(l, r)) in self.columns[..self.width].iter().enumerate() {
+            put(
+                i,
+                if l != Self::ABSENT {
+                    left(l)
+                } else if r != Self::ABSENT {
+                    right(r)
+                } else {
+                    Id::UNDEF
+                },
+            );
+        }
+        true
+    }
+
+    pub(crate) fn write_row(&self, left: &[Id], right: &[Id], row: &mut [Id]) -> bool {
+        self.emit(|i| left[i], |j| right[j], |i, v| row[i] = v)
+    }
+
+    pub(crate) fn append(
+        &self,
+        left: impl Fn(usize) -> Id,
+        right: impl Fn(usize) -> Id,
+        out: &mut super::table::Table,
+    ) {
+        if self.emit(left, right, |i, v| out.cols[i].push(v)) {
+            out.len += 1;
+        }
+    }
 }
 
 /// An `ORDER BY … LIMIT k` node as a k-nearest-neighbour search when its shape allows,
@@ -394,7 +478,55 @@ mod on {
         }))
     }
 
-    pub(super) fn spatial_joins(
+    // A shared scan key can be much less selective than the spatial
+    // predicate. Consider just a two-scan component before choosing a
+    // join order. Both plans retain all shared columns. The pair emitters
+    // check those equalities before producing a row.
+    pub(in crate::sparql) fn joined_filter(
+        items: &mut [Vec<Node>],
+        filters: &mut Vec<Expr>,
+        ctx: &Ctx,
+    ) -> Result<Option<Node>> {
+        if !ctx.opt.spatial_join || ctx.snap.derived_layer().is_some() || ctx.calls_extensions {
+            return Ok(None);
+        }
+        let Some((a, b, Ok(shape))) = conjunct(&filters[0], ctx)? else {
+            return Ok(None);
+        };
+        let l = &items[0][0];
+        let r = &items[1][0];
+        let reversed = r.vars.contains(&a);
+        let (x, y) = if reversed { (r, l) } else { (l, r) };
+        if !matches!(x.kind, Kind::Scan(_))
+            || !matches!(y.kind, Kind::Scan(_))
+            || !x.vars.contains(&a)
+            || x.vars.contains(&b)
+            || !y.vars.contains(&b)
+            || y.vars.contains(&a)
+        {
+            return Ok(None);
+        }
+        let keys: Vec<_> = shared_columns(&x.vars, &y.vars)
+            .map(|(i, _)| x.vars[i])
+            .collect();
+        let est = plan::join_est(x, y, &keys);
+        if keys.is_empty() || est <= 8.0 * (x.est + y.est) {
+            return Ok(None);
+        }
+        if let Some(share) = layer_share(ctx, &shape.test, (x, a), (y, b))?
+            && share * x.est * y.est >= est
+        {
+            return Ok(None);
+        }
+        shape.test.check_config(ctx)?;
+        let x = items[usize::from(reversed)].swap_remove(0);
+        let y = items[usize::from(!reversed)].swap_remove(0);
+        let mut joined = join_node(x, y, (a, b), shape, filters.pop().unwrap(), ctx)?;
+        joined.est = joined.est.min(est);
+        Ok(Some(joined))
+    }
+
+    pub(in crate::sparql) fn spatial_joins(
         parts: &mut Vec<Node>,
         filters: &mut Vec<Expr>,
         ctx: &Ctx,
@@ -695,8 +827,16 @@ mod on {
         let mut cost = (n + m) * (n.min(m) + 2.0).log2() + cands;
         let mut children = Vec::new();
         let mut index_pred = None;
+        // Index/index emission assumes disjoint schemas. Shared-key joins
+        // use the plan/plan path even when both scans have an index.
+        let shared = shared_columns(&l.vars, &r.vars).next().is_some();
         let mut side = |p: Node, v: VarId| -> Result<JoinSide> {
-            Ok(match index_side(&p, v, &shape.test, ctx)? {
+            let indexed = if shared {
+                None
+            } else {
+                index_side(&p, v, &shape.test, ctx)?
+            };
+            Ok(match indexed {
                 Some(s) => {
                     if let JoinSide::Index { pred, .. } = &s {
                         index_pred.get_or_insert(*pred);
@@ -2433,6 +2573,67 @@ mod tests {
              BIND(geof:distance(?w, \"POINT({point})\"^^geo:wktLiteral, {unit}) AS ?d) \
              FILTER(BOUND(?d)) }} ORDER BY ?d LIMIT {k}"
         )
+    }
+
+    #[test]
+    fn eager_and_cursor_emission_check_unprojected_keys_before_writing() {
+        use super::OutputMap;
+        use crate::id::Id;
+        use crate::sparql::table::Table;
+        let map = OutputMap::new(&[2, 1, 3], &[0, 1], &[2, 0]);
+        let left = [Id(100), Id(101)];
+        let mut row = [Id::UNDEF; 3];
+        let mut out = Table::new(vec![2, 1, 3]);
+        for key in [99, 100, 100] {
+            let right = [Id(102), Id(key)];
+            let previous = row;
+            let accepted = map.write_row(&left, &right, &mut row);
+            map.append(|i| left[i], |i| right[i], &mut out);
+            assert_eq!(accepted, key == 100);
+            if accepted {
+                assert_eq!(row, [Id(102), Id(101), Id::UNDEF]);
+                for (i, value) in row.iter().enumerate() {
+                    assert_eq!(out.get(out.len() - 1, i), *value);
+                }
+            } else {
+                assert_eq!(row, previous);
+                assert!(out.cols.iter().all(Vec::is_empty));
+            }
+        }
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn shared_scan_keys_are_checked_for_each_spatial_pair() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::from(
+            "@prefix ex: <http://example.org/> . @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        // The geometries coincide in both groups. An unchecked Cartesian
+        // expansion would duplicate every result with the other group.
+        for group in 0..2 {
+            for i in 0..48 {
+                ttl.push_str(&format!(r#"ex:g{group} ex:left "POINT({i} 0)"^^geo:wktLiteral ; ex:right "POINT({i} 0)"^^geo:wktLiteral .
+"#));
+            }
+        }
+        store
+            .load(&[Source::from_bytes(
+                ttl.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let q = "SELECT * { ?g ex:left ?a ; ex:right ?b . FILTER(geof:sfIntersects(?a, ?b)) }";
+        let got = run(&snap, q, true);
+        assert_eq!(rows(&got), rows(&run(&snap, q, false)));
+        assert_eq!(rows(&got).len(), 96);
+        assert!(
+            find(got.plan(), "SpatialJoin").is_some(),
+            "{:?}",
+            got.plan()
+        );
     }
 
     #[test]
