@@ -128,23 +128,43 @@ impl Dataset {
         let Some(_opening) = gate.try_lock() else {
             return false;
         };
-        let Some(mut branches) = self.state().branches.try_lock() else {
+        let views = {
+            let Some(branches) = self.state().branches.try_lock() else {
+                return false;
+            };
+            let Some(ds) = branches.get(name) else {
+                return false;
+            };
+            if ds.state().open_id != open_id
+                || ds.store().branch_id() != id
+                || self.store().branch_id_of(name).ok() != Some(id)
+            {
+                return false;
+            }
+            ds.state().views.clone()
+        };
+        // Wait for an in-flight views round (such as the initial round after
+        // opening the branch) before checking ownership, matching catalog
+        // unload_idle. Release the branch cache while waiting so unrelated
+        // branch lookups are not blocked.
+        let until = std::time::Instant::now() + crate::catalog::WORKER_WAIT;
+        let Some(_pause) = views.pause_worker(until) else {
+            return false;
+        };
+        let Some(mut branches) = self.state().branches.try_lock_until(until) else {
             return false;
         };
         let Some(ds) = branches.get_mut(name) else {
             return false;
         };
-        if ds.state().open_id != open_id
+        if !std::sync::Arc::ptr_eq(&ds.state().views, &views)
+            || ds.state().open_id != open_id
             || ds.store().branch_id() != id
             || ds.idle_pinned()
             || self.store().branch_id_of(name).ok() != Some(id)
         {
             return false;
         }
-        let views = ds.state().views.clone();
-        let Some(_pause) = views.pause_worker(std::time::Instant::now()) else {
-            return false;
-        };
         let Ok(frozen) = ds.inner.reference.link.freeze() else {
             return false;
         };

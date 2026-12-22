@@ -37,7 +37,7 @@ mod swap;
 /// any time, as the first round of a new dataset does. The catalog keeps the workers out
 /// of rounds from its check for other handles until the close is over, so that only
 /// real handles refuse the change. It holds the registry's management lock meanwhile.
-const WORKER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const WORKER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Pause the views workers of `runtimes`, waiting until `until` for rounds in progress.
 /// `None` when a round outlasts it.

@@ -418,4 +418,54 @@ mod tests {
         drop(snap);
         assert!(SegmentTier::open(&cache, backend, 1 << 20).is_ok());
     }
+
+    #[test]
+    fn unload_branch_waits_for_inflight_views_round() {
+        struct BlockingHost {
+            entered: std::sync::mpsc::Sender<()>,
+            release: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl crate::incr::Host for BlockingHost {
+            fn access(&self, _: Option<&str>) -> Result<Option<Arc<crate::access::GraphAccess>>> {
+                Ok(None)
+            }
+            fn stored_query(&self, _: &str) -> Result<String> {
+                unreachable!()
+            }
+            fn inference(&self) -> Option<crate::incr::Inference> {
+                let _ = self.entered.send(());
+                if let Some(rx) = self.release.lock().take() {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                }
+                None
+            }
+        }
+        let (_dir, catalog, epoch) = deferred();
+        catalog.wake_registered("ds", epoch, |_| Ok(())).unwrap();
+        let ds = catalog.get("ds").unwrap();
+        let open = ds.state().open_id;
+        ds.create_branch("dev", &Default::default()).unwrap();
+        let branch = ds.branch("dev").unwrap();
+        let id = branch.store().branch_id();
+        let member = branch.state().open_id;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        branch.start_views(Arc::new(BlockingHost {
+            entered: entered_tx,
+            release: parking_lot::Mutex::new(Some(release_rx)),
+        }));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(branch);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let _ = release_tx.send(());
+        });
+        assert!(ds.unload_branch("dev", id, member));
+        releaser.join().unwrap();
+        assert!(ds.store().branch_set().unwrap().open_stores().is_empty());
+        drop(ds);
+        assert!(catalog.unload_idle("ds", open, |_, _| {}).unwrap());
+    }
 }
