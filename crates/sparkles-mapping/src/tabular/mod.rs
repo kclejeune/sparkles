@@ -130,7 +130,49 @@ pub struct KeyRegistry {
     pub budget: Option<u64>,
 }
 
-type KeySet = std::collections::HashSet<Vec<String>>;
+// Every set has a fixed arity. Store single-column keys verbatim and
+// length-prefix each component of a composite key, including empty cells.
+// Keep the source row in the same table when a primary key is referenced.
+type KeySet = std::collections::HashMap<Box<[u8]>, u64>;
+
+fn packed_key(parts: &[&str]) -> Box<[u8]> {
+    if let [only] = parts {
+        return only.as_bytes().into();
+    }
+    let mut bytes = Vec::with_capacity(parts.iter().map(|s| 8 + s.len()).sum());
+    for part in parts {
+        bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    bytes.into_boxed_slice()
+}
+
+#[test]
+fn packed_keys_preserve_component_boundaries() {
+    assert_ne!(packed_key(&["a", "bc"]), packed_key(&["ab", "c"]));
+    assert_eq!(&*packed_key(&["a"]), b"a");
+    assert_eq!(display_key(&packed_key(&["", "é"]), 2), r#""", "é""#);
+}
+
+fn display_key(mut key: &[u8], arity: usize) -> String {
+    let mut values = Vec::with_capacity(arity);
+    for _ in 0..arity {
+        let n = if arity == 1 {
+            key.len()
+        } else {
+            let (len, rest) = key.split_at(8);
+            key = rest;
+            u64::from_le_bytes(len.try_into().unwrap()) as usize
+        };
+        let (part, rest) = key.split_at(n);
+        values.push(format!(
+            "{:?}",
+            std::str::from_utf8(part).expect("packed cell")
+        ));
+        key = rest;
+    }
+    values.join(", ")
+}
 
 impl KeyRegistry {
     pub fn new(budget: Option<u64>) -> KeyRegistry {
@@ -1448,7 +1490,7 @@ struct KeyCheck {
     reg: Arc<KeyRegistry>,
     name: String,
     pk: Option<(Vec<usize>, Vec<String>)>,
-    seen: std::collections::HashMap<Vec<String>, u64>,
+    seen: KeySet,
     /// the columns of each foreign key, the referenced values, and a description
     fks: Vec<(Vec<usize>, Arc<KeySet>, String)>,
     /// the columns of this table that other tables reference, with their values
@@ -1464,8 +1506,8 @@ struct OwnKey {
     cols: Vec<usize>,
     ref_columns: Vec<String>,
     desc: String,
-    /// the values to check, with the row and the name of the first column
-    pending: Vec<(Vec<String>, u64, String)>,
+    column: String,
+    pending: Vec<(Box<[u8]>, u64)>,
 }
 
 fn key_columns(
@@ -1485,11 +1527,11 @@ fn key_columns(
         .collect()
 }
 
-fn key_value(cell: &Cell) -> Option<String> {
+fn key_value(cell: &Cell) -> Option<&str> {
     match cell {
         Cell::Null => None,
-        Cell::One(s) | Cell::Bad(s) => Some(s.clone()),
-        Cell::List(_, raw, _) => Some(raw.clone()),
+        Cell::One(s) | Cell::Bad(s) => Some(s),
+        Cell::List(_, raw, _) => Some(raw),
     }
 }
 
@@ -1516,8 +1558,10 @@ impl KeyCheck {
                 "a foreign key references a table that is not in the group".to_string()
             })?;
             if r == ti {
+                let indices = key_columns(cols, &fk.columns, "a foreign key")?;
                 own.push(OwnKey {
-                    cols: key_columns(cols, &fk.columns, "a foreign key")?,
+                    column: cols[indices[0]].decoded.clone(),
+                    cols: indices,
                     ref_columns: fk.ref_columns.clone(),
                     desc: format!(
                         "column{} {} of table {}",
@@ -1611,7 +1655,7 @@ impl KeyCheck {
                 let bytes: usize = key.iter().map(|k| k.len() + 32).sum::<usize>() + 48;
                 self.reg
                     .charge(bytes as u64, &format!("the primary key of {}", self.name))?;
-                if let Some(first) = self.seen.insert(key.clone(), r.source_row) {
+                if let Some(first) = self.seen.insert(packed_key(&key), r.source_row) {
                     violations.push(format!(
                         "rows {first} and {} have the same primary key ({})",
                         r.source_row,
@@ -1634,7 +1678,7 @@ impl KeyCheck {
                     None => break,
                 }
             }
-            if key.len() == cols.len() && !set.contains(&key) {
+            if key.len() == cols.len() && !set.contains_key(&packed_key(&key)) {
                 violations.push(format!(
                     "{}: the value {} is not among the values of {desc}",
                     at(cols[0]),
@@ -1646,7 +1690,7 @@ impl KeyCheck {
             }
         }
         for o in &mut self.own {
-            let key: Option<Vec<String>> = o.cols.iter().map(|&i| key_value(&r.cells[i])).collect();
+            let key: Option<Vec<&str>> = o.cols.iter().map(|&i| key_value(&r.cells[i])).collect();
             // a null in the reference passes
             if let Some(key) = key {
                 let bytes: usize = key.iter().map(|k| k.len() + 32).sum::<usize>() + 64;
@@ -1654,16 +1698,20 @@ impl KeyCheck {
                     bytes as u64,
                     &format!("the foreign key values of {} to itself", self.name),
                 )?;
-                o.pending
-                    .push((key, r.source_row, table.columns[o.cols[0]].decoded.clone()));
+                o.pending.push((packed_key(&key), r.source_row));
             }
         }
         for (names, cols, set) in &mut self.collect {
-            let key: Option<Vec<String>> = cols.iter().map(|&i| key_value(&r.cells[i])).collect();
+            if self.pk.as_ref().is_some_and(|(_, pk)| pk == names) {
+                continue;
+            }
+            let key: Option<Vec<&str>> = cols.iter().map(|&i| key_value(&r.cells[i])).collect();
             // only a value the set does not hold yet is charged
-            if let Some(key) = key
-                && !set.contains(&key)
-            {
+            if let Some(key) = key {
+                let packed = packed_key(&key);
+                if set.contains_key(&packed) {
+                    continue;
+                }
                 let bytes: usize = key.iter().map(|k| k.len() + 32).sum::<usize>() + 48;
                 self.reg.charge(
                     bytes as u64,
@@ -1672,7 +1720,7 @@ impl KeyCheck {
                         names.join(", ")
                     ),
                 )?;
-                set.insert(key);
+                set.insert(packed, r.source_row);
             }
         }
         Ok(())
@@ -1693,29 +1741,32 @@ impl KeyCheck {
         let mut listed = Vec::new();
         let mut total = 0;
         let mut checked = 0usize;
+        let mut collect = self.collect;
+        if let Some((_, pk)) = self.pk
+            && let Some((_, _, set)) = collect.iter_mut().find(|(names, _, _)| *names == pk)
+        {
+            *set = self.seen;
+        }
         for o in &self.own {
-            let Some((_, _, set)) = self.collect.iter().find(|(n, _, _)| *n == o.ref_columns)
-            else {
+            let Some((_, _, set)) = collect.iter().find(|(n, _, _)| *n == o.ref_columns) else {
                 continue;
             };
-            for (key, row, col) in &o.pending {
+            let col = &o.column;
+            for (key, row) in &o.pending {
                 checked += 1;
                 if checked.is_multiple_of(1_024)
                     && let Some(c) = check
                 {
                     c()?;
                 }
-                if set.contains(key) {
+                if set.contains_key(key) {
                     continue;
                 }
                 total += 1;
                 if listed.len() < limit {
                     listed.push(format!(
                         "row {row}, column {col}: the value {} is not among the values of {}",
-                        key.iter()
-                            .map(|v| format!("{v:?}"))
-                            .collect::<Vec<_>>()
-                            .join(", "),
+                        display_key(key, o.cols.len()),
                         o.desc
                     ));
                 }
@@ -1725,7 +1776,7 @@ impl KeyCheck {
             c()?;
         }
         let mut sets = self.reg.sets.lock();
-        for (names, _, set) in self.collect {
+        for (names, _, set) in collect {
             sets.insert((self.table, names), Arc::new(set));
         }
         Ok((listed, total))
