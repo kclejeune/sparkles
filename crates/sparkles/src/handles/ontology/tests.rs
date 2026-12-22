@@ -4838,3 +4838,47 @@ fn diffs_across_branches_admit_only_the_selected_graphs() {
         assert!(diff.removed.is_empty());
     }
 }
+
+#[test]
+fn open_holds_decoded_terms_without_accumulating_vocabulary_scratch() {
+    let mut body = String::new();
+    for i in 0..2048 {
+        body.push_str(&format!(
+            ":C{i} a owl:Class ; rdfs:label \"Class {i}\" ; rdfs:comment \"{}\" .\n",
+            "description ".repeat(16)
+        ));
+    }
+    let ds = dataset(&body);
+    let req = OntologyRequest::default();
+    let mut options = opts();
+    options.no_cache = true;
+    let pool = crate::sparql::pool::QueryPool::new(12 << 20);
+    let grant = Arc::new(pool.try_grant(0).unwrap());
+    options.pool = Some(pool);
+    options.grant = Some(grant.clone());
+    options.max_memory_bytes = Some(1 << 20);
+    assert!(matches!(ds.ontology().open(&req, &options),
+        Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory));
+    assert_eq!(grant.used(), 0);
+    options.max_memory_bytes = None;
+    let opened = ds.ontology().open(&req, &options).unwrap();
+    assert_eq!(opened.ontology.len(), 3 * 2048);
+    assert!(opened.ontology.unmapped.is_empty());
+    assert!(grant.used() >= opened.ontology.retained_bytes() as u64);
+    drop(opened);
+    assert_eq!(grant.used(), 0);
+}
+
+#[test]
+fn open_refuses_an_oversized_annotation_during_decode() {
+    let ds = dataset(&format!(
+        ":C a owl:Class ; rdfs:label \"{}\" .",
+        "x".repeat(1 << 20)
+    ));
+    let mut options = opts();
+    options.max_memory_bytes = Some(512 << 10);
+    assert!(
+        matches!(ds.ontology().open(&OntologyRequest::default(), &options),
+        Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory)
+    );
+}

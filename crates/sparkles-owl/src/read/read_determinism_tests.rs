@@ -585,10 +585,11 @@ fn lenient_inference_admits_and_polls_linear_chain_work() {
     assert_eq!(result.typing.inferred.len(), 512);
     assert!(calls.get() < 32 * triples.len(), "{}", calls.get());
     assert!(bytes.get() < 8192 * triples.len(), "{}", bytes.get());
-    let flat = triples
-        .iter()
-        .map(|t| 1024 + 8 * super::triple_payload(t))
-        .sum::<usize>();
+    let flat = super::PARSER_START
+        + triples
+            .iter()
+            .map(|t| super::flat_bytes(t, Mode::Lenient, super::Scope::All))
+            .sum::<usize>();
     let used = Cell::new(0);
     assert!(
         read_admitted(
@@ -1448,4 +1449,148 @@ fn strict_index_skips_inference_predicates_and_defers_blank_references() {
     assert_eq!(strict.ref_triples(b.as_ref()), &[1, 2]);
     let lenient = super::Index::new(&triples, &graphs, Mode::Lenient);
     assert_eq!(lenient.pred("http://example.org/p"), &[1, 2]);
+}
+
+#[test]
+fn admitted_taxonomy_covers_retained_mapping_and_bounds_flat_overhead() {
+    let class = |i| NamedNode::new_unchecked(format!("https://example.org/taxonomy/C{i:08}"));
+    let mut triples = Vec::with_capacity(8192);
+    for i in 0..4096 {
+        triples.push(Triple::new(
+            class(i),
+            NamedNode::new_unchecked(crate::vocab::RDF_TYPE),
+            NamedNode::new_unchecked(crate::vocab::OWL_CLASS),
+        ));
+        if i > 0 {
+            triples.push(Triple::new(
+                class(i),
+                NamedNode::new_unchecked(crate::vocab::RDFS_SUB_CLASS_OF),
+                class((i - 1) / 4),
+            ));
+        }
+    }
+    let n = triples.len();
+    let input = triples.capacity() * size_of::<Triple>()
+        + n * size_of::<u32>()
+        + triples.iter().map(super::triple_payload).sum::<usize>();
+    let held = Cell::new(input);
+    let ontology = read_admitted(
+        triples,
+        vec![0; n],
+        &[0],
+        ReadOptions::default(),
+        &|bytes| {
+            held.set(held.get() + bytes);
+            true
+        },
+    )
+    .unwrap();
+    assert_eq!(ontology.len(), n);
+    let retained = ontology.retained_bytes();
+    assert!(held.get() >= retained, "{} < {retained}", held.get());
+    assert!(
+        held.get() <= retained * 8 / 5,
+        "{} > 1.6 × {retained}",
+        held.get()
+    );
+}
+
+#[test]
+fn admission_precedes_the_first_axiom_leaf_and_large_annotation_copy() {
+    let triples = parse_ttl(":C a owl:Class .");
+    let flat =
+        super::PARSER_START + super::flat_bytes(&triples[0], Mode::Lenient, super::Scope::All);
+    let left =
+        Cell::new(flat + crate::classify::btree_map_bytes::<Axiom, Vec<super::Origin>>(1) - 1);
+    assert!(
+        read_admitted(triples, vec![0], &[0], ReadOptions::default(), &|bytes| {
+            let Some(rest) = left.get().checked_sub(bytes) else {
+                return false;
+            };
+            left.set(rest);
+            true
+        })
+        .is_none()
+    );
+    let triples = parse_ttl(&format!(":C rdfs:label \"{}\" .", "x".repeat(1 << 20)));
+    let first = Cell::new(true);
+    assert!(
+        read_admitted(triples, vec![0], &[0], ReadOptions::default(), &|bytes| {
+            assert!(first.replace(false));
+            bytes < 1 << 20
+        })
+        .is_none()
+    );
+    assert!(!first.get());
+}
+
+#[test]
+fn nested_annotation_expansion_can_be_refused_after_the_flat_input_fits() {
+    let triples = parse_ttl(&format!(
+        r#"
+        :C rdfs:label "class" .
+        _:outer a owl:Annotation ; owl:annotatedSource :C ;
+            owl:annotatedProperty rdfs:label ; owl:annotatedTarget "class" ;
+            rdfs:comment "{}" .
+    "#,
+        "x".repeat(1 << 16)
+    ));
+    let n = triples.len();
+    let charge = super::PARSER_START
+        + triples
+            .iter()
+            .map(|t| super::flat_bytes(t, Mode::Lenient, super::Scope::All))
+            .sum::<usize>();
+    let used = Cell::new(0);
+    assert!(
+        read_admitted(
+            triples,
+            vec![0; n],
+            &[0],
+            ReadOptions::default(),
+            &|bytes| {
+                used.set(used.get() + bytes);
+                used.get() <= charge + (1 << 16)
+            }
+        )
+        .is_none()
+    );
+    assert!(used.get() > charge + (1 << 16));
+}
+
+#[test]
+fn a_shared_nested_list_cannot_multiply_a_large_operand_outside_admission() {
+    let iri = format!("urn:{}", "x".repeat(16 << 10));
+    let mut body = format!(
+        "<{iri}> a owl:Class . :A a owl:Class . :B a owl:Class .
+         _:inner owl:intersectionOf ( :A <{iri}> ) .
+         _:outer owl:unionOf ( :B _:inner ) ."
+    );
+    for i in 0..64 {
+        body.push_str(&format!(" :C{i} a owl:Class ; rdfs:subClassOf _:outer ."));
+    }
+    let triples = parse_ttl(&body);
+    let n = triples.len();
+    let full = read_graph(triples.clone(), ReadOptions::default());
+    assert_eq!(
+        full.axiom_set()
+            .filter(|ax| matches!(ax.kind, AxiomKind::SubClassOf(..)))
+            .count(),
+        64
+    );
+    let limit = 512 << 10;
+    assert!(full.retained_bytes() > limit);
+    let used = Cell::new(0);
+    let result = read_admitted(
+        triples,
+        vec![0; n],
+        &[0],
+        ReadOptions::default(),
+        &|bytes| {
+            used.set(used.get() + bytes);
+            used.get() <= limit
+        },
+    );
+    assert!(result.is_none());
+    assert!(used.get() > limit);
 }

@@ -3216,6 +3216,7 @@ fn read_store(
     let mut c = Collect {
         snap,
         graphs: &graph_of_id,
+        collection_base: memory.as_ref().map_or(0, |m| m.bytes()),
         quads: Vec::new(),
         seen: FxHashSet::default(),
         opts,
@@ -3348,6 +3349,7 @@ struct Collect<'a> {
     graphs: &'a FxHashMap<Id, u32>,
     quads: Vec<[Id; 4]>,
     seen: FxHashSet<[Id; 4]>,
+    collection_base: u64,
     opts: &'a QueryOptions,
     memory: Option<&'a mut crate::reasoning::memory::Memory>,
 }
@@ -3425,18 +3427,45 @@ impl Collect<'_> {
             mut quads,
             seen,
             graphs: graph_of_id,
+            collection_base,
             opts,
             mut memory,
-            ..
         } = self;
         drop(seen);
+        // The collection allowance covers growth of the quad vector and
+        // deduplication tables. Replace it with the live buffers before
+        // allocating the decoded input. The graph allowance predates collection.
+        if let Some(memory) = &mut memory {
+            use sparkles_budget::sizes::table_bytes_for;
+            let bytes = quads.capacity() * size_of::<[Id; 4]>()
+                + quads.len() * (size_of::<Triple>() + size_of::<u32>() + 64)
+                + table_bytes_for::<Id>(terminological.capacity())
+                + table_bytes_for::<[Id; 4]>(mains.capacity())
+                + table_bytes_for::<[Id; 3]>(reification_triples.capacity())
+                + table_bytes_for::<Id>(class_nodes.capacity());
+            let target = collection_base.saturating_add(bytes as u64);
+            memory.cover(target)?;
+            memory.shrink_to(target);
+        }
         let mut triples = Vec::with_capacity(quads.len());
         let mut graph_of = Vec::with_capacity(quads.len());
         for i in 0..quads.len() {
             let q = quads[i];
             let triple = match &mut memory {
                 None => triple_of(snap, &q),
-                Some(memory) => triple_of_admitted(snap, &q, opts, memory)?,
+                Some(memory) => {
+                    // Decoding admits vocabulary reconstruction and output together.
+                    // Only the owned strings and nested boxes survive the call.
+                    // The vector allowance includes 64 bytes per row for small
+                    // allocation rounding and formatted blank node labels.
+                    let before = memory.bytes();
+                    let triple = triple_of_admitted(snap, &q, opts, memory)?;
+                    let payload = triple.as_ref().map_or(0, read::triple_payload);
+                    let target = before.saturating_add(payload as u64);
+                    memory.cover(target)?;
+                    memory.shrink_to(target);
+                    triple
+                }
             };
             if let Some(t) = triple {
                 quads[triples.len()] = q;

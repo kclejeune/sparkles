@@ -278,10 +278,11 @@ fn admitted_parse_charges_each_reuse_of_a_blank_inverse_property() {
         ));
     }
     let triples = ttl(&body);
-    let flat: usize = triples
-        .iter()
-        .map(|triple| 1024 + 8 * read::triple_payload(triple))
-        .sum();
+    let flat = super::PARSER_START
+        + triples
+            .iter()
+            .map(|triple| read::flat_bytes(triple, Mode::Lenient, read::Scope::All))
+            .sum::<usize>();
     let count_domains = |o: &read::Ontology| {
         o.axiom_set()
             .filter(|a| {

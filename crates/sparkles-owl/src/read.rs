@@ -786,7 +786,8 @@ pub(crate) fn read_scoped(
     read_inner(triples, graph_of, primary, opts, scope, None).expect("unlimited read")
 }
 
-/// Read RDF with an admission callback for parser allocations. A false return
+/// Read RDF with an admission callback for parser allocations. The caller
+/// accounts for the input vectors and their owned terms. A false return
 /// stops allocation and discards the partial parse.
 pub fn read_admitted(
     triples: Vec<Triple>,
@@ -930,6 +931,53 @@ pub fn swrl_admitted(
     Some(Ok(rules))
 }
 
+// Minimum hash tables and the reusable annotation vector for a nonempty read.
+const PARSER_START: usize = 2048;
+
+/// Reserve the borrowed postings and the first owned copy of flat terms.
+/// The caller already owns the input. A subject posting (table growth and
+/// a short index vector), shared predicate postings and flags fit in 256
+/// bytes per row. Allow for a second key for typing or annotation subjects.
+/// Keep the full structural allowance for lists, quoted terms, complex
+/// expressions and diagnostics that can render a whole escaped RDF triple.
+fn flat_bytes(t: &Triple, mode: Mode, scope: Scope) -> usize {
+    let payload = triple_payload(t);
+    let structural = || 1024usize.saturating_add(payload.saturating_mul(8));
+    if mode == Mode::Strict || scope == Scope::Terminology || matches!(t.object, Term::Triple(_)) {
+        return structural();
+    }
+    let flat = 256usize.saturating_add(payload);
+    let restriction = || 512usize.saturating_add(payload.saturating_mul(2));
+    match t.predicate.as_str() {
+        v::RDF_TYPE => match &t.object {
+            Term::NamedNode(n) if EntityKind::of_rdf_type(n.as_str()).is_some() => {
+                flat.saturating_add(128 + key_payload(&t.subject))
+            }
+            Term::NamedNode(n) if n.as_str() == v::OWL_AXIOM => flat.saturating_add(128),
+            Term::NamedNode(n) if n.as_str() == v::OWL_RESTRICTION => restriction(),
+            _ => structural(),
+        },
+        v::RDFS_SUB_CLASS_OF => {
+            if matches!(t.subject, NamedOrBlankNode::NamedNode(_))
+                && matches!(t.object, Term::NamedNode(_))
+            {
+                flat
+            } else {
+                restriction()
+            }
+        }
+        v::OWL_ON_PROPERTY | v::OWL_SOME_VALUES_FROM | v::OWL_ALL_VALUES_FROM => restriction(),
+        v::OWL_ANNOTATED_SOURCE | v::OWL_ANNOTATED_PROPERTY | v::OWL_ANNOTATED_TARGET => flat,
+        p if !matches!(t.object, Term::BlankNode(_))
+            && (!v::is_reserved(p) || v::is_builtin_annotation_property(p)) =>
+        {
+            // User predicates can each require a separate posting.
+            flat.saturating_add(128 + key_payload(&t.subject))
+        }
+        _ => structural(),
+    }
+}
+
 fn read_inner(
     triples: Vec<Triple>,
     graph_of: Vec<u32>,
@@ -939,14 +987,14 @@ fn read_inner(
     admit: Option<&dyn Fn(usize) -> bool>,
 ) -> Option<Ontology> {
     assert_eq!(triples.len(), graph_of.len());
-    // The indexes, typing, diagnostics and flat axiom/origin inventory each
-    // scale with the RDF input. Structural expansion is charged as it happens.
+    // Charge input-sized parser work before building any indexes. Axioms,
+    // origins and structural expansion are charged as they are produced.
     if let Some(admit) = admit {
-        for group in triples.chunks(256) {
+        for (i, group) in triples.chunks(256).enumerate() {
             let bytes = group
                 .iter()
-                .map(|triple| 1024 + triple_payload(triple).saturating_mul(8))
-                .sum();
+                .map(|triple| flat_bytes(triple, opts.mode, scope))
+                .fold(if i == 0 { PARSER_START } else { 0 }, usize::saturating_add);
             if !admit(bytes) {
                 return None;
             }
@@ -1477,6 +1525,9 @@ impl<'a> Parser<'a> {
         }
         self.reification_nodes();
         self.annotations();
+        if self.refused.get() {
+            return;
+        }
         self.annotated_axioms();
         if self.refused.get() {
             return;
@@ -2619,6 +2670,14 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.is_ap(tr.predicate.as_str()) {
+                // The additional subject index and sorted subject list grow
+                // with distinct subjects, even when many labels share one.
+                if self.admission.is_some()
+                    && !self.ann_triples.contains_key(&tr.subject.as_ref())
+                    && !self.admit(256)
+                {
+                    return;
+                }
                 self.ann_triples
                     .entry(tr.subject.as_ref())
                     .or_default()
@@ -2663,9 +2722,6 @@ impl<'a> Parser<'a> {
             return true;
         }
         let tr = &self.idx.t[i];
-        if !self.admit(512 + triple_payload(tr).saturating_mul(4)) {
-            return false;
-        }
         let Some(value) = annotation_value(tr.object.as_ref()) else {
             return true;
         };
@@ -2703,6 +2759,12 @@ impl<'a> Parser<'a> {
             }
             let mut nested = Vec::new();
             self.annotations_of_into(wk, depth + 1, &mut nested);
+            if self.refused.get()
+                || !nested.is_empty()
+                    && !self.admit(crate::classify::btree_set_bytes::<Annotation>(nested.len()))
+            {
+                return false;
+            }
             let mut a = Annotation::new(property.clone(), value.clone());
             for n in nested {
                 a.annotations.insert(n.value);
@@ -2720,6 +2782,15 @@ impl<'a> Parser<'a> {
         }
         let has_ann_nodes = !self.ann_nodes.is_empty();
         for &i in self.ann_triples.get(&x).map(Vec::as_slice).unwrap_or(&[]) {
+            // A plain annotation assertion moves its one flat copy into
+            // the axiom. Nested and reified uses can repeat that copy.
+            if !self.used[i]
+                && !self.admit(
+                    512usize.saturating_add(triple_payload(&self.idx.t[i]).saturating_mul(4)),
+                )
+            {
+                break;
+            }
             if !self.annotation_for_triple(x, i, depth, has_ann_nodes, out) {
                 break;
             }
@@ -2731,6 +2802,12 @@ impl<'a> Parser<'a> {
         self.annotations_of_into(x, 0, &mut anns);
         let mut set = BTreeSet::new();
         let mut triples = Vec::new();
+        if self.refused.get()
+            || !anns.is_empty()
+                && !self.admit(crate::classify::btree_set_bytes::<Annotation>(anns.len()))
+        {
+            return (set, triples);
+        }
         for a in anns {
             set.insert(a.value);
             triples.extend(a.triples);
@@ -3386,6 +3463,17 @@ impl<'a> Parser<'a> {
     fn insert_axiom(&mut self, ax: Axiom, origin: Origin) {
         if self.commits & 255 == 0 && !self.admit(0) {
             return;
+        }
+        if self.admission.is_some() {
+            // Count attempts so duplicates and removed declarations cannot
+            // reuse earlier credit. Include the first leaf even for one axiom.
+            let tree = crate::classify::btree_map_bytes::<Axiom, Vec<Origin>>;
+            let bytes = tree(self.commits + 1) - tree(self.commits)
+                + 2 * size_of::<Origin>()
+                + origin.triples.capacity() * size_of::<usize>();
+            if !self.admit(bytes) {
+                return;
+            }
         }
         self.commits += 1;
         // Most axioms have one origin. Vec::push on an empty vector
