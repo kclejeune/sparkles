@@ -153,7 +153,7 @@ Live MCP write tools (`propose_claims`, `review_claims`, `withdraw_claims`, `spa
 | Step | CLI | MCP | Python | TypeScript | Status |
 |---|---|---|---|---|---|
 | 1. Check and load v1 ontology, SHACL shapes, and entities | `sparkles ontology check --profile el,rl`, `sparkles load`, `sparkles shacl --graph ...` | `ontology_axioms`, `validate_shacl` (`--profile admin`) | `Dataset.load(..., to_graph=...)`, `ds.validation.shacl(..., data_graph=...)`, `ds.ontology.check(..., profiles=['el', 'rl'])` | `SparklesClient.update()`, `request()` | Runnable today |
-| 2. Configure evidence settings and holds | HTTP `PUT /$/evidence/{ds}/settings` | Admin setup | HTTP or planned typed handle | HTTP via `SparklesClient.request()` | Server route runnable today; typed binding handles in item 509 |
+| 2. Configure evidence settings and holds | HTTP `PATCH /$/settings/{ds}/evidence` | Admin setup | HTTP or planned typed handle | HTTP via `SparklesClient.request()` | Server route runnable today; typed binding handles in item 509 |
 | 3. Propose claims with bitemporal validity and idempotent replay | HTTP `POST /{ds}/claims` | `propose_claims` (`--profile memory`) | HTTP or planned typed handle | `SparklesClient.request('/{ds}/claims')` | Server and MCP runnable today; binding handles in items 509 and 462 (Wave B) |
 | 4. Review, supersede, refuse conflicts, and withdraw claims | HTTP `POST /{ds}/claims/review` and `/withdraw` | `review_claims` (`--profile admin`), `withdraw_claims` (`--profile memory`) | HTTP or planned typed handle | `SparklesClient.request()` | Server and MCP runnable today; support-aware output visibility in items 81 and 582 (Wave B) |
 | 5. Run competency queries `Q01` to `Q05` | `sparkles query` | `sparql_query` (`--profile memory`) | `Dataset.query()` | `SparklesClient.select()` | Runnable today; C27 temporal projection helper plugs into item 341 (Wave B) |
@@ -163,8 +163,8 @@ Live MCP write tools (`propose_claims`, `review_claims`, `withdraw_claims`, `spa
 
 ### Live execution against a running server
 
-Live mode mutates the target dataset: all three harnesses overwrite
-`PUT /$/evidence/{dataset}/settings` and submit fixture proposals via `POST /{dataset}/claims`,
+Live mode mutates the target dataset: all three harnesses write
+`PATCH /$/settings/{dataset}/evidence` and submit fixture proposals via `POST /{dataset}/claims`,
 and `walkthrough.sh --live` also accepts and withdraws a fixture claim and probes stateless MCP
 `resources/templates/list` (`MCP-Protocol-Version: 2026-07-28`) when `/$/mcp` is enabled. To
 prevent accidental modification of an existing dataset, every harness refuses `--live` with

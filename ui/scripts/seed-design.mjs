@@ -147,7 +147,7 @@ async function main() {
       for (const name of ['draft-places', 'review-2026'])
         await call(url, 'POST', '/$/branches/demo', { name, note: `Seeded branch ${name}` });
       if (stub)
-        await call(url, 'PUT', '/$/assistant/demo', {
+        await call(url, 'PATCH', '/$/settings/demo/assistant', {
           enabled: true,
           send: 'rows',
           historyDays: 30,

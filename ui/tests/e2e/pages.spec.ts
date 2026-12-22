@@ -125,7 +125,7 @@ open('a badge counts what waits in the memory review inbox', async ({ page, requ
     data: `INSERT DATA { GRAPH <${EX}people> { <${EX}ada> <${EX}knows> <${EX}charles> . <${EX}grace> a <${EX}Person> } }`,
   });
   expect(r.ok(), await r.text()).toBe(true);
-  r = await request.put(`/$/memory/${ds}`, {
+  r = await request.patch(`/$/settings/${ds}/memory`, {
     data: { agentGraphs: [`${agents}*`], consolidatedGraph: 'https://example.org/e2e/memory/ok' },
   });
   expect(r.ok(), await r.text()).toBe(true);

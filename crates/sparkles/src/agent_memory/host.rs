@@ -247,9 +247,6 @@ fn load_agent_graphs(main: &Dataset) -> Vec<String> {
     let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
     };
-    if bytes.len() > 1 << 20 {
-        return Vec::new();
-    }
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Vec::new();
     };

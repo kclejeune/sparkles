@@ -60,13 +60,13 @@ async function runLive(manifest, replay, serverUrl, dataset, { createDataset, al
     }
   }
 
-  const setRes = await fetch(`${base}/$/evidence/${dataset}/settings`, {
-    method: 'PUT',
+  const setRes = await fetch(`${base}/$/settings/${dataset}/evidence`, {
+    method: 'PATCH',
     headers: { 'Content-Type': 'application/json', ...authHeaders },
     body: JSON.stringify(manifest.evidenceSettings),
   });
   if (setRes.status !== 200) {
-    throw new Error(`PUT evidence settings failed: ${setRes.status} ${await setRes.text()}`);
+    throw new Error(`PATCH evidence settings failed: ${setRes.status} ${await setRes.text()}`);
   }
 
   const directRes = await fetch(`${base}/${dataset}/update`, {

@@ -529,4 +529,46 @@ mod tests {
             "{on_branch:#}"
         );
     }
+
+    #[test]
+    fn embedded_memory_loads_large_memory_settings_over_1_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        // Valid memory.json larger than 1 MiB must still load without disabling status filtering.
+        let padding = " ".repeat((1 << 20) + 4096);
+        let settings = format!(r#"{{"format": 1, "agentGraphs": ["urn:agent/*"]}}{padding}"#);
+        assert!(settings.len() > (1 << 20));
+        std::fs::write(dir.path().join("memory.json"), settings).unwrap();
+        ds.update(
+            "INSERT DATA {
+                GRAPH <urn:reviewed> {
+                    <urn:e1> <http://www.w3.org/2000/01/rdf-schema#label> \"Ada\" ;
+                             <urn:role> \"engineer\" .
+                }
+                GRAPH <urn:agent/notes> {
+                    <urn:e1> <urn:note> \"draft note\" .
+                }
+            }",
+        )
+        .unwrap();
+
+        let mem = ds.agent_memory();
+        let reviewed_only = mem
+            .recall(
+                &json!({"seeds": ["urn:e1"], "statuses": ["reviewed"]}),
+                &Control::none(),
+            )
+            .unwrap();
+        let facts = reviewed_only["entities"][0]["facts"].as_array().unwrap();
+        assert!(
+            facts
+                .iter()
+                .any(|f| f["p"] == "<urn:role>" && f["status"] == "reviewed"),
+            "{reviewed_only:#}"
+        );
+        assert!(
+            !facts.iter().any(|f| f["p"] == "<urn:note>"),
+            "unreviewed agent-graph fact must be filtered out even when memory.json > 1 MiB: {reviewed_only:#}"
+        );
+    }
 }

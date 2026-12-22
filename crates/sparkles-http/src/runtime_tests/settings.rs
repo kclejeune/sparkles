@@ -564,8 +564,8 @@ async fn locks_preconditions_and_put() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["runtime"], json!({}));
     assert_eq!(v["effective"]["budget"]["perRequest"], 900);
-    // the older PUT behaves as the new one and answers in its own shape
-    let (s, v, _) = send(
+    // The removed legacy PUT route is rejected; canonical PUT enforces locks and updates settings.
+    let (legacy_s, _, _) = send(
         &app,
         req(
             "PUT",
@@ -574,22 +574,23 @@ async fn locks_preconditions_and_put() {
         ),
     )
     .await;
+    assert_eq!(legacy_s, StatusCode::METHOD_NOT_ALLOWED);
+    let (s, v, _) = send(
+        &app,
+        req("PUT", u, Some(json!({"enabled": true, "send": "rows"}))),
+    )
+    .await;
     assert_eq!(
         (s, v["code"].as_str()),
         (StatusCode::CONFLICT, Some("locked-by-config"))
     );
     let (s, v, _) = send(
         &app,
-        req(
-            "PUT",
-            "/$/assistant/slurp",
-            Some(json!({"enabled": true, "explain": true, "status": {}})),
-        ),
+        req("PUT", u, Some(json!({"enabled": true, "explain": true}))),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["explain"], true);
-    assert!(v["status"].is_object());
+    assert_eq!(v["effective"]["explain"], true);
 }
 
 /// A lock added while a runtime value exists ignores the value and reports it.
