@@ -342,9 +342,42 @@ fn is(c: &C, iri: &str) -> bool {
     matches!(c, C::Class(k) if k.as_str() == iri)
 }
 
+/// All single-parent siblings have the same strict ancestors. Store their
+/// sorted row once and share its range, including when a guard is hidden.
+/// Offsets address the aggregate payload, which can exceed u32 even though
+/// node identifiers cannot.
+struct Ancestors {
+    ranges: Vec<std::ops::Range<usize>>,
+    ids: Vec<u32>,
+}
+
+impl Ancestors {
+    fn new(n: usize) -> Self {
+        Self {
+            ranges: vec![0..0; n],
+            ids: Vec::new(),
+        }
+    }
+
+    fn get(&self, n: usize) -> Option<&[u32]> {
+        self.ranges.get(n).map(|r| &self.ids[r.clone()])
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u32]> {
+        self.ranges.iter().map(|r| &self.ids[r.clone()])
+    }
+}
+
+impl std::ops::Index<usize> for Ancestors {
+    type Output = [u32];
+    fn index(&self, n: usize) -> &[u32] {
+        &self.ids[self.ranges[n].clone()]
+    }
+}
+
 /// The rows of every satisfiable node of a taxonomy: the nodes above it, sorted.
 struct Closure {
-    above: Vec<Box<[u32]>>,
+    above: Ancestors,
     top: u32,
     bottom: u32,
 }
@@ -566,15 +599,7 @@ impl Scratch<'_> {
 }
 
 fn closure_bytes(c: &Closure) -> usize {
-    c.above
-        .len()
-        .saturating_mul(size_of::<Box<[u32]>>())
-        .saturating_add(
-            c.above
-                .iter()
-                .map(|row| row.len().saturating_mul(size_of::<u32>()))
-                .sum::<usize>(),
-        )
+    vec_bytes(&c.above.ranges).saturating_add(vec_bytes(&c.above.ids))
 }
 
 /// The rows of a taxonomy. With `plain` a row leaves out the nodes that hold only
@@ -612,10 +637,10 @@ fn closure(tax: &Taxonomy, plain: bool, s: &Scratch<'_>) -> Result<Option<Closur
     // in hand when the rows are done
     let scratch = n.saturating_mul(1 + size_of::<(u32, u32)>());
     s.grow(
-        n.saturating_mul(size_of::<Box<[u32]>>())
+        n.saturating_mul(size_of::<std::ops::Range<usize>>())
             .saturating_add(scratch),
     )?;
-    let mut above: Vec<Box<[u32]>> = vec![Box::default(); n];
+    let mut above = Ancestors::new(n);
     // 0 not met, 1 on the stack, 2 done
     let mut state = vec![0u8; n];
     state[bottom] = 2;
@@ -655,31 +680,39 @@ fn closure(tax: &Taxonomy, plain: bool, s: &Scratch<'_>) -> Result<Option<Closur
                     if p == bottom {
                         return Ok(None);
                     }
+                    // A completed sibling with exactly this parent has
+                    // already paid for and populated the row we need.
+                    if let Some(&sib) = nodes[p].children.first()
+                        && state[sib] == 2
+                        && sib != bottom
+                        && nodes[sib].parents.as_slice() == [p]
+                    {
+                        above.ranges[x as usize] = above.ranges[sib].clone();
+                        state[x as usize] = 2;
+                        stack.pop();
+                        continue;
+                    }
+                    if made_up.get(p).copied().unwrap_or(false) {
+                        above.ranges[x as usize] = above.ranges[p].clone();
+                        state[x as usize] = 2;
+                        stack.pop();
+                        continue;
+                    }
                     let ap = &above[p];
                     if !s.spend(1 + ap.len())? {
                         return Ok(None);
                     }
-                    let include_p = !made_up.get(p).copied().unwrap_or(false);
-                    s.reserve(&mut row, usize::from(include_p) + ap.len())?;
-                    if include_p {
-                        let pu = p as u32;
-                        let pos = ap.partition_point(|&v| v < pu);
-                        for &v in &ap[..pos] {
-                            scan.step()?;
-                            row.push(v);
-                        }
-                        if ap.get(pos) != Some(&pu) {
-                            row.push(pu);
-                        }
-                        for &v in &ap[pos..] {
-                            scan.step()?;
-                            row.push(v);
-                        }
-                    } else {
-                        for &v in ap {
-                            scan.step()?;
-                            row.push(v);
-                        }
+                    s.reserve(&mut row, 1 + ap.len())?;
+                    let pu = p as u32;
+                    let pos = ap.partition_point(|&v| v < pu);
+                    for &v in &ap[..pos] {
+                        scan.step()?;
+                        row.push(v);
+                    }
+                    row.push(pu);
+                    for &v in &ap[pos..] {
+                        scan.step()?;
+                        row.push(v);
                     }
                 }
                 &[p0, p1] => {
@@ -763,8 +796,13 @@ fn closure(tax: &Taxonomy, plain: bool, s: &Scratch<'_>) -> Result<Option<Closur
                     row.dedup();
                 }
             }
-            s.grow(row.len() * size_of::<u32>())?;
-            above[x as usize] = row.as_slice().into();
+            let start = above.ids.len();
+            s.reserve(&mut above.ids, row.len())?;
+            for chunk in row.chunks(256) {
+                scan.step()?;
+                above.ids.extend_from_slice(chunk);
+            }
+            above.ranges[x as usize] = start..above.ids.len();
             state[x as usize] = 2;
             stack.pop();
         }
@@ -6602,6 +6640,54 @@ fn classify_inner(
             drop(owned);
             continue;
         }
+        // Only pair two passes the serial planner would run anyway.
+        // Keep small-taxonomy early closure and profile selection intact.
+        // No thread consumes a shared grant or reuses lower-bound facts.
+        if pick == 1
+            && picks == 2
+            && !medium_plain
+            && low_tax.nodes().len() > CLOSED_EARLY_NODES
+            && released_lower.get() <= super::HORN_MEMORY_CEILING
+            && !session.defer.get()
+            && counting.get()
+            && !initial_lower.get()
+            && plain_pair::eligible(limits)
+            && let Some((mut other, width)) = variant(&triggers, true, pick, None, None, &s)?
+        {
+            let other_bytes = heap(&other) + vec_bytes(&other);
+            sort(&mut other, limits)?;
+            other.dedup();
+            if width == 2 && owned != other {
+                let pair = plain_pair::run(
+                    &base,
+                    [&owned, &other],
+                    &individuals,
+                    seed_for(&base, true),
+                    limits,
+                )?;
+                effort.runs += 2;
+                // Both peaks may overlap. Retain only the certificates.
+                let peak = pair
+                    .iter()
+                    .fold(vec_bytes(&pair), |n, p| n.saturating_add(p.peak));
+                s.grow(peak)?;
+                let mut kept = 0;
+                for result in pair {
+                    if !s.spend(result.work)? {
+                        return Ok(None);
+                    }
+                    if let Some(up) = result.upper {
+                        kept += up.bytes;
+                        s.push(&mut uppers, up)?;
+                    }
+                }
+                drop((owned, other));
+                meter.free(peak - kept + other_bytes + owned_after_heap + owned_before_vec);
+                break;
+            }
+            drop(other);
+            meter.free(other_bytes);
+        }
         let outcome = run_on_outcome(&base, &owned, &[], true, &mut effort.runs)?;
         meter.free(owned_after_heap + owned_before_vec);
         drop(owned);
@@ -11570,6 +11656,7 @@ pub(super) mod complement;
 mod covered;
 pub(super) mod horn_delta;
 pub(super) mod observed_targets;
+mod plain_pair;
 
 /// A named conjunctive alternative can close this union in two Horn runs.
 /// Keep its name available until the occurrence check has run.

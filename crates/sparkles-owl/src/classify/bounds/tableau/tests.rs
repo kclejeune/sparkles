@@ -3043,6 +3043,44 @@ fn worker_candidate_and_model_buffers_release_partial_admission() {
 }
 
 #[test]
+fn negative_probe_freezes_only_a_completed_module_local_decision() {
+    let (low, _, nodes) = batch_test_taxonomy();
+    let mut candidates = vec![None; low.nodes().len()];
+    let mut seed = Vec::new();
+    for &n in &nodes[..32] {
+        candidates[n as usize] = Some(vec![nodes[32]]);
+        seed.push(&low.node(n as usize).classes[0]);
+    }
+    for (body, unsat) in [
+        ("Declaration(Class(:C32))", false),
+        ("SubClassOf(owl:Thing :C32)", true),
+    ] {
+        let axioms = ontology(body);
+        let module: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        scratch(|s| {
+            let mut kb = Kb::read(&module, s).unwrap().unwrap();
+            let mut tests = 0;
+            prepare_shared_negative(&mut kb, &seed, &low, &candidates, &mut 0, &mut tests, s)
+                .unwrap();
+            assert!(kb.shared_neg.is_none());
+            let mut work = WORK;
+            prepare_shared_negative(&mut kb, &seed, &low, &candidates, &mut work, &mut tests, s)
+                .unwrap();
+            assert_eq!(tests, 1);
+            let workers = kb.workers(s).unwrap();
+            let worker = workers.worker(s).unwrap();
+            let (id, entry) = worker.shared_neg.as_deref().unwrap();
+            assert_eq!(*id, worker.atom_of[&class("C32")]);
+            assert_eq!(entry.is_none(), unsat);
+            worker.free(s);
+            drop(workers);
+            kb.free(s);
+            assert_eq!(s.meter.live(), 0);
+        });
+    }
+}
+
+#[test]
 fn sat_without_summary_leaves_negative_candidate_for_exact_testing() {
     scratch(|s| {
         let mut cache = PseudoCache::new(s.meter);
@@ -3168,8 +3206,10 @@ fn shard_regression_inherited_pairs_require_table_admission() {
 #[test]
 fn shard_regression_ancestor_checks_share_the_scan_counter() {
     let (low, mut rows, nodes) = batch_test_taxonomy();
-    rows.above[nodes[0] as usize] = nodes[2..].into();
-    rows.above[nodes[0] as usize].sort_unstable();
+    let start = rows.above.ids.len();
+    rows.above.ids.extend_from_slice(&nodes[2..]);
+    rows.above.ranges[nodes[0] as usize] = start..rows.above.ids.len();
+    rows.above.ids[start..].sort_unstable();
     let axioms = ontology("Declaration(Class(:C0)) Declaration(Class(:C1))");
     let module: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
     let mut extras = vec![None; low.nodes().len()];
@@ -3274,8 +3314,8 @@ fn shard_regression_summary_comparison_polls_inside_sorted_lists() {
         let root = search.node(u32::MAX).unwrap();
         let mut a = search.extract_pseudo_model(root).unwrap().unwrap();
         let mut b = search.extract_pseudo_model(root).unwrap().unwrap();
-        a.atoms = (0..64).collect();
-        b.nots = (64..128).collect();
+        a.summary.atoms = (0..64).collect();
+        b.summary.nots = (64..128).collect();
         let limits = Limits {
             cancelled: Some(Arc::new(|| true)),
             ..Limits::default()
@@ -3300,7 +3340,7 @@ fn shard_regression_summary_comparison_polls_inside_sorted_lists() {
             Err(ScanStop::Over)
         ));
         assert!(pseudo_mergeable(&a, &b, search.kb, s).unwrap());
-        b.nots[0] = 63;
+        b.summary.nots[0] = 63;
         assert!(!pseudo_mergeable(&a, &b, search.kb, s).unwrap());
     });
 }
@@ -3801,5 +3841,44 @@ fn core_retry_keeps_only_the_same_unpruned_module_and_releases_it() {
         assert!(!retried.proved.as_slice().is_empty());
         drop((fresh, retried, attempts));
         assert_eq!(s.meter.live(), 0);
+    });
+}
+
+#[test]
+fn private_label_undo_interleaves_with_whole_node_snapshots() {
+    let axioms = ontology("Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C))");
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        let [a, b, c] =
+            ["A", "B", "C"].map(|name| kb.intern(Con::Atom(kb.atom_of[&class(name)]), s).unwrap());
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, s, &mut work);
+        let root = search.node(u32::MAX).unwrap();
+        search.add(root, b, 0).unwrap();
+        let before = &search.st.nodes[root as usize];
+        let saved = (
+            before.sig,
+            before.atoms_sig,
+            before.label_bits,
+            before.bytes,
+        );
+        search
+            .choose(vec![Alt::Add(root, a), Alt::Add(root, c)], 0)
+            .unwrap();
+        assert_eq!(search.node_trail.len(), 1);
+        assert!(search.snapshots.is_empty());
+        search.change(root, 0).unwrap().pruned = true;
+        assert_eq!(search.snapshots.len(), 1);
+        let choice = search.stack.pop().unwrap();
+        search.undo_to(&choice);
+        let after = &search.st.nodes[root as usize];
+        assert_eq!(after.label, [(b, 0)]);
+        assert_eq!(
+            saved,
+            (after.sig, after.atoms_sig, after.label_bits, after.bytes)
+        );
+        assert!(!after.pruned);
+        assert!(search.snapshots.is_empty());
     });
 }

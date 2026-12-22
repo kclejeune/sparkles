@@ -90,6 +90,9 @@ use std::sync::Arc;
 pub(super) const WORK: usize = 1 << 26;
 /// The most nodes of one completion tree.
 const NODES: usize = 1 << 16;
+const LABEL_UNDO: u32 = 1 << 31;
+const NEW_LABEL_BIT: u32 = 1 << 30;
+const _: () = assert!(NODES <= NEW_LABEL_BIT as usize);
 /// The most members of a property disjointness that is read as its pairs.
 const PAIRS: usize = 64;
 /// Class disjointness above this width uses linear-space disjoint groups instead of pairs.
@@ -379,6 +382,9 @@ struct KbCore {
     /// real named classes (indices `0..atoms.len()`)
     atoms: Vec<Class>,
     atom_of: HashMap<Class, u32>,
+    occurrences: Vec<u32>,
+    /// Probed before freezing the concept pool, under this exact module.
+    shared_neg: Option<Box<(u32, Option<PseudoSummary>)>>,
     /// total atoms including auxiliary atoms for large complex `DisjointClasses`
     total_atoms: u32,
     /// disjoint-class group IDs per atom (sorted)
@@ -1527,9 +1533,18 @@ impl Kb {
         // a negated class unfolds the rest from the class; additional negated classes and
         // simple-role `∀R.¬B` disjuncts fold into deterministic `IfAtom` / `IfSome` guards
         // instead of branching `Or`s.
-        if let Some(at) = parts
+        // Prefer a rare trigger. The remaining literals still go through
+        // the same guard compiler, including all role and counted checks.
+        if let Some((_, at)) = parts
             .iter()
-            .position(|&c| matches!(self.cons[c as usize], Con::Not(_)))
+            .enumerate()
+            .filter_map(|(at, &c)| {
+                let Con::Not(a) = self.cons[c as usize] else {
+                    return None;
+                };
+                Some((self.occurrences.get(a as usize).copied().unwrap_or(0), at))
+            })
+            .min()
         {
             let Con::Not(a) = self.cons[parts[at] as usize] else {
                 return Ok(None);
@@ -1978,6 +1993,8 @@ impl Kb {
             core: Arc::new(KbCore {
                 atoms: Vec::new(),
                 atom_of: HashMap::new(),
+                occurrences: Vec::new(),
+                shared_neg: None,
                 total_atoms: 0,
                 atom_disj_groups: Vec::new(),
                 next_disj_group: 0,
@@ -2098,8 +2115,14 @@ impl Kb {
                         if !matches!(
                             c.as_str(),
                             crate::vocab::OWL_THING | crate::vocab::OWL_NOTHING
-                        ) && !self.atom_of.contains_key(c)
-                        {
+                        ) {
+                            if let Some(&id) = self.atom_of.get(c) {
+                                let count = &mut self.occurrences[id as usize];
+                                *count = count.saturating_add(1);
+                                return Ok(());
+                            }
+                            self.mem.need(4 * size_of::<u32>(), s)?;
+                            self.occurrences.push(1);
                             self.mem
                                 .need(4 * (size_of::<Class>() + size_of::<Vec<u32>>() + 16), s)?;
                             let id = self.atoms.len() as u32;
@@ -5355,8 +5378,11 @@ struct Search<'k, 's, 'a> {
     cur_epoch: u32,
     /// per-node last saved epoch (parallel to `st.nodes`)
     node_stamp: Vec<u32>,
-    /// saved `(node_id, old_stamp, old_rc)` for O(1) undo on backtrack
-    node_trail: Vec<(u32, u32, Rc<Node>)>,
+    /// A label insertion records the node, whether its filter bit was
+    /// clear, and the insertion slot. A full mutation records the node
+    /// and old stamp and pushes its snapshot onto the parallel stack.
+    node_trail: Vec<(u32, u32)>,
+    snapshots: Vec<Rc<Node>>,
     or_trail: Vec<VecUndo<(u32, u32)>>,
     dirty_trail: Vec<VecUndo<u32>>,
     least_trail: Vec<VecUndo<(u32, u32)>>,
@@ -5391,6 +5417,7 @@ impl<'k, 's, 'a> Search<'k, 's, 'a> {
             cur_epoch: 0,
             node_stamp: Vec::new(),
             node_trail: Vec::new(),
+            snapshots: Vec::new(),
             or_trail: Vec::new(),
             dirty_trail: Vec::new(),
             least_trail: Vec::new(),
@@ -5729,17 +5756,56 @@ impl<'m> Search<'_, '_, 'm> {
         }
     }
 
+    fn reserve_undo(&mut self) -> Result<(), Stop> {
+        let (len, capacity) = (self.node_trail.len(), self.node_trail.capacity());
+        let grown = self.queue(len, capacity, size_of::<(u32, u32)>())?;
+        self.node_trail.reserve_exact(grown - len);
+        Ok(())
+    }
+
+    /// Inserting into spare capacity on a private node cannot modify
+    /// another reader or strand a larger allocation after rollback.
+    /// Leave the stamp alone. A later structural mutation still needs a
+    /// full snapshot, which is undone before this label in reverse order.
+    fn label_change(&mut self, x: u32, at: usize, c: u32) -> Result<&mut Node, Stop> {
+        let i = x as usize;
+        let n = &self.st.nodes[i];
+        if self.cur_epoch == 0
+            || self.node_stamp[i] == self.cur_epoch
+            || n.is_nominal
+            || self.kb.counted.active
+            || Rc::strong_count(n) != 1
+            || n.label.len() == n.label.capacity()
+            || at > u32::MAX as usize
+        {
+            return self.change(x, ENTRY);
+        }
+        let bit = if n.label_bits & (1 << (c % 64)) == 0 {
+            NEW_LABEL_BIT
+        } else {
+            0
+        };
+        self.reserve_undo()?;
+        self.mem.room(ENTRY, self.s)?;
+        self.node_trail.push((x | LABEL_UNDO | bit, at as u32));
+        let node = Rc::get_mut(&mut self.st.nodes[i]).expect("private label");
+        node.bytes += ENTRY;
+        node.live.set(node.live.get() + ENTRY);
+        Ok(node)
+    }
+
     /// The node to change, with `more` bytes reserved for it. On the first mutation in
     /// the current decision epoch, saves a shared `Rc` onto the undo trail before
     /// copy-on-write cloning.
     fn change(&mut self, x: u32, more: usize) -> Result<&mut Node, Stop> {
         if self.cur_epoch != 0 && self.node_stamp[x as usize] != self.cur_epoch {
-            let (len, capacity) = (self.node_trail.len(), self.node_trail.capacity());
-            let grown = self.queue(len, capacity, size_of::<(u32, u32, Rc<Node>)>())?;
-            self.node_trail.reserve_exact(grown - len);
+            self.reserve_undo()?;
+            let (len, capacity) = (self.snapshots.len(), self.snapshots.capacity());
+            let grown = self.queue(len, capacity, size_of::<Rc<Node>>())?;
+            self.snapshots.reserve_exact(grown - len);
             let old_stamp = self.node_stamp[x as usize];
-            let old_rc = Rc::clone(&self.st.nodes[x as usize]);
-            self.node_trail.push((x, old_stamp, old_rc));
+            self.snapshots.push(Rc::clone(&self.st.nodes[x as usize]));
+            self.node_trail.push((x, old_stamp));
             self.node_stamp[x as usize] = self.cur_epoch;
         }
         let node = &self.st.nodes[x as usize];
@@ -5994,7 +6060,7 @@ impl<'m> Search<'_, '_, 'm> {
             Con::Atom(a) if (a as usize) < self.kb.atoms.len() => Some(a),
             _ => None,
         };
-        let node = self.change(x, ENTRY)?;
+        let node = self.label_change(x, at, c)?;
         node.label.insert(at, (c, dep));
         node.label_bits |= 1 << (c % 64);
         node.sig = node.sig.wrapping_add(mix(c));
@@ -7431,9 +7497,25 @@ impl<'m> Search<'_, '_, 'm> {
         self.st.data_dirty.clear();
         self.st.dirty_det.clear();
         while self.node_trail.len() > choice.saved_node_trail {
-            if let Some((x, old_stamp, old_rc)) = self.node_trail.pop() {
-                self.st.nodes[x as usize] = old_rc;
-                self.node_stamp[x as usize] = old_stamp;
+            let (tag, value) = self.node_trail.pop().unwrap();
+            let x = (tag & !(LABEL_UNDO | NEW_LABEL_BIT)) as usize;
+            if tag & LABEL_UNDO == 0 {
+                self.st.nodes[x] = self.snapshots.pop().unwrap();
+                self.node_stamp[x] = value;
+            } else {
+                let node = Rc::get_mut(&mut self.st.nodes[x]).expect("private label restored");
+                let (c, _) = node.label.remove(value as usize);
+                node.sig = node.sig.wrapping_sub(mix(c));
+                if tag & NEW_LABEL_BIT != 0 {
+                    node.label_bits &= !(1 << (c % 64));
+                }
+                if let Con::Atom(a) = self.kb.cons[c as usize]
+                    && (a as usize) < self.kb.atoms.len()
+                {
+                    node.atoms_sig = node.atoms_sig.wrapping_sub(mix(a));
+                }
+                node.bytes -= ENTRY;
+                node.live.set(node.live.get() - ENTRY);
             }
         }
         self.st.nodes.truncate(choice.saved_nodes_len);
@@ -7580,6 +7662,7 @@ impl<'m> Search<'_, '_, 'm> {
                 self.cur_epoch = self.stack.last().map_or(0, |c| c.epoch);
                 if self.cur_epoch == 0 {
                     self.node_trail.clear();
+                    self.snapshots.clear();
                     self.or_trail.clear();
                     self.dirty_trail.clear();
                     self.least_trail.clear();
@@ -12381,18 +12464,20 @@ impl<'m> Search<'_, '_, 'm> {
         sort_unique(&mut some_guard_keys, self.s)?;
 
         Ok(Some(PseudoModel {
-            atoms,
-            nots,
-            disj_hit,
-            if_cons,
-            all_cons,
-            some_guard_keys,
-            most_cons,
-            out_roles,
-            self_roles,
-            not_self_roles,
-            has_data,
-            child_sensitive,
+            summary: PseudoSummary {
+                atoms,
+                nots,
+                disj_hit,
+                if_cons,
+                all_cons,
+                some_guard_keys,
+                most_cons,
+                out_roles,
+                self_roles,
+                not_self_roles,
+                has_data,
+                child_sensitive,
+            },
             _held: held,
         }))
     }
@@ -12633,6 +12718,18 @@ impl Kb {
 /// Compact root pseudo-model summary for sound O(label) non-subsumption merging
 /// (Horrocks & Patel-Schneider 1999) on nominal-free, non-counted tree models.
 struct PseudoModel<'m> {
+    summary: PseudoSummary,
+    _held: Held<'m>,
+}
+
+impl std::ops::Deref for PseudoModel<'_> {
+    type Target = PseudoSummary;
+    fn deref(&self) -> &PseudoSummary {
+        &self.summary
+    }
+}
+
+struct PseudoSummary {
     atoms: Vec<u32>,
     nots: Vec<u32>,
     disj_hit: Vec<(u32, u32)>,
@@ -12645,8 +12742,6 @@ struct PseudoModel<'m> {
     not_self_roles: Vec<u32>,
     has_data: bool,
     child_sensitive: bool,
-    // Keep capacity charged across search teardown, cache insertion and use.
-    _held: Held<'m>,
 }
 
 fn disj_groups_compatible(
@@ -12673,8 +12768,8 @@ fn disj_groups_compatible(
 }
 
 fn pseudo_mergeable(
-    a: &PseudoModel<'_>,
-    b: &PseudoModel<'_>,
+    a: &PseudoSummary,
+    b: &PseudoSummary,
     kb: &Kb,
     s: &Scratch<'_>,
 ) -> Result<bool, ScanStop> {
@@ -13265,6 +13360,93 @@ fn order_seeds<'a>(
     Ok(ordered)
 }
 
+/// Probe at most one negative shared by many prospective tests. Sample
+/// bounded candidate rows and require exact membership in at least half
+/// of the sample. There is no cross-module or worker-local ID reuse.
+fn prepare_shared_negative(
+    kb: &mut Kb,
+    seed: &[&Class],
+    low: &Taxonomy,
+    candidates: &[Option<Vec<u32>>],
+    work: &mut usize,
+    tests: &mut usize,
+    s: &Scratch<'_>,
+) -> Result<(), Error> {
+    if kb.has_nominals
+        || kb.counted.active
+        || s.limits.dl_work.is_some()
+        || seed.len() < 32
+        || *work < (1 << 20)
+    {
+        return Ok(());
+    }
+    let mut sample = [&[][..]; 32];
+    for (slot, c) in sample.iter_mut().zip(seed) {
+        poll(s.limits)?;
+        if let Some(Some(row)) = low.node_of(c).and_then(|n| candidates.get(n)) {
+            *slot = row;
+        }
+    }
+    let mut best = None;
+    for &row in &sample {
+        poll(s.limits)?;
+        for &n in row.iter().take(4) {
+            let hits = sample
+                .iter()
+                .filter(|r| r.binary_search(&n).is_ok())
+                .count();
+            if hits >= 16
+                && best.is_none_or(|(count, _)| hits > count)
+                && let Some(c) = low.node(n as usize).classes.first()
+                && let Some(&d) = kb.atom_of.get(c)
+            {
+                best = Some((hits, d));
+            }
+        }
+    }
+    let Some((_, d)) = best else { return Ok(()) };
+    let mut held = Held::new(s.meter);
+    let mut atoms = Vec::new();
+    held.reserve_vec(&mut atoms, kb.atoms.len(), s)?;
+    let not_d = kb.intern(Con::Not(d), s)?;
+    let mut model = None;
+    // Debit actual work, but never grant speculative search more than
+    // a small share of what remains. A stop proves nothing.
+    let mut allowance = *work / 64;
+    let initial = allowance;
+    let result = run_test_ex(
+        kb,
+        &[not_d],
+        true,
+        None,
+        true,
+        &mut atoms,
+        None,
+        None,
+        Some(&mut model),
+        &mut allowance,
+        tests,
+        s,
+    );
+    *work -= initial - allowance;
+    let Some(sat) = result? else { return Ok(()) };
+    if sat && model.as_ref().is_none_or(|pm| pm.child_sensitive) {
+        return Ok(());
+    }
+    kb.mem.need(size_of::<(u32, Option<PseudoSummary>)>(), s)?;
+    let summary = if sat {
+        let PseudoModel { summary, mut _held } = model.unwrap();
+        let bytes = _held.bytes;
+        _held.transfer(bytes, &mut kb.mem.reserved);
+        kb.mem.used += bytes;
+        Some(summary)
+    } else {
+        None
+    };
+    kb.shared_neg = Some(Box::new((d, summary)));
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn settle_par(
     module: &[&K],
@@ -13327,6 +13509,20 @@ pub(super) fn settle_par(
                 probe_kb.free(s);
                 return Ok(None);
             }
+        }
+        if let Some(candidates) = candidates
+            && let Err(e) = prepare_shared_negative(
+                &mut probe_kb,
+                seed,
+                low,
+                candidates,
+                work,
+                &mut init_tests,
+                s,
+            )
+        {
+            probe_kb.free(s);
+            return Err(e);
         }
         let workers = match probe_kb.workers(s) {
             Ok(seed) => seed,
@@ -14015,6 +14211,24 @@ fn rows_of_shard(
                 }
             }
         }
+        // A strict descendant has more ancestors than its parent.
+        // Use only the certified lower taxonomy for this ordering and
+        // for pruning. An upper-only edge would not justify a refutation.
+        if open.len() > 1 {
+            let key = |d: &u32| {
+                (
+                    rows.above
+                        .get(node_of[*d as usize] as usize)
+                        .map_or(usize::MAX, <[u32]>::len),
+                    *d,
+                )
+            };
+            let mut scan = TerminologyScan {
+                limits: s.limits,
+                steps: 0,
+            };
+            dl_rules::sort_polled_by(&mut open, |a, b| key(a) < key(b), &mut |_| scan.step())?;
+        }
         proved.clear();
         let mut next = 0;
         'candidate: while let Some(&d) = open.get(next) {
@@ -14049,7 +14263,9 @@ fn rows_of_shard(
                 && let Some(pm_pos) = pseudo.pos.get(&a)
                 && !pm_pos.child_sensitive
             {
-                if !pseudo.neg.contains_key(&d) {
+                if kb.shared_neg.as_deref().is_none_or(|(key, _)| *key != d)
+                    && !pseudo.neg.contains_key(&d)
+                {
                     let mut neg_pm = None;
                     let Some(neg_sat) = run_test_ex(
                         kb,
@@ -14078,7 +14294,13 @@ fn rows_of_shard(
                         continue 'candidate;
                     }
                 }
-                match pseudo.neg.get(&d) {
+                let negative = kb
+                    .shared_neg
+                    .as_deref()
+                    .filter(|(key, _)| *key == d)
+                    .map(|(_, entry)| entry.as_ref())
+                    .or_else(|| pseudo.neg.get(&d).map(|entry| entry.as_deref()));
+                match negative {
                     Some(None) => {
                         out.push(
                             K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
@@ -14094,6 +14316,22 @@ fn rows_of_shard(
                             return Ok(None);
                         };
                         if mergeable {
+                            // One model of A and not D also refutes A <= E
+                            // for each E <= D. Unknown nodes stay open.
+                            if dn != u32::MAX
+                                && !low.node(dn as usize).children.is_empty()
+                                && !filter_candidates(
+                                    &mut open,
+                                    next,
+                                    |c| {
+                                        let cn = node_of[c as usize];
+                                        cn == u32::MAX || !rows.has(cn, dn)
+                                    },
+                                    s,
+                                )?
+                            {
+                                return Ok(None);
+                            }
                             continue 'candidate;
                         }
                     }
@@ -14122,7 +14360,12 @@ fn rows_of_shard(
                 if !filter_candidates(
                     &mut open,
                     next,
-                    |c| c != d && atoms.binary_search(&c).is_ok(),
+                    |c| {
+                        let cn = node_of[c as usize];
+                        c != d
+                            && atoms.binary_search(&c).is_ok()
+                            && (dn == u32::MAX || cn == u32::MAX || !rows.has(cn, dn))
+                    },
                     s,
                 )? {
                     return Ok(None);

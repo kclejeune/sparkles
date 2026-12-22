@@ -96,7 +96,9 @@ impl Base {
             )
         }
         fn names<T>(n: &Names<T>, add: usize) -> usize {
+            let n = n.storage();
             n.name_bytes
+                .saturating_add(Names::<T>::HEADER)
                 .saturating_add(16 * add)
                 .saturating_add(vector(&n.items, add))
                 .saturating_add(vector(&n.hashes, add))
@@ -167,6 +169,8 @@ impl Base {
                 prefix += 1;
             }
         }
+        made.it.classes.freeze();
+        made.it.individuals.freeze();
         Ok(Some(Arc::new(made)))
     }
 
@@ -174,7 +178,8 @@ impl Base {
         self.peak(Growth::default())
     }
 
-    /// Cloning the lookup tables preserves their ids. Leave the run's
+    /// Share immutable name buffers until the first new name. Reserve
+    /// a full detached copy even for a pass that never writes. Leave the run's
     /// numeric ledger, datatype definitions and fresh scopes in place.
     /// This path is disabled for timed or cancellable calls because a
     /// hash table clone does not have intermediate poll points.
@@ -279,7 +284,17 @@ mod tests {
             let mut warm = Interner::new();
             warm.ranges.begin(numeric::Budget::new(&limits, 0, None));
             let mut installed = seed.install(&mut warm).unwrap();
+            assert!(std::ptr::eq(
+                warm.classes.as_ptr(),
+                seed.it.classes.as_ptr()
+            ));
+            assert!(std::ptr::eq(
+                warm.individuals.as_ptr(),
+                seed.it.individuals.as_ptr()
+            ));
             assert_eq!(normalize(tail, &mut warm, &mut installed), None);
+            assert_ne!(warm.classes.as_ptr(), seed.it.classes.as_ptr());
+            assert_eq!(warm.individuals.as_ptr(), seed.it.individuals.as_ptr());
             assert_eq!(warm.nodes, cold.nodes);
             assert_eq!(warm.met, cold.met);
             assert_eq!(warm.met_individuals, cold.met_individuals);

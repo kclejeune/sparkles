@@ -110,6 +110,9 @@ pub fn name_hash(s: &str) -> u64 {
 /// merge can look up an IRI that a chunk hashed.
 #[derive(Clone, Debug)]
 pub struct Names<T> {
+    /// Only normalized prefixes use shared storage. The referenced table
+    /// is always a leaf. Ordinary interners own their vectors directly.
+    base: Option<std::sync::Arc<Names<T>>>,
     items: Vec<T>,
     hashes: Vec<u64>,
     table: hashbrown::HashTable<u32>,
@@ -120,6 +123,7 @@ pub struct Names<T> {
 impl<T> Default for Names<T> {
     fn default() -> Names<T> {
         Names {
+            base: None,
             items: Vec::new(),
             hashes: Vec::new(),
             table: hashbrown::HashTable::new(),
@@ -128,22 +132,52 @@ impl<T> Default for Names<T> {
     }
 }
 
+impl<T> Names<T> {
+    fn storage(&self) -> &Self {
+        self.base.as_deref().unwrap_or(self)
+    }
+
+    fn freeze(&mut self) {
+        if self.base.is_none() && !self.items.is_empty() {
+            let table = std::mem::take(self);
+            self.base = Some(std::sync::Arc::new(table));
+        }
+    }
+
+    const HEADER: usize = size_of::<Self>() + 2 * size_of::<usize>();
+}
+
 impl<T> std::ops::Deref for Names<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
-        &self.items
+        &self.storage().items
     }
 }
 
 impl<T: Named> Names<T> {
+    /// The installation reserved a complete private copy. Keep the
+    /// capacities used by the preflight for an insertion that detaches.
+    fn detach(&mut self) {
+        if let Some(base) = self.base.take() {
+            debug_assert!(base.base.is_none());
+            self.items = Vec::with_capacity(base.items.capacity());
+            self.items.extend_from_slice(&base.items);
+            self.hashes = Vec::with_capacity(base.hashes.capacity());
+            self.hashes.extend_from_slice(&base.hashes);
+            self.table = base.table.clone();
+            self.name_bytes = base.name_bytes;
+        }
+    }
+
     pub fn get(&self, x: &T) -> Option<u32> {
         self.get_iri(x.name())
     }
 
     pub fn get_iri(&self, iri: &str) -> Option<u32> {
+        let data = self.storage();
         let h = name_hash(iri);
-        self.table
-            .find(h, |&i| self.items[i as usize].name() == iri)
+        data.table
+            .find(h, |&i| data.items[i as usize].name() == iri)
             .copied()
     }
 
@@ -167,14 +201,16 @@ impl<T: Named> Names<T> {
 
     #[inline]
     fn find(&self, h: u64, x: &T) -> Result<u32, ()> {
-        self.table
-            .find(h, |&i| self.items[i as usize].name() == x.name())
+        let data = self.storage();
+        data.table
+            .find(h, |&i| data.items[i as usize].name() == x.name())
             .copied()
             .ok_or(())
     }
 
     #[inline]
     fn push(&mut self, h: u64, x: T) -> u32 {
+        self.detach();
         let id = self.items.len() as u32;
         let hashes = &self.hashes;
         self.table.insert_unique(h, id, |&i| hashes[i as usize]);
@@ -188,14 +224,15 @@ impl<T: Named> Names<T> {
     /// hold: the new buffers of the two vectors and of the table when they are full,
     /// which live beside the old ones while their entries move, and the name.
     fn push_growth(&self, x: &T) -> Option<usize> {
+        let data = self.storage();
         use super::dl_clause::{next_hash_table_bytes, vec_grow_bound};
-        let table = if self.table.len() == self.table.capacity() {
-            next_hash_table_bytes(self.table.capacity(), std::mem::size_of::<u32>())?
+        let table = if data.table.len() == data.table.capacity() {
+            next_hash_table_bytes(data.table.capacity(), std::mem::size_of::<u32>())?
         } else {
             0
         };
-        vec_grow_bound(&self.items)?
-            .checked_add(vec_grow_bound(&self.hashes)?)?
+        vec_grow_bound(&data.items)?
+            .checked_add(vec_grow_bound(&data.hashes)?)?
             .checked_add(table)?
             .checked_add(x.name().len())?
             .checked_add(16)
@@ -203,41 +240,48 @@ impl<T: Named> Names<T> {
 
     /// The bytes of the IRIs, each counted with a pointer and a length.
     pub fn name_bytes(&self) -> usize {
-        self.name_bytes
+        let data = self.storage();
+        data.name_bytes
     }
 
     /// The bytes the table takes beyond the entities, roughly.
     pub fn bytes(&self) -> usize {
-        self.items.capacity() * std::mem::size_of::<T>()
-            + self.hashes.capacity() * 8
-            + self.table.capacity() * 5
+        let data = self.storage();
+        data.items.capacity() * std::mem::size_of::<T>()
+            + data.hashes.capacity() * 8
+            + data.table.capacity() * 5
+            + usize::from(self.base.is_some()) * Self::HEADER
     }
 
     /// Logical input-size measure of the table, independent of allocator capacities.
     pub fn logical_bytes(&self) -> usize {
-        self.items.len() * (std::mem::size_of::<T>() + 8 + 5)
+        let data = self.storage();
+        data.items.len() * (std::mem::size_of::<T>() + 8 + 5)
     }
 
     /// Exact retained heap bytes of this table, including the hashbrown bucket allocation.
     #[cfg(test)]
     pub fn exact_bytes(&self) -> usize {
-        self.items
+        let data = self.storage();
+        data.items
             .capacity()
             .saturating_mul(std::mem::size_of::<T>())
             .saturating_add(
-                self.hashes
+                data.hashes
                     .capacity()
                     .saturating_mul(std::mem::size_of::<u64>()),
             )
             .saturating_add(super::dl_clause::hash_table_bytes(
-                self.table.capacity(),
+                data.table.capacity(),
                 std::mem::size_of::<u32>(),
             ))
-            .saturating_add(self.name_bytes)
+            .saturating_add(data.name_bytes)
+            + usize::from(self.base.is_some()) * Self::HEADER
     }
 
     /// Takes the entities and their hashes out, leaving the table empty.
     pub fn take(&mut self) -> (Vec<T>, Vec<u64>) {
+        self.detach();
         self.table.clear();
         self.name_bytes = 0;
         (
@@ -255,6 +299,7 @@ impl<T: Named> Names<T> {
         chunks: Vec<(Vec<T>, Vec<u64>)>,
         poll: &mut dyn FnMut() -> Result<(), E>,
     ) -> Result<Vec<Vec<u32>>, E> {
+        self.detach();
         let n: usize = chunks.iter().map(|(xs, _)| xs.len()).sum();
         let hashes = &self.hashes;
         self.table.reserve(n, |&i| hashes[i as usize]);

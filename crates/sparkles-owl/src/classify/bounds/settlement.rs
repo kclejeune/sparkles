@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn grouped_queries_release_partial_admissions_and_cancel_during_sorting() {
         let rows = Closure {
-            above: vec![Box::default(); 65],
+            above: super::super::Ancestors::new(65),
             top: 0,
             bottom: 1,
         };
