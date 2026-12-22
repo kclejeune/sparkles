@@ -1775,13 +1775,28 @@ impl fmt::Display for BigDec {
             }
             write_limbs(&self.mantissa.limbs, f)
         } else {
-            let int_len = digits - scale;
-            for i in 0..int_len {
-                write!(f, "{}", digit_from_msb(&self.mantissa.limbs, digits, i))?;
+            // Format whole base-10^9 limbs, splitting only the limb that
+            // straddles the decimal point. The high limb has no leading zeros.
+            let (fraction, integer) = self.mantissa.limbs.split_at(scale / BASE_DIGITS);
+            let places = scale % BASE_DIGITS;
+            if places == 0 {
+                write_limbs(integer, f)?;
+                f.write_str(".")?;
+            } else {
+                let (&middle, high) = integer.split_first().expect("nonzero integer part");
+                let divisor = POW10[places];
+                let whole = middle / divisor;
+                if high.is_empty() {
+                    write!(f, "{whole}")?;
+                } else {
+                    write_limbs(high, f)?;
+                    let width = BASE_DIGITS - places;
+                    write!(f, "{whole:0width$}")?;
+                }
+                write!(f, ".{:0places$}", middle % divisor)?;
             }
-            f.write_str(".")?;
-            for i in int_len..digits {
-                write!(f, "{}", digit_from_msb(&self.mantissa.limbs, digits, i))?;
+            for limb in fraction.iter().rev() {
+                write!(f, "{limb:09}")?;
             }
             Ok(())
         }
@@ -1791,6 +1806,16 @@ impl fmt::Display for BigDec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_point_within_and_between_limbs() {
+        for whole in ["1", "123456789", "1000000000", "-1000000000000000001"] {
+            for scale in 1..=28 {
+                let text = format!("{whole}.{}7", "0".repeat(scale - 1));
+                assert_eq!(BigDec::parse(&text).unwrap().to_string(), text);
+            }
+        }
+    }
 
     #[test]
     fn bigint_parse_format_and_ord() {

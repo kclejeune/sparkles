@@ -643,7 +643,7 @@ impl Grouping {
                 }
                 let end = column.len().min(base + 1024);
                 for &id in &column[base..end] {
-                    let found = self.index.slot(&[id], GroupKeys::hash(&[id]));
+                    let found = self.index.single_slot(id);
                     slots.push(match found {
                         Some(group) => group,
                         None => self.place(ctx, &[id])?,

@@ -625,6 +625,16 @@ impl Rows {
         self.ids[row * self.width + column]
     }
 
+    /// A single-key grouping can probe without passing a slice through the
+    /// variable-width lookup. Use the arena's hash even across table growth.
+    #[inline]
+    pub(super) fn single_slot(&self, id: Id) -> Option<u32> {
+        debug_assert_eq!(self.width, 1);
+        self.table
+            .find(Self::hash(&[id]), |&r| self.ids[r as usize] == id)
+            .copied()
+    }
+
     /// Stable insertion order is the slot used by the group accumulators.
     #[inline]
     pub(super) fn slot(&self, key: &[Id], hash: u64) -> Option<u32> {
@@ -1129,6 +1139,7 @@ mod tests {
         for i in 0..512 {
             let key = [Id::from_i64(511 - i).unwrap()];
             assert_eq!(set.slot(&key, Rows::hash(&key)), Some(i as u32));
+            assert_eq!(set.single_slot(key[0]), Some(i as u32));
         }
         assert_eq!(set.slot(&[Id::UNDEF], Rows::hash(&[Id::UNDEF])), None);
     }
