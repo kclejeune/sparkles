@@ -224,6 +224,7 @@ impl ValidationConfig {
 struct Loaded {
     shapes: Arc<Shapes>,
     model: Arc<Model>,
+    compilation: Arc<crate::validate::Compilation>,
     // GRAPH and dataset clauses may read outside the configured data graph.
     // Their global plans must run even on an entirely out-of-selection write.
     reads_dataset: bool,
@@ -236,6 +237,7 @@ impl Loaded {
             reads_dataset: crate::sparql::check_gate_queries(&shapes, None).is_err(),
             shapes: Arc::new(shapes),
             model: Arc::new(model),
+            compilation: Default::default(),
         }
     }
 }
@@ -514,18 +516,27 @@ impl ShaclEngine {
     /// Validate the shapes on the focus nodes `sel` picks in one state.
     fn run(
         st: Option<&mut State>,
-        shapes: &Shapes,
+        loaded: &Loaded,
         sel: &[Sel],
         ids_of: Option<&Snapshot>,
         deadline: Instant,
     ) -> sparkles_core::Result<Vec<ShapeRun>> {
+        let shapes = &loaded.shapes;
         match st {
             None => Ok((0..shapes.len()).map(|_| ShapeRun::default()).collect()),
             Some(st) => {
                 st.opts.timeout = None;
                 st.opts.deadline = st.opts.deadline.into_iter().chain([deadline]).min();
-                validate_selected(&mut st.data, &st.ids, shapes, &st.opts, sel, ids_of)
-                    .map_err(engine_error)
+                validate_selected(
+                    &mut st.data,
+                    &st.ids,
+                    shapes,
+                    &st.opts,
+                    sel,
+                    ids_of,
+                    Some(&loaded.compilation),
+                )
+                .map_err(engine_error)
             }
         }
     }
@@ -552,7 +563,7 @@ impl ShaclEngine {
         let mut post = self.state(view, shapes, o)?;
         let runs = Self::run(
             post.as_mut(),
-            shapes,
+            loaded,
             &vec![Sel::All; shapes.len()],
             None,
             deadline,
@@ -562,7 +573,7 @@ impl ShaclEngine {
                 let mut st = self.state(base, &old.shapes, o)?;
                 let runs = Self::run(
                     st.as_mut(),
-                    &old.shapes,
+                    old,
                     &vec![Sel::All; old.shapes.len()],
                     None,
                     deadline,
@@ -664,7 +675,7 @@ impl ShaclEngine {
             }
         }
         let affected = model
-            .affected(
+            .affected_sparse(
                 &c.view,
                 [
                     post.as_ref().map(|s| &s.data),
@@ -680,55 +691,93 @@ impl ShaclEngine {
             Ok(a) => a,
             Err(f) => return Ok(Err(f)),
         };
-        let n = shapes.len();
-        let mut sel_post = vec![Sel::Skip; n];
-        let mut sel_pre = vec![Sel::Skip; n];
-        // the counts before the write of shapes validated in full, when known
-        let mut stored: Vec<Option<SeverityCounts>> = vec![None; n];
+        // Both graphs were necessary for discovery. An exact empty
+        // baseline has no results at any severity to subtract or match.
+        let empty = exact.counts == SeverityCounts::default();
+        let mut selected = std::collections::BTreeMap::new();
         let mut fallback = None;
         for (si, f) in model.global() {
-            sel_post[si] = Sel::All;
-            match exact.per_shape.get(&si) {
-                Some(c) if !self.grandfather() => stored[si] = Some(*c),
-                _ => sel_pre[si] = Sel::All,
-            }
+            let stored = if self.grandfather() {
+                None
+            } else {
+                exact.per_shape.get(&si).copied()
+            };
+            selected.insert(si, (Sel::All, stored));
             fallback.get_or_insert(f);
         }
-        for (si, nodes) in affected.into_iter().enumerate() {
-            if nodes.is_none() && model.validated(si) && matches!(sel_post[si], Sel::Skip) {
-                // A watched pattern changed. Local writes since the last such
-                // change may have moved the counts, so always run both states.
-                sel_pre[si] = Sel::All;
-                sel_post[si] = Sel::All;
+        for (si, nodes) in affected {
+            if let Some(nodes) = nodes {
+                selected.insert(si, (Sel::Nodes(nodes), None));
+            } else if model.validated(si) && !selected.contains_key(&si) {
+                selected.insert(si, (Sel::All, None));
                 fallback.get_or_insert(Fallback::Sparql);
-            } else if let Some(nodes) = nodes
-                && !nodes.is_empty()
-            {
-                sel_pre[si] = Sel::Nodes(nodes.clone());
-                sel_post[si] = Sel::Nodes(nodes);
             }
         }
-        let post_runs = Self::run(post.as_mut(), shapes, &sel_post, None, deadline)?;
-        let pre_runs = Self::run(pre.as_mut(), shapes, &sel_pre, Some(&c.view), deadline)?;
-        // the results elsewhere are unchanged: move the counts by the difference
+        let run = |st: Option<&mut State>,
+                   selection: Vec<(usize, Sel)>,
+                   after: Option<&Snapshot>|
+         -> sparkles_core::Result<Vec<ShapeRun>> {
+            let Some(st) = st else {
+                return Ok((0..selection.len()).map(|_| ShapeRun::default()).collect());
+            };
+            st.opts.timeout = None;
+            st.opts.deadline = st.opts.deadline.into_iter().chain([deadline]).min();
+            crate::validate::validate_sparse(
+                &mut st.data,
+                &st.ids,
+                shapes,
+                &st.opts,
+                selection,
+                after,
+                &loaded.compilation,
+            )
+            .map_err(engine_error)
+        };
+        if empty {
+            pre = None;
+        }
+        let post_runs = run(
+            post.as_mut(),
+            selected
+                .iter()
+                .map(|(&si, (s, _))| (si, s.clone()))
+                .collect(),
+            None,
+        )?;
+        let pre_runs = if empty {
+            Vec::new()
+        } else {
+            run(
+                pre.as_mut(),
+                selected
+                    .iter()
+                    .filter(|(_, (_, stored))| stored.is_none())
+                    .map(|(&si, (s, _))| (si, s.clone()))
+                    .collect(),
+                Some(&c.view),
+            )?
+        };
+        let mut before_runs = pre_runs.iter();
         let mut counts = exact.counts;
         let mut per_shape = exact.per_shape.clone();
         let mut focus = 0u64;
-        for si in 0..n {
-            if matches!(sel_post[si], Sel::Skip) {
-                continue;
-            }
-            let after = counts_of(&post_runs[si].results);
-            let before = stored[si].unwrap_or_else(|| counts_of(&pre_runs[si].results));
+        for ((si, (sel, stored)), run) in selected.into_iter().zip(&post_runs) {
+            let after = counts_of(&run.results);
+            let before = if empty {
+                SeverityCounts::default()
+            } else {
+                stored.unwrap_or_else(|| {
+                    counts_of(&before_runs.next().expect("pre selection").results)
+                })
+            };
             add(&mut counts, &after);
             if !sub(&mut counts, &before) {
-                // the counts of the head do not hold what it has: they are wrong
                 return Ok(Err(Fallback::Baseline));
             }
-            if matches!(sel_post[si], Sel::All) {
+            if matches!(sel, Sel::All) {
                 per_shape.insert(si, after);
             }
-            focus += post_runs[si].focus as u64;
+            focus += run.focus as u64;
         }
         let listed: Vec<ValidationResult> = post_runs.into_iter().flat_map(|r| r.results).collect();
         let introduced = self.grandfather().then(|| {
@@ -1664,6 +1713,7 @@ mod control_tests {
             )),
             ..Default::default()
         };
+        let loaded = Loaded::new(shapes.clone());
         for source in 0..3 {
             flag.store(false, Ordering::Relaxed);
             primary.store(false, Ordering::Relaxed);
@@ -1690,7 +1740,7 @@ mod control_tests {
             if source == 1 {
                 primary.store(true, Ordering::Relaxed);
             }
-            let result = ShaclEngine::run(Some(&mut state), &shapes, &[Sel::All], None, deadline);
+            let result = ShaclEngine::run(Some(&mut state), &loaded, &[Sel::All], None, deadline);
             assert_eq!(
                 state.opts.deadline, opts.deadline,
                 "no renewed guard deadline"

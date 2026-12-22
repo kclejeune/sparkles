@@ -220,7 +220,7 @@ pub fn validate_affected(
         selections.push(Sel::Admitted(selected));
     }
     work.check()?;
-    let runs = validate_selected(&mut post, &ids, shapes, opts, &selections, None)?;
+    let runs = validate_selected(&mut post, &ids, shapes, opts, &selections, None, None)?;
     let results: Vec<_> = runs.into_iter().flat_map(|r| r.results).collect();
     Ok(ValidationReport {
         conforms: results.is_empty(),

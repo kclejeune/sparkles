@@ -180,6 +180,7 @@ type GroupRef = (ShapeId, usize);
 /// visits only the groups that read one of its predicates on the side it changes.
 #[derive(Clone, Debug, Default)]
 struct Dispatch {
+    ids: std::sync::Arc<parking_lot::RwLock<Option<std::sync::Arc<IdDispatch>>>>,
     /// predicate → the groups that read its edges at their subject
     out: FxHashMap<NamedNode, Vec<GroupRef>>,
     /// predicate → the groups that read its edges at their object
@@ -200,7 +201,54 @@ struct Dispatch {
     shape_classes: Vec<Option<Vec<usize>>>,
 }
 
+/// Only the generation's immutable vocabulary is cached. A write may
+/// reuse a rolled-back delta slot, so delta predicates always use the
+/// current snapshot's lexical lookup.
+#[derive(Debug)]
+struct IdDispatch {
+    generation: u64,
+    predicates: FxHashMap<Id, (NamedNode, bool, bool)>,
+}
+
 impl Dispatch {
+    fn ids(
+        &self,
+        view: &Snapshot,
+        check: &impl Fn() -> sparkles_core::Result<()>,
+    ) -> sparkles_core::Result<std::sync::Arc<IdDispatch>> {
+        let generation = view.generation.uid;
+        if let Some(ids) = self
+            .ids
+            .read()
+            .as_ref()
+            .filter(|ids| ids.generation == generation)
+        {
+            return Ok(ids.clone());
+        }
+        let mut predicates = FxHashMap::default();
+        for name in self.out.keys().chain(self.inn.keys()) {
+            check()?;
+            if let Some(id) = view.lookup_iri(name.as_str())
+                && id.tag() == sparkles_core::id::Tag::Vocab
+            {
+                predicates.insert(
+                    id,
+                    (
+                        name.clone(),
+                        self.out.contains_key(name),
+                        self.inn.contains_key(name),
+                    ),
+                );
+            }
+        }
+        let ids = std::sync::Arc::new(IdDispatch {
+            generation,
+            predicates,
+        });
+        *self.ids.write() = Some(ids.clone());
+        Ok(ids)
+    }
+
     fn new(plans: &[Option<Plan>], class_only: &[Option<Vec<NamedNode>>]) -> Dispatch {
         let mut d = Dispatch {
             shape_classes: vec![None; plans.len()],
@@ -320,20 +368,38 @@ impl<'a> Changed<'a> {
         let mut types: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
         let classes = dispatch.filter(|d| !d.class_groups.is_empty());
         let ty = classes.and_then(|_| view.lookup_iri(rdf::TYPE.as_str()));
+        let mut ids = None;
         for &[s, p, o] in changes {
             check()?;
             let bucket = match buckets.entry(p) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let Some(Term::NamedNode(name)) = view.term(p) else {
-                        return Err(sparkles_core::Error::invalid(
-                            "invalid SHACL change predicate",
-                        )
-                        .into());
-                    };
-                    let (out, inn) = match dispatch {
-                        Some(d) => (d.out.contains_key(&name), d.inn.contains_key(&name)),
-                        None => (true, true),
+                    let (name, out, inn) = if let Some(d) = dispatch
+                        && p.tag() == sparkles_core::id::Tag::Vocab
+                    {
+                        if ids.is_none() {
+                            ids = Some(d.ids(view, &check)?);
+                        }
+                        let Some(entry) = ids.as_ref().unwrap().predicates.get(&p) else {
+                            e.insert(None);
+                            if ty == Some(p) {
+                                types.entry(o).or_default().push(s);
+                            }
+                            continue;
+                        };
+                        entry.clone()
+                    } else {
+                        let Some(Term::NamedNode(name)) = view.term(p) else {
+                            return Err(sparkles_core::Error::invalid(
+                                "invalid SHACL change predicate",
+                            )
+                            .into());
+                        };
+                        let (out, inn) = match dispatch {
+                            Some(d) => (d.out.contains_key(&name), d.inn.contains_key(&name)),
+                            None => (true, true),
+                        };
+                        (name, out, inn)
                     };
                     e.insert((out || inn).then(|| Bucket {
                         name,
@@ -556,6 +622,7 @@ impl<'a> Changed<'a> {
 /// The incremental analysis of a shapes graph.
 #[derive(Clone, Debug, Default)]
 pub struct Model {
+    globals: Vec<(ShapeId, Fallback)>,
     producer_refused: bool,
     /// per shape: `None` for shapes that are not validated on their own (no targets, or
     /// deactivated)
@@ -1201,6 +1268,8 @@ pub(crate) fn steps(p: &PropertyPath) -> Vec<(Vec<PropertyPath>, NamedNode, Dir)
     }
 }
 
+type AffectedShapes = std::collections::BTreeMap<ShapeId, Option<Vec<Id>>>;
+
 impl Model {
     /// Analyze the shapes with targets.
     pub fn new(shapes: &Shapes) -> Model {
@@ -1398,6 +1467,14 @@ impl Model {
         }
         let dispatch = (!controlled).then(|| Dispatch::new(&plans, &class_only));
         Model {
+            globals: plans
+                .iter()
+                .enumerate()
+                .filter_map(|(si, p)| match p {
+                    Some(Plan::Global(f)) => Some((si, *f)),
+                    _ => None,
+                })
+                .collect(),
             producer_refused: a.producer_refused,
             plans,
             reads,
@@ -1410,10 +1487,7 @@ impl Model {
 
     /// The shapes validated in full whatever the write, and why.
     pub fn global(&self) -> impl Iterator<Item = (ShapeId, Fallback)> + '_ {
-        self.plans.iter().enumerate().filter_map(|(si, p)| match p {
-            Some(Plan::Global(f)) => Some((si, *f)),
-            _ => None,
-        })
+        self.globals.iter().copied()
     }
 
     /// Whether shape `si` is validated on its own (it has targets and is active).
@@ -1463,6 +1537,7 @@ impl Model {
     /// and each shape reads its groups' buckets in turn, so the focus budget stops a
     /// write as soon as one shape passes it, before the nodes of later shapes are
     /// gathered.
+    #[cfg(test)]
     pub(crate) fn affected(
         &self,
         view: &Snapshot,
@@ -1472,6 +1547,32 @@ impl Model {
         last_focus: &[Option<usize>],
         opts: Option<&crate::ValidateOptions>,
     ) -> anyhow::Result<Result<Vec<Option<Vec<Id>>>, Fallback>> {
+        Ok(self
+            .affected_sparse(view, states, changes, tuning, last_focus, opts)?
+            .map(|mut sparse| {
+                self.plans
+                    .iter()
+                    .enumerate()
+                    .map(|(si, plan)| {
+                        sparse
+                            .remove(&si)
+                            .unwrap_or_else(|| matches!(plan, Some(Plan::Local(_))).then(Vec::new))
+                    })
+                    .collect()
+            }))
+    }
+
+    /// Only reached shapes occur in this map. A missing entry needs no
+    /// evaluation. A present entry with no nodes requests the whole shape.
+    pub(crate) fn affected_sparse(
+        &self,
+        view: &Snapshot,
+        states: [Option<&DataGraph>; 2],
+        changes: &[[Id; 3]],
+        tuning: &Tuning,
+        last_focus: &[Option<usize>],
+        opts: Option<&crate::ValidateOptions>,
+    ) -> anyhow::Result<Result<AffectedShapes, Fallback>> {
         let defaults = crate::ValidateOptions::default();
         let controls = opts.unwrap_or(&defaults);
         let check = || bounded::check_controls(controls, controls.deadline);
@@ -1496,12 +1597,7 @@ impl Model {
         let mut visited = 0usize;
         let mut total = 0usize;
         let mut cache: FxHashMap<&[PropertyPath], CPath> = FxHashMap::default();
-        // the shapes no change reaches are validated on no node
-        let mut out = Vec::new();
-        for plan in &self.plans {
-            check()?;
-            out.push(matches!(plan, Some(Plan::Local(_))).then(Vec::new));
-        }
+        let mut out = AffectedShapes::new();
         // A disconnected pattern can change the result for every target, but
         // only when the delta matches it. Resolve constants in the post vocabulary
         // (it includes deleted terms), without scanning either data graph.
@@ -1522,7 +1618,7 @@ impl Model {
                         return Ok(Err(Fallback::Budget));
                     }
                     visited += 1;
-                    if out[si].is_none() {
+                    if matches!(out.get(&si), Some(None)) {
                         continue;
                     }
                     let watch = &self.watches[index];
@@ -1533,7 +1629,7 @@ impl Model {
                             == Some(id))
                     };
                     if matches(&watch.subject, s)? && matches(&watch.object, o)? {
-                        out[si] = None;
+                        out.insert(si, None);
                     }
                 }
             }
@@ -1544,7 +1640,7 @@ impl Model {
                 reached.next();
                 continue;
             };
-            if out[si].is_none() {
+            if matches!(out.get(&si), Some(None)) {
                 reached.next();
                 continue;
             }
@@ -1634,7 +1730,9 @@ impl Model {
                 ordered.push(node);
             }
             sparkles_budget::sort_checked(&mut ordered, check)?;
-            out[si] = Some(ordered);
+            if !ordered.is_empty() {
+                out.insert(si, Some(ordered));
+            }
         }
         Ok(Ok(out))
     }

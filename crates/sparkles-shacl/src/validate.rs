@@ -187,7 +187,7 @@ fn validate_impl(
         shapes,
         || controls.check(),
     )?;
-    let mut engine = Engine::new_checked(shapes, &data, ids, opts, controls)?;
+    let mut engine = Engine::new_checked(shapes, &data, ids, opts, controls, None)?;
     engine.query_limits = query.cloned();
     if let Some(q) = query {
         engine.conforms_memo.tighten_budget(q.max_memory_bytes);
@@ -356,11 +356,12 @@ pub(crate) fn validate_selected(
     opts: &ValidateOptions,
     sel: &[Sel],
     ids_of: Option<&Snapshot>,
+    compilation: Option<&Compilation>,
 ) -> Result<Vec<ShapeRun>> {
-    let mut sel = sel.to_vec();
+    let mut sel = std::borrow::Cow::Borrowed(sel);
     if let Some(after) = ids_of {
         let known = data.snap.dvocab_len;
-        for s in &mut sel {
+        for s in sel.to_mut() {
             if let Sel::Nodes(nodes) | Sel::Admitted(nodes) = s {
                 for n in nodes.iter_mut() {
                     // a delta id past the snapshot's vocabulary: a term it does not have
@@ -372,8 +373,55 @@ pub(crate) fn validate_selected(
             }
         }
     }
-    let engine = Engine::new(shapes, data, ids.to_vec(), opts)?;
+    let engine = Engine::new_checked(
+        shapes,
+        data,
+        ids.to_vec(),
+        opts,
+        ValidationControls::new(opts),
+        compilation,
+    )?;
     engine.run_shapes(&sel)
+}
+
+/// Evaluate only selected guard targets, in schema order. Dependencies
+/// can still use the complete shape graph and the ordinary recursion stack.
+pub(crate) fn validate_sparse(
+    data: &mut DataGraph,
+    ids: &[Id],
+    shapes: &Shapes,
+    opts: &ValidateOptions,
+    mut sel: Vec<(ShapeId, Sel)>,
+    ids_of: Option<&Snapshot>,
+    compilation: &Compilation,
+) -> Result<Vec<ShapeRun>> {
+    if sel.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(after) = ids_of {
+        let known = data.snap.dvocab_len;
+        for (_, s) in &mut sel {
+            if let Sel::Nodes(nodes) | Sel::Admitted(nodes) = s {
+                for id in nodes {
+                    if id.tag() == sparkles_core::id::Tag::Delta
+                        && id.payload() >= known
+                        && let Some(t) = after.term(*id)
+                    {
+                        *id = data.resolve(&t, shapes.bnodes_in_store);
+                    }
+                }
+            }
+        }
+    }
+    let engine = Engine::new_checked(
+        shapes,
+        data,
+        ids.to_vec(),
+        opts,
+        ValidationControls::new(opts),
+        Some(compilation),
+    )?;
+    sel.iter().map(|(si, s)| engine.run_shape(*si, s)).collect()
 }
 
 /// Result path of a raw result.
@@ -447,21 +495,39 @@ impl Cx {
     }
 }
 
+/// Owned by one immutable shapes graph. Data caches and recursion
+/// state stay local to each engine.
+#[derive(Default)]
+pub(crate) struct Compilation {
+    strat: std::sync::OnceLock<Arc<ShapeStratification>>,
+    paths: parking_lot::RwLock<Option<CompiledPaths>>,
+}
+
+#[derive(Clone)]
+struct CompiledPaths {
+    generation: u64,
+    paths: Arc<Vec<Option<CPath>>>,
+    expr_paths: Arc<Vec<Option<CPath>>>,
+    path_arena: Arc<PathArena>,
+    shape_subpaths: Arc<Vec<Option<SubPathId>>>,
+    has_complex_path: bool,
+}
+
 pub(crate) struct Engine<'a> {
     pub shapes: &'a Shapes,
     pub data: &'a DataGraph,
     /// store id of each term of the shapes' term table
     pub ids: Vec<Id>,
-    pub(crate) paths: Vec<Option<CPath>>,
+    pub(crate) paths: Arc<Vec<Option<CPath>>>,
     /// the compiled path of each `shnex:pathValues` expression
-    pub expr_paths: Vec<Option<CPath>>,
+    pub expr_paths: Arc<Vec<Option<CPath>>>,
     /// Canonical inverse-pushed sub-path arena for complex property paths.
-    path_arena: PathArena,
+    path_arena: Arc<PathArena>,
     /// Lowered sub-path id for each complex shape path (`None` for node or simple predicate shapes).
-    shape_subpaths: Vec<Option<SubPathId>>,
+    shape_subpaths: Arc<Vec<Option<SubPathId>>>,
     /// Query-scoped bounded suffix & closure cache for complex property paths.
     pub(crate) path_cache: PathCache,
-    strat: ShapeStratification,
+    strat: Arc<ShapeStratification>,
     conforms_memo: ConformsMemo,
     pub(crate) parallel: bool,
     pub(crate) pool: Option<Arc<rayon::ThreadPool>>,
@@ -505,7 +571,7 @@ impl<'a> Engine<'a> {
         ids: Vec<Id>,
         opts: &ValidateOptions,
     ) -> Result<Engine<'a>> {
-        Self::new_checked(shapes, data, ids, opts, ValidationControls::new(opts))
+        Self::new_checked(shapes, data, ids, opts, ValidationControls::new(opts), None)
     }
 
     fn new_checked(
@@ -514,63 +580,108 @@ impl<'a> Engine<'a> {
         ids: Vec<Id>,
         opts: &ValidateOptions,
         controls: ValidationControls,
+        compilation: Option<&Compilation>,
     ) -> Result<Engine<'a>> {
-        let mut lookup = |n: &NamedNode| {
-            data.snap
-                .lookup_iri(n.as_str())
-                .unwrap_or(Id::local(u64::MAX >> 8))
-        };
         let check = || controls.check();
         check()?;
-        let mut compile = |path: &PropertyPath| {
-            if controls.active() {
-                CPath::compile_checked(path, &mut lookup, &check)
-            } else {
-                Ok(CPath::compile(path, &mut lookup))
-            }
-        };
-        let expr_paths = shapes
-            .exprs
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                if i % 256 == 0 {
-                    check()?;
-                }
-                Ok(match e {
-                    crate::nodeexpr::Expr::PathValues { path, .. } => Some(compile(path)?),
-                    _ => None,
-                })
-            })
-            .collect::<sparkles_core::Result<Vec<_>>>()?;
-        let paths = shapes
-            .shapes
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                if i % 256 == 0 {
-                    check()?;
-                }
-                s.path.as_ref().map(&mut compile).transpose()
-            })
-            .collect::<sparkles_core::Result<Vec<_>>>()?;
-        let mut path_arena = PathArena::default();
-        let mut has_complex_path = false;
-        let mut shape_subpaths = Vec::with_capacity(paths.len());
-        for (i, path) in paths.iter().enumerate() {
-            if i.is_multiple_of(256) {
-                check()?;
-            }
-            let sub = match path {
-                Some(p) if crate::sweep::simple_pred(p).is_none() => {
-                    has_complex_path = true;
-                    Some(path_arena.lower_checked(p, &check)?)
-                }
-                _ => None,
+        let generation = data.snap.generation.uid;
+        let cached = compilation.and_then(|c| {
+            c.paths
+                .read()
+                .as_ref()
+                .filter(|x| x.generation == generation)
+                .cloned()
+        });
+        let CompiledPaths {
+            paths,
+            expr_paths,
+            path_arena,
+            shape_subpaths,
+            has_complex_path,
+            ..
+        } = if let Some(paths) = cached {
+            paths
+        } else {
+            // Only immutable vocabulary IDs survive a rejected candidate.
+            let mut stable = true;
+            let mut lookup = |n: &NamedNode| {
+                let id = data
+                    .snap
+                    .lookup_iri(n.as_str())
+                    .unwrap_or(Id::local(u64::MAX >> 8));
+                stable &= id.tag() == sparkles_core::id::Tag::Vocab;
+                id
             };
-            shape_subpaths.push(sub);
-        }
-        let strat = ShapeStratification::build(shapes, &check)?;
+            let mut compile = |path: &PropertyPath| {
+                if controls.active() {
+                    CPath::compile_checked(path, &mut lookup, &check)
+                } else {
+                    Ok(CPath::compile(path, &mut lookup))
+                }
+            };
+            let expr_paths = shapes
+                .exprs
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    if i % 256 == 0 {
+                        check()?;
+                    }
+                    Ok(match e {
+                        crate::nodeexpr::Expr::PathValues { path, .. } => Some(compile(path)?),
+                        _ => None,
+                    })
+                })
+                .collect::<sparkles_core::Result<Vec<_>>>()?;
+            let paths = shapes
+                .shapes
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    if i % 256 == 0 {
+                        check()?;
+                    }
+                    s.path.as_ref().map(&mut compile).transpose()
+                })
+                .collect::<sparkles_core::Result<Vec<_>>>()?;
+            let mut path_arena = PathArena::default();
+            let mut has_complex_path = false;
+            let mut shape_subpaths = Vec::with_capacity(paths.len());
+            for (i, path) in paths.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    check()?;
+                }
+                let sub = match path {
+                    Some(p) if crate::sweep::simple_pred(p).is_none() => {
+                        has_complex_path = true;
+                        Some(path_arena.lower_checked(p, &check)?)
+                    }
+                    _ => None,
+                };
+                shape_subpaths.push(sub);
+            }
+            let compiled = CompiledPaths {
+                generation,
+                paths: Arc::new(paths),
+                expr_paths: Arc::new(expr_paths),
+                path_arena: Arc::new(path_arena),
+                shape_subpaths: Arc::new(shape_subpaths),
+                has_complex_path,
+            };
+            if stable && let Some(c) = compilation {
+                *c.paths.write() = Some(compiled.clone());
+            }
+            compiled
+        };
+        let strat = if let Some(s) = compilation.and_then(|c| c.strat.get()) {
+            s.clone()
+        } else {
+            let strat = Arc::new(ShapeStratification::build(shapes, &check)?);
+            if let Some(c) = compilation {
+                let _ = c.strat.set(strat.clone());
+            }
+            strat
+        };
         let conforms_memo = ConformsMemo::new(opts.query_memory);
         let path_cache = PathCache::new(
             opts.query_memory,
@@ -698,48 +809,50 @@ impl<'a> Engine<'a> {
     /// Validate each shape with targets on the focus nodes `sel` picks for it, in shape
     /// order: the results and the number of focus nodes of every shape.
     fn run_shapes(&self, sel: &[Sel]) -> Result<Vec<ShapeRun>> {
-        let mut runs = Vec::with_capacity(self.shapes.shapes.len());
-        for (si, shape) in self.shapes.shapes.iter().enumerate() {
-            let mut run = ShapeRun::default();
-            if shape.targets.is_empty() || shape.deactivated {
-                runs.push(run);
-                continue;
-            }
-            self.check_limits()?;
-            let focus = match &sel[si] {
-                Sel::Skip => {
-                    runs.push(run);
-                    continue;
-                }
-                Sel::All => self.focus_nodes(si)?,
-                Sel::Admitted(nodes) => nodes.clone(),
-                Sel::Nodes(nodes) => {
-                    let mut seen = FxHashSet::default();
-                    let mut out = Vec::new();
-                    for &f in nodes {
-                        if seen.insert(f) && self.is_target(si, f)? {
-                            out.push(f);
-                        }
-                    }
-                    out
-                }
-            };
-            run.focus = focus.len();
-            if !self.has_result_cap()
-                && (focus.len() >= crate::sweep::SWEEP_MIN_FOCUS
-                    || (focus.len() >= 2 && self.shape_has_batchable_sparql(si)?))
-            {
-                let mut sorted_focus = focus;
-                sorted_focus.sort_unstable();
-                sorted_focus.dedup();
-                self.validate_shape_batch(si, &sorted_focus, &[], &mut run.results)?;
-                self.check_limits()?;
-            } else {
-                run.results = self.run_focus_slice(si, &focus, None, &[])?;
-            }
-            runs.push(run);
+        sel.iter()
+            .enumerate()
+            .map(|(si, s)| self.run_shape(si, s))
+            .collect()
+    }
+
+    fn run_shape(&self, si: ShapeId, sel: &Sel) -> Result<ShapeRun> {
+        let shape = &self.shapes.shapes[si];
+        let mut run = ShapeRun::default();
+        if shape.targets.is_empty() || shape.deactivated {
+            return Ok(run);
         }
-        Ok(runs)
+        self.check_limits()?;
+        let focus = match sel {
+            Sel::Skip => {
+                return Ok(run);
+            }
+            Sel::All => self.focus_nodes(si)?,
+            Sel::Admitted(nodes) => nodes.clone(),
+            Sel::Nodes(nodes) => {
+                let mut seen = FxHashSet::default();
+                let mut out = Vec::new();
+                for &f in nodes {
+                    if seen.insert(f) && self.is_target(si, f)? {
+                        out.push(f);
+                    }
+                }
+                out
+            }
+        };
+        run.focus = focus.len();
+        if !self.has_result_cap()
+            && (focus.len() >= crate::sweep::SWEEP_MIN_FOCUS
+                || (focus.len() >= 2 && self.shape_has_batchable_sparql(si)?))
+        {
+            let mut sorted_focus = focus;
+            sorted_focus.sort_unstable();
+            sorted_focus.dedup();
+            self.validate_shape_batch(si, &sorted_focus, &[], &mut run.results)?;
+            self.check_limits()?;
+        } else {
+            run.results = self.run_focus_slice(si, &focus, None, &[])?;
+        }
+        Ok(run)
     }
 
     fn run_focus_slice(
