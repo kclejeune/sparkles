@@ -716,6 +716,7 @@ pub fn controlled_write<T: Send + 'static>(
 
 /// Like [`controlled`], reusing a pre-parsed cancellation flag, additional
 /// cancellation sources, and absolute deadline so multi-phase operations share one budget.
+#[cfg(feature = "shacl")]
 pub(crate) fn controlled_with_deadline<T: Send + 'static>(
     py: Python<'_>,
     cancel: Arc<AtomicBool>,
