@@ -2649,6 +2649,8 @@ pub struct Saturation {
     /// set while a run classifies again with the states of the automata deferred, past
     /// the memory budget of the Horn rules (F24, "Deferred states of the Horn rules")
     horn_defer: bool,
+    /// Only disposable, fresh Horn components may reorder the two exact attempts.
+    predict_defer: bool,
     /// the last run was to defer the states of the automata and its index had none, so
     /// it stopped with a memory error before its saturation
     defer_found_none: bool,
@@ -6364,6 +6366,7 @@ impl Saturation {
             clash_tests_only: false,
             split_sources: 0,
             horn_defer: false,
+            predict_defer: false,
             defer_found_none: false,
             no_counting: false,
             no_per_holder: false,
@@ -11495,6 +11498,7 @@ impl Saturation {
             && self.dl_attempt
             && self.dl_worked.load(Ordering::Relaxed);
         let mut dl_over = None;
+        let mut predicted = false;
         if let Err(Error::Memory { used, .. }) = r
             && self.dl_tried
             && !limits.el_only
@@ -11512,6 +11516,9 @@ impl Saturation {
             }
             self.reset_empty();
             self.skip_dl = true;
+            // A fresh, disposable fallback may schedule the certified
+            // deferred run first. It never reuses an incremental program.
+            self.predict_defer = horn::defer_retries() && !limits.partial && !self.horn_lower;
             r = self.run(
                 axioms,
                 None,
@@ -11522,9 +11529,13 @@ impl Saturation {
                 with_taxonomy,
                 AttemptProvenance::Ineligible,
             );
+            predicted = self.horn_defer;
+            self.horn_defer = false;
+            self.predict_defer = false;
             self.skip_dl = false;
             dl_over = Some(used);
             r = r.map(|(consistent, taxonomy, mut stats)| {
+                stats.horn_deferred |= predicted;
                 stats.dl_over_budget = true;
                 stats.dl_attempt_over = attempt_over;
                 stats.peak_memory = stats.peak_memory.max(used);
@@ -11532,18 +11543,14 @@ impl Saturation {
             });
         }
         if let Err(Error::Memory { used, limit }) = r
-            && self.horn_tried
+            && (self.horn_tried || predicted)
             && !limits.el_only
             && !self.partial_over
             && !self.numeric_halt
             && horn::defer_retries()
         {
-            // The Horn rules passed their budget or the caller's: the run starts again
-            // with the states of the automata deferred, which takes the same axioms in
-            // fewer contexts of conjunctions (F24, "Deferred states of the Horn rules").
-            // The run that passed the budget took the Horn rules, with Tier D skipped or
-            // declined, so this one skips Tier D. The run that finds no state to defer,
-            // or passes the budget too, leaves the first run's error.
+            // Try the other exact schedule. In particular, a prediction
+            // with no certified states must still run the eager program.
             #[cfg(test)]
             {
                 self.merge.clear();
@@ -11552,7 +11559,7 @@ impl Saturation {
             }
             self.reset_empty();
             self.skip_dl = true;
-            self.horn_defer = true;
+            self.horn_defer = !predicted;
             let again = self.run(
                 axioms,
                 None,
@@ -11569,7 +11576,7 @@ impl Saturation {
             self.horn_tried = true;
             r = match again {
                 Ok((consistent, taxonomy, mut stats)) => {
-                    stats.horn_deferred = true;
+                    stats.horn_deferred = !predicted;
                     if let Some(d) = dl_over {
                         stats.dl_over_budget = true;
                         stats.dl_attempt_over = attempt_over;
@@ -14237,6 +14244,9 @@ impl Saturation {
                     .map(|(k, _)| *k),
             );
             if let Some(h) = ax.horn.as_deref_mut() {
+                if self.predict_defer && horn::high_fanout(h, &self.interner, || poll(limits))? {
+                    self.horn_defer = true;
+                }
                 h.defer_requested = self.horn_defer || horn::defer_always();
             }
         }
@@ -15957,6 +15967,9 @@ impl Saturation {
         retained_norm::HANDBACKS_TAKEN.with(|c| c.set(c.get() + 1));
         let (mut ax, mut ix, mut normalized_peak, outside_el, visible_named_classes, premises) =
             built?;
+        // A fresh component may have chosen the deferred attempt during
+        // normalization. As for a retry it cannot publish reusable contexts.
+        let horn_defer = horn_defer || self.horn_defer;
         // the build asks for a data attempt, or for the pass without it (roadmap item 768)
         if self.dl_data_next.is_some() {
             return Ok(ControlFlow::Break(LateRestart::Data {

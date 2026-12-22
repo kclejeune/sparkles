@@ -2088,27 +2088,82 @@ impl Witnesses<'_> {
                 }
             }
         }
-        let mut kept = Vec::with_capacity(count);
-        'next: for (_, n, i) in ranked.into_iter().rev() {
-            proof_step(work, scratch.out)?;
-            if !kept.is_empty()
-                && self.holds(n, |x| common.contains(&x) || proves(scratch.out, TOP, x))
-            {
-                continue;
-            }
-            for &a in &kept {
+        // For sparse atomic batches index only the queried facts. The ranked
+        // vector stays intact so every decision still has exactly the same
+        // earlier witnesses. A conjunction must have a single supporter, so
+        // keep the pairwise check for batches containing one. The current
+        // context uses its live subsumers instead of its frozen proof row.
+        const KEYS: usize = 4096;
+        let mut indexed = (64..=KEYS).contains(&ranked.len()) && defer(self.ix).is_none();
+        if indexed {
+            for &(rank, n, _) in &ranked {
                 proof_step(work, scratch.out)?;
-                if self.holds(n, |x| {
-                    if a == me {
-                        self.subs.contains(&x)
-                    } else {
-                        proves(scratch.out, a, x)
-                    }
-                }) {
-                    continue 'next;
+                if n != me
+                    && (rank > 32
+                        || n as usize >= self.ix.head_len()
+                        || matches!(self.ix.head(n).node, Node::Conj(..)))
+                {
+                    indexed = false;
+                    break;
                 }
             }
-            kept.push(n);
+        }
+        // Use the already admitted kept vector as the sorted key array.
+        // Coverage bits describe these keys, independently of link order.
+        let mut kept = Vec::with_capacity(count);
+        let mut covered = [0u64; KEYS / 64];
+        if indexed {
+            for &(_, n, _) in &ranked {
+                proof_step(work, scratch.out)?;
+                kept.push(n);
+            }
+            sort_expression_ids(&mut kept, &mut |_| proof_step(work, scratch.out))?;
+        }
+        let mut any = false;
+        let mut kept_me = false;
+        let mut kept_other = false;
+        'next: for (_, n, i) in ranked.into_iter().rev() {
+            proof_step(work, scratch.out)?;
+            if any && self.holds(n, |x| common.contains(&x) || proves(scratch.out, TOP, x)) {
+                continue;
+            }
+            if indexed {
+                let j = kept.binary_search(&n).unwrap();
+                // me ranks first, even when it is itself a conjunction.
+                if (kept_me && self.holds(n, |x| self.subs.contains(&x)))
+                    || (n == TOP && kept_other)
+                    || covered[j / 64] & (1 << (j % 64)) != 0
+                {
+                    continue;
+                }
+                if n == me {
+                    kept_me = true;
+                } else {
+                    kept_other = true;
+                    covered[j / 64] |= 1 << (j % 64);
+                    for e in scratch.out.proven(n).unwrap_or_default() {
+                        proof_step(work, scratch.out)?;
+                        if let Ok(j) = kept.binary_search(e) {
+                            covered[j / 64] |= 1 << (j % 64);
+                        }
+                    }
+                }
+            } else {
+                for &a in &kept {
+                    proof_step(work, scratch.out)?;
+                    if self.holds(n, |x| {
+                        if a == me {
+                            self.subs.contains(&x)
+                        } else {
+                            proves(scratch.out, a, x)
+                        }
+                    }) {
+                        continue 'next;
+                    }
+                }
+                kept.push(n);
+            }
+            any = true;
             for &f in fs {
                 proof_step(work, scratch.out)?;
                 if !(if n == me {
@@ -2193,6 +2248,72 @@ fn compact_fillers<const WORDS: usize, const N: usize>(
         }
     }
     Ok(end)
+}
+
+/// Counts replace the quadratic supporter bitmap for wide sparse batches.
+/// Each accepted row contributes one vote per proved filler. When a later
+/// row displaces it, replay just that row to retract its votes. In particular
+/// an incomplete proof of A -> B -> C must not be treated as A -> C.
+/// The fixed workspace bounds stack use and never changes pool admission.
+#[inline(never)]
+fn sparse_fillers(
+    ix: &Index,
+    fs: &mut [Ex],
+    work: &mut usize,
+    out: &impl Sink,
+) -> Result<Option<usize>, ()> {
+    const MAX: usize = 4096;
+    if fs.len() > MAX {
+        return Ok(None);
+    }
+    let mut entries = 0usize;
+    for &v in fs.iter() {
+        proof_step(work, out)?;
+        entries = entries.saturating_add(out.proven(v).map_or(0, <[Ex]>::len));
+        if entries > fs.len() * 32 {
+            return Ok(None);
+        }
+    }
+    let mut votes = [0u16; MAX];
+    let mut live = [false; MAX];
+    for (i, &v) in fs.iter().enumerate() {
+        proof_step(work, out)?;
+        if v == TOP
+            || (!matches!(ix.head(v).node, Node::Nominal(_))
+                && (votes[i] != 0 || proves(out, TOP, v)))
+        {
+            continue;
+        }
+        live[i] = true;
+        for &e in out.proven(v).unwrap_or_default() {
+            proof_step(work, out)?;
+            let Ok(j) = fs.binary_search(&e) else {
+                continue;
+            };
+            if j > i {
+                votes[j] += 1;
+            } else if j < i && live[j] && !matches!(ix.head(e).node, Node::Nominal(_)) {
+                live[j] = false;
+                for &old in out.proven(e).unwrap_or_default() {
+                    proof_step(work, out)?;
+                    if old > v
+                        && let Ok(k) = fs.binary_search(&old)
+                    {
+                        votes[k] -= 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut end = 0;
+    for i in 0..fs.len() {
+        proof_step(work, out)?;
+        if live[i] {
+            fs[end] = fs[i];
+            end += 1;
+        }
+    }
+    Ok(Some(end))
 }
 
 // For one worker and one frozen proof table the same raw fillers give
@@ -2453,6 +2574,11 @@ fn flush_r3<S: Sink, const DEFER: bool>(
             end = compact_fillers::<1, 64>(ix, &mut fs[..end], scan_work, scratch.out).ok()?;
         } else if prune && (65..=256).contains(&end) {
             end = compact_fillers::<4, 256>(ix, &mut fs[..end], scan_work, scratch.out).ok()?;
+        } else if prune
+            && end > 256
+            && let Some(len) = sparse_fillers(ix, &mut fs[..end], scan_work, scratch.out).ok()?
+        {
+            end = len;
         } else if prune {
             let mut out_len = 0usize;
             'antichain: for i in 0..end {
@@ -5528,6 +5654,50 @@ mod tests {
                 compact_fillers::<4, 256>(&ix, &mut fs, &mut 0, &p)
             }
             .unwrap();
+            assert_eq!(&fs[..end], want);
+        }
+    }
+
+    #[test]
+    fn sparse_votes_retract_displaced_supporters_and_preserve_order() {
+        struct Rows(Vec<Vec<Ex>>);
+        impl Sink for Rows {
+            fn me(&mut self, _: Concl) {
+                unreachable!()
+            }
+            fn send(&mut self, _: Ex, _: Concl) {
+                unreachable!()
+            }
+            fn proven(&self, e: Ex) -> Option<&[Ex]> {
+                self.0.get(e as usize).map(Vec::as_slice)
+            }
+        }
+        let (ix, cs) = index(1024);
+        let mut p = Rows(vec![Vec::new(); 2048]);
+        p.0[TOP as usize] = vec![cs[3]];
+        for (i, &v) in cs.iter().enumerate() {
+            let row = &mut p.0[v as usize];
+            if i % 4 == 0 {
+                row.push(cs[i + 2]);
+            } else if i % 4 == 1 {
+                row.push(cs[i - 1]);
+            }
+            if i >= 8 {
+                row.extend((0..7).map(|j| cs[(i * 137 + j * 29) % cs.len()]));
+            }
+            row.sort_unstable();
+            row.dedup();
+        }
+        for n in [257, 512, 1024] {
+            let mut fs = cs[..n].to_vec();
+            let mut want = Vec::new();
+            for &v in &fs {
+                if !proves(&p, TOP, v) && !want.iter().any(|&a| proves(&p, a, v)) {
+                    want.retain(|&a| !proves(&p, v, a));
+                    want.push(v);
+                }
+            }
+            let end = sparse_fillers(&ix, &mut fs, &mut 0, &p).unwrap().unwrap();
             assert_eq!(&fs[..end], want);
         }
     }

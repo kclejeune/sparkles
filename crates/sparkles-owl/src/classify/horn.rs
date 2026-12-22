@@ -788,6 +788,81 @@ impl HornIx {
     }
 }
 
+/// Estimate the product of candidate unfoldings and incoming fillers from
+/// the normalized expression index. This is only a scheduling hint. Many
+/// pairs never meet, and only defer_states can certify dependency groups.
+/// Bound the role directory on the stack and decline larger vocabularies.
+pub(super) fn high_fanout(
+    ax: &HornAx,
+    it: &Interner,
+    mut poll: impl FnMut() -> Result<(), super::Error>,
+) -> Result<bool, super::Error> {
+    const ROLES: usize = 4096;
+    const PRODUCTS: u64 = 5_000_000;
+    if ax.autos.is_empty() || it.roles.len() > ROLES || it.nodes.len() < 4096 {
+        return Ok(false);
+    }
+    let mut fillers = [0u32; ROLES];
+    for (i, node) in it.nodes.iter().enumerate() {
+        if i.is_multiple_of(POLL_WORK) {
+            poll()?;
+        }
+        if let Node::Exist(r, _) = *node {
+            let Some(count) = fillers.get_mut(r as usize) else {
+                return Ok(false);
+            };
+            *count = count.saturating_add(1);
+        }
+    }
+    let mut score = 0u64;
+    for (&r, nfa) in &ax.autos {
+        poll()?;
+        let Some(&width) = fillers.get(r as usize) else {
+            return Ok(false);
+        };
+        // An existential can induce an unfolding on the inverse role.
+        // Count a role only once, even for a symmetric role.
+        let inverse = it
+            .roles
+            .get(r as usize)
+            .and_then(|name| inverse(it, name))
+            .filter(|&inv| inv != r)
+            .and_then(|inv| fillers.get(inv as usize))
+            .copied()
+            .unwrap_or(0);
+        score = score.saturating_add(
+            u64::from(width)
+                .saturating_mul(u64::from(inverse.max(width)))
+                .saturating_mul(u64::from(nfa.states)),
+        );
+    }
+    Ok(score > PRODUCTS)
+}
+
+#[test]
+fn fanout_hint_requires_an_automaton_and_polls_the_scan() {
+    let mut it = Interner::new();
+    let r = it.object_role(&ObjectProperty::new("urn:r"));
+    let mut ax = HornAx::default();
+    for _ in 0..4096 {
+        let f = it.fresh_class();
+        it.node(Node::Exist(r, f));
+    }
+    assert!(!high_fanout(&ax, &it, || Ok(())).unwrap());
+    ax.autos.insert(
+        r,
+        Nfa {
+            states: 2,
+            ..Default::default()
+        },
+    );
+    assert!(high_fanout(&ax, &it, || Ok(())).unwrap());
+    assert!(matches!(
+        high_fanout(&ax, &it, || Err(super::Error::Cancelled)),
+        Err(super::Error::Cancelled)
+    ));
+}
+
 /// The bytes that [`defer_states`] holds at most for an index of `nodes` expressions and
 /// `roles`, beside the lists of the states, the transitions and the watched expressions,
 /// which are no longer than the told subsumers and the conjunctions that the index holds

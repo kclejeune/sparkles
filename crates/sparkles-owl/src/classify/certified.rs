@@ -96,6 +96,14 @@ impl Session<'_> {
         // stops before its saturation, and the component runs without deferring.
         let first = horn && self.defer.get() && horn::defer_retries();
         sat.horn_defer = first;
+        sat.predict_defer = horn
+            && !first
+            && horn::defer_retries()
+            && changes.is_none()
+            && sat.index.is_none()
+            && sat.kept.is_none()
+            && !sat.horn_lower
+            && !self.limits.partial;
         let mut r = sat.run(
             rows,
             changes,
@@ -106,8 +114,13 @@ impl Session<'_> {
             with_taxonomy,
             AttemptProvenance::Ineligible,
         );
+        let predicted = !first && sat.horn_defer;
+        sat.predict_defer = false;
         sat.horn_defer = false;
         let again = match &r {
+            Err(Error::Memory { .. }) if predicted && !sat.numeric_halt && !sat.partial_over => {
+                Some(false)
+            }
             Err(Error::Memory { .. }) if first && sat.defer_found_none => Some(false),
             Err(Error::Memory { .. })
                 if horn
@@ -122,7 +135,7 @@ impl Session<'_> {
             _ => None,
         };
         // whether the run whose answer the component keeps deferred the states
-        let mut deferred = first;
+        let mut deferred = first || predicted;
         if let Some(defer) = again {
             sat.reset_empty();
             sat.horn_defer = defer;
