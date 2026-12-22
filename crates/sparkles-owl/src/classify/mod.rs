@@ -16324,30 +16324,36 @@ impl Saturation {
                 limits.max_memory
             };
             let live = with_contexts(self, tables.saturating_add(retained_worlds));
-            let mut budget = diff_el::DiffBudget::new(limits, live, normalized_peak);
-            // Apply the Horn cap before debiting the shared grant. The
-            // normalization peak is credit already paid on this pass.
-            let admitted_scratch = live
-                .checked_add(scratch)
-                .is_some_and(|needed| defer_cap.is_none_or(|cap| needed <= cap))
-                && budget.check_peak(scratch).is_ok();
-            normalized_peak = budget.peak();
-            self.accepted_peak = self.accepted_peak.max(normalized_peak);
-            if admitted_scratch {
-                horn::defer_states(&mut ix, &|| {
+            let budget =
+                std::cell::RefCell::new(diff_el::DiffBudget::new(limits, live, normalized_peak));
+            // The initial grant and all later growth draw on the same paid
+            // peak. Check the Horn cap before asking the pool for a debit.
+            let admit = |bytes| {
+                live.checked_add(bytes)
+                    .is_some_and(|needed| defer_cap.is_none_or(|cap| needed <= cap))
+                    && budget.borrow_mut().check_peak(bytes).is_ok()
+            };
+            let table = if admit(scratch) {
+                let meter = crate::transform::Meter::new(Some(&admit));
+                horn::defer_states(&ix, &meter, &|| {
                     let r = poll(limits);
                     let stop = r.is_err();
                     if let Err(e) = r {
                         *stopped.borrow_mut() = Some(e);
                     }
                     stop
-                });
-            }
+                })
+            } else {
+                None
+            };
+            normalized_peak = budget.into_inner().peak();
+            self.accepted_peak = self.accepted_peak.max(normalized_peak);
             if let Some(e) = stopped.into_inner() {
                 return Err(e);
             }
-            if let Some(d) = ix.horn.as_ref().and_then(|h| h.defer.as_ref()) {
+            if let (Some(h), Some(d)) = (ix.horn.as_mut(), table) {
                 let bytes = d.bytes();
+                h.defer = Some(d);
                 rebuilt_ix_bytes = rebuilt_ix_bytes.saturating_add(bytes);
                 tables = tables.saturating_add(bytes);
             } else if self.horn_defer {

@@ -636,7 +636,8 @@ impl Defer {
         let lists64 = |v: &Vec<Vec<u64>>| {
             v.capacity() * size_of::<Vec<u64>>() + v.iter().map(|k| k.capacity() * 8).sum::<usize>()
         };
-        self.state.capacity() * 4
+        size_of::<Self>()
+            + self.state.capacity() * 4
             + self.states.capacity() * size_of::<DeferState>()
             + self.watch_at.capacity() * 4
             + self.watch.capacity() * 8
@@ -896,10 +897,9 @@ fn fanout_hint_requires_an_automaton_and_polls_the_scan() {
     ));
 }
 
-/// The bytes that [`defer_states`] holds at most for an index of `nodes` expressions and
-/// `roles`, beside the lists of the states, the transitions and the watched expressions,
-/// which are no longer than the told subsumers and the conjunctions that the index holds
-/// already.
+/// Initial reservation for the expression and role tables. This is only a
+/// starting grant. Multiple restrictions can share an entire told closure,
+/// so even the conjunction partners can exceed the size of the index.
 pub fn defer_scratch(nodes: usize, roles: &super::index::Roles) -> usize {
     // Exercise a grant larger than earlier normalization credit on a small fixture.
     #[cfg(test)]
@@ -921,10 +921,28 @@ pub fn defer_scratch(nodes: usize, roles: &super::index::Roles) -> usize {
         )
 }
 
+/// The flat need and conflict tables use half-open u32 ranges. If an
+/// offset cannot be represented, leave the entire unfolding eager.
+fn defer_range(start: usize, len: usize) -> Option<(u32, u32)> {
+    Some((
+        u32::try_from(start).ok()?,
+        u32::try_from(start.checked_add(len)?).ok()?,
+    ))
+}
+
+#[test]
+fn r3_deferred_offsets_cannot_wrap() {
+    let end = u32::MAX as usize;
+    assert_eq!(defer_range(end - 1, 1), Some((u32::MAX - 1, u32::MAX)));
+    assert_eq!(defer_range(end, 1), None);
+    assert_eq!(defer_range(1, usize::MAX), None);
+}
+
 /// Builds the tables of a run that defers the states of the automata
 /// ([`HornIx::defer`]), or none when `stop` says the run's deadline or cancellation came
-/// or the index has no such state. The work is linear in the told subsumers and the
-/// conjunctions of the index, and for each unfolding in the pairs of its transitions.
+/// or the index has no such state. A refused allocation or unrepresentable
+/// offset also returns none. The meter admits scratch and output together,
+/// including repeated visits to the same partners from different unfoldings.
 ///
 /// The unfolding of a negative existential restriction `∃t.Z ⊑ G` gives `Z` universals
 /// whose fillers are fresh classes, the states of the automaton, each with universals on
@@ -944,13 +962,43 @@ pub fn defer_scratch(nodes: usize, roles: &super::index::Roles) -> usize {
 ///   at-most restriction, is in no set of disjoint classes, and each conjunction it is in
 ///   has another operand that is no such node and holds none. The node's consequences at
 ///   a context are then those conjunctions, which the context's other subsumers decide.
-pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
-    let Some(h) = ix.horn.as_ref() else { return };
+pub fn defer_states(
+    ix: &super::index::Index,
+    meter: &crate::transform::Meter<'_>,
+    stop: &dyn Fn() -> bool,
+) -> Option<Box<Defer>> {
+    use crate::transform::Meter;
+
+    fn push<T>(meter: &Meter<'_>, v: &mut Vec<T>, x: T) -> Option<()> {
+        meter.push(v, x).then_some(())
+    }
+    fn extend<T: Copy>(meter: &Meter<'_>, v: &mut Vec<T>, xs: &[T]) -> Option<()> {
+        meter.reserve(v, xs.len()).then_some(())?;
+        v.extend_from_slice(xs);
+        Some(())
+    }
+    fn buffer<T>(meter: &Meter<'_>, len: usize) -> Option<Vec<T>> {
+        let bytes = len.checked_mul(size_of::<T>())?;
+        meter.grow(bytes).then(|| Vec::with_capacity(len))
+    }
+    fn filled<T: Clone>(meter: &Meter<'_>, len: usize, x: T) -> Option<Vec<T>> {
+        let mut v = buffer(meter, len)?;
+        v.resize(len, x);
+        Some(v)
+    }
+    fn release<T>(meter: &Meter<'_>, v: Vec<T>) {
+        let bytes = v.capacity() * size_of::<T>();
+        drop(v);
+        meter.free(bytes);
+    }
+
+    let h = ix.horn.as_ref()?;
     let n = h.flags.len();
+    u32::try_from(n).ok()?;
     let mut work = 0usize;
     let mut tick = |w: usize| {
         let before = work;
-        work += w;
+        work = work.saturating_add(w);
         before / POLL_WORK != work / POLL_WORK && stop()
     };
     let flag = |e: Ex, f: u8| h.flags.get(e as usize).is_some_and(|&x| x & f != 0);
@@ -977,11 +1025,11 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     const NONE: u32 = u32::MAX;
     // the fresh classes that can be states, each the root of its unfolding at first, and
     // their transitions
-    let mut part: Vec<u32> = vec![NONE; n];
+    let mut part: Vec<u32> = filled(meter, n, NONE)?;
     let mut members: Vec<Ex> = Vec::new();
     let mut trans: Vec<(Ex, Role, Ex)> = Vec::new();
     // the existential restriction (or body-existential marker) among each state's told subsumers
-    let mut final_of: Vec<Ex> = vec![NONE; n];
+    let mut final_of: Vec<Ex> = filled(meter, n, NONE)?;
     for q in 0..n as Ex {
         let hd = ix.head(q);
         if !matches!(hd.node, Node::Fresh(_)) || is_body_marker(q) {
@@ -990,7 +1038,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         let told = ix.told_of(hd);
         let block = h.blocks.all_of(q);
         if tick(1 + told.len() + block.len()) {
-            return;
+            return None;
         }
         if (told.is_empty() && block.is_empty()) || !ix.conj_of(hd).is_empty() || !unread(q) {
             continue;
@@ -1001,7 +1049,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         for &t in told {
             match ix.head(t).node {
                 Node::Forall(l, x) if !flag(t, HornIx::UNFOLDED | HornIx::GLOBAL) => {
-                    trans.push((q, l, x))
+                    push(meter, &mut trans, (q, l, x))?
                 }
                 Node::Exist(..) if filler == NONE => filler = t,
                 Node::Fresh(_) if is_body_marker(t) && filler == NONE => filler = t,
@@ -1010,7 +1058,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         }
         if ok {
             for &(l, x) in block {
-                trans.push((q, l, x));
+                push(meter, &mut trans, (q, l, x))?;
             }
         }
         if !ok {
@@ -1019,10 +1067,10 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         }
         part[q as usize] = q;
         final_of[q as usize] = filler;
-        members.push(q);
+        push(meter, &mut members, q)?;
     }
     if members.is_empty() {
-        return;
+        return None;
     }
     fn find(part: &mut [u32], mut x: u32) -> u32 {
         while part[x as usize] != x {
@@ -1033,10 +1081,10 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     }
     // a state whose transition leaves the states is in no unfolding the run defers,
     // unless the transition's target is the unfolding's node
-    let mut bad: Vec<bool> = vec![false; n];
+    let mut bad: Vec<bool> = filled(meter, n, false)?;
     for &(q, _, x) in &trans {
         if tick(1) {
-            return;
+            return None;
         }
         if part[x as usize] != NONE {
             let (a, b) = (find(&mut part, q), find(&mut part, x));
@@ -1047,7 +1095,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     }
     // the node of each unfolding: the existential restriction of its final states and of
     // its transitions that leave the states
-    let mut node_of: Vec<Ex> = vec![NONE; n];
+    let mut node_of: Vec<Ex> = filled(meter, n, NONE)?;
     let mut give = |part: &mut [u32], bad: &mut [bool], q: Ex, e: Ex| {
         let root = find(part, q) as usize;
         if exist_of_node(e).is_none() || (node_of[root] != NONE && node_of[root] != e) {
@@ -1084,11 +1132,11 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                     part[from as usize] = to;
                     node_of[to as usize] = e;
                     bad[to as usize] |= bad[from as usize];
-                    owner.insert(e, to);
+                    *meter.hash_map_entry(&mut owner, e)? = to;
                 }
             }
             None => {
-                owner.insert(e, root);
+                *meter.hash_map_entry(&mut owner, e)? = root;
             }
         }
     }
@@ -1114,7 +1162,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         let told = ix.told_of(ix.head(p));
         let block = h.blocks.all_of(p);
         if tick(1 + told.len() + block.len()) {
-            return;
+            return None;
         }
         for &t in told {
             if let Node::Forall(l, x) = ix.head(t).node
@@ -1124,7 +1172,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                 && exist_of_node(x).is_some_and(|(r, z)| z == p && back_along(l, r))
                 && !owner.contains_key(&x)
             {
-                owner.insert(x, x);
+                *meter.hash_map_entry(&mut owner, x)? = x;
                 node_of[x as usize] = x;
             }
         }
@@ -1134,7 +1182,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                 && exist_of_node(x).is_some_and(|(r, z)| z == p && back_along(l, r))
                 && !owner.contains_key(&x)
             {
-                owner.insert(x, x);
+                *meter.hash_map_entry(&mut owner, x)? = x;
                 node_of[x as usize] = x;
             }
         }
@@ -1144,14 +1192,21 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     // disjointness and the closure's other classes, so that a context that lacks it with
     // the node's states loses only what the profiles watch. A told subsumer that is the
     // node again, as `X ≡ ∃t.Z` gives, is no other consequence.
-    let fills_universal: FxHashSet<Ex> = ix.universal.iter().flat_map(|&(a, b)| [a, b]).collect();
-    let keyed: FxHashSet<Ex> = ix.keys.iter().map(|k| k.class).collect();
+    let mut fills_universal = FxHashSet::default();
+    for &(a, b) in &ix.universal {
+        meter.hash_set_insert(&mut fills_universal, a)?;
+        meter.hash_set_insert(&mut fills_universal, b)?;
+    }
+    let mut keyed = FxHashSet::default();
+    for k in &ix.keys {
+        meter.hash_set_insert(&mut keyed, k.class)?;
+    }
     let quiet =
         |x: Ex| !flag(x, HornIx::FILLER) && !fills_universal.contains(&x) && !keyed.contains(&x);
     let mut closure: FxHashMap<Ex, Vec<Ex>> = FxHashMap::default();
     for (&e, &root) in &owner {
         if tick(1) {
-            return;
+            return None;
         }
         if !quiet(e) {
             bad[root as usize] = true;
@@ -1168,16 +1223,15 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         });
         let mut seen: Vec<Ex> = Vec::new();
         let mut ok = !h.blocks.has(e);
-        let mut stack: Vec<Ex> = if ok {
-            ix.told_of(ix.head(e)).to_vec()
-        } else {
-            Vec::new()
-        };
+        let mut stack = Vec::new();
+        if ok {
+            extend(meter, &mut stack, ix.told_of(ix.head(e)))?;
+        }
         while let Some(x) = stack.pop() {
             if x == e || orig == Some(x) || x == TOP || seen.contains(&x) {
                 continue;
             }
-            seen.push(x);
+            push(meter, &mut seen, x)?;
             let hd = ix.head(x);
             if seen.len() > DEFER_CLOSURE
                 || !matches!(hd.node, Node::Class(_))
@@ -1189,13 +1243,15 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             }
             let told = ix.told_of(hd);
             if tick(1 + told.len()) {
-                return;
+                return None;
             }
-            stack.extend_from_slice(told);
+            extend(meter, &mut stack, told)?;
         }
+        release(meter, stack);
         if ok {
-            closure.insert(e, seen);
+            *meter.hash_map_entry(&mut closure, e)? = seen;
         } else {
+            release(meter, seen);
             bad[root as usize] = true;
         }
     }
@@ -1206,7 +1262,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         let told = ix.told_of(ix.head(p));
         let block = h.blocks.all_of(p);
         if tick(1 + told.len() + block.len()) {
-            return;
+            return None;
         }
         let mine = if part[p as usize] != NONE {
             find(&mut part, p)
@@ -1279,13 +1335,14 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     const MAX_CONFLICT_DEG: usize = 32;
     type NodePartners = (Vec<Ex>, Vec<Ex>, Vec<(u32, Ex)>);
     let mut partners: FxHashMap<Ex, NodePartners> = FxHashMap::default();
+    let mut atom_stack = Vec::new();
     for (&e, clo) in &closure {
         let root = owner[&e] as usize;
         if bad[root] {
             continue;
         }
         if tick(1 + clo.len()) {
-            return;
+            return None;
         }
         let own = |x: Ex| x == e || clo.contains(&x);
         let mut conj: Vec<Ex> = Vec::new();
@@ -1296,34 +1353,35 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             let hd = ix.head(y);
             let conjs = ix.conj_of(hd);
             if tick(1 + conjs.len()) {
-                return;
+                return None;
             }
             for &(p, _) in conjs {
-                let mut stack = vec![p];
+                atom_stack.clear();
+                push(meter, &mut atom_stack, p)?;
                 let mut steps = 0usize;
-                while let Some(x) = stack.pop() {
+                while let Some(x) = atom_stack.pop() {
                     steps += 1;
                     if steps > 64 || own(x) {
                         ok = false;
                         break 'all;
                     }
-                    atoms.push(x);
+                    push(meter, &mut atoms, x)?;
                     if let Node::Conj(a, b) = ix.head(x).node {
-                        stack.push(a);
-                        stack.push(b);
+                        push(meter, &mut atom_stack, a)?;
+                        push(meter, &mut atom_stack, b)?;
                     }
                 }
                 if tick(steps) {
-                    return;
+                    return None;
                 }
-                conj.push(p);
+                push(meter, &mut conj, p)?;
             }
             let dsets = ix.disjoint_of(hd);
             if tick(dsets.len()) {
-                return;
+                return None;
             }
             for &set in dsets {
-                disj.push((set, y));
+                push(meter, &mut disj, (set, y))?;
             }
         }
         if ok {
@@ -1333,14 +1391,15 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             atoms.dedup();
             disj.sort_unstable();
             disj.dedup();
-            if disj.windows(2).any(|w| w[0].0 == w[1].0) {
-                bad[root] = true;
-            } else {
-                partners.insert(e, (conj, atoms, disj));
+            if !disj.windows(2).any(|w| w[0].0 == w[1].0) {
+                *meter.hash_map_entry(&mut partners, e)? = (conj, atoms, disj);
+                continue;
             }
-        } else {
-            bad[root] = true;
         }
+        bad[root] = true;
+        release(meter, conj);
+        release(meter, atoms);
+        release(meter, disj);
     }
     let mut peer_of: FxHashMap<Ex, Vec<Ex>> = FxHashMap::default();
     let mut node_tags: FxHashMap<Ex, Vec<u32>> = FxHashMap::default();
@@ -1351,23 +1410,23 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         for (&e, (_, atoms, disj)) in &partners {
             let clo = &closure[&e];
             if tick(1 + clo.len() + atoms.len() + disj.len()) {
-                return;
+                return None;
             }
             for &x in std::iter::once(&e).chain(clo) {
-                *clo_occ.entry(x).or_default() += 1;
+                *meter.hash_map_entry(&mut clo_occ, x)? += 1;
             }
             for &x in atoms {
-                *atom_occ.entry(x).or_default() += 1;
+                *meter.hash_map_entry(&mut atom_occ, x)? += 1;
             }
             for &(set, y) in disj {
-                set_nodes.entry(set).or_default().push((e, y));
+                push(meter, meter.hash_map_entry(&mut set_nodes, set)?, (e, y))?;
             }
         }
         let mut heavy_sets: FxHashSet<u32> = FxHashSet::default();
         let mut conflict_pairs: Vec<(Ex, Ex)> = Vec::new();
         for (&set, list) in &set_nodes {
             if tick(1 + list.len()) {
-                return;
+                return None;
             }
             if list.len() <= 1 {
                 continue;
@@ -1375,7 +1434,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             if list.len() > MAX_CONFLICT_GROUP {
                 let first_y = list[0].1;
                 if list.iter().any(|&(_, y)| y != first_y) {
-                    heavy_sets.insert(set);
+                    meter.hash_set_insert(&mut heavy_sets, set)?;
                 }
                 continue;
             }
@@ -1384,7 +1443,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                     let (ei, yi) = list[i];
                     let (ej, yj) = list[j];
                     if yi != yj && ei != ej {
-                        conflict_pairs.push((ei.min(ej), ei.max(ej)));
+                        push(meter, &mut conflict_pairs, (ei.min(ej), ei.max(ej)))?;
                     }
                 }
             }
@@ -1393,13 +1452,13 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         conflict_pairs.dedup();
         for (idx, &(a, b)) in conflict_pairs.iter().enumerate() {
             if tick(1) {
-                return;
+                return None;
             }
-            peer_of.entry(a).or_default().push(b);
-            peer_of.entry(b).or_default().push(a);
-            let tag = idx as u32;
-            node_tags.entry(a).or_default().push(tag);
-            node_tags.entry(b).or_default().push(tag);
+            push(meter, meter.hash_map_entry(&mut peer_of, a)?, b)?;
+            push(meter, meter.hash_map_entry(&mut peer_of, b)?, a)?;
+            let tag = u32::try_from(idx).ok()?;
+            push(meter, meter.hash_map_entry(&mut node_tags, a)?, tag)?;
+            push(meter, meter.hash_map_entry(&mut node_tags, b)?, tag)?;
         }
         for (&e, peers) in &peer_of {
             if peers.len() > MAX_CONFLICT_DEG {
@@ -1409,7 +1468,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         let mut has_conj_conflict = false;
         for x in atom_occ.keys() {
             if tick(1) {
-                return;
+                return None;
             }
             if clo_occ.contains_key(x) {
                 has_conj_conflict = true;
@@ -1420,15 +1479,15 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             let mut size: FxHashMap<u32, usize> = FxHashMap::default();
             for &q in &members {
                 if tick(1) {
-                    return;
+                    return None;
                 }
-                *size.entry(find(&mut part, q)).or_default() += 1;
+                *meter.hash_map_entry(&mut size, find(&mut part, q))? += 1;
             }
-            let mut order: Vec<(usize, usize, Ex)> = Vec::with_capacity(partners.len());
+            let mut order: Vec<(usize, usize, Ex)> = buffer(meter, partners.len())?;
             for (&e, (_, atoms, disj)) in &partners {
                 let clo = &closure[&e];
                 if tick(1 + clo.len() + atoms.len() + disj.len()) {
-                    return;
+                    return None;
                 }
                 if !bad[owner[&e] as usize] {
                     let w = size.get(&owner[&e]).copied().unwrap_or(0) + 1;
@@ -1444,7 +1503,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                             deg += set_nodes.get(&set).map_or(0, Vec::len);
                         }
                     }
-                    order.push((w, deg, e));
+                    push(meter, &mut order, (w, deg, e))?;
                 }
             }
             // GWMIN ordering: largest `w / (deg + 1)` first, breaking ties by `w` then `e`
@@ -1455,8 +1514,8 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                     .then_with(|| wb.cmp(&wa))
                     .then_with(|| eb.cmp(&ea))
             });
-            let mut withheld = vec![false; n];
-            let mut required = vec![false; n];
+            let mut withheld = filled(meter, n, false)?;
+            let mut required = filled(meter, n, false)?;
             let mut set_owner: FxHashMap<u32, Ex> = FxHashMap::default();
             for (_, _, e) in order {
                 let root = owner[&e] as usize;
@@ -1466,7 +1525,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                 let clo = &closure[&e];
                 let (_, atoms, disj) = &partners[&e];
                 if tick(1 + clo.len() + atoms.len() + disj.len()) {
-                    return;
+                    return None;
                 }
                 let conflict = atoms.iter().any(|&x| withheld[x as usize])
                     || std::iter::once(&e)
@@ -1487,7 +1546,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                     }
                     for &(set, y) in disj {
                         if heavy_sets.contains(&set) {
-                            set_owner.insert(set, y);
+                            *meter.hash_map_entry(&mut set_owner, set)? = y;
                         }
                     }
                 }
@@ -1500,21 +1559,21 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             continue;
         }
         if tick(1 + disj.len()) {
-            return;
+            return None;
         }
         for &(set, _) in disj {
-            set_members.entry(set).or_default();
+            meter.hash_map_entry(&mut set_members, set)?;
         }
     }
     if !set_members.is_empty() {
         for x in 0..n as Ex {
             let sets = ix.disjoint_of(ix.head(x));
             if tick(1 + sets.len()) {
-                return;
+                return None;
             }
             for set in sets {
                 if let Some(m) = set_members.get_mut(set) {
-                    m.push(x);
+                    push(meter, m, x)?;
                 }
             }
         }
@@ -1526,7 +1585,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     for &(q, l, x) in &trans {
         let root = find(&mut part, q);
         if !bad[root as usize] {
-            by_root.entry(root).or_default().push((q, l, x));
+            push(meter, meter.hash_map_entry(&mut by_root, root)?, (q, l, x))?;
         }
     }
     let mut turn: FxHashMap<(Role, Role), Vec<Role>> = FxHashMap::default();
@@ -1534,7 +1593,8 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     let mut key_zigs: Vec<(Vec<Role>, Vec<Role>)> = Vec::new();
     type KeyShape = (Vec<Role>, Vec<Role>, Vec<Role>);
     let mut key_of: FxHashMap<KeyShape, u32> = FxHashMap::default();
-    let mut roots: Vec<u32> = owner.values().copied().collect();
+    let mut roots = buffer(meter, owner.len())?;
+    roots.extend(owner.values().copied());
     roots.sort_unstable();
     roots.dedup();
     // Pass 1: assign a DeferKey to each surviving unfolding
@@ -1544,10 +1604,11 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             continue;
         }
         if tick(1) {
-            return;
+            return None;
         }
         let ts = by_root.get(&root).map_or(&[][..], Vec::as_slice);
-        let mut labels: Vec<Role> = ts.iter().map(|t| t.1).collect();
+        let mut labels = buffer(meter, ts.len())?;
+        labels.extend(ts.iter().map(|t| t.1));
         labels.sort_unstable();
         labels.dedup();
         // roles of links along which a state goes to a successor and returns as a
@@ -1557,63 +1618,81 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         let mut loop_labels: Vec<Role> = Vec::new();
         for &(a, l, b) in ts {
             if b != a {
-                loop_labels.push(l);
+                push(meter, &mut loop_labels, l)?;
             }
             for &(b2, l2, c) in ts {
                 if tick(1) {
-                    return;
+                    return None;
                 }
                 if b2 != b || c == a {
                     continue;
                 }
-                if !turn.contains_key(&(l, l2)) && tick(count) {
-                    return;
+                let new = !turn.contains_key(&(l, l2));
+                let found = meter.hash_map_entry(&mut turn, (l, l2))?;
+                if new {
+                    if tick(count) {
+                        return None;
+                    }
+                    for r in 0..count as Role {
+                        if roles.sub(r, l) && roles.inv(r).is_some_and(|i| roles.sub(i, l2)) {
+                            push(meter, found, r)?;
+                        }
+                    }
                 }
-                let found = turn.entry((l, l2)).or_insert_with(|| {
-                    (0..count as Role)
-                        .filter(|&r| {
-                            roles.sub(r, l) && roles.inv(r).is_some_and(|i| roles.sub(i, l2))
-                        })
-                        .collect()
-                });
-                zig.extend_from_slice(found);
+                extend(meter, &mut zig, found)?;
             }
         }
         zig.sort_unstable();
         zig.dedup();
         loop_labels.sort_unstable();
         loop_labels.dedup();
-        let key = match key_of.get(&(labels.clone(), zig.clone(), loop_labels.clone())) {
-            Some(&k) => k,
-            None => {
-                if tick(count * (1 + labels.len() + loop_labels.len())) {
-                    return;
-                }
-                let k = keys.len() as u32;
-                let loop_roles: Vec<Role> = (0..count as Role)
-                    .filter(|&r| {
-                        loop_labels.iter().any(|&l| {
-                            roles.sub(r, l) || roles.inv(r).is_some_and(|i| roles.sub(i, l))
-                        })
-                    })
-                    .collect();
-                let has_zig = !zig.is_empty() || !loop_roles.is_empty();
-                keys.push(DeferKey {
-                    pass: (0..count as Role)
-                        .map(|r| labels.iter().any(|&l| roles.sub(r, l)))
-                        .collect(),
-                    labels: labels.clone(),
-                    has_zig,
-                });
-                key_zigs.push((zig.clone(), loop_roles));
-                key_of.insert((labels, zig, loop_labels), k);
-                k
+        let shape = (labels, zig, loop_labels);
+        let key = if let Some(&k) = key_of.get(&shape) {
+            release(meter, shape.0);
+            release(meter, shape.1);
+            release(meter, shape.2);
+            k
+        } else {
+            let (labels, zig, loop_labels) = &shape;
+            if tick(count.saturating_mul(1 + labels.len() + loop_labels.len())) {
+                return None;
             }
+            let k = u32::try_from(keys.len()).ok()?;
+            if token_key(token(k, 0)) != k {
+                return None;
+            }
+            let mut loop_roles = Vec::new();
+            let mut pass = buffer(meter, count)?;
+            for r in 0..count as Role {
+                if loop_labels
+                    .iter()
+                    .any(|&l| roles.sub(r, l) || roles.inv(r).is_some_and(|i| roles.sub(i, l)))
+                {
+                    push(meter, &mut loop_roles, r)?;
+                }
+                pass.push(labels.iter().any(|&l| roles.sub(r, l)));
+            }
+            let mut key_labels = buffer(meter, labels.len())?;
+            key_labels.extend_from_slice(labels);
+            let mut key_zig = buffer(meter, zig.len())?;
+            key_zig.extend_from_slice(zig);
+            push(
+                meter,
+                &mut keys,
+                DeferKey {
+                    pass,
+                    labels: key_labels,
+                    has_zig: !zig.is_empty() || !loop_roles.is_empty(),
+                },
+            )?;
+            push(meter, &mut key_zigs, (key_zig, loop_roles))?;
+            *meter.hash_map_entry(&mut key_of, shape)? = k;
+            k
         };
-        root_key.insert(root, key);
+        *meter.hash_map_entry(&mut root_key, root)? = key;
     }
     // Pass 2: build needs, watch pairs, exist_of triggers, and conflict tags
-    let mut state = vec![0u32; n];
+    let mut state = filled(meter, n, 0u32)?;
     let mut states: Vec<DeferState> = Vec::new();
     let mut pairs: Vec<(Ex, u64)> = Vec::new();
     let mut needs: Vec<u64> = Vec::new();
@@ -1630,7 +1709,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             continue;
         };
         if tick(1) {
-            return;
+            return None;
         }
         let group = next_group;
         next_group += 1;
@@ -1639,14 +1718,19 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             .get(&e)
             .map_or((&[][..], &[][..]), |(c, _, d)| (c.as_slice(), d.as_slice()));
         let peers = peer_of.get(&e).map_or(&[][..], Vec::as_slice);
-        let mut mine: Vec<u64> = Vec::with_capacity(conj.len() + disj.len() + peers.len());
+        let mut mine = buffer(
+            meter,
+            conj.len()
+                .checked_add(disj.len())?
+                .checked_add(peers.len())?,
+        )?;
         if tick(conj.len() + disj.len() + peers.len()) {
-            return;
+            return None;
         }
         for &p in conj {
             let t = token(key, p);
-            mine.push(t);
-            pairs.push((p, t));
+            push(meter, &mut mine, t)?;
+            push(meter, &mut pairs, (p, t))?;
         }
         for &(set, own_y) in disj {
             let members = set_members.get(&set).map_or(&[][..], Vec::as_slice);
@@ -1661,29 +1745,29 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                 };
                 if other != own_y {
                     let t = token(key, other);
-                    mine.push(t);
-                    pairs.push((other, t));
+                    push(meter, &mut mine, t)?;
+                    push(meter, &mut pairs, (other, t))?;
                 }
             } else {
-                let id = match emitted_disj.entry((key, set, own_y)) {
-                    std::collections::hash_map::Entry::Occupied(o) => *o.get(),
-                    std::collections::hash_map::Entry::Vacant(v) => {
+                let id = match emitted_disj.get(&(key, set, own_y)) {
+                    Some(&id) => id,
+                    None => {
                         let id = next_disj_id;
-                        next_disj_id += 1;
-                        v.insert(id);
+                        next_disj_id = next_disj_id.checked_add(1)?;
+                        *meter.hash_map_entry(&mut emitted_disj, (key, set, own_y))? = id;
                         let t = disj_token(key, id);
                         if tick(members.len()) {
-                            return;
+                            return None;
                         }
                         for &m in members {
                             if m != own_y {
-                                pairs.push((m, t));
+                                push(meter, &mut pairs, (m, t))?;
                             }
                         }
                         id
                     }
                 };
-                mine.push(disj_token(key, id));
+                push(meter, &mut mine, disj_token(key, id))?;
             }
         }
         if let Some(clo) = closure.get(&e) {
@@ -1691,11 +1775,11 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                 let exs = ix.exist_of(ix.head(y));
                 if !exs.is_empty() {
                     if tick(exs.len()) {
-                        return;
+                        return None;
                     }
                     for &(s, _) in exs {
-                        mine.push(exist_token(key, s));
-                        watched_exist.push((key, s));
+                        push(meter, &mut mine, exist_token(key, s))?;
+                        push(meter, &mut watched_exist, (key, s))?;
                     }
                 }
             }
@@ -1706,8 +1790,8 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                 // when another context holds a state or filler of `f`, it publishes
                 // `token(key, f)` to wake `e` from predecessors; symmetrically, `e`'s
                 // states and filler publish `token(kf, e)` to wake `f`
-                mine.push(token(key, f));
-                pub_for_peers.push(token(kf, e));
+                push(meter, &mut mine, token(key, f))?;
+                push(meter, &mut pub_for_peers, token(kf, e))?;
             }
         }
         if !pub_for_peers.is_empty() {
@@ -1715,75 +1799,89 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             pub_for_peers.dedup();
             let z = filler_of(e);
             for &t in &pub_for_peers {
-                pairs.push((e, t));
+                push(meter, &mut pairs, (e, t))?;
                 if z != NONE {
-                    pairs.push((z, t));
+                    push(meter, &mut pairs, (z, t))?;
                 }
             }
-            root_peer_tokens.insert(root, pub_for_peers);
+            *meter.hash_map_entry(&mut root_peer_tokens, root)? = pub_for_peers;
         }
         let tags = if let Some(ts) = node_tags.get(&e) {
-            let a = conflict_tags.len() as u32;
-            conflict_tags.extend_from_slice(ts);
-            (a, conflict_tags.len() as u32)
+            let tags = defer_range(conflict_tags.len(), ts.len())?;
+            extend(meter, &mut conflict_tags, ts)?;
+            tags
         } else {
             (0, 0)
         };
         mine.sort_unstable();
         mine.dedup();
-        let need = (needs.len() as u32, (needs.len() + mine.len()) as u32);
-        needs.extend(mine);
-        root_info.insert(root, (key, group, need, tags));
-        states.push(DeferState {
-            key,
-            group,
-            need,
-            tags,
-        });
-        state[e as usize] = states.len() as u32;
-    }
-    for &q in &members {
-        if tick(1) {
-            return;
-        }
-        let root = find(&mut part, q);
-        if let Some(&(key, group, need, tags)) = root_info.get(&root) {
-            states.push(DeferState {
+        let need = defer_range(needs.len(), mine.len())?;
+        extend(meter, &mut needs, &mine)?;
+        release(meter, mine);
+        *meter.hash_map_entry(&mut root_info, root)? = (key, group, need, tags);
+        push(
+            meter,
+            &mut states,
+            DeferState {
                 key,
                 group,
                 need,
                 tags,
-            });
-            state[q as usize] = states.len() as u32;
+            },
+        )?;
+        state[e as usize] = u32::try_from(states.len()).ok()?;
+    }
+    for &q in &members {
+        if tick(1) {
+            return None;
+        }
+        let root = find(&mut part, q);
+        if let Some(&(key, group, need, tags)) = root_info.get(&root) {
+            push(
+                meter,
+                &mut states,
+                DeferState {
+                    key,
+                    group,
+                    need,
+                    tags,
+                },
+            )?;
+            state[q as usize] = u32::try_from(states.len()).ok()?;
             if let Some(pt) = root_peer_tokens.get(&root) {
-                pairs.extend(pt.iter().map(|&t| (q, t)));
+                for &t in pt {
+                    push(meter, &mut pairs, (q, t))?;
+                }
             }
         }
     }
     if states.is_empty() {
-        return;
+        return None;
     }
     pairs.sort_unstable();
     pairs.dedup();
-    let mut watch_at = vec![0u32; n + 1];
+    u32::try_from(pairs.len()).ok()?;
+    let mut watch_at = filled(meter, n.checked_add(1)?, 0u32)?;
     for &(p, _) in &pairs {
         watch_at[p as usize + 1] += 1;
     }
     for i in 0..n {
         watch_at[i + 1] += watch_at[i];
     }
-    let watch: Vec<u64> = pairs.iter().map(|&(_, t)| t).collect();
+    let mut watch = buffer(meter, pairs.len())?;
+    watch.extend(pairs.iter().map(|&(_, t)| t));
+    release(meter, pairs);
     // the roles of the universals whose filler is a state, and those of the at-most
     // restrictions
     let mut offered: Vec<Role> = Vec::new();
     let mut most: Vec<Role> = Vec::new();
     for e in 0..n as Ex {
         if tick(1) {
-            return;
+            return None;
         }
         match ix.head(e).node {
-            Node::Forall(s, q) if state[q as usize] != 0 => offered.push(s),
-            Node::AtMost1(s, _) => most.push(s),
+            Node::Forall(s, q) if state[q as usize] != 0 => push(meter, &mut offered, s)?,
+            Node::AtMost1(s, _) => push(meter, &mut most, s)?,
             _ => {}
         }
     }
@@ -1791,47 +1889,47 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     offered.dedup();
     most.sort_unstable();
     most.dedup();
-    let mut zig_keys: Vec<Vec<u32>> = vec![Vec::new(); count];
-    let mut loop_zig_keys: Vec<Vec<u32>> = vec![Vec::new(); count];
+    let mut zig_keys: Vec<Vec<u32>> = filled(meter, count, Vec::new())?;
+    let mut loop_zig_keys: Vec<Vec<u32>> = filled(meter, count, Vec::new())?;
     for (k, (zig, lzig)) in key_zigs.iter().enumerate() {
         for &r in zig {
-            zig_keys[r as usize].push(k as u32);
+            push(meter, &mut zig_keys[r as usize], k as u32)?;
         }
         for &r in lzig {
-            loop_zig_keys[r as usize].push(k as u32);
+            push(meter, &mut loop_zig_keys[r as usize], k as u32)?;
         }
     }
-    let mut link_exist: Vec<Vec<u64>> = vec![Vec::new(); count];
-    let mut succ_exist: Vec<Vec<u64>> = vec![Vec::new(); count];
-    let mut loop_exist: Vec<Vec<u64>> = vec![Vec::new(); count];
-    let mut back_exist: Vec<Vec<u64>> = vec![Vec::new(); count];
+    let mut link_exist: Vec<Vec<u64>> = filled(meter, count, Vec::new())?;
+    let mut succ_exist: Vec<Vec<u64>> = filled(meter, count, Vec::new())?;
+    let mut loop_exist: Vec<Vec<u64>> = filled(meter, count, Vec::new())?;
+    let mut back_exist: Vec<Vec<u64>> = filled(meter, count, Vec::new())?;
     watched_exist.sort_unstable_by_key(|&(k, s)| (s, k));
     watched_exist.dedup();
     if !watched_exist.is_empty() {
-        let mut sub_of: Vec<Vec<Role>> = vec![Vec::new(); count];
+        let mut sub_of: Vec<Vec<Role>> = filled(meter, count, Vec::new())?;
         for r in 0..count as Role {
             let sups = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
             if tick(1 + sups.len()) {
-                return;
+                return None;
             }
             for &s in sups {
-                sub_of[s as usize].push(r);
+                push(meter, &mut sub_of[s as usize], r)?;
             }
         }
-        let mut comp_into: Vec<Vec<Role>> = vec![Vec::new(); count];
+        let mut comp_into: Vec<Vec<Role>> = filled(meter, count, Vec::new())?;
         for row in roles.comp.rows() {
             if tick(1 + row.targets.len()) {
-                return;
+                return None;
             }
             for &t in &row.targets {
-                comp_into[t as usize].push(row.right);
+                push(meter, &mut comp_into[t as usize], row.right)?;
             }
         }
         for v in &mut comp_into {
             v.sort_unstable();
             v.dedup();
         }
-        let mut seen = vec![false; count];
+        let mut seen = filled(meter, count, false)?;
         let mut stack: Vec<Role> = Vec::new();
         let mut reached: Vec<Role> = Vec::new();
         let mut i = 0usize;
@@ -1842,49 +1940,49 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                 j += 1;
             }
             seen[s as usize] = true;
-            stack.push(s);
+            push(meter, &mut stack, s)?;
             while let Some(x) = stack.pop() {
-                reached.push(x);
+                push(meter, &mut reached, x)?;
                 let subs = &sub_of[x as usize];
                 let comps = &comp_into[x as usize];
                 if tick(1 + subs.len() + comps.len()) {
-                    return;
+                    return None;
                 }
                 for &r in subs {
                     if !seen[r as usize] {
                         seen[r as usize] = true;
-                        stack.push(r);
+                        push(meter, &mut stack, r)?;
                     }
                 }
                 for &r in comps {
                     if !seen[r as usize] {
                         seen[r as usize] = true;
-                        stack.push(r);
+                        push(meter, &mut stack, r)?;
                     }
                 }
             }
             reached.sort_unstable();
             for &(k, _) in &watched_exist[i..j] {
                 if tick(1 + reached.len()) {
-                    return;
+                    return None;
                 }
                 let tok = exist_token(k, s);
                 let key_ref = &keys[k as usize];
                 for &r in &reached {
-                    link_exist[r as usize].push(tok);
-                    loop_exist[r as usize].push(tok);
+                    push(meter, &mut link_exist[r as usize], tok)?;
+                    push(meter, &mut loop_exist[r as usize], tok)?;
                     if key_ref.pass[r as usize] {
-                        succ_exist[r as usize].push(tok);
+                        push(meter, &mut succ_exist[r as usize], tok)?;
                     }
                 }
                 if key_ref.has_zig {
                     let down_tok = DOWN_BIT | tok;
                     let subs = &sub_of[s as usize];
                     if tick(subs.len()) {
-                        return;
+                        return None;
                     }
                     for &r in subs {
-                        back_exist[r as usize].push(down_tok);
+                        push(meter, &mut back_exist[r as usize], down_tok)?;
                     }
                 }
             }
@@ -1906,12 +2004,12 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             }
         }
     }
-    let mut carry = vec![false; count];
-    let mut read_succ = vec![false; count];
-    let mut read_pred = vec![false; count];
+    let mut carry = filled(meter, count, false)?;
+    let mut read_succ = filled(meter, count, false)?;
+    let mut read_pred = filled(meter, count, false)?;
     for r in 0..count as Role {
         if tick(1 + offered.len() + most.len() + keys.len()) {
-            return;
+            return None;
         }
         let below = |r: Role, of: &[Role]| of.iter().any(|&s| roles.sub(r, s));
         let under = below(r, &offered);
@@ -1921,8 +2019,8 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         read_pred[r as usize] =
             inv.is_some_and(|i| keys.iter().any(|k| k.has_zig && k.pass[i as usize]));
     }
-    let h = ix.horn.as_mut().expect("a run with the Horn rules");
-    h.defer = Some(Box::new(Defer {
+    meter.grow(size_of::<Defer>()).then_some(())?;
+    Some(Box::new(Defer {
         state,
         states,
         watch_at,
@@ -1939,7 +2037,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         carry,
         read_succ,
         read_pred,
-    }));
+    }))
 }
 
 /// When a run defers the states of the automata (F24, "Deferred states of the Horn

@@ -1276,3 +1276,85 @@ fn r2_tier_d_fallback_can_predict_without_a_horn_overrun() {
     assert!(!out.stats.horn_deferred);
     assert!(!out.stats.horn_over_budget);
 }
+
+#[test]
+fn r3_shared_partners_refuse_before_allocating_the_watch_product() {
+    use std::cell::Cell;
+    use std::fmt::Write;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const N: usize = 2048;
+    const M: usize = 1024;
+    const CAP: usize = 24 << 20;
+    // The inverse links force the transitive role's automaton to unfold.
+    let mut body = family(4, 3, 3);
+    body.push_str("SubClassOf(:W0 ObjectSomeValuesFrom(:po :F0))\n");
+    for i in 0..N {
+        writeln!(body, "SubClassOf(ObjectSomeValuesFrom(:po :F{i}) :Shared)").unwrap();
+    }
+    for j in 0..M {
+        writeln!(
+            body,
+            "SubClassOf(ObjectIntersectionOf(:Shared :P{j}) :Goal)"
+        )
+        .unwrap();
+    }
+    let axioms = doc(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let paid = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let limits = Limits {
+        threads: 1,
+        charge: Some(Arc::new({
+            let paid = paid.clone();
+            let refused = refused.clone();
+            move |n| {
+                if paid
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+                        p.checked_add(n).filter(|&total| total <= CAP)
+                    })
+                    .is_err()
+                {
+                    refused.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                true
+            }
+        })),
+        ..Limits::default()
+    };
+    let session = super::certified::Session {
+        limits: &limits,
+        admitted: &Arc::new(AtomicUsize::new(0)),
+        held: 0,
+        peak: Cell::new(0),
+        // An earlier component exhausted its eager budget.
+        defer: Cell::new(true),
+    };
+    let mut sat = super::Saturation::new();
+    let (result, sample) =
+        super::numeric::tests::measure(|| session.exact(&mut sat, &rows, None, 0, true));
+    eprintln!(
+        "peak {} paid {} refusals {} deferred {}",
+        sample.peak,
+        paid.load(Ordering::Relaxed),
+        refused.load(Ordering::Relaxed),
+        sat.uses_deferred_states()
+    );
+    assert!(
+        sample.peak <= CAP && sample.peak < N * M * size_of::<(u32, u64)>(),
+        "allocated the watch product before refusal: {sample:?}"
+    );
+    assert!(refused.load(Ordering::Relaxed) > 0);
+    let (_, tax, stats) = result.unwrap().unwrap();
+    assert!(!sat.uses_deferred_states() && !stats.horn_deferred && !stats.horn_over_budget);
+    assert_eq!(
+        tax,
+        run(&axioms, &Limits::default(), DeferStates::Never)
+            .0
+            .taxonomy
+    );
+}
