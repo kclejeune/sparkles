@@ -75,8 +75,13 @@ impl PyViews {
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.ds(py)?;
         let name = name.to_string();
+        let deadline = crate::interrupt::parse_deadline(Some(timeout))?;
         let extra = crate::interrupt::additional(cancel)?;
-        let v = crate::interrupt::controlled(py, cancel, None, Some(timeout), move |ctl| {
+        // Pass timeout=None to `interrupt::controlled` so deadline expiry preserves
+        // `Ok(Building)` instead of converting it to `Error::Timeout`, while caller
+        // cancellation and Ctrl-C still stop and raise.
+        let v = crate::interrupt::controlled(py, cancel, None, None, move |ctl| {
+            let ctl = sparkles::task::Control { deadline, ..ctl };
             wait_built_loop(&ctl, extra.as_ref(), Duration::from_millis(25), |wait| {
                 ds.views().wait_built(&name, wait)
             })
@@ -287,7 +292,7 @@ fn wait_built_loop(
     mut wait_slice: impl FnMut(Duration) -> sparkles::Result<sparkles::incr::ViewInfo>,
 ) -> sparkles::Result<sparkles::incr::ViewInfo> {
     loop {
-        ctl.check()?;
+        ctl.cancel.check()?;
         if let Some(extra) = extra {
             extra.check()?;
         }
@@ -302,13 +307,13 @@ fn wait_built_loop(
                 {
                     return Ok(info);
                 }
-                ctl.check()?;
+                ctl.cancel.check()?;
                 if let Some(extra) = extra {
                     extra.check()?;
                 }
             }
             Err(sparkles::Error::Timeout) => {
-                ctl.check()?;
+                ctl.cancel.check()?;
                 if let Some(extra) = extra {
                     extra.check()?;
                 }

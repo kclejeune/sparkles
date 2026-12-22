@@ -860,3 +860,39 @@ fn gated_previews_discard_candidate_terms_on_every_exit() {
     ));
     assert_eq!(len(), before);
 }
+
+#[test]
+fn set_required_suites_with_checks_cancellation_under_table_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_dir, s) = setup();
+    s.create_branch("rel", &BranchOptions::default()).unwrap();
+    s.set_branch_protected("rel", true).unwrap();
+    let suite = vec![RequiredSuite {
+        iri: SUITE.into(),
+        revision: revision(),
+        inputs: Default::default(),
+    }];
+    for use_additional in [false, true] {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut opts = crate::guard::WriteOptions::default();
+        if use_additional {
+            opts.cancellation = Some(crate::task::Cancellation::from_flags([flag.clone()]));
+        } else {
+            opts.cancel = Some(flag.clone());
+        }
+        let err = s
+            .set_required_suites_with("rel", &opts, |_| {
+                flag.store(true, Ordering::Relaxed);
+                Ok(suite.clone())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Cancelled),
+            "use_additional={use_additional}: {err:?}"
+        );
+        assert!(
+            s.required_suites("rel").unwrap().is_empty(),
+            "use_additional={use_additional}: cancelled write published suites"
+        );
+    }
+}

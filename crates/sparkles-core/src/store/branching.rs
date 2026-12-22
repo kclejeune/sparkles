@@ -3520,6 +3520,9 @@ impl Store {
         check_required_suites(&suites)?;
         let id = tgt.dataset_id();
         self.update_entry_in(set, name, |m, e| {
+            // Re-check cancellation and deadline after acquiring the branch-table lock
+            // and before publishing the updated requirements.
+            o.check()?;
             // The entry is the one whose writer is held: a branch deleted or renamed and
             // another listed under the name meanwhile keeps its own requirement.
             if e.as_ref().is_some_and(|e| e.id != id) {
