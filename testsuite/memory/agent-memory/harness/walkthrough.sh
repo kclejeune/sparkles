@@ -86,7 +86,7 @@ shell_quote() {
 
 if [ "${MODE}" = "live" ] && [ "${CREATE_DATASET}" != "1" ] && [ "${ALLOW_MUTATE}" != "1" ]; then
   echo "Refusing to mutate dataset '${DATASET}' in --live mode without --create-dataset or --allow-mutate." >&2
-  echo "Live mode overwrites /$/evidence/${DATASET}/settings and writes claim proposals, reviews, and withdrawals." >&2
+  echo "Live mode updates evidence settings via PATCH /$/settings/${DATASET}/evidence and writes claim proposals, reviews, and withdrawals." >&2
   echo "Pass --create-dataset to provision a fresh disposable dataset, or --allow-mutate to target an existing empty disposable dataset." >&2
   exit 2
 fi
