@@ -631,26 +631,15 @@ impl Head {
                     charge.cover(bytes, step)?;
                     let mut decoded = Vec::with_capacity(keys.len());
                     for (key, _) in keys {
-                        let key_step = if matches!(key, Key::Expr { exact: true, .. }) {
-                            // Geometry serialization may need all the unused credit,
-                            // including the slack held by earlier keys.
-                            if charge.bytes() > bytes {
-                                charge.resize(bytes)?;
-                            }
-                            0
-                        } else {
-                            step
-                        };
                         let slots_bytes = (len as u64).saturating_mul(size_of::<SortKey>() as u64);
                         bytes = bytes.saturating_add(slots_bytes);
-                        if bytes > charge.bytes()
-                            && (key_step == 0
-                                || charge.resize(bytes.saturating_add(key_step)).is_err())
-                        {
-                            charge.resize(bytes)?;
-                        }
                         let column: Vec<SortKey> = match key {
                             Key::Column(c) => {
+                                if bytes > charge.bytes()
+                                    && charge.resize(bytes.saturating_add(step)).is_err()
+                                {
+                                    charge.resize(bytes)?;
+                                }
                                 let mut col: Vec<SortKey> = Vec::with_capacity(len);
                                 let col_ids = &columns.as_ref().expect("frame columns")[*c];
                                 // Equal leading keys are adjacent in sorted runs. Reuse
@@ -667,12 +656,15 @@ impl Head {
                                     }
                                     last_text = None;
                                     let value = match id.tag() {
-                                        crate::id::Tag::Vocab
-                                        | crate::id::Tag::Delta
+                                        crate::id::Tag::Vocab => ctx
+                                            .merge_vocab_value(id, |bound| {
+                                                charge.cover(bytes.saturating_add(bound), step)
+                                            })?,
+                                        crate::id::Tag::Delta
                                         | crate::id::Tag::Local
                                         | crate::id::Tag::BNode => {
                                             ctx.decode_checked_with(id, false, |bound| {
-                                                charge.cover(bytes.saturating_add(bound), key_step)
+                                                charge.cover(bytes.saturating_add(bound), step)
                                             })?
                                         }
                                         _ => ctx.value(id),
@@ -684,19 +676,23 @@ impl Head {
                                     let sk = SortKey::new(value);
                                     bytes = bytes
                                         .saturating_add(text.unwrap_or_else(|| sk.payload_bytes()));
-                                    charge.cover(bytes, key_step)?;
+                                    charge.cover(bytes, step)?;
                                     // Keep a step for subsequent distinct keys. Release
                                     // unusually wide decode scratch without undoing
                                     // every stepped reservation on the very next row.
-                                    let target = bytes.saturating_add(key_step);
-                                    if charge.bytes() > target.saturating_add(key_step) {
+                                    let target = bytes.saturating_add(step);
+                                    if charge.bytes() > target.saturating_add(step) {
                                         charge.resize(target)?;
                                     }
                                     col.push(sk);
                                 }
                                 col
                             }
-                            Key::Expr { expr, .. } => {
+                            Key::Expr { expr, exact } => {
+                                // Admit the slots and return earlier scratch before
+                                // the evaluator charges its map and temporary values.
+                                charge.resize(bytes)?;
+                                let key_step = if *exact { 0 } else { step };
                                 let mut table = crate::sparql::table::Table::new(vars.clone());
                                 table.cols = columns.take().expect("frame columns");
                                 table.len = len;
@@ -1794,6 +1790,82 @@ mod head_reload_tests {
                 }
             );
         }
+        assert!(!head.load(&ctx, &keys).unwrap());
+        assert_eq!(ctx.live_bytes(), baseline);
+    }
+
+    #[test]
+    fn merge_releases_vocab_scratch_before_an_expression_charges_its_map() {
+        use crate::io::{RdfFormat, Source};
+        use crate::sparql::value::Value;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let text = "x".repeat(4096);
+        store
+            .load_base(&[Source::from_bytes(
+                format!("<urn:s> <urn:p> \"{text}\" .\n").into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let id = snap
+            .lookup_term(&oxrdf::Literal::new_simple_literal(&text).into())
+            .unwrap();
+        assert_eq!(id.tag(), crate::id::Tag::Vocab);
+        let mut ctx = Ctx::new(snap);
+        ctx.mem_limit = 2 << 20;
+        ctx.enable_cursor_accounting().unwrap();
+        let ctx = ctx.into_shared();
+        let v = ctx.var("v");
+        let keys = Keys::Values {
+            keys: vec![
+                (Key::Column(0), true),
+                (Key::expression(Expr::Bound(v)), true),
+            ],
+            vars: vec![v],
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let spill = Spill::open(&SpillOptions {
+            dir: dir.path().to_path_buf(),
+            max_bytes: 64 << 20,
+            query_bytes: 64 << 20,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        let query = Arc::new(spill.query(None));
+        let mut writer = query.create(SpillKind::SortRun, 1).unwrap();
+        writer.write(&[&[id]], 1).unwrap();
+        let run = Arc::new(writer.finish().unwrap());
+        // Leave exactly the reader admission and two steps. The first step
+        // admits key metadata, and reconstructing the literal takes the second.
+        // BOUND then needs its own map while only the text and slots remain.
+        let mut frame = 0;
+        run.reader()
+            .unwrap()
+            .next_frame_with(|need| {
+                frame = need;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        let room = frame + 2 * ctx.reservation_step();
+        let _hold = ctx.charge(ctx.memory_room() - room).unwrap();
+        let baseline = ctx.live_bytes();
+        let mut head = Head {
+            reader: run.reader().unwrap(),
+            columns: Vec::new(),
+            keys: Vec::new(),
+            at: 0,
+            len: 0,
+            _charge: None,
+        };
+        assert!(head.load(&ctx, &keys).unwrap());
+        assert_eq!(head.columns[0], [id]);
+        let bound = SortKey::new(Some(Value::Bool(true)));
+        assert_eq!(head.keys[1][0].cmp(&bound), Ordering::Equal);
         assert!(!head.load(&ctx, &keys).unwrap());
         assert_eq!(ctx.live_bytes(), baseline);
     }

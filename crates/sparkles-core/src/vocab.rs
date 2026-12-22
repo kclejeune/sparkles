@@ -1245,9 +1245,10 @@ impl Vocab {
     /// Translate a stored identifier to a position in this vocabulary.
     #[inline]
     pub fn rank(&self, id: Id) -> Option<VocabRank> {
-        self.labels
-            .as_ref()
-            .map_or_else(|| VocabIds::format5(self.len).rank(id), |m| m.rank(id))
+        match &self.labels {
+            Some(map) => map.rank(id),
+            None => VocabIds::format5(self.len).rank(id),
+        }
     }
 
     /// Missing identifiers must fail a point read, including a batched read.
@@ -1978,6 +1979,7 @@ impl Vocab {
         if let Some((v, r)) = self.local(id) {
             return v.get_with_shared_prefix_checked_in(r, key, reserve, f);
         }
+        // Check offsets before reserving scratch for a possibly corrupt block.
         if id >= self.len
             || self
                 .block_range_at::<true>(id as usize / FC_BLOCK)
@@ -1997,11 +1999,11 @@ impl Vocab {
             ));
         }
         let shared = self.decode_key_checked_in::<false, E>(id, key, reserve)?;
-        Ok(Some(f(shared, key)))
+        Ok(shared.map(|n| f((!(id as usize).is_multiple_of(FC_BLOCK)).then_some(n), key)))
     }
 
-    /// Walk a single valid id into admitted scratch. The block walk returns the selected
-    /// entry's shared prefix, so callers can use it without reading a second key.
+    /// Walk one id into admitted scratch. Return the selected entry's shared
+    /// prefix (zero for the first entry), or None if the walk emitted no key.
     #[inline(always)]
     fn decode_key_checked_in<const ROOM: bool, E>(
         &self,
@@ -2013,16 +2015,22 @@ impl Vocab {
         let want = (id as usize) % FC_BLOCK;
         let mut buf = std::mem::take(key);
         let mut scratch = CheckedScratch::<_, ROOM> { reserve };
-        let mut ignore = |_, _, _: &mut Vec<u8>, _: &mut CheckedScratch<_, ROOM>| Ok(true);
+        // The block decoder validates the offsets before emitting a key. An
+        // invalid block emits nothing, even with a reused scratch buffer.
+        let mut found = false;
+        let mut mark = |_, _, _: &mut Vec<u8>, _: &mut CheckedScratch<_, ROOM>| {
+            found = true;
+            Ok(true)
+        };
         let mask = 1 << want;
         let res = if ioacct::profiling() {
             let _t = ioacct::timer(Phase::VocabRead);
-            self.decode_block_dispatch::<true, _, E>(b, mask, &mut buf, &mut scratch, &mut ignore)
+            self.decode_block_dispatch::<true, _, E>(b, mask, &mut buf, &mut scratch, &mut mark)
         } else {
-            self.decode_block_dispatch::<false, _, E>(b, mask, &mut buf, &mut scratch, &mut ignore)
+            self.decode_block_dispatch::<false, _, E>(b, mask, &mut buf, &mut scratch, &mut mark)
         };
         *key = buf;
-        res.map(|shared| (want != 0).then_some(shared))
+        res.map(|shared| found.then_some(shared))
     }
 
     /// Decode dense ranks (sorted ascending, deduplicated), touching each front-coded
@@ -2325,15 +2333,11 @@ impl Vocab {
         if let Some((v, r)) = self.local(id) {
             return v.get_with_checked_in(r, key, reserve, f);
         }
-        if id >= self.len
-            || self
-                .block_range_at::<true>(id as usize / FC_BLOCK)
-                .is_none()
-        {
+        if id >= self.len {
             return Ok(None);
         }
-        self.decode_key_checked_in::<true, E>(id, key, reserve)?;
-        Ok(Some(f(key)))
+        let decoded = self.decode_key_checked_in::<true, E>(id, key, reserve)?;
+        Ok(decoded.map(|_| f(key)))
     }
 
     /// Request-controlled reconstruction. The callback borrows admitted scratch.
@@ -5203,6 +5207,27 @@ mod tests {
         keys.sort();
         keys.dedup();
         keys
+    }
+
+    #[test]
+    fn checked_point_read_never_returns_stale_scratch_for_an_invalid_block() {
+        for fsst in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            write_codec(dir.path(), &[b"<http://example.org/a".to_vec()], fsst);
+            let mut v = Vocab::open(dir.path()).unwrap();
+            let mut key = Vec::new();
+            assert_eq!(
+                v.get_with_checked_in(0, &mut key, |_| Ok::<_, ()>(()), |_| true),
+                Ok(Some(true))
+            );
+            let mut offsets = v.offsets.as_slice().to_vec();
+            offsets[0] = 1;
+            v.offsets = Bytes::Vec(offsets);
+            assert_eq!(
+                v.get_with_checked_in(0, &mut key, |_| Ok::<_, ()>(()), |_| panic!("stale key")),
+                Ok(None::<bool>)
+            );
+        }
     }
 
     fn write_codec(dir: &Path, keys: &[Vec<u8>], fsst: bool) {
