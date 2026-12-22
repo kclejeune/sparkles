@@ -16474,6 +16474,12 @@ pub(crate) fn replay_wal(
                     Vec::new()
                 };
                 let default_graph = pending.iter().any(|(_, q)| q[3] == Id::DEFAULT_GRAPH);
+                // A sealed all-insert transaction over an empty delta has
+                // no tombstones to undo. Keep receipt and probe order intact,
+                // using the existing first-touch map for the distinct run.
+                let packed = pending.len() >= 4096
+                    && out.delta.is_empty()
+                    && pending.iter().all(|(op, _)| *op == WAL_INSERT);
                 for batch in pending.chunks(64) {
                     let membership =
                         wal::base_membership(probe.perm(Perm::Spo), cache, batch, |(_, q)| *q)?;
@@ -16491,14 +16497,26 @@ pub(crate) fn replay_wal(
                             (false, true) => del += 1,
                             (false, false) => ins -= 1,
                         }
-                        apply(
-                            &probe.generation,
-                            &mut out.delta,
-                            &q,
-                            op == WAL_INSERT,
-                            in_base,
-                        );
+                        if !packed {
+                            apply(
+                                &probe.generation,
+                                &mut out.delta,
+                                &q,
+                                op == WAL_INSERT,
+                                in_base,
+                            );
+                        }
                     }
+                }
+                if packed {
+                    let mut fresh: Vec<_> = std::mem::take(&mut start)
+                        .into_iter()
+                        .filter_map(|(key, present)| (!present).then_some(key))
+                        .collect();
+                    fresh.sort_unstable();
+                    staged_load::insert_sorted(&probe.generation, &mut out.delta, &fresh, &|| {
+                        Ok(())
+                    })?;
                 }
                 pending.clear();
                 start.clear();

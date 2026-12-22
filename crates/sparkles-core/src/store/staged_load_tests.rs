@@ -1883,3 +1883,37 @@ fn explicit_build_memory_budget_deducts_staging_allowance_for_builder() {
         assert_eq!(store.snapshot().len(), 420);
     }
 }
+
+#[test]
+fn packed_wal_replay_recovers_every_permutation_before_later_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), options()).unwrap();
+    let mut tx = store.write();
+    let p = tx.intern_key(&id::iri_key("urn:p")).unwrap();
+    let g = tx.intern_key(&id::iri_key("urn:g")).unwrap();
+    for i in 0..4200 {
+        let s = tx.intern_key(&id::iri_key(&format!("urn:s{i}"))).unwrap();
+        assert!(tx.insert([s, p, Id::from_i64(i).unwrap(), g]).unwrap());
+    }
+    tx.commit().unwrap();
+    update(
+        &store,
+        "DELETE DATA { GRAPH <urn:g> { <urn:s8> <urn:p> 8 } }",
+    );
+    let expected = store.snapshot();
+    let keys = |snap: &Snapshot, p: Perm| {
+        snap.delta.ins[p.index()]
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    let before = Perm::ALL.map(|p| keys(&expected, p));
+    let head = store.head_commit();
+    drop(expected);
+    drop(store);
+    let store = Store::open(dir.path(), options()).unwrap();
+    assert_eq!(store.head_commit(), head);
+    let got = store.snapshot();
+    assert_eq!(got.len(), 4199);
+    assert_eq!(before, Perm::ALL.map(|p| keys(&got, p)));
+}

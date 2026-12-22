@@ -555,6 +555,82 @@ fn order_keys(keys: &mut [Key], check: &dyn Fn() -> Result<()>) -> Result<()> {
     Ok(())
 }
 
+/// Merge distinct, sorted SPO insertions absent from both the base and
+/// the delta. Replay calls this only after validating a complete commit.
+pub(super) fn insert_sorted(
+    fork: &Generation,
+    delta: &mut Delta,
+    fresh: &[Key],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    // Many quads: each permutation's inserted keys are merged with the new ones in
+    // order and the key set is built bottom-up, rather than by one insertion per key.
+    let spo = Perm::Spo.index();
+    let mut each = check;
+    let capacity = fresh
+        .len()
+        .checked_add(delta.ins[spo].len())
+        .ok_or_else(|| Error::invalid("staged key count overflow"))?;
+    let mut keys = Vec::with_capacity(if delta.ins[spo].is_empty() {
+        0
+    } else {
+        capacity
+    });
+    let mut new = Vec::with_capacity(fresh.len());
+    for perm in Perm::ALL {
+        check()?;
+        let ordered = if perm == Perm::Spo {
+            fresh
+        } else {
+            new.clear();
+            for chunk in fresh.chunks(INTERRUPT_EVERY as usize) {
+                check()?;
+                new.extend(chunk.iter().map(|k| perm.to_key(&Perm::Spo.to_quad(k))));
+            }
+            order_keys(&mut new, check)?;
+            &new
+        };
+        if delta.ins[perm.index()].is_empty() {
+            let (set, _) = keyset::KeySet::from_sorted_dedup_checked(ordered, &mut each)?;
+            delta.ins[perm.index()] = set;
+            continue;
+        }
+        keys.clear();
+        let mut old = delta.ins[perm.index()].iter().peekable();
+        let mut new = ordered.iter().copied().peekable();
+        loop {
+            if keys.len().is_multiple_of(INTERRUPT_EVERY as usize) {
+                check()?;
+            }
+            match (old.peek(), new.peek()) {
+                (Some(a), Some(b)) if *a < b => keys.push(*old.next().expect("peeked")),
+                (Some(_), Some(_)) | (None, Some(_)) => keys.push(new.next().expect("peeked")),
+                (Some(_), None) => keys.push(*old.next().expect("peeked")),
+                (None, None) => break,
+            }
+        }
+        let (set, _) = keyset::KeySet::from_sorted_dedup_checked(&keys, &mut each)?;
+        delta.ins[perm.index()] = set;
+    }
+    drop(keys);
+    drop(new);
+    for (i, q) in fresh.iter().enumerate() {
+        if (i + 1).is_multiple_of(INTERRUPT_EVERY as usize) {
+            check()?;
+        }
+        let q = Perm::Spo.to_quad(q);
+        if let Some((hs, ho)) =
+            fork.is_rdf_reifies_triple_with(q[1], q[2], &crate::budgeted::Unlimited, 0)?
+        {
+            for h in [hs, ho].into_iter().flatten() {
+                delta.reifiers_ins.insert([q[3].0, h, q[0].0, q[2].0]);
+            }
+        }
+    }
+    delta.predicates = delta.predicates_from_keys().into_iter().collect();
+    Ok(())
+}
+
 impl Stage {
     /// An empty stage on `head`, whose writer state is `commit` and `next_bnode`.
     fn on(head: Arc<Snapshot>, commit: CommitInfo, next_bnode: u64) -> (Stage, StageEncoder) {
@@ -685,61 +761,7 @@ impl Stage {
             }
             return Ok((delta, added + undeleted));
         }
-        // Many quads: each permutation's inserted keys are merged with the new ones in
-        // order and the key set is built bottom-up, rather than by one insertion per key.
-        let mut each = || check();
-        let capacity = fresh
-            .len()
-            .checked_add(delta.ins[spo].len())
-            .ok_or_else(|| Error::invalid("staged key count overflow"))?;
-        let mut keys = Vec::with_capacity(capacity);
-        let mut new = Vec::with_capacity(fresh.len());
-        for perm in Perm::ALL {
-            check()?;
-            let ordered = if perm == Perm::Spo {
-                &fresh
-            } else {
-                new.clear();
-                for chunk in fresh.chunks(INTERRUPT_EVERY as usize) {
-                    check()?;
-                    new.extend(chunk.iter().map(|k| perm.to_key(&Perm::Spo.to_quad(k))));
-                }
-                order_keys(&mut new, check)?;
-                &new
-            };
-            keys.clear();
-            let mut old = delta.ins[perm.index()].iter().peekable();
-            let mut new = ordered.iter().copied().peekable();
-            loop {
-                if keys.len().is_multiple_of(INTERRUPT_EVERY as usize) {
-                    check()?;
-                }
-                match (old.peek(), new.peek()) {
-                    (Some(a), Some(b)) if *a < b => keys.push(*old.next().expect("peeked")),
-                    (Some(_), Some(_)) | (None, Some(_)) => keys.push(new.next().expect("peeked")),
-                    (Some(_), None) => keys.push(*old.next().expect("peeked")),
-                    (None, None) => break,
-                }
-            }
-            let (set, _) = keyset::KeySet::from_sorted_dedup_checked(&keys, &mut each)?;
-            delta.ins[perm.index()] = set;
-        }
-        drop(keys);
-        drop(new);
-        for (i, q) in fresh.iter().enumerate() {
-            if (i + 1).is_multiple_of(INTERRUPT_EVERY as usize) {
-                check()?;
-            }
-            let q = Perm::Spo.to_quad(q);
-            if let Some((hs, ho)) =
-                fork.is_rdf_reifies_triple_with(q[1], q[2], &crate::budgeted::Unlimited, 0)?
-            {
-                for h in [hs, ho].into_iter().flatten() {
-                    delta.reifiers_ins.insert([q[3].0, h, q[0].0, q[2].0]);
-                }
-            }
-        }
-        delta.predicates = delta.predicates_from_keys().into_iter().collect();
+        insert_sorted(fork, &mut delta, &fresh, check)?;
         Ok((delta, added + undeleted))
     }
 
