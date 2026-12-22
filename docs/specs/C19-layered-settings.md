@@ -1263,8 +1263,7 @@ describes how builds and compactions take these settings.
 
 ### Pre-v1 removal of duplicate legacy `PUT` settings routes
 
-Pre-v1 simplification S5 removed duplicate pre-C19 `PUT` settings endpoints (including
-`PUT /$/assistant/{ds}`, `PUT /$/memory/{ds}`, `PUT /$/validation/{ds}`,
-`PUT /$/prefixes/{ds}`, `PUT /$/notifications` and `PUT /$/temporal/{ds}`) in favor of
-the unified layered settings API at `/$/settings/{ds}/{kind}` and `/$/settings/server/{kind}`.
+Pre-v1 simplification S5 removed duplicate pre-C19 `PUT` settings endpoints
+(`PUT /$/assistant/{ds}`, `PUT /$/ingest/{ds}/settings` and `PUT /$/memory/{ds}`)
+in favor of the unified layered settings API at `/$/settings/{ds}/{kind}`.
 Read-only status routes such as `GET /$/assistant/{ds}` and `GET /$/memory/{ds}` remain.

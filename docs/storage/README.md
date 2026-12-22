@@ -98,7 +98,7 @@ flowchart TD
 
 | Input | Rebuild condition |
 |---|---|
-| Empty store load | Rebuilds unless all sources are streams totaling ≤ 8 MiB decompressed. |
+| Empty store load | Stages through a delta transaction for file or buffered bodies up to `min(bulk_threshold, 8192)` estimated quads or streams totaling ≤ 8 MiB decompressed; rebuilds above those thresholds. |
 | Populated store, replacement, standalone `LOAD` | File estimate exceeds 250,000 quads or streams exceed 20,000,000 decompressed bytes at the default configurable threshold. |
 | Staged bulk insert or patch | Batch exceeds 250,000 quads at the default threshold with no triple protections, permission to change managed graphs, control records, or delete rows. |
 

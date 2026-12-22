@@ -43,7 +43,8 @@ between commits without a migration path.
 |---|---|---|
 | `crates/sparkles-core` | Engine: IDs, vocabulary, indexes, bulk builder, MVCC store, WAL, SPARQL and derived-index lifecycles | jena-core, jena-arq, jena-tdb2 |
 | `crates/sparkles-io` | RDF/SPARQL syntax registry, compression codecs, nesting guards, Jena binary/XML formats and parallel/streaming RDF I/O | jena-arq RIOT |
-| `crates/sparkles` | Application library: `Dataset`, `Catalog`, admin handles and query builder | jena-querybuilder, in-process RDFConnection |
+| `crates/sparkles` | Application library: `Dataset`, `Catalog`, admin handles, transport-free `AgentMemory`, canonical `ErrorCategory` and query builder | jena-querybuilder, in-process RDFConnection |
+| `crates/sparkles-binding-support` | Shared FFI, transaction-worker and error-mapping helpers for Python, JVM and Node.js bindings | — |
 | `crates/sparkles-server` | `sparkles` CLI, web UI embedding and full HTTP router assembly | jena-fuseki2, jena-cmds |
 | `crates/sparkles-http` | HTTP router, middleware, SPARQL Protocol, Graph Store Protocol and Fuseki admin endpoints | jena-fuseki2 |
 | `crates/sparkles-runtime` | Core server runtime state, auth, replication, backup, settings and observability | jena-fuseki2 |
@@ -963,7 +964,7 @@ datasets that carry full-text, spatial and embedding indexes. It runs on a quiet
 host, and its `--help` describes the matrix and the pilot overrides. It takes an
 externally built Sparkles binary and the standalone client built from
 `scripts/write-bench.rs`. Both alternatives use the same binary, and the ordinary writer
-adds `--no-group-commit`.
+sets `SPARKLES_GROUP_COMMIT=off`.
 
 The harness holds the host's heavy lock and runs each server in a user systemd service
 with a 12 GiB memory limit and no swap. Its CPU lists need to match the host's topology.
@@ -1511,7 +1512,7 @@ day limit fails. To set it up, the owner of the repository runs these steps.
 3. Set `SPARKLES_RUNNER_LARGE` to `boat-xlarge` for server artifact candidates. It has
    16 vCPU and 32 GiB. Other jobs that use this variable can also use `boat-large`,
    with 8 vCPU and 16 GiB. Set these values under Settings, Secrets and variables,
-   Actions, Variables. You can also set `SPARKLES_RUNNER` to `boat` or `boat-large`. With
+   Actions, Variables. `SPARKLES_RUNNER` can also be set to `boat` or `boat-large`. With
    `SPARKLES_RUNNER` at `boat-large`, `SPARKLES_TEST_SLICES` at 2 gives about the same
    shard times as four 4-vCPU shards with two fewer jobs.
 

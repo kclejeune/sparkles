@@ -59,7 +59,7 @@ still live. If a streaming cursor cannot allocate a batch, `await rows.stats()`
 keeps the `failed` status and error after close. The `sentRows` count excludes
 the failed batch.
 
-- With the default `execution: 'auto'`, an ordinary unbound SELECT reads rows in bounded batches. Initial bindings can cause eager execution.
+- With the default `execution: 'auto'`, SELECT queries stream in bounded batches (including queries with initial bindings) when operators support streaming.
 - Use `execution: 'streaming'` to request a cursor. A streamed result has no `size`, pins its snapshot and can fail during iteration. Read it to completion or release it with `break` or `await rows.close()`.
 - Use `execution: 'eager'` to collect the answer before iteration and obtain its `size`.
 

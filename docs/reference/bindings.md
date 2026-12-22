@@ -69,9 +69,9 @@ schemas requires enabling the matching Cargo features (`shacl`, `shex`, `graphql
 `full`). If a database configures a validation guard whose feature is not enabled (or
 whose guard is missing), writes are blocked with `Error::GuardMissing` (`guard-missing`).
 Start from `ds.query_options()` to override dataset defaults for a single query.
-`sparkles` also supports custom scalar functions, aggregates, and property functions, plus
-`ds.reasoning().run` (with the `reasoning` feature), `sparkles_shacl::validate`, and
-`sparkles_shex::validate`.
+`sparkles` also supports custom scalar functions, aggregates, and property functions,
+transport-free `sparkles::agent_memory::AgentMemory`, `ds.reasoning().run` (with the
+`reasoning` feature), `sparkles_shacl::validate`, and `sparkles_shex::validate`.
 `sparkles-client` supports `At::Commit(n)` point-in-time reads, ETag preconditions
 (`WriteOptions::new().if_match`), `client.wait_for_task`, and `client.call_json` for any
 admin route.
@@ -79,10 +79,11 @@ admin route.
 ### Ownership, locking, and errors
 
 Opening a persistent directory acquires `sparkles.lock`. Every fallible embedded call
-returns `sparkles::Error` with a stable kebab-case `Error::code()` (`locked`,
-`sparql-syntax`, `rdf-parse`, `timeout`, `cancelled`, `budget-exceeded`, `rejected`,
-`guard-missing`, `history-gone`, `precondition-failed`, `storage-full`, `poisoned`,
-`writer-busy`). `sparkles-client` retries connection errors, `429`, and `503` with
+returns `sparkles::Error` with a stable kebab-case `Error::code()` and a canonical
+`sparkles::error_class::ErrorCategory` shared across the Python, JVM, and Node.js bindings
+(`locked`, `sparql-syntax`, `rdf-parse`, `timeout`, `cancelled`, `budget-exceeded`,
+`rejected`, `guard-missing`, `history-gone`, `precondition-failed`, `storage-full`,
+`poisoned`, `writer-busy`). `sparkles-client` retries connection errors, `429`, and `503` with
 `Retry-After` three times by default and refuses to send credentials over plain HTTP to
 non-loopback hosts unless `allow_insecure_http()` is set. See
 [Library errors](../USAGE.md#library-errors) and [Rust client](../USAGE.md#rust-client).
@@ -123,7 +124,7 @@ Type stubs live in `crates/sparkles-py/python/sparkles/_sparkles.pyi` and
 | Queries | `ds.query(q)`, `ds.select(q)`, `ds.ask(q)` | `await ds.query(q)`, `await ds.select(q)`, `await ds.ask(q)` |
 | Bounded cursors | Iterator results and term access (`row["name"]`, `row[0]`, `row.as_dict()`) | `async with (await ds.select_cursor(q, batch_rows=256, batch_bytes=1 << 20)) as cursor:` and `graph_cursor` |
 | Updates and transactions | `ds.update(u)`, `with ds.transaction() as tx:` | `await ds.update(u)`, `async with ds.transaction(timeout=5) as tx:` |
-| Loading and dumping | `ds.load(path="data.ttl.gz")`, `ds.load(path="people.csv", base_iri=..., key=...)`, `ds.dump("dump.rt.gz")` | Subset of load and administration methods (`clone_to` is async; `clone_to_memory` is sync) |
+| Loading and administration | `ds.load(path="data.ttl.gz")`, `ds.load(path="people.csv", base_iri=..., key=...)`, `ds.dump("dump.rt.gz")` | Full 26-handle `Dataset` parity (`graph`, `forms`, `agent_memory`, `evidence`, `ontology`, `jobs`, `gate`, `views`, `graphql`, and more) plus async `load_files`, `apply_patch`, `clone_to`, `clone_to_memory`, and `backups` |
 
 ### Cross-binding features
 
