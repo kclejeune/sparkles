@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -150,20 +151,40 @@ def feed_ntriples(stdin_pipe: Any, entities: int, seed: int) -> None:
         stdin_pipe.write("".join(buf).encode("utf-8"))
 
 
-def write_data_file(path: Path, entities: int, seed: int) -> int:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _write_ntriples_stream(fh: Any, entities: int, seed: int) -> int:
     count = 0
-    with path.open("wb", buffering=1 << 20) as fh:
-        buf: list[str] = []
-        for chunk in stream_ntriples(entities, seed):
-            count += chunk.count("\n")
-            buf.append(chunk)
-            if len(buf) >= 2048:
-                fh.write("".join(buf).encode("utf-8"))
-                buf.clear()
-        if buf:
+    buf: list[str] = []
+    for chunk in stream_ntriples(entities, seed):
+        count += chunk.count("\n")
+        buf.append(chunk)
+        if len(buf) >= 2048:
             fh.write("".join(buf).encode("utf-8"))
+            buf.clear()
+    if buf:
+        fh.write("".join(buf).encode("utf-8"))
     return count
+
+
+def write_data_file(path: Path, entities: int, seed: int) -> int:
+    """Exclusively create path (never truncating an existing file) and stream N-Triples."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb", buffering=1 << 20) as fh:
+        return _write_ntriples_stream(fh, entities, seed)
+
+
+def materialize_unique_data_file(out_dir: Path, entities: int, seed: int) -> tuple[Path, int]:
+    """Create a unique data-*.nt file inside out_dir so pre-existing data.nt is never touched."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        prefix="data-", suffix=".nt", dir=str(out_dir), delete=False, buffering=1 << 20
+    ) as fh:
+        data_path = Path(fh.name)
+        try:
+            count = _write_ntriples_stream(fh, entities, seed)
+        except BaseException:
+            data_path.unlink(missing_ok=True)
+            raise
+    return data_path, count
 
 
 def _measure_queries(
@@ -496,13 +517,15 @@ def main(argv: list[str] | None = None) -> int:
         data_file = Path(args.data_file).expanduser().resolve()
         if not data_file.is_file():
             sc.log(f"generating N-Triples into {data_file} ({cfg['entities']} entities)...")
-            triples = write_data_file(data_file, cfg["entities"], args.seed)
-            cfg["generated_triples"] = triples
-            created_data = True
+            try:
+                triples = write_data_file(data_file, cfg["entities"], args.seed)
+                created_data = True
+                cfg["generated_triples"] = triples
+            except FileExistsError:
+                pass
     elif args.materialize_data:
-        data_file = out_dir / "data.nt"
-        sc.log(f"materializing N-Triples into {data_file} ({cfg['entities']} entities)...")
-        triples = write_data_file(data_file, cfg["entities"], args.seed)
+        data_file, triples = materialize_unique_data_file(out_dir, cfg["entities"], args.seed)
+        sc.log(f"materialized N-Triples into {data_file} ({triples} triples)...")
         cfg["generated_triples"] = triples
         created_data = True
 
