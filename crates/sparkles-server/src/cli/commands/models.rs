@@ -329,9 +329,18 @@ fn pull(
         }
     }
     let wanted = e.files.clone();
+    #[cfg(not(feature = "embed-local"))]
+    if wanted.is_none() {
+        bail!(
+            "default sentence-transformers file selection requires the `embed-local` feature; specify explicit files in the model catalog entry"
+        );
+    }
     let select = move |p: &str| match &wanted {
         Some(f) => f.iter().any(|x| x == p),
-        None => sparkles_modelstore::sentence_transformers_files(p),
+        #[cfg(feature = "embed-local")]
+        None => sparkles_embed::sentence_transformers_files(p),
+        #[cfg(not(feature = "embed-local"))]
+        None => false,
     };
     let plan = hub.plan(client, &e.repo, &revision, allow_unpinned, &select)?;
     if let Some(files) = &e.files

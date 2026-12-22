@@ -26,12 +26,6 @@ pub(super) async fn reason(
         "layer" => Ok(sparkles_reasoner::Storage::Layer),
         _ => Err(bad("storage must be graph or layer".into())),
     };
-    let equality_of = |s: &str| match s {
-        "rules" => Ok(sparkles_reasoner::Equality::Rules),
-        "representatives" => Ok(sparkles_reasoner::Equality::Representatives),
-        _ => Err(bad("equality must be rules or representatives".into())),
-    };
-    let mut equality = query.get("equality").map(equality_of).transpose()?;
     let mut storage = query.get("storage").map(storage_of).transpose()?;
     let mut refresh = query.get("refreshImports").is_some_and(truthy);
     let threads_of = |s: &str| {
@@ -68,9 +62,6 @@ pub(super) async fn reason(
     ) = if content_type(&headers) == "application/json" && !body.is_empty() {
         let v: J = serde_json::from_slice(&body)
             .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-        if let Some(value) = v.get("equality") {
-            equality = Some(equality_of(value.as_str().unwrap_or(""))?);
-        }
         if let Some(value) = v.get("storage") {
             storage = Some(storage_of(value.as_str().unwrap_or(""))?);
         }
@@ -143,9 +134,6 @@ pub(super) async fn reason(
     } else {
         let mut p = Params::default();
         p.extend_form(&body);
-        if let Some(s) = p.get("equality") {
-            equality = Some(equality_of(s)?);
-        }
         if let Some(s) = p.get("storage") {
             storage = Some(storage_of(s)?);
         }
@@ -205,9 +193,6 @@ pub(super) async fn reason(
             .as_ref()
             .ok_or_else(|| err(StatusCode::CONFLICT, "no recorded reasoning to re-run"))?;
         let conflict = |e: sparkles::Error| err(StatusCode::CONFLICT, e.to_string());
-        if equality.is_none() {
-            equality = info.equality_mode().map_err(conflict)?;
-        }
         if storage.is_none() {
             storage = Some(info.storage_mode().map_err(conflict)?);
         }
@@ -288,7 +273,6 @@ pub(super) async fn reason(
         threads,
         max_inferred,
         storage.unwrap_or_default(),
-        equality,
         revision,
         Some(principal),
     );

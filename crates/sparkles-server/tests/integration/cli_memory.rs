@@ -193,7 +193,6 @@ fn start_server(extra: &[&str]) -> Server {
     }
     let (child, port) = common::ServerProcess::start(
         common::serve()
-            
             .args(extra)
             .arg("--data")
             .arg(dir.path().join("data"))

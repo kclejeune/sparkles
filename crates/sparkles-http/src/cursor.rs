@@ -656,6 +656,8 @@ pub(super) async fn run_auto_pool(
             let t = Instant::now();
             let t0 = sparkles_runtime::otel::start();
             let (snap, resolved) = history::snapshot_for(&open_ds, at.as_ref(), &options)?;
+            #[cfg(all(test, feature = "reasoning"))]
+            crate::router_tests::reasoning::change_on_read(&open_ds, false);
             let seq = snap.commit;
             let cursor = match super::sparql::parse_cache::query_execution_with_plan_cached(
                 snap,
@@ -671,6 +673,8 @@ pub(super) async fn run_auto_pool(
             route_stats::note_pool_auto(quick_key);
             let derived = cursor.reasoning();
             let warning = cursor.read_warning();
+            #[cfg(all(test, feature = "reasoning"))]
+            crate::router_tests::reasoning::change_on_read(&open_ds, true);
             let algorithmic = cursor.uses_algorithms();
             let kind = cursor.kind();
             let fmt = ResolvedFormat::new(kind, formats.check(kind)?);
@@ -874,6 +878,8 @@ async fn run_in_place_mode(
             Ok(v) => v,
             Err(e) => return InPlaceWork::OpenErr(e.into()),
         };
+        #[cfg(all(test, feature = "reasoning"))]
+        crate::router_tests::reasoning::change_on_read(&run_ds, false);
         let seq = snap.commit;
         let execution = match super::sparql::parse_cache::query_execution_with_plan_cached(
             snap,
@@ -887,6 +893,8 @@ async fn run_in_place_mode(
         };
         let derived = execution.reasoning();
         let warning = execution.read_warning();
+        #[cfg(all(test, feature = "reasoning"))]
+        crate::router_tests::reasoning::change_on_read(&run_ds, true);
         let algorithmic = execution.uses_algorithms();
         let kind = execution.kind();
         let selected = match formats {

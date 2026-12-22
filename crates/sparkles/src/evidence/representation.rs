@@ -208,7 +208,10 @@ pub fn resolve(
     let opts = sparkles_shacl::ValidateOptions {
         data_graph: Some(selection.graph.clone()),
         deadline: request.control.deadline,
-        cancel: Some(request.control.cancel.flag()),
+        cancellation: Some(crate::task::Cancellation::from_flags([request
+            .control
+            .cancel
+            .flag()])),
         parallel: false,
         max_results: Some(1),
         query_memory: Some(prep.available_bytes()),

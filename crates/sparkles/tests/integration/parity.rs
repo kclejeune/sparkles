@@ -1559,6 +1559,7 @@ const EXTRA_KEYS: &[&str] = &[
     "dataset.branch",
     "dataset.run_mapping",
     "evidence.claim_states",
+    "evidence.configure",
     "history.wait_for_commit",
     "history.prune",
     "history.tick",
@@ -1597,6 +1598,7 @@ fn check_library_only_calls(ds: &Dataset, cat: &sparkles::Catalog) {
     ds.clone_to_with("clone", &Default::default(), &Default::default());
     ds.clone_to_memory_with("clone", &Default::default(), &Default::default());
     let _ = sparkles::evidence::binding::claim_states(ds, None, None, "", &[], &any());
+    let _ = sparkles::evidence::configure(ds, &any(), &any());
     ds.algorithms().query_text(&any(), false);
     ds.algorithms().stats(&any(), &Default::default());
     ds.algorithms()

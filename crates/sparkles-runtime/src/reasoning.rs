@@ -351,7 +351,6 @@ pub fn start_reason_request(
         threads,
         max_inferred,
         Default::default(),
-        None,
         revision,
         None,
     )
@@ -373,7 +372,6 @@ pub fn start_checked(
     threads: Option<usize>,
     max_inferred: Option<usize>,
     storage: sparkles_reasoner::Storage,
-    equality: Option<sparkles_reasoner::Equality>,
     revision: u64,
     principal: Option<crate::auth::Principal>,
 ) -> crate::state::Task {
@@ -401,7 +399,6 @@ pub fn start_checked(
         };
         let req = sparkles::reasoning::ReasonRequest {
             storage,
-            equality,
             profile: fallback_profile,
             profile_request: Some(profile_request),
             promotion_ceiling,
@@ -810,10 +807,9 @@ fn refresh(
                 i.extras()?,
                 i.run_inputs()?,
                 i.storage_mode()?,
-                i.equality_mode()?,
             ))
         });
-        let (profile_request, promotion_ceiling, extras, inputs, storage, equality) = match run {
+        let (profile_request, promotion_ceiling, extras, inputs, storage) = match run {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
                 tracing::warn!(target: "sparkles::reasoning", "auto-reason /{}: {e:#}", ds.name);
@@ -844,7 +840,6 @@ fn refresh(
             None,
             None,
             storage,
-            equality,
             revision,
             None,
         );

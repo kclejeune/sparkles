@@ -592,7 +592,10 @@ impl Graph {
         .map_err(|_| Failure::UnsupportedProfile)?;
         let options = sparkles_shacl::ValidateOptions {
             deadline: operation.control.deadline,
-            cancel: Some(operation.control.cancel.flag()),
+            cancellation: Some(sparkles::task::Cancellation::from_flags([operation
+                .control
+                .cancel
+                .flag()])),
             query_memory: Some((operation.limits.memory - operation.used()) as u64),
             parallel: false,
             max_results: Some(1),

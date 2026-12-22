@@ -224,7 +224,7 @@ pub(super) async fn shacl(
             (std::sync::Arc::new(shapes), opts)
         };
         opts.timeout = Some(timeout);
-        opts.cancel = Some(cancel);
+        opts.cancellation = Some(sparkles::task::Cancellation::from_flags([cancel]));
         opts.max_results = max_results;
         opts.pool = sparkles_runtime::validation_common::validation_pool();
         let t = std::time::Instant::now();

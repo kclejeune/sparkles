@@ -304,7 +304,7 @@ impl LocalModels {
                 &id.repo,
                 &id.revision,
                 false,
-                &sparkles_modelstore::sentence_transformers_files,
+                &sparkles_embed::sentence_transformers_files,
             )
             .and_then(|plan| self.store.fetch(&client, &plan, &mut |_| {}));
         let mut pulls = self.pulls.lock();

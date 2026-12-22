@@ -231,7 +231,7 @@ export const ingestProfiles = (ds: string, signal?: AbortSignal) =>
   json<IngestProfiles>(`/$/ingest/${enc(ds)}/profiles`, { signal, cache: 'no-store' });
 
 export const putKeepText = (ds: string, keepText: boolean) =>
-  json<{ keepText: boolean }>(`/$/ingest/${enc(ds)}/settings`, send('PUT', { keepText }));
+  json<unknown>(`/$/settings/${enc(ds)}/ingest`, send('PATCH', { keepText }));
 
 export const putProfile = (ds: string, name: string, p: IngestProfile) =>
   json<IngestProfile>(`/$/ingest/${enc(ds)}/profiles/${enc(name)}`, send('PUT', p));
@@ -248,7 +248,7 @@ export type IngestSettings = {
 };
 
 export const putIngestSettings = (ds: string, s: IngestSettings) =>
-  json<IngestSettings & { dataset: string }>(`/$/ingest/${enc(ds)}/settings`, send('PUT', s));
+  json<unknown>(`/$/settings/${enc(ds)}/ingest`, send('PATCH', s));
 
 // --- ingestion tasks (C18 Phase 4) ------------------------------------------------------
 
