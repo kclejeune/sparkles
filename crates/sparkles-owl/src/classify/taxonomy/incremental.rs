@@ -620,15 +620,13 @@ impl RetainedTaxonomy {
             }
             return self.materialize(k, threads, stop, &meter, None).map(Some);
         }
-        // Release our handle to the previous immutable snapshot before patching tables so
-        // callers holding an older `Taxonomy` stay unmutated and peak memory never overlaps
-        // two materialized snapshots inside `RetainedTaxonomy`.
-        // Keep just the lookup page until the partition is known. An old
-        // reader may continue to own the entire prior snapshot. Charge the
-        // page independently here even if that reader returns its lease.
+        // Keep an exclusively owned, unleased snapshot charged in full
+        // until the partition is known. Pinned readers and storage leases
+        // always use the immutable publication path.
+        let mut reusable = None;
         let mut lookup = None;
         let mut page_bytes = 0;
-        if let Some(old_arc) = self.cached.take() {
+        if let Some(mut old_arc) = self.cached.take() {
             let old_cached = std::mem::take(&mut self.cached_bytes);
             self.bytes = self.bytes.saturating_sub(old_cached);
             page_bytes = old_arc
@@ -637,12 +635,20 @@ impl RetainedTaxonomy {
                 .checked_mul(size_of::<(u32, u32)>())
                 .and_then(|b| b.checked_add(super::LOOKUP_HEADER))
                 .ok_or(Halt::Memory(usize::MAX))?;
-            if old_arc.has_shared_memory() {
-                meter.grow(page_bytes)?;
+            if !old_arc.has_shared_memory()
+                && added_classes.is_empty()
+                && removed_classes.is_empty()
+                && Arc::get_mut(&mut old_arc).is_some()
+            {
+                reusable = Some(old_arc);
             } else {
-                meter.free(old_cached - page_bytes);
+                if old_arc.has_shared_memory() {
+                    meter.grow(page_bytes)?;
+                } else {
+                    meter.free(old_cached - page_bytes);
+                }
+                lookup = Some(Arc::clone(&old_arc.at));
             }
-            lookup = Some(Arc::clone(&old_arc.at));
         }
         if self.node_of_ex.len() < exprs {
             meter.resize_vec(&mut self.node_of_ex, exprs, NONE)?;
@@ -1033,6 +1039,59 @@ impl RetainedTaxonomy {
                 }
                 self.node_parents[u as usize] = new_ps;
             }
+            if let Some(mut arc) = reusable {
+                // Only recomputed parent lists and their old and new reverse
+                // edges can differ. Keep the original class strings and the
+                // complete IRI lookup page. Never mutate a published reader.
+                let data = Arc::get_mut(&mut arc).expect("snapshot remained private");
+                for &u in &recompute {
+                    if stop() {
+                        return Err(Halt::Stopped);
+                    }
+                    let u = u as usize;
+                    let new = &self.node_parents[u];
+                    let node = &data.nodes[u];
+                    if node
+                        .parents
+                        .iter()
+                        .copied()
+                        .eq(new.iter().map(|&p| p as usize))
+                    {
+                        continue;
+                    }
+                    let old = std::mem::take(&mut data.nodes[u].parents);
+                    let old_bytes = old.capacity() * size_of::<usize>();
+                    for p in old.iter().copied().chain(new.iter().map(|&p| p as usize)) {
+                        if steps.is_multiple_of(POLL_EVERY) && stop() {
+                            return Err(Halt::Stopped);
+                        }
+                        steps += 1;
+                        let children = &mut data.nodes[p].children;
+                        let before = children.capacity();
+                        let included = self.node_children[p].binary_search(&(u as u32)).is_ok();
+                        match (children.binary_search(&u), included) {
+                            (Ok(i), false) => {
+                                children.remove(i);
+                            }
+                            (Err(i), true) => meter.insert_at(children, i, u)?,
+                            _ => {}
+                        }
+                        data.estimated_bytes += (children.capacity() - before) * size_of::<usize>();
+                    }
+                    meter.free_vec(old);
+                    let mut parents = meter.alloc_vec(new.len())?;
+                    parents.extend(new.iter().map(|&p| p as usize));
+                    data.estimated_bytes =
+                        data.estimated_bytes - old_bytes + parents.capacity() * size_of::<usize>();
+                    data.nodes[u].parents = parents;
+                }
+                meter.free_vec(recompute);
+                self.cached_bytes = data.estimated_bytes;
+                self.cached = Some(Arc::clone(&arc));
+                self.bytes = self.compute_bytes();
+                meter.reach(self.bytes)?;
+                return Ok(Some((Taxonomy::from_arc(arc), self.cached_bytes)));
+            }
             meter.free_vec(recompute);
             self.bytes = self.compute_bytes();
             let live = self
@@ -1047,8 +1106,14 @@ impl RetainedTaxonomy {
             return self.materialize(k, threads, stop, &meter, lookup).map(Some);
         }
 
-        drop(lookup);
-        meter.free(page_bytes);
+        if let Some(arc) = reusable {
+            let bytes = arc.estimated_bytes();
+            drop(arc);
+            meter.free(bytes);
+        } else {
+            drop(lookup);
+            meter.free(page_bytes);
+        }
         // General Remap Path: nodes were merged, split, added, removed, reordered, or
         // moved to/from BOTTOM_NODE.
         let mut old_children_of_affected: Vec<u32> = Vec::new();

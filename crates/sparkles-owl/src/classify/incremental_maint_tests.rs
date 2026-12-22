@@ -1671,6 +1671,35 @@ fn tax_zero_change_reuses() -> usize {
 }
 
 #[test]
+fn stable_taxonomy_reuses_private_nodes_and_preserves_pinned_readers() {
+    let limits = Limits {
+        threads: 1,
+        el_only: true,
+        ..Limits::default()
+    };
+    let mut held: Vec<_> = (0..128)
+        .map(|i| ax(AxiomKind::SubClassOf(ce(&format!("Leaf{i}")), ce("Root"))))
+        .collect();
+    let mut k = Classifier::of(&held);
+    drop(k.classify(&limits).unwrap());
+    let first = ax(AxiomKind::SubClassOf(ce("Leaf1"), ce("Leaf2")));
+    add_one(&mut k, &mut held, &first);
+    let warm = k.classify(&limits).unwrap();
+    let ptr = warm.taxonomy.nodes().as_ptr();
+    drop(warm);
+    let second = ax(AxiomKind::SubClassOf(ce("Leaf2"), ce("Leaf3")));
+    add_one(&mut k, &mut held, &second);
+    let pinned = k.classify(&limits).unwrap();
+    assert_eq!(pinned.taxonomy.nodes().as_ptr(), ptr);
+    assert_exact_classification(&pinned, &fresh_classify(&held, &limits), "private patch");
+    let original = pinned.taxonomy.nodes().to_vec();
+    remove_one(&mut k, &mut held, &second);
+    let restored = k.classify(&limits).unwrap();
+    assert_exact_classification(&restored, &fresh_classify(&held, &limits), "pinned patch");
+    assert_eq!(pinned.taxonomy.nodes(), original);
+}
+
+#[test]
 fn zero_change_immutable_taxonomy_reuse_and_snapshot_isolation() {
     let limits = Limits {
         threads: 1,
