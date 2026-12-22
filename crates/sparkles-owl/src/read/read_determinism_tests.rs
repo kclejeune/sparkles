@@ -1594,3 +1594,101 @@ fn a_shared_nested_list_cannot_multiply_a_large_operand_outside_admission() {
     assert!(result.is_none());
     assert!(used.get() > limit);
 }
+
+#[test]
+fn admission_charges_undeclared_names_in_typing_warnings_and_axioms() {
+    let len = 128 << 10;
+    let class = |c| NamedNode::new_unchecked(format!("urn:{c}{}", "x".repeat(len)));
+    let edge = Triple::new(
+        class('a'),
+        NamedNode::new_unchecked(crate::vocab::RDFS_SUB_CLASS_OF),
+        class('b'),
+    );
+    // The input is separately owned. Five copies cannot hold both names
+    // in the inferred keys, the warning messages and the resulting axiom.
+    let read_with = |limit| {
+        let held = Cell::new(0);
+        let o = read_admitted(
+            vec![edge.clone()],
+            vec![0],
+            &[0],
+            ReadOptions::default(),
+            &|n| {
+                held.set(held.get() + n);
+                held.get() <= limit
+            },
+        );
+        (o, held.get())
+    };
+    assert!(read_with(5 * len).0.is_none());
+    let (o, bytes) = read_with(usize::MAX);
+    let o = o.unwrap();
+    assert_eq!(o.typing.inferred.len(), 2);
+    assert_eq!(o.diagnostics.len(), 2);
+    assert_eq!(o.len(), 1);
+    let input = size_of::<Triple>() + size_of::<u32>() + super::triple_payload(&edge);
+    assert!(bytes + input >= o.retained_bytes());
+}
+
+#[test]
+fn admission_bounds_swrl_declarations_across_graphs_and_repeated_uses() {
+    let mut triples = parse_ttl(&format!(
+        "@prefix s: <http://www.w3.org/2003/11/swrl#> .
+        :A a owl:Class . :x a s:Variable .
+        :atom a s:ClassAtom ; s:classPredicate :A ; s:argument1 :x .
+        :rule a s:Imp ; s:body ( {} ) ; s:head ( :atom ) .
+        :other a s:Imp ; s:body ( :atom ) ; s:head ( :atom ) .",
+        ":atom ".repeat(128)
+    ));
+    let declaration = triples
+        .iter()
+        .find(|t| {
+            matches!(&t.object, Term::NamedNode(n) if n.as_str() == crate::vocab::SWRL_VARIABLE)
+        })
+        .unwrap()
+        .clone();
+    let mut graphs = vec![0; triples.len()];
+    for graph in 1..1024 {
+        triples.push(declaration.clone());
+        graphs.push(graph);
+    }
+    let n = triples.len();
+    let flat = super::PARSER_START
+        + triples
+            .iter()
+            .map(|t| super::flat_bytes(t, Mode::Lenient, super::Scope::All))
+            .sum::<usize>();
+    // Room for the atoms and linear origins, less than the 128 × 1024
+    // indices that appending each declaration per use would require.
+    let left = Cell::new(flat + (512 << 10));
+    let o = read_admitted(triples, graphs, &[0], ReadOptions::default(), &|bytes| {
+        let Some(rest) = left.get().checked_sub(bytes) else {
+            return false;
+        };
+        left.set(rest);
+        true
+    })
+    .unwrap();
+    let mut declarations = 0;
+    let mut rules = 0;
+    for (ax, origins) in &o.axioms {
+        let AxiomKind::DlSafeRule(rule) = &ax.kind else {
+            continue;
+        };
+        assert!(matches!(
+            rule.body[0],
+            SwrlAtom::ClassAtom(_, SwrlIArg::Variable(_))
+        ));
+        rules += 1;
+        for origin in origins {
+            assert!(origin.triples.capacity() <= 4 * n);
+            declarations += origin
+                .triples
+                .iter()
+                .filter(|&&i| o.triples[i] == declaration)
+                .count();
+        }
+    }
+    assert_eq!(rules, 2);
+    assert_eq!(declarations, 1024);
+}

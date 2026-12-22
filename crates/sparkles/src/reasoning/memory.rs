@@ -159,9 +159,21 @@ pub(crate) fn term(
         },
         &mut |_| Ok(()),
         &mut |scratch, key| {
+            // A triple key adds at least six bytes per level (a tag,
+            // three lengths and the subject and predicate tags). The
+            // decoder holds three temporary terms and a box per level,
+            // plus the two component strings' fixed decode allowances.
+            // Only the object can nest in a stored RDF triple.
+            let nested = if snap.term_kind(id) == crate::store::TermKind::Triple {
+                let levels = (key / 6).min(crate::nesting::MAX_TRIPLE_TERMS);
+                levels * (3 * size_of::<oxrdf::Term>() + size_of::<oxrdf::Triple>() + 2 * 64)
+            } else {
+                0
+            };
             memory.borrow_mut().cover(
                 base.saturating_add(scratch as u64)
-                    .saturating_add(144 + (key as u64).saturating_mul(8)),
+                    .saturating_add(144 + nested as u64)
+                    .saturating_add((key as u64).saturating_mul(8)),
             )
         },
         check,

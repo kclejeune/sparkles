@@ -4882,3 +4882,31 @@ fn open_refuses_an_oversized_annotation_during_decode() {
         Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory)
     );
 }
+
+#[test]
+fn admission_bounds_nested_triple_decode_before_allocating() {
+    use crate::reasoning::memory::{Memory, term};
+    let ds = Dataset::memory();
+    let iri = oxrdf::NamedNode::new_unchecked("a:b");
+    let mut value = Term::NamedNode(iri.clone());
+    for _ in 0..32 {
+        value = Term::Triple(Box::new(Triple::new(iri.clone(), iri.clone(), value)));
+    }
+    let mut tx = ds.store().write();
+    let s = tx.intern(&Term::NamedNode(iri)).unwrap();
+    let id = tx.intern(&value).unwrap();
+    tx.insert([s, s, id, Id::DEFAULT_GRAPH]).unwrap();
+    tx.commit().unwrap();
+    let snap = ds.store().snapshot();
+    let key = crate::id::term_key(&value);
+    let peak = crate::id::key_decode_bytes(&key).unwrap();
+    let mut tight = Memory::new(Some(peak - 1), None);
+    assert!(matches!(term(&snap, id, &mut tight, &mut || Ok(())),
+        Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory && b.requested >= peak));
+    let mut ample = Memory::new(None, None);
+    assert_eq!(
+        term(&snap, id, &mut ample, &mut || Ok(())).unwrap(),
+        Some(value)
+    );
+    assert!(ample.bytes() >= peak);
+}

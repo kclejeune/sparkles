@@ -2239,7 +2239,9 @@ impl<'a> Parser<'a> {
         while !pending.is_empty() {
             let mut changed = Vec::new();
             for (iri, kinds) in std::mem::take(pending) {
-                if !self.admit(64) {
+                // The inferred typing owns its key independently of the
+                // term copy reserved for the axiom.
+                if !self.admit(64 + iri.len()) {
                     return;
                 }
                 let mut added = false;
@@ -2326,13 +2328,21 @@ impl<'a> Parser<'a> {
             }
             let names: Vec<&str> = kinds.kinds().map(EntityKind::name).collect();
             let roles = names.join(" and ");
-            let message = if self.typing.declared.contains_key(&iri) {
-                format!(
-                    "<{iri}> was read as {roles} from its use without a declaration for that role"
+            let (before, after) = if self.typing.declared.contains_key(&iri) {
+                (
+                    "> was read as ",
+                    " from its use without a declaration for that role",
                 )
             } else {
-                format!("<{iri}> is not declared and was read as {roles} from its use")
+                ("> is not declared and was read as ", " from its use")
             };
+            // The message overlaps the sample key. Concatenate once so a
+            // long IRI cannot double the formatting buffer on growth.
+            let parts = ["<", iri.as_str(), before, roles.as_str(), after];
+            if !self.admit(parts.iter().map(|part| part.len()).sum()) {
+                return;
+            }
+            let message = parts.concat();
             self.warn("undeclared", message, triples);
         }
     }
@@ -4255,8 +4265,14 @@ impl<'a> Parser<'a> {
                 if !self.admit(0) {
                     return;
                 }
-                if let Some(vis) = var_triples.get(v_iri) {
-                    for &vi in vis {
+                // Only the first successfully parsed rule consumes the
+                // declarations. Keep the key for variable recognition in
+                // later rules, but append each graph's index at most once.
+                if let Some(vis) = var_triples.get_mut(v_iri) {
+                    for (pos, vi) in vis.drain(..).enumerate() {
+                        if pos % 256 == 255 && !self.admit(0) {
+                            return;
+                        }
                         if !self.used[vi] {
                             ts.push(vi);
                         }
