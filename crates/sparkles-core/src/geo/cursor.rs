@@ -2101,11 +2101,11 @@ impl SpatialRelateReader {
                     let unboxed_idx: Vec<usize> = (0..items.len())
                         .filter(|&i| items[i].bbox.is_none() && !items[i].geom.empty)
                         .collect();
-                    let tree = PackedTree::pack(
+                    let tree = super::index::pack_tree(
                         boxed_idx
                             .iter()
                             .map(|&i| round_out(items[i].bbox.expect("boxed item"))),
-                    );
+                    )?;
                     let phase = if tree.is_some() {
                         BothVarPhase::Boxed {
                             outer: 0,
@@ -3709,11 +3709,11 @@ impl JoinSideData {
         self.unplaced_idx = (0..self.items.len())
             .filter(|&i| !placed(&self.items[i].bbox84))
             .collect();
-        self.tree = PackedTree::pack(
+        self.tree = super::index::pack_tree(
             self.boxed_idx
                 .iter()
                 .map(|&i| round_out(self.items[i].bbox84)),
-        );
+        )?;
         admit(self.retained_bytes())
     }
 }

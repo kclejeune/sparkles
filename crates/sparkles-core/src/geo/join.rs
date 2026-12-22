@@ -1310,7 +1310,8 @@ pub fn pairs(
             (right, left, rb, lb)
         };
         let tree_charge = ctx.charge(PackedTree::estimate_bytes(ib.len()))?;
-        if let Some(tree) = PackedTree::pack(ib.iter().map(|&i| round_out(inner[i].bbox84))) {
+        if let Some(tree) = super::index::pack_tree(ib.iter().map(|&i| round_out(inner[i].bbox84)))?
+        {
             tree_charge.resize(tree.bytes())?;
             let workers = rayon::current_num_threads().max(1);
             let size = (ob.len() / (workers * 4)).clamp(1, 256);

@@ -1400,7 +1400,7 @@ impl KnnBuild {
         drop(_order);
         ctx.check()?;
         scratch.add(PackedTree::estimate_bytes(placed.len()))?;
-        let tree = PackedTree::pack(placed.iter().map(|it| round_out(it.bbox84)));
+        let tree = super::index::pack_tree(placed.iter().map(|it| round_out(it.bbox84)))?;
         let held = retained
             .checked_sub(slots::<usize>(error_right_rows.len())?)
             .and_then(|n| n.checked_add(tree.as_ref().map_or(0, PackedTree::bytes)))

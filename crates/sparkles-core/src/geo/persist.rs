@@ -580,7 +580,7 @@ fn layout_of(c: u8) -> Option<Layout> {
 /// Append the record of `g` (everything but its CRS, which the column entry holds) to
 /// `out`: type, layout, flags, vertices, the Z range, then the geometry's structure
 /// with its coordinates as `f64` pairs.
-pub(crate) fn encode(g: &Geom, out: &mut Vec<u8>) {
+pub(crate) fn encode(g: &Geom, out: &mut Vec<u8>) -> std::io::Result<()> {
     let flags = if g.empty { EMPTY } else { 0 }
         | if g.z.is_some() { HAS_Z } else { 0 }
         | if g.linearized { LINEARIZED } else { 0 }
@@ -591,10 +591,11 @@ pub(crate) fn encode(g: &Geom, out: &mut Vec<u8>) {
         out.extend_from_slice(&lo.to_le_bytes());
         out.extend_from_slice(&hi.to_le_bytes());
     }
-    encode_geometry(&g.g, out);
+    encode_geometry(&g.g, out)?;
     if let Some(approx) = &g.approx {
         approx.encode(out);
     }
+    Ok(())
 }
 
 /// The length of the record [`encode`] writes for `g`.
@@ -629,26 +630,41 @@ fn coord(c: sparkles_geometry::georust::Coord<f64>, out: &mut Vec<u8>) {
     out.extend_from_slice(&c.y.to_le_bytes());
 }
 
-fn count(n: usize, out: &mut Vec<u8>) {
-    out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+fn count(n: usize, out: &mut Vec<u8>) -> std::io::Result<()> {
+    out.extend_from_slice(
+        &u32::try_from(n)
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "geometry count exceeds the SPKG u32 limit",
+                )
+            })?
+            .to_le_bytes(),
+    );
+    Ok(())
 }
 
-fn line(l: &sparkles_geometry::georust::LineString<f64>, out: &mut Vec<u8>) {
-    count(l.0.len(), out);
+fn line(l: &sparkles_geometry::georust::LineString<f64>, out: &mut Vec<u8>) -> std::io::Result<()> {
+    count(l.0.len(), out)?;
     for &c in &l.0 {
         coord(c, out);
     }
+    Ok(())
 }
 
-fn polygon(p: &sparkles_geometry::georust::Polygon<f64>, out: &mut Vec<u8>) {
-    count(1 + p.interiors().len(), out);
-    line(p.exterior(), out);
+fn polygon(p: &sparkles_geometry::georust::Polygon<f64>, out: &mut Vec<u8>) -> std::io::Result<()> {
+    count(1 + p.interiors().len(), out)?;
+    line(p.exterior(), out)?;
     for r in p.interiors() {
-        line(r, out);
+        line(r, out)?;
     }
+    Ok(())
 }
 
-fn encode_geometry(g: &sparkles_geometry::georust::Geometry<f64>, out: &mut Vec<u8>) {
+fn encode_geometry(
+    g: &sparkles_geometry::georust::Geometry<f64>,
+    out: &mut Vec<u8>,
+) -> std::io::Result<()> {
     use sparkles_geometry::georust::Geometry as G;
     match g {
         G::Point(p) => {
@@ -662,38 +678,38 @@ fn encode_geometry(g: &sparkles_geometry::georust::Geometry<f64>, out: &mut Vec<
         }
         G::LineString(l) => {
             out.push(2);
-            line(l, out);
+            line(l, out)?;
         }
         G::Polygon(p) => {
             out.push(3);
-            polygon(p, out);
+            polygon(p, out)?;
         }
         G::MultiPoint(m) => {
             out.push(4);
-            count(m.0.len(), out);
+            count(m.0.len(), out)?;
             for p in &m.0 {
                 coord(p.0, out);
             }
         }
         G::MultiLineString(m) => {
             out.push(5);
-            count(m.0.len(), out);
+            count(m.0.len(), out)?;
             for l in &m.0 {
-                line(l, out);
+                line(l, out)?;
             }
         }
         G::MultiPolygon(m) => {
             out.push(6);
-            count(m.0.len(), out);
+            count(m.0.len(), out)?;
             for p in &m.0 {
-                polygon(p, out);
+                polygon(p, out)?;
             }
         }
         G::GeometryCollection(c) => {
             out.push(7);
-            count(c.0.len(), out);
+            count(c.0.len(), out)?;
             for g in &c.0 {
-                encode_geometry(g, out);
+                encode_geometry(g, out)?;
             }
         }
         G::Rect(r) => {
@@ -708,6 +724,7 @@ fn encode_geometry(g: &sparkles_geometry::georust::Geometry<f64>, out: &mut Vec<
             coord(t.v3(), out);
         }
     }
+    Ok(())
 }
 
 /// Reads a record; every read is checked, so damaged bytes give `None`, never a panic
@@ -861,6 +878,15 @@ mod tests {
     use super::*;
     use crate::geo::vocab::{GEOJSON_LITERAL, WKT_LITERAL};
 
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn geometry_count_rejects_overflow_without_writing_a_sentinel() {
+        let mut out = Vec::new();
+        count(u32::MAX as usize, &mut out).unwrap();
+        assert!(count(1usize << 32, &mut out).is_err());
+        assert_eq!(out, u32::MAX.to_le_bytes());
+    }
+
     #[test]
     fn header_round_trip() {
         let h = Header {
@@ -927,7 +953,7 @@ mod tests {
         for (lex, dt) in lits {
             let g = crate::geo::parse(lex, dt).unwrap();
             let mut b = Vec::new();
-            encode(&g, &mut b);
+            encode(&g, &mut b).unwrap();
             assert_eq!(b.len(), encoded_len(&g), "{lex}");
             let back = decode(&b, g.crs.clone()).unwrap_or_else(|| panic!("{lex}"));
             assert_eq!(format!("{g:?}"), format!("{back:?}"), "{lex}");
@@ -955,7 +981,7 @@ mod tests {
         g.build_approx();
         assert!(g.approx.is_some(), "64-vertex polygon builds RegionApprox");
         let mut b = Vec::new();
-        encode(&g, &mut b);
+        encode(&g, &mut b).unwrap();
         assert_eq!(b.len(), encoded_len(&g));
         let back = decode(&b, g.crs.clone()).unwrap();
         assert!(back.approx.is_some());

@@ -1411,7 +1411,7 @@ impl Column {
                         match &e.geom {
                             Source::Parsed { geom: g, .. } => {
                                 buf.clear();
-                                persist::encode(g, &mut buf);
+                                persist::encode(g, &mut buf)?;
                                 sink.put(&buf)?;
                             }
                             Source::Mapped { file, i, .. } => {

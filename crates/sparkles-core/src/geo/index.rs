@@ -831,7 +831,7 @@ pub(crate) fn build_base(
     if (ctl.cancel)() {
         return Err(Error::Cancelled);
     }
-    base.tree = PackedTree::pack(boxes.into_iter());
+    base.tree = pack_tree(boxes.into_iter())?;
     rows.shrink_to_fit();
     base.rows = Rows::Owned(rows);
     base.skipped = skipped;
@@ -1024,6 +1024,18 @@ pub(crate) struct Overlay {
     pub all_in_wgs84_bounds: bool,
 }
 
+// An absent tree is a valid representation of an empty input only.
+pub(super) fn pack_tree(
+    boxes: impl ExactSizeIterator<Item = [f32; 4]>,
+) -> Result<Option<PackedTree>> {
+    if boxes.len() == 0 {
+        return Ok(None);
+    }
+    PackedTree::pack(boxes)
+        .map(Some)
+        .ok_or_else(|| Error::invalid("spatial tree exceeds the flatbush offset limit"))
+}
+
 impl Overlay {
     pub fn empty() -> Overlay {
         Overlay {
@@ -1050,12 +1062,7 @@ impl Overlay {
         let all_in_wgs84_bounds = rows
             .iter()
             .all(|r| super::column::entry_all_coords_in_wgs84_bounds(&r.entry));
-        let tree = PackedTree::pack(
-            rows.iter()
-                .map(|r| r.entry.bbox())
-                .collect::<Vec<_>>()
-                .into_iter(),
-        );
+        let tree = PackedTree::pack(rows.iter().map(|r| r.entry.bbox()));
         Overlay {
             rows,
             tree,
@@ -1243,7 +1250,9 @@ impl GeoView {
     /// The base and overlay when queries may use them.
     pub(crate) fn usable(&self) -> Option<&Arc<GeoBase>> {
         match self.state {
-            ViewState::Ready => self.base.as_ref(),
+            ViewState::Ready if self.overlay.rows.is_empty() || self.overlay.tree.is_some() => {
+                self.base.as_ref()
+            }
             _ => None,
         }
     }
@@ -1322,6 +1331,11 @@ impl GeoView {
     /// Clones of an unchanged view share its lease. A replacement may
     /// coexist with readers of the previous snapshot.
     pub(crate) fn admit_overlay(&mut self, snap: &Snapshot) -> Result<()> {
+        if self.overlay.tree.is_none() && !self.overlay.rows.is_empty() {
+            return Err(Error::invalid(
+                "spatial overlay exceeds the flatbush offset limit",
+            ));
+        }
         let bytes = self.overlay_bytes();
         self.overlay_lease = snap.cache.retained.reserve(bytes)?.map(Arc::new);
         Ok(())
