@@ -858,15 +858,11 @@ pub fn parse_source_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     let reader = matches!(src.data, SourceData::Reader(_));
     // a stream of line-based syntax is cut into bounded newline-delimited chunks as it
     // arrives and parsed in parallel under a shared in-flight byte cap, whatever its codec.
-    // Lenient mode allows raw line breaks inside quoted literals, so it stays on the
-    // sequential reader parser.
-    if src.parse_mode == ParseMode::Auto && line_based && (codec != Codec::None || reader) {
-        if src.lenient {
-            let mut sink = make_sink();
-            let prefixes = parse_reader(src, parser, source_reader(src, codec)?, |q| sink.quad(q))?;
-            sink.finish()?;
-            return Ok(prefixes);
-        }
+    // Lenient mode tracks literal and IRI boundaries across reads.
+    if src.parse_mode == ParseMode::Auto
+        && line_based
+        && (codec != Codec::None || reader || src.lenient)
+    {
         let workers = parallelism.max(1);
         let max_in_flight = stream_in_flight_limit(workers, STREAM_CHUNK_BYTES);
         parse_stream(
@@ -902,11 +898,20 @@ pub fn parse_source_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     }
     let bytes = if (codec == Codec::None
         && !reader
-        && (splittable || matches!(src.data, SourceData::Bytes(_))))
+        && (splittable
+            || matches!(src.data, SourceData::Bytes(_))
+            || (format == RdfFormat::RdfXml
+                && parallelism > 1
+                && !src.lenient
+                && mapped_size.is_some_and(|n| n <= buffer_limit.saturating_mul(4) as u64))))
         || mapped_size.is_some_and(|n| n < buffer_limit as u64)
     {
         load_bytes::<E>(src)?
-    } else if (codec == Codec::None && !reader) || buffer_limit == 0 {
+    } else if (codec == Codec::None && !reader)
+        || buffer_limit == 0
+        || format == RdfFormat::TriG
+        || (src.lenient && format == RdfFormat::Turtle)
+    {
         let mut sink = make_sink();
         let prefixes = parse_reader(src, parser, source_reader(src, codec)?, |q| sink.quad(q))?;
         sink.finish()?;
@@ -1429,7 +1434,8 @@ fn parse_jena_bulk<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
 /// bytes, to `parallelism` sinks in batches that hold at most [`JENA_BATCH`] quads or
 /// [`JENA_BATCH_BYTES`] bytes. A sink that fails stops the decoder at its next quad, and
 /// the first failure is the error returned.
-fn pipe_quads<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
+#[doc(hidden)]
+pub fn pipe_quads<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     parallelism: usize,
     make_sink: F,
     decode: impl FnOnce(
@@ -1569,6 +1575,26 @@ fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
 ) -> std::result::Result<BTreeMap<String, String>, E> {
     let format = src.rdf_format()?;
     crate::nesting::check(format, slice, src.name)?;
+    // A bulk sink may already have emitted rows when another piece
+    // fails. Never retry a split after handing a piece to a sink.
+    if format == RdfFormat::RdfXml
+        && !src.lenient
+        && let Some(split) =
+            rdfxml_split::split(slice, parallelism.min(slice.len() / TRIPLES_MIN_CHUNK))
+        && split.bounded(slice.len())
+    {
+        let pieces = split.pieces(slice);
+        let prefixes = pieces
+            .par_iter()
+            .map(|piece| {
+                let mut sink = make_sink();
+                let prefixes = parse_whole_slice(src, parser.clone(), piece, |q| sink.quad(q))?;
+                sink.finish()?;
+                Ok(prefixes)
+            })
+            .collect::<std::result::Result<Vec<_>, E>>()?;
+        return Ok(prefixes.into_iter().last().unwrap_or_default());
+    }
     let prefixes = Mutex::new(BTreeMap::new());
     let splittable = !src.lenient
         && matches!(
@@ -1698,6 +1724,7 @@ enum CarryBuffer {
 /// `max_workers`, bypassing the byte cap only when a single line exceeds `max_in_flight`
 /// after all worker tasks have drained (`worker_bytes == 0 && active_workers == 0`).
 struct StreamCoordinator<E> {
+    lenient: bool,
     chunk_bytes: usize,
     max_in_flight: usize,
     max_workers: usize,
@@ -1719,6 +1746,7 @@ impl<E> StreamCoordinator<E> {
         let max_workers = max_workers.max(1);
         let max_spare = (max_in_flight / chunk_bytes).clamp(2, 32);
         StreamCoordinator {
+            lenient: false,
             chunk_bytes,
             max_in_flight,
             max_workers,
@@ -1946,13 +1974,57 @@ impl<E> Drop for ChunkLease<'_, E> {
     }
 }
 
+// In lenient N-Triples and N-Quads a literal or IRI may contain raw
+// line breaks. Track only the delimiters needed to recognize record ends.
+// The RDF parser still validates the syntax, including escape sequences.
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub enum Lexeme {
+    Outside,
+    Less,
+    Iri,
+    Literal,
+    Escape,
+    Comment,
+}
+
+impl Lexeme {
+    pub fn ends_record(&mut self, byte: u8) -> bool {
+        use Lexeme::*;
+        *self = match (*self, byte) {
+            (Outside | Comment, b'\r' | b'\n') => {
+                *self = Outside;
+                return true;
+            }
+            (Outside, b'#') => Comment,
+            (Outside, b'<') => Less,
+            (Less, b'<') => Outside, // start of a triple term
+            (Less | Iri, b'>') => Outside,
+            (Less, _) => Iri,
+            (Outside, b'"') | (Escape, _) => Literal,
+            (Literal, b'\\') => Escape,
+            (Literal, b'"') => Outside,
+            (state, _) => state,
+        };
+        false
+    }
+}
+
 /// The prefix already searched without finding a split in this chunk.
 #[derive(Default)]
 struct LineSplit {
     searched: usize,
+    state: Option<Lexeme>,
 }
 
 impl LineSplit {
+    fn new(lenient: bool) -> Self {
+        Self {
+            searched: 0,
+            state: lenient.then_some(Lexeme::Outside),
+        }
+    }
+
     /// Search only newly filled bytes. A trailing CR must wait for the next byte
     /// so a CRLF pair stays together. A successful split starts a new buffer.
     fn find(&mut self, buf: &[u8]) -> Option<usize> {
@@ -1960,7 +2032,22 @@ impl LineSplit {
         let window = &buf[self.searched..end];
         #[cfg(test)]
         SPLIT_SEARCH_BYTES.with(|n| n.set(n.get() + window.len()));
-        if let Some(i) = memchr::memrchr2(b'\n', b'\r', window) {
+        let boundary = if let Some(state) = &mut self.state {
+            let mut last = None;
+            for (i, &byte) in window.iter().enumerate() {
+                if state.ends_record(byte) {
+                    last = Some(i);
+                }
+            }
+            if last.is_some() {
+                // The unconsumed suffix is carried into the next chunk.
+                *state = Lexeme::Outside;
+            }
+            last
+        } else {
+            memchr::memrchr2(b'\n', b'\r', window)
+        };
+        if let Some(i) = boundary {
             let cut = self.searched + i + 1;
             self.searched = 0;
             Some(cut)
@@ -2056,7 +2143,7 @@ fn parse_stream_inline<E: FromIoError, S: QuadSink<E>>(
         }
         filled = carried;
         let mut target = carried.max(chunk_bytes);
-        let mut split = LineSplit::default();
+        let mut split = LineSplit::new(src.lenient);
         cut = loop {
             while filled < target && !eof {
                 if filled == buf.len() {
@@ -2109,11 +2196,6 @@ fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     make_sink: F,
 ) -> std::result::Result<(), E> {
     let codec = src.codec::<E>()?;
-    if src.lenient {
-        let mut sink = make_sink();
-        parse_reader(src, parser, source_reader(src, codec)?, |q| sink.quad(q))?;
-        return sink.finish();
-    }
     parse_decoded_stream(
         src,
         parser,
@@ -2123,6 +2205,58 @@ fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         max_in_flight_bytes,
         make_sink,
     )
+}
+
+/// Give each worker a complete range of strict records. The caller checks
+/// record lengths and may consume a proven subset directly before falling
+/// back to the ordinary parser for the unconsumed suffix.
+#[doc(hidden)]
+pub fn parse_mapped_lines<E: FromIoError, S: QuadSink<E>>(
+    src: &SourceRef<'_>,
+    workers: usize,
+    make_sink: impl Fn() -> S + Sync,
+    consume: impl Fn(&mut S, &[u8]) -> std::result::Result<usize, E> + Sync,
+) -> std::result::Result<(), E> {
+    let format = src.rdf_format()?;
+    let parser = source_parser(src)?;
+    let input = load_bytes::<E>(src)?;
+    let data = input.as_ref();
+    let mut start = 0;
+    let mut chunks = Vec::new();
+    for i in 1..workers {
+        let at = data.len() / workers * i;
+        if at < start {
+            continue;
+        }
+        let Some(n) = memchr::memchr2(b'\n', b'\r', &data[at..]) else {
+            break;
+        };
+        let mut end = at + n + 1;
+        if data[end - 1] == b'\r' && data.get(end) == Some(&b'\n') {
+            end += 1;
+        }
+        chunks.push((start, &data[start..end]));
+        start = end;
+    }
+    if start < data.len() {
+        chunks.push((start, &data[start..]));
+    }
+    chunks.into_par_iter().try_for_each(|(start, bytes)| {
+        let mut sink = make_sink();
+        let used = consume(&mut sink, bytes)?;
+        if used < bytes.len() {
+            parse_line_chunk(
+                src,
+                format,
+                &parser,
+                (start + used) as u64,
+                &bytes[used..],
+                &mut sink,
+                None,
+            )?;
+        }
+        sink.finish()
+    })
 }
 
 /// The bulk loader wraps the decoded N-Triples or N-Quads reader before
@@ -2145,7 +2279,7 @@ pub fn parse_line_stream_ref<'a, E: FromIoError, S: QuadSink<E>, F: Fn() -> S + 
             make_sink,
         );
     }
-    if src.parse_mode == ParseMode::Streaming || src.lenient {
+    if src.parse_mode == ParseMode::Streaming {
         let mut sink = make_sink();
         let prefixes = parse_reader(src, parser, reader, |q| sink.quad(q))?;
         sink.finish()?;
@@ -2183,7 +2317,7 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     let mut filled = 0usize;
     let mut target = chunk_bytes;
     let mut eof = false;
-    let mut split = LineSplit::default();
+    let mut split = LineSplit::new(src.lenient);
     let cut = loop {
         while filled < target && !eof {
             if filled == buf.len() {
@@ -2263,12 +2397,13 @@ fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         reserved: chunk0_reserved,
     };
 
-    let coord = StreamCoordinator::new(
+    let mut coord = StreamCoordinator::new(
         chunk_bytes,
         effective_max_in_flight,
         workers,
         chunk0.reserved.saturating_add(next_reserved),
     );
+    coord.lenient = src.lenient;
     let sink_pool: Mutex<Vec<S>> = Mutex::new(Vec::with_capacity(workers));
 
     // Use `in_place_scope` so the reader/dispatcher stays on the calling non-Rayon OS
@@ -2370,7 +2505,7 @@ fn read_and_dispatch_chunks<E: FromIoError>(
 ) -> std::result::Result<(), E> {
     let chunk_bytes = coord.chunk_bytes;
     let mut target = reserved.max(chunk_bytes);
-    let mut split = LineSplit::default();
+    let mut split = LineSplit::new(coord.lenient);
     let mut eof = false;
     loop {
         let active = match buf.as_mut() {

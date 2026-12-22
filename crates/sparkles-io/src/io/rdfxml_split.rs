@@ -29,6 +29,11 @@ pub(super) struct Split {
 const RDF_NS: &[u8] = b"http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
 impl Split {
+    /// Limit copies of a large XML declaration or internal subset in bulk mode.
+    pub(super) fn bounded(&self, bytes: usize) -> bool {
+        self.head.saturating_mul(self.runs.len()) <= bytes
+    }
+
     /// The pieces as documents, in order: the head, a run and an end tag, with the
     /// document's own end on the last one.
     pub(super) fn pieces(&self, doc: &[u8]) -> Vec<Vec<u8>> {
