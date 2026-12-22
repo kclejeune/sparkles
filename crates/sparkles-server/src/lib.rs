@@ -134,13 +134,6 @@ fn run() -> Result<ExitCode> {
             .subcommand_matches("settings")
             .is_some_and(|m| m.value_source("server") == Some(ValueSource::CommandLine))
     };
-    if let Some(serve) = matches.subcommand_matches("serve")
-        && let Err(message) = commands::serve::check_watch_flags(serve)
-    {
-        command
-            .error(clap::error::ErrorKind::ArgumentConflict, message)
-            .exit();
-    }
     #[cfg(feature = "auth")]
     let remote_query_flags = matches
         .subcommand()
@@ -370,9 +363,6 @@ fn run_command(
         #[cfg(feature = "auth")]
         Cmd::Auth { cmd } => auth::cli::run(cmd),
         Cmd::Index { cmd } => commands::index::run(cmd, opts),
-        Cmd::Vector(args) => commands::vector::cli(args, opts),
-        Cmd::GeoIndex(args) => commands::geo_index::run(args, opts),
-        Cmd::TextIndex(args) => commands::index::run_text(args, opts),
         Cmd::Log(args) => commands::log::run(args),
         Cmd::Dump(args) => commands::dump::run(args, opts),
         Cmd::Snapshot { cmd } => commands::snapshot::run(cmd, opts),
@@ -397,8 +387,6 @@ fn run_command(
         Cmd::Secrets(args) => commands::secrets::run(args),
         Cmd::Notify(args) => commands::notify::run(args),
         Cmd::Models(args) => commands::models::run(args),
-        #[cfg(feature = "text-cjk-dict")]
-        Cmd::TextDict(args) => commands::text_dict::run(args),
         Cmd::Dataset { cmd } => commands::dataset::run(cmd, opts),
         #[cfg(feature = "auth")]
         Cmd::Source(args) => commands::resources::run(args),
@@ -406,7 +394,6 @@ fn run_command(
         Cmd::Views(args) => commands::views::run(args, opts),
         #[cfg(feature = "auth")]
         Cmd::Ping(args) => commands::ping::run(args),
-        Cmd::VocabIndex(args) => commands::vocab_index::run(args, opts),
         Cmd::DescribeSettings(args) => commands::describe::run(args, opts),
         Cmd::Compact(args) => {
             commands::compact::run(args, opts, cli.store.vocab_codec, cli.store.no_patterns)

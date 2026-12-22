@@ -2196,7 +2196,7 @@
         // The table takes the server's default, which streams the plans that are faster
         // as cursors, so a streamed answer cut at the row limit has no total. A
         // comparison runs both reads eagerly, since it compares whole results or counts.
-        const execution: api.QueryOptions['execution'] = compareOn ? 'eager' : 'server';
+        const execution: api.QueryOptions['execution'] = compareOn ? 'auto' : 'server';
         const [current, earlier] = await Promise.all([
           read({ ...opts, execution }),
           compareOn

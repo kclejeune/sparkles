@@ -229,8 +229,8 @@ async fn ingest_settings_and_read_tools() {
     let r = send(
         &s.app,
         req(
-            "PUT",
-            "/$/ingest/mem/settings",
+            "PATCH",
+            "/$/settings/mem/ingest",
             Some(json!({"keepText": false})),
         ),
     )
@@ -526,7 +526,7 @@ datasets = {{ mem = "read" }}
         if let (Some(m), Some(e)) = (v.as_object_mut(), extra.as_object()) {
             m.extend(e.clone());
         }
-        let r = http(s, "owner", "PUT", "/$/memory/mem", Some(v)).await;
+        let r = http(s, "owner", "PUT", "/$/settings/mem/memory", Some(v)).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     }
 

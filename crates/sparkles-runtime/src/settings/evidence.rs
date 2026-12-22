@@ -286,7 +286,7 @@ pub fn drift_error(dataset: &str) -> sparkles::Error {
     ManagedError::error(
         ManagedErrorKind::EvidenceSettingsDrift,
         format!(
-            "the declared and recorded evidence settings of /{dataset} differ; an administrator must reconcile them through /$/evidence/{dataset}/settings or /$/settings/{dataset}/evidence"
+            "the declared and recorded evidence settings of /{dataset} differ; an administrator must reconcile them through /$/settings/{dataset}/evidence"
         ),
     )
 }

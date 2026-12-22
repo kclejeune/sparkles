@@ -172,15 +172,14 @@
         }
       },
       "execution": {
-        "description": "Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams.",
+        "description": "Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer.",
         "in": "query",
         "name": "execution",
         "schema": {
           "default": "auto",
           "enum": [
-            "eager",
-            "streaming",
-            "auto"
+            "auto",
+            "streaming"
           ],
           "type": "string"
         }
@@ -39386,79 +39385,6 @@
           "Datasets"
         ],
         "x-sparkles-permission": "read"
-      },
-      "put": {
-        "description": "Makes the effective assistant settings equal to the body, as `PUT /$/settings/{ds}/assistant` does, and answers in the shape of `GET`. Providers and models must be ones the server configuration names, and an `endpoint` or `apiKey` anywhere is refused.",
-        "externalDocs": {
-          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#assistant-settings"
-        },
-        "operationId": "putAssistantSettings",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/ds"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AssistantSettings"
-              }
-            }
-          },
-          "description": "",
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AssistantSettings"
-                }
-              }
-            },
-            "description": "The stored settings and their status."
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "security": [
-          {
-            "basicAuth": []
-          },
-          {
-            "apiToken": []
-          },
-          {
-            "oidcAccessToken": []
-          },
-          {
-            "csrfToken": [],
-            "sessionCookie": []
-          },
-          {
-            "cloudflareAccess": []
-          }
-        ],
-        "summary": "Set the assistant settings",
-        "tags": [
-          "Datasets"
-        ],
-        "x-sparkles-permission": "admin"
       }
     },
     "/$/auth/cli/authorize": {
@@ -44763,85 +44689,6 @@
           "Datasets"
         ],
         "x-sparkles-permission": "admin"
-      },
-      "put": {
-        "description": "Needs `admin` on the dataset. Records complete settings and protects every graph of their roles. A configuration that would stop protecting a graph, change a field locked by `serve --settings` (`locked-by-config`), or race with another change is a `409` that writes nothing.",
-        "externalDocs": {
-          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#evidence-settings"
-        },
-        "operationId": "putEvidenceSettings",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/ds"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EvidenceSettings"
-              }
-            }
-          },
-          "description": "",
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EvidenceSettingsStatus"
-                }
-              }
-            },
-            "description": "The settings and their protection."
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          },
-          "503": {
-            "$ref": "#/components/responses/Unavailable"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "security": [
-          {
-            "basicAuth": []
-          },
-          {
-            "apiToken": []
-          },
-          {
-            "oidcAccessToken": []
-          },
-          {
-            "csrfToken": [],
-            "sessionCookie": []
-          },
-          {
-            "cloudflareAccess": []
-          }
-        ],
-        "summary": "Set the evidence settings",
-        "tags": [
-          "Datasets"
-        ],
-        "x-sparkles-permission": "admin"
       }
     },
     "/$/export/{ds}": {
@@ -48927,81 +48774,6 @@
         "x-sparkles-permission": "admin"
       }
     },
-    "/$/ingest/{ds}/settings": {
-      "put": {
-        "description": "Changes the settings members of the `ingest` kind as `PATCH /$/settings/{ds}/ingest` does. Needs `admin` on the dataset.",
-        "externalDocs": {
-          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ingest-profiles"
-        },
-        "operationId": "putIngestSettings",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/ds"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/IngestSettingsRequest"
-              }
-            }
-          },
-          "description": "",
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/IngestSettingsRequest"
-                }
-              }
-            },
-            "description": "The stored setting."
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "security": [
-          {
-            "basicAuth": []
-          },
-          {
-            "apiToken": []
-          },
-          {
-            "oidcAccessToken": []
-          },
-          {
-            "csrfToken": [],
-            "sessionCookie": []
-          },
-          {
-            "cloudflareAccess": []
-          }
-        ],
-        "summary": "Set the ingest settings",
-        "tags": [
-          "Datasets"
-        ],
-        "x-sparkles-permission": "admin"
-      }
-    },
     "/$/ingest/{ds}/{task}": {
       "delete": {
         "description": "Cancels a running task (`202`), or forgets one that has ended (`204`). A cancelled task removes nothing it already wrote on its review branch.",
@@ -52899,79 +52671,6 @@
           "Datasets"
         ],
         "x-sparkles-permission": "read"
-      },
-      "put": {
-        "description": "Makes the effective memory settings equal to the body, as `PUT /$/settings/{ds}/memory` does.",
-        "externalDocs": {
-          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#memory-settings"
-        },
-        "operationId": "putMemorySettings",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/ds"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/MemorySettings"
-              }
-            }
-          },
-          "description": "",
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MemorySettings"
-                }
-              }
-            },
-            "description": "The effective settings."
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "security": [
-          {
-            "basicAuth": []
-          },
-          {
-            "apiToken": []
-          },
-          {
-            "oidcAccessToken": []
-          },
-          {
-            "csrfToken": [],
-            "sessionCookie": []
-          },
-          {
-            "cloudflareAccess": []
-          }
-        ],
-        "summary": "Set the memory settings",
-        "tags": [
-          "Datasets"
-        ],
-        "x-sparkles-permission": "admin"
       }
     },
     "/$/memory/{ds}/consolidate": {

@@ -34,7 +34,7 @@ non-loopback address without `--auth-config` unless `--allow-open-network` (or
 | `--cors-origin ORIGIN` | none | Repeatable allowed browser origin. Open servers refuse cross-origin writes (`403`) by default. |
 | `--rate-limit SPEC`, `--rate-limit-config FILE` | off (`preauth=30/min,burst=60` with auth) | Per-client rate and concurrency limits (for example `query=100/s,burst=200,concurrency=64`). |
 | `--rate-limit-trusted-proxy CIDR`, `--rate-limit-trusted-proxy-header H` | none, `x-forwarded-for` | Trusts client IP headers (`x-forwarded-for` or `forwarded`) only from listed proxy CIDRs or `unix`. |
-| `--watch-config[=BOOL]` | on (Unix with reloadable files) | Polls reloadable config files every two seconds (disable with `--no-watch-config` or `SPARKLES_WATCH_CONFIG=0`). |
+| `--watch-config[=BOOL]` | on (Unix with reloadable files) | Polls reloadable config files every two seconds (disable with `--watch-config=false` or `SPARKLES_WATCH_CONFIG=0`). |
 | `--shutdown-grace S` | `20` | Seconds allowed for active requests to drain on SIGTERM or SIGINT before cancellation. |
 
 ### Deadlines, memory, spill, and size limits
@@ -46,14 +46,14 @@ deployments reachable by untrusted callers.
 |---|---|---|
 | `--timeout S`, `--update-timeout S`, `--max-timeout S` | `60`, `0`, `1800` | Default query timeout, default update timeout (`0` = none), and per-request `timeout=` ceiling. |
 | `--stream-idle-timeout S`, `--stream-transfer-timeout S` | `60`, unset | The idle timeout and optional total deadline apply to incoming request bodies and streamed responses. |
-| `--query-memory-mb N`, `--total-query-memory-mb N` | `8192` (`small`: `1024`), half the memory left after caches, capped at `2048` on `small` | Per-query intermediate budget and shared query/update admission pool (`--query-admission-wait` defaults to `2` s). |
+| `--query-memory-mb N`, `--total-query-memory-mb N` | host-scaled (capped at `8192`, `small`: `1024`), half the memory left after caches (capped at `2048` on `small`) | Per-query intermediate budget and shared query/update admission pool (`--query-admission-wait` defaults to `2` s). |
 | `--spill on\|encrypted\|off`, `--spill-dir DIR` | `on`, `<data>/.spill` | Disk spill mode and directory; `--spill-max-mb` caps shared disk (quarter of free space, max `65536` MiB) and `--query-spill-mb` defaults to `16384`. |
 | `--max-result-mb N`, `--max-export-mb N` | `1024`, `0` | Response body ceilings for SPARQL queries and Graph Store exports. |
 | `--max-rows N`, `--max-rows-produced N` | `200000000`, `0` | Maximum intermediate rows and optional total operator rows per query. |
 | `--max-query-body-mb`, `--max-update-body-mb`, `--max-admin-body-mb`, `--max-upload-mb` | `16`, `256`, `16`, `4096` | Request body limits in MiB (`/$/auth/*` is fixed at 64 KiB; `--max-decompressed-mb` defaults to `65536`). |
-| `--min-free-disk-mb N`, `--max-mem-dataset-mb N`, `--max-dataset-mb N` | `1024`, `4096`, `0` | Free-disk reserve, in-memory dataset cap, and persistent per-dataset storage quota (`507` on breach). |
-| `--max-tasks N`, `--max-clones N`, `--backup-max-tasks N` | `4`, `2`, `2` | Concurrency caps for background maintenance, clones, and backup tasks. |
-| `--outbound-timeout S`, `--outbound-max-mb N`, `--no-service`, `--outbound-allow HOST` | `60`, `256`, off, none | Outbound `SERVICE` and `LOAD` controls (`serve` blocks private addresses unless `--outbound-allow-private` is set). |
+| `--min-free-disk-mb N`, `--max-mem-dataset-mb N`, `--max-dataset-mb N` | `1024`, host-scaled (25% RAM, `64..=4096`), `0` | Free-disk reserve, in-memory dataset cap, and persistent per-dataset storage quota (`507` on breach). |
+| `--max-tasks N`, `--max-clones N`, `--backup-max-tasks N` | CPU-scaled (`2..=8`), `1..=4`, `1..=4` | Concurrency caps for background maintenance, clones, and backup tasks. |
+| `--outbound-timeout S`, `--outbound-max-mb N`, `--no-service`, `--outbound-allow HOST` | `60`, `32`, off, none | Outbound `SERVICE` and `LOAD` controls (`serve` blocks private addresses unless `--outbound-allow-private` is set; per-request aggregate defaults to `128` MiB). |
 
 The memory report separates queued requests, decoder output, body buffers and
 encoded responses under `http`. Each class has its own allowance of
@@ -163,7 +163,7 @@ a hardened systemd service storing state in `/var/lib/sparkles`.
 | `secretsKeyFile` | `null` | Passes a root-owned sealing key via systemd `LoadCredential` (`--secrets-key credential:secrets-key`). |
 | `models.settings`, `models.configFile`, `models.secrets.<name>`, `models.dir`, `models.download` | `null`, `"off"` | Declares `/etc/sparkles/models.json`, file/env secret references, and read-only Nix-built local model stores (`legacyPackages.<system>.modelSnapshots`). |
 | `settings.defaults`, `settings.datasets.<name>`, `settings.server.locked` | `{}` | Generates `/etc/sparkles/settings.json` (`--settings`), validated at build time with `sparkles settings check` and reloaded on SIGHUP. |
-| `compaction.auto.*` | `enable = true`, nullable thresholds | Configures server-wide `--auto-compact-*` defaults (`minQuads`, `ratio`, `maxQuads`, `maxDeltaMb`, `maxWalMb`, `idleSeconds`, `maxAgeSeconds`, `minIntervalSeconds`, `threads`, `ioMb`, `maxRunning`). |
+| `compaction.auto.enable`, `compaction.auto.maxRunning` | `true`, `null` | Toggles server-wide automatic compaction (`--no-auto-compact`) and concurrency (`--auto-compact-max-running`). Per-dataset thresholds live in `/$/compaction/{ds}`. |
 | `mcp.enable`, `mcp.allowUpdate`, `mcp.datasets` | `false`, `false`, `[]` | Enables `/$/mcp` and restricts exposed datasets. |
 | `metrics.fusekiNames`, `metrics.listenAddress` | `false`, `null` | Exposes Fuseki metric names and optional dedicated metrics scrape listener. |
 

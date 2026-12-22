@@ -37,18 +37,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
         "Search, reasoning, and validation",
         &[
-            "index",
-            "text-index",
-            "text-dict",
-            "geo-index",
-            "vector",
-            "schema",
-            "reason",
-            "infer",
-            "ontology",
-            "shacl",
-            "shex",
-            "algo",
+            "index", "schema", "reason", "infer", "ontology", "shacl", "shex", "algo",
         ],
     ),
     (
@@ -70,7 +59,6 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
             "stats",
             "compact",
             "migrate",
-            "vocab-index",
         ],
     ),
     (

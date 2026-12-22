@@ -331,7 +331,10 @@ fn pull(
     let wanted = e.files.clone();
     let select = move |p: &str| match &wanted {
         Some(f) => f.iter().any(|x| x == p),
-        None => sparkles_modelstore::sentence_transformers_files(p),
+        #[cfg(feature = "embed-local")]
+        None => sparkles_embed::sentence_transformers_files(p),
+        #[cfg(not(feature = "embed-local"))]
+        None => default_sentence_transformers_files(p),
     };
     let plan = hub.plan(client, &e.repo, &revision, allow_unpinned, &select)?;
     if let Some(files) = &e.files
@@ -360,4 +363,26 @@ fn pull(
         }
     })?;
     Ok((plan.id, s.dir, fetched))
+}
+
+#[cfg(not(feature = "embed-local"))]
+fn default_sentence_transformers_files(path: &str) -> bool {
+    let (dir, file) = match path.rsplit_once('/') {
+        Some((d, f)) => (Some(d), f),
+        None => (None, path),
+    };
+    match dir {
+        None => {
+            file.ends_with(".json") && !file.starts_with("onnx")
+                || file == "model.safetensors"
+                || (file.starts_with("model-") && file.ends_with(".safetensors"))
+                || file == "tokenizer.model"
+        }
+        Some(d) => {
+            !d.contains('/')
+                && d.split_once('_')
+                    .is_some_and(|(n, _)| n.parse::<u32>().is_ok())
+                && file == "config.json"
+        }
+    }
 }

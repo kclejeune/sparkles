@@ -191,7 +191,7 @@ async fn body_aware_query_rate_covers_rows_and_summary() {
 #[tokio::test]
 async fn body_aware_query_body_retains_concurrency() {
     let s = fixture(&["query=concurrency=1"], false, false);
-    let first = raw(&s, "/$/algo/g/run?execution=eager", READ, None).await;
+    let first = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
     assert_eq!(first.status(), StatusCode::OK);
     let busy = raw(&s, "/$/algo/g/run?summary=true", READ, None).await;
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -212,14 +212,14 @@ async fn finding_json_error_keeps_raw_body(authenticated: bool, token: Option<ch
     let (parts, body) = first.into_parts();
     drop(parts);
     // Hold the raw unread Body after dropping all Response Parts/extensions.
-    let busy = raw(&s, "/$/algo/g/run?execution=eager", READ, token).await;
+    let busy = raw(&s, "/$/algo/g/run?execution=auto", READ, token).await;
     let held_status = busy.status();
     drop(busy);
     let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
     let error: J = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(error["requestId"], id);
     assert!(error["error"].as_str().unwrap().contains("execution"));
-    let after_eof = raw(&s, "/$/algo/g/run?execution=eager", READ, token).await;
+    let after_eof = raw(&s, "/$/algo/g/run?execution=auto", READ, token).await;
     let released_status = after_eof.status();
     drop(after_eof);
     assert_eq!(released_status, StatusCode::OK);
@@ -244,15 +244,15 @@ async fn finding_json_error_body_holds_query_with_auth() {
 #[tokio::test]
 async fn finding_success_raw_body_control() {
     let s = fixture(&["query=concurrency=1"], false, false);
-    let first = raw(&s, "/$/algo/g/run?execution=eager", READ, None).await;
+    let first = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
     assert_eq!(first.status(), StatusCode::OK);
     let (parts, body) = first.into_parts();
     drop(parts);
-    let busy = raw(&s, "/$/algo/g/run?execution=eager", READ, None).await;
+    let busy = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
     let held_status = busy.status();
     drop(busy);
     drop(body);
-    let released = raw(&s, "/$/algo/g/run?execution=eager", READ, None).await;
+    let released = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
     let released_status = released.status();
     drop(released);
     assert_eq!(held_status, StatusCode::SERVICE_UNAVAILABLE);
@@ -430,11 +430,11 @@ async fn finding_busy_error_does_not_spend_rate_token() {
             .contains("query")
     );
     let body = first.into_body();
-    let busy = raw(&s, "/$/algo/g/run?execution=eager", READ, None).await;
+    let busy = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
     let held_status = busy.status();
     drop(busy);
     drop(body);
-    let released = raw(&s, "/$/algo/g/run?execution=eager", READ, None).await;
+    let released = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
     let released_status = released.status();
     drop(released);
     eprintln!("finding token witness: held={held_status} released={released_status}");
@@ -733,7 +733,7 @@ async fn body_aware_caps_and_compression_preserve_request_parts() {
 #[tokio::test]
 async fn body_aware_query_blocking_share_survives_disconnect_all_modes() {
     use crate::algo::probe::{Gate, Probe, Release};
-    for mode in ["eager", "streaming", "auto"] {
+    for mode in ["streaming", "auto"] {
         let s = fixture(&["query=1/min,burst=2,concurrency=1"], false, false);
         let gate = Arc::new(Gate::default());
         let release = Release(gate.clone());

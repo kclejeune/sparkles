@@ -110,10 +110,7 @@ describe('query', () => {
       reasoning: false,
       nocache: true,
     });
-    // most callers need exact totals, so it asks for eager execution unless told otherwise
-    expect(calls[0].url).toBe(
-      '/my%20ds/sparql?nocache=true&send=10&execution=eager&reasoning=false',
-    );
+    expect(calls[0].url).toBe('/my%20ds/sparql?nocache=true&send=10&reasoning=false');
     expect((calls[0].init.headers as Record<string, string>).Accept).toBe(api.SPARKLES_JSON);
     expect(r.vars).toEqual(['s', 'o']);
     expect(r.meta.totalRows).toBe(0);
@@ -135,13 +132,11 @@ describe('query', () => {
       reasoning: 'demand',
       reasoningProfile: 'owl-rl',
     });
-    expect(calls[0].url).toBe(
-      '/ds/sparql?execution=eager&reasoning=demand&reasoningProfile=owl-rl',
-    );
+    expect(calls[0].url).toBe('/ds/sparql?reasoning=demand&reasoningProfile=owl-rl');
     expect(r.derivation).toEqual({ mode: 'demand', derived: 48211, tables: 3, cached: 2 });
     // a profile goes only with demand and auto
     await api.query('ds', 'SELECT ?x {}', { reasoning: 'materialized', reasoningProfile: 'rdfs' });
-    expect(calls[1].url).toBe('/ds/sparql?execution=eager&reasoning=materialized');
+    expect(calls[1].url).toBe('/ds/sparql?reasoning=materialized');
     expect(api.parseReasoningHeader('auto; derived=0; tables=1; cached=1')).toEqual({
       mode: 'auto',
       derived: 0,
@@ -161,7 +156,7 @@ describe('query', () => {
     await api.runStoredQuery('ds', 'q', {}, { execution: 'server' });
     expect(calls[2].url).toBe('/ds/queries/q?at=head');
     await api.runStoredQuery('ds', 'q', {});
-    expect(calls[3].url).toBe('/ds/queries/q?at=head&execution=eager');
+    expect(calls[3].url).toBe('/ds/queries/q?at=head');
   });
 
   it('reads a streamed answer that stopped at the row limit as one with no total', async () => {
@@ -652,16 +647,13 @@ describe('workbench downloads', () => {
     },
   );
 
-  it.each(['eager', 'streaming', 'auto'] as const)(
+  it.each(['streaming', 'auto'] as const)(
     'retains graph identity and requests an uncapped %s dataset',
     async (execution) => {
       const t = (value: string) => ({ type: 'uri', value });
       const triple = [t('urn:s'), t('urn:p'), t('urn:o')];
       const named = [...triple, t('urn:g')];
-      const body =
-        execution === 'eager'
-          ? { triples: [triple], quads: [named] }
-          : { triples: [], quads: [named, [...triple, null]] };
+      const body = { triples: [], quads: [named, [...triple, null]] };
       const headers = {
         'Sparkles-Dataset-Id': 'ds-id',
         'Sparkles-Commit': '42',

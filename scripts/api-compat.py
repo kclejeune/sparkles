@@ -1244,6 +1244,7 @@ def main(argv=None):
         diagnostics = []
         core_diagnostics = []
         core_surfaces = {'http', 'rust', 'bindings', 'features'} if args.check_manifest else set(surfaces)
+        live_cli_extra = []
         for surface in surfaces:
             baseline = args.baseline or safe_path(ROOT, data[surface]['path'])
             if baseline.resolve() != safe_path(ROOT, data[surface]['path']):
@@ -1251,14 +1252,19 @@ def main(argv=None):
             current = args.current or (ROOT / 'docs/openapi.json' if surface == 'http' else None)
             if surface == 'cli':
                 captured = core_cli()
-                if not args.check_manifest and current is None:
-                    raise InputError('CLI comparison requires generated --current tree')
-                # The cheap task checks the captured tree against the old exceptions.
-                # Rust supplies the live tree for comparison against both captures.
-                tree = captured if args.check_manifest else load_json(current)
-                diagnostics.extend(compare_cli(load_json(baseline), tree))
+                pinned_baseline = load_json(baseline)
+                pinned_diagnostics = compare_cli(pinned_baseline, captured)
+                diagnostics.extend(pinned_diagnostics)
                 if not args.check_manifest:
+                    if current is None:
+                        raise InputError('CLI comparison requires generated --current tree')
+                    tree = load_json(current)
                     core_diagnostics.extend(compare_cli(captured, tree))
+                    pinned_set = set(pinned_diagnostics)
+                    live_cli_extra.extend(
+                        d for d in compare_cli(pinned_baseline, tree)
+                        if d not in pinned_set
+                    )
             else:
                 doc = load_json(current)
                 previous = normalize_baseline_http(load_json(baseline), data)
@@ -1275,7 +1281,11 @@ def main(argv=None):
                 core_diagnostics.extend(compare_http(core_doc, doc))
         log = (ROOT / 'CHANGELOG.md').read_text()
         diagnostics = review_entries(diagnostics, data['baseline'], breaks, target, log, surfaces)
+        core_raw_set = set(core_diagnostics)
         core_diagnostics = review_entries(core_diagnostics, CORE_BASELINE, breaks, target, log, core_surfaces)
+        reviewed_core = core_raw_set - set(core_diagnostics)
+        if live_cli_extra:
+            diagnostics = sorted(set(diagnostics) | {d for d in live_cli_extra if d not in reviewed_core})
         for diagnostic in sorted(set(core_diagnostics)):
             print(f'v1 core: {diagnostic}')
         for diagnostic in diagnostics:

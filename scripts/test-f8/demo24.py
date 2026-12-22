@@ -325,8 +325,8 @@ def current(app, expected, last=None):
 def reporting_day(app):
     """Attach a valid day to the original case definition before the late edit."""
     app.http(
-        "PUT",
-        "/$/evidence/cases/settings",
+        "PATCH",
+        "/$/settings/cases/evidence",
         {
             "format": 1,
             "profile": 1,

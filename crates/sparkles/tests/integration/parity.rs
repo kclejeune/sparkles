@@ -486,9 +486,6 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("getEvidenceSettings", "evidence.settings", |ds| {
             let _ = sparkles::evidence::settings(ds);
         }),
-        op!("putEvidenceSettings", "evidence.configure", |ds| {
-            let _ = sparkles::evidence::configure(ds, &any(), &any());
-        }),
         op!("detachEvidenceGraph", "evidence.detach", |ds| {
             let _ = sparkles::evidence::detach(ds, &any::<String>());
         }),
@@ -1293,7 +1290,6 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("startRetention", Process),
         server_only!("getMaintenance", Process),
         server_only!("listIngestProfiles", Process),
-        server_only!("putIngestSettings", Process),
         server_only!("getIngestProfile", Process),
         server_only!("putIngestProfile", Process),
         server_only!("deleteIngestProfile", Process),
@@ -1307,14 +1303,12 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("listModelProviders", Process),
         server_only!("testModelProvider", Process),
         server_only!("getMemorySettings", Process),
-        server_only!("putMemorySettings", Process),
         server_only!("listSuggestions", Process),
         server_only!("suggestExample", Process),
         server_only!("deleteSuggestion", Process),
         server_only!("askQuestion", Mcp),
         server_only!("explainQuery", Mcp),
         server_only!("getAssistantSettings", Process),
-        server_only!("putAssistantSettings", Process),
         // GraphRAG community reports (C22): model calls, budgets and task state
         server_only!("getGraphrag", Process),
         server_only!("buildGraphrag", Tasks),
@@ -1565,6 +1559,7 @@ const EXTRA_KEYS: &[&str] = &[
     "dataset.branch",
     "dataset.run_mapping",
     "evidence.claim_states",
+    "evidence.configure",
     "history.wait_for_commit",
     "history.prune",
     "history.tick",
@@ -1603,6 +1598,7 @@ fn check_library_only_calls(ds: &Dataset, cat: &sparkles::Catalog) {
     ds.clone_to_with("clone", &Default::default(), &Default::default());
     ds.clone_to_memory_with("clone", &Default::default(), &Default::default());
     let _ = sparkles::evidence::binding::claim_states(ds, None, None, "", &[], &any());
+    let _ = sparkles::evidence::configure(ds, &any(), &any());
     ds.algorithms().query_text(&any(), false);
     ds.algorithms().stats(&any(), &Default::default());
     ds.algorithms()

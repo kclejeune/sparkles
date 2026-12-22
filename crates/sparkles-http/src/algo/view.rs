@@ -608,9 +608,11 @@ struct Entry {
     kept: Arc<Kept>,
 }
 
-/// The most the cache holds: [`MAX_BYTES`], and never more than half of the pool.
+/// The most the cache holds: scaled from host headroom up to [`MAX_BYTES`], and never
+/// more than half of the pool.
 fn share(pool: Option<&Arc<sparkles::sparql::pool::QueryPool>>) -> u64 {
-    pool.map_or(MAX_BYTES, |p| (p.capacity() / 2).min(MAX_BYTES))
+    let cap = sparkles_runtime::server_memory::default_algo_view_bytes(MAX_BYTES);
+    pool.map_or(cap, |p| (p.capacity() / 2).min(cap))
 }
 
 /// A bounded cache of results. The server has one, [`CACHE`].

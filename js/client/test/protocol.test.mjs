@@ -1162,7 +1162,7 @@ test('unsupported Fetch options and invalid DESCRIBE values fail before dispatch
   for (const run of [
     () =>
       SparklesClient.endpoint('https://example.test', { fetch }).ask('ASK {}', {
-        execution: 'eager',
+        execution: 'auto',
       }),
     () =>
       ds.batch(() => assert.fail('unsupported batch must not call the producer'), { ifHead: 1 }),

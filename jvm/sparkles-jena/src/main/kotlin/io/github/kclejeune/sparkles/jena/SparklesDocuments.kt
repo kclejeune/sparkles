@@ -105,7 +105,10 @@ public class SparklesSchema internal constructor(private val owner: DatasetGraph
     @JvmOverloads public fun constraints(shapes: List<String> = emptyList(), at: String? = null): JsonObject { owner.checkOpen(); return document(ffi { owner.handle.ffi.schemaConstraints(at, shapes) }).asObject }
 }
 public data class GraphQlConfig @JvmOverloads public constructor(public val sdl: String, public val dataGraph: JsonValue = JSON.parseAny("\"default\""), public val reasoning: Boolean? = null, public val introspection: Boolean = true, public val persistedOnly: Boolean = false, public val limits: JsonObject = JsonObject()) {
-    internal fun value(): JsonObject = JsonObject().also { j -> j.put("sdl", sdl); j.put("dataGraph", dataGraph); reasoning?.let { j.put("reasoning", it) }; j.put("introspection", introspection); j.put("persistedOnly", persistedOnly); j.put("limits", limits) }
+    internal fun value(): JsonObject {
+        require(!persistedOnly) { "persistedOnly is not supported" }
+        return JsonObject().also { j -> j.put("sdl", sdl); j.put("dataGraph", dataGraph); reasoning?.let { j.put("reasoning", it) }; j.put("introspection", introspection); j.put("limits", limits) }
+    }
 }
 public class SparklesGraphQl internal constructor(private val owner: DatasetGraphSparkles) {
     @JvmOverloads public fun get(version: Long? = null): JsonObject? { owner.checkOpen(); require(version == null || version >= 0); return ffi { owner.handle.ffi.graphqlGet(version?.toULong()) }?.let { document(it).asObject } }

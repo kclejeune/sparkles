@@ -711,8 +711,8 @@ fn cli_claim_policies_end_to_end_and_http_parity() {
                 .clone()
                 .oneshot(
                     Request::builder()
-                        .method("PUT")
-                        .uri("/$/assistant/org")
+                        .method("PATCH")
+                        .uri("/$/settings/org/assistant")
                         .header("content-type", "application/json")
                         .body(Body::from(
                             json!({ "enabled": true, "send": "rows" }).to_string(),

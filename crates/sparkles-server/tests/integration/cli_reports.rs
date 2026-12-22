@@ -36,7 +36,7 @@ fn lines(output: &Output) -> Vec<Value> {
 #[test]
 fn json_lines_preserve_terms_and_end_with_an_explicit_count() {
     let d = tempfile::tempdir().unwrap();
-    for mode in ["streaming", "eager", "auto"] {
+    for mode in ["streaming", "auto"] {
         let query = |q| {
             ok(
                 d.path(),
@@ -77,7 +77,7 @@ fn json_lines_preserve_terms_and_end_with_an_explicit_count() {
 #[test]
 fn plans_are_distinct_from_answers_and_diagnostics() {
     let d = tempfile::tempdir().unwrap();
-    for mode in ["eager", "streaming"] {
+    for mode in ["auto", "streaming"] {
         let o = ok(
             d.path(),
             &[
@@ -782,7 +782,7 @@ fn describe_limits_are_not_reported_as_complete() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
     fs::write(p.join("data.ttl"), "<urn:s> <urn:p> 1, 2, 3 .").unwrap();
-    for mode in ["streaming", "eager"] {
+    for mode in ["streaming", "auto"] {
         let out = run(
             p,
             None,

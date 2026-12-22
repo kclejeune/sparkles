@@ -166,12 +166,6 @@ pub fn plan(cur: &Resolved, op: Op, if_match: Option<&str>, owner: &str) -> ApiR
             merged(&Value::Object(Map::new()), &body)
         }
         Op::Put(mut body) => {
-            if kind.name == "assistant"
-                && let Some(m) = body.as_object_mut()
-            {
-                // `GET /$/assistant/{ds}` adds it
-                m.remove("status");
-            }
             let evidence = super::evidence::is(kind);
             let mut locked: Vec<_> = cur.locked.iter().collect();
             let locked_values = if evidence {

@@ -80,7 +80,7 @@ def check(plan):
             args[args.index("--deployment") + 1] == "/etc/sparkles/plan/deployment.json"
         )
         assert args.count("--watch-config") == int(srv["watchConfig"])
-        assert args.count("--no-watch-config") == int(not srv["watchConfig"])
+        assert args.count("--watch-config=false") == int(not srv["watchConfig"])
         for flag in (
             "--cache-mb",
             "--result-cache-mb",

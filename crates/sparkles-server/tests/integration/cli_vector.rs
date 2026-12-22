@@ -43,10 +43,11 @@ fn vector_index_lifecycle() {
         &["load", "--create", "--loc", &db, data.to_str().unwrap()],
         0,
     );
-    let o = expect(&["vector", "list", "--loc", &db], 0);
+    let o = expect(&["index", "vector", "list", "--loc", &db], 0);
     assert!(String::from_utf8_lossy(&o.stderr).contains("no vector indexes"));
     let o = expect(
         &[
+            "index",
             "vector",
             "create",
             "--loc",
@@ -71,20 +72,27 @@ fn vector_index_lifecycle() {
     let config = std::fs::read_to_string(Path::new(&db).join("vector.json")).unwrap();
     assert!(config.contains("\"f16\""), "{config}");
     // a fresh process maps the index from its file
-    let o = expect(&["vector", "status", "--loc", &db, "--name", "emb"], 0);
+    let o = expect(
+        &["index", "vector", "status", "--loc", &db, "--name", "emb"],
+        0,
+    );
     let s: J = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(s["state"], "ready");
     assert_eq!(s["rows"], 500);
     assert_eq!(s["skipped"]["wrongDimension"], 1);
     assert_eq!(s["files"]["opened"], true);
     assert_eq!(s["hnsw"]["efSearch"], 40);
-    let o = expect(&["vector", "list", "--loc", &db], 0);
+    let o = expect(&["index", "vector", "list", "--loc", &db], 0);
     let table = String::from_utf8_lossy(&o.stdout);
     assert!(table.contains("emb") && table.contains("M=8"), "{table}");
     // errors: an unknown index, a bad metric, a second index on the predicate
-    expect(&["vector", "rebuild", "--loc", &db, "--name", "nope"], 1);
+    expect(
+        &["index", "vector", "rebuild", "--loc", &db, "--name", "nope"],
+        1,
+    );
     let o = expect(
         &[
+            "index",
             "vector",
             "create",
             "--loc",
@@ -103,6 +111,7 @@ fn vector_index_lifecycle() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("--metric hamming"));
     let o = expect(
         &[
+            "index",
             "vector",
             "create",
             "--loc",
@@ -117,7 +126,10 @@ fn vector_index_lifecycle() {
         1,
     );
     assert!(String::from_utf8_lossy(&o.stderr).contains("already indexed"));
-    let o = expect(&["vector", "rebuild", "--loc", &db, "--name", "emb"], 0);
+    let o = expect(
+        &["index", "vector", "rebuild", "--loc", &db, "--name", "emb"],
+        0,
+    );
     assert!(String::from_utf8_lossy(&o.stderr).contains("rebuilt"));
     // queries use it
     let o = expect(
@@ -158,9 +170,12 @@ fn vector_index_lifecycle() {
     let copy = dir.path().join("copy");
     expect(&["clone", "--loc", &db, "--to", copy.to_str().unwrap()], 0);
     assert!(copy.join("vector.json").exists());
-    expect(&["vector", "drop", "--loc", &db, "--name", "emb"], 0);
+    expect(
+        &["index", "vector", "drop", "--loc", &db, "--name", "emb"],
+        0,
+    );
     assert!(!Path::new(&db).join("vector.json").exists());
-    let o = expect(&["vector", "status", "--loc", &db], 0);
+    let o = expect(&["index", "vector", "status", "--loc", &db], 0);
     assert_eq!(
         serde_json::from_slice::<J>(&o.stdout).unwrap(),
         serde_json::json!([])
@@ -183,6 +198,7 @@ fn vector_create_infers_the_dimension() {
     let create = |loc: &str, name: &str, predicate: &str, code: i32| {
         expect(
             &[
+                "index",
                 "vector",
                 "create",
                 "--loc",
@@ -200,7 +216,10 @@ fn vector_create_infers_the_dimension() {
     let o = create(&db, "emb", "urn:emb", 0);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("created") && err.contains("50 rows"), "{err}");
-    let o = expect(&["vector", "status", "--loc", &db, "--name", "emb"], 0);
+    let o = expect(
+        &["index", "vector", "status", "--loc", &db, "--name", "emb"],
+        0,
+    );
     let s: J = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(s["dimension"], 3, "{s}");
     assert_eq!(s["skipped"]["wrongDimension"], 1);
@@ -255,6 +274,7 @@ fn vector_index_on_a_server() {
     );
     let o = remote(
         &[
+            "index",
             "vector",
             "create",
             "--name",
@@ -267,17 +287,17 @@ fn vector_index_on_a_server() {
         0,
     );
     assert!(String::from_utf8_lossy(&o.stderr).contains("created"));
-    let o = remote(&["vector", "status", "--name", "emb"], 0);
+    let o = remote(&["index", "vector", "status", "--name", "emb"], 0);
     let s: J = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(s["state"], "ready");
     // the inserted vectors are served from the overlay
     assert_eq!(s["overlay"]["inserts"], 2);
-    let o = remote(&["vector", "list"], 0);
+    let o = remote(&["index", "vector", "list"], 0);
     assert!(String::from_utf8_lossy(&o.stdout).contains("urn:emb"));
-    remote(&["vector", "rebuild", "--name", "emb"], 0);
-    remote(&["vector", "drop", "--name", "emb"], 0);
-    remote(&["vector", "drop", "--name", "emb"], 1);
-    let o = remote(&["vector", "status"], 0);
+    remote(&["index", "vector", "rebuild", "--name", "emb"], 0);
+    remote(&["index", "vector", "drop", "--name", "emb"], 0);
+    remote(&["index", "vector", "drop", "--name", "emb"], 1);
+    let o = remote(&["index", "vector", "status"], 0);
     assert_eq!(
         serde_json::from_slice::<J>(&o.stdout).unwrap(),
         serde_json::json!([])
@@ -285,6 +305,7 @@ fn vector_index_on_a_server() {
     // without --dim the server infers the dimension from the predicate's vectors
     let o = remote(
         &[
+            "index",
             "vector",
             "create",
             "--name",
@@ -295,11 +316,12 @@ fn vector_index_on_a_server() {
         0,
     );
     assert!(String::from_utf8_lossy(&o.stderr).contains("created"));
-    let o = remote(&["vector", "status", "--name", "inferred"], 0);
+    let o = remote(&["index", "vector", "status", "--name", "inferred"], 0);
     let s: J = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(s["dimension"], 3, "{s}");
     let o = remote(
         &[
+            "index",
             "vector",
             "create",
             "--name",
@@ -350,6 +372,7 @@ fn embeddings_from_the_command_line() {
     };
     run(
         &[
+            "index",
             "vector",
             "create",
             "--loc",
@@ -373,7 +396,7 @@ fn embeddings_from_the_command_line() {
     );
     // creating an index sends nothing; `vector embed` does
     assert_eq!(mock.state().requests, 0);
-    let err = run(&["vector", "embed", "--loc", &db], 0);
+    let err = run(&["index", "vector", "embed", "--loc", &db], 0);
     assert!(
         err.contains("2 vectors written, 0 failed, 0 waiting"),
         "{err}"
@@ -382,24 +405,33 @@ fn embeddings_from_the_command_line() {
         mock.state().auth.last().unwrap().as_deref(),
         Some("Bearer sk-cli")
     );
-    let o = expect(&["vector", "list", "--loc", &db], 0);
+    let o = expect(&["index", "vector", "list", "--loc", &db], 0);
     let out = String::from_utf8_lossy(&o.stdout);
     // a store opened without a worker owes a pass: the list says nobody embeds here
     assert!(out.contains("paused (0 waiting)"), "{out}");
-    let o = expect(&["vector", "status", "--loc", &db, "--name", "names"], 0);
+    let o = expect(
+        &["index", "vector", "status", "--loc", &db, "--name", "names"],
+        0,
+    );
     let j: J = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(j["embedding"]["model"], "mock-model");
     assert_eq!(j["overlay"]["inserts"], 2, "{j}");
     // again: nothing is sent
-    run(&["vector", "embed", "--loc", &db], 0);
+    run(&["index", "vector", "embed", "--loc", &db], 0);
     assert_eq!(mock.state().inputs.len(), 2);
-    let err = run(&["vector", "reembed", "--loc", &db, "--name", "names"], 0);
+    let err = run(
+        &[
+            "index", "vector", "reembed", "--loc", &db, "--name", "names",
+        ],
+        0,
+    );
     assert!(err.contains("vector index names:"), "{err}");
     assert_eq!(mock.state().inputs.len(), 4);
     // a provider that fails ends the run with an error and keeps the work
     mock.state().fail = Some(503);
     run(
         &[
+            "index",
             "vector",
             "reembed",
             "--loc",

@@ -530,7 +530,10 @@ fn init(
         changed = true;
     }
     if changed {
-        conn.put_json(&format!("/$/memory/{}", enc(&conn.dataset)), &settings)?;
+        conn.put_json(
+            &format!("/$/settings/{}/memory", enc(&conn.dataset)),
+            &settings,
+        )?;
     }
     let shapes = if no_shapes {
         json!({ "status": "skipped", "reason": "--no-shapes" })

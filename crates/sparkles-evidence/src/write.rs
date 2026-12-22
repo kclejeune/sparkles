@@ -208,30 +208,13 @@ impl<P: Primitives> PlannedRecord<P> {
         &self.triples
     }
 
-    /// Whether `recorded` matches this record's digest, including the pre-canonicalization
-    /// legacy digest for stored-fact `EvidenceRef` records whose `ev:expectedTriple`
-    /// carries caller-supplied blank-node labels.
+    /// Whether `recorded` matches this record's canonical digest.
     pub fn matches_recorded_digest(
         &self,
         recorded: P::Digest,
-        control: P::Control<'_>,
+        _control: P::Control<'_>,
     ) -> std::result::Result<bool, P::Error> {
-        if recorded == self.digest {
-            return Ok(true);
-        }
-        if self.kind != RecordKind::EvidenceRef {
-            return Ok(false);
-        }
-        const EXPECTED_TRIPLE: &str = "urn:x-sparkles:evidence:expectedTriple";
-        let has_blank_expected = self.triples.iter().any(|t| {
-            t.predicate.as_str() == EXPECTED_TRIPLE
-                && matches!(&t.object, Term::Triple(inner) if super::prepare::has_blank(inner))
-        });
-        if !has_blank_expected {
-            return Ok(false);
-        }
-        let legacy = legacy_record_digest(self.kind, &self.triples, &control)?;
-        Ok(legacy.as_bytes() == recorded.as_ref())
+        Ok(recorded == self.digest)
     }
 }
 
@@ -564,36 +547,6 @@ pub fn record_digest(
         each.push(frame.finish()?);
     }
     each.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    let mut frame = FrameHash::new(b"sparkles-evidence-record-v1", control)?;
-    frame.field(20, &[kind.tag()])?;
-    for d in &each {
-        frame.field(12, d.as_bytes())?;
-    }
-    frame.finish()
-}
-
-/// Legacy pre-canonicalization record digest that hashes caller blank-node labels
-/// verbatim, used only to recognize existing stored-fact `EvidenceRef` records on
-/// proposal replay and equal-record reuse after upgrade.
-pub fn legacy_record_digest(
-    kind: RecordKind,
-    triples: &[Triple],
-    control: &dyn ControlCheck,
-) -> Result<Sha256Digest> {
-    let mut each = Vec::with_capacity(triples.len());
-    for t in triples {
-        if LARGE.contains(&t.predicate.as_str()) {
-            let mut frame = FrameHash::new(b"sparkles-evidence-record-retained-v1", control)?;
-            frame.field(1, t.predicate.as_str().as_bytes())?;
-            each.push(frame.finish()?);
-            continue;
-        }
-        let mut frame = FrameHash::new(b"sparkles-evidence-record-triple-v1", control)?;
-        frame.triple(t)?;
-        each.push(frame.finish()?);
-    }
-    each.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    each.dedup();
     let mut frame = FrameHash::new(b"sparkles-evidence-record-v1", control)?;
     frame.field(20, &[kind.tag()])?;
     for d in &each {

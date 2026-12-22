@@ -26,18 +26,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Where request threads run on a processor with performance and efficiency cores
-/// (`serve --request-cpus`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum RequestCpus {
-    /// On a hybrid processor, request work runs on the performance cores while at most
-    /// one request per performance core is in flight, and the query pool leaves a CPU
-    /// free for every four efficiency cores. Elsewhere, as `all`.
-    Auto,
-    /// Every thread may run on every CPU, and the query pool has a thread per logical CPU.
-    All,
-}
-
 /// Whether streamed operators may spill to disk (`serve --spill`), and whether their
 /// files are encrypted with keys held only in memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -102,7 +90,7 @@ pub struct ServeArgs {
     #[arg(long, help_heading = "Datasets and storage")]
     pub loc: Vec<String>,
     /// The directory of the dictionaries of the ja-dict, zh-dict and ko-dict
-    /// full-text analyzers, which `sparkles text-dict` installs [default:
+    /// full-text analyzers, which `sparkles index dict` installs [default:
     /// DATA/text-dicts]
     #[arg(
         long,
@@ -126,11 +114,6 @@ pub struct ServeArgs {
         help_heading = "Queries and request limits"
     )]
     pub max_timeout: f64,
-    /// How a query runs when its request names no `execution`: `auto` streams the
-    /// plans that measured faster and runs the rest eagerly, `eager` runs every query
-    /// eagerly
-    #[arg(long, hide = true, value_name = "MODE", default_value = "auto", value_parser = ["auto", "eager"], help_heading = "Queries and request limits")]
-    pub default_execution: String,
     /// Reject updates, uploads and admin changes
     #[arg(long, help_heading = "Authentication and access")]
     pub read_only: bool,
@@ -209,22 +192,6 @@ pub struct ServeArgs {
         help_heading = "Datasets and storage"
     )]
     pub git_sync_dataset_root: Vec<String>,
-    /// Return free heap memory to the OS after this many idle milliseconds (0: never)
-    #[arg(
-        long,
-        hide = true,
-        default_value_t = 1000,
-        help_heading = "Datasets and storage"
-    )]
-    pub idle_release_ms: u64,
-    /// Do not run the query that builds the query path's one-time state before the
-    /// server reports ready
-    #[arg(long, hide = true, help_heading = "Datasets and storage")]
-    pub no_warm_up: bool,
-    /// Do not map the executable's code into memory at start, which keeps about 100 MB
-    /// of shared file pages out of the resident set
-    #[arg(long, hide = true, help_heading = "Datasets and storage")]
-    pub no_code_prefault: bool,
     /// Record the index blocks and file pages that each persistent dataset used, at
     /// shutdown and every --prewarm-interval seconds, and after a start is ready read
     /// the ones recorded before in the background (off by default)
@@ -390,25 +357,6 @@ pub struct ServeArgs {
         help_heading = "Network and HTTP"
     )]
     pub http_compression: String,
-    /// Response compression level: fastest, default (zstd 3, brotli 4, gzip 6), best
-    /// or a number for the chosen algorithm
-    #[arg(
-        long,
-        hide = true,
-        default_value = "default",
-        value_name = "LEVEL",
-        help_heading = "Network and HTTP"
-    )]
-    pub http_compression_level: String,
-    /// Response encodings offered, comma-separated
-    #[arg(
-        long,
-        hide = true,
-        default_value = "zstd,br,gzip,deflate",
-        value_name = "LIST",
-        help_heading = "Network and HTTP"
-    )]
-    pub http_compression_algorithms: String,
     /// On SIGTERM or SIGINT, seconds to let requests in flight finish before they
     /// are cancelled (a cancelled write commits nothing)
     #[arg(
@@ -430,13 +378,6 @@ pub struct ServeArgs {
     /// degraded
     #[arg(long, help_heading = "Datasets and storage")]
     pub require_all_datasets: bool,
-    /// Where request work runs on a processor with performance and efficiency cores:
-    /// `auto` runs it on the performance cores while at most one request per
-    /// performance core is in flight and sizes the query pool to leave room for it,
-    /// `all` lets every thread run anywhere. RAYON_NUM_THREADS still sets the query
-    /// pool's size
-    #[arg(long, hide = true, value_enum, default_value_t = RequestCpus::Auto, help_heading = "Queries and request limits")]
-    pub request_cpus: RequestCpus,
     #[command(flatten, next_help_heading = "Datasets and storage")]
     pub auto_compact: compaction::AutoCompactArgs,
     /// Limit a request class per client: CLASS[@DATASET]=RATE[,burst=N]
@@ -572,11 +513,6 @@ pub struct ServeArgs {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     pub watch_config: Option<bool>,
-    /// Do not reload changed configuration files (as --watch-config=false). It
-    /// overrides SPARKLES_WATCH_CONFIG and conflicts only with --watch-config on the
-    /// command line (`check_watch_flags`)
-    #[arg(long, hide = true, help_heading = "Datasets and storage")]
-    pub no_watch_config: bool,
     /// Serve without --auth-config on a non-loopback --host, which is refused
     /// otherwise: every client that can reach the port may then read, write and
     /// administer every dataset
@@ -791,10 +727,11 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub format_max_mb: u64,
-    /// Estimated workspace and output per format or lint request, in MiB (0: pool only)
+    /// Estimated workspace and output per format or lint request, in MiB (0: pool only;
+    /// default: 1/8 of available memory, up to 512)
     #[cfg(feature = "fmt")]
-    #[arg(long, default_value_t = 512, help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
-    pub format_memory_mb: u64,
+    #[arg(long, help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
+    pub format_memory_mb: Option<u64>,
     /// Seconds a POST /$/format request may take, waiting for a slot included
     #[cfg(feature = "fmt")]
     #[arg(
@@ -827,10 +764,10 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub query_spill_mb: u64,
-    /// The memory all views of a dataset may keep together, in MiB (default: no
-    /// limit beyond each view's memoryBytes)
+    /// The memory all views of a dataset may keep together, in MiB (0: no aggregate
+    /// ceiling; default: a quarter of available memory, at least 64 MiB)
     #[arg(long, value_name = "MB", help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
-    pub views_memory: Option<u64>,
+    pub views_memory_mb: Option<u64>,
     /// Keep the closure of each dataset's last materialization in memory, up to this
     /// many derived triples, so that the next run updates it incrementally (0: keep
     /// none; a run then reads it back from a persistent dataset)
@@ -843,14 +780,14 @@ pub struct ServeArgs {
     )]
     pub reason_cache_triples: usize,
     /// Memory for each dataset's spatial index, in MiB; a build that would exceed it
-    /// is refused and queries run without the index
+    /// is refused and queries run without the index (default: a quarter of available
+    /// memory, up to 4096)
     #[arg(
         long,
-        default_value_t = 4096,
         help_heading = ADVANCED_MEMORY_LIMITS,
         hide_short_help = true
     )]
-    pub geo_mb: u64,
+    pub geo_mb: Option<u64>,
     /// Refuse (507) to spool a request body to the temporary directory, and to commit
     /// to a persistent dataset or write an N-Quads backup in the data directory,
     /// once that would leave less than this much free disk space, in MiB (0: no
@@ -863,38 +800,37 @@ pub struct ServeArgs {
     )]
     pub min_free_disk_mb: u64,
     /// Largest size of an in-memory dataset, in MiB: a commit that would grow one
-    /// past it is refused with 507 (0: unlimited)
+    /// past it is refused with 507 (0: unlimited; default: half of available memory,
+    /// up to 4096)
     #[arg(
         long,
-        default_value_t = 4096,
         help_heading = ADVANCED_MEMORY_LIMITS,
         hide_short_help = true
     )]
-    pub max_mem_dataset_mb: u64,
+    pub max_mem_dataset_mb: Option<u64>,
     /// Default storage quota of a persistent dataset, in MiB of its directory on
     /// disk: a write that would take a dataset past it is refused with 507 (0:
     /// unlimited); PUT /$/quota/{ds} or `sparkles quota` sets one per dataset
     #[arg(long, default_value_t = 0, help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
     pub max_dataset_mb: u64,
     /// Background tasks (compaction, clones, reasoning, full-text builds, N-Quads
-    /// backups) that run at once; more wait, queued (0: no limit). Backup repository
-    /// tasks have their own --backup-max-tasks
+    /// backups) that run at once; more wait, queued (0: no limit; default: half the
+    /// cores, clamped to 2..=8). Backup repository tasks have their own
+    /// --backup-max-tasks
     #[arg(
         long,
-        default_value_t = state::DEFAULT_MAX_TASKS,
         help_heading = ADVANCED_CONCURRENCY,
         hide_short_help = true
     )]
-    pub max_tasks: usize,
+    pub max_tasks: Option<usize>,
     /// Clones that run at once, within --max-tasks; more wait, queued (0: only
-    /// --max-tasks limits them)
+    /// --max-tasks limits them; default: half of --max-tasks, at least 1)
     #[arg(
         long,
-        default_value_t = state::DEFAULT_MAX_CLONES,
         help_heading = ADVANCED_CONCURRENCY,
         hide_short_help = true
     )]
-    pub max_clones: usize,
+    pub max_clones: Option<usize>,
     /// Datasets opened at once at startup (default: the number of cores, at most 4)
     #[arg(
         long,
@@ -912,9 +848,10 @@ pub struct ServeArgs {
           help_heading = ADVANCED_CONCURRENCY, hide_short_help = true)]
     pub idle_unload: Option<u32>,
     /// Backup, restore, verify and GC tasks that run at once; more wait, queued
+    /// (default: a quarter of the cores, clamped to 1..=4)
     #[cfg(feature = "backup")]
-    #[arg(long, default_value_t = 2, help_heading = ADVANCED_CONCURRENCY, hide_short_help = true)]
-    pub backup_max_tasks: usize,
+    #[arg(long, help_heading = ADVANCED_CONCURRENCY, hide_short_help = true)]
+    pub backup_max_tasks: Option<usize>,
     /// Threads that materializations evaluate rules on, shared by all runs (default:
     /// half the cores; 0: all of them, on the pool queries also use)
     #[arg(
@@ -978,25 +915,9 @@ pub struct ServeContext<'a> {
 }
 
 /// Whether `serve` watches its configuration files: as `--watch-config` (or
-/// `SPARKLES_WATCH_CONFIG`) says when given, off with `--no-watch-config`, and otherwise
-/// on wherever the watcher runs (Unix) when there is a file to watch.
-/// Refuse `--no-watch-config` beside `--watch-config` on the command line. Clap counts
-/// an environment value as given, so a `conflicts_with` would also refuse
-/// `SPARKLES_WATCH_CONFIG=0 serve --no-watch-config`. The environment is a fallback
-/// that `--no-watch-config` overrides, as [`watch_config_enabled`] applies.
-pub(crate) fn check_watch_flags(serve: &clap::ArgMatches) -> std::result::Result<(), String> {
-    if serve.get_flag("no_watch_config")
-        && serve.value_source("watch_config") == Some(clap::parser::ValueSource::CommandLine)
-    {
-        return Err("the argument '--no-watch-config' cannot be used with '--watch-config'".into());
-    }
-    Ok(())
-}
-
-fn watch_config_enabled(flag: Option<bool>, off: bool, any_file: bool) -> bool {
-    if off {
-        return false;
-    }
+/// `SPARKLES_WATCH_CONFIG`) says when given, and otherwise on wherever the watcher runs
+/// (Unix) when there is a file to watch.
+fn watch_config_enabled(flag: Option<bool>, any_file: bool) -> bool {
     flag.unwrap_or(cfg!(unix) && any_file)
 }
 
@@ -1019,7 +940,6 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         prepared,
         timeout,
         max_timeout,
-        default_execution,
         read_only,
         allow_dry_runs,
         max_bulk_preview_quads,
@@ -1037,9 +957,6 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         load_dir,
         git_sync_root,
         git_sync_dataset_root,
-        idle_release_ms,
-        no_warm_up,
-        no_code_prefault,
         prewarm,
         prewarm_interval,
         text,
@@ -1084,15 +1001,13 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         max_live_queries_per_principal,
         view_pass_timeout,
         view_threads,
-        views_memory,
+        views_memory_mb,
         reason_threads,
         reason_max_inferred,
         reason_max_derived,
         http_compression,
         stream_idle_timeout,
         stream_transfer_timeout,
-        http_compression_level,
-        http_compression_algorithms,
         max_decompressed_mb,
         max_query_body_mb,
         max_update_body_mb,
@@ -1111,7 +1026,6 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         open_threads,
         lazy_open,
         idle_unload,
-        request_cpus,
         auth_config,
         #[cfg(feature = "backup")]
         backup_config,
@@ -1119,7 +1033,6 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         backup_max_tasks,
         unix_socket,
         watch_config,
-        no_watch_config,
         tls_cert,
         tls_key,
         tls_client_ca,
@@ -1208,6 +1121,9 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     {
         opts.aggregate_errors = m;
     }
+    let max_mem_dataset_mb =
+        max_mem_dataset_mb.unwrap_or_else(server_memory::default_max_mem_dataset_mb);
+    let geo_mb = geo_mb.unwrap_or_else(server_memory::default_geo_mb);
     opts.min_free_disk_bytes = (min_free_disk_mb > 0).then_some(min_free_disk_mb << 20);
     opts.max_memory_bytes = (max_mem_dataset_mb > 0).then_some(max_mem_dataset_mb << 20);
     // persistent datasets without a quota of their own get this one
@@ -1244,7 +1160,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     .flatten()
     .cloned()
     .collect();
-    let watch_config = watch_config_enabled(watch_config, no_watch_config, !reloadable.is_empty());
+    let watch_config = watch_config_enabled(watch_config, !reloadable.is_empty());
     let watched = if watch_config { reloadable } else { Vec::new() };
     let caches = cli_cache_sizes;
     let pool_bytes = server_memory::pool_capacity(
@@ -1264,7 +1180,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         cli_derived_table_cache_bytes >> 20,
         caches.service >> 20,
         caches.history >> 20,
-        query_memory_mb.unwrap_or_else(|| cli_memory_profile.query_memory_mb()),
+        server_memory::query_memory_mb(query_memory_mb, cli_memory_profile, pool_bytes),
         pool_bytes.map_or("off".to_string(), |b| format!("{} MiB", b >> 20)),
     );
     // the registered persistent datasets open after the listener is bound
@@ -1329,6 +1245,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     }
     #[cfg(feature = "backup")]
     {
+        let backup_max_tasks = backup_max_tasks.unwrap_or_else(state::default_backup_max_tasks);
         let mut b = backup::BackupState::new(&data, backup_config, backup_max_tasks)?;
         if let Some(f) = &auth_config {
             b.forbid_config_dir(f);
@@ -1405,25 +1322,30 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     st.allow_unvalidated_writes = allow_unvalidated_writes;
     st.stream_idle_timeout = stream_idle_timeout;
     st.stream_transfer_timeout = stream_transfer_timeout;
-    st.http_compression = compress::HttpCompression::parse(
-        &http_compression,
-        &http_compression_level,
-        &http_compression_algorithms,
-    )?;
+    st.http_compression =
+        compress::HttpCompression::parse(&http_compression, "default", "zstd,br,gzip,deflate")?;
     st.access_log = !no_access_log;
     st.metrics = obs::Metrics::new(!no_metrics, metrics_max_datasets);
     st.metrics.fuseki_names = metrics_fuseki_names;
-    st.default_execution = sparkles::sparql::ExecutionMode::parse(&default_execution)
-        .unwrap_or(sparkles::sparql::ExecutionMode::Auto);
-    st.task_queue.set_max(max_tasks);
-    st.task_queue.set_kind_max("clone", max_clones);
+    let resolved_max_tasks = max_tasks.unwrap_or_else(state::default_max_tasks);
+    let resolved_max_clones = max_clones.unwrap_or_else(|| {
+        if resolved_max_tasks == 0 {
+            state::default_max_clones()
+        } else {
+            state::default_max_clones_for(resolved_max_tasks)
+        }
+    });
+    st.task_queue.set_max(resolved_max_tasks);
+    st.task_queue.set_kind_max("clone", resolved_max_clones);
     st.compaction = auto_compact.state()?;
     let mib = |m: u64| (m > 0).then_some(m << 20);
     st.limits = state::Limits {
         classify_memory_bytes: classify_memory_mb.map(|m| m << 20),
         max_ontology_triples,
-        query_memory_bytes: mib(
-            query_memory_mb.unwrap_or_else(|| cli_memory_profile.query_memory_mb())
+        query_memory_bytes: server_memory::query_memory_bytes(
+            query_memory_mb,
+            cli_memory_profile,
+            pool_bytes,
         ),
         max_result_bytes: mib(max_result_mb),
         max_export_bytes: mib(max_export_mb),
@@ -1448,6 +1370,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         if !(format_timeout.is_finite() && format_timeout > 0.0) {
             bail!("--format-timeout expects a positive number of seconds");
         }
+        let format_memory_mb =
+            format_memory_mb.unwrap_or_else(server_memory::default_format_memory_mb);
         st.format = state::FormatConf {
             endpoint: format_endpoint,
             max_bytes: mib(format_max_mb),
@@ -1473,6 +1397,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     if !(view_pass_timeout.is_finite() && view_pass_timeout > 0.0) {
         anyhow::bail!("--view-pass-timeout must be a positive number of seconds");
     }
+    let default_views = sparkles::incr::RuntimeOptions::default();
     st.views_options = sparkles::incr::RuntimeOptions {
         pass_pool: view_threads
             .map(sparkles::incr::ViewPool::new)
@@ -1480,8 +1405,12 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         max_live: max_live_queries,
         max_live_per_principal: max_live_queries_per_principal,
         pass_timeout: Duration::from_secs_f64(view_pass_timeout),
-        views_memory: views_memory.map(|m| m << 20),
-        ..Default::default()
+        views_memory: match views_memory_mb {
+            Some(0) => None,
+            Some(m) => Some(m << 20),
+            None => default_views.views_memory,
+        },
+        ..default_views
     };
     for (_, ds) in st.open_datasets() {
         ds.views.set_options(st.views_options.clone());
@@ -1633,10 +1562,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     // worker has run once, moves that cost before the server listens.
     // On a hybrid processor request work runs on the performance cores while they
     // can hold it, and the query pool leaves room for it (see `cpus`).
-    let hybrid = match request_cpus {
-        RequestCpus::Auto => cpus::Hybrid::detect(),
-        RequestCpus::All => None,
-    };
+    let hybrid = cpus::Hybrid::detect();
     let mut pool = rayon::ThreadPoolBuilder::new().thread_name(|i| format!("query-{i}"));
     if let Some(h) = &hybrid
         && std::env::var_os("RAYON_NUM_THREADS").is_none()
@@ -1646,8 +1572,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     }
     let _ = pool.build_global();
     rayon::broadcast(|_| ());
-    // the first request would otherwise fault in the code it runs (see `warm`)
-    if !no_code_prefault {
+    // The first request would otherwise fault in the code it runs (see `warm`).
+    // Skip prefaulting on sub-1 GiB containers where shared text pages materially
+    // eat into tight memory limits.
+    if server_memory::available_memory().is_none_or(|m| m >= 1 << 30) {
         warm::spawn_prefault();
     }
     if let Some(h) = &hybrid {
@@ -1665,7 +1593,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         sparkles::threads::set_start_hook(cpus::thread_started);
     }
     alloc::start_clock();
-    alloc::start_idle_release(Duration::from_millis(idle_release_ms));
+    alloc::start_idle_release(Duration::from_millis(1000));
     // at least a second, and small enough for an `Instant` deadline
     let prewarm_interval = match Duration::try_from_secs_f64(prewarm_interval) {
         Ok(d) if (1.0..=1e9).contains(&prewarm_interval) => d,
@@ -1688,11 +1616,9 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
             after_open(st, stop)?;
             stop.check()?;
             governance::after_open(st, stop)?;
-            if !no_warm_up {
-                stop.check()?;
-                // the outcome is in the debug log: the server serves either way
-                let _ = warm::warm_up(st, &rt);
-            }
+            stop.check()?;
+            // the outcome is in the debug log: the server serves either way
+            let _ = warm::warm_up(st, &rt);
             Ok(())
         }
     };
@@ -2348,27 +2274,25 @@ mod watch_config_tests {
 
     #[test]
     fn default_follows_the_files() {
-        assert_eq!(watch_config_enabled(None, false, true), cfg!(unix));
-        assert!(!watch_config_enabled(None, false, false));
-        assert!(watch_config_enabled(Some(true), false, false));
-        assert!(!watch_config_enabled(Some(false), false, true));
-        assert!(!watch_config_enabled(None, true, true));
+        assert_eq!(watch_config_enabled(None, true), cfg!(unix));
+        assert!(!watch_config_enabled(None, false));
+        assert!(watch_config_enabled(Some(true), false));
+        assert!(!watch_config_enabled(Some(false), true));
     }
 
-    fn checked(args: &[&str]) -> Result<(Option<bool>, bool), String> {
+    fn checked(args: &[&str]) -> Result<Option<bool>, String> {
         let mut argv = vec!["sparkles", "serve"];
         argv.extend_from_slice(args);
         let matches = crate::cli::command()
             .try_get_matches_from(argv)
             .map_err(|e| e.to_string())?;
-        super::check_watch_flags(matches.subcommand_matches("serve").unwrap())?;
         match Cli::from_arg_matches(&matches).unwrap().cmd {
-            Cmd::Serve(a) => Ok((a.watch_config, a.no_watch_config)),
+            Cmd::Serve(a) => Ok(a.watch_config),
             _ => unreachable!(),
         }
     }
 
-    fn parsed(args: &[&str]) -> (Option<bool>, bool) {
+    fn parsed(args: &[&str]) -> Option<bool> {
         checked(args).unwrap()
     }
 
@@ -2378,20 +2302,11 @@ mod watch_config_tests {
         if std::env::var_os("SPARKLES_WATCH_CONFIG").is_some() {
             return;
         }
-        assert_eq!(parsed(&[]), (None, false));
-        assert_eq!(parsed(&["--watch-config"]), (Some(true), false));
-        assert_eq!(parsed(&["--watch-config=false"]), (Some(false), false));
-        assert_eq!(parsed(&["--watch-config=1"]), (Some(true), false));
-        assert_eq!(parsed(&["--no-watch-config"]), (None, true));
-        for both in [
-            &["--watch-config", "--no-watch-config"][..],
-            &["--no-watch-config", "--watch-config=false"],
-        ] {
-            assert!(
-                checked(both).unwrap_err().contains("cannot be used with"),
-                "{both:?}"
-            );
-        }
+        assert_eq!(parsed(&[]), None);
+        assert_eq!(parsed(&["--watch-config"]), Some(true));
+        assert_eq!(parsed(&["--watch-config=false"]), Some(false));
+        assert_eq!(parsed(&["--watch-config=1"]), Some(true));
+        assert!(checked(&["--no-watch-config"]).is_err());
         let _ = Cli::try_parse_from(["sparkles", "serve"]).unwrap();
     }
 }
@@ -2432,7 +2347,7 @@ mod advanced_flag_tests {
         ("query-admission-wait", ADVANCED_MEMORY_LIMITS),
         ("spill-max-mb", ADVANCED_MEMORY_LIMITS),
         ("query-spill-mb", ADVANCED_MEMORY_LIMITS),
-        ("views-memory", ADVANCED_MEMORY_LIMITS),
+        ("views-memory-mb", ADVANCED_MEMORY_LIMITS),
         ("reason-cache-triples", ADVANCED_MEMORY_LIMITS),
         ("geo-mb", ADVANCED_MEMORY_LIMITS),
         ("min-free-disk-mb", ADVANCED_MEMORY_LIMITS),
@@ -2526,7 +2441,7 @@ mod advanced_flag_tests {
                     "29",
                     "--query-spill-mb",
                     "30",
-                    "--views-memory",
+                    "--views-memory-mb",
                     "31",
                     "--reason-cache-triples",
                     "32",
@@ -2599,14 +2514,14 @@ mod advanced_flag_tests {
                 assert_eq!(s.query_admission_wait, 28.0);
                 assert_eq!(s.spill_max_mb, Some(29));
                 assert_eq!(s.query_spill_mb, 30);
-                assert_eq!(s.views_memory, Some(31));
+                assert_eq!(s.views_memory_mb, Some(31));
                 assert_eq!(s.reason_cache_triples, 32);
-                assert_eq!(s.geo_mb, 33);
+                assert_eq!(s.geo_mb, Some(33));
                 assert_eq!(s.min_free_disk_mb, 34);
-                assert_eq!(s.max_mem_dataset_mb, 35);
+                assert_eq!(s.max_mem_dataset_mb, Some(35));
                 assert_eq!(s.max_dataset_mb, 36);
-                assert_eq!(s.max_tasks, 37);
-                assert_eq!(s.max_clones, 38);
+                assert_eq!(s.max_tasks, Some(37));
+                assert_eq!(s.max_clones, Some(38));
                 assert_eq!(s.open_threads, Some(39));
                 assert!(s.lazy_open);
                 assert_eq!(s.idle_unload, Some(120));
@@ -2618,10 +2533,10 @@ mod advanced_flag_tests {
                 {
                     assert_eq!(s.format_max_mb, 44);
                     assert_eq!(s.format_timeout, 45.0);
-                    assert_eq!(s.format_memory_mb, 47);
+                    assert_eq!(s.format_memory_mb, Some(47));
                 }
                 #[cfg(feature = "backup")]
-                assert_eq!(s.backup_max_tasks, 46);
+                assert_eq!(s.backup_max_tasks, Some(46));
             })
             .unwrap()
             .join()

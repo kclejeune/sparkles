@@ -70,20 +70,11 @@ pub struct UploadOptions {
     graph: Option<String>,
     base: Option<String>,
     key: Option<String>,
-    compact: bool,
     write: WriteCommon,
     call: CallOptions,
 }
 
 impl UploadOptions {
-    /// Accept legacy load receipts that give only the dataset UUID,
-    /// committed flag and commit sequence. The full commit is then absent.
-    /// Patches and previews always require the complete receipt.
-    pub fn accept_compact_receipts(mut self) -> Self {
-        self.compact = true;
-        self
-    }
-
     /// Stage one-shot readers to disk before sending. The total byte limit
     /// covers all such inputs. Only the normal write retry rules permit replay.
     pub fn stage_for_replay(mut self, max_bytes: u64) -> Self {
@@ -376,8 +367,7 @@ impl Dataset {
         r.accept = Some("application/json");
         r.call = opts.call.clone();
         let resp = self.client.send(r).await?;
-        let receipt =
-            checked_receipt(resp, &self.name, opts.write.dry_run, opts.compact && !patch).await?;
+        let receipt = checked_receipt(resp, &self.name, opts.write.dry_run).await?;
         if patch && !receipt.dry_run {
             let body = &receipt.body;
             if !body["inserted"].is_u64()

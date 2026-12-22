@@ -187,12 +187,6 @@ pub enum StorageArg {
     Layer,
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub enum EqualityArg {
-    Rules,
-    Representatives,
-}
-
 #[derive(clap::Args)]
 pub struct InferRunArgs {
     /// Preview the inferred graph change without publishing data or reasoning settings.
@@ -201,9 +195,6 @@ pub struct InferRunArgs {
     /// Keep derived facts in the stored graph or a disposable layer
     #[arg(long, value_enum)]
     pub storage: Option<StorageArg>,
-    /// Choose explicit equality rules or canonical representatives
-    #[arg(long, value_enum)]
-    pub equality: Option<EqualityArg>,
     #[arg(long, required = true)]
     pub loc: Option<PathBuf>,
     /// rdfs (the default), rdfs-simple, owl-rl, or auto
@@ -323,7 +314,6 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     let InferRunArgs {
         dry_run,
         storage,
-        equality,
         loc,
         profile,
         rules,
@@ -625,18 +615,6 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         } else {
             None
         };
-        let equality = match equality {
-            Some(EqualityArg::Rules) => Some(sparkles_reasoner::Equality::Rules),
-            Some(EqualityArg::Representatives) => {
-                Some(sparkles_reasoner::Equality::Representatives)
-            }
-            None if bare_rerun => previous
-                .as_ref()
-                .map(|p| p.equality_mode())
-                .transpose()?
-                .flatten(),
-            _ => None,
-        };
         let storage = match storage {
             Some(StorageArg::Layer) => sparkles_reasoner::Storage::Layer,
             None if bare_rerun => previous
@@ -657,7 +635,6 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             &sparkles_reasoner::ReasonOptions {
                 dry_run,
                 storage,
-                same_as_compression: equality != Some(sparkles_reasoner::Equality::Rules),
                 inputs: inputs.clone(),
                 threads,
                 max_inferred: no_limit_if_zero(max_inferred),
@@ -688,7 +665,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             &r,
             &store,
         );
-        info.set_modes(storage, equality);
+        info.set_modes(storage);
         reasoning::record_inputs(&mut info, &inputs, &r, fetched);
         info.auto = previous.and_then(|i| i.auto);
         state::write_reasoning_file(&loc, Some(&info))?;

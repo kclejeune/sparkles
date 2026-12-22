@@ -190,7 +190,7 @@ const GRAPHS: &[(&str, &str)] = &[
     ("native", "application/x-sparkles+json"),
 ];
 
-const MODES: &[&str] = &["eager", "streaming", "auto"];
+const MODES: &[&str] = &["streaming", "auto"];
 
 /// The status, content type and body of a response. An error body drops its request id, and
 /// the size a refused write would have reached, which depends on where the cut fell.

@@ -503,8 +503,14 @@ impl Forms {
             let post = Arc::new(txn.view());
             let mut v = built.vopts.clone();
             v.timeout = None;
-            v.cancel = opts.cancel.clone();
-            v.cancellation = opts.cancellation.clone();
+            v.cancellation = match (opts.cancellation.clone(), opts.cancel.clone()) {
+                (Some(existing), Some(flag)) => {
+                    Some(existing.combine(&crate::task::Cancellation::from_flags([flag])))
+                }
+                (Some(existing), None) => Some(existing),
+                (None, Some(flag)) => Some(crate::task::Cancellation::from_flags([flag])),
+                (None, None) => None,
+            };
             v.deadline = opts
                 .deadline
                 .into_iter()
@@ -756,8 +762,14 @@ impl Forms {
             );
             vopts.extra_graphs.clear();
         }
-        vopts.cancel = opts.cancel.clone();
-        vopts.cancellation = opts.cancellation.clone();
+        vopts.cancellation = match (opts.cancellation.clone(), opts.cancel.clone()) {
+            (Some(existing), Some(flag)) => {
+                Some(existing.combine(&crate::task::Cancellation::from_flags([flag])))
+            }
+            (Some(existing), None) => Some(existing),
+            (None, Some(flag)) => Some(crate::task::Cancellation::from_flags([flag])),
+            (None, None) => None,
+        };
         vopts.deadline = limits.deadline;
         // a caller limited to some graphs: decide the targets without the others
         if let Some(a) = access.as_deref()

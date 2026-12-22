@@ -205,7 +205,13 @@ pub(super) async fn write(
     let grant = sparkles_runtime::server_memory::current_grant();
     blocking(move || {
         let lookup = match lookup {
-            true => Some(super::tabular_lookup(&ds, view.clone())?),
+            true => Some(super::tabular_lookup(
+                &st,
+                &ds,
+                view.clone(),
+                &wopts,
+                grant.as_ref(),
+            )?),
             false => None,
         };
         let cx = Ctx {

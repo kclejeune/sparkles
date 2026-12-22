@@ -34,7 +34,7 @@ use super::{DEFAULT_MAX_CONCURRENT, McpConfig, McpServer};
 use crate::auth::Principal;
 use crate::ratelimit::Class;
 use crate::state::AppState;
-use anyhow::{Result, bail};
+use anyhow::Result;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -89,9 +89,9 @@ pub struct ServeArgs {
     #[arg(long, value_name = "N", default_value_t = 1 << 20)]
     pub mcp_max_bytes: usize,
     /// Memory budget of an MCP call's queries, in MiB, capped by --query-memory-mb (0:
-    /// that cap alone)
-    #[arg(long, value_name = "N", default_value_t = 2048)]
-    pub mcp_query_memory_mb: u64,
+    /// that cap alone; default: a quarter of available memory, up to 2048)
+    #[arg(long, value_name = "N")]
+    pub mcp_query_memory_mb: Option<u64>,
     /// MCP tool calls that run at once; further calls wait for a slot
     #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_CONCURRENT)]
     pub mcp_max_concurrent: usize,
@@ -151,55 +151,29 @@ impl ServeArgs {
         if !self.mcp {
             return Ok(None);
         }
-        if self.mcp_max_rows == 0 {
-            bail!("--mcp-max-rows must be at least 1");
-        }
-        if self.mcp_max_bytes < 1024 {
-            bail!("--mcp-max-bytes must be at least 1024");
-        }
-        if self.mcp_max_concurrent == 0 {
-            bail!("--mcp-max-concurrent must be at least 1");
-        }
-        for t in &self.mcp_disable_tool {
-            if !super::schemas::all_tools().contains(&t.as_str()) {
-                bail!(
-                    "--mcp-disable-tool: unknown tool '{t}' (tools: {})",
-                    super::schemas::all_tools().join(", ")
-                );
-            }
-        }
-        let only = super::profiles::select(
-            &self.mcp_profile,
-            &self.mcp_tools,
-            ("--mcp-profile", "--mcp-tools"),
-        )?;
-        for d in &self.mcp_dataset {
-            if d.is_empty()
-                || !d
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-' | b'*'))
-            {
-                bail!("--mcp-dataset '{d}': expected a dataset name or a `*` pattern");
-            }
-        }
+        let (only, scratch_ttl) = super::validate_common(super::LimitFlags {
+            max_rows: ("--mcp-max-rows", self.mcp_max_rows),
+            max_bytes: ("--mcp-max-bytes", self.mcp_max_bytes),
+            max_concurrent: ("--mcp-max-concurrent", self.mcp_max_concurrent),
+            disable_tool: ("--mcp-disable-tool", &self.mcp_disable_tool),
+            profile: ("--mcp-profile", &self.mcp_profile),
+            tools: ("--mcp-tools", &self.mcp_tools),
+            dataset: ("--mcp-dataset", &self.mcp_dataset),
+            scratch_ttl: (
+                "--mcp-scratch-branch-ttl",
+                self.mcp_scratch_branch_ttl.as_deref(),
+            ),
+        })?;
         if self.mcp_allow_update && st.read_only {
             tracing::warn!(target: "sparkles::mcp::http", "--mcp-allow-update has no effect on a --read-only server");
         }
         if self.mcp_allow_service && !st.allow_service {
             tracing::warn!(target: "sparkles::mcp::http", "--mcp-allow-service has no effect with --no-service");
         }
-        let scratch_ttl = match &self.mcp_scratch_branch_ttl {
-            None => None,
-            Some(d) => {
-                let ms = crate::parse_duration_ms(d)
-                    .map_err(|e| anyhow::anyhow!("--mcp-scratch-branch-ttl: {e}"))?;
-                if ms == 0 {
-                    bail!("--mcp-scratch-branch-ttl must be longer than 0");
-                }
-                Some(std::time::Duration::from_millis(ms))
-            }
-        };
-        let mcp_memory = (self.mcp_query_memory_mb > 0).then_some(self.mcp_query_memory_mb << 20);
+        let mcp_query_memory_mb = self
+            .mcp_query_memory_mb
+            .unwrap_or_else(super::default_query_memory_mb);
+        let mcp_memory = (mcp_query_memory_mb > 0).then_some(mcp_query_memory_mb << 20);
         let query_memory_bytes = match (mcp_memory, st.limits.query_memory_bytes) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

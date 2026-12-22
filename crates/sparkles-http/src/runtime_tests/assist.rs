@@ -52,9 +52,11 @@ async fn memory_settings_round_trip() {
         "consolidatedGraph": "https://example.org/memory/consolidated",
         "agents": {"agent-7": {"conversationFacts": "immediate"}}
     });
-    let (s, v) = send(&app, json_req("PUT", "/$/memory/org", set.clone())).await;
+    let (s, v) = send(&app, json_req("PUT", "/$/settings/org/memory", set.clone())).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v, set);
+    assert_eq!(v["effective"], set);
+    let (legacy_s, _) = send(&app, json_req("PUT", "/$/memory/org", set.clone())).await;
+    assert_eq!(legacy_s, StatusCode::METHOD_NOT_ALLOWED);
     assert!(ds.store.root().unwrap().join(MEMORY_FILE).exists());
     let m = memory_settings(&st, &ds);
     assert!(m.is_agent_graph("https://example.org/memory/agents/agent-7/sessions/s1"));
@@ -73,7 +75,7 @@ async fn memory_settings_round_trip() {
         json!({"redaction": {"allow": ["[invalid"]}}),
         json!({"redaction": {"serverIngest": "ignore"}}),
     ] {
-        let (s, _) = send(&app, json_req("PUT", "/$/memory/org", bad.clone())).await;
+        let (s, _) = send(&app, json_req("PUT", "/$/settings/org/memory", bad.clone())).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
     }
     // Without `redaction`, memory.json stays at format 1 for older releases.
@@ -94,9 +96,9 @@ async fn memory_settings_round_trip() {
             "serverIngest": "refuse"
         }
     });
-    let (s, v) = send(&app, json_req("PUT", "/$/memory/org", with_red)).await;
+    let (s, v) = send(&app, json_req("PUT", "/$/settings/org/memory", with_red)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["redaction"]["serverIngest"], "refuse", "{v}");
+    assert_eq!(v["effective"]["redaction"]["serverIngest"], "refuse", "{v}");
     let disk: Value =
         serde_json::from_slice(&std::fs::read(ds.store.root().unwrap().join(MEMORY_FILE)).unwrap())
             .unwrap();
@@ -105,9 +107,16 @@ async fn memory_settings_round_trip() {
     let with_review_updates = json!({
         "agents": {"agent-7": {"sparqlUpdates": "review"}}
     });
-    let (s, v) = send(&app, json_req("PUT", "/$/memory/org", with_review_updates)).await;
+    let (s, v) = send(
+        &app,
+        json_req("PUT", "/$/settings/org/memory", with_review_updates),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["agents"]["agent-7"]["sparqlUpdates"], "review", "{v}");
+    assert_eq!(
+        v["effective"]["agents"]["agent-7"]["sparqlUpdates"], "review",
+        "{v}"
+    );
     let disk: Value =
         serde_json::from_slice(&std::fs::read(ds.store.root().unwrap().join(MEMORY_FILE)).unwrap())
             .unwrap();
@@ -120,7 +129,7 @@ async fn memory_settings_round_trip() {
             &app,
             json_req(
                 "PUT",
-                "/$/memory/org",
+                "/$/settings/org/memory",
                 json!({
                     "redaction": { "entropy": entropy }
                 }),
@@ -128,7 +137,7 @@ async fn memory_settings_round_trip() {
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{v}");
-        assert_eq!(v["redaction"]["entropy"], entropy, "{v}");
+        assert_eq!(v["effective"]["redaction"]["entropy"], entropy, "{v}");
     }
 }
 

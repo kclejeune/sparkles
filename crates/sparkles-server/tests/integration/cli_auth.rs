@@ -66,7 +66,7 @@ fn start() -> Server {
     }
     let (child, port) = common::ServerProcess::start(
         common::serve()
-            .args(["--mem", "wiki", "--mem", "secret", "--idle-release-ms", "0"])
+            .args(["--mem", "wiki", "--mem", "secret"])
             .arg("--data")
             .arg(home.path().join("data"))
             .arg("--auth-config")

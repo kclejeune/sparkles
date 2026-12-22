@@ -65,7 +65,7 @@ allocator. It comes from the `mimalloc` cargo feature of `sparkles-server`, whic
 by default. The `sparkles` library leaves the choice of allocator to its embedder. The
 Python extension and the JVM library use mimalloc for their own allocations by default,
 and the Node.js addon uses the system allocator. Once
-no request has been active for `--idle-release-ms` (default 1000 ms), `sparkles serve`
+no request has been active for one second, `sparkles serve`
 hands free heap memory back to the OS. The interval counts from the end of the last
 request, so requests that keep arriving, even with short gaps, never meet a release. A build with
 `--no-default-features --features reasoning,shacl` uses the system allocator and
@@ -456,10 +456,6 @@ disk budgets* and *Advanced: concurrency and background work*. `sparkles serve -
 those three groups out and lists the common flags only. The grouping changes no flag name,
 so every flag parses as before.
 
-Help omits the tuning flags `--default-execution`, `--request-cpus`,
-`--no-warm-up`, `--no-code-prefault`, `--wal-prealloc-kb` and
-`--no-group-commit`. The last two are global flags.
-
 - [Listening and browser access](#listening-and-browser-access) · [Deadlines and execution](#deadlines-and-execution) · [Query memory and spill](#query-memory-and-spill) · [Response and request sizes](#response-and-request-sizes)
 - [Storage and background tasks](#storage-and-background-tasks) · [Formatting and graph algorithms](#formatting-and-graph-algorithms) · [Dataset configuration and spatial indexes](#dataset-configuration-and-spatial-indexes) · [Logging and metrics](#logging-and-metrics)
 - [Rate limits and proxies](#rate-limits-and-proxies) · [Outbound requests and remote caches](#outbound-requests-and-remote-caches) · [Process caches and warm-up](#process-caches-and-warm-up) · [Imports and external resources](#imports-and-external-resources)
@@ -514,8 +510,6 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 | `--timeout S` | `60` | Default query timeout in seconds. `timeout=` sets it per request. |
 | `--stream-idle-timeout S` | `60` | Stop a finite streamed response when ready application data or its final end remains unread for this many seconds. This is separate from the query timeout. |
 | `--stream-transfer-timeout S` | unset | Optional whole-transfer deadline in seconds, measured from publication of a streamed response. Progress does not reset it. |
-| `--default-execution MODE` | `auto` | Choose `auto` or `eager` for requests without `execution=`. See [cursor behaviour](#incremental-query-execution). |
-| `--request-cpus MODE` | `auto` | Use [hybrid CPU placement](#threads-on-hybrid-processors) in `auto` or allow every CPU with `all`. |
 | `--update-timeout S` | `0` | Default SPARQL update timeout in seconds; `0` means none. `timeout=` sets it per request. An update that times out changes nothing. |
 | `--max-timeout S` | `1800` | Largest `timeout=` a query or update may ask for; `0` means unlimited. Never below `--timeout` or `--update-timeout`. |
 
@@ -523,7 +517,7 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--query-memory-mb N` | `8192` (`small`: `1024`) | Budget for the estimated memory of a query's intermediate results; `0` means unlimited. |
+| `--query-memory-mb N` | host-scaled, capped at `8192` (`small`: `1024`) | Budget for the estimated memory of a query's intermediate results; `0` means unlimited. |
 | `--classify-memory-mb N` | `--query-memory-mb` | Maximum memory in MiB for each durable `classify` job (`1..=17592186044415`), admitted through the shared query memory pool. |
 | `--max-ontology-triples N` | `5000000` | Maximum number of triples in an ontology terminology read; larger reads return `507` with code `ontology-size`, and `0` allows only an empty terminology. |
 | `--total-query-memory-mb N` | Half the memory left after caches, up to 2048 MiB on `small` | Set the shared [query and update pool](#memory-and-caches) in MiB. Zero disables admission against the pool. |
@@ -551,15 +545,15 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--min-free-disk-mb N` | `1024` | Spooling and storage writes must leave this much free. Zero adds no reserve, but other writers’ reservations still apply. |
-| `--max-mem-dataset-mb N` | `4096` | Largest in-memory dataset; `0` means unlimited. A commit that would grow one past it fails with `507`. |
+| `--max-mem-dataset-mb N` | host-scaled (half of available RAM, `1..=4096`) | Largest in-memory dataset; `0` means unlimited. A commit that would grow one past it fails with `507`. |
 | `--max-dataset-mb N` | `0` | Set the persistent quota per dataset in MiB. Zero allows unlimited storage. See [quota overrides](API.md#storage-quotas). |
 | `--shutdown-grace S` | `20` | Allow active requests this many seconds to drain on SIGTERM or SIGINT. See [shutdown](API.md#shutdown). |
-| `--watch-config[=BOOL]` | on (Unix, with a reloadable file) | Watch reloadable files for changes. Disable with `--watch-config=false`, `--no-watch-config` or `SPARKLES_WATCH_CONFIG=0`. |
-| `--max-tasks N` | `4` | Background tasks that may run at once: compaction, clones, reasoning, full-text, spatial and vector index builds, and N-Quads backups. More tasks wait as `queued`. `0` means no limit. |
-| `--max-clones N` | `2` | Clones that may run at once, within `--max-tasks`. More clones wait as `queued`, and other tasks still start in free slots. `0` leaves only the limit of `--max-tasks`. |
-| `--no-auto-compact` | | Never compact automatically. `POST /$/compact/{ds}` and `sparkles compact` still work. See [Automatic compaction](#automatic-compaction) for the `--auto-compact-*` flags. |
+| `--watch-config[=BOOL]` | on (Unix, with a reloadable file) | Watch reloadable files for changes. Disable with `--watch-config=false` or `SPARKLES_WATCH_CONFIG=0`. |
+| `--max-tasks N` | CPU-scaled (`2..=8`) | Background tasks that may run at once: compaction, clones, reasoning, full-text, spatial and vector index builds, and N-Quads backups. More tasks wait as `queued`. `0` means no limit. |
+| `--max-clones N` | CPU-scaled (`1..=4`) | Clones that may run at once, within `--max-tasks`. More clones wait as `queued`, and other tasks still start in free slots. `0` leaves only the limit of `--max-tasks`. |
+| `--no-auto-compact` | | Never compact automatically. `POST /$/compact/{ds}` and `sparkles compact` still work. See [Automatic compaction](#automatic-compaction). |
 | `--backup-config FILE` | | TOML file with the backup repositories, policies, credential sources and the limits on repositories registered through the API. Also `$SPARKLES_BACKUP_CONFIG`. Re-read on SIGHUP, and read-only through the API. |
-| `--backup-max-tasks N` | `2` | Backup, restore, verify and GC tasks that may run at once. More wait as `queued`. |
+| `--backup-max-tasks N` | CPU-scaled (`1..=4`) | Backup, restore, verify and GC tasks that may run at once. More wait as `queued`. |
 
 Low free space returns `507`. Use `sparkles quota` or `/$/quota/{ds}` to
 override a dataset's limit. Growth beyond the quota returns `507`.
@@ -638,8 +632,8 @@ grandfather baseline can retain existing violations.
 | `--outbound-block-private` | | Refuse those addresses on the local `query` and `update`, which allow them by default. `serve` and `mcp` refuse them already, so their help leaves the flag out. |
 | `--outbound-allow HOST_OR_CIDR` | | Contact only these destinations. Repeatable. |
 | `--outbound-timeout S` | `60` | Total time of one outbound request, until the end of its response. |
-| `--outbound-max-mb N` | `256` | Largest outbound response, after decompression. |
-| `--outbound-request-max-mb N` | 4 × `--outbound-max-mb` (`1024`) | Bytes that all the SERVICE calls and LOADs of one query or update may receive together. Past it, the request gets `507`. |
+| `--outbound-max-mb N` | `32` | Largest outbound response, after decompression. |
+| `--outbound-request-max-mb N` | 4 × `--outbound-max-mb` (`128`) | Bytes that all the SERVICE calls and LOADs of one query or update may receive together. Past it, the request gets `507`. |
 | `--outbound-request-timeout S` | 4 × `--outbound-timeout` (`240`) | Time that all the SERVICE calls and LOADs of one query or update may take, summed. |
 | `--service-bulk-size N` | `10` | Inputs per request of `SERVICE <loop:bulk:…>` (see [Correlated and cached SERVICE](#correlated-bulk-and-cached-service)). |
 | `--service-bulk-max N` | `100` | The most inputs per request of any bulk SERVICE. `bulk+n` is capped to it. |
@@ -654,8 +648,6 @@ grandfather baseline can retain existing violations.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--cache-mb N` | `1024` (`small`: `256`) | The block cache, for the whole server. A global flag. Each profile scales it down on a small host, as [Memory and caches](#memory-and-caches) describes. |
-| `--no-warm-up` | | Skip the [startup query](#memory-and-caches) on a scratch dataset. |
-| `--no-code-prefault` | | Skip the [background mapping](#memory-and-caches) of executable code at startup. |
 | `--prewarm` | off | Record the decoded blocks and file pages each persistent dataset used, and read the recorded ones again in the background after the next start is ready. See [Memory and caches](#memory-and-caches). |
 | `--prewarm-interval S` | `300` | Seconds between two recordings of the prewarm lists while the server runs, with `--prewarm`, from 1 to 1e9. The shutdown records them too. |
 | `--result-cache-mb N` | `256` (`small`: `64`) | The query result cache, for the whole server. `0` turns it off. A global flag. |
@@ -680,8 +672,6 @@ grandfather baseline can retain existing violations.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--wal-prealloc-kb N` | `4096` | Set the maximum [write-ahead log preallocation](#log-space-and-commit-durability) per growth step in KiB across stores, or zero to append on each commit. |
-| `--no-group-commit` | | Give each persistent commit its own [synchronization](#log-space-and-commit-durability) across stores. |
 | `--no-patterns` | | This global flag skips predicate patterns unless dataset index settings enable them. Predicate listings read the permutations when the tables are absent. |
 | `--pattern-memory-mb N` | `1024` | Budget for predicate patterns during bulk loads and compaction. Above it the generation omits patterns, records the reason in `meta.json` and uses permutations. This flag is global. |
 | `--vocab-codec front\|fsst` | | Set the global vocabulary codec for index format 5. Rebuilds inherit the current codec unless configured. Switching requires full compaction. |
@@ -711,16 +701,10 @@ in-memory store recomputes it.
 
 #### Log space and commit durability
 
-To let a log grow in steps of at most 1 MiB, run the following command
-instead of the default 4 MiB setting.
-
-```sh
-sparkles serve --data ./data --wal-prealloc-kb 1024
-```
-
-The store writes and syncs zero padding ahead of the next records when space
-permits. The log can grow beyond the size of a single step.
-With `--wal-prealloc-kb 0`, each commit appends to the log. Closing the store trims padding.
+The write-ahead log grows in preallocated steps of up to 4 MiB when space permits.
+The store writes and syncs zero padding ahead of the next records, and closing the
+store trims unused padding. Group commit is enabled by default and can be disabled
+with `SPARKLES_GROUP_COMMIT=off`.
 
 - The update vocabulary grows by up to 1 MiB at a time and commit annotations
   by up to 256 KiB. Readers and quotas count through the last valid record.
@@ -734,7 +718,7 @@ With `--wal-prealloc-kb 0`, each commit appends to the log. Closing the store tr
   Text index recovery or rebuild and spatial index builds or failures can
   force individual commits.
 
-Disable grouping with `--no-group-commit` or set `SPARKLES_GROUP_COMMIT` to
+Disable grouping by setting `SPARKLES_GROUP_COMMIT` to
 `off`, `false`, `no` or `0`. Unrecognized values log a warning and are ignored.
 Node.js accepts `groupCommit: false` and Python accepts `group_commit=False`.
 The JVM binding has no corresponding option. See [durability and group commit](ARCHITECTURE.md#durability-and-group-commit)
@@ -784,28 +768,27 @@ performance and efficiency cores, a serving thread that waits for the pool often
 only an efficiency core free when the pool's work ends, and finishes the request there.
 On Linux, the kernel lists the two kinds of core of an Intel hybrid processor in
 `/sys/devices/cpu_core/cpus` and `/sys/devices/cpu_atom/cpus`. When both lists exist
-and the server may run on cores of both kinds, `--request-cpus auto` runs request work
-on the performance cores, and the query pool leaves one CPU free for every four
-efficiency cores, or part of four. The pool's threads run on every CPU. On a 14-core
+and the server may run on cores of both kinds, `sparkles serve` automatically runs
+request work on the performance cores, and the query pool leaves one CPU free for every
+four efficiency cores, or part of four. The pool's threads run on every CPU. On a 14-core
 Intel Core i5-13500 (six performance cores of two logical CPUs each and eight
 efficiency cores), the pool has 18 threads, and the third instance of BSBM BI `q3` at 10M
-takes 23 to 24 ms in every server process against 37 to 44 ms with `--request-cpus all`.
+takes 23 to 24 ms in every server process against 37 to 44 ms without hybrid placement.
 
 The performance cores hold only so many requests at once. Request work runs there while
 at most one request per physical performance core is in flight, counting the request
 itself and every response still being sent, and runs on every CPU when more are. A
 thread moves when it starts a request's work, and only when the load asks for the other
 placement. On that hybrid processor, four readers and a writer get 1,019 reads a
-second against 977 with `--request-cpus all`, and sixteen readers get as many reads and
+second against 977 without hybrid placement, and sixteen readers get as many reads and
 writes as with every CPU. The [hybrid placement
 run](benchmarks/writes/runs/2026-11-02-hybrid-mixed-atlas/README.md) records the
 measurements. The server logs the split and the request limit at startup.
 
-`--request-cpus all` keeps every thread free to run anywhere, with a pool thread per
-logical CPU. Both modes behave as `all` on processors with one kind of core, on hybrid
-processors whose kernel does not provide those two lists, on systems other than Linux,
-and when the server's CPU affinity holds cores of only one kind. `RAYON_NUM_THREADS` sets the
-pool's size in either mode.
+On processors with one kind of core, on hybrid processors whose kernel does not provide
+those two lists, on systems other than Linux, and when the server's CPU affinity holds
+cores of only one kind, every thread runs free across all available CPUs with a pool
+thread per logical CPU. `RAYON_NUM_THREADS` sets the pool's size in either case.
 
 ### Memory and caches
 
@@ -910,8 +893,7 @@ into memory, so that the first requests do not fault it in page by page. The cod
 mapped, which adds about 100 MB of shared file pages to the resident set. An idle server
 with one empty dataset measured 122 MB resident with the mapping and 50 MB without it. The
 kernel can drop those pages under memory pressure and fault them in again later.
-`--no-warm-up` and `--no-code-prefault` turn the steps off, and neither runs outside
-`serve`, so the embedded library is unaffected.
+Neither step runs outside `serve`, so the embedded library is unaffected.
 
 The query memory pool bounds what all running queries may hold together, so that sixteen
 queries that each stay within `--query-memory-mb` cannot add up to more than the host has.
@@ -1409,18 +1391,11 @@ rebuild has already started publishing the new index files, that step finishes b
 the cancellation returns. The native rebuild stops synchronously when cancelled. See
 [Full-text search](API.md#full-text-search).
 
-The legacy `text-index` and `geo-index` commands, like `vector` and `text-dict`, are left
-out of `sparkles --help` in favour of `sparkles index`, and still accept their flags in
-the same places. A call without a mode flag corresponds to `build`, and `--status`, `--rebuild`
-and `--disable` correspond to the named operations. When combined on `text-index`,
-`--disable` takes precedence over `--status`, which takes precedence over `--rebuild`.
-The `geo-index` command rejects combined mode flags.
-
 `sparkles index geo build` reports the existing spatial index after opening the database
 when it is already enabled and no configuration flags are given. Give it the same
 `--geo-crs` file as the server, or literals in those CRSs are left out of the index and
-the server rebuilds it when it opens the database. The `index geo` and `geo-index` operations
-exit 2 in builds without `geo`. The `index text` and `text-index` operations likewise exit 2
+the server rebuilds it when it opens the database. The `index geo` operations
+exit 2 in builds without `geo`. The `index text` operations likewise exit 2
 in builds without `text`.
 
 The `ja-dict`, `zh-dict` and `ko-dict` analyzers read dictionaries that
@@ -1437,8 +1412,7 @@ Kuromoji user dictionary. For Nori, the command takes `ko-dict` and a UTF-8
 word list. Base installs write `NAME.sdict`, the supplied license and
 `NAME.json` to `--dir`, to `--data DATA` as `DATA/text-dicts`, or to
 `$SPARKLES_TEXT_DICTS`. `serve` reads them from `--text-dicts`, `DATA/text-dicts` by
-default, and `index text` from `--text-dicts` or `$SPARKLES_TEXT_DICTS`. The
-`text-dict` spelling still accepts the same operations and flags. Other commands
+default, and `index text` from `--text-dicts` or `$SPARKLES_TEXT_DICTS`. Other commands
 that open a dataset whose index uses a dictionary read `$SPARKLES_TEXT_DICTS`. The
 server keeps each compiled dictionary it uses in memory. A store whose installed
 dictionary has changed rebuilds its text index with the new one when it opens.
@@ -1490,8 +1464,7 @@ operation rebuilds a named index from RDF, and `drop` removes the named configur
 and its index files. The `list` operation prints a table, and `status` prints JSON.
 With the `auth` build feature, `create`, `rebuild`, `drop`, `list`, `status` and `reembed`
 accept `--server URL --dataset NAME` in place of `--loc`. The `embed` operation runs
-only on a local database. The `vector` spelling still accepts the same operations and
-flags. See [Vector indexes](API.md#vector-indexes).
+only on a local database. See [Vector indexes](API.md#vector-indexes).
 
 The web UI manages the same indexes. The dataset page has a card for each index, and an
 admin of the dataset can create, edit, rebuild and drop indexes there. Anyone who can
@@ -1529,12 +1502,6 @@ sparkles describe-settings --loc db --set mode=scbd
 Use `sparkles auth login` for remote queries, updates and loads.
 `sparkles ping 127.0.0.1:3030` checks `/$/ready` and exits with status 0
 on HTTP `200`. For a single dataset, use [the named readiness check](#endpoints-and-operations).
-
-For a database built without `vocab.num`, `sparkles vocab-index` adds
-the numeric column used by range filters, sorts and aggregates. It stores
-eight bytes per value for vocabulary literals such as `"48.85"^^xsd:float`
-and `xsd:int`. Without the column the engine decodes the keys and returns
-the same answers.
 
 ### Shell completions and man pages
 
@@ -1993,8 +1960,8 @@ curl -N 'localhost:3030/books/live?query=SELECT%20%3Fb%20WHERE%20%7B%20%3Fb%20a%
 The server counts live queries across all its datasets. `serve --max-live-queries`
 limits the total to 1,000 by default, and `--max-live-queries-per-principal` limits
 each principal to 20 by default. `--view-pass-timeout` suspends a view whose pass
-runs longer, 30 seconds by default, and `--views-memory` bounds the state of a dataset's
-views together. [API.md](API.md#incremental-views) describes the definitions, the
+runs longer, 30 seconds by default, and `--views-memory-mb` bounds the state of a dataset's
+views together (defaulting to a quarter of available memory when omitted). [API.md](API.md#incremental-views) describes the definitions, the
 states, `SERVICE view:read` and the events of a live query.
 
 ### DESCRIBE modes
@@ -2515,24 +2482,14 @@ runs on a quarter of the cores at a lower priority, and at most one automatic co
 runs on the server at a time. [API.md](API.md#automatic-compaction) describes when a due
 compaction waits and the status at `/$/compaction/{ds}`.
 
-`sparkles serve --help` lists only `--no-auto-compact` and `--auto-compact-max-running`
-of the flags below. The others are advanced settings that still parse.
+`sparkles serve` exposes `--no-auto-compact` and `--auto-compact-max-running`
+for server-wide compaction control. Per-dataset thresholds are configured through
+`sparkles compaction` or `PUT /$/compaction/{ds}`.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--no-auto-compact` | | Automatic compaction is off for every dataset. |
-| `--auto-compact-min-quads N` | `10000` | The floor applies to the relative and idle triggers. |
-| `--auto-compact-ratio R` | `0.05` | The floor plus this share of the base sets the ceiling of the adaptive trigger. |
-| `--auto-compact-max-quads N` | `1000000` | A dataset is compacted at this delta size, whatever its base. `0` means no limit. |
-| `--auto-compact-max-delta-mb N` | `512` | A dataset is compacted when its delta takes about this much memory. `0` means no limit. |
-| `--auto-compact-max-wal-mb N` | `1024` | A dataset is compacted when its write-ahead log passes this size. `0` means no limit. |
-| `--auto-compact-idle S` | `300` | A delta of at least the floor is compacted after this many seconds without a commit. `0` turns the trigger off. |
-| `--auto-compact-max-age S` | `86400` | A dataset is compacted when its oldest change not yet compacted is this old. `0` turns the trigger off. |
-| `--auto-compact-min-interval S` | `60` | The next automatic compaction starts at least this many seconds after the last one ends. |
-| `--auto-compact-threads N` | a quarter of the cores | An automatic compaction builds with this many threads, which run at nice 10 on Linux. |
-| `--auto-compact-io-mb N` | `0` | An automatic compaction writes its new index at no more than this average rate in MiB per second. `0` means no limit. |
 | `--auto-compact-max-running N` | `1` | At most this many automatic compactions run on the server at once. |
-| `--auto-compact-partial MODE` | `auto` | The mode `auto`, `off` or `always` decides whether a compaction, automatic or not, may rewrite only the index blocks its delta touches. |
 
 Embedded Rust applications opt in with
 `let worker = dataset.auto_compact(Default::default())?;` or
@@ -3155,7 +3112,7 @@ default, described below. The policy works as follows:
 * Every redirect hop is checked the same way, for at most 5 hops.
 * Each request has a 10 s connect timeout and a total timeout (`--outbound-timeout`,
   default 60 s) that never runs past the query's own timeout. Its response has a ceiling
-  (`--outbound-max-mb`, default 256), counted as the body streams in and, for a
+  (`--outbound-max-mb`, default 32), counted as the body streams in and, for a
   compressed `LOAD`, after decompression.
 * One budget covers all the SERVICE calls and LOADs of a query or update, so that many
   requests cannot add up to more than a few large ones. It limits the bytes they receive
@@ -5110,7 +5067,7 @@ sparkles auth grant --template agent --agent agent-7 --dataset org \
 
 Paste the output into the auth configuration and give the agent's token or user
 `roles = ["agent-7"]`. The proposal branches are named `proposals.agent-7.*`, because
-branch names cannot hold a slash. `PUT /$/memory/{ds}` then names the agent graphs, so
+branch names cannot hold a slash. `PUT /$/settings/{ds}/memory` then names the agent graphs, so
 that `recall` marks the facts found only there as unreviewed
 ([API.md](API.md#memory-settings)).
 
@@ -6750,26 +6707,24 @@ metadata.
 
 #### HTTP result delivery
 
-Ordinary HTTP queries default to automatic execution. A cursor starts sending
-the response when the body is complete or passes 1 MiB. An earlier failure
-can still set the HTTP status. Initial bindings can require eager execution. A streamed
-grouping can concatenate a `GROUP_CONCAT` in another order than an eager one when its
-input comes from a join, since SPARQL leaves that order open. Concatenating over an
-ordered subquery fixes the order in both. `execution=streaming` starts the response at
-the first batch, and `execution=eager` streams none:
+Ordinary HTTP queries default to automatic execution (`execution=auto`). Both `auto`
+and `streaming` execute through the cursor executor, including queries with initial
+bindings. With `auto`, the response buffers small answers up to 1 MiB before
+committing HTTP headers so pre-commit errors return an error status, and switches to
+streaming once the body passes 1 MiB. With `execution=streaming`, headers commit at
+the first batch:
 
 ```sh
 curl --fail --get http://localhost:3030/ds/sparql \
   --data-urlencode 'query=SELECT ?s ?o { ?s <urn:p> ?o }' \
-  --data-urlencode 'execution=eager' --data-urlencode 'format=json'
+  --data-urlencode 'execution=streaming' --data-urlencode 'format=json'
 ```
 
-`sparkles serve --default-execution eager` makes eager execution the default for every
-request that does not name a mode. The UI's result table and its downloads use the
-server's default. When the server streams an answer and the row limit stops it, the
-table shows the rows it received with an unknown total, since there may be more. A
-comparison on the time slider asks for eager execution, because it compares whole results
-or their exact counts.
+A streamed grouping can concatenate a `GROUP_CONCAT` in another order than an ordered
+subquery, since SPARQL leaves that order open. Concatenating over an ordered subquery
+fixes the order. The UI's result table and its downloads use automatic execution. When
+the row limit stops a streamed answer, the table shows the rows it received with an
+unknown total, since there may be more.
 
 When a client reads a streamed answer slowly, the query pauses once the bounded output
 buffers are full. A disconnect stops the query even while it waits. The query's
@@ -8805,10 +8760,9 @@ value, the kubelet updates the volume within its sync period, which is usually u
 minutes. The chart mounts each ConfigMap and Secret as a directory, because Kubernetes
 never updates a file mounted with `subPath`.
 
-The watch works outside Kubernetes too. `--watch-config=false`, `--no-watch-config` or
-`SPARKLES_WATCH_CONFIG=0` turns it off. `--no-watch-config` overrides the variable, and
-only `--watch-config` on the same command line conflicts with it. The chart passes
-`--no-watch-config` whenever `server.watchConfig=false`, including when the only
+The watch works outside Kubernetes too. `--watch-config=false` or
+`SPARKLES_WATCH_CONFIG=0` turns it off. The chart passes
+`--watch-config=false` whenever `server.watchConfig=false`, including when the only
 reloadable file comes through `server.extraArgs`. `restartOnConfigChange=true` adds a checksum
 of the rendered ConfigMap and inline Secrets to the pod's annotations instead, so that a
 changed value restarts the pod. It does not cover existing Secrets and ConfigMaps.
@@ -9046,21 +9000,17 @@ services.sparkles.secretsKeyFile = config.sops.secrets."sparkles-secrets-key".pa
 ```
 
 `maxTasks` and `maxClones` pass `--max-tasks` and `--max-clones`. The options under
-`compaction.auto` set the server-wide [automatic compaction](#automatic-compaction)
-policy. `compaction.auto.enable = false` passes `--no-auto-compact`. Each of the others
-passes its `--auto-compact-*` flag when set, and leaves the server's default when `null`.
-The options are `minQuads`, `ratio`, `maxQuads`, `maxDeltaMb`, `maxWalMb`, `idleSeconds`,
-`maxAgeSeconds`, `minIntervalSeconds`, `threads`, `ioMb` and `maxRunning`. A dataset's
-own settings, made with `PUT /$/compaction/{ds}`, still override them:
+`compaction.auto` control server-wide [automatic compaction](#automatic-compaction):
+`compaction.auto.enable = false` passes `--no-auto-compact`, and
+`compaction.auto.maxRunning` passes `--auto-compact-max-running`. Per-dataset
+thresholds are configured through `PUT /$/compaction/{ds}`:
 
 ```nix
 services.sparkles = {
   maxClones = 1;
   compaction.auto = {
-    minQuads = 50000;
-    maxWalMb = 4096;
-    idleSeconds = 600;
-    threads = 2;
+    enable = true;
+    maxRunning = 1;
   };
 };
 ```
@@ -9285,9 +9235,8 @@ The option does not create datasets. An entry whose name matches no dataset wait
 applies as soon as a dataset with that name is created, without a restart.
 
 A declared value is a default and not a fixed value. A dataset admin can change any
-field that is not locked through `PATCH /$/settings/{dataset}/{kind}` or the older
-routes such as `PUT /$/assistant/{dataset}` and the `PUT /$/ingest/{dataset}/settings`
-of the UI's Ingest card. The server keeps the change in the dataset's directory, or in the process for an
+field that is not locked through `PATCH /$/settings/{dataset}/{kind}` or
+`PUT /$/settings/{dataset}/{kind}`. The server keeps the change in the dataset's directory, or in the process for an
 in-memory dataset, and it overrides the declared value across reloads, restarts and
 new deployments. Clearing it with `DELETE /$/settings/{dataset}/{kind}?field=PATH`
 brings the declared value back. A change to a locked field is refused with `409` and

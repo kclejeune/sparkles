@@ -53,8 +53,6 @@ const STORE_FLAGS: &[&str] = &[
     "vocab_codec",
     "no_validate",
     "commit_digests",
-    "wal_prealloc_kb",
-    "no_group_commit",
     "geo_crs",
 ];
 
@@ -94,7 +92,6 @@ const NO_STORE_COMMANDS: &[&[&str]] = &[
     &["rupdate"],
     &["secrets"],
     &["source"],
-    &["text-dict"],
     &["uparse"],
     &["version"],
 ];
@@ -290,9 +287,9 @@ pub(crate) struct StoreArgs {
     #[arg(long, global = true)]
     pub(crate) history_cache_mb: Option<u64>,
     /// Memory for packed vectors and HNSW graphs (`spk:vectorSearch`, vector indexes),
-    /// per index generation, in MiB
-    #[arg(long, global = true, default_value_t = 4096)]
-    pub(crate) vector_memory_mb: u64,
+    /// per index generation, in MiB (default: a quarter of available memory, up to 4096)
+    #[arg(long, global = true)]
+    pub(crate) vector_memory_mb: Option<u64>,
     /// Threads that graph algorithms (`SERVICE algo:…`) may use together, shared by all
     /// calls (0: half the cores)
     #[arg(long, global = true, default_value_t = 0)]
@@ -301,9 +298,9 @@ pub(crate) struct StoreArgs {
     #[arg(long, global = true, default_value_t = 4)]
     pub(crate) algo_max_threads_per_call: usize,
     /// Memory for built projections of graph algorithms, shared by all datasets, in MiB (0
-    /// disables the cache)
-    #[arg(long, global = true, default_value_t = 256)]
-    pub(crate) algo_cache_mb: u64,
+    /// disables the cache; default: 1/16 of available memory, up to 256)
+    #[arg(long, global = true)]
+    pub(crate) algo_cache_mb: Option<u64>,
     /// Most nodes `algo:betweenness` runs on without `algo:samples`
     #[arg(long, global = true, default_value_t = 100_000)]
     pub(crate) algo_exact_betweenness_max: usize,
@@ -337,9 +334,10 @@ pub(crate) struct StoreArgs {
     #[arg(long, global = true)]
     pub(crate) no_patterns: bool,
     /// Memory in MiB for the distinct predicate patterns while a generation is built; a
-    /// generation that needs more is built without them
-    #[arg(long, global = true, default_value_t = 1024)]
-    pub(crate) pattern_memory_mb: usize,
+    /// generation that needs more is built without them (default: 1/8 of available memory,
+    /// up to 1024)
+    #[arg(long, global = true)]
+    pub(crate) pattern_memory_mb: Option<usize>,
     /// Default vocabulary codec for new generations: `front` or `fsst`. Dataset settings
     /// can override it. Standalone rebuilds without a codec setting keep the current codec
     #[arg(long, global = true)]
@@ -351,17 +349,6 @@ pub(crate) struct StoreArgs {
     /// (a database keeps the setting once it is on)
     #[arg(long, global = true)]
     pub(crate) commit_digests: bool,
-    /// The most a write-ahead log grows ahead of its commits at once, in KiB, as zero
-    /// bytes written and synced in advance (0: no preallocation; each commit appends).
-    /// A commit that overwrites preallocated bytes syncs its data without a file-system
-    /// journal commit, which on ext4 and XFS takes a fraction of the time
-    #[arg(long, global = true, hide = true, default_value_t = sparkles::store::DEFAULT_WAL_PREALLOC_BYTES >> 10)]
-    pub(crate) wal_prealloc_kb: u64,
-    /// Commit each write with its own synchronization instead of letting concurrent
-    /// commits share one (group commit, on by default). SPARKLES_GROUP_COMMIT=off does the
-    /// same
-    #[arg(long, global = true, hide = true)]
-    pub(crate) no_group_commit: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -425,22 +412,6 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: commands::index::IndexCmd,
     },
-    /// Build, rebuild or inspect a database's full-text index (`sparkles index text`)
-    #[command(hide = true)]
-    TextIndex(commands::index::TextIndexArgs),
-    /// The dictionaries of the ja-dict, zh-dict and ko-dict full-text analyzers: fetch
-    /// a pinned source with a verified hash, install a local one, or list them
-    #[cfg(feature = "text-cjk-dict")]
-    #[command(hide = true)]
-    TextDict(commands::text_dict::TextDictArgs),
-    /// Vector indexes for spk:vectorSearch: create, drop, rebuild, list, status (locally
-    /// with --loc, or with --server; `sparkles index vector`)
-    #[command(hide = true)]
-    Vector(commands::vector::VectorArgs),
-    /// Build, rebuild or inspect a database's spatial index (GeoSPARQL; `sparkles index
-    /// geo`)
-    #[command(hide = true)]
-    GeoIndex(commands::geo_index::IndexArgs),
     /// Bulk load RDF files, and CSV and TSV tables, into a database (creates it if
     /// needed)
     Load(commands::load::LoadArgs),
@@ -519,12 +490,6 @@ pub(crate) enum Cmd {
     Graphql(graphql::GraphqlArgs),
     /// Merge updates into a freshly built index generation
     Compact(commands::compact::CompactArgs),
-    /// Add the numeric column (vocab.num) to a database whose current index was built
-    /// without it. With the column, a FILTER or ORDER BY on numeric literals that are
-    /// not in canonical form reads their values without decoding their keys. A load or
-    /// compaction writes it, together with the sparse vocabulary index (vocab.idx) that
-    /// every generation has.
-    VocabIndex(commands::vocab_index::VocabIndexArgs),
     /// Manage backups. Without a subcommand, write a compressed
     /// N-Quads dump of --loc to --out (zstd unless --compress says otherwise)
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]

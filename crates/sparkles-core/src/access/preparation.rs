@@ -3123,6 +3123,17 @@ impl PreparedView {
         self.inner.snapshot.clone()
     }
 
+    /// Cloned `Arc` handle to the snapshot-bound read policy.
+    #[doc(hidden)]
+    pub fn access_arc(&self) -> Arc<GraphAccess> {
+        self.inner.access.clone()
+    }
+
+    /// Number of quads visible under both this view's triple mask and graph read policy.
+    pub fn visible_quads(&self) -> Result<u64> {
+        self.inner.access.visible_quads(&self.inner.snapshot)
+    }
+
     /// Whether the graph named by `term` (the default graph when `None`) is readable.
     pub fn readable(&self, term: Option<&oxrdf::Term>) -> bool {
         self.inner.access.readable(term)

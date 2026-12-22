@@ -486,7 +486,7 @@ mod enabled {
                 exclude_graphs: inputs.exclude_graphs,
                 pool: sparkles_runtime::validation_common::validation_pool(),
                 timeout: Some(p.timeout),
-                cancel: Some(cancel),
+                cancellation: Some(sparkles::task::Cancellation::from_flags([cancel])),
                 max_results,
                 max_pairs: Some(max_pairs),
                 only_nonconformant: p.only_nonconformant,
@@ -624,7 +624,7 @@ mod enabled {
         let opts = ValidateOptions {
             pool: sparkles_runtime::validation_common::validation_pool(),
             timeout: Some(r.p.timeout),
-            cancel: Some(r.cancel),
+            cancellation: Some(sparkles::task::Cancellation::from_flags([r.cancel])),
             max_results: r.max_results,
             max_pairs: Some(r.max_pairs),
             only_nonconformant: r.p.only_nonconformant,

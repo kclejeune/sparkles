@@ -24,15 +24,6 @@ fn expect(args: &[&str], code: i32) -> Output {
     common::expect_exit(&mut cli(args), code, args)
 }
 
-#[track_caller]
-fn same_output(legacy: &[&str], preferred: &[&str], code: i32) -> Output {
-    let old = expect(legacy, code);
-    let new = expect(preferred, code);
-    assert_eq!(new.stdout, old.stdout, "{preferred:?}");
-    assert_eq!(new.stderr, old.stderr, "{preferred:?}");
-    new
-}
-
 fn load(root: &Path, fixture: &str) -> String {
     let data = root.join("data.nt");
     fs::write(&data, fixture).unwrap();
@@ -46,23 +37,6 @@ fn load(root: &Path, fixture: &str) -> String {
 
 fn json(out: Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
-}
-
-#[track_caller]
-fn same_status(legacy: &[&str], preferred: &[&str]) -> Value {
-    let (old, new) = (expect(legacy, 0), expect(preferred, 0));
-    assert_eq!(new.stderr, old.stderr, "{preferred:?}");
-    let mut old = json(old);
-    let mut new = json(new);
-    // A store open can attach a different build timestamp and duration to the status.
-    for status in [&mut old, &mut new] {
-        if let Some(build) = status.get_mut("lastBuild").and_then(Value::as_object_mut) {
-            assert!(build.remove("at").is_some());
-            assert!(build.remove("ms").is_some());
-        }
-    }
-    assert_eq!(new, old, "{preferred:?}");
-    new
 }
 
 #[track_caller]
@@ -133,16 +107,21 @@ fn index_paths_are_discoverable() {
         paths.push(("dict", &["fetch", "install", "list"]));
     } else {
         expect(&["index", "dict", "--help"], 2);
-        expect(&["text-dict", "--help"], 2);
         assert!(!dir.path().join("sparkles-index-dict.1").exists());
         assert!(!completion.contains("sparkles__subcmd__index__subcmd__dict"));
+    }
+    for legacy in [
+        "text-index",
+        "text-dict",
+        "geo-index",
+        "vector",
+        "vocab-index",
+    ] {
+        expect(&[legacy, "--help"], 2);
     }
     for (family, operations) in paths {
         expect(&["help", "index", family], 0);
         let local_index = matches!(family, "text" | "geo");
-        if local_index {
-            status_help(expect(&[&format!("{family}-index"), "--help"], 0));
-        }
         for operation in operations {
             let help = expect(&["index", family, operation, "--help"], 0);
             if local_index && *operation == "status" {
@@ -171,7 +150,6 @@ fn read_only_index_commands_leave_missing_db_uncreated() {
     if cfg!(feature = "text") {
         routes.push(vec!["index", "text", "status", "--loc", loc]);
         routes.push(vec!["index", "text", "disable", "--loc", loc]);
-        routes.push(vec!["text-index", "--loc", loc, "--status"]);
     }
     if cfg!(feature = "geo") {
         routes.push(vec!["index", "geo", "status", "--loc", loc]);
@@ -196,9 +174,7 @@ fn invalid_text_language_leaves_missing_db_uncreated() {
     let loc = db.to_str().unwrap();
     let option = ["--loc", loc, "--language", "en=bogus"];
     for route in [
-        &["text-index"][..],
-        &["text-index", "--rebuild"],
-        &["index", "text", "build"],
+        &["index", "text", "build"][..],
         &["index", "text", "rebuild"],
     ] {
         let args = [route, &option].concat();
@@ -209,19 +185,13 @@ fn invalid_text_language_leaves_missing_db_uncreated() {
 
 #[cfg(feature = "text")]
 #[test]
-fn text_spellings_share_the_index_and_legacy_mode_precedence() {
+fn text_index_commands_manage_settings_and_files() {
     let dir = tempfile::tempdir().unwrap();
     let db = load(dir.path(), "<urn:a> <urn:label> \"testing\"@en .\n");
     let settings = Path::new(&db).join("text.json");
     let files = Path::new(&db).join("text");
 
-    let status = || {
-        json(same_output(
-            &["text-index", "--loc", &db, "--status"],
-            &["index", "text", "status", "--loc", &db],
-            0,
-        ))
-    };
+    let status = || json(expect(&["index", "text", "status", "--loc", &db], 0));
     assert_eq!(status()["enabled"], false);
     assert!(!settings.exists());
 
@@ -265,19 +235,7 @@ fn text_spellings_share_the_index_and_legacy_mode_precedence() {
     assert_eq!(fs::read(&pending).unwrap(), pending_bytes);
     assert!(!settings.exists());
 
-    let before = json(same_output(
-        &[
-            "text-index",
-            "--loc",
-            &db,
-            "--status",
-            "--rebuild",
-            "--language",
-            "en=bogus",
-        ],
-        &["index", "text", "status", "--loc", &db],
-        0,
-    ));
+    let before = status();
     assert_eq!(before["docs"], 1);
     assert!(!pending.exists());
     assert_eq!(fs::read(&settings).unwrap(), saved);
@@ -292,27 +250,7 @@ fn text_spellings_share_the_index_and_legacy_mode_precedence() {
     assert_eq!(rebuilt["docs"], 1);
     assert!(rebuilt["epoch"].as_u64().unwrap() > before["epoch"].as_u64().unwrap());
 
-    let old = expect(
-        &[
-            "text-index",
-            "--loc",
-            &db,
-            "--rebuild",
-            "--status",
-            "--disable",
-            "--language",
-            "en=bogus",
-        ],
-        0,
-    );
-    assert!(!settings.exists());
-    assert!(!files.exists());
-    receipt(
-        &["text-index", "--loc", &db],
-        "text index: 1 docs (all predicates)",
-    );
-    let new = expect(&["index", "text", "disable", "--loc", &db], 0);
-    assert_eq!((new.stdout, new.stderr), (old.stdout, old.stderr));
+    expect(&["index", "text", "disable", "--loc", &db], 0);
     assert!(!settings.exists());
     assert!(!files.exists());
     assert_eq!(status()["enabled"], false);
@@ -325,12 +263,7 @@ fn invalid_geo_distance_leaves_missing_db_uncreated() {
     let db = dir.path().join("unopened");
     let loc = db.to_str().unwrap();
     let option = ["--loc", loc, "--distance", "bogus"];
-    for route in [
-        &["geo-index"][..],
-        &["geo-index", "--rebuild"],
-        &["index", "geo", "build"],
-        &["index", "geo", "rebuild"],
-    ] {
+    for route in [&["index", "geo", "build"][..], &["index", "geo", "rebuild"]] {
         let args = [route, &option].concat();
         rejects_config(&args, "--distance bogus: geodesic or haversine");
         assert!(!db.exists(), "{args:?} created the database");
@@ -339,19 +272,14 @@ fn invalid_geo_distance_leaves_missing_db_uncreated() {
 
 #[cfg(feature = "geo")]
 #[test]
-fn geo_spellings_share_settings_and_files() {
+fn geo_index_commands_manage_settings_and_files() {
     let dir = tempfile::tempdir().unwrap();
     let db = load(
         dir.path(),
         "<urn:a> <http://www.opengis.net/ont/geosparql#asWKT> \"POINT(2 2)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n",
     );
     let settings = Path::new(&db).join("geo.json");
-    let status = || {
-        same_status(
-            &["geo-index", "--loc", &db, "--status", "--distance", "bogus"],
-            &["index", "geo", "status", "--loc", &db],
-        )
-    };
+    let status = || json(expect(&["index", "geo", "status", "--loc", &db], 0));
     assert_eq!(status()["enabled"], false);
     assert!(!settings.exists());
     receipt(
@@ -412,32 +340,15 @@ fn geo_spellings_share_settings_and_files() {
     assert_eq!(recovered["config"]["distance"], "haversine");
     assert_eq!(recovered["files"]["opened"], false);
     assert!(packed.is_file());
-    let conflict = expect(&["geo-index", "--loc", &db, "--status", "--disable"], 2);
-    assert!(String::from_utf8_lossy(&conflict.stderr).contains("cannot be used with"));
     assert_eq!(fs::read(&settings).unwrap(), saved);
-    let new = expect(&["index", "geo", "disable", "--loc", &db], 0);
-    assert!(!settings.exists());
-    assert!(!files.exists());
-    receipt(&["geo-index", "--loc", &db], "spatial index: 1 rows");
-    let old = expect(
-        &[
-            "geo-index",
-            "--loc",
-            &db,
-            "--disable",
-            "--distance",
-            "bogus",
-        ],
-        0,
-    );
-    assert_eq!((new.stdout, new.stderr), (old.stdout, old.stderr));
+    expect(&["index", "geo", "disable", "--loc", &db], 0);
     assert!(!settings.exists());
     assert!(!files.exists());
     assert_eq!(status()["enabled"], false);
 }
 
 #[test]
-fn vector_spellings_share_the_named_index_and_target_precedence() {
+fn vector_index_commands_manage_named_index_and_target_precedence() {
     let dir = tempfile::tempdir().unwrap();
     let db = load(
         dir.path(),
@@ -461,8 +372,7 @@ fn vector_spellings_share_the_named_index_and_target_precedence() {
         "vector index emb created: 1 rows",
     );
     assert!(settings.is_file());
-    let s = same_status(
-        &["vector", "status", "--loc", &db, "--name", "emb"],
+    let s = json(expect(
         &[
             "--cache-mb",
             "64",
@@ -478,56 +388,52 @@ fn vector_spellings_share_the_named_index_and_target_precedence() {
             "--service-cache-mb",
             "0",
         ],
-    );
+        0,
+    ));
     assert_eq!(s["rows"], 1);
-    let old = expect(&["vector", "list", "--loc", &db], 0);
-    let new = cli(&["index", "vector", "list", "--loc", &db])
+    let out = cli(&["index", "vector", "list", "--loc", &db])
         .env("SPARKLES_SERVER", "http://127.0.0.1:1")
         .output()
         .unwrap();
-    assert_eq!(new.status.code(), Some(0));
-    // Each local open snapshots its own asynchronous vector startup.
-    for out in [old, new] {
-        assert!(out.stderr.is_empty());
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        let mut lines = stdout.lines();
-        assert_eq!(
-            lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let mut lines = stdout.lines();
+    assert_eq!(
+        lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+        [
+            "NAME",
+            "STATE",
+            "DIM",
+            "METRIC",
+            "ROWS",
+            "HNSW",
+            "EMBEDDING",
+            "PREDICATE"
+        ],
+    );
+    let row: Vec<_> = lines.next().unwrap().split_whitespace().collect();
+    assert!(
+        matches!(
+            row.as_slice(),
             [
-                "NAME",
-                "STATE",
-                "DIM",
-                "METRIC",
-                "ROWS",
-                "HNSW",
-                "EMBEDDING",
-                "PREDICATE"
-            ],
-        );
-        let row: Vec<_> = lines.next().unwrap().split_whitespace().collect();
-        assert!(
-            matches!(
-                row.as_slice(),
-                [
-                    "emb",
-                    "building",
-                    "2",
-                    "cosine",
-                    "0" | "1",
-                    "M=16",
-                    "ef=128",
-                    "-",
-                    "urn:emb"
-                ] | [
-                    "emb", "ready", "2", "cosine", "1", "M=16", "ef=128", "-", "urn:emb"
-                ]
-            ),
-            "{stdout}"
-        );
-        assert!(lines.next().is_none(), "{stdout}");
-    }
-    same_output(
-        &["vector", "status", "--loc", &db, "--name", "unknown"],
+                "emb",
+                "building",
+                "2",
+                "cosine",
+                "0" | "1",
+                "M=16",
+                "ef=128",
+                "-",
+                "urn:emb"
+            ] | [
+                "emb", "ready", "2", "cosine", "1", "M=16", "ef=128", "-", "urn:emb"
+            ]
+        ),
+        "{stdout}"
+    );
+    assert!(lines.next().is_none(), "{stdout}");
+    expect(
         &[
             "index", "vector", "status", "--loc", &db, "--name", "unknown",
         ],
@@ -543,18 +449,14 @@ fn vector_spellings_share_the_named_index_and_target_precedence() {
     );
     assert!(!settings.exists());
     assert_eq!(
-        json(same_output(
-            &["vector", "status", "--loc", &db],
-            &["index", "vector", "status", "--loc", &db],
-            0,
-        )),
+        json(expect(&["index", "vector", "status", "--loc", &db], 0)),
         serde_json::json!([]),
     );
 }
 
 #[cfg(feature = "text-cjk-dict")]
 #[test]
-fn dict_spellings_share_the_installed_dictionary() {
+fn dict_commands_manage_the_installed_dictionary() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("words.txt");
     let license = dir.path().join("LICENSE");
@@ -576,14 +478,7 @@ fn dict_spellings_share_the_installed_dictionary() {
         ],
         "installed zh-dict: 2 words",
     );
-    let rows = json(same_output(
-        &[
-            "text-dict",
-            "list",
-            "--json",
-            "--dir",
-            dicts.to_str().unwrap(),
-        ],
+    let rows = json(expect(
         &[
             "index",
             "dict",
@@ -600,14 +495,7 @@ fn dict_spellings_share_the_installed_dictionary() {
         fs::read(dicts.join("zh-dict.license.txt")).unwrap(),
         b"test license\n"
     );
-    same_output(
-        &[
-            "text-dict",
-            "fetch",
-            "invalid",
-            "--dir",
-            dicts.to_str().unwrap(),
-        ],
+    expect(
         &[
             "index",
             "dict",
@@ -625,39 +513,27 @@ fn unavailable_features_keep_their_guards() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("unopened");
     let loc = db.to_str().unwrap();
-    for (feature, family, legacy, message, invalid_option) in [
+    for (feature, family, message, invalid_option) in [
         (
             cfg!(feature = "text"),
             "text",
-            "text-index",
             "built without full-text search",
             ["--language", "en=bogus"],
         ),
         (
             cfg!(feature = "geo"),
             "geo",
-            "geo-index",
             "built without GeoSPARQL",
             ["--distance", "bogus"],
         ),
     ] {
         if !feature {
-            for (mode, flag) in [
-                ("status", "--status"),
-                ("rebuild", "--rebuild"),
-                ("disable", "--disable"),
-                ("build", ""),
-            ] {
-                let mut old = vec![legacy, "--loc", loc];
-                if !flag.is_empty() {
-                    old.push(flag);
-                }
+            for mode in ["status", "rebuild", "disable", "build"] {
                 let mut new = vec!["index", family, mode, "--loc", loc];
-                old.extend(invalid_option);
                 if matches!(mode, "build" | "rebuild") {
                     new.extend(invalid_option);
                 }
-                let out = same_output(&old, &new, 2);
+                let out = expect(&new, 2);
                 assert!(out.stdout.is_empty());
                 assert!(String::from_utf8_lossy(&out.stderr).contains(message));
             }
@@ -665,11 +541,9 @@ fn unavailable_features_keep_their_guards() {
     }
     if !cfg!(feature = "auth") {
         let target = ["--server", "http://127.0.0.1:1", "--dataset", "test"];
-        let mut old = vec!["vector", "status"];
-        old.extend(target);
         let mut new = vec!["index", "vector", "status"];
         new.extend(target);
-        let out = same_output(&old, &new, 1);
+        let out = expect(&new, 1);
         assert!(String::from_utf8_lossy(&out.stderr).contains("built without the remote client"));
     }
     assert!(!db.exists());

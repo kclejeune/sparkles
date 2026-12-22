@@ -816,7 +816,7 @@ async fn historical_view_reads_identify_snapshot_evaluation() {
         assert_eq!(people(&s, read).await.len(), 3 + i);
     }
     for (at, evaluated) in [(first, true), (first + 1, false)] {
-        for mode in ["eager", "streaming"] {
+        for mode in ["auto", "streaming"] {
             let response = s
                 .app
                 .clone()

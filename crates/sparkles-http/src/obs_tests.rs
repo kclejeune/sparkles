@@ -2228,11 +2228,11 @@ async fn error_bodies_carry_the_request_id() {
 }
 
 #[tokio::test]
-async fn cursor_formats_send_and_deferred_completion_match_eager() {
+async fn cursor_formats_send_and_deferred_completion_match_auto() {
     let s = server();
     for format in ["json", "xml", "csv", "tsv"] {
         let uri = format!("{ALL}&format={format}");
-        let eager = get(&s.app, &format!("{uri}&execution=eager")).await;
+        let auto = get(&s.app, &format!("{uri}&execution=auto")).await;
         let res = s
             .app
             .clone()
@@ -2244,10 +2244,10 @@ async fn cursor_formats_send_and_deferred_completion_match_eager() {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(res.headers()["content-type"], eager.headers["content-type"]);
+        assert_eq!(res.headers()["content-type"], auto.headers["content-type"]);
         assert_eq!(
             res.headers()["sparkles-commit"],
-            eager.headers["sparkles-commit"]
+            auto.headers["sparkles-commit"]
         );
         let before = metrics(&s.app).await;
         let expected = sample(
@@ -2258,7 +2258,7 @@ async fn cursor_formats_send_and_deferred_completion_match_eager() {
         let body = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert_eq!(body.as_ref(), eager.body);
+        assert_eq!(body.as_ref(), auto.body);
         let after = metrics(&s.app).await;
         assert_eq!(
             sample(
@@ -2473,7 +2473,7 @@ fn late_eager_byte_budget_aborts_and_reports_the_rows_sent() {
                 )])
                 .unwrap();
             let uri = format!(
-                "/ds/sparql?execution=eager&format={format}&query=SELECT%20%3Fs%20%3Fo%20%7B%3Fs%20%3Curn:big%3E%20%3Fo%7D"
+                "/ds/sparql?execution=auto&format={format}&query=SELECT%20%3Fs%20%3Fo%20%7B%3Fs%20%3Curn:big%3E%20%3Fo%7D"
             );
             let res = s
                 .app
@@ -2706,7 +2706,7 @@ fn a_budget_error_before_the_commit_reports_no_rows() {
     let data = (0..5000)
         .map(|i| format!("<urn:big:{i}> <urn:big> \"{}\" .\n", "x".repeat(512)))
         .collect::<String>();
-    for execution in ["eager", "streaming"] {
+    for execution in ["auto", "streaming"] {
         for format in ["tsv", "thrift"] {
             let lines = access_lines_of(|| async {
                 let s = server_with(|st| {
@@ -2752,7 +2752,7 @@ fn a_budget_error_before_the_commit_reports_no_rows() {
 
 #[test]
 fn http1_fixed_length_cursor_responses_keep_their_status() {
-    use super::cursor::{AutoOutcome, AutoRequest, run_in_place_with_mode};
+    use super::cursor::{AutoRequest, run_in_place_with_mode};
     use super::{OutFormat, Params, inline::QuickQueries, stream};
     use sparkles::sparql::{ExecutionMode, results::SolutionsFormat};
     use tracing::instrument::WithSubscriber;
@@ -2786,7 +2786,7 @@ fn http1_fixed_length_cursor_responses_keep_their_status() {
                         let ds = ds.clone();
                         async move {
                             let key = QuickQueries::key(&ds.name, &query);
-                            let outcome = run_in_place_with_mode(
+                            let response = run_in_place_with_mode(
                                 ds,
                                 AutoRequest {
                                     timeouts: stream::Timeouts::default(),
@@ -2809,9 +2809,6 @@ fn http1_fixed_length_cursor_responses_keep_their_status() {
                             )
                             .await
                             .unwrap_or_else(|e| panic!("cursor failed to open: {} {}", e.0, e.1));
-                            let AutoOutcome::Responded(response) = outcome else {
-                                panic!("expected a cursor response");
-                            };
                             if response.status().is_success() {
                                 assert_eq!(super::cursor::route_stats::in_place_whole(key), 1);
                             }
@@ -2945,7 +2942,7 @@ fn failed_budget_flush_case(rows: usize, len: usize, format: &str) {
             )])
             .unwrap();
     };
-    for execution in ["eager", "streaming"] {
+    for execution in ["auto", "streaming"] {
         let uri_in = |format: &str| {
             format!(
                 "/ds/sparql?execution={execution}&format={format}&query=SELECT%20%3Fs%20%3Fo%20%7B%3Fs%20%3Curn:big%3E%20%3Fo%7D"
@@ -2985,7 +2982,7 @@ fn failed_budget_flush_case(rows: usize, len: usize, format: &str) {
         // `FIRST_BYTES_AFTER`. Choose the budget at the first encoded row end strictly
         // past the full queue so the admitted prefix leaves a partial chunk buffered for
         // the final flush and the next row fails the budget.
-        let switch = if execution == "eager" {
+        let switch = if execution == "auto" {
             super::stream::STREAM_AFTER
         } else {
             super::stream::FIRST_BYTES_AFTER
@@ -3074,7 +3071,7 @@ async fn head_of_a_streamed_eager_answer_is_recorded_as_ok() {
             None,
         )])
         .unwrap();
-    for execution in ["eager", "streaming"] {
+    for execution in ["auto", "streaming"] {
         let uri = format!(
             "/ds/sparql?execution={execution}&format=tsv&query=SELECT%20%3Fs%20%3Fo%20%7B%3Fs%20%3Curn:big%3E%20%3Fo%7D"
         );
@@ -3116,14 +3113,14 @@ async fn cursor_graph_and_ask_formats_use_the_negotiated_query_form() {
             form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>()
         );
         for fmt in ["json", "xml", "csv", "tsv", "sparkles"] {
-            let eager = get(&s.app, &format!("{uri}&format={fmt}&execution=eager")).await;
+            let auto = get(&s.app, &format!("{uri}&format={fmt}&execution=auto")).await;
             let pull = get(&s.app, &format!("{uri}&format={fmt}&execution=streaming")).await;
             assert_eq!(pull.status, StatusCode::OK, "{}", pull.text());
-            assert_eq!(pull.headers["content-type"], eager.headers["content-type"]);
+            assert_eq!(pull.headers["content-type"], auto.headers["content-type"]);
             if fmt == "sparkles" {
-                assert_eq!(pull.json()["boolean"], eager.json()["boolean"]);
+                assert_eq!(pull.json()["boolean"], auto.json()["boolean"]);
             } else {
-                assert_eq!(pull.body, eager.body);
+                assert_eq!(pull.body, auto.body);
             }
         }
     }
@@ -3163,23 +3160,26 @@ async fn cursor_graph_and_ask_formats_use_the_negotiated_query_form() {
 }
 
 #[tokio::test]
-async fn automatic_thrift_results_match_eager() {
+async fn automatic_thrift_results_match_streaming() {
     let s = server();
-    let eager = get(&s.app, &format!("{ALL}&format=thrift&execution=eager")).await;
+    let streamed = get(&s.app, &format!("{ALL}&format=thrift&execution=streaming")).await;
     let auto = get(&s.app, &format!("{ALL}&format=thrift&execution=auto")).await;
     assert_eq!(auto.status, StatusCode::OK, "{}", auto.text());
-    assert_eq!(auto.headers["content-type"], eager.headers["content-type"]);
-    assert_eq!(auto.body, eager.body);
+    assert_eq!(
+        auto.headers["content-type"],
+        streamed.headers["content-type"]
+    );
+    assert_eq!(auto.body, streamed.body);
 }
 
 #[tokio::test]
-async fn automatic_small_queries_preserve_eager_results() {
+async fn automatic_small_queries_preserve_streaming_results() {
     let s = server();
     for fmt in ["json", "xml", "csv", "tsv"] {
-        let eager = get(&s.app, &format!("{ALL}&format={fmt}&execution=eager")).await;
+        let streamed = get(&s.app, &format!("{ALL}&format={fmt}&execution=streaming")).await;
         let auto = get(&s.app, &format!("{ALL}&format={fmt}&execution=auto")).await;
         assert_eq!(auto.status, StatusCode::OK, "{}", auto.text());
-        assert_eq!(auto.body, eager.body);
+        assert_eq!(auto.body, streamed.body);
     }
 }
 
@@ -3258,22 +3258,23 @@ async fn the_default_streams_a_large_scan_and_eager_opts_out() {
     assert_eq!(j["meta"]["status"], "stopped");
     assert_eq!(j["meta"]["totalRows"], J::Null);
     assert_eq!(j["meta"]["sentRows"], 10);
-    // `execution=eager` runs the whole scan and reports its total
+    // `execution=eager` is rejected as an unknown mode
     let eager = get(
         &s.app,
         &format!("{BIG_SCAN}&format=sparkles&send=10&execution=eager"),
     )
     .await;
-    assert_eq!(eager.status, StatusCode::OK, "{}", eager.text());
-    let j = eager.json();
-    assert_eq!(j["meta"]["totalRows"], AUTO_SCAN_TEST_ROWS);
-    assert_eq!(j["meta"]["sentRows"], 10);
-    // the whole streamed answer has the eager rows in the eager order
+    assert_eq!(eager.status, StatusCode::BAD_REQUEST, "{}", eager.text());
+    // the whole automatic answer matches explicit streaming
     let streamed = get(&s.app, &format!("{BIG_SCAN}&format=tsv")).await;
-    let collected = get(&s.app, &format!("{BIG_SCAN}&format=tsv&execution=eager")).await;
+    let explicit = get(
+        &s.app,
+        &format!("{BIG_SCAN}&format=tsv&execution=streaming"),
+    )
+    .await;
     assert_eq!(streamed.status, StatusCode::OK);
     assert!(streamed.header("content-length").is_empty());
-    assert_eq!(streamed.body, collected.body);
+    assert_eq!(streamed.body, explicit.body);
     // A request whose row budget the scan is expected to pass stays eager, so it fails
     // with a status before any output instead of partway through a stream.
     let capped = get(&s.app, &format!("{BIG_SCAN}&format=tsv&max-rows=500")).await;
@@ -3323,7 +3324,7 @@ fn the_default_streams_thrift_with_the_eager_bytes() {
     let lines = access_lines_of(|| async {
         let s = server_with(|st| st.access_log = true);
         auto_scan_integers(&s);
-        for execution in ["", "&execution=eager", "&execution=streaming"] {
+        for execution in ["", "&execution=streaming"] {
             let r = get(&s.app, &format!("{BIG_SCAN}&format=thrift{execution}")).await;
             assert_eq!(
                 r.status,
@@ -3342,17 +3343,15 @@ fn the_default_streams_thrift_with_the_eager_bytes() {
     .into_iter()
     .filter(|l| l.contains(r#""route":"/{ds}/sparql""#))
     .collect::<Vec<_>>();
-    assert_eq!(bodies[0], bodies[1], "the automatic body is the eager one");
-    assert_eq!(bodies[2], bodies[1], "the streamed body is the eager one");
-    assert_eq!(lines.len(), 3, "{lines:#?}");
+    assert_eq!(bodies[0], bodies[1], "the automatic body matches streaming");
+    assert_eq!(lines.len(), 2, "{lines:#?}");
     let status = |l: &str| {
         let j: J = serde_json::from_str(l).unwrap();
         j["fields"]["cursor_status"].clone()
     };
-    // the automatic and streamed requests ran a cursor to its end, the eager one none
+    // both the automatic and explicit streaming requests ran a cursor to its end
     assert_eq!(status(&lines[0]), "complete", "{}", lines[0]);
-    assert_eq!(status(&lines[1]), J::Null, "{}", lines[1]);
-    assert_eq!(status(&lines[2]), "complete", "{}", lines[2]);
+    assert_eq!(status(&lines[1]), "complete", "{}", lines[1]);
 }
 
 #[tokio::test]
@@ -3383,16 +3382,21 @@ async fn a_stored_query_with_values_runs_eagerly() {
 }
 
 #[tokio::test]
-async fn a_server_can_default_to_eager_execution() {
-    let s = server_with(|st| st.default_execution = sparkles::sparql::ExecutionMode::Eager);
+async fn eager_execution_parameter_is_rejected() {
+    let s = server();
     auto_scan_integers(&s);
-    let eager = get(&s.app, &format!("{BIG_SCAN}&format=sparkles&send=10")).await;
-    assert_eq!(eager.json()["meta"]["totalRows"], AUTO_SCAN_TEST_ROWS);
+    let resp = get(
+        &s.app,
+        &format!("{BIG_SCAN}&format=sparkles&send=10&execution=eager"),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
     let auto = get(
         &s.app,
         &format!("{BIG_SCAN}&format=sparkles&send=10&execution=auto"),
     )
     .await;
+    assert_eq!(auto.status, StatusCode::OK);
     assert_eq!(auto.json()["meta"]["status"], "stopped");
 }
 
@@ -3501,10 +3505,10 @@ async fn explicit_streaming_commits_after_the_first_batch() {
             streamed.header("content-length").is_empty(),
             "{format}: an explicit stream was buffered"
         );
-        let eager = get(&s.app, &format!("{ALL}&format={format}&execution=eager")).await;
-        assert_eq!(eager.header("content-length"), eager.body.len().to_string());
+        let auto = get(&s.app, &format!("{ALL}&format={format}&execution=auto")).await;
+        assert_eq!(auto.header("content-length"), auto.body.len().to_string());
         if format != "sparkles" {
-            assert_eq!(streamed.body, eager.body, "{format}");
+            assert_eq!(streamed.body, auto.body, "{format}");
         }
     }
 }

@@ -145,7 +145,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/geo/{ds}/rebuild", &["POST"]),
     ("/$/geo/convert", &["POST"]),
     // evidence-profile settings (C25 §7)
-    ("/$/evidence/{ds}/settings", &["GET", "PUT"]),
+    ("/$/evidence/{ds}/settings", &["GET"]),
     ("/$/evidence/{ds}/detach", &["POST"]),
     ("/$/evidence/{ds}/identities/rebuild", &["POST"]),
     ("/$/evidence/{ds}/reauthenticate", &["POST"]),
@@ -176,7 +176,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     // suggested examples (C18 §4.6): readers suggest, admins list and remove
     ("/$/queries/{ds}/suggestions", &["GET", "POST", "DELETE"]),
     // memory settings (C18 §8.8)
-    ("/$/memory/{ds}", &["GET", "PUT"]),
+    ("/$/memory/{ds}", &["GET"]),
     // the review inbox, branch review and reviewer actions (C18 §7.10, §8.9): the
     // actions write through the tools, which check the graphs and branches they touch
     ("/$/memory/{ds}/inbox", &["GET"]),
@@ -189,9 +189,8 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/memory/{ds}/consolidate", &["POST"]),
     ("/$/memory/{ds}/retention", &["POST"]),
     ("/$/memory/{ds}/maintenance", &["GET"]),
-    // ingest settings and profiles (C18 §7.4)
+    // ingest profiles (C18 §7.4)
     ("/$/ingest/{ds}/profiles", &["GET"]),
-    ("/$/ingest/{ds}/settings", &["PUT"]),
     ("/$/ingest/{ds}/profiles/{name}", &["GET", "PUT", "DELETE"]),
     // ingestion tasks (C18 §10)
     ("/$/ingest/{ds}", &["GET", "POST"]),
@@ -199,7 +198,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/ingest/{ds}/{task}/confirm", &["POST"]),
     ("/$/ingest/{ds}/{task}/approve", &["POST"]),
     // assistant settings and the caller's own ask history (C18 §3.5, §6.4)
-    ("/$/assistant/{ds}", &["GET", "PUT"]),
+    ("/$/assistant/{ds}", &["GET"]),
     // GraphRAG community reports (C22 §2.2, §2.3): the routes decide coverage of the
     // reports graph with the guard of every other read path
     ("/$/graphrag/{ds}", &["GET"]),
@@ -567,8 +566,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/$/views/{ds}/{name}" | "/$/views/{ds}/{name}/rebuild" => Dataset(Admin),
         "/$/queries/{ds}/suggestions" if *method == Method::POST => Dataset(Read),
         "/$/queries/{ds}/suggestions" => Dataset(Admin),
-        "/$/memory/{ds}" if get => Dataset(Read),
-        "/$/memory/{ds}" => Dataset(Admin),
+        "/$/memory/{ds}" => Dataset(Read),
         "/$/memory/{ds}/inbox"
         | "/$/memory/{ds}/review/{name}"
         | "/$/memory/{ds}/promote"
@@ -580,14 +578,14 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         // retention deletes graphs
         "/$/memory/{ds}/retention" => Dataset(Admin),
         "/$/ingest/{ds}/profiles" | "/$/ingest/{ds}/profiles/{name}" if get => Dataset(Read),
-        "/$/ingest/{ds}/settings" | "/$/ingest/{ds}/profiles/{name}" => Dataset(Admin),
+        "/$/ingest/{ds}/profiles/{name}" => Dataset(Admin),
         // a task writes through the tools as its caller, which check the grants on the
         // graphs and branches; a task is visible to its owner and the dataset's admins
         "/$/ingest/{ds}"
         | "/$/ingest/{ds}/{task}"
         | "/$/ingest/{ds}/{task}/confirm"
         | "/$/ingest/{ds}/{task}/approve" => Dataset(Read),
-        "/$/assistant/{ds}" if get => Dataset(Read),
+        "/$/assistant/{ds}" => Dataset(Read),
         _ if get && writes_on_read(route, uri) => Dataset(Admin),
         // the axioms of the ontology are read with read access and edited with write
         "/$/ontology/{ds}/axioms" if get => Dataset(Read),
@@ -605,7 +603,6 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/$/ontology/{ds}/auto" if get => Dataset(Read),
         "/$/ontology/{ds}/auto" => Dataset(Admin),
         "/$/ontology/{ds}/patterns/apply" => Dataset(Write),
-        "/$/assistant/{ds}" => Dataset(Admin),
         "/$/graphrag/{ds}"
         | "/$/graphrag/{ds}/communities"
         | "/$/graphrag/{ds}/community"

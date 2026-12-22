@@ -339,7 +339,7 @@ async fn metrics_report_the_index() {
     assert!(ds["geo"]["buildSeconds"].as_f64().is_some());
     // An answer written from a cursor counts its spatial work as an eager one does. The
     // result cache would answer a repeated query without any.
-    for mode in ["eager", "streaming", "auto"] {
+    for mode in ["streaming", "auto"] {
         let r = send(
             &s.app,
             Request::post(format!("/ds/sparql?execution={mode}&nocache=true"))

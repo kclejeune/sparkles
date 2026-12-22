@@ -26,7 +26,7 @@ async fn writable(trig: &str) -> (McpServer, axum::Router) {
     let (s, v) = send(
         &app,
         "PUT",
-        "/$/memory/org",
+        "/$/settings/org/memory",
         &json!({"agentGraphs": [format!("{BASE}*")], "imports": {"base": BASE}}).to_string(),
     )
     .await;
@@ -115,7 +115,7 @@ async fn import_settings() {
         json!({"agentGraphs": [], "imports": {"base": BASE}}),
         json!({"agentGraphs": [format!("{BASE}*")], "imports": {"base": BASE, "secretPatterns": [{"name": "x", "regex": "("}]}}),
     ] {
-        let (s, v) = send(&app, "PUT", "/$/memory/org", &bad.to_string()).await;
+        let (s, v) = send(&app, "PUT", "/$/settings/org/memory", &bad.to_string()).await;
         assert_eq!(s, 400, "{bad}: {v}");
     }
 }
@@ -351,7 +351,7 @@ async fn brief_names_expiring_scratch_branches() {
     let (s, v) = send(
         &app,
         "PUT",
-        "/$/memory/org",
+        "/$/settings/org/memory",
         &settings(json!({"ttl": "1h"})),
     )
     .await;
@@ -363,7 +363,7 @@ async fn brief_names_expiring_scratch_branches() {
     let (s, v) = send(
         &app,
         "PUT",
-        "/$/memory/org",
+        "/$/settings/org/memory",
         &settings(json!({"ttl": "1h", "notifyBefore": "2h"})),
     )
     .await;

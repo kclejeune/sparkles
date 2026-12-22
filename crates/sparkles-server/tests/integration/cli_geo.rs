@@ -22,7 +22,7 @@ fn expect(args: &[&str], code: i32) -> Output {
 
 #[cfg_attr(not(feature = "geo"), allow(dead_code))]
 fn status(db: &str) -> J {
-    let o = expect(&["geo-index", "--loc", db, "--status"], 0);
+    let o = expect(&["index", "geo", "status", "--loc", db], 0);
     serde_json::from_slice(&o.stdout).unwrap()
 }
 
@@ -52,7 +52,7 @@ fn geo_index_lifecycle() {
     let db = load(dir.path());
     assert_eq!(status(&db), serde_json::json!({ "enabled": false }));
     // enable with the defaults: the status goes to stderr
-    let o = expect(&["geo-index", "--loc", &db], 0);
+    let o = expect(&["index", "geo", "build", "--loc", &db], 0);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("3 rows") && err.contains("ready"), "{err}");
     assert!(Path::new(&db).join("geo.json").exists());
@@ -65,18 +65,34 @@ fn geo_index_lifecycle() {
     assert_eq!((total(&s), s["literals"].as_u64()), (3, Some(3)));
     assert_eq!(s["skipped"]["malformed"], 1);
     // reconfigure, rebuild
-    expect(&["geo-index", "--loc", &db, "--distance", "haversine"], 0);
+    expect(
+        &[
+            "index",
+            "geo",
+            "build",
+            "--loc",
+            &db,
+            "--distance",
+            "haversine",
+        ],
+        0,
+    );
     assert_eq!(status(&db)["config"]["distance"], "haversine");
-    let o = expect(&["geo-index", "--loc", &db, "--distance", "flat"], 1);
+    let o = expect(
+        &["index", "geo", "build", "--loc", &db, "--distance", "flat"],
+        1,
+    );
     assert!(String::from_utf8_lossy(&o.stderr).contains("--distance flat"));
-    expect(&["geo-index", "--loc", &db, "--rebuild"], 0);
+    expect(&["index", "geo", "rebuild", "--loc", &db], 0);
     let s = status(&db);
     assert_eq!((s["state"].as_str(), total(&s)), (Some("ready"), 3));
     assert_eq!(s["config"]["distance"], "haversine");
     // only these predicates
     expect(
         &[
-            "geo-index",
+            "index",
+            "geo",
+            "build",
             "--loc",
             &db,
             "--predicate",
@@ -104,7 +120,7 @@ fn geo_index_lifecycle() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("maxVertices"));
     std::fs::write(Path::new(&db).join("geo.json"), b"{}").unwrap();
     // disable
-    expect(&["geo-index", "--loc", &db, "--disable"], 0);
+    expect(&["index", "geo", "disable", "--loc", &db], 0);
     assert!(!Path::new(&db).join("geo.json").exists());
     assert_eq!(status(&db)["enabled"], false);
 }
@@ -114,7 +130,7 @@ fn geo_index_lifecycle() {
 fn geo_index_needs_the_feature() {
     let dir = tempfile::tempdir().unwrap();
     let db = load(dir.path());
-    let o = expect(&["geo-index", "--loc", &db], 2);
+    let o = expect(&["index", "geo", "build", "--loc", &db], 2);
     assert!(
         String::from_utf8_lossy(&o.stderr)
             .contains("built without GeoSPARQL (cargo feature \"geo\")")

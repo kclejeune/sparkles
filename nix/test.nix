@@ -106,9 +106,7 @@
         };
         maxClones = 1;
         compaction.auto = {
-          minQuads = 5000;
-          ratio = 0.1;
-          idleSeconds = 0;
+          maxRunning = 1;
         };
       };
       # Dummy credentials only: listing providers does not contact their endpoints.
@@ -346,7 +344,11 @@
     )
     assert last_value(out) == "49", out
 
-    # the automatic compaction policy and the clone limit come from the module's options
+    # set a low per-dataset compaction threshold and check the clone limit from the module
+    machine.succeed(
+        f"curl -sf -X PUT {base}/\\$/compaction/demo -H 'Content-Type: application/json' "
+        + "-d '{\"minDeltaQuads\":5000,\"deltaRatio\":0.1,\"idleSeconds\":0}'"
+    )
     c = json.loads(machine.succeed(f"curl -sf {base}/\\$/compaction/demo"))
     assert c["serverEnabled"], c
     assert c["policy"]["minDeltaQuads"] == 5000, c

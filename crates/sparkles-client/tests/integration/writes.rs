@@ -304,13 +304,12 @@ async fn non_main_writes_require_branch_evidence_without_replaying() {
         let (ds, log) = mock(200, RECEIPT).await;
         let review = ds.client().dataset("ds@review");
         let error = review
-            .load_with(input, &UploadOptions::new().accept_compact_receipts())
+            .load_with(input, &UploadOptions::new())
             .await
             .unwrap_err();
         assert!(matches!(error, Error::UnknownReceipt { .. }));
         assert_eq!(log.lock().unwrap().len(), 1);
     }
-    let compact = r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7}}"#;
     for (reply, header) in [
         (RECEIPT.replace("\"ds\"", "\"ds@review\""), None),
         (
@@ -318,14 +317,13 @@ async fn non_main_writes_require_branch_evidence_without_replaying() {
             None,
         ),
         (RECEIPT.into(), Some("review")),
-        (compact.into(), None),
     ] {
         let (ds, log) = mock_with_branch(200, reply, header).await;
         ds.client()
             .dataset("ds@review")
             .load_with(
                 Load::Rdf(RdfBody::bytes("data", RdfFormat::Turtle)),
-                &UploadOptions::new().accept_compact_receipts(),
+                &UploadOptions::new(),
             )
             .await
             .unwrap();

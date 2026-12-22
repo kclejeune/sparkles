@@ -93,7 +93,7 @@ async fn a_cut_off_select_answer_is_an_error() {
     let client = Client::new(&base).unwrap();
     let ds = client.dataset("ds");
     let opts = QueryOptions::new()
-        .execution(Execution::Eager)
+        .execution(Execution::Auto)
         .aggregate_errors(sparkles_client::AggregateErrors::Spec);
     let result = ds.query_with("SELECT ?s WHERE {?s ?p ?o}", &opts).await;
     let failed = match result.and_then(|r| r.into_solutions()) {
@@ -114,7 +114,7 @@ async fn a_cut_off_select_answer_is_an_error() {
         }
     };
     assert!(failed, "a truncated JSON body ended cleanly");
-    // the opt-out reaches the server
-    assert!(seen.lock().unwrap()[0].contains("execution=eager"));
+    // the mode reaches the server
+    assert!(seen.lock().unwrap()[0].contains("execution=auto"));
     assert!(seen.lock().unwrap()[0].contains("aggregate-errors=spec"));
 }

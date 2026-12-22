@@ -643,7 +643,7 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
                 s["embedding"]["state"].as_str().unwrap_or("")
             );
         }
-        Action::Embed { .. } => bail!("vector embed works on a local database (--loc)"),
+        Action::Embed { .. } => bail!("index vector embed works on a local database (--loc)"),
     }
     Ok(())
 }

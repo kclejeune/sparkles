@@ -183,10 +183,10 @@ fn without_watch_config_a_change_is_not_read() {
     assert_eq!(s.providers(), ["first"]);
 }
 
-/// `--no-watch-config` overrides `SPARKLES_WATCH_CONFIG` whatever it says, and is
-/// refused only beside `--watch-config` on the command line.
+/// `--watch-config=false` overrides `SPARKLES_WATCH_CONFIG` whatever it says, and the
+/// removed `--no-watch-config` alias is rejected.
 #[test]
-fn no_watch_config_takes_the_environment_as_a_fallback() {
+fn watch_config_false_takes_the_environment_as_a_fallback() {
     for value in ["0", "1"] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -195,7 +195,11 @@ fn no_watch_config_takes_the_environment_as_a_fallback() {
         let log = dir.path().join("server.log");
         let s = Server::start(
             &data,
-            &["--model-config", cfg.to_str().unwrap(), "--no-watch-config"],
+            &[
+                "--model-config",
+                cfg.to_str().unwrap(),
+                "--watch-config=false",
+            ],
             &log,
             &[("SPARKLES_WATCH_CONFIG", value)],
         );
@@ -207,11 +211,9 @@ fn no_watch_config_takes_the_environment_as_a_fallback() {
     let out = common::serve()
         .arg("--data")
         .arg(dir.path().join("data"))
-        .args(["--watch-config", "--no-watch-config"])
+        .args(["--no-watch-config"])
         .env_remove("SPARKLES_WATCH_CONFIG")
         .output()
         .unwrap();
     assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("cannot be used with"), "{err}");
 }

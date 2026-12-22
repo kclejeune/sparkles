@@ -845,7 +845,7 @@ pub fn check_review_transfer(
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/$/memory/{ds}", get(get_memory).put(put_memory))
+        .route("/$/memory/{ds}", get(get_memory))
         .route(
             "/$/queries/{ds}/suggestions",
             get(list_suggestions)
@@ -859,26 +859,6 @@ async fn get_memory(State(st): St, Path(name): Path<String>) -> ApiResult<Json<V
     Ok(Json(
         serde_json::to_value(memory_settings(&st, &ds)).unwrap_or_default(),
     ))
-}
-
-/// `PUT /$/memory/{ds}`: the `PUT` of `/$/settings/{ds}/memory`, with the answer of
-/// `GET`.
-async fn put_memory(
-    State(st): St,
-    Path(name): Path<String>,
-    headers: axum::http::HeaderMap,
-    AdminBody(body): AdminBody,
-) -> ApiResult<Json<Value>> {
-    let ds = dataset(&st, &name)?;
-    let r = crate::settings::http::write(
-        st,
-        ds,
-        &crate::settings::MEMORY,
-        crate::settings::http::Write::Put(body),
-        &headers,
-    )
-    .await?;
-    Ok(Json(r.effective))
 }
 
 /// One suggested example.

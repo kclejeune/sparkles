@@ -113,11 +113,11 @@ seed() { # <file>: 2,000 triples to start from
 load_store() { # <store>: the seed, then the index of --index
   "$BIN" load --create --loc "$1" "$WORK/seed.nt" > "$WORK/load.log" 2>&1
   case $INDEX in
-    text) "$BIN" text-index --loc "$1" >> "$WORK/load.log" 2>&1 ;;
-    geo) "$BIN" geo-index --loc "$1" >> "$WORK/load.log" 2>&1 ;;
+    text) "$BIN" index text build --loc "$1" >> "$WORK/load.log" 2>&1 ;;
+    geo) "$BIN" index geo build --loc "$1" >> "$WORK/load.log" 2>&1 ;;
     embed)
       # the endpoint is never called: the server runs with --no-embedding
-      "$BIN" vector create --loc "$1" --name docs --predicate urn:x09:emb --dim 8 \
+      "$BIN" index vector create --loc "$1" --name docs --predicate urn:x09:emb --dim 8 \
         --embed-url http://127.0.0.1:9/v1/embeddings --embed-model none \
         --embed-from urn:x09:p >> "$WORK/load.log" 2>&1
       ;;

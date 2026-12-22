@@ -433,7 +433,7 @@ fn report_enumeration_delivers_each_eligible_report_exactly_once() {
                     .store()
                     .evidence_view(&sparkles::history::At::Head, &timed_prep)
                     .unwrap();
-                Reader::from_evidence(view, ds.clone(), opts, deadline, false)
+                Reader::from_evidence(view, ds.dataset.clone(), opts, deadline, false)
             } else {
                 Reader::from_snapshot(ds.store.snapshot(), opts, deadline, false)
             }
@@ -611,7 +611,7 @@ fn select_narrowest_anchor_eliminates_budget_failing_earlier_racer() {
                     .store()
                     .evidence_view(&sparkles::history::At::Head, &timed_prep)
                     .unwrap();
-                Reader::from_evidence(view, ds.clone(), opts, deadline, false)
+                Reader::from_evidence(view, ds.dataset.clone(), opts, deadline, false)
             } else {
                 Reader::from_snapshot(ds.store.snapshot(), opts, deadline, false)
             }

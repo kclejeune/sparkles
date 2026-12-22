@@ -363,35 +363,21 @@ fn the_flags_make_the_policy() {
     }
     let c = Cli::parse_from(["x"]).a.state().unwrap();
     assert!(c.enabled);
-    assert_eq!(c.policy, CompactionPolicy::default());
+    let expected = CompactionPolicy {
+        max_delta_mb: sparkles_runtime::server_memory::default_compaction_max_delta_mb(),
+        ..CompactionPolicy::default()
+    };
+    assert_eq!(c.policy, expected);
     assert_eq!(c.max_running, 1);
     assert!(c.threads >= 1 && c.io_bytes_per_sec.is_none());
-    let c = Cli::parse_from([
-        "x",
-        "--no-auto-compact",
-        "--auto-compact-ratio",
-        "0.2",
-        "--auto-compact-idle",
-        "0",
-        "--auto-compact-threads",
-        "3",
-        "--auto-compact-io-mb",
-        "50",
-        "--auto-compact-partial",
-        "off",
-    ])
-    .a
-    .state()
-    .unwrap();
-    assert!(!c.enabled);
-    assert_eq!(c.policy.partial, sparkles::store::PartialMode::Off);
-    assert!(Cli::try_parse_from(["x", "--auto-compact-partial", "sometimes"]).is_err());
-    assert_eq!((c.policy.delta_ratio, c.policy.idle_seconds), (0.2, 0));
-    assert_eq!((c.threads, c.io_bytes_per_sec), (3, Some(50 << 20)));
-    let bad = Cli::parse_from(["x", "--auto-compact-ratio", "NaN"])
+    let c = Cli::parse_from(["x", "--no-auto-compact", "--auto-compact-max-running", "3"])
         .a
-        .state();
-    assert!(bad.is_err());
+        .state()
+        .unwrap();
+    assert!(!c.enabled);
+    assert_eq!(c.max_running, 3);
+    assert!(Cli::try_parse_from(["x", "--auto-compact-ratio", "0.2"]).is_err());
+    assert!(Cli::try_parse_from(["x", "--auto-compact-partial", "off"]).is_err());
 }
 
 #[test]

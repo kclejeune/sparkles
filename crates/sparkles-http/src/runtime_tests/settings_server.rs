@@ -1035,8 +1035,6 @@ async fn a_read_only_server_refuses_settings_writes() {
         ("PATCH", "/$/settings/org/assistant", body.clone()),
         ("PUT", "/$/settings/org/memory", body.clone()),
         ("DELETE", "/$/settings/org/ingest", None),
-        ("PUT", "/$/assistant/org", body.clone()),
-        ("PUT", "/$/memory/org", body.clone()),
         ("PATCH", MODELS_URI, body.clone()),
         ("PUT", MODELS_URI, body.clone()),
         ("DELETE", MODELS_URI, None),

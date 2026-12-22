@@ -7,8 +7,10 @@
 //! memory admission) stay strictly outside the cache.
 
 use parking_lot::Mutex;
+#[cfg(test)]
+use sparkles::sparql::QueryResult;
 use sparkles::sparql::{
-    CursorOptions, ExecutionMode, Failed, ParsedQuery, QueryExecution, QueryOptions, QueryResult,
+    CursorOptions, ExecutionMode, Failed, ParsedQuery, QueryExecution, QueryOptions,
 };
 use sparkles::store::Snapshot;
 use std::collections::HashMap;
@@ -438,6 +440,7 @@ fn get_or_parse_for_http(
 }
 
 /// [`sparkles::sparql::query_with_plan`] using the bounded HTTP parsed-algebra cache.
+#[cfg(test)]
 pub(crate) fn query_with_plan_cached(
     snap: Arc<Snapshot>,
     query: &str,
@@ -1052,9 +1055,9 @@ mod tests {
 
         let hits_before = PARSE_CACHE.stats().hits;
 
-        // First request (eager) populates the cache and selects from g1.
+        // First request (auto) populates the cache and selects from g1.
         let (s1, b1) = send_json(format!(
-            "/ds/sparql?query={encoded}&execution=eager&default-graph-uri=http://example.org/g1"
+            "/ds/sparql?query={encoded}&execution=auto&default-graph-uri=http://example.org/g1"
         ))
         .await;
         assert_eq!(s1, StatusCode::OK);

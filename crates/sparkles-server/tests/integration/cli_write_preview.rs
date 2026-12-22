@@ -25,8 +25,7 @@ fn opts() -> StoreOptions {
 }
 
 fn invoke(dir: &Path, args: &[&str]) -> Output {
-    let options = &["--wal-prealloc-kb", "0", "--no-group-commit"];
-    run(dir, None, &[options.as_slice(), args].concat())
+    run(dir, None, args)
 }
 
 fn ok(dir: &Path, args: &[&str]) -> Output {
@@ -258,9 +257,6 @@ fn explicit_local_preview_ignores_ambient_and_reports_rollback_in_text() {
         d,
         Some("invalid://remote"),
         &[
-            "--wal-prealloc-kb",
-            "0",
-            "--no-group-commit",
             "update",
             "--loc",
             "db",

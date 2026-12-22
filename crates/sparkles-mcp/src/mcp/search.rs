@@ -138,7 +138,7 @@ impl Tools<'_> {
                 format!("dataset {} has no full-text index", ds.name),
             )
             .hint(format!(
-                "use sparql_query with FILTER(CONTAINS(LCASE(?x), \"…\")) on a narrow pattern; an administrator can enable full-text search with `sparkles text-index` or PUT /$/text/{}",
+                "use sparql_query with FILTER(CONTAINS(LCASE(?x), \"…\")) on a narrow pattern; an administrator can enable full-text search with `sparkles index text build` or PUT /$/text/{}",
                 ds.name
             )));
         }

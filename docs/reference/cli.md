@@ -73,7 +73,7 @@ tools, hide and ignore these options.
 | `--log-format text\|json` | `text` | Formats diagnostic log output written to standard error. |
 
 For storage-engine tuning flags such as `--max-snapshots`, `--max-branches`,
-`--max-prefixes`, `--no-patterns`, `--wal-prealloc-kb`, and `--no-group-commit`, see
+`--max-prefixes`, and `--no-patterns`, see
 [serve options](../USAGE.md#serve-options).
 
 ## Server, datasets, and operations
@@ -95,7 +95,6 @@ on-disk storage integrity and upgrades.
 | `compaction` | Show or update automatic compaction thresholds for a dataset. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP otherwise. |
 | `quota` | Inspect, set, or reset a persistent dataset's storage quota. | `--loc PATH` or `--server URL --dataset NAME`, `--max-mb N`, `--default`. | Local lock on `--loc`; remote HTTP otherwise. |
 | `stats` | Print dataset quad counts, generation metadata, and disk usage. | `--loc PATH`, `--patterns`, `--branch NAME`. | Local lock on `--loc`. |
-| `vocab-index` | Add the numeric column (`vocab.num`) to an existing generation built without it. | `--loc PATH`. | Exclusive local lock. |
 | `replication` | Manage dataset replication (`status`, `promote`, `demote`, `pause`, `resume`, `reseed`, `follow`). | `--server URL --dataset NAME` (and offline `--loc PATH` for `status` and `promote`). | Remote HTTP; `status --loc` inspects metadata directly without acquiring the writer lock, while `promote --loc` acquires the local lock. |
 | `notify` | Inspect outbound notification delivery status or send a test event. | `--server URL`. | Remote HTTP only. |
 | `config` | Convert or check external server configurations such as Fuseki `config.ttl` and `shiro.ini` (`import fuseki`, `check fuseki`). | Input `PATH...`, `--out DIR`, `--check`, `--force`, `--shiro FILE`, `--passwd FILE`, `--format text\|json`. | Read-only on config files; no database lock. |

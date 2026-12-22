@@ -72,16 +72,28 @@ for v in $VARIANTS; do
     # shellcheck disable=SC2046 # the loader is a command line
     taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") load "${create[@]}" --loc "stores/$b" data.nt > "$R/load-$b.log" 2>&1 || fail "load $b, see load-$b.log"
     # shellcheck disable=SC2046 # the loader is a command line
-    case ${INDEX:-none} in
-      none) ;;
-      text) taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") text-index --loc "stores/$b" >> "$R/load-$b.log" 2>&1 ;;
-      geo) taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") geo-index --loc "stores/$b" >> "$R/load-$b.log" 2>&1 ;;
-      # the endpoint is never called: the servers run with --no-embedding
-      embed) taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") vector create --loc "stores/$b" --name docs \
-        --predicate urn:wb:emb --dim 8 --embed-url http://127.0.0.1:9/v1/embeddings --embed-model none \
-        --embed-from urn:wb:p >> "$R/load-$b.log" 2>&1 ;;
-      *) false ;;
-    esac || fail "index ${INDEX:-none} on $b, see load-$b.log"
+    if [ "${INDEX:-none}" != none ]; then
+      if $(loader "${!d}" "$b/sparkles") index --help > /dev/null 2>&1; then
+        case $INDEX in
+          text) taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") index text build --loc "stores/$b" >> "$R/load-$b.log" 2>&1 ;;
+          geo) taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") index geo build --loc "stores/$b" >> "$R/load-$b.log" 2>&1 ;;
+          # the endpoint is never called: the servers run with --no-embedding
+          embed) taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") index vector create --loc "stores/$b" --name docs \
+            --predicate urn:wb:emb --dim 8 --embed-url http://127.0.0.1:9/v1/embeddings --embed-model none \
+            --embed-from urn:wb:p >> "$R/load-$b.log" 2>&1 ;;
+          *) false ;;
+        esac
+      else
+        case $INDEX in
+          text) taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") text-index --loc "stores/$b" >> "$R/load-$b.log" 2>&1 ;;
+          geo) taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") geo-index --loc "stores/$b" >> "$R/load-$b.log" 2>&1 ;;
+          embed) taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") vector create --loc "stores/$b" --name docs \
+            --predicate urn:wb:emb --dim 8 --embed-url http://127.0.0.1:9/v1/embeddings --embed-model none \
+            --embed-from urn:wb:p >> "$R/load-$b.log" 2>&1 ;;
+          *) false ;;
+        esac
+      fi || fail "index ${INDEX:-none} on $b, see load-$b.log"
+    fi
     # async:N defines N table views over the writers' literal predicate, each its own
     # circuit, which every serial-literal and writers commit touches
     case ${VIEWS:-none} in

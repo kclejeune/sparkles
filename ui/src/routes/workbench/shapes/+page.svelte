@@ -280,7 +280,7 @@
         throw new Error('The server did not return a complete commit identity.');
       const result = await api.query(origin.target, graphQuery(origin.graph), {
         at: String(h.commit),
-        execution: 'eager',
+        execution: 'auto',
         send: 5001,
         reasoning: false,
         nocache: true,

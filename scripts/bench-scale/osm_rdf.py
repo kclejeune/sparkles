@@ -4,7 +4,7 @@
 Fetches official Geofabrik OpenStreetMap PBF extracts (from regional smoke extracts up to
 country and continent scale) with MD5 + SHA-256 verification, converts them to RDF with
 QLever's `osm2rdf` (native binary or Podman/Docker container) or streams QLever's prebuilt
-`planet.osm.ttl.bz2` dump, builds Sparkles' spatial index (`sparkles geo-index`) and QLever's
+`planet.osm.ttl.bz2` dump, builds Sparkles' spatial index (`sparkles index geo build`) and QLever's
 geo-split index, and evaluates 14 GeoSPARQL spatial-join + BGP queries.
 """
 
@@ -449,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
         common.log(f"[dry-run] source_url={cfg['pbf_url']}")
         if cfg["md5_url"]:
             common.log(f"[dry-run] md5_url={cfg['md5_url']}")
-        common.log(f"[dry-run] Sparkles spatial indexing: `sparkles load --lenient` + `sparkles geo-index`")
+        common.log(f"[dry-run] Sparkles spatial indexing: `sparkles load --lenient` + `sparkles index geo build`")
 
     if args.action == "clean":
         common.clean_workdir(workdir, scope=args.clean_scope, purge_results=args.purge_results, dry_run=args.dry_run)

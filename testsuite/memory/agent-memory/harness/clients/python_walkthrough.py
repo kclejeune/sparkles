@@ -159,13 +159,13 @@ def run_live(
 
     st, settings_resp = _http_call(
         server_url,
-        "PUT",
-        f"/$/evidence/{dataset}/settings",
+        "PATCH",
+        f"/$/settings/{dataset}/evidence",
         body=json.dumps(manifest["evidenceSettings"]).encode("utf-8"),
         content_type="application/json",
         token=token,
     )
-    assert st == 200, f"PUT evidence settings failed: {st} {settings_resp}"
+    assert st == 200, f"PATCH evidence settings failed: {st} {settings_resp}"
 
     # Direct write refusal -> 409 profile-managed-graph (ConflictError)
     direct = (

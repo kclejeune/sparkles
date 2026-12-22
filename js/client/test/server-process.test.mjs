@@ -303,7 +303,7 @@ test(
           ['PUT', '/$/queries/demo/labels-matching'],
           ['POST', '/$/branches/demo'],
           ['POST', '/$/branches/demo'],
-          ['PUT', '/$/assistant/demo'],
+          ['PATCH', '/$/settings/demo/assistant'],
         ],
       );
       assert.deepEqual(

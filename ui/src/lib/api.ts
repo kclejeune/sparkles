@@ -1258,7 +1258,7 @@ export type QueryOptions = {
    * that and shows an unknown total when the server streamed the answer and stopped after
    * `send` rows. Its comparisons ask for `eager`, since they compare whole results.
    */
-  execution?: 'eager' | 'auto' | 'streaming' | 'server';
+  execution?: 'auto' | 'streaming' | 'server';
   timeout?: number;
   /**
    * `reasoning=`: `false` reads the asserted data, `true` or `materialized` the
@@ -1369,7 +1369,6 @@ export async function queryWithReplay(
   // every explicit at selector, including head. Keep parameter values in POST.
   const requestedAt = opts.at || (stored ? 'head' : undefined);
   const params = queryParams({
-    execution: 'eager',
     ...opts,
     at: requestedAt,
   });

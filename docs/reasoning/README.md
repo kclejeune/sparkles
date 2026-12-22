@@ -93,17 +93,15 @@ Materialization follows `owl:imports` through Jena location maps with crash-safe
 #### Separate storage for derived triples
 
 The default `storage=graph` stores derived triples in the database. With
-`storage=layer`, the same graph name reads a separate index. The following
-run uses canonical equality classes.
+`storage=layer`, the same graph name reads a separate index with canonical
+equality classes.
 
 ```sh
-sparkles infer run --loc db --profile owl-rl --storage layer --equality representatives
+sparkles infer run --loc db --profile owl-rl --storage layer
 ```
 
-The HTTP request accepts `"storage":"layer"` and
-`"equality":"representatives"`. The alternative `"equality":"rules"`
-evaluates explicit replacement rules. The status reports the selected
-modes. Reruns preserve them. Clear the previous inferences before switching
+The HTTP request accepts `"storage":"layer"`. The status reports the selected
+storage mode, and reruns preserve it. Clear the previous inferences before switching
 storage. Writes to the active virtual graph fail with `derived-graph`.
 
 The layer belongs to one snapshot. A later write, compaction or restore

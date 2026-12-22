@@ -50,6 +50,7 @@ type Chunk = io::Result<Bytes>;
 pub(super) enum Serialized {
     Whole {
         body: Bytes,
+        #[allow(dead_code)]
         serialize_ms: f64,
     },
     Streamed(axum::body::Body),
@@ -1133,56 +1134,45 @@ async fn receive_outcome(
 
 /// What the open closure of [`open_and_serialize_controlled`] produced inside the single
 /// blocking producer task.
-pub(super) enum Opened<E, M, S> {
-    /// Automatic execution chose an eager result: return it to the handler without
-    /// invoking `on_end`.
-    Eager(E),
-    /// A cursor opened and will be serialized in this same blocking task.
-    Cursor {
-        meta: M,
-        control: StreamControl,
-        state: S,
-    },
+pub(super) struct Opened<M, S> {
+    pub(super) meta: M,
+    pub(super) control: StreamControl,
+    pub(super) state: S,
 }
 
 /// Result returned to the async handler from [`open_and_serialize_controlled`].
-pub(super) enum OpenedSerialized<E, M> {
-    Eager(E),
-    Cursor {
-        meta: M,
-        serialized: ApiResult<Serialized>,
-    },
+pub(super) struct OpenedSerialized<M> {
+    pub(super) meta: M,
+    pub(super) serialized: ApiResult<Serialized>,
 }
 
-enum OpenSlot<E, M> {
-    Eager(E),
+enum OpenSlot<M> {
     OpenErr(ApiError),
     Cursor(M),
 }
 
-/// Open a query execution and, if it yields a cursor, serialize its body in the same
-/// blocking-pool task (item 534). Removes the return wake and second blocking-pool wake
-/// between opening a cursor and writing its body.
-pub(super) async fn open_and_serialize_controlled<E, M, S, O, W, D>(
+/// Open a query execution and serialize its body in the same blocking-pool task
+/// (item 534). Removes the return wake and second blocking-pool wake between opening
+/// a cursor and writing its body.
+pub(super) async fn open_and_serialize_controlled<M, S, O, W, D>(
     limit: Option<u64>,
     early: bool,
     timeouts: Timeouts,
     open: O,
     write: W,
     on_end: D,
-) -> ApiResult<OpenedSerialized<E, M>>
+) -> ApiResult<OpenedSerialized<M>>
 where
-    E: Send + 'static,
     M: Send + 'static,
     S: Send + 'static,
-    O: FnOnce() -> ApiResult<Opened<E, M, S>> + Send + 'static,
+    O: FnOnce() -> ApiResult<Opened<M, S>> + Send + 'static,
     W: FnOnce(S, &mut LimitedWriter<SwitchWriter>) -> sparkles::Result<()> + Send + 'static,
     D: FnOnce(StreamEnd) + Send + 'static,
 {
     let (signal, outcome) = oneshot::channel();
     let terminal: Arc<std::sync::Mutex<Option<String>>> = Default::default();
     let body_terminal = terminal.clone();
-    let open_slot: Arc<parking_lot::Mutex<Option<OpenSlot<E, M>>>> = Default::default();
+    let open_slot: Arc<parking_lot::Mutex<Option<OpenSlot<M>>>> = Default::default();
     let producer_slot = open_slot.clone();
     let span = tracing::Span::current();
     let held = sparkles_runtime::ratelimit::hold();
@@ -1231,13 +1221,6 @@ where
             }
         };
         let (control, state) = match opened {
-            Ok(Opened::Eager(eager)) => {
-                *producer_slot.lock() = Some(OpenSlot::Eager(eager));
-                drop(span);
-                drop(held);
-                let _ = signal.send(Outcome::EarlyReturn);
-                return;
-            }
             Err(open_err) => {
                 *producer_slot.lock() = Some(OpenSlot::OpenErr(open_err));
                 drop(span);
@@ -1245,7 +1228,7 @@ where
                 let _ = signal.send(Outcome::EarlyReturn);
                 return;
             }
-            Ok(Opened::Cursor {
+            Ok(Opened {
                 meta,
                 control,
                 state,
@@ -1325,7 +1308,6 @@ where
     });
     match outcome.await {
         Ok(Outcome::EarlyReturn) => match open_slot.lock().take().expect("early return payload") {
-            OpenSlot::Eager(eager) => Ok(OpenedSerialized::Eager(eager)),
             OpenSlot::OpenErr(e) => Err(e),
             OpenSlot::Cursor(_) => unreachable!("cursor metadata with early return"),
         },
@@ -1362,7 +1344,7 @@ where
                     "the serializer stopped unexpectedly",
                 )),
             };
-            Ok(OpenedSerialized::Cursor { meta, serialized })
+            Ok(OpenedSerialized { meta, serialized })
         }
     }
 }
@@ -1471,6 +1453,7 @@ where
 /// bytes. A larger result retries its repeatable serializer on the blocking pool,
 /// where it can apply channel backpressure. Real errors retain their usual behavior.
 #[cfg(test)]
+#[cfg(test)]
 pub(super) async fn serialize_quick<F, D>(
     limit: Option<u64>,
     write: F,
@@ -1483,19 +1466,7 @@ where
     serialize_quick_inner(limit, None, write, on_stream_end).await
 }
 
-pub(super) async fn serialize_quick_timed<F, D>(
-    limit: Option<u64>,
-    timeouts: Timeouts,
-    write: F,
-    on_end: D,
-) -> ApiResult<Serialized>
-where
-    F: Fn(&mut LimitedWriter<SwitchWriter>) -> sparkles::Result<()> + Send + 'static,
-    D: FnOnce(StreamEnd) + Send + 'static,
-{
-    serialize_quick_inner(limit, Some(timeouts), write, on_end).await
-}
-
+#[cfg(test)]
 async fn serialize_quick_inner<F, D>(
     limit: Option<u64>,
     timeouts: Option<Timeouts>,
@@ -1534,6 +1505,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn try_serialize_now<F>(
     threshold: usize,
     limit: Option<u64>,

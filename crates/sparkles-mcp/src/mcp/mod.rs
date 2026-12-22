@@ -155,9 +155,9 @@ pub struct McpArgs {
     #[arg(long, value_name = "SECS", default_value_t = 60.0)]
     pub timeout: f64,
     /// Budget for the estimated memory of a call's intermediate results, in MiB (0:
-    /// unlimited)
-    #[arg(long, value_name = "N", default_value_t = 2048)]
-    pub query_memory_mb: u64,
+    /// unlimited; default: a quarter of available memory, up to 2048)
+    #[arg(long, value_name = "N")]
+    pub query_memory_mb: Option<u64>,
     /// Maximum number of rows of any intermediate result
     #[arg(long, value_name = "N", default_value_t = 200_000_000)]
     pub max_rows: usize,
@@ -167,29 +167,33 @@ pub struct McpArgs {
     pub max_rows_produced: u64,
     /// Largest `maxRows` a sparql_query call may request
     #[arg(long, value_name = "N", default_value_t = 1000)]
-    pub mcp_max_rows: usize,
+    pub result_max_rows: usize,
     /// Largest `maxBytes` a sparql_query call may request
     #[arg(long, value_name = "N", default_value_t = 1 << 20)]
-    pub mcp_max_bytes: usize,
+    pub max_bytes: usize,
     /// Tool calls that run at once; further calls wait for a slot
     #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_CONCURRENT)]
     pub max_concurrent: usize,
+    /// Datasets the MCP tools may see, by name or `*` pattern (repeatable; default all)
+    #[arg(long, value_name = "PATTERN")]
+    #[cfg_attr(feature = "auth", arg(conflicts_with = "url"))]
+    pub dataset: Vec<String>,
+    /// Delete scratch branches that MCP's create_branch made once their last commit, or
+    /// their creation when they have none, is older than this duration (`90m`, `12h`,
+    /// `7d`; off by default)
+    #[arg(long, value_name = "DURATION")]
+    pub scratch_branch_ttl: Option<String>,
     /// Do not offer this tool (repeatable)
     #[arg(long, value_name = "NAME")]
     pub disable_tool: Vec<String>,
     /// Offer only the tools of this profile: all (the default), explore, memory or
     /// admin (repeatable; with --tools, the tools of both)
-    #[arg(long, visible_alias = "mcp-profile", value_name = "NAME")]
+    #[arg(long, value_name = "NAME")]
     #[cfg_attr(feature = "auth", arg(conflicts_with = "url"))]
     pub profile: Vec<String>,
     /// Offer only these tools, separated by commas (repeatable; with --profile, the
     /// tools of both)
-    #[arg(
-        long,
-        visible_alias = "mcp-tools",
-        value_name = "NAME,...",
-        value_delimiter = ','
-    )]
+    #[arg(long, value_name = "NAME,...", value_delimiter = ',')]
     #[cfg_attr(feature = "auth", arg(conflicts_with = "url"))]
     pub tools: Vec<String>,
     /// Do not offer the datasets' stored queries as tools
@@ -333,7 +337,6 @@ pub struct McpServer {
     delivery: Option<Arc<live::Delivery>>,
     pub state: Arc<AppState>,
     pub shared: Arc<Shared>,
-    embedded: Option<Arc<Dataset>>,
     // One in-flight Ask owns this snapshot independently of LRU pin eviction.
     ask_read: Option<Arc<AskRead>>,
 }
@@ -549,7 +552,6 @@ impl McpServer {
             live: Default::default(),
             delivery: None,
             state,
-            embedded: None,
             ask_read: None,
             shared: Arc::new(Shared {
                 slots: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
@@ -773,10 +775,7 @@ impl McpServer {
     }
 
     fn tool_datasets(&self) -> std::collections::BTreeMap<String, Arc<Dataset>> {
-        match &self.embedded {
-            Some(ds) => [(ds.name.clone(), ds.clone())].into(),
-            None => self.state.datasets(),
-        }
+        self.state.datasets()
     }
 
     /// The datasets `p` may read through MCP, in name order.
@@ -911,6 +910,72 @@ pub fn run(args: McpArgs, store_opts: StoreOptions) -> Result<()> {
     )
 }
 
+/// Default MCP per-call query memory budget in MiB, scaled from host headroom up to 2048 MiB.
+pub(crate) fn default_query_memory_mb() -> u64 {
+    sparkles_runtime::server_memory::default_vector_memory_mb().min(2048)
+}
+
+/// Shared limit and selection validation for both `sparkles mcp` (`McpArgs`) and
+/// `sparkles serve --mcp` (`ServeArgs`).
+pub(crate) struct LimitFlags<'a> {
+    pub max_rows: (&'a str, usize),
+    pub max_bytes: (&'a str, usize),
+    pub max_concurrent: (&'a str, usize),
+    pub disable_tool: (&'a str, &'a [String]),
+    pub profile: (&'a str, &'a [String]),
+    pub tools: (&'a str, &'a [String]),
+    pub dataset: (&'a str, &'a [String]),
+    pub scratch_ttl: (&'a str, Option<&'a str>),
+}
+
+pub(crate) fn validate_common(
+    f: LimitFlags<'_>,
+) -> Result<(Option<BTreeSet<String>>, Option<Duration>)> {
+    if f.max_rows.1 == 0 {
+        bail!("{} must be at least 1", f.max_rows.0);
+    }
+    if f.max_bytes.1 < 1024 {
+        bail!("{} must be at least 1024", f.max_bytes.0);
+    }
+    if f.max_concurrent.1 == 0 {
+        bail!("{} must be at least 1", f.max_concurrent.0);
+    }
+    for t in f.disable_tool.1 {
+        if !schemas::all_tools().contains(&t.as_str()) {
+            bail!(
+                "{}: unknown tool '{t}' (tools: {})",
+                f.disable_tool.0,
+                schemas::all_tools().join(", ")
+            );
+        }
+    }
+    let only = profiles::select(f.profile.1, f.tools.1, (f.profile.0, f.tools.0))?;
+    for d in f.dataset.1 {
+        if d.is_empty()
+            || !d
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-' | b'*'))
+        {
+            bail!(
+                "{} '{d}': expected a dataset name or a `*` pattern",
+                f.dataset.0
+            );
+        }
+    }
+    let scratch_ttl = match f.scratch_ttl.1 {
+        None => None,
+        Some(d) => {
+            let ms = crate::parse_duration_ms(d)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", f.scratch_ttl.0))?;
+            if ms == 0 {
+                bail!("{} must be longer than 0", f.scratch_ttl.0);
+            }
+            Some(Duration::from_millis(ms))
+        }
+    };
+    Ok((only, scratch_ttl))
+}
+
 /// `sparkles mcp` with explicitly injected runtime [`crate::state::McpHooks`] and
 /// [`crate::AssistHooks`] (used by `sparkles-server` so stdio MCP serves Ask, Explain,
 /// and GraphRAG tools with the same hooks as HTTP).
@@ -922,6 +987,11 @@ pub fn run_with_hooks(
 ) -> Result<()> {
     #[cfg(feature = "auth")]
     if let Some(url) = &args.url {
+        if !args.dataset.is_empty() {
+            bail!(
+                "--dataset applies only with local databases (--loc or --data); a bridged server controls dataset access"
+            );
+        }
         if args.models.model_config.is_some() || !args.models.model_secret.is_empty() {
             bail!(
                 "--model-config and --model-secret apply only with local databases (--loc); a bridged server uses its own model configuration"
@@ -932,24 +1002,16 @@ pub fn run_with_hooks(
     if !(args.timeout.is_finite() && args.timeout > 0.0) {
         bail!("--timeout expects a positive number of seconds");
     }
-    if args.mcp_max_rows == 0 {
-        bail!("--mcp-max-rows must be at least 1");
-    }
-    if args.mcp_max_bytes < 1024 {
-        bail!("--mcp-max-bytes must be at least 1024");
-    }
-    if args.max_concurrent == 0 {
-        bail!("--max-concurrent must be at least 1");
-    }
-    for t in &args.disable_tool {
-        if !schemas::all_tools().contains(&t.as_str()) {
-            bail!(
-                "--disable-tool: unknown tool '{t}' (tools: {})",
-                schemas::all_tools().join(", ")
-            );
-        }
-    }
-    let only = profiles::select(&args.profile, &args.tools, ("--profile", "--tools"))?;
+    let (only, scratch_ttl) = validate_common(LimitFlags {
+        max_rows: ("--result-max-rows", args.result_max_rows),
+        max_bytes: ("--max-bytes", args.max_bytes),
+        max_concurrent: ("--max-concurrent", args.max_concurrent),
+        disable_tool: ("--disable-tool", &args.disable_tool),
+        profile: ("--profile", &args.profile),
+        tools: ("--tools", &args.tools),
+        dataset: ("--dataset", &args.dataset),
+        scratch_ttl: ("--scratch-branch-ttl", args.scratch_branch_ttl.as_deref()),
+    })?;
     let timeout = Duration::from_secs_f64(args.timeout);
     let mut st = crate::state::AppStateBuilder::standalone(store_opts, timeout)
         .with_mcp_hooks(mcp_hooks)
@@ -964,7 +1026,8 @@ pub fn run_with_hooks(
     }
     st.schema_max_entries = args.schema_max_entries;
     st.schema_statistics_above = args.schema_statistics_above.0;
-    let memory = (args.query_memory_mb > 0).then_some(args.query_memory_mb << 20);
+    let query_memory_mb = args.query_memory_mb.unwrap_or_else(default_query_memory_mb);
+    let memory = (query_memory_mb > 0).then_some(query_memory_mb << 20);
     st.limits = crate::state::Limits {
         query_memory_bytes: memory,
         max_result_bytes: None,
@@ -1009,8 +1072,8 @@ pub fn run_with_hooks(
         }
     }
     let cfg = McpConfig {
-        max_rows: args.mcp_max_rows,
-        max_bytes: args.mcp_max_bytes,
+        max_rows: args.result_max_rows,
+        max_bytes: args.max_bytes,
         max_timeout: timeout,
         query_memory_bytes: memory,
         allow_service: args.allow_service,
@@ -1019,9 +1082,10 @@ pub fn run_with_hooks(
         disabled: args.disable_tool.into_iter().collect(),
         profiles: args.profile,
         only,
-        datasets: Vec::new(),
+        datasets: args.dataset,
         stored_queries: !args.no_stored_queries,
         task_after: Duration::from_millis(args.task_after_ms),
+        scratch_ttl,
         ui_url: match args.ui_url {
             Some(u) if !(u.starts_with("http://") || u.starts_with("https://")) => {
                 bail!("--ui-url {u}: expected an http or https URL")
@@ -1043,10 +1107,47 @@ pub fn run_with_hooks(
             rt.handle(),
             branches::STDIO_EVERY,
             Arc::new(branches::now_ms),
+            scratch_ttl,
             None,
         );
     }
     let res = rt.block_on(adapter::serve_stdio(server));
     rt.shutdown_timeout(Duration::from_millis(200));
     res
+}
+
+#[cfg(all(test, feature = "auth"))]
+mod bridge_arg_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Harness {
+        #[command(flatten)]
+        args: McpArgs,
+    }
+
+    #[test]
+    fn bridge_mode_rejects_dataset_flag_at_parse_and_runtime() {
+        let parsed =
+            Harness::try_parse_from(["mcp", "--url", "http://127.0.0.1:3030", "--dataset", "ds"]);
+        assert!(
+            parsed.is_err(),
+            "expected clap to reject --url with --dataset"
+        );
+
+        let mut args = Harness::parse_from(["mcp", "--url", "http://127.0.0.1:3030"]).args;
+        args.dataset.push("ds".into());
+        let err = run_with_hooks(
+            args,
+            StoreOptions::default(),
+            crate::state::McpHooks::default(),
+            crate::AssistHooks::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--dataset"),
+            "unexpected error: {err:#}"
+        );
+    }
 }

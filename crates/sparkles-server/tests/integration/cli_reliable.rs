@@ -162,6 +162,7 @@ fn reads_and_index_creation_never_create_a_missing_database() {
         &["branch", "list", "--loc", "db"],
         &["history", "--loc", "db"],
         &[
+            "index",
             "vector",
             "create",
             "--loc",
@@ -362,14 +363,14 @@ mod remote {
     use super::*;
 
     const DISCOVERY: &str = r#"{"paths":{"/{ds}/upload":{"post":{"requestBody":{"content":{"multipart/form-data":{}}}}},"/{ds}/update":{"post":{"requestBody":{"content":{"application/vnd.sparkles.update-preview+json":{}}}}}}}"#;
-    const RECEIPT: &str = r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7}}"#;
+    const RECEIPT: &str = r#"{"dataset":"ds","branch":"review","datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7,"parent":6,"ref":"commit:7","kind":"upload","generation":"gen-1","bulk":false}}"#;
 
     #[test]
     fn live_preview_preserves_the_head_and_upload_commits_both_documents() {
         let d = tempfile::tempdir().unwrap();
         let (_child, port) = crate::common::ServerProcess::start(
             crate::common::serve()
-                .args(["--mem", "ds", "--idle-release-ms", "0"])
+                .args(["--mem", "ds"])
                 .arg("--data")
                 .arg(d.path().join("data")),
             &d.path().join("server.log"),
@@ -559,12 +560,12 @@ mod remote {
             ("200 OK", RECEIPT, "receipt unknown"),
             (
                 "200 OK",
-                r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":false,"commit":{"seq":6}}"#,
+                r#"{"dataset":"ds","branch":"review","datasetId":"12345678-1234-1234-1234-123456789012","committed":false,"commit":{"seq":6,"parent":5,"ref":"commit:6","kind":"upload","generation":"gen-1","bulk":false}}"#,
                 "receipt unknown",
             ),
             (
                 "200 OK",
-                r#"{"datasetId":"aaaaaaaa-1234-1234-1234-123456789012","committed":true,"commit":{"seq":8}}"#,
+                r#"{"dataset":"ds","branch":"review","datasetId":"aaaaaaaa-1234-1234-1234-123456789012","committed":true,"commit":{"seq":8,"parent":7,"ref":"commit:8","kind":"upload","generation":"gen-1","bulk":false}}"#,
                 "receipt unknown",
             ),
         ] {
@@ -610,8 +611,8 @@ mod remote {
     fn legacy_load_checks_branch_ids_before_sending_the_next_file() {
         const REVIEW: &str = "200 OK\r\nSparkles-Branch-Id: aaaaaaaa-1234-1234-1234-123456789012";
         const REPLACED: &str = "200 OK\r\nSparkles-Branch-Id: bbbbbbbb-1234-1234-1234-123456789012";
-        const UNCHANGED: &str = r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":false,"commit":{"seq":7}}"#;
-        const LATER: &str = r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":10}}"#;
+        const UNCHANGED: &str = r#"{"dataset":"ds","branch":"review","datasetId":"12345678-1234-1234-1234-123456789012","committed":false,"commit":{"seq":7,"parent":6,"ref":"commit:7","kind":"upload","generation":"gen-1","bulk":false}}"#;
+        const LATER: &str = r#"{"dataset":"ds","branch":"review","datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":10,"parent":9,"ref":"commit:10","kind":"upload","generation":"gen-1","bulk":false}}"#;
         let dir = tempfile::tempdir().unwrap();
         for name in ["a.nt", "b.nt", "c.nt"] {
             fs::write(dir.path().join(name), "<urn:s> <urn:p> <urn:o> .").unwrap();

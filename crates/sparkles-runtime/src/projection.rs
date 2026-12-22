@@ -39,8 +39,13 @@ pub const TASK: &str = "vector-projection";
 pub const IN_REQUEST: usize = 1_000_000;
 /// The most projections the server keeps.
 pub const KEEP: usize = 4;
-/// The most bytes the kept projections take.
+/// The upper bound on bytes kept projections may take on large hosts.
 pub const KEEP_BYTES: u64 = 1 << 30;
+
+/// Effective byte ceiling for kept projections, scaled from cgroup/host headroom.
+pub fn keep_bytes() -> u64 {
+    crate::server_memory::default_projection_keep_bytes()
+}
 /// The media type of the binary points format.
 pub const POINTS_TYPE: &str = "application/x-sparkles-points";
 /// The binary format's magic and version: a reader refuses any other.
@@ -170,8 +175,9 @@ fn keep(
     let bytes = p.bytes();
     // the configuration of the build the projection read, not the status before it
     let fingerprint = print_of(&p.predicate, p.dimension, p.metric);
-    if bytes > KEEP_BYTES {
-        return Err(too_big(bytes));
+    let limit = keep_bytes();
+    if bytes > limit {
+        return Err(too_big(bytes, limit));
     }
     let grant = match grant {
         Some(g) if g.used() >= bytes => {
@@ -199,7 +205,7 @@ fn keep(
     sweep(st, &mut kept);
     kept.retain(|e| e.key != key);
     while kept.len() >= KEEP
-        || kept.iter().map(|e| e.projection.bytes()).sum::<u64>() + bytes > KEEP_BYTES
+        || kept.iter().map(|e| e.projection.bytes()).sum::<u64>() + bytes > limit
     {
         let Some(oldest) = kept
             .iter()
@@ -219,11 +225,11 @@ fn keep(
     Ok(held)
 }
 
-fn too_big(bytes: u64) -> crate::http::ApiError {
+fn too_big(bytes: u64, limit: u64) -> crate::http::ApiError {
     err(
         StatusCode::INSUFFICIENT_STORAGE,
         format!(
-            "a projection of this index takes about {bytes} bytes, more than the {KEEP_BYTES} the server keeps for projections"
+            "a projection of this index takes about {bytes} bytes, more than the {limit} the server keeps for projections"
         ),
     )
 }
@@ -346,8 +352,9 @@ pub async fn compute(
     let status = index_status(&ds, &name)?;
     let rows = (status.rows + status.overlay.inserts) as usize;
     let estimate = rows as u64 * sparkles::vector::projection::BYTES_PER_POINT;
-    if estimate > KEEP_BYTES {
-        return Err(too_big(estimate));
+    let limit = keep_bytes();
+    if estimate > limit {
+        return Err(too_big(estimate, limit));
     }
     let key = key_of(&ds, &name, method);
     if method == ProjectionMethod::Pca && rows <= IN_REQUEST {

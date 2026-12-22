@@ -129,17 +129,29 @@ impl AppState {
                     } else {
                         flights.remove(&key);
                     }
+                    drop(flights);
                     tx.send_replace(Some(result));
+                    drop(tx);
+                    drop(_permit);
                 });
                 rx
             }
         };
-        let result = rx.wait_for(Option::is_some).await.map_err(|_| retry())?;
-        result
-            .as_ref()
-            .expect("settled")
-            .clone()
-            .map_err(|(s, v)| ApiError(s, v))
+        let out = {
+            let result = rx.wait_for(Option::is_some).await.map_err(|_| retry())?;
+            result
+                .as_ref()
+                .expect("settled")
+                .clone()
+                .map_err(|(s, v)| ApiError(s, v))
+        };
+        if out.is_ok() {
+            // Wait until the worker drops `tx` so the watch channel's stored
+            // `Arc<Dataset>` does not outlive `flight()` and defer idle eviction.
+            let _ = rx.changed().await;
+        }
+        drop(rx);
+        out
     }
 
     async fn admit_main(

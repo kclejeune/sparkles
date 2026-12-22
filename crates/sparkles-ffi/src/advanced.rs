@@ -271,7 +271,10 @@ impl FfiDataset {
             };
             let shapes = sparkles_shacl::Shapes::parse(&shapes, syntax, None).map_err(bad)?;
             let opts = sparkles_shacl::ValidateOptions {
-                cancel: Some(operation.control.cancel.flag()),
+                cancellation: Some(sparkles::task::Cancellation::from_flags([operation
+                    .control
+                    .cancel
+                    .flag()])),
                 timeout: operation
                     .control
                     .deadline
@@ -371,7 +374,10 @@ impl FfiDataset {
             }
             .map_err(bad)?;
             let opts = sparkles_shex::ValidateOptions {
-                cancel: Some(operation.control.cancel.flag()),
+                cancellation: Some(sparkles::task::Cancellation::from_flags([operation
+                    .control
+                    .cancel
+                    .flag()])),
                 timeout: operation
                     .control
                     .deadline

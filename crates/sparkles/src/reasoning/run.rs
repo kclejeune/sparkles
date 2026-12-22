@@ -21,7 +21,6 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub struct ReasonRequest {
     pub storage: sparkles_reasoner::Storage,
-    pub equality: Option<sparkles_reasoner::Equality>,
     pub profile: Profile,
     /// Optional profile selector (`Auto` or explicit [`Profile`]). When `None`,
     /// [`profile`](Self::profile) is treated as an explicit profile request.
@@ -77,7 +76,6 @@ impl Default for ReasonRequest {
     fn default() -> ReasonRequest {
         ReasonRequest {
             storage: Default::default(),
-            equality: None,
             profile: Profile::Rdfs,
             profile_request: None,
             promotion_ceiling: None,
@@ -257,7 +255,6 @@ pub fn run_guarded_with_support(
     let effective_req = req.effective_profile_request();
     let mut opts = sparkles_reasoner::ReasonOptions {
         storage: req.storage,
-        same_as_compression: req.equality != Some(sparkles_reasoner::Equality::Rules),
         witnesses: (supported && !matches!(effective_req.explicit(), Some(Profile::ShaclAf(_))))
             .then_some(sparkles_reasoner::DEFAULT_MAX_WITNESSES),
         progress: Some(progress),
@@ -448,7 +445,7 @@ pub fn run_guarded_with_support(
         store,
         warnings,
     );
-    record.set_modes(req.storage, req.equality);
+    record.set_modes(req.storage);
     record_input_metadata(&mut record, &req.inputs, &report);
     record.fetched_imports = fetched_imports;
     // a run keeps the dataset's automatic re-run setting
@@ -851,27 +848,10 @@ impl ReasoningRecord {
         }
     }
 
-    pub fn set_modes(
-        &mut self,
-        storage: sparkles_reasoner::Storage,
-        equality: Option<sparkles_reasoner::Equality>,
-    ) {
+    pub fn set_modes(&mut self, storage: sparkles_reasoner::Storage) {
         self.storage = (storage == sparkles_reasoner::Storage::Layer).then(|| "layer".into());
-        self.equality = equality.map(|mode| mode.as_str().to_owned());
-        self.reasoning_format = if self.storage.is_some() || self.equality.is_some() {
-            4
-        } else {
-            3
-        };
-    }
-
-    pub fn equality_mode(&self) -> Result<Option<sparkles_reasoner::Equality>> {
-        match self.equality.as_deref() {
-            None => Ok(None),
-            Some("rules") => Ok(Some(sparkles_reasoner::Equality::Rules)),
-            Some("representatives") => Ok(Some(sparkles_reasoner::Equality::Representatives)),
-            Some(_) => Err(Error::invalid("unknown inference equality mode")),
-        }
+        self.equality = None;
+        self.reasoning_format = if self.storage.is_some() { 4 } else { 3 };
     }
 
     pub fn storage_mode(&self) -> Result<sparkles_reasoner::Storage> {
@@ -889,7 +869,6 @@ impl ReasoningRecord {
         let profile = self.profile()?;
         Ok(ReasonRequest {
             storage: self.storage_mode()?,
-            equality: self.equality_mode()?,
             profile,
             profile_request: Some(profile_request),
             promotion_ceiling: self.parsed_promotion_ceiling()?,

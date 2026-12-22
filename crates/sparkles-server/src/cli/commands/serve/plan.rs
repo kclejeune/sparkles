@@ -60,7 +60,7 @@ struct Server {
     format_timeout: Option<f64>,
     spill_max_mb: Option<u64>,
     query_spill_mb: Option<u64>,
-    views_memory: Option<u64>,
+    views_memory_mb: Option<u64>,
     reason_cache_triples: Option<usize>,
     geo_mb: Option<u64>,
     min_free_disk_mb: Option<u64>,
@@ -477,7 +477,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
                 s.$field.map(Into::into)
             );
             let value = json!($target.$field);
-            if $key.ends_with("Mb") || $key == "viewsMemory" {
+            if $key.ends_with("Mb") {
                 ensure!(
                     value.as_u64().is_none_or(|n| n <= u64::MAX >> 20),
                     "{} overflows bytes",
@@ -519,7 +519,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     limit!("formatTimeout", a.format_timeout);
     limit!("spillMaxMb", a.spill_max_mb);
     limit!("querySpillMb", a.query_spill_mb);
-    limit!("viewsMemory", a.views_memory);
+    limit!("viewsMemoryMb", a.views_memory_mb);
     limit!("reasonCacheTriples", a.reason_cache_triples);
     limit!("geoMb", a.geo_mb);
     limit!("minFreeDiskMb", a.min_free_disk_mb);
@@ -634,17 +634,9 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         a.fuseki_config,
         s.fuseki_config.map(Some)
     );
-    if a.no_watch_config {
-        a.watch_config = Some(false);
-    }
-    let watch_id = if a.no_watch_config {
-        "no_watch_config"
-    } else {
-        "watch_config"
-    };
     layer!(
         "watchConfig",
-        watch_id,
+        "watch_config",
         a.watch_config,
         s.watch_config.map(Some)
     );
@@ -764,7 +756,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         flags.service_cache_mb,
         flags.history_cache_mb,
         #[cfg(feature = "fmt")]
-        Some(a.format_memory_mb),
+        a.format_memory_mb,
     ]
     .into_iter()
     .flatten()
@@ -802,7 +794,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     // every later settings reload, including when a deployment overrides it.
     settings::prefixes::set_max(store.max_prefixes);
     let files = validate_files(a, generated_auth)?;
-    let watch = watch_config_enabled(a.watch_config, a.no_watch_config, !files.is_empty());
+    let watch = watch_config_enabled(a.watch_config, !files.is_empty());
     let caches = server_memory::cache_sizes(&flags);
     let derived_tables = server_memory::derived_table_cache_bytes(&flags);
     let pool = server_memory::pool_capacity(
@@ -812,11 +804,15 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         derived_tables,
     );
     if let Some(work) = pool {
+        let vector_mb = store
+            .vector_memory_mb
+            .unwrap_or_else(server_memory::default_vector_memory_mb);
+        let geo_mb = a.geo_mb.unwrap_or_else(server_memory::default_geo_mb);
         let retained = server_memory::checked_retained_capacity(
             &caches,
             derived_tables,
-            store.vector_memory_mb << 20,
-            a.geo_mb << 20,
+            vector_mb << 20,
+            geo_mb << 20,
         )?;
         // QueryPool::with_retained_capacity also checks the final sum.
         ensure!(
@@ -868,7 +864,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         "provenance": provenance, "locked": deployment.locked,
         "memory": {
             "overrides": overrides,
-            "queryMemoryMb": a.query_memory_mb.unwrap_or_else(|| flags.memory_profile.query_memory_mb()),
+            "queryMemoryMb": server_memory::query_memory_mb(a.query_memory_mb, flags.memory_profile, pool),
             "poolBytes": pool, "blockCacheBytes": caches.blocks, "resultCacheBytes": caches.results
         },
         "skipped": ["bind listeners", "acquire catalog and store locks", "open registered datasets",
@@ -901,7 +897,6 @@ mod tests {
                 .chain(args.iter().copied()),
         )?;
         let serve = m.subcommand_matches("serve").unwrap();
-        check_watch_flags(serve).map_err(anyhow::Error::msg)?;
         let mut cli = crate::Cli::from_arg_matches(&m)?;
         compile(&mut cli, serve)
     }
@@ -1053,7 +1048,7 @@ mod tests {
             path,
             "--port",
             "3030",
-            "--no-watch-config",
+            "--watch-config=false",
             "--model-secret",
             "hidden=env:DO_NOT_PRINT",
         ])

@@ -245,14 +245,7 @@ fn serve_from_a_fuseki_configuration() {
     .unwrap();
     let (mut child, port) = common::ServerProcess::start(
         common::serve()
-            .args([
-                "--data",
-                "data",
-                "--fuseki-config",
-                "config.ttl",
-                "--idle-release-ms",
-                "0",
-            ])
+            .args(["--data", "data", "--fuseki-config", "config.ttl"])
             .current_dir(d.path()),
         &d.path().join("server.log"),
     );
@@ -315,7 +308,7 @@ fn serve_sh_starts() {
         let (mut child, port) = common::ServerProcess::start(
             Command::new("sh")
                 .arg(d.path().join("out/serve.sh"))
-                .args(["--port", "0", "--idle-release-ms", "0"])
+                .args(["--port", "0"])
                 .env("SPARKLES", BIN)
                 .env("RUST_LOG", "info"),
             &d.path().join("server.log"),

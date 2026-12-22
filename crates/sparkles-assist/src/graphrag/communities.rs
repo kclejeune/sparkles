@@ -92,13 +92,9 @@ impl ReaderGraphragExt for Reader {
     ) -> Result<BTreeMap<u32, u64>, Error> {
         match self.source() {
             ReaderSource::Snapshot(snap) => read::level_counts(snap, opts, graph, filter),
-            ReaderSource::Evidence { view, ds } => read::level_counts_source(
-                &view.read_source(),
-                ds.dataset.store(),
-                opts,
-                graph,
-                filter,
-            ),
+            ReaderSource::Evidence { view, ds } => {
+                read::level_counts_source(&view.read_source(), ds.store(), opts, graph, filter)
+            }
         }
     }
 
@@ -116,7 +112,7 @@ impl ReaderGraphragExt for Reader {
             }
             ReaderSource::Evidence { view, ds } => read::reports_at_source(
                 &view.read_source(),
-                ds.dataset.store(),
+                ds.store(),
                 opts,
                 graph,
                 level,
@@ -140,7 +136,7 @@ impl ReaderGraphragExt for Reader {
             }
             ReaderSource::Evidence { view, ds } => read::reports_named_at_source(
                 &view.read_source(),
-                ds.dataset.store(),
+                ds.store(),
                 opts,
                 graph,
                 reports,
@@ -158,13 +154,9 @@ impl ReaderGraphragExt for Reader {
     ) -> Result<(), Error> {
         match self.source() {
             ReaderSource::Snapshot(snap) => read::with_findings(snap, opts, graph, reports),
-            ReaderSource::Evidence { view, ds } => read::with_findings_source(
-                &view.read_source(),
-                ds.dataset.store(),
-                opts,
-                graph,
-                reports,
-            ),
+            ReaderSource::Evidence { view, ds } => {
+                read::with_findings_source(&view.read_source(), ds.store(), opts, graph, reports)
+            }
         }
     }
 
@@ -182,7 +174,7 @@ impl ReaderGraphragExt for Reader {
             }
             ReaderSource::Evidence { view, ds } => read::reports_of_members_source(
                 &view.read_source(),
-                ds.dataset.store(),
+                ds.store(),
                 opts,
                 graph,
                 members,

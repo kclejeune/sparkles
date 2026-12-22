@@ -109,11 +109,7 @@ export interface paths {
          * @description The dataset's effective assistant settings with a `status` that says whether asking works, and why not when it does not.
          */
         get: operations["getAssistantSettings"];
-        /**
-         * Set the assistant settings
-         * @description Makes the effective assistant settings equal to the body, as `PUT /$/settings/{ds}/assistant` does, and answers in the shape of `GET`. Providers and models must be ones the server configuration names, and an `endpoint` or `apiKey` anywhere is refused.
-         */
-        put: operations["putAssistantSettings"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -928,11 +924,7 @@ export interface paths {
          * @description Needs `admin` on the dataset. Answers the disabled defaults before the first configuration.
          */
         get: operations["getEvidenceSettings"];
-        /**
-         * Set the evidence settings
-         * @description Needs `admin` on the dataset. Records complete settings and protects every graph of their roles. A configuration that would stop protecting a graph, change a field locked by `serve --settings` (`locked-by-config`), or race with another change is a `409` that writes nothing.
-         */
-        put: operations["putEvidenceSettings"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -1457,21 +1449,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/$/ingest/{ds}/settings": {
-        parameters: EmptyParameters;
-        get?: never;
-        /**
-         * Set the ingest settings
-         * @description Changes the settings members of the `ingest` kind as `PATCH /$/settings/{ds}/ingest` does. Needs `admin` on the dataset.
-         */
-        put: operations["putIngestSettings"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/$/ingest/{ds}/{task}": {
         parameters: EmptyParameters;
         /**
@@ -1938,11 +1915,7 @@ export interface paths {
         parameters: EmptyParameters;
         /** Get the memory settings */
         get: operations["getMemorySettings"];
-        /**
-         * Set the memory settings
-         * @description Makes the effective memory settings equal to the body, as `PUT /$/settings/{ds}/memory` does.
-         */
-        put: operations["putMemorySettings"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -16712,8 +16685,8 @@ export interface components {
         dryRunHeader: boolean;
         /** @description The dataset name. */
         ds: string;
-        /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
-        execution: "eager" | "streaming" | "auto";
+        /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
+        execution: "auto" | "streaming";
         /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
         format: string;
         /** @description The rest of the path, which may hold slashes. The graph is the one whose IRI is the request URL without its query. */
@@ -17080,7 +17053,7 @@ export interface operations {
                 timeout?: components["parameters"]["timeout"];
                 /** @description Bypass the query result cache. */
                 nocache?: components["parameters"]["nocache"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description Return only the summary of the run. */
                 summary?: boolean;
@@ -17244,38 +17217,6 @@ export interface operations {
                     "application/json": components["schemas"]["AssistantSettings"];
                 };
             };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            default: components["responses"]["Error"];
-        };
-    };
-    putAssistantSettings: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description The dataset name. */
-                ds: components["parameters"]["ds"];
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AssistantSettings"];
-            };
-        };
-        responses: {
-            /** @description The stored settings and their status. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AssistantSettings"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
@@ -19618,40 +19559,6 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
-    putEvidenceSettings: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description The dataset name. */
-                ds: components["parameters"]["ds"];
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["EvidenceSettings"];
-            };
-        };
-        responses: {
-            /** @description The settings and their protection. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EvidenceSettingsStatus"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            409: components["responses"]["Conflict"];
-            503: components["responses"]["Unavailable"];
-            default: components["responses"]["Error"];
-        };
-    };
     exportArchive: {
         parameters: {
             query?: {
@@ -21400,38 +21307,6 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
-    putIngestSettings: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description The dataset name. */
-                ds: components["parameters"]["ds"];
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["IngestSettingsRequest"];
-            };
-        };
-        responses: {
-            /** @description The stored setting. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["IngestSettingsRequest"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            default: components["responses"]["Error"];
-        };
-    };
     getIngestTask: {
         parameters: {
             query?: {
@@ -23098,38 +22973,6 @@ export interface operations {
                     "application/json": components["schemas"]["MemorySettings"];
                 };
             };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            default: components["responses"]["Error"];
-        };
-    };
-    putMemorySettings: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description The dataset name. */
-                ds: components["parameters"]["ds"];
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["MemorySettings"];
-            };
-        };
-        responses: {
-            /** @description The effective settings. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["MemorySettings"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
@@ -32676,7 +32519,7 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
                 profile?: components["parameters"]["profile"];
@@ -32901,7 +32744,7 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description Bypass the query result cache. */
                 nocache?: components["parameters"]["nocache"];
@@ -35259,7 +35102,7 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description Run an older version. */
                 version?: number;
@@ -35336,7 +35179,7 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description Run an older version. */
                 version?: number;
@@ -35517,7 +35360,7 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
                 profile?: components["parameters"]["profile"];
@@ -35609,7 +35452,7 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
                 profile?: components["parameters"]["profile"];
@@ -35942,7 +35785,7 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
                 profile?: components["parameters"]["profile"];
@@ -36034,7 +35877,7 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
                 profile?: components["parameters"]["profile"];

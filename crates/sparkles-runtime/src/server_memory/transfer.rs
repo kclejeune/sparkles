@@ -141,9 +141,13 @@ pub(super) struct Transfers {
     response: Meter,
 }
 
+pub(super) fn class_limit_for(available: Option<u64>) -> u64 {
+    (available.unwrap_or(FALLBACK_CAPACITY) / 16).clamp(4 << 20, BODY_AHEAD)
+}
+
 impl Default for Transfers {
     fn default() -> Self {
-        let limit = (available_memory().unwrap_or(4 << 30) / 16).clamp(16 << 20, BODY_AHEAD);
+        let limit = class_limit_for(available_memory());
         Self {
             subscribers: Default::default(),
             queued: Meter::new(limit),
@@ -348,6 +352,20 @@ impl Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_class_limit_uses_shared_fallback_and_scales_small_containers() {
+        assert_eq!(
+            class_limit_for(None),
+            class_limit_for(Some(FALLBACK_CAPACITY))
+        );
+        assert_eq!(class_limit_for(None), 32 << 20);
+        assert_eq!(class_limit_for(Some(64 << 20)), 4 << 20);
+        assert_eq!(class_limit_for(Some(128 << 20)), 8 << 20);
+        assert_eq!(class_limit_for(Some(256 << 20)), 16 << 20);
+        assert_eq!(class_limit_for(Some(16 << 30)), BODY_AHEAD);
+    }
+
     #[test]
     fn shared_credit_follows_sliced_frames_and_rejects_overflow() {
         let meter = Meter::new(8);

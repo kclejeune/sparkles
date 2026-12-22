@@ -318,7 +318,10 @@ impl Tools<'_> {
                 remaining(t.deadline)
                     .map_err(|e| self.validation_error(e.into(), t.timeout, &ctx))?,
             ),
-            cancel: Some(self.call.cancel.clone()),
+            cancellation: Some(sparkles::task::Cancellation::from_flags([self
+                .call
+                .cancel
+                .clone()])),
             max_results: validation_common::max_results(&self.server.state.limits),
             ..Default::default()
         };
@@ -511,7 +514,10 @@ impl Tools<'_> {
             exclude_graphs: t.inputs.exclude_graphs.clone(),
             pool: validation_common::validation_pool(),
             timeout: Some(timeout),
-            cancel: Some(self.call.cancel.clone()),
+            cancellation: Some(sparkles::task::Cancellation::from_flags([self
+                .call
+                .cancel
+                .clone()])),
             max_results: validation_common::max_results(limits),
             max_pairs: Some(max_pairs),
             only_nonconformant,

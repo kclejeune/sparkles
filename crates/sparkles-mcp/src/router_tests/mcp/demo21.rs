@@ -255,7 +255,7 @@ async fn configure_evidence_from_manifest(s: &AuthServer) {
     let denied = http_json(
         s,
         "PUT",
-        &format!("/$/evidence/{DS}/settings"),
+        &format!("/$/settings/{DS}/evidence"),
         "agent-ingester",
         Some(settings),
     )
@@ -265,7 +265,7 @@ async fn configure_evidence_from_manifest(s: &AuthServer) {
     let ok = http_json(
         s,
         "PUT",
-        &format!("/$/evidence/{DS}/settings"),
+        &format!("/$/settings/{DS}/evidence"),
         "reviewer-claire",
         Some(settings),
     )
@@ -1135,7 +1135,7 @@ async fn demo21_c33_approval_queue_handoff_resources_and_ontology_v2_rollback() 
     let mem_put = http_json(
         &s,
         "PUT",
-        &format!("/$/memory/{DS}"),
+        &format!("/$/settings/{DS}/memory"),
         "reviewer-claire",
         Some(&json!({
             "agents": {
@@ -1853,7 +1853,7 @@ async fn demo21_r1_p1_1_self_approval_refused_across_mcp_and_http() {
     let mem_put = http_json(
         &s,
         "PUT",
-        &format!("/$/memory/{DS}"),
+        &format!("/$/settings/{DS}/memory"),
         "reviewer-claire",
         Some(&json!({
             "agents": {
@@ -3061,7 +3061,7 @@ roles = ["writers"]
     let put = http_json(
         &s,
         "PUT",
-        "/$/memory/qds",
+        "/$/settings/qds/memory",
         "admin",
         Some(&json!({
             "agents": {
@@ -3474,7 +3474,7 @@ branches = ["main", "proposals.worker-race.*"]
     let put = http_json(
         &s,
         "PUT",
-        "/$/memory/qrace",
+        "/$/settings/qrace/memory",
         "admin",
         Some(&json!({
             "agents": { "worker-race": { "sparqlUpdates": "review" } }
@@ -3609,7 +3609,7 @@ datasets = {{ "qiso" = "write" }}
     let put = http_json(
         &s,
         "PUT",
-        "/$/memory/qiso",
+        "/$/settings/qiso/memory",
         "qadmin",
         Some(&json!({
             "agents": {
@@ -6146,7 +6146,7 @@ async fn demo21_e4_template_review_and_visibility() {
     let settings = http_json(
         &s,
         "PUT",
-        &format!("/$/memory/{DS}"),
+        &format!("/$/settings/{DS}/memory"),
         admin,
         Some(&json!({
             "agents":{"agent-ingester":{"conversationFacts":"review"}}
@@ -6270,7 +6270,7 @@ async fn demo21_e4_template_review_and_visibility() {
             let reset = http_json(
                 &s,
                 "PUT",
-                &format!("/$/memory/{DS}"),
+                &format!("/$/settings/{DS}/memory"),
                 admin,
                 Some(&json!({"agents":{}})),
             )

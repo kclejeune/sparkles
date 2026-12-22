@@ -563,7 +563,11 @@ fn shacl(
         extra_graphs: graphs.extra_graphs,
         exclude_graphs: graphs.exclude_graphs,
         deadline: bound.deadline,
-        cancel: bound.controls.cancel.clone(),
+        cancellation: bound
+            .controls
+            .cancel
+            .clone()
+            .map(|flag| crate::task::Cancellation::from_flags([flag])),
         max_results: bound.controls.max_results,
         ..Default::default()
     };
@@ -656,7 +660,11 @@ fn shex(schema: &str, map: &str, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outc
     bound.check()?;
     let opts = sparkles_shex::ValidateOptions {
         deadline: bound.deadline,
-        cancel: bound.controls.cancel.clone(),
+        cancellation: bound
+            .controls
+            .cancel
+            .clone()
+            .map(|flag| crate::task::Cancellation::from_flags([flag])),
         max_results: bound.controls.max_results,
         selector_query: Some(bound.query_options()),
         ..Default::default()

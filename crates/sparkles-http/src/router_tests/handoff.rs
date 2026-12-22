@@ -210,10 +210,6 @@ async fn small_cursor_exact_parity_across_all_solution_formats() {
             "content-type {fname}"
         );
 
-        let (st_eager, _, body_eager) =
-            post_query(&s.app, "/handoff_parity/sparql?execution=eager", &q, accept).await;
-        assert_eq!(st_eager, StatusCode::OK, "eager {fname}");
-
         if *fname == "native" {
             let a = scrub_native_meta(&body_auto);
             let b = scrub_native_meta(&body_stream);
@@ -223,7 +219,6 @@ async fn small_cursor_exact_parity_across_all_solution_formats() {
             assert_eq!(b["meta"]["status"], "complete");
         } else {
             assert_eq!(body_auto, body_stream, "auto vs streaming {fname}");
-            assert_eq!(body_auto, body_eager, "auto vs eager {fname}");
         }
     }
 
@@ -1032,7 +1027,7 @@ async fn failed_initial_handoff_send_reports_zero_bytes_zero_rows_and_releases_r
 /// RDF/JSON, native JSON, DESCRIBE, and `max_result_bytes`, plus >1 MiB HTTP router parity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graph_cursor_over_threshold_in_place_handoff_and_http_parity() {
-    use crate::cursor::{AutoOutcome, AutoRequest, run_in_place_with_mode};
+    use crate::cursor::{AutoRequest, run_in_place_with_mode};
     use crate::{OutFormat, Params, stream};
     use sparkles::sparql::ExecutionMode;
     use sparkles::sparql::results::SolutionsFormat;
@@ -1083,7 +1078,7 @@ async fn graph_cursor_over_threshold_in_place_handoff_and_http_parity() {
         let params = Params(Default::default());
         let uri: axum::http::Uri = "/gbig_ds/sparql?execution=auto".parse().unwrap();
         let (options, guard) = crate::query_options_for_test(&s.state, &ds);
-        let outcome = run_in_place_with_mode(
+        let resp = run_in_place_with_mode(
             ds.clone(),
             AutoRequest {
                 timeouts: stream::Timeouts::default(),
@@ -1110,9 +1105,6 @@ async fn graph_cursor_over_threshold_in_place_handoff_and_http_parity() {
         )
         .await
         .unwrap_or_else(|e| panic!("graph handoff {name} failed: {} {}", e.0, e.1));
-        let AutoOutcome::Responded(resp) = outcome else {
-            panic!("expected GraphCursor response for {name}");
-        };
         assert_eq!(resp.status(), StatusCode::OK, "graph handoff {name}");
         assert_eq!(
             route_stats::in_place_handoff(key),
@@ -1166,7 +1158,7 @@ async fn graph_cursor_over_threshold_in_place_handoff_and_http_parity() {
     let params = Params(Default::default());
     let uri: axum::http::Uri = "/gbig_ds/sparql?execution=auto".parse().unwrap();
     let (options, guard) = crate::query_options_for_test(&s.state, &ds);
-    let AutoOutcome::Responded(resp) = run_in_place_with_mode(
+    let resp = run_in_place_with_mode(
         ds.clone(),
         AutoRequest {
             timeouts: stream::Timeouts::default(),
@@ -1188,9 +1180,7 @@ async fn graph_cursor_over_threshold_in_place_handoff_and_http_parity() {
         ExecutionMode::Streaming,
     )
     .await
-    .unwrap_or_else(|e| panic!("DESCRIBE handoff failed: {} {}", e.0, e.1)) else {
-        panic!("expected GraphCursor response for DESCRIBE");
-    };
+    .unwrap_or_else(|e| panic!("DESCRIBE handoff failed: {} {}", e.0, e.1));
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(route_stats::in_place_handoff(desc_key), 1);
     let desc_body = axum::body::to_bytes(resp.into_body(), usize::MAX)
@@ -1203,7 +1193,7 @@ async fn graph_cursor_over_threshold_in_place_handoff_and_http_parity() {
     let lim_q = "CONSTRUCT { ?s <urn:gbig:p> ?o } WHERE { ?s <urn:gbig:p> ?o }";
     let lim_key = QuickQueries::key("gbig_ds", lim_q);
     let (options, guard) = crate::query_options_for_test(&s.state, &ds);
-    let AutoOutcome::Responded(resp) = run_in_place_with_mode(
+    let resp = run_in_place_with_mode(
         ds.clone(),
         AutoRequest {
             timeouts: stream::Timeouts::default(),
@@ -1225,9 +1215,7 @@ async fn graph_cursor_over_threshold_in_place_handoff_and_http_parity() {
         ExecutionMode::Streaming,
     )
     .await
-    .unwrap_or_else(|e| panic!("max_result_bytes graph handoff failed: {} {}", e.0, e.1)) else {
-        panic!("expected GraphCursor response for max_result_bytes");
-    };
+    .unwrap_or_else(|e| panic!("max_result_bytes graph handoff failed: {} {}", e.0, e.1));
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(route_stats::in_place_handoff(lim_key), 1);
     let mut stream = resp.into_body().into_data_stream();
@@ -1296,7 +1284,7 @@ async fn algorithm_ask_is_never_remembered_as_quick_or_run_in_place() {
 /// rather than quick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn algorithm_select_and_construct_cursors_report_uses_algorithms_and_never_mark_quick() {
-    use crate::cursor::{AutoOutcome, AutoRequest, run_in_place_with_mode};
+    use crate::cursor::{AutoRequest, run_in_place_with_mode};
     use crate::{OutFormat, Params, stream};
     use sparkles::sparql::results::SolutionsFormat;
     use sparkles::sparql::{
@@ -1377,7 +1365,7 @@ async fn algorithm_select_and_construct_cursors_report_uses_algorithms_and_never
         let key = QuickQueries::key("algo_cur", query);
         crate::QUICK.ignore_time(key);
         let (options, guard) = crate::query_options_for_test(&s.state, &ds);
-        let AutoOutcome::Responded(resp) = run_in_place_with_mode(
+        let resp = run_in_place_with_mode(
             ds.clone(),
             AutoRequest {
                 timeouts: stream::Timeouts::default(),
@@ -1399,9 +1387,7 @@ async fn algorithm_select_and_construct_cursors_report_uses_algorithms_and_never
             ExecutionMode::Streaming,
         )
         .await
-        .unwrap_or_else(|e| panic!("algo in-place {label} failed: {} {}", e.0, e.1)) else {
-            panic!("expected CursorWhole response for algo {label}");
-        };
+        .unwrap_or_else(|e| panic!("algo in-place {label} failed: {} {}", e.0, e.1));
         assert_eq!(resp.status(), StatusCode::OK, "algo {label}");
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1476,16 +1462,6 @@ async fn settled_quick_cursor_stays_in_place_on_subsequent_runs() {
         assert_eq!(route_stats::pool_auto(key), 1);
     }
 
-    let (st_eager, _, body_eager) = post_query(
-        &s.app,
-        "/settled_cur/sparql?execution=eager",
-        q,
-        "text/tab-separated-values",
-    )
-    .await;
-    assert_eq!(st_eager, StatusCode::OK);
-    assert_eq!(body1, body_eager);
-
     let (st_stream, _, body_stream) = post_query(
         &s.app,
         "/settled_cur/sparql?execution=streaming",
@@ -1503,7 +1479,7 @@ async fn settled_quick_cursor_stays_in_place_on_subsequent_runs() {
 /// abort cleanly mid-stream after hand-off commits `200 OK` headers when tripped later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn row_budget_enforced_pre_commit_and_post_handoff() {
-    use crate::cursor::{AutoOutcome, AutoRequest, run_in_place_with_mode};
+    use crate::cursor::{AutoRequest, run_in_place_with_mode};
     use crate::{OutFormat, Params, stream};
     use sparkles::BudgetKind;
     use sparkles::sparql::ExecutionMode;
@@ -1550,7 +1526,7 @@ async fn row_budget_enforced_pre_commit_and_post_handoff() {
     let uri: axum::http::Uri = "/rb_ds/sparql?execution=auto".parse().unwrap();
     let (mut options, guard) = crate::query_options_for_test(&s.state, &ds);
     options.max_rows = Some(100);
-    let AutoOutcome::Responded(resp) = run_in_place_with_mode(
+    let resp = run_in_place_with_mode(
         ds.clone(),
         AutoRequest {
             timeouts: stream::Timeouts::default(),
@@ -1572,9 +1548,7 @@ async fn row_budget_enforced_pre_commit_and_post_handoff() {
         ExecutionMode::Streaming,
     )
     .await
-    .unwrap_or_else(|e| panic!("in-place pre-commit row budget failed: {} {}", e.0, e.1)) else {
-        panic!("expected CursorFailed response");
-    };
+    .unwrap_or_else(|e| panic!("in-place pre-commit row budget failed: {} {}", e.0, e.1));
     assert_eq!(resp.status(), StatusCode::INSUFFICIENT_STORAGE);
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
@@ -1608,7 +1582,7 @@ async fn row_budget_enforced_pre_commit_and_post_handoff() {
     let key_mid = QuickQueries::key("rb_ds", q_mid);
     let (mut options, guard) = crate::query_options_for_test(&s.state, &ds);
     options.max_rows = Some(4500);
-    let AutoOutcome::Responded(resp) = run_in_place_with_mode(
+    let resp = run_in_place_with_mode(
         ds.clone(),
         AutoRequest {
             timeouts: stream::Timeouts::default(),
@@ -1630,9 +1604,7 @@ async fn row_budget_enforced_pre_commit_and_post_handoff() {
         ExecutionMode::Streaming,
     )
     .await
-    .unwrap_or_else(|e| panic!("in-place post-handoff row budget failed: {} {}", e.0, e.1)) else {
-        panic!("expected CursorHandoff response");
-    };
+    .unwrap_or_else(|e| panic!("in-place post-handoff row budget failed: {} {}", e.0, e.1));
     assert_eq!(
         resp.status(),
         StatusCode::OK,
@@ -1712,7 +1684,7 @@ async fn row_budget_enforced_pre_commit_and_post_handoff() {
     let key_mid_prod = QuickQueries::key("rb_ds", q_mid_prod);
     let (mut options, guard) = crate::query_options_for_test(&s.state, &ds);
     options.max_rows_produced = Some(9000);
-    let AutoOutcome::Responded(resp) = run_in_place_with_mode(
+    let resp = run_in_place_with_mode(
         ds.clone(),
         AutoRequest {
             timeouts: stream::Timeouts::default(),
@@ -1739,9 +1711,7 @@ async fn row_budget_enforced_pre_commit_and_post_handoff() {
             "in-place post-handoff rows-produced budget failed: {} {}",
             e.0, e.1
         )
-    }) else {
-        panic!("expected CursorHandoff response for max-rows-produced");
-    };
+    });
     assert_eq!(
         resp.status(),
         StatusCode::OK,

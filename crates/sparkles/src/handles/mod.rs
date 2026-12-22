@@ -73,6 +73,12 @@ pub use views::Views;
 use crate::Dataset;
 
 impl Dataset {
+    /// Transport-free agent-memory operations (`recall`, `link_entities`,
+    /// `assert_facts`, `shape_template`) running directly against this dataset.
+    pub fn agent_memory(&self) -> crate::agent_memory::AgentMemory {
+        crate::agent_memory::AgentMemory::new(self.clone())
+    }
+
     /// The named snapshots (pinned commits).
     pub fn snapshots(&self) -> Snapshots {
         Snapshots { ds: self.clone() }

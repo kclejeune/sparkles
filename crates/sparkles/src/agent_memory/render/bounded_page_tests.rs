@@ -8,7 +8,7 @@ fn owned_page(
 ) -> Result<CompactPage> {
     super::owned_page(page, prefixes, json, budget).map(|(response, _)| response)
 }
-use sparkles::{
+use crate::{
     access::Preparation,
     sparql::{self, QueryKind, QueryOptions, pool::QueryPool},
     store::{Store, StoreOptions},
@@ -176,7 +176,7 @@ fn compact_page_real_refusal_and_final_clone_preserve_original_receiver() {
     for json in [false, true] {
         assert!(
             matches!(owned_page(&page, &prefixes, json, &small), Err(Error::BudgetExceeded(b))
-                if b.kind == sparkles::BudgetKind::Memory && b.limit == 4096)
+                if b.kind == crate::BudgetKind::Memory && b.limit == 4096)
         );
     }
 }

@@ -93,7 +93,7 @@ for ds in lucene snowball; do
   else
     for l in en fr es it pt de nl ru sv; do args+=(--language "$l"); done
   fi
-  "$SPARKLES" text-index --loc "$WORK/$ds.db" \
+  "$SPARKLES" index text build --loc "$WORK/$ds.db" \
     --predicate http://www.w3.org/2000/01/rdf-schema#label "${args[@]}" > "$WORK/$ds-text.log" 2>&1
 done
 

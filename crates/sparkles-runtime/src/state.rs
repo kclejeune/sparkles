@@ -529,8 +529,6 @@ pub struct AppState {
     /// the memory profile and the admission wait of the query memory pool
     pub admission: crate::server_memory::Admission,
     pub default_timeout: std::time::Duration,
-    /// how a query runs when its request names no `execution` (`serve --default-execution`)
-    pub default_execution: sparkles::sparql::ExecutionMode,
     pub read_only: bool,
     /// Permit validated write previews on a read-only server.
     pub allow_dry_runs: bool,
@@ -1208,7 +1206,7 @@ impl Default for FormatConf {
         FormatConf {
             endpoint: FormatEndpoint::On,
             max_bytes: Some(16 << 20),
-            memory_bytes: Some(512 << 20),
+            memory_bytes: Some(crate::server_memory::default_format_memory_mb() << 20),
             timeout: std::time::Duration::from_secs(10),
             permits: Arc::new(tokio::sync::Semaphore::new(cores)),
         }
@@ -1283,7 +1281,11 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
-            query_memory_bytes: Some(8 << 30),
+            query_memory_bytes: crate::server_memory::query_memory_bytes(
+                None,
+                crate::server_memory::Profile::Default,
+                None,
+            ),
             classify_memory_bytes: None,
             max_ontology_triples: 5_000_000,
             max_result_bytes: Some(1 << 30),
@@ -1452,7 +1454,6 @@ impl AppState {
             started_at: now(),
             store_opts,
             default_timeout,
-            default_execution: Default::default(),
             stream_idle_timeout: std::time::Duration::from_secs(60),
             stream_transfer_timeout: None,
             read_only: false,
@@ -1498,7 +1499,7 @@ impl AppState {
             replication: crate::replication::ReplicationManager::disabled(),
             #[cfg(feature = "backup")]
             backup: None,
-            task_queue: TaskQueue::new(DEFAULT_MAX_TASKS),
+            task_queue: TaskQueue::new(default_max_tasks()),
             #[cfg(feature = "fmt")]
             format: FormatConf::default(),
             #[cfg(feature = "mcp")]
@@ -1550,7 +1551,6 @@ impl AppState {
             started_at: now(),
             store_opts,
             default_timeout,
-            default_execution: Default::default(),
             stream_idle_timeout: std::time::Duration::from_secs(60),
             stream_transfer_timeout: None,
             read_only: false,
@@ -1587,7 +1587,7 @@ impl AppState {
             replication: crate::replication::ReplicationManager::disabled(),
             #[cfg(feature = "backup")]
             backup: None,
-            task_queue: TaskQueue::new(DEFAULT_MAX_TASKS),
+            task_queue: TaskQueue::new(default_max_tasks()),
             #[cfg(feature = "fmt")]
             format: FormatConf::default(),
             #[cfg(feature = "mcp")]
@@ -2861,11 +2861,40 @@ pub const FINISHED_TASKS_KEPT: usize = 200;
 /// Tasks that may wait for a slot at once; further starts are refused (`503`).
 pub const MAX_QUEUED_TASKS: usize = 1000;
 
-/// Background tasks running at once by default (`serve --max-tasks`).
+/// Upper bound for background tasks running at once by default (`serve --max-tasks`).
 pub const DEFAULT_MAX_TASKS: usize = 4;
 
-/// Clones running at once by default (`serve --max-clones`), within `--max-tasks`.
+/// Upper bound for clones running at once by default (`serve --max-clones`), within `--max-tasks`.
 pub const DEFAULT_MAX_CLONES: usize = 2;
+
+/// CPU-aware default for `--max-tasks`.
+pub fn default_max_tasks_for(cores: usize) -> usize {
+    cores.div_ceil(2).clamp(2, 8)
+}
+
+pub fn default_max_tasks() -> usize {
+    let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+    default_max_tasks_for(cores)
+}
+
+/// CPU-aware default for `--max-clones`, bounded within `max_tasks`.
+pub fn default_max_clones_for(max_tasks: usize) -> usize {
+    (max_tasks / 2).max(1)
+}
+
+pub fn default_max_clones() -> usize {
+    default_max_clones_for(default_max_tasks())
+}
+
+/// CPU-aware default for `--backup-max-tasks`.
+pub fn default_backup_max_tasks_for(cores: usize) -> usize {
+    (cores / 4).clamp(1, 4)
+}
+
+pub fn default_backup_max_tasks() -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    default_backup_max_tasks_for(cores)
+}
 
 /// The background task slots: at most `max` tasks run at once (each on its own
 /// thread), and at most the limit of their kind for the kinds that have one (clones:
@@ -2902,7 +2931,10 @@ impl TaskQueue {
     pub fn new(max: usize) -> TaskQueue {
         TaskQueue {
             max: std::sync::atomic::AtomicUsize::new(max),
-            kind_max: Mutex::new(BTreeMap::from([("clone".to_string(), DEFAULT_MAX_CLONES)])),
+            kind_max: Mutex::new(BTreeMap::from([(
+                "clone".to_string(),
+                default_max_clones_for(max),
+            )])),
             inner: Mutex::new(QueueState::default()),
         }
     }

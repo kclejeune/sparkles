@@ -446,7 +446,7 @@ impl Tools<'_> {
                     definition_ok(&def)?;
                     #[cfg(feature = "ontology")]
                     sparkles_runtime::jobs::classify::check_submission(st, &ds, name, &def, p)
-                        .map_err(ToolError::from_api)?;
+                        .map_err(super::errors::from_api)?;
                     let mut s = Submission::new(
                         &def,
                         a.payload.unwrap_or_default(),

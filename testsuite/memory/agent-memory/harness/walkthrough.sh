@@ -108,7 +108,7 @@ if [ "${MODE}" = "dry-run" ]; then
   echo ""
   echo "==> Step 2 [HTTP / MCP, runnable today]: Configure C25 evidence settings and propose/review/withdraw claims"
   echo "    Note: Live MCP write tools require server update enablement (--allow-update / --mcp-allow-update) and caller write grants."
-  echo "    PUT  ${SERVER_URL}/\$/evidence/${DATASET}/settings   (body: manifest.json#evidenceSettings)"
+  echo "    PATCH ${SERVER_URL}/\$/settings/${DATASET}/evidence  (body: manifest.json#evidenceSettings)"
   echo "    POST ${SERVER_URL}/${DATASET}/claims               (idempotencyKey: demo-2.1-ingest-handover-2026-01)"
   echo "    MCP  propose_claims                                (--profile memory)"
   echo "    POST ${SERVER_URL}/${DATASET}/claims/review        (policy: ops-memory, policyVersion: 1, ifHead: <head>, supersedes: <prior>)"
@@ -204,10 +204,10 @@ import json, pathlib, sys
 m = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 print(json.dumps(m["evidenceSettings"]))
 ' "${DEMO_DIR}/manifest.json" | curl -fsS "${AUTH_ARGS[@]}" \
-  -X PUT \
+  -X PATCH \
   -H "Content-Type: application/json" \
   --data-binary @- \
-  "${SERVER_URL}/\$/evidence/${DATASET}/settings" > /dev/null
+  "${SERVER_URL}/\$/settings/${DATASET}/evidence" > /dev/null
 
 echo "    Executing propose-and-replay contract scenario via POST /${DATASET}/claims"
 PROPOSAL_JSON="$(python3 -B -c '

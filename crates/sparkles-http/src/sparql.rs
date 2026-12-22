@@ -270,15 +270,6 @@ pub async fn warm_up_query(
     .await
 }
 
-/// What the blocking part of a query gave: a materialized result, or a cursor that
-/// automatic execution opened. The result stays unboxed: it is moved once, and every
-/// eager query would pay for a box.
-#[allow(clippy::large_enum_variant)]
-pub(super) enum Ran {
-    Eager(sparkles::sparql::QueryResult),
-    Cursor(Box<sparkles::sparql::QueryExecution>),
-}
-
 pub(super) const SPARKLES_GRAPH_SCOPE: &str = "sparkles-graph-scope";
 
 /// A commit does not pin the store's union setting. Bind it and the protocol
@@ -375,12 +366,14 @@ async fn run_query_text(
     let io = io_profile(&params, &p)?;
     let requested = match params.get("execution") {
         None => None,
-        Some(name) => Some(sparkles::sparql::ExecutionMode::parse(name).ok_or_else(|| {
-            err(
+        Some("auto") => Some(sparkles::sparql::ExecutionMode::Auto),
+        Some("streaming") => Some(sparkles::sparql::ExecutionMode::Streaming),
+        Some(_) => {
+            return Err(err(
                 StatusCode::BAD_REQUEST,
-                "execution must be eager, streaming or auto",
-            )
-        })?),
+                "execution must be auto or streaming",
+            ));
+        }
     };
     let mut opts = CallerContext::for_caller(&st, &ds, &p)
         .options(&params, sparkles_runtime::auth::Endpoint::Query);
@@ -452,16 +445,13 @@ async fn run_query_text(
     // otherwise name for nobody (item 180).
     opts.no_plan_patterns = sfmt != SolutionsFormat::Sparkles && !native_graph;
     // Automatic execution streams every query from its cursor and commits the response
-    // once the body is known or outgrows the response buffer. The policy runs a request
-    // with initial bindings eagerly, as it did when they ruled out every automatic plan.
+    // once the body is known or outgrows the response buffer.
     let execution = sparkles::sparql::choose_execution(&sparkles::sparql::Consumer {
         requested,
-        default: st.default_execution,
         initial_bindings: !bindings.initial.is_empty() || !bindings.lists.is_empty(),
         ..Default::default()
     })
     .map_err(|e| err(StatusCode::BAD_REQUEST, e.message()))?;
-    let auto = execution == sparkles::sparql::ExecutionMode::Auto;
     if execution == sparkles::sparql::ExecutionMode::Streaming {
         opts.initial_bindings = bindings.initial;
         opts.list_bindings = bindings.lists;
@@ -563,251 +553,30 @@ async fn run_query_text(
     };
     #[cfg(not(test))]
     let force_pool = false;
-    let (r, seq, resolved, t0, _began, cancel_guard, prefixes) = if auto {
-        let auto_req = cursor::AutoRequest {
-            timeouts: stream_timeouts(&st),
-            query: query.text,
-            options: opts,
-            at,
-            params: &params,
-            uri: &uri,
-            guard: _cancel_on_drop,
-            limit,
-            format: sfmt,
-            thrift,
-            rdf_format: rfmt,
-            native_graph,
-            prefixes,
-            io: io.clone(),
-            quick_key,
-        };
-        let outcome = if in_place && !force_pool {
-            inline::note_in_place(quick_key);
-            cursor::run_in_place(ds.clone(), auto_req, formats).await?
-        } else {
-            cursor::run_auto_pool(ds.clone(), auto_req, formats, query._body).await?
-        };
-        match outcome {
-            cursor::AutoOutcome::Responded(resp) => return Ok(with_scope(resp)),
-            cursor::AutoOutcome::Eager {
-                result,
-                seq,
-                resolved,
-                t0,
-                began,
-                guard,
-                prefixes,
-            } => (result, seq, resolved, t0, began, guard, prefixes),
-        }
+    let auto_req = cursor::AutoRequest {
+        timeouts: stream_timeouts(&st),
+        query: query.text,
+        options: opts,
+        at,
+        params: &params,
+        uri: &uri,
+        guard: _cancel_on_drop,
+        limit,
+        format: sfmt,
+        thrift,
+        rdf_format: rfmt,
+        native_graph,
+        prefixes,
+        io: io.clone(),
+        quick_key,
+    };
+    let resp = if in_place && !force_pool {
+        inline::note_in_place(quick_key);
+        cursor::run_in_place(ds.clone(), auto_req, formats).await?
     } else {
-        // Collected execution, which `execution=eager` asks for.
-        let failed_plan = sfmt == SolutionsFormat::Sparkles;
-        let run = {
-            let ds = ds.clone();
-            move || {
-                let t = std::time::Instant::now();
-                let t0 = sparkles_runtime::otel::start();
-                let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &opts)?;
-                let seq = snap.commit;
-                #[cfg(all(test, feature = "reasoning"))]
-                crate::router_tests::reasoning::change_on_read(&ds, false);
-                let ran = parse_cache::query_with_plan_cached(snap, &query, &opts);
-                let r = match ran {
-                    Ok(r) => r,
-                    Err(f) => {
-                        let mut e: ApiError = f.error.into();
-                        if failed_plan
-                            && let (Some(plan), Some(body)) = (f.plan, e.1.as_object_mut())
-                        {
-                            let value =
-                                sparkles::sparql::depth::with_stack(plan.depth(), move || {
-                                    serde_json::to_value(&plan).unwrap_or_default()
-                                });
-                            body.insert("plan".into(), value);
-                            body.insert("commit".into(), seq.into());
-                        }
-                        return Err(e);
-                    }
-                };
-                tracing::debug!(target: "sparkles::http", "query executed in {:?} ({} results)", t.elapsed(), r.len());
-                Ok((r, seq, resolved, t0, t))
-            }
-        };
-        let ran = if in_place {
-            inline::note_in_place(quick_key);
-            inline::run(run).and_then(|r| r)
-        } else {
-            blocking(run).await
-        };
-        if ran.is_err() {
-            // a query that failed (a timeout, say) is not known to be quick any more
-            QUICK.record(quick_key, f64::INFINITY);
-        }
-        let (r, seq, resolved, t0, began) = ran.map_err(|e| with_timeout(e, timeout))?;
-        (r, seq, resolved, t0, began, _cancel_on_drop, prefixes)
+        cursor::run_auto_pool(ds.clone(), auto_req, formats, query._body).await?
     };
-    let algorithmic = r.uses_algorithms();
-    let metadata = r.clone();
-    let derived = metadata.reasoning();
-    #[cfg(all(test, feature = "reasoning"))]
-    crate::router_tests::reasoning::change_on_read(&ds, true);
-    let query_ms = r.timing.total_ms;
-    let cells = r.len().saturating_mul(r.variables().len().max(3));
-    let truncated = r.describe_truncated;
-    let selected = formats.check(r.kind)?;
-    if let Some(l) = limit
-        && r.kind == QueryKind::Select
-        && !thrift
-    {
-        // refuse before serializing when even the smallest encoding is too large
-        let rows = send.map_or(r.len(), |s| s.min(r.len()));
-        let min = sfmt.min_bytes(rows, r.variables().len());
-        if min > l {
-            return Err(Error::BudgetExceeded(sparkles::Budget {
-                kind: BudgetKind::ResultBytes,
-                limit: l,
-                requested: min,
-            })
-            .into());
-        }
-    }
-    let ct = selected.media_type().to_owned();
-    // Fuseki's `force-accept`: the same body, labelled plain text (for browsers)
-    let ct = if params.has("force-accept") {
-        "text/plain; charset=utf-8".to_string()
-    } else {
-        ct
-    };
-    let report = RequestReport {
-        operation: Some(Op::Query),
-        rows: Some(r.len() as u64),
-        mem_peak_bytes: Some(r.mem_peak_bytes),
-        rows_produced: Some(r.rows_produced),
-        timing: Some(r.timing.clone()),
-        geo_work: sparkles_runtime::geo::plan_work(r.plan()),
-        ..Default::default()
-    };
-    // The repeatable serializer owns and borrows the immutable result on each
-    // attempt; a bounded trial can retry without cloning its tables.
-    let dataset_id = ds.store.dataset_id().to_string();
-    let attempted_ms = std::cell::Cell::new(0.0);
-    // the rows the last attempt wrote whole, for the report of a body it stopped partway
-    let sent_rows = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let rows_written = sent_rows.clone();
-    // The retained answer decodes under the query's own cancel flag, so the request's
-    // cancel guard must outlive the handler while a streamed body is written. The
-    // response body holds it, so a client that leaves still cancels the writer.
-    let write = move |w: &mut LimitedWriter<stream::SwitchWriter>| -> sparkles::Result<()> {
-        let ts = std::time::Instant::now();
-        let sent = results::RowCount::with_ledger(w.get_ref().ledger());
-        let written = serialize_result(
-            &r,
-            w,
-            selected,
-            send,
-            &prefixes,
-            seq,
-            &dataset_id,
-            io.as_deref(),
-            &sent,
-        );
-        rows_written.store(sent.get(), std::sync::atomic::Ordering::Relaxed);
-        // phase spans once serialization has ended (the request span is current here)
-        attempted_ms.set(attempted_ms.get() + ts.elapsed().as_secs_f64() * 1000.0);
-        if !w.get_ref().deferred() {
-            sparkles_runtime::otel::query_done(t0, &r, attempted_ms.get());
-        }
-        written
-    };
-    // A streamed body is reported once it ends, as a cursor's is, so that a body that
-    // the result-size budget or an error stopped partway is logged with its outcome and
-    // the rows it holds instead of as a complete answer.
-    let deferred = sparkles_runtime::obs::DeferredReport::default();
-    let stream_report = deferred.clone();
-    let streamed_base = report.clone();
-    let on_stream_end = move |end: stream::StreamEnd| {
-        stream_end_log("query", &end);
-        let (outcome, budget) = end.outcome();
-        // the same rule as the cursor route's, which a pre-commit failure never reaches
-        // here today, since its error response is logged from its own report
-        let rows = end.reported_rows(
-            Some(sent_rows.load(std::sync::atomic::Ordering::Relaxed)),
-            streamed_base.rows,
-        );
-        stream_report.producer_done(RequestReport {
-            outcome,
-            budget,
-            rows,
-            response_bytes: Some(end.bytes),
-            serialize_ms: Some(end.serialize_ms),
-            ..streamed_base
-        });
-    };
-    // Try small answers in place; actual encoded bytes decide whether the answer
-    // must switch to the blocking serializer, even with very few result cells.
-    let body = if in_place && cells <= inline::QUICK_RESULT_CELLS {
-        stream::serialize_quick_timed(limit, stream_timeouts(&st), write, on_stream_end).await
-    } else {
-        stream::serialize_timed(limit, stream_timeouts(&st), write, on_stream_end).await
-    };
-    // a run whose answer could not be written is not known to be quick any more
-    let body = body.inspect_err(|_| QUICK.record(quick_key, f64::INFINITY))?;
-    let abort = body.abort_handle();
-    let (body, report, deferred) = match body {
-        stream::Serialized::Whole { body, serialize_ms } => {
-            let ms = if algorithmic {
-                f64::INFINITY
-            } else {
-                query_ms + serialize_ms
-            };
-            QUICK.record(quick_key, ms);
-            let report = RequestReport {
-                response_bytes: Some(body.len() as u64),
-                serialize_ms: Some(serialize_ms),
-                ..report
-            };
-            (axum::body::Body::from(body), report, None)
-        }
-        stream::Serialized::Streamed(body) | stream::Serialized::Timed { body, .. } => {
-            QUICK.record(quick_key, f64::INFINITY);
-            let body = axum::body::Body::new(CancelBody {
-                inner: body,
-                _cancel: cancel_guard,
-            });
-            (body, report, Some(deferred))
-        }
-    };
-    let mut resp = with_commit(
-        ([(header::CONTENT_TYPE, ct)], body).into_response(),
-        &ds,
-        seq,
-    );
-    if truncated {
-        resp.headers_mut().insert(
-            describe::SPARKLES_DESCRIBE_TRUNCATED,
-            header::HeaderValue::from_static("true"),
-        );
-    }
-    let resp = history::history_headers(resp, resolved.as_ref(), &uri);
-    let mut resp = inferences.headers(
-        resp,
-        &ds,
-        seq,
-        resolved.as_ref().is_some_and(|r| r.historical),
-        derived,
-        metadata.read_warning(),
-    );
-    if let Some(abort) = abort {
-        resp.extensions_mut().insert(abort);
-    }
-    let mut resp = with_scope(resp);
-    match deferred {
-        Some(deferred) => {
-            resp.extensions_mut().insert(deferred);
-            Ok(resp)
-        }
-        None => Ok(report.attach(resp)),
-    }
+    Ok(with_scope(resp))
 }
 
 /// The I/O profile a request asked for with `profile=io`, started before the query is

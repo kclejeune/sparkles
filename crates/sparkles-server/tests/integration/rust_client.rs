@@ -27,7 +27,6 @@ struct Server {
 fn serve(dir: &Path, extra: &[&str]) -> Server {
     let (child, port) = common::ServerProcess::start(
         common::serve()
-            .args(["--idle-release-ms", "0"])
             .args(extra)
             .arg("--data")
             .arg(dir.join("data")),

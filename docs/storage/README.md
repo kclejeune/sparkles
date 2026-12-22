@@ -106,7 +106,7 @@ A source load restricted to particular graphs requires per-quad checks in a tran
 
 Write guards inspect either candidate before publication; rejections keep the prior head. Rebuilds swap `CURRENT` atomically; ordinary commits sync WAL and new terms before publishing ([commit sequence](../ARCHITECTURE.md#the-commit-boundary-durability-validation-and-previews)). Readers and the writer share [persistent delta and control maps](../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome).
 
-[Group commit](../specs/X09-group-commit-by-default.md) shares one durability fence across updates, Graph Store writes, uploads, and patches, including datasets with SHACL guards or secondary indexes (disable with `--no-group-commit` or `SPARKLES_GROUP_COMMIT=off`). Preallocated writes ≤ 64 KiB use FUA write-through handles with `fdatasync` fallback. Each dataset queues up to 64 commits or 4 MiB ([write benchmarks](../benchmarks/writes/RESULTS.md#durable-commit-latency): 15–21 MiB RSS with 16 writers at 10.5M triples).
+[Group commit](../specs/X09-group-commit-by-default.md) shares one durability fence across updates, Graph Store writes, uploads, and patches, including datasets with SHACL guards or secondary indexes (disable with `SPARKLES_GROUP_COMMIT=off`). Preallocated writes ≤ 64 KiB use FUA write-through handles with `fdatasync` fallback. Each dataset queues up to 64 commits or 4 MiB ([write benchmarks](../benchmarks/writes/RESULTS.md#durable-commit-latency): 15–21 MiB RSS with 16 writers at 10.5M triples).
 
 [Durable jobs](../specs/C26-durable-jobs-and-delivery.md#7-persistence-recovery-and-compatibility) checkpoint a control keyspace (default cap 256 MiB) to `control.bin` alongside WAL v3 and `control.log`.
 

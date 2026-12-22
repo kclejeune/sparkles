@@ -2452,9 +2452,7 @@ mod index_impl {
         /// Opens an existing persistent index at `dir`.
         ///
         /// Format version 3 opens writable and verifies pinned dictionary fingerprints and
-        /// the committed format payload. Legacy single-field format versions 1 and 2 open
-        /// in read-only compatibility mode (returning quad/literal-level hits with lossless
-        /// Sparkles term-key decoding). Unknown, out-of-range, or malformed format versions
+        /// the committed format payload. Unknown, out-of-range, or malformed format versions
         /// are refused.
         pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
             Self::open_inner(dir.as_ref(), EntityMemoryBudget::default(), false)

@@ -55,10 +55,16 @@ pub(crate) fn store_opts(cli: &StoreArgs) -> StoreOptions {
     let flags = cache_flags(cli);
     #[cfg(feature = "reasoning")]
     sparkles_reasoner::tables::set_capacity(server_memory::derived_table_cache_bytes(&flags));
-    sparkles::vector::set_budget(cli.vector_memory_mb << 20);
+    let vector_memory_mb = cli
+        .vector_memory_mb
+        .unwrap_or_else(server_memory::default_vector_memory_mb);
+    sparkles::vector::set_budget(vector_memory_mb << 20);
     let sizes = server_memory::cache_sizes(&flags);
     sparkles::algo::pool::configure(cli.algo_threads, cli.algo_max_threads_per_call);
-    sparkles::algo::cache::set_limit(cli.algo_cache_mb << 20);
+    let algo_cache_mb = cli
+        .algo_cache_mb
+        .unwrap_or_else(server_memory::default_algo_cache_mb);
+    sparkles::algo::cache::set_limit(algo_cache_mb << 20);
     sparkles::algo::pool::set_exact_betweenness_max(cli.algo_exact_betweenness_max);
     auth::set_service_cache_mgmt(cli.service_cache_mgmt);
     StoreOptions {
@@ -80,12 +86,8 @@ pub(crate) fn store_opts(cli: &StoreArgs) -> StoreOptions {
         max_branch_depth: cli.max_branch_depth,
         max_prefixes: cli.max_prefixes,
         commit_digests: cli.commit_digests,
-        wal_prealloc_bytes: cli.wal_prealloc_kb << 10,
         group_commit: {
-            let (on, warning) = group_commit_setting(
-                cli.no_group_commit,
-                std::env::var("SPARKLES_GROUP_COMMIT").ok(),
-            );
+            let (on, warning) = group_commit_setting(std::env::var("SPARKLES_GROUP_COMMIT").ok());
             if let Some(w) = warning {
                 tracing::warn!(target: "sparkles::server", "{w}");
             }
@@ -95,7 +97,10 @@ pub(crate) fn store_opts(cli: &StoreArgs) -> StoreOptions {
         change_log_max_bytes: cli.change_log_mb << 20,
         build: sparkles::builder::BuildOptions {
             patterns: !cli.no_patterns,
-            pattern_bytes: cli.pattern_memory_mb << 20,
+            pattern_bytes: cli
+                .pattern_memory_mb
+                .unwrap_or_else(server_memory::default_pattern_memory_mb)
+                << 20,
             vocab_codec: cli.vocab_codec,
             ..Default::default()
         },
@@ -484,32 +489,25 @@ pub(crate) fn validation_timeout(seconds: Option<f64>) -> Option<Duration> {
     })
 }
 
-/// Whether persistent stores group commits: on unless `--no-group-commit` is given or
-/// `SPARKLES_GROUP_COMMIT` is `off`, `false`, `no` or `0`. `on`, `true`, `yes`, `1` and an
-/// empty value keep it on. Any other value keeps it on too, with a warning to log, so a
-/// typo in an attempt to turn it off is not silent.
-pub(crate) fn group_commit_setting(no_flag: bool, env: Option<String>) -> (bool, Option<String>) {
+/// Whether persistent stores group commits: on unless `SPARKLES_GROUP_COMMIT` is `off`,
+/// `false`, `no` or `0`. `on`, `true`, `yes`, `1` and an empty value keep it on. Any other
+/// value keeps it on too, with a warning to log, so a typo in an attempt to turn it off is
+/// not silent.
+pub(crate) fn group_commit_setting(env: Option<String>) -> (bool, Option<String>) {
     let v = env.as_deref().map(|v| v.trim().to_ascii_lowercase());
-    let (on, warning) = match v.as_deref() {
+    match v.as_deref() {
         None | Some("" | "on" | "true" | "yes" | "1") => (true, None),
         Some("off" | "false" | "no" | "0") => (false, None),
         Some(_) => {
             let v = env.as_deref().unwrap_or_default();
             (
                 true,
-                Some(if no_flag {
-                    format!(
-                        "SPARKLES_GROUP_COMMIT={v} is not recognised and is ignored; --no-group-commit turns group commit off"
-                    )
-                } else {
-                    format!(
-                        "SPARKLES_GROUP_COMMIT={v} is not recognised, so group commit stays on; use off to turn it off"
-                    )
-                }),
+                Some(format!(
+                    "SPARKLES_GROUP_COMMIT={v} is not recognised, so group commit stays on; use off to turn it off"
+                )),
             )
         }
-    };
-    (on && !no_flag, warning)
+    }
 }
 
 /// Check all input selectors before any of them can consume stdin.
@@ -541,20 +539,14 @@ mod group_options_tests {
     use clap::Parser;
 
     #[test]
-    fn group_commit_is_on_by_default_and_turned_off_by_flag_or_variable() {
+    fn group_commit_is_on_by_default_and_turned_off_by_variable() {
         // The complete CLI parser needs the same stack as the server workers,
         // rather than the test harness's smaller default thread stack.
         std::thread::Builder::new()
             .stack_size(THREAD_STACK)
             .spawn(|| {
-                let default = Cli::try_parse_from(["sparkles", "serve"]).unwrap();
-                assert!(!default.store.no_group_commit);
-                let off = Cli::try_parse_from(["sparkles", "--no-group-commit", "serve"]).unwrap();
-                assert!(off.store.no_group_commit);
-                let after =
-                    Cli::try_parse_from(["sparkles", "serve", "--no-group-commit"]).unwrap();
-                assert!(after.store.no_group_commit);
-                // the experimental opt-in is gone, now that grouping is the default
+                assert!(Cli::try_parse_from(["sparkles", "serve"]).is_ok());
+                assert!(Cli::try_parse_from(["sparkles", "--no-group-commit", "serve"]).is_err());
                 assert!(
                     Cli::try_parse_from(["sparkles", "--experimental-group-commit", "serve"])
                         .is_err()
@@ -563,37 +555,19 @@ mod group_options_tests {
             .unwrap()
             .join()
             .unwrap();
-        assert_eq!(group_commit_setting(false, None), (true, None));
-        assert_eq!(group_commit_setting(true, None), (false, None));
+        assert_eq!(group_commit_setting(None), (true, None));
         for v in ["off", "OFF", "false", "no", " 0 "] {
-            assert_eq!(
-                group_commit_setting(false, Some(v.into())),
-                (false, None),
-                "{v}"
-            );
+            assert_eq!(group_commit_setting(Some(v.into())), (false, None), "{v}");
         }
         for v in ["on", "1", "true", "yes", ""] {
-            assert_eq!(
-                group_commit_setting(false, Some(v.into())),
-                (true, None),
-                "{v}"
-            );
+            assert_eq!(group_commit_setting(Some(v.into())), (true, None), "{v}");
         }
-        assert_eq!(group_commit_setting(true, Some("on".into())), (false, None));
         // an unrecognised value keeps the default and says so
         for v in ["disabled", "none", "of"] {
-            let (on, warning) = group_commit_setting(false, Some(v.into()));
+            let (on, warning) = group_commit_setting(Some(v.into()));
             assert!(on, "{v}");
             assert!(warning.is_some_and(|w| w.contains(v)), "{v}");
         }
-        // with the flag the warning does not claim that grouping stays on
-        let (on, warning) = group_commit_setting(true, Some("disabled".into()));
-        assert!(!on);
-        let warning = warning.unwrap();
-        assert!(
-            warning.contains("--no-group-commit") && !warning.contains("stays on"),
-            "{warning}"
-        );
     }
 }
 

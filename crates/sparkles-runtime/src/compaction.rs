@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use serde_json::{Value as J, json};
 use sparkles::store::{
     AutoCompactionOptions, CompactOptions, CompactReport, CompactionPolicy, CompactionSettings,
-    PartialMode, Trigger,
+    Trigger,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -686,98 +686,31 @@ pub fn metrics(st: &AppState, out: &mut String) {
     }
 }
 
-/// The `serve` flags of automatic compaction. `--no-auto-compact` and
-/// `--auto-compact-max-running` are listed in `serve --help`. The thresholds, rates
-/// and the partial-rewrite mode are tuning knobs whose defaults suit most servers, and
-/// are hidden from it; they still parse, and a dataset's compaction settings override
-/// them (docs/USAGE.md lists them).
+/// The `serve` flags of automatic compaction. Per-dataset thresholds, rates and
+/// partial-rewrite settings live in `PUT /$/compaction/{ds}` (`compaction.json`).
 #[derive(clap::Args, Debug, Clone)]
 pub struct AutoCompactArgs {
     /// Never compact automatically (POST /$/compact/{ds} and `sparkles compact` still
     /// work)
     #[arg(long)]
     pub no_auto_compact: bool,
-    /// Automatic compaction: no trigger on the number of quads, idle time or age fires
-    /// with a smaller delta (inserted plus deleted quads)
-    #[arg(long, hide = true, value_name = "N", default_value_t = 10_000)]
-    pub auto_compact_min_quads: u64,
-    /// Automatic compaction: compact once the delta reaches the minimum plus this share
-    /// of the base index's quads
-    #[arg(long, hide = true, value_name = "R", default_value_t = 0.05)]
-    pub auto_compact_ratio: f64,
-    /// Automatic compaction: compact at this many delta quads, whatever the base (0: no
-    /// limit)
-    #[arg(long, hide = true, value_name = "N", default_value_t = 1_000_000)]
-    pub auto_compact_max_quads: u64,
-    /// Automatic compaction: compact when the delta takes about this many MiB of memory
-    /// (0: no limit)
-    #[arg(long, hide = true, value_name = "MIB", default_value_t = 512)]
-    pub auto_compact_max_delta_mb: u64,
-    /// Automatic compaction: compact when the write-ahead log passes this many MiB (0:
-    /// no limit)
-    #[arg(long, hide = true, value_name = "MIB", default_value_t = 1024)]
-    pub auto_compact_max_wal_mb: u64,
-    /// Automatic compaction: compact a delta of at least the minimum once no commit has
-    /// been made for this many seconds (0: off)
-    #[arg(long, hide = true, value_name = "SECS", default_value_t = 300)]
-    pub auto_compact_idle: u64,
-    /// Automatic compaction: compact when the oldest change not compacted is this many
-    /// seconds old (0: off)
-    #[arg(long, hide = true, value_name = "SECS", default_value_t = 86_400)]
-    pub auto_compact_max_age: u64,
-    /// Automatic compaction: start none sooner than this many seconds after the
-    /// previous compaction of the dataset ended
-    #[arg(long, hide = true, value_name = "SECS", default_value_t = 60)]
-    pub auto_compact_min_interval: u64,
-    /// Threads of an automatic compaction's build, which runs at a lower priority
-    /// (default: a quarter of the cores)
-    #[arg(long, hide = true, value_name = "N")]
-    pub auto_compact_threads: Option<usize>,
-    /// The average rate at which an automatic compaction may write its new index, in
-    /// MiB per second (0: no limit)
-    #[arg(long, hide = true, value_name = "MIB", default_value_t = 0)]
-    pub auto_compact_io_mb: u64,
     /// Automatic compactions that may run at once on the server
     #[arg(long, value_name = "N", default_value_t = 1)]
     pub auto_compact_max_running: usize,
-    /// Whether a compaction, automatic or not, may rewrite only the index blocks its
-    /// delta touches: auto (when the delta adds no terms and that is estimated to be
-    /// quicker), off or always (whenever the delta adds no terms)
-    #[arg(long, hide = true, value_name = "MODE", default_value = "auto", value_parser = parse_partial)]
-    pub auto_compact_partial: PartialMode,
-}
-
-fn parse_partial(s: &str) -> Result<PartialMode, String> {
-    PartialMode::parse(s).ok_or_else(|| format!("expected auto, off or always, not {s:?}"))
 }
 
 impl AutoCompactArgs {
     /// The server's automatic compaction from the flags.
     pub fn state(&self) -> anyhow::Result<AutoCompact> {
-        let r = self.auto_compact_ratio;
-        if !(r.is_finite() && (0.0..=1000.0).contains(&r)) {
-            anyhow::bail!("--auto-compact-ratio expects a number from 0 to 1000");
-        }
+        let policy = CompactionPolicy {
+            max_delta_mb: crate::server_memory::default_compaction_max_delta_mb(),
+            ..CompactionPolicy::default()
+        };
         Ok(AutoCompact {
             enabled: !self.no_auto_compact,
-            policy: CompactionPolicy {
-                enabled: true,
-                min_delta_quads: self.auto_compact_min_quads,
-                delta_ratio: r,
-                max_delta_quads: self.auto_compact_max_quads,
-                max_delta_mb: self.auto_compact_max_delta_mb,
-                max_wal_mb: self.auto_compact_max_wal_mb,
-                idle_seconds: self.auto_compact_idle,
-                max_age_seconds: self.auto_compact_max_age,
-                min_interval_seconds: self.auto_compact_min_interval,
-                partial: self.auto_compact_partial,
-            },
-            threads: self
-                .auto_compact_threads
-                .unwrap_or_else(default_threads)
-                .max(1),
-            io_bytes_per_sec: (self.auto_compact_io_mb > 0)
-                .then_some(self.auto_compact_io_mb << 20),
+            policy,
+            threads: default_threads().max(1),
+            io_bytes_per_sec: None,
             max_running: self.auto_compact_max_running.max(1),
             states: Default::default(),
         })

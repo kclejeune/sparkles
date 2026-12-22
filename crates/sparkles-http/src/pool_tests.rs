@@ -233,10 +233,10 @@ async fn an_update_outgrowing_its_admission_grant_answers_503() {
 
 // X07 metadata and X08 grants must survive the same serialization paths.
 #[tokio::test]
-async fn native_io_and_grant_metadata_survive_eager_streaming_and_early_stop() {
+async fn native_io_and_grant_metadata_survive_auto_streaming_and_early_stop() {
     let s = server(256, Duration::from_secs(2));
     for (mode, send, status, rows) in [
-        ("eager", "", "complete", 1),
+        ("auto", "", "complete", 1),
         ("streaming", "", "complete", 1),
         ("streaming", "&send=0", "stopped", 0),
     ] {
@@ -247,13 +247,7 @@ async fn native_io_and_grant_metadata_survive_eager_streaming_and_early_stop() {
         .await;
         assert_eq!(code, StatusCode::OK, "{body}");
         let j: J = serde_json::from_str(&body).unwrap();
-        if mode == "streaming" {
-            assert_eq!(j["meta"]["status"], status, "{j}");
-        } else {
-            // Eager metadata has no cursor status field.
-            assert!(j["meta"].get("status").is_none(), "{j}");
-            assert_eq!(j["meta"]["totalRows"], 1, "{j}");
-        }
+        assert_eq!(j["meta"]["status"], status, "{j}");
         assert_eq!(j["meta"]["sentRows"], rows, "{j}");
         assert_eq!(j["meta"]["memory"]["grantedBytes"], 16 * MB, "{j}");
         assert!(j["meta"]["io"].is_object(), "{j}");
@@ -551,10 +545,10 @@ async fn a_query_larger_than_the_whole_pool_answers_507_without_retry_after() {
             None,
         )])
         .unwrap();
-    // an eager product of 9 million rows needs far more than the 64 MiB pool
-    let q = "SELECT * WHERE { ?a <urn:q> ?b . ?c <urn:q> ?d }";
+    // a sorted product of 9 million rows needs far more than the 64 MiB pool
+    let q = "SELECT * WHERE { ?a <urn:q> ?b . ?c <urn:q> ?d } ORDER BY ?a ?b ?c ?d";
     let uri = format!(
-        "/ds/sparql?execution=eager&query={}",
+        "/ds/sparql?execution=auto&query={}",
         percent_encoding::utf8_percent_encode(q, percent_encoding::NON_ALPHANUMERIC)
     );
     let (status, headers, body) = get(&s.app, &uri).await;
@@ -818,7 +812,7 @@ async fn every_whole_serializer_reserves_before_headers_and_charges_until_body_d
         ("/ds/changes?after=0", "application/json"),
         (Q, "application/sparql-results+json"),
         (
-            &format!("{Q}&execution=eager"),
+            &format!("{Q}&execution=auto"),
             "application/sparql-results+json",
         ),
         (
@@ -908,7 +902,7 @@ async fn disconnected_sparql_parsers_hold_decoded_body_credit_through_blocking_h
             "update=INSERT+DATA+%7B+%7D",
         ),
         (
-            "/ds/sparql?execution=eager",
+            "/ds/sparql?execution=auto",
             "application/sparql-query",
             "ASK {}",
         ),

@@ -34,7 +34,7 @@ fn text_index_completes_a_pending_reconfiguration() {
     )
     .unwrap();
 
-    let output = run(root, &["text-index", "--loc", "."]);
+    let output = run(root, &["index", "text", "build", "--loc", "."]);
     assert!(output.status.success(), "{}", err(&output));
     assert!(!pending.exists());
     let active: sparkles::text::TextConfig = sparkles::formats::settings_from_slice(
@@ -664,7 +664,7 @@ fn load_sends_explicit_brotli_without_a_compression_extension() {
     writer.finish().unwrap();
     let (_child, port) = common::ServerProcess::start(
         common::serve()
-            .args(["--mem", "ds", "--idle-release-ms", "0"])
+            .args(["--mem", "ds"])
             .arg("--data")
             .arg(dir.join("data")),
         &dir.join("server.log"),
@@ -919,7 +919,7 @@ fn rsparql_and_rupdate_against_an_endpoint() {
     let dir = d.path();
     let (mut child, port) = common::ServerProcess::start(
         common::serve()
-            .args(["--mem", "ds", "--idle-release-ms", "0"])
+            .args(["--mem", "ds"])
             .arg("--data")
             .arg(dir.join("data")),
         &dir.join("server.log"),

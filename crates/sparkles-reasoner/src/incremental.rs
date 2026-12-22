@@ -2464,6 +2464,7 @@ impl BodyIndex {
     }
 }
 
+#[cfg(any(test, feature = "bench-internals"))]
 fn consequences(
     c: &Closure,
     rules: &[CRule],

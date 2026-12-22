@@ -173,7 +173,7 @@ mod remote {
             stage: &mut Staging,
         ) -> Result<()> {
             let first = &sources[0];
-            let mut opts = self.opts.clone().accept_compact_receipts();
+            let mut opts = self.opts.clone();
             if let Some(graph) = &first.graph {
                 opts = opts.graph(graph.as_str());
             }

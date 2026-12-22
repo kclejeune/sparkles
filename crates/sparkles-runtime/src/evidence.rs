@@ -35,10 +35,7 @@ type St = State<Arc<AppState>>;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route(
-            "/$/evidence/{ds}/settings",
-            get(get_settings).put(put_settings),
-        )
+        .route("/$/evidence/{ds}/settings", get(get_settings))
         .route("/$/evidence/{ds}/detach", post(detach))
         .route(
             "/$/evidence/{ds}/identities/rebuild",
@@ -76,31 +73,6 @@ fn body(status: SettingsStatus) -> ApiResult<Json<J>> {
 async fn get_settings(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &name)?;
     blocking(move || body(sparkles::evidence::settings(&ds.dataset)?)).await
-}
-
-/// `PUT /$/evidence/{ds}/settings`: record complete settings. A configuration that
-/// would stop protecting a graph, change a field locked by `serve --settings`, or race
-/// with another registry change is a `409` that writes nothing.
-async fn put_settings(
-    State(st): St,
-    Path(name): Path<String>,
-    AdminBody(bytes): AdminBody,
-) -> ApiResult<Json<J>> {
-    if st.read_only {
-        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
-    }
-    let ds = dataset(&st, &name)?;
-    blocking(move || {
-        let control = Control::none();
-        let settings = sparkles::evidence::parse_settings(&bytes, &control)?;
-        let lock = st.settings.write_lock(&ds.name, &crate::settings::EVIDENCE);
-        let _g = lock.lock();
-        let _declared = st.settings.hold_evidence_declarations();
-        body(crate::settings::evidence::configure_complete(
-            &st, &ds, &settings, &control,
-        )?)
-    })
-    .await
 }
 
 #[derive(Deserialize)]

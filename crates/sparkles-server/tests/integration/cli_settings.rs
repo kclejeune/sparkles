@@ -147,7 +147,7 @@ fn settings_file_restart_reload_and_declared_datasets() {
         String::from_utf8_lossy(&out.stderr)
     );
     let args = [
-        "--no-watch-config",
+        "--watch-config=false",
         "--settings",
         f_arg.as_str(),
         "--loc",

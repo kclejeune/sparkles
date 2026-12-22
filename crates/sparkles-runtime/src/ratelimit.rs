@@ -1133,6 +1133,16 @@ pub struct Inner {
 
 pub const DEFAULT_MAX_KEYS: usize = 100_000;
 
+/// Scale the default rate-limiter key cap down on memory-constrained containers.
+pub fn default_max_keys_for(available: Option<u64>) -> usize {
+    let cap = available.unwrap_or(crate::server_memory::FALLBACK_CAPACITY);
+    (cap / 4096).clamp(1_024, DEFAULT_MAX_KEYS as u64) as usize
+}
+
+pub fn default_max_keys() -> usize {
+    default_max_keys_for(crate::server_memory::available_memory())
+}
+
 impl Inner {
     fn new(
         cfg: &Config,
@@ -1185,7 +1195,7 @@ impl Inner {
             }
             named
         };
-        let max_keys = cfg.max_keys.unwrap_or(DEFAULT_MAX_KEYS).max(16);
+        let max_keys = cfg.max_keys.unwrap_or_else(default_max_keys).max(16);
         let buckets = match prev {
             Some(p) if p.buckets.max_keys == max_keys => p.buckets.clone(),
             Some(p) => Arc::new(p.buckets.resized(max_keys, clock)?),

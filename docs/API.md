@@ -918,7 +918,7 @@ type DatasetStats = {
   geo: GeoStatus | null;   // the spatial index (see GeoSPARQL)
   datasets: { [path: string]: FusekiCounters };   // Fuseki's form, under "/ds"
   compaction: CompactionStatus;  // automatic compaction (see Automatic compaction)
-  groupCommit: boolean;          // whether concurrent commits share one synchronization, false in memory and with --no-group-commit
+  groupCommit: boolean;          // whether concurrent commits share one synchronization, false in memory or with SPARKLES_GROUP_COMMIT=off
 };
 
 type DatasetQuota = {
@@ -1023,9 +1023,9 @@ divisor of one. For example, a million base quads give a ceiling of 60,000
 with the defaults. A delta of 35,000 deletions already reaches the adjusted
 threshold. The absolute trigger still applies if set below the floor.
 
-A `0` turns off the corresponding absolute size, idle or age trigger. The server's flags (`--auto-compact-*`,
-see [USAGE.md](USAGE.md#automatic-compaction)) give the defaults, and a dataset's own
-settings override them. `--no-auto-compact` turns it off for every dataset.
+A `0` turns off the corresponding absolute size, idle or age trigger. A dataset's own
+settings at `/$/compaction/{ds}` override the built-in defaults. `--no-auto-compact`
+turns automatic compaction off for every dataset.
 
 **Partial compaction.** When the delta's quads use only terms the dataset already has, a
 compaction can copy the vocabulary and every index block the delta does not touch, and
@@ -1040,7 +1040,7 @@ more than 32,768 distinct subject or node characteristic sets keeps the sets it 
 before and counts the nodes of new ones in the remainder, where a rebuild can keep a
 different selection of the rare ones. Terms that no quad uses any more stay in the
 vocabulary until a full compaction.
-The server flag `--auto-compact-partial` gives the default.
+The `partial` setting in `/$/compaction/{ds}` chooses between `auto`, `always`, and `off`.
 
 **When not.** A due compaction waits while the previous one ended less than
 `minIntervalSeconds` ago, or after a failed one (one minute, doubling up to an hour). It
@@ -1881,8 +1881,8 @@ Export uses the source server's default timeout and export byte limit. A
 the receiving server applies the shortest of its default timeout,
 `--outbound-timeout` and `--outbound-request-timeout` to the download.
 The smaller of `--outbound-max-mb` and `--outbound-request-max-mb` caps the
-archive response. The per-response default is 256 MiB and 60 seconds. The
-aggregate defaults are four times those limits.
+archive response. The per-response default is 32 MiB and 60 seconds. The
+aggregate defaults are four times those limits (128 MiB and 240 seconds).
 
 Archive imports require admin access to the destination's main branch. They
 verify the version, digest and counts before publishing a new persistent
@@ -3330,82 +3330,72 @@ Query parameters beyond the standard protocol:
   result. It needs the `metrics` permission, which every caller has without authentication,
   and answers `403` otherwise. Any other value of `profile` answers `400`. See
   [the I/O profile](#the-io-profile).
-* `execution=eager|streaming|auto` chooses how the query runs and when the response
-  commits. The default is `auto`, or `eager` on a server started with
-  `--default-execution eager`. `eager` collects the whole result before the response
-  starts, and `streaming` and `auto` write every query from its cursor. `streaming` supports SELECT in JSON, XML, CSV, TSV and native Sparkles JSON, ASK,
-  and CONSTRUCT and DESCRIBE in RDF or native Sparkles JSON. The query reads from a
-  snapshot taken when it starts, produces bounded batches, and pauses when the response
-  buffers are full. Scans, FILTER and BIND without EXISTS, projection, OFFSET, LIMIT,
-  VALUES, UNION, merge joins and eligible OPTIONAL joins run incrementally. A hash join
-  keeps its build side, DISTINCT keeps the keys it has seen, and an eligible aggregate
-  keeps its group state. All of that memory counts against the query budget. Sorting
-  reads its whole input into budgeted memory before the first row. DESCRIBE and
-  unsupported operators also read their whole input first, which the plan shows, and
-  that memory is budgeted too. With spill on, the default, a sort without
+* `execution=auto|streaming` chooses when the response commits. Both `auto` (the default)
+  and `streaming` write every query from its cursor, including queries with initial
+  bindings. `streaming` supports SELECT in JSON, XML, CSV, TSV, SPARQL Results Thrift
+  and native Sparkles JSON, ASK, and CONSTRUCT and DESCRIBE in RDF or native Sparkles
+  JSON. The query reads from a snapshot taken when it starts, produces bounded batches,
+  and pauses when the response buffers are full. Scans, FILTER and BIND without EXISTS,
+  projection, OFFSET, LIMIT, VALUES, UNION, merge joins and eligible OPTIONAL joins run
+  incrementally. A hash join keeps its build side, DISTINCT keeps the keys it has seen,
+  and an eligible aggregate keeps its group state. All of that memory counts against the
+  query budget. Sorting reads its whole input into budgeted memory before the first row.
+  DESCRIBE and unsupported operators also read their whole input first, which the plan
+  shows, and that memory is budgeted too. With spill on, the default, a sort without
   LIMIT, a grouping, a DISTINCT and a join write what does not fit to disk and finish
   within the budget (see [Disk spill](#disk-spill)). A query that exceeds the budget
-  otherwise fails, so streaming does not keep every query in constant memory. SELECT in SPARQL
-  Results Thrift streams in the same bytes as the eager answer. An invalid mode returns `400`.
+  otherwise fails, so streaming does not keep every query in constant memory. An invalid
+  mode returns `400`.
 
-  `auto` writes the answer from the cursor and starts the response after 1 MiB, as a
-  collected body does, so an error or a budget that fails within the first 1 MiB gets its
-  status before any output. `streaming` starts the response after the cursor's first batch.
-  A request with initial bindings, such as a stored-query run with parameter values, runs
-  eagerly under `auto`. A query that ran in under 10 ms the last time runs on the thread
-  that received the request, and other queries run on the blocking pool. On a server with
-  spill on, a sort without LIMIT, a grouping, a DISTINCT and a join of `auto` or
-  `streaming` write what does not fit to disk, and an eager hash join whose table does not
-  fit partitions its inputs to disk through the cursor's join.
+  `auto` writes the answer from the cursor and starts the response after 1 MiB, so an
+  error or a budget that fails within the first 1 MiB gets its status before any output.
+  `streaming` starts the response after the cursor's first batch. A query that ran in
+  under 10 ms the last time runs on the thread that received the request, and other
+  queries run on the blocking pool. On a server with spill on, a sort without LIMIT, a
+  grouping, a DISTINCT and a join of `auto` or `streaming` write what does not fit to
+  disk.
 
-  A streamed answer differs from an eager one in what the caller sees. The memory and
-  work budgets cover the whole cursor, including batches it still holds and terms it
-  generates. The deadline counts the query's own time and not the time spent waiting for
-  the client, so a slow reader does not run it out. The independent server idle limit
-  instead bounds ready application output or its final end left unread by the downstream
-  consumer. It defaults to 60 seconds and pauses while the engine has no output ready.
-  An optional absolute transfer deadline also bounds a progressing response. Logical
-  abort discards queued data and releases body-side query admission, while real producer
-  owners and their grants remain until work stops. A request with `execution=streaming` starts its
-  response after the cursor's first batch, or after 64 KiB when the batch is larger, so
-  its first rows arrive while later batches are computed. An answer that automatic
-  execution streams starts after 1 MiB, as an eager body does. An error before the
+  The memory and work budgets cover the whole cursor, including batches it still holds
+  and terms it generates. The deadline counts the query's own time and not the time spent
+  waiting for the client, so a slow reader does not run it out. The independent server
+  idle limit instead bounds ready application output or its final end left unread by the
+  downstream consumer. It defaults to 60 seconds and pauses while the engine has no
+  output ready. An optional absolute transfer deadline also bounds a progressing response.
+  Logical abort discards queued data and releases body-side query admission, while real
+  producer owners and their grants remain until work stops. A request with
+  `execution=streaming` starts its response after the cursor's first batch, or after 64
+  KiB when the batch is larger, so its first rows arrive while later batches are
+  computed. An answer under `execution=auto` starts after 1 MiB. An error before the
   response starts gets the normal status and JSON error. An error after it has started,
-  such as a timeout or an exhausted budget, aborts the body transfer. The client then sees a truncated
-  response with a `200` status, and in TSV, CSV or N-Triples the rows before
-  the cut are well formed, so only a transfer that completes is a complete answer. The
-  result-size budget follows the same rule. An answer that passes `max-result-mb` before
-  its response starts gets `507`, and one that passes it later is cut. The exact byte at
-  which a response starts depends on how the format's writer hands its bytes on and is
-  not part of the interface, so an answer that passes the budget near that point can get
-  either outcome. Treat a failed or truncated transfer as an error. The clients Sparkles ships do. With `send`,
-  the native metadata reports `stopped` and an unknown total instead of the full count.
-  Rows come in the same order as eagerly. A streamed answer reads the full-result cache
-  for its whole plan and stores its rows there once it completes, as an eager answer
-  does, and the cache keeps no answer that stopped early or failed. The copy it keeps
-  for the cache is cache storage, as the eager executor's insertion copy is, so it does
-  not count against the query's memory budget. It is charged to the server's memory pool
-  instead, and is dropped when the pool cannot hold it, when it would take more than half
-  of what the query could still take from the pool, or once it outgrows the largest
+  such as a timeout or an exhausted budget, aborts the body transfer. The client then
+  sees a truncated response with a `200` status, and in TSV, CSV or N-Triples the rows
+  before the cut are well formed, so only a transfer that completes is a complete answer.
+  The result-size budget follows the same rule. An answer that passes `max-result-mb`
+  before its response starts gets `507`, and one that passes it later is cut. The exact
+  byte at which a response starts depends on how the format's writer hands its bytes on
+  and is not part of the interface, so an answer that passes the budget near that point
+  can get either outcome. Treat a failed or truncated transfer as an error. The clients
+  Sparkles ships do. With `send`, the native metadata reports `stopped` and an unknown
+  total instead of the full count. A streamed answer reads the full-result cache for its
+  whole plan and stores its rows there once it completes, and the cache keeps no answer
+  that stopped early or failed. The copy it keeps for the cache is cache storage, so it
+  does not count against the query's memory budget. It is charged to the server's memory
+  pool instead, and is dropped when the pool cannot hold it, when it would take more than
+  half of what the query could still take from the pool, or once it outgrows the largest
   entry the cache keeps, an eighth of `--result-cache-mb`. A cached answer that the
-  query's budget cannot hold runs as a cursor instead and leaves the entry in place. The
-  eager executor also caches the subtrees below the whole plan, and a cursor does not. A
+  query's budget cannot hold runs as a cursor instead and leaves the entry in place. A
   projection or a slice of one scan skips the cache, since a SELECT cursor reads it in
   place from the index. The access log entry and the metrics are recorded once both the
-  query and the response body have finished. `execution=eager` selects eager execution
-  for one request, and stored-query runs accept the same option. The MCP tools, GraphQL, SPARQL
-  diffs and `/{ds}/explain` always run eagerly, because each of them returns one
-  document built from the whole result.
+  query and the response body have finished. Stored-query runs accept the same
+  `execution` option. The MCP tools, GraphQL, SPARQL diffs and `/{ds}/explain` collect
+  their whole result because each returns one document.
 * `send=<n>` caps the number of rows serialized. For CONSTRUCT and DESCRIBE it applies
   only to native Sparkles JSON, which can signal truncation. RDF responses keep the
-  whole graph. The UI uses the cap so that a huge result does
-  not hang the browser. Its result table leaves the mode to the server's default and
-  shows an unknown total for a streamed answer that `send` stopped, and its comparisons
-  ask for eager execution, because they compare exact counts.
-  With eager execution, the native metadata reports the full count. With `streaming` and
-  `auto`, the query stops after the first n rows. `meta.status` is then `stopped`, and
-  `meta.totalRows` is `null` unless the cursor had already reached the end. A SPARQL
-  LIMIT ends the query normally.
+  whole graph. The UI uses the cap so that a huge result does not hang the browser. Its
+  result table uses `auto` execution and shows an unknown total for a streamed answer
+  that `send` stopped. With `streaming` and `auto`, the query stops after the first n
+  rows. `meta.status` is then `stopped`, and `meta.totalRows` is `null` unless the cursor
+  had already reached the end. A SPARQL LIMIT ends the query normally.
 * `reasoning=true|false|materialized|demand|auto` controls inference for the query.
   `true` and `materialized` include materialized inferences, the default when the dataset
   has any. `reasoning=false` also turns [RDFS on read](#rdfs-on-read) off for the request,
@@ -4942,7 +4932,7 @@ A view's `state` is `building` while it is evaluated, `current` at the head comm
 `behind` with `commits` while its pass runs after a commit, `suspended` with a `reason`
 such as `over-budget` or `pass-timeout`, or `failed` with an `error`. A pass that runs
 longer than `--view-pass-timeout`, 30 seconds by default, suspends its view. The views of
-a dataset share `--views-memory` when it is set. `evaluation` is `recompute` when every
+a dataset share `--views-memory-mb` (defaulting to a quarter of available memory). `evaluation` is `recompute` when every
 relevant commit evaluates the whole query again, with the reason in `evaluationReason`,
 such as `RDFS on read`, `materialized inferences` or `protections that depend on the
 data`. It is `incremental` otherwise.
@@ -5500,9 +5490,7 @@ request.
 
 | `sparkles serve` flag | Default | |
 |---|---|---|
-| `--http-compression auto\|off` | `auto` | |
-| `--http-compression-level fastest\|default\|best\|N` | `default` | zstd 3, brotli 4, gzip 6. A number applies to whichever algorithm is chosen. |
-| `--http-compression-algorithms` | `zstd,br,gzip,deflate` | The encodings offered. |
+| `--http-compression auto\|off` | `auto` | Offers `zstd`, `br`, `gzip`, and `deflate` at their default compression levels. |
 | `--max-decompressed-mb` | `65536` | Cap on compressed request bodies after decompression and on RDF source bytes, including plain RDF. `0` means none. |
 | `--max-query-body-mb` | `16` | Largest body of a SPARQL query, `/{ds}/explain`, `/{ds}/shacl` or `/{ds}/shex` request. `0` means none. |
 | `--max-update-body-mb` | `256` | Largest body of a SPARQL update. `0` means none. |
@@ -8563,7 +8551,7 @@ SELECT ?s ?score ?label WHERE {
     Japanese words are reduced to their base form and particles, auxiliary verbs and
     Kuromoji's stop words are dropped. Korean compounds and inflected words are split
     into their parts, and endings and particles are dropped. Each needs its dictionary
-    installed with `sparkles text-dict` and a server built with the `text-cjk-dict`
+    installed with `sparkles index text-dict` and a server built with the `text-cjk-dict`
     cargo feature, which the default build has. The dictionaries are read from the
     server's `--text-dicts` directory, `DATA/text-dicts` by default. Enabling an index
     with one fails while its dictionary is missing. The index records each dictionary's
@@ -8604,7 +8592,7 @@ SELECT ?s ?score ?label WHERE {
   an index still return `400`. A snapshot taken while the index was unavailable stays
   unavailable even after a newer snapshot becomes ready. A recovery that keeps restarting because writes or compactions outpace it is
   retried automatically up to three times, after 5, 30 and 120 seconds. A failed attempt
-  can be retried with the rebuild endpoint or `sparkles text-index --loc DB --rebuild`.
+  can be retried with the rebuild endpoint or `sparkles index text --loc DB --rebuild`.
   A new linked branch copies its upstream's checkpoint when that checkpoint is at or
   before the fork point and catches it up before the branch opens, so its text search
   is ready at once. A clone builds its index before the clone completes, so the clone
@@ -8692,7 +8680,7 @@ an optional list of predicates.
 Dataset info (`/$/datasets`) has `text: null | { state, docs }`. The configuration lives
 in the database directory, in `text.json`, with the index in `text/`. The CLI commands
 are
-`sparkles text-index --loc DB [--predicate IRI…] [--exclude-graph IRI…] [--language TAG…] [--rebuild | --status | --disable]`
+`sparkles index text --loc DB [--predicate IRI…] [--exclude-graph IRI…] [--language TAG…] [--rebuild | --status | --disable]`
 and `sparkles serve --text NAME[=config.json]`.
 
 ### Multi-field text search
@@ -10062,7 +10050,7 @@ commit's update of the index failed. The write itself never fails because of the
 Queries run without the index until a rebuild or a compaction. The configuration lives in
 the database directory as `geo.json`. `sparkles check` validates it, clones copy it, and
 backups include it. The CLI commands are
-`sparkles geo-index --loc DB [--predicate IRI…] [--feature-link IRI…] [--exclude-graph IRI…] [--wgs84 | --no-wgs84] [--distance geodesic|haversine] [--rebuild | --status | --disable]`
+`sparkles index geo --loc DB [--predicate IRI…] [--feature-link IRI…] [--exclude-graph IRI…] [--wgs84 | --no-wgs84] [--distance geodesic|haversine] [--rebuild | --status | --disable]`
 and `sparkles serve --geo NAME[=geo.json]`.
 
 ### Hulls, aggregates, Jena filter functions, UTM and conversion
@@ -10127,7 +10115,7 @@ Literals in a UTM CRS are indexed. Distances between them are Euclidean in metre
 
 For a dataset named `convert`, this route takes the place of `GET /$/geo/{ds}`. That
 dataset's index status is not available over HTTP (`405`). Its other `/$/geo/convert/…`
-routes and `sparkles geo-index --loc DB --status` still work.
+routes and `sparkles index geo --loc DB --status` still work.
 
 **Conformance.** Sparkles passes 37 of 44 cases in Oxigraph's GeoSPARQL suite.
 The [seven exceptions](../testsuite/geosparql/oxigraph/expected-failures.txt) reflect
@@ -10137,7 +10125,7 @@ polygon rings as malformed literals.
 ### CRSs from proj4 definitions
 
 `--geo-crs FILE` (or `SPARKLES_GEO_CRS`) registers projected CRSs from a JSON file before
-any database opens. The option applies to every command, so `serve`, `load`, `geo-index`
+any database opens. The option applies to every command, so `serve`, `load`, `index geo`
 and `query` read the same CRSs:
 
 ```json
@@ -12713,7 +12701,7 @@ fails the request with `507 Insufficient Storage` and a body like this:
   dataset, has its own budget, `--max-export-mb`, which is unlimited (`0`) by default.
   Past that budget the export fails the same way and reports the same `result-bytes`
   budget.
-* `outbound-bytes` (`--outbound-request-max-mb`, default 4 × `--outbound-max-mb`, 1024)
+* `outbound-bytes` (`--outbound-request-max-mb`, default 4 × `--outbound-max-mb`, 128)
   is the number of bytes that all the SERVICE calls and `LOAD <http…>` of one query or
   update receive. A compressed `LOAD` counts once decompressed. An update that exceeds
   the budget commits nothing, and `SILENT` does not hide the error. The summed time of
@@ -12950,7 +12938,7 @@ and its memory and row budgets can also end the transfer after it has started. W
 `execution=streaming` the response starts after the first batch of rows or after 64 KiB,
 whichever comes first, so even a small answer is streamed without `Content-Length`. The
 `execution` parameter of [the query endpoint](#per-dataset-sparql-protocol-fuseki-compatible)
-describes when that happens, and `execution=eager` avoids it.
+describes when that happens.
 
 **Large request bodies.** Graph Store PUT/POST bodies over 16 MiB, and upload files, are
 written to a temporary file as they arrive rather than held in memory. A large PUT,
@@ -13880,8 +13868,9 @@ runs as the HTTP request's caller (see [HTTP endpoint](#http-endpoint-mcp)).
 sparkles mcp (--loc [NAME=]PATH)... | (--data FILE... [--name NAME])
              [--allow-update] [--allow-service] [--model-config FILE]
              [--model-secret NAME=SOURCE]... [--timeout SECS] [--query-memory-mb N]
-             [--max-rows N] [--mcp-max-rows N] [--mcp-max-bytes N] [--max-concurrent N]
+             [--max-rows N] [--result-max-rows N] [--max-bytes N] [--max-concurrent N]
              [--disable-tool NAME]... [--profile NAME]... [--tools NAME,...]...
+             [--dataset NAME]... [--scratch-branch-ttl DUR]
              [--no-stored-queries] [--schema-max-entries N] [--text]
              [--schema-statistics-above QUADS|off] [--task-after-ms MS] [--no-scratch-expiry]
 sparkles mcp --url URL [--token TOKEN] [--insecure-http]
@@ -13891,22 +13880,24 @@ sparkles mcp --url URL [--token TOKEN] [--insecure-http]
 |---|---|---|
 | `--loc [NAME=]PATH` | | A database directory (repeatable). The name defaults to the directory's name. |
 | `--data FILE…`, `--name` | `data` | RDF files loaded into one in-memory dataset. |
-| `--text` | off | Indexes the `--data` dataset for `search_text`. A `--loc` database keeps the index it has (see `sparkles text-index`). |
+| `--text` | off | Indexes the `--data` dataset for `search_text`. A `--loc` database keeps the index it has (see `sparkles index text`). |
 | `--model-config FILE` | | Model providers and role lists as JSON, as for `sparkles serve`. Applies with `--loc` databases whose assistant is enabled (`assistant.json` with `enabled: true`); `--data` creates an in-memory dataset with the assistant disabled, and `--url` refuses this flag. |
 | `--model-secret NAME=SOURCE` | | Secret source (`NAME=env:VAR` or `NAME=file:PATH`, repeatable) for API keys referenced by `--model-config`. Refused with `--url`. |
 | `--timeout SECS` | `60` | Largest `timeoutSeconds` a call may ask for. Calls default to 30. |
-| `--query-memory-mb N` | `2048` | Memory budget of every call's queries. `0` means unlimited. |
+| `--query-memory-mb N` | host-scaled (capped at `2048`) | Memory budget of every call's queries. `0` means unlimited. |
 | `--max-rows N` | `200000000` | Rows of any intermediate result. |
 | `--max-rows-produced N` | `0` | Rows that all the operators of a call's query produce together. `0` means unlimited. |
-| `--mcp-max-rows N` / `--mcp-max-bytes N` | `1000` / `1048576` | Largest `maxRows` / `maxBytes` of `sparql_query`. `--mcp-max-bytes` also bounds structured content for templates, composite tools and `link_entities` with evidence. |
+| `--result-max-rows N` / `--max-bytes N` | `1000` / `1048576` | Largest `maxRows` / `maxBytes` of `sparql_query` (also accepted as `--mcp-max-rows` / `--mcp-max-bytes`). `--max-bytes` also bounds structured content for templates, composite tools and `link_entities` with evidence. |
 | `--max-concurrent N` | `4` | Tool calls running at once. Further calls wait, and their timeout runs while they wait. |
 | `--allow-update` | off | Opens the databases for writing and enables the [MCP write tools](#the-write-tool). |
+| `--dataset NAME` | all | Restricts exposed datasets (repeatable, glob patterns accepted). |
+| `--scratch-branch-ttl DUR` | unset | Default idle expiry TTL for scratch branches when a dataset's own `memory.scratchBranches.ttl` is unset. |
 | `--no-scratch-expiry` | off | With `--allow-update`, the session otherwise deletes the idle scratch branches of every dataset whose `memory.scratchBranches.ttl` is set, once when it opens the databases and every ten minutes after that (see [Memory writes](#memory-writes)). The flag turns that off for the session. |
 | `--allow-service` | off | Allows `SERVICE` in queries. |
-| `--outbound-allow-private`, `--outbound-block-private`, `--outbound-allow HOST_OR_CIDR`, `--outbound-timeout S`, `--outbound-max-mb N` | private blocked, none, `60`, `256` | Where an allowed `SERVICE` may connect, as for `sparkles serve`. |
+| `--outbound-allow-private`, `--outbound-block-private`, `--outbound-allow HOST_OR_CIDR`, `--outbound-timeout S`, `--outbound-max-mb N` | private blocked, none, `60`, `32` | Where an allowed `SERVICE` may connect, as for `sparkles serve`. |
 | `--disable-tool NAME` | | Does not offer the tool. |
-| `--profile NAME`, alias `--mcp-profile` | `all` | Offers only the tools of a profile, which is `all`, `explore`, `memory` or `admin` (repeatable). With `--tools` it offers the tools of both. See [tool profiles](#tool-profiles). |
-| `--tools NAME,…`, alias `--mcp-tools` | | Offers only the named tools (repeatable). An unknown name stops the command with the list of tools. Neither flag combines with `--url`, where the server's own selection applies. |
+| `--profile NAME` | `all` | Offers only the tools of a profile, which is `all`, `explore`, `memory` or `admin` (repeatable). With `--tools` it offers the tools of both. See [tool profiles](#tool-profiles). |
+| `--tools NAME,…` | | Offers only the named tools (repeatable). An unknown name stops the command with the list of tools. Neither flag combines with `--url`, where the server's own selection applies. |
 | `--no-stored-queries` | off | Does not offer the datasets' stored queries as tools. |
 | `--schema-statistics-above QUADS` | `10000000` | Above this many quads, the tools' schema reports come from the index statistics instead of a scan (see [Schema reports from statistics](#schema-reports-from-statistics)). `off` always scans. `serve` and `ask` take the same flag. |
 | `--task-after-ms MS` | `2000` | How long a call of a client that supports the tasks extension runs before it becomes a task (see [Tasks](#tasks)). |
@@ -15094,8 +15085,7 @@ A dataset's memory settings name the graphs that hold agent memory. They are kep
 
 `GET /$/memory/{ds}` needs `read` and answers the effective settings of
 [Settings](#settings), which are `{"agentGraphs": [], "agents": {}}` when nothing sets
-them. `PUT /$/memory/{ds}` needs `admin` and makes the effective settings equal to its
-body, as `PUT /$/settings/{ds}/memory` does. `agentGraphs` holds at most 50 graph IRIs or patterns with `*`. The
+them. `PUT /$/settings/{ds}/memory` needs `admin` and replaces the runtime settings. `agentGraphs` holds at most 50 graph IRIs or patterns with `*`. The
 consolidated graph must not match `agentGraphs`, and `conversationFacts` is `immediate`
 or `review`. Anything else is a `400`.
 
@@ -15280,9 +15270,8 @@ source and that the call does not assert again. Their reifiers keep the record w
 `prov:wasInvalidatedBy`.
 
 The ingest settings live in `<db>/ingest.json`. `GET /$/ingest/{ds}/profiles` needs
-`read` and answers `keepText` and the stored profiles. `PUT /$/ingest/{ds}/settings`
-changes the settings members of the `ingest` kind of [Settings](#settings) as
-`PATCH /$/settings/{ds}/ingest` does. With `{"keepText": false}` it needs `admin`, and
+`read` and answers `keepText` and the stored profiles. `PATCH /$/settings/{ds}/ingest`
+and `PUT /$/settings/{ds}/ingest` update the `ingest` settings of [Settings](#settings). With `{"keepText": false}` it needs `admin`, and
 then sources keep only their digest and
 length, `read_chunks` answers `no-text`, and a fact with a span must carry its quote
 (`quote-required`). `GET`, `PUT` and `DELETE /$/ingest/{ds}/profiles/{name}` read, store
@@ -15301,7 +15290,7 @@ A profile left out lists every class and predicate of the schema report. The pro
 `default` answers `{}` until one is stored. A dataset keeps at most 50 profiles, and the
 IRIs, the language tag and the Turtle of `shapes` must parse.
 
-`PUT /$/ingest/{ds}/settings` also takes `confirmTokens`, the estimate above which an
+`PATCH /$/settings/{ds}/ingest` also takes `confirmTokens`, the estimate above which an
 ingestion waits for a confirmation (200,000 tokens by default), and `autoConfidence`, the
 confidence that `auto` mode needs of every fact (0.8 by default). Members left out keep
 their value, and `null` falls back to the value of the settings file or the default.
@@ -15668,7 +15657,7 @@ names and the bound of 64. Anything else, including an unknown member, is a `400
 `digest`, the SHA-256 digest of `evidence.json`, the `revision` of the dataset's
 managed-graph registry, the role graphs that are `managed` and those that are
 `detached`. Before the first configuration it answers the disabled defaults, a `null`
-digest and revision 0. `PUT /$/evidence/{ds}/settings` needs `admin` and records its
+digest and revision 0. `PUT /$/settings/{ds}/evidence` needs `admin` and records its
 body. Enabled settings protect every graph of every role, so ordinary writes to them
 are refused with `409 profile-managed-graph`. The first configuration raises the
 dataset reader to 6, and the file holds the canonical bytes with sorted sets and keys.
@@ -16981,9 +16970,8 @@ an ask, and the calls appear in `GET /$/models/usage` under the role `explain`.
 A dataset's assistant settings are the `assistant` kind of [Settings](#settings). The
 fields changed at runtime are kept in `<db>/assistant.json` of a persistent dataset and
 in the process for an in-memory one. `GET /$/assistant/{ds}` needs `read` and answers
-the effective settings. `PUT /$/assistant/{ds}` needs `admin` and makes the effective
-settings equal to its body, as `PUT /$/settings/{ds}/assistant` does, and it answers
-in the shape of `GET`.
+the effective settings. `PUT /$/settings/{ds}/assistant` and `PATCH /$/settings/{ds}/assistant`
+need `admin` and update the runtime settings.
 
 ```json
 {
@@ -17239,9 +17227,7 @@ would change a locked field is `409` with the code `locked-by-config` and the lo
 `fields`, and one that restates the locked value stores nothing for it. A write whose
 effective object is not valid, or a body with an `endpoint` or `apiKey` member anywhere,
 is `400` with the code `bad-settings`. An unknown kind is `404` with `unknown-kind`. A
-read-only server (`serve --read-only`) refuses every settings write with `403`, the
-older `PUT /$/assistant/{ds}`, `PUT /$/memory/{ds}` and `PUT /$/ingest/{ds}/settings`
-included.
+read-only server (`serve --read-only`) refuses every settings write with `403`.
 
 #### Index settings
 

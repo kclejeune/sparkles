@@ -1624,5 +1624,107 @@ class BootstrapTrust(unittest.TestCase):
             api.check_base_inventory(self.data, self.tip, shallow)
 
 
+class CliBaselineSeparation(unittest.TestCase):
+    def setUp(self):
+        import io
+        import tempfile
+        from contextlib import redirect_stderr, redirect_stdout
+        self.io = io
+        self.redirect_stdout = redirect_stdout
+        self.redirect_stderr = redirect_stderr
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.dir = Path(self.temp.name)
+        self.real_breaks = (api.ROOT / 'docs/api-breaks.toml').read_text()
+
+    def run_main(self, argv):
+        out, err = self.io.StringIO(), self.io.StringIO()
+        with self.redirect_stdout(out), self.redirect_stderr(err):
+            code = api.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_check_manifest_enforces_pinned_cli_comparison(self):
+        # Removing a historical bootstrap-7c533eaa9042 CLI entry must fail --check-manifest.
+        import re
+        blocks = re.split(r'(?=^\[\[entry\]\]\n)', self.real_breaks, flags=re.M)
+        pruned = []
+        removed = False
+        for b in blocks:
+            if not removed and 'baseline = "bootstrap-7c533eaa9042"' in b and 'identity = "sparkles vector create"' in b:
+                removed = True
+                continue
+            pruned.append(b)
+        self.assertTrue(removed)
+        breaks = self.dir / 'missing-cli.toml'
+        breaks.write_text(''.join(pruned))
+        code, out, _ = self.run_main(['--check-manifest', '--breaks', str(breaks)])
+        self.assertEqual(code, 1)
+        self.assertIn('sparkles vector create', out)
+        self.assertIn('/flags/--dim', out)
+
+    def test_live_cli_separates_historical_7c533_from_post_513dc_removals(self):
+        import re
+        # Keep only the 15 historical 7c533 CLI entries and add a single post-513dc removal
+        # for `sparkles vector` against a synthetic live tree derived from core_cli().
+        live = copy.deepcopy(api.core_cli())
+        del live['command']['commands']['vector']
+        del live['command']['commands']['help']['commands']['vector']
+        live_path = self.dir / 'live.json'
+        live_path.write_text(json.dumps(live))
+
+        blocks = re.split(r'(?=^\[\[entry\]\]\n)', self.real_breaks, flags=re.M)
+        preamble, entries = blocks[0], blocks[1:]
+        historical_cli = [
+            b for b in entries
+            if 'baseline = "bootstrap-7c533eaa9042"' in b and 'surface = "cli"' in b
+        ]
+        self.assertEqual(len(historical_cli), 15)
+        removal_513 = '''
+[[entry]]
+baseline = "bootstrap-513dc1c37706"
+target = "0.1.0"
+surface = "cli"
+identity = "sparkles"
+pointer = "/commands/vector"
+rule = "command-removed"
+severity = "break"
+reason = "Removed legacy top-level vector command in favor of index vector."
+changelog = "unreleased-compatibility"
+disposition = "development"
+
+[[entry]]
+baseline = "bootstrap-513dc1c37706"
+target = "0.1.0"
+surface = "cli"
+identity = "sparkles help"
+pointer = "/commands/vector"
+rule = "command-removed"
+severity = "break"
+reason = "Removed legacy top-level vector help subcommand."
+changelog = "unreleased-compatibility"
+disposition = "development"
+'''
+        # Without the 513dc entries, live CLI fails even though historical 7c533 entries are intact.
+        breaks_missing = self.dir / 'missing-513.toml'
+        breaks_missing.write_text(preamble + ''.join(historical_cli))
+        code, out, _ = self.run_main(['--surface', 'cli', '--current', str(live_path), '--breaks', str(breaks_missing)])
+        self.assertEqual(code, 1)
+        self.assertIn('/commands/vector', out)
+
+        # With the 513dc entries alongside the 15 historical 7c533 entries, live CLI passes cleanly.
+        breaks_ok = self.dir / 'ok.toml'
+        breaks_ok.write_text(preamble + ''.join(historical_cli) + removal_513)
+        code, out, err = self.run_main(['--surface', 'cli', '--current', str(live_path), '--breaks', str(breaks_ok)])
+        self.assertEqual(code, 0, out + err)
+
+        # Recording a post-513dc removal under bootstrap-7c533eaa9042 instead is rejected as stale.
+        bad_7c5 = removal_513.replace('bootstrap-513dc1c37706', 'bootstrap-7c533eaa9042')
+        breaks_bad = self.dir / 'bad-7c5.toml'
+        breaks_bad.write_text(preamble + ''.join(historical_cli) + removal_513 + bad_7c5)
+        code, _, err = self.run_main(['--surface', 'cli', '--current', str(live_path), '--breaks', str(breaks_bad)])
+        self.assertEqual(code, 2)
+        self.assertIn('stale or unmatched compatibility entry', err)
+
+
 if __name__ == "__main__":
     unittest.main()

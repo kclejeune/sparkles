@@ -28,7 +28,7 @@ fn stdio_session() {
             "946",
             "--max-rows-produced",
             "1200",
-            "--mcp-max-rows",
+            "--result-max-rows",
             "7",
         ])
         .stdin(Stdio::piped())
@@ -381,7 +381,7 @@ fn stdio_tool_profiles() {
         e.contains("--profile: unknown profile 'nope' (profiles: all, explore, memory, admin)"),
         "{e}"
     );
-    let e = refused(&["--mcp-tools", "nope"]);
+    let e = refused(&["--tools", "nope"]);
     assert!(
         e.contains("--tools: unknown tool 'nope' (tools: list_datasets, "),
         "{e}"

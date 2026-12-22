@@ -134,6 +134,7 @@ async fn stdio_expires_on_open_and_then_on_a_cadence() {
             &tokio::runtime::Handle::current(),
             Duration::from_millis(20),
             c2,
+            None,
             Some(tx),
         )
     })

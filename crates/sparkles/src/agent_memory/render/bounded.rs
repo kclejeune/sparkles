@@ -1,14 +1,14 @@
 //! Borrowed formatting for the physical owned compact response path.
 //! No recursive RDF-star traversal or intermediate cell String is constructed.
 use super::*;
-use oxrdf::{LiteralRef, TermRef};
-use sparkles::{
+use crate::{
     error::Result,
     sparql::output::{NativeBudget, OwnedText},
 };
+use oxrdf::{LiteralRef, TermRef};
 use std::fmt;
 
-pub(super) fn term_text(
+pub fn term_text(
     term: TermRef<'_>,
     prefixes: &Prefixes,
     max_chars: usize,
@@ -22,17 +22,17 @@ pub(super) fn term_text(
     })
 }
 
-pub(super) struct TermFormat<'a> {
-    pub(super) term: TermRef<'a>,
-    pub(super) prefixes: &'a Prefixes,
-    pub(super) max_chars: usize,
-    pub(super) budget: &'a NativeBudget,
+pub struct TermFormat<'a> {
+    pub term: TermRef<'a>,
+    pub prefixes: &'a Prefixes,
+    pub max_chars: usize,
+    pub budget: &'a NativeBudget,
 }
 impl TermFormat<'_> {
     fn check(&self) -> fmt::Result {
         self.budget.check().map_err(|_| fmt::Error)
     }
-    pub(super) fn escape(&self, out: &mut impl fmt::Write, value: &str) -> fmt::Result {
+    pub fn escape(&self, out: &mut impl fmt::Write, value: &str) -> fmt::Result {
         for (i, c) in value.chars().enumerate() {
             if i.is_multiple_of(1024) {
                 self.check()?;
@@ -180,13 +180,13 @@ impl fmt::Display for TermFormat<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxrdf::{BlankNode, NamedNode};
-    use sparkles::{
+    use crate::{
         access::Preparation,
         error::{BudgetKind, Error},
         sparql::pool::QueryPool,
         task::Control,
     };
+    use oxrdf::{BlankNode, NamedNode};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},

@@ -75,8 +75,8 @@ async fn a11_a12_server_admins_change_models_and_keys() {
     // carol turns on the assistant of her dataset; the next ask uses the provider
     let r = call_json_auth(
         &s.app,
-        "PUT",
-        "/$/assistant/wiki",
+        "PATCH",
+        "/$/settings/wiki/assistant",
         Some(&carol),
         r#"{"enabled": true}"#,
     )

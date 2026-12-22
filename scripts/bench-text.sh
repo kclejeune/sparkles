@@ -188,9 +188,9 @@ if [ -z "${SKIP_LOAD:-}" ]; then
 
   BUILD=()
   if has sparkles; then
-    BUILD+=(--prepare "$SPARKLES text-index --loc sparkles.db --disable > /dev/null 2>&1 || true"
+    BUILD+=(--prepare "$SPARKLES index text disable --loc sparkles.db > /dev/null 2>&1 || true"
       --command-name sparkles
-      "$SPARKLES text-index --loc sparkles.db --predicate ${FOAF}name --predicate ${EX}title --predicate ${RDFS}label --language ${SPARKLES_LANGUAGE:-en}")
+      "$SPARKLES index text build --loc sparkles.db --predicate ${FOAF}name --predicate ${EX}title --predicate ${RDFS}label --language ${SPARKLES_LANGUAGE:-en}")
   fi
   if has jena; then
     BUILD+=(--prepare 'rm -rf jena-text' --command-name jena-fuseki

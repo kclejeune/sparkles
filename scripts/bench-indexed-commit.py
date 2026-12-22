@@ -2,7 +2,7 @@
 """Native-host X09 section 17.9 gates. Run --help before allocating the quiet host.
 
 Both alternatives run one externally built binary, with ordinary commits selected by
---no-group-commit. This script builds nothing and changes no engine configuration outside
+SPARKLES_GROUP_COMMIT=off. This script builds nothing and changes no engine configuration outside
 its newly created directory. The caller holds the host's heavy lock for the whole run.
 """
 
@@ -814,6 +814,7 @@ class Server:
                 if os.environ.get("RUST_LOG")
                 else []
             ),
+            *(["--setenv=SPARKLES_GROUP_COMMIT=off"] if not grouped else []),
             "taskset",
             "-c",
             args.server_cpus,
@@ -821,8 +822,6 @@ class Server:
             "--result-cache-mb",
             "0",
         ]
-        if not grouped:
-            command.append("--no-group-commit")
         command += [
             "serve",
             "--host",

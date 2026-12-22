@@ -109,7 +109,7 @@ it('reports two different totals below the same cap without claiming a row delta
     limit: 10,
   };
   expect(reasoningSnapshotKey({ ...scope, execution: 'server' })).not.toBe(
-    reasoningSnapshotKey({ ...scope, execution: 'eager' }),
+    reasoningSnapshotKey({ ...scope, execution: 'auto' }),
   );
 });
 
