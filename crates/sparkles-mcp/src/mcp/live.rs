@@ -164,7 +164,7 @@ impl Tools<'_> {
                     st.views_options.max_live_per_principal
                 },
             )
-            .map_err(ToolError::from_api)?;
+            .map_err(super::errors::from_api)?;
         let opts = LiveOptions {
             after,
             max_memory_bytes: self.cfg().query_memory_bytes,

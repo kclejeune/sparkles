@@ -5,7 +5,7 @@ use super::{
 };
 use oxrdf::{NamedOrBlankNodeRef, TermRef};
 use serde::ser::{Error as _, SerializeMap, SerializeSeq};
-use sparkles::{
+use crate::{
     Error, Result,
     sparql::output::{NativeBudget, NativeReservation, OwnedJson, OwnedText},
 };
@@ -567,7 +567,7 @@ fn write_row(
     Ok(())
 }
 
-pub(in crate::mcp) fn owned_page(
+pub fn owned_page(
     page: &QueryPage<'_>,
     prefixes: &Prefixes,
     json: bool,
@@ -732,7 +732,7 @@ impl fmt::Display for AskTable<'_> {
     }
 }
 
-pub(in crate::mcp) fn owned_ask(
+pub fn owned_ask(
     dataset: &str,
     commit: Option<u64>,
     boolean: bool,

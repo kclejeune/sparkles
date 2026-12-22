@@ -367,7 +367,7 @@ impl Signals {
 /// What the checks of one listing share: renditions, link verdicts and labels.
 struct Checker<'a> {
     t: &'a Tools<'a>,
-    ds: &'a Dataset,
+    ds: &'a Arc<Dataset>,
     r: &'a Reader,
     ctx: &'a ErrorContext<'a>,
     rends: Renditions,
@@ -379,7 +379,7 @@ struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    fn new(t: &'a Tools<'a>, ds: &'a Dataset, r: &'a Reader, ctx: &'a ErrorContext<'a>) -> Self {
+    fn new(t: &'a Tools<'a>, ds: &'a Arc<Dataset>, r: &'a Reader, ctx: &'a ErrorContext<'a>) -> Self {
         Checker {
             t,
             ds,

@@ -657,7 +657,7 @@ impl Tools<'_> {
     /// The entity of `--entity`: an IRI, or a label that `link_entities` links `exact`.
     fn brief_entity(
         &self,
-        ds: &crate::state::Dataset,
+        ds: &std::sync::Arc<crate::state::Dataset>,
         r: &Reader,
         e: &str,
         prefix_map: &BTreeMap<String, String>,

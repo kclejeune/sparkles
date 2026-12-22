@@ -192,7 +192,7 @@ fn decode(value: &Value) -> Result<recipe::Recipe, ToolError> {
 }
 
 fn catalog_error(e: crate::resources::Error) -> ToolError {
-    ToolError::from_api(e.into())
+    super::errors::from_api(e.into())
 }
 
 pub(super) fn listed(server: &super::McpServer, p: &crate::auth::Principal, name: &str) -> bool {
@@ -211,10 +211,10 @@ pub(super) fn run(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Out
     let p = &t.call.principal;
     let st = &t.server.state;
     if name != "catalog_mint_iri" {
-        manager::require_admin(p).map_err(ToolError::from_api)?;
+        manager::require_admin(p).map_err(super::errors::from_api)?;
     }
     let options = || -> Result<WriteOptions, ToolError> {
-        crate::resources::http::writable(st).map_err(ToolError::from_api)?;
+        crate::resources::http::writable(st).map_err(super::errors::from_api)?;
         if !t.cfg().allow_update {
             return Err(ToolError::new("forbidden", 403, "MCP writes are disabled"));
         }
@@ -229,7 +229,7 @@ pub(super) fn run(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Out
             ..Default::default()
         })
     };
-    let api = ToolError::from_api;
+    let api = super::errors::from_api;
     let out = match name {
         "catalog_sources" => {
             if !args.is_empty() {

@@ -294,13 +294,6 @@ impl McpServer {
         if p.level(&main.name).is_none() {
             return Err(no_such_branch(b));
         }
-        if self.embedded.is_some() {
-            return main
-                .dataset
-                .branch(b)
-                .map(|ds| super::embedded::wrap(ds, Some(&main)))
-                .map_err(|e| store_error(e, "branch"));
-        }
         self.state
             .branch_dataset(&main, b)
             .map_err(|e| store_error(e, "branch"))
@@ -960,7 +953,7 @@ impl Tools<'_> {
             let request = json!({"source":source,"target":target,"gateOverride":v});
             let mut gate =
                 crate::http::branches::merge_options(&self.server.state, &request, false)
-                    .map_err(ToolError::from_api)?
+                    .map_err(super::errors::from_api)?
                     .o
                     .gate_override
                     .ok_or_else(|| ToolError::bad_argument("invalid gate override"))?;

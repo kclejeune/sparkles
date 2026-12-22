@@ -60,7 +60,7 @@ pub fn run(
     }
     // the tools that change a review inbox count it again when they succeed (never on dryRun)
     let dry_run = args.get("dryRun") == Some(&Value::Bool(true));
-    let inbox = (server.embedded.is_none() && !dry_run && INBOX_TOOLS.contains(&name)).then(|| {
+    let inbox = (!dry_run && INBOX_TOOLS.contains(&name)).then(|| {
         args.get("dataset")
             .and_then(Value::as_str)
             .map(str::to_string)
@@ -741,43 +741,6 @@ impl Tools<'_> {
         at: Option<&Value>,
         deadline: Instant,
     ) -> Result<Arc<Snapshot>, ToolError> {
-        // Embedded calls have no server pin table. Resolve directly under
-        // the request controls, including the wait for a concurrent writer.
-        if self.server.embedded.is_some()
-            && let Some(at) = selector(at_commit, at)?
-        {
-            let ctx = self.ctx(
-                &[],
-                deadline
-                    .saturating_duration_since(self.call.arrived)
-                    .as_secs_f64(),
-            );
-            let opts = self
-                .query_options(
-                    &ds.name,
-                    crate::auth::Endpoint::Query,
-                    false,
-                    deadline,
-                    &BTreeMap::new(),
-                )
-                .map_err(|e| ctx.engine(e))?;
-            let controlled = self
-                .call
-                .preparation
-                .as_ref()
-                .ok_or_else(|| ToolError::internal(&self.call.request_id))?
-                .checked_for_query(&opts)
-                .map_err(|e| ctx.engine(e))?;
-            return ds
-                .store
-                .snapshot_at_controlled(&at, &controlled)
-                .map_err(|e| match e {
-                    Error::NotFound(_) | Error::HistoryGone(_) | Error::HistoryUnsupported(_) => {
-                        ToolError::new("unknown-commit", 404, e.to_string())
-                    }
-                    _ => ctx.engine(e),
-                });
-        }
         Ok(self.read_pin(ds, at_commit, at, deadline)?.snap)
     }
 
@@ -899,7 +862,7 @@ impl Tools<'_> {
             Some(n) => Some(usize::try_from(n).unwrap_or(usize::MAX)),
         };
         let view = crate::http::demand_view(&self.server.state, ds, mode, profile, max)
-            .map_err(ToolError::from_api)?;
+            .map_err(super::errors::from_api)?;
         if let Some(view) = view {
             view.apply(opts);
         }

@@ -336,7 +336,6 @@ pub struct McpServer {
     delivery: Option<Arc<live::Delivery>>,
     pub state: Arc<AppState>,
     pub shared: Arc<Shared>,
-    embedded: Option<Arc<Dataset>>,
     // One in-flight Ask owns this snapshot independently of LRU pin eviction.
     ask_read: Option<Arc<AskRead>>,
 }
@@ -552,7 +551,6 @@ impl McpServer {
             live: Default::default(),
             delivery: None,
             state,
-            embedded: None,
             ask_read: None,
             shared: Arc::new(Shared {
                 slots: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
@@ -776,10 +774,7 @@ impl McpServer {
     }
 
     fn tool_datasets(&self) -> std::collections::BTreeMap<String, Arc<Dataset>> {
-        match &self.embedded {
-            Some(ds) => [(ds.name.clone(), ds.clone())].into(),
-            None => self.state.datasets(),
-        }
+        self.state.datasets()
     }
 
     /// The datasets `p` may read through MCP, in name order.

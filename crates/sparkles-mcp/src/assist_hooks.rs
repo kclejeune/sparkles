@@ -12,28 +12,7 @@ use serde_json::{Map, Value};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Compact summary of a GraphRAG community report rendered by `memory_brief` and `recall`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommunityReportSummary {
-    pub iri: String,
-    pub community: String,
-    pub level: u32,
-    pub title: String,
-    pub summary: String,
-    pub status: &'static str,
-    pub member_count: u64,
-}
-
-/// Community reports attached to a `recall` response (`communities: true`).
-#[derive(Clone, Debug, Default)]
-pub struct SeedCommunities {
-    /// The level asked for, or `None` for each seed's finest community.
-    pub level: Option<u32>,
-    /// Each report with the seed numbers its community holds.
-    pub reports: Vec<(CommunityReportSummary, Vec<usize>)>,
-    /// Why no report is shown, when none can be (`"off"` or `"access"`).
-    pub unavailable: Option<&'static str>,
-}
+pub use sparkles::agent_memory::host::{CommunityReportSummary, SeedCommunities};
 
 /// Hook executing an MCP tool (`ask` or `community_reports`).
 pub type ToolHook = fn(&McpServer, &Call, Map<String, Value>) -> Result<Outcome, ToolError>;

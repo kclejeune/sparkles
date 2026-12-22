@@ -78,6 +78,9 @@ pub fn category(error: &Error) -> ErrorCategory {
             PatchErrorKind::PrevMismatch => ErrorCategory::Conflict,
         },
         Error::Managed(m) => managed_category(m.kind),
+        Error::Component(c) if c.component == "memory" => {
+            crate::agent_memory::error::error_category(c)
+        }
         Error::Component(c) if c.component == "backup" => ErrorCategory::Backup,
         // A strict classification that would leave axioms out, matching OWL API behavior.
         Error::Component(c) if c.component == "classifier" => ErrorCategory::Unsupported,

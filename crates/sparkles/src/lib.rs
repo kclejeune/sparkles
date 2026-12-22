@@ -17,6 +17,7 @@ pub use sparkles_incremental as incr;
 pub use sparkles_mapping::{mapping, stored_mappings, tabular};
 pub use sparkles_schema as schema;
 
+pub mod agent_memory;
 #[cfg(feature = "backup")]
 pub mod backup;
 mod branches;
@@ -57,6 +58,7 @@ pub mod write_guard;
 #[cfg(feature = "ontology")]
 pub use sparkles_owl as owl;
 
+pub use agent_memory::AgentMemory;
 pub use catalog::{Catalog, CatalogOptions};
 pub use cursor::{BoundedCursor, CursorLimits, CursorStep, Detached, DetachedRow};
 pub use dataset::{
