@@ -3165,7 +3165,10 @@ async fn automatic_thrift_results_match_streaming() {
     let streamed = get(&s.app, &format!("{ALL}&format=thrift&execution=streaming")).await;
     let auto = get(&s.app, &format!("{ALL}&format=thrift&execution=auto")).await;
     assert_eq!(auto.status, StatusCode::OK, "{}", auto.text());
-    assert_eq!(auto.headers["content-type"], streamed.headers["content-type"]);
+    assert_eq!(
+        auto.headers["content-type"],
+        streamed.headers["content-type"]
+    );
     assert_eq!(auto.body, streamed.body);
 }
 

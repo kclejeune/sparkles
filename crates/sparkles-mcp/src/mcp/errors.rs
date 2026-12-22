@@ -2,7 +2,9 @@
 //! and `_meta["io.github.kclejeune.sparkles/error"] = {code, status, budget?}`.
 
 use serde_json::Value;
-pub use sparkles::agent_memory::error::{ERROR_META, ErrorContext, ToolError, secs, syntax_summary};
+pub use sparkles::agent_memory::error::{
+    ERROR_META, ErrorContext, ToolError, secs, syntax_summary,
+};
 
 /// The tool error of an HTTP route's error: its `code`, else a code for its status,
 /// with its message.

@@ -87,8 +87,7 @@ pub(crate) fn store_opts(cli: &StoreArgs) -> StoreOptions {
         max_prefixes: cli.max_prefixes,
         commit_digests: cli.commit_digests,
         group_commit: {
-            let (on, warning) =
-                group_commit_setting(std::env::var("SPARKLES_GROUP_COMMIT").ok());
+            let (on, warning) = group_commit_setting(std::env::var("SPARKLES_GROUP_COMMIT").ok());
             if let Some(w) = warning {
                 tracing::warn!(target: "sparkles::server", "{w}");
             }

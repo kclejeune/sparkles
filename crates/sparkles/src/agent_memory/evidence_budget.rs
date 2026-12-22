@@ -2,8 +2,8 @@
 //! candidates share one request budget. The final decorated response remains the
 //! authority for exact serialized size; candidate charges are its lower bound.
 
-use serde_json::Value;
 use crate::error::{Budget, BudgetKind, Error};
+use serde_json::Value;
 use std::{fmt, io};
 
 pub struct EvidenceBudget {

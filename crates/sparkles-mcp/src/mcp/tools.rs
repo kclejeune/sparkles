@@ -1009,8 +1009,7 @@ impl Tools<'_> {
                             ),
                         };
                         prep.and_then(|prep| {
-                            v.masked_controlled_read_only(&snap, &prep)?
-                                .visible_quads()
+                            v.masked_controlled_read_only(&snap, &prep)?.visible_quads()
                         })
                         .ok()
                     }

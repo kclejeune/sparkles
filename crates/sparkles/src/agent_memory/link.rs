@@ -359,8 +359,8 @@ pub fn link_setup<H: MemoryHost + ?Sized>(
 ) -> Result<LinkSetup, ToolError> {
     let mds = host.memory_dataset(ds);
     let mut tags: BTreeSet<String> = BTreeSet::new();
-    let same_scope = r.opts.rdfs.is_none()
-        && host.info_view(ds).as_deref() == r.opts.graphs.as_deref();
+    let same_scope =
+        r.opts.rdfs.is_none() && host.info_view(ds).as_deref() == r.opts.graphs.as_deref();
     let mut languages_complete = same_scope;
     let mut label_forms_complete = same_scope;
     match host.view_report(ds, r, ctx)? {
@@ -376,18 +376,11 @@ pub fn link_setup<H: MemoryHost + ?Sized>(
                 else {
                     continue;
                 };
-                let (objects, sampled) = host.entry_objects(
-                    ds,
-                    r.snap(),
-                    &rep,
-                    &rep.predicates[i],
-                    r.deadline,
-                    ctx,
-                )?;
+                let (objects, sampled) =
+                    host.entry_objects(ds, r.snap(), &rep, &rep.predicates[i], r.deadline, ctx)?;
                 languages_complete &= sampled.is_none()
                     && objects.literals.iter().all(|group| {
-                        group.datatype
-                            != "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"
+                        group.datatype != "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"
                             || group.triples == 0
                             || group
                                 .languages
@@ -456,9 +449,10 @@ pub fn link_setup<H: MemoryHost + ?Sized>(
         if !e.config.query_text {
             continue;
         }
-        let covers = e.config.predicates.iter().any(|p| {
-            labels.iter().any(|l| l.as_str() == p) || DESCRIPTIONS.contains(&p.as_str())
-        });
+        let covers =
+            e.config.predicates.iter().any(|p| {
+                labels.iter().any(|l| l.as_str() == p) || DESCRIPTIONS.contains(&p.as_str())
+            });
         if covers {
             vector = Some(iri(&s.predicate));
             break;
@@ -567,8 +561,7 @@ fn link_with_evidence<H: MemoryHost + ?Sized>(
         if ok && let Some(plain) = plain {
             match text_hits(r, preds, &plain, &setup.graphs) {
                 Ok(hits) => {
-                    let ranks =
-                        ranked(hits.into_iter().map(|(s, sc, _)| (s, sc)).collect(), true);
+                    let ranks = ranked(hits.into_iter().map(|(s, sc, _)| (s, sc)).collect(), true);
                     for (s, rank) in ranks {
                         pool.entry(s.clone())
                             .or_insert_with(|| Candidate::new(iri(&s)))
@@ -588,9 +581,8 @@ fn link_with_evidence<H: MemoryHost + ?Sized>(
             Some(c) => format!("{}\n{c}", m.text),
             None => m.text.clone(),
         };
-        match host.profile_vector_search(r.commit(), || {
-            vector_hits(r, pred, &input, &setup.graphs)
-        }) {
+        match host.profile_vector_search(r.commit(), || vector_hits(r, pred, &input, &setup.graphs))
+        {
             Ok(hits) => {
                 for (s, rank) in ranked(hits, true) {
                     pool.entry(s.clone())

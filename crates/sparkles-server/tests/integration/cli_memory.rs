@@ -325,7 +325,12 @@ fn memory_redaction_refusal_keeps_an_existing_source_without_a_cache() {
     let (status, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
     assert_eq!(status, 200);
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
-    let (status, output) = s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+    let (status, output) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
     assert_eq!(status, 200, "{output:#}");
     f.write_mem(
         "staging-db.md",
@@ -401,7 +406,12 @@ fn refused_file_keeps_its_source_across_a_normalized_path_collision() {
     let (status, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
     assert_eq!(status, 200);
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
-    let (status, output) = s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+    let (status, output) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
     assert_eq!(status, 200, "{output:#}");
 
     let original = r"nested\note.md";
@@ -462,7 +472,12 @@ fn memory_redaction_refusal_keeps_an_existing_source_after_path_policy_changes()
         {"name": "budget", "regex": "budget-marker"},
         {"name": "filename", "regex": "staging-db[.]md"}
     ]});
-    let (status, output) = s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+    let (status, output) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
     assert_eq!(status, 200, "{output:#}");
     f.write_mem("staging-db.md", &"budget-marker ".repeat(32_769));
     let again = mem_json(&f, &s, "ana", &args);
@@ -491,7 +506,12 @@ fn memory_redaction_refusal_keeps_imports_hidden_by_a_refused_instruction_file()
     let (status, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
     assert_eq!(status, 200);
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
-    let (status, output) = s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+    let (status, output) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
     assert_eq!(status, 200, "{output:#}");
 
     let first = mem_json(&f, &s, "ana", &args);
@@ -542,7 +562,12 @@ fn check_hidden_instruction_owner(user: bool) {
     let (code, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
     assert_eq!(code, 200);
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
-    let (code, output) = s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+    let (code, output) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
     assert_eq!(code, 200, "{output:#}");
 
     std::fs::write(p.join("CLAUDE.md"), format!("@{link_prefix}{original}\n")).unwrap();
@@ -606,7 +631,12 @@ fn status_reports_removed_cursor_rule_despite_refused_rule_with_same_graph() {
     let (code, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
     assert_eq!(code, 200);
     settings["redaction"] = json!({"patterns": [{"name": "budget", "regex": "budget-marker"}]});
-    let (code, output) = s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+    let (code, output) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
     assert_eq!(code, 200, "{output:#}");
 
     let rules = p.join(".cursor/rules");
@@ -653,7 +683,12 @@ fn status_matches_public_source_with_an_unrelated_masked_candidate() {
     let (code, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
     assert_eq!(code, 200);
     settings["redaction"] = json!({"patterns": [{"name": "filename", "regex": "private-note"}]});
-    let (code, output) = s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+    let (code, output) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
     assert_eq!(code, 200, "{output:#}");
     f.write_mem(
         "subdir/private-note.md",
@@ -665,7 +700,12 @@ fn status_matches_public_source_with_an_unrelated_masked_candidate() {
     assert_eq!(report(&out, "private-note.md")["status"], "not-imported");
     // The stored path can still identify its owner when today's policy masks both filenames alike.
     settings["redaction"]["patterns"][0]["regex"] = "public|private-note".into();
-    let (code, output) = s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+    let (code, output) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
     assert_eq!(code, 200, "{output:#}");
     f.write_mem("private-note.md", "---\nname: shared\n---\nAnother body.\n");
     let masked = status();
@@ -721,8 +761,12 @@ fn check_redacted_project_commands(flag: Option<&str>) {
             assert_eq!(status, 200);
             settings["redaction"] =
                 json!({"patterns": [{"name": "project", "regex": "github[.]com/acme/shop"}]});
-            let (status, output) =
-                s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+            let (status, output) = s.json(
+                "admin",
+                "PUT",
+                &format!("/$/settings/{DS}/memory"),
+                Some(&settings),
+            );
             assert_eq!(status, 200, "{output:#}");
         }
     }
@@ -1962,7 +2006,12 @@ fn memory_transcripts_of_other_harnesses() {
     let (st, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
     assert_eq!(st, 200);
     settings["imports"]["transcripts"] = true.into();
-    let (st, _) = s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+    let (st, _) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
     assert_eq!(st, 200);
     let token = format!("ghp_{}", "b".repeat(36));
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
@@ -2132,7 +2181,12 @@ fn memory_aider_histories_in_directory_and_root_are_two_sessions() {
     let (st, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
     assert_eq!(st, 200);
     settings["imports"]["transcripts"] = true.into();
-    let (st, _) = s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+    let (st, _) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
     assert_eq!(st, 200);
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
     for (d, text) in [(&root, "Rename the helper"), (&dir, "Fix the build")] {
@@ -2177,7 +2231,12 @@ fn memory_transcripts_review_and_export() {
     let (st, mut settings) = s.json("admin", "GET", &format!("/$/memory/{DS}"), None);
     assert_eq!(st, 200);
     settings["consolidatedGraph"] = "https://example.org/memory/consolidated".into();
-    let (st, _) = s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+    let (st, _) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
     assert_eq!(st, 200);
     std::fs::write(
         f.project().join(".claude/rules/python.md"),
@@ -2236,7 +2295,12 @@ fn memory_transcripts_review_and_export() {
     );
     assert!(!sy["files"].to_string().contains("s1.jsonl"), "{sy:#}");
     settings["imports"]["transcripts"] = true.into();
-    let (st, _) = s.json("admin", "PUT", &format!("/$/settings/{DS}/memory"), Some(&settings));
+    let (st, _) = s.json(
+        "admin",
+        "PUT",
+        &format!("/$/settings/{DS}/memory"),
+        Some(&settings),
+    );
     assert_eq!(st, 200);
     // the dataset allows them, but the project is not opted in
     let sy = mem_json(&f, &s, "ana", &["sync", "claude-code", "--project", p]);

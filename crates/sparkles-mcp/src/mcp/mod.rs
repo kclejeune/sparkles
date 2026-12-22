@@ -1020,9 +1020,7 @@ pub fn run_with_hooks(
     }
     st.schema_max_entries = args.schema_max_entries;
     st.schema_statistics_above = args.schema_statistics_above.0;
-    let query_memory_mb = args
-        .query_memory_mb
-        .unwrap_or_else(default_query_memory_mb);
+    let query_memory_mb = args.query_memory_mb.unwrap_or_else(default_query_memory_mb);
     let memory = (query_memory_mb > 0).then_some(query_memory_mb << 20);
     st.limits = crate::state::Limits {
         query_memory_bytes: memory,

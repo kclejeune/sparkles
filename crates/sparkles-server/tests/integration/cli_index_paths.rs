@@ -110,7 +110,13 @@ fn index_paths_are_discoverable() {
         assert!(!dir.path().join("sparkles-index-dict.1").exists());
         assert!(!completion.contains("sparkles__subcmd__index__subcmd__dict"));
     }
-    for legacy in ["text-index", "text-dict", "geo-index", "vector", "vocab-index"] {
+    for legacy in [
+        "text-index",
+        "text-dict",
+        "geo-index",
+        "vector",
+        "vocab-index",
+    ] {
         expect(&[legacy, "--help"], 2);
     }
     for (family, operations) in paths {
@@ -167,7 +173,10 @@ fn invalid_text_language_leaves_missing_db_uncreated() {
     let db = dir.path().join("unopened");
     let loc = db.to_str().unwrap();
     let option = ["--loc", loc, "--language", "en=bogus"];
-    for route in [&["index", "text", "build"][..], &["index", "text", "rebuild"]] {
+    for route in [
+        &["index", "text", "build"][..],
+        &["index", "text", "rebuild"],
+    ] {
         let args = [route, &option].concat();
         rejects_config(&args, "languages: unknown analyzer \"bogus\"");
         assert!(!db.exists(), "{args:?} created the database");

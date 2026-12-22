@@ -1121,7 +1121,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     {
         opts.aggregate_errors = m;
     }
-    let max_mem_dataset_mb = max_mem_dataset_mb.unwrap_or_else(server_memory::default_max_mem_dataset_mb);
+    let max_mem_dataset_mb =
+        max_mem_dataset_mb.unwrap_or_else(server_memory::default_max_mem_dataset_mb);
     let geo_mb = geo_mb.unwrap_or_else(server_memory::default_geo_mb);
     opts.min_free_disk_bytes = (min_free_disk_mb > 0).then_some(min_free_disk_mb << 20);
     opts.max_memory_bytes = (max_mem_dataset_mb > 0).then_some(max_mem_dataset_mb << 20);

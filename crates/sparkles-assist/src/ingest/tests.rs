@@ -135,7 +135,9 @@ fn multipart(uri: &str, parts: &[Part]) -> Request<Body> {
 async fn enable(app: &Router) {
     let (s, v) = send(
         app,
-        req("PUT", "/$/settings/org/assistant",
+        req(
+            "PUT",
+            "/$/settings/org/assistant",
             json!({ "enabled": true, "ingest": true, "send": "documents" }),
         ),
     )
@@ -777,7 +779,9 @@ async fn confirmation_and_cancel() {
     enable(&app).await;
     let (s, v) = send(
         &app,
-        req("PATCH", "/$/settings/org/ingest",
+        req(
+            "PATCH",
+            "/$/settings/org/ingest",
             json!({ "confirmTokens": 10 }),
         ),
     )
@@ -1019,7 +1023,9 @@ async fn extraction_of_a_registered_source() {
     enable(&app).await;
     let (s, v) = send(
         &app,
-        req("PUT", "/$/settings/org/memory",
+        req(
+            "PUT",
+            "/$/settings/org/memory",
             json!({ "agentGraphs": ["https://example.org/memory/import/*"] }),
         ),
     )
@@ -1292,7 +1298,11 @@ async fn consolidation_task() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
     let (s, e) = send(
         &app,
-        req("PUT", "/$/settings/org/memory", json!({ "consolidation": {} })),
+        req(
+            "PUT",
+            "/$/settings/org/memory",
+            json!({ "consolidation": {} }),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
@@ -1498,7 +1508,9 @@ async fn retention_task() {
     // bad settings
     let (s, e) = send(
         &app,
-        req("PUT", "/$/settings/org/memory",
+        req(
+            "PUT",
+            "/$/settings/org/memory",
             json!({ "agentGraphs": [format!("{AGENTS}*")], "retention": { "after": "2h" } }),
         ),
     )
@@ -1708,7 +1720,9 @@ const EV_ACCEPTED: &str = "urn:ev:accepted";
 async fn evidence(app: &Router) {
     let (s, v) = send(
         app,
-        req("PUT", "/$/settings/org/evidence",
+        req(
+            "PUT",
+            "/$/settings/org/evidence",
             json!({"format": 1, "profile": 1, "enabled": true,
                 "sourceRecords": [EV_SOURCES], "proposals": [EV_CLAIMS],
                 "decisions": ["urn:ev:decisions"], "supports": ["urn:ev:supports"],
@@ -2219,7 +2233,9 @@ async fn claims_refusals_write_nothing() {
     // a dataset that keeps no text cannot retain what a review verifies
     let (s, e) = send(
         &app,
-        req("PATCH", "/$/settings/org/ingest",
+        req(
+            "PATCH",
+            "/$/settings/org/ingest",
             json!({ "keepText": false }),
         ),
     )
@@ -2657,7 +2673,9 @@ async fn server_ingest_refuse_off_allow_personal_and_legacy_patterns() {
     // 1. serverIngest: "refuse" fails with secret-detected before calling any model or writing.
     let (s, v) = send(
         &app,
-        req("PUT", "/$/settings/org/memory",
+        req(
+            "PUT",
+            "/$/settings/org/memory",
             json!({ "redaction": { "serverIngest": "refuse" } }),
         ),
     )
@@ -2690,7 +2708,9 @@ async fn server_ingest_refuse_off_allow_personal_and_legacy_patterns() {
     // 2. allow-list, personal email, high-entropy and legacy imports.secretPatterns.
     let (s, v) = send(
         &app,
-        req("PUT", "/$/settings/org/memory",
+        req(
+            "PUT",
+            "/$/settings/org/memory",
             json!({
                 "agentGraphs": ["urn:x-sparkles:import/*"],
                 "imports": {
@@ -2741,7 +2761,9 @@ async fn server_ingest_refuse_off_allow_personal_and_legacy_patterns() {
     // 3. serverIngest: "off" leaves text untouched.
     let (s, v) = send(
         &app,
-        req("PUT", "/$/settings/org/memory",
+        req(
+            "PUT",
+            "/$/settings/org/memory",
             json!({ "redaction": { "serverIngest": "off" } }),
         ),
     )
@@ -2796,7 +2818,9 @@ async fn register_source_redaction_everywhere_enforces_outside_import_base() {
     // With redaction.everywhere = true, any graph refuses secrets and opted-in personal data.
     let (s, v) = send(
         &app,
-        req("PUT", "/$/settings/org/memory",
+        req(
+            "PUT",
+            "/$/settings/org/memory",
             json!({ "redaction": { "everywhere": true, "personal": ["email"] } }),
         ),
     )
@@ -2907,7 +2931,9 @@ async fn assistant_status_reports_ingest_and_extract_pairs() {
     // Lowering sendByProvider below documents for all extract providers turns ingest off.
     let (s, v) = send(
         &router,
-        req("PUT", "/$/settings/org/assistant",
+        req(
+            "PUT",
+            "/$/settings/org/assistant",
             json!({
                 "enabled": true,
                 "ingest": true,
@@ -2964,7 +2990,9 @@ async fn existing_source_redaction_is_refused_before_extraction_in_both_modes() 
     let g = "https://example.org/agent/notes";
     let (status, value) = send(
         &app,
-        req("PUT", "/$/settings/org/memory",
+        req(
+            "PUT",
+            "/$/settings/org/memory",
             json!({
                 "agentGraphs": ["https://example.org/agent/*"],
                 "redaction": { "personal": ["email"] }
@@ -3042,7 +3070,9 @@ async fn dataset_admin_ingestion_observables_depend_only_on_public_detectors() {
         for router in [&admin, &admin_without] {
             let (status, v) = send(
                 router,
-                req("PUT", "/$/settings/org/memory",
+                req(
+                    "PUT",
+                    "/$/settings/org/memory",
                     json!({
                         "redaction": { "everywhere": true, "serverIngest": mode }
                     }),
@@ -3100,7 +3130,9 @@ async fn dataset_admin_ingestion_observables_depend_only_on_public_detectors() {
             enable(router).await;
             let (status, v) = send(
                 router,
-                req("PUT", "/$/settings/org/memory",
+                req(
+                    "PUT",
+                    "/$/settings/org/memory",
                     json!({
                         "redaction": { "serverIngest": mode }
                     }),
@@ -3136,7 +3168,9 @@ async fn redaction_covers_titles_filenames_and_explicit_source_iris() {
     let key = format!("ghp_{}", "H".repeat(36));
     let (status, v) = send(
         &app,
-        req("PUT", "/$/settings/org/memory",
+        req(
+            "PUT",
+            "/$/settings/org/memory",
             json!({
                 "redaction": { "everywhere": true }
             }),
@@ -3248,7 +3282,9 @@ async fn server_ingest_off_and_direct_registration_have_independent_scopes() {
     for everywhere in [false, true] {
         let (status, v) = send(
             &app,
-            req("PUT", "/$/settings/org/memory",
+            req(
+                "PUT",
+                "/$/settings/org/memory",
                 json!({
                     "agentGraphs": ["urn:imports/*"],
                     "imports": { "base": base },
@@ -3413,7 +3449,9 @@ async fn narrowing_the_model_allow_list_blocks_a_stale_extract_override() {
     let (st, app) = app(Some([&model.url(), &model.url()]));
     let (status, v) = send(
         &app,
-        req("PUT", "/$/settings/org/assistant",
+        req(
+            "PUT",
+            "/$/settings/org/assistant",
             json!({
                 "enabled": true, "ingest": true, "send": "documents",
                 "roles": {"extract": [{"provider": "cheap", "model": "m"}]}
@@ -3760,7 +3798,9 @@ async fn expanded_locators_are_checked_for_document_and_claims_ingestion() {
     evidence(&app).await;
     let (status, v) = send(
         &app,
-        req("PUT", "/$/settings/org/memory",
+        req(
+            "PUT",
+            "/$/settings/org/memory",
             json!({
                 "redaction": {"patterns": [{"name": "sensitive", "regex": "private-schema"}]}
             }),
@@ -3832,7 +3872,9 @@ async fn workbook_redaction_counts_include_each_model_sample() {
     enable(&app).await;
     let (s, v) = send(
         &app,
-        req("PUT", "/$/settings/org/memory",
+        req(
+            "PUT",
+            "/$/settings/org/memory",
             json!({
                 "redaction": { "patterns": [{ "name": "sample-name", "regex": "Ana" }] }
             }),
@@ -4813,7 +4855,9 @@ async fn claims_multi_profile_reingestion_preserves_same_graph_cross_graph_and_m
     // Configure evidence settings with TWO sourceRecords graphs.
     let (s, v) = send(
         &app,
-        req("PUT", "/$/settings/org/evidence",
+        req(
+            "PUT",
+            "/$/settings/org/evidence",
             json!({"format": 1, "profile": 1, "enabled": true,
                 "sourceRecords": [EV_SOURCES, ev_sources_2], "proposals": [EV_CLAIMS],
                 "decisions": ["urn:ev:decisions"], "supports": ["urn:ev:supports"],

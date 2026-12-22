@@ -16,8 +16,8 @@ use super::reader::{
 use super::render::{self, Prefixes, Terms};
 use super::span::{Renditions, SpanCheck, check_span, parse_span};
 use super::write_helpers::{
-    check_if_head, dry_run_options, elapsed_ms, number, preview_json,
-    restricted_validation_failed, validate_dry_run_changes, validation_json,
+    check_if_head, dry_run_options, elapsed_ms, number, preview_json, restricted_validation_failed,
+    validate_dry_run_changes, validation_json,
 };
 use crate::commit::CommitKind;
 use crate::error::Error;
@@ -549,9 +549,8 @@ pub fn assert_facts<H: MemoryHost + ?Sized>(
             continue;
         }
         if keys.insert(e.key.clone(), i).is_some() {
-            errors.push(
-                Problem::new("invalid-key", format!("{} is declared twice", e.key)).at(&at),
-            );
+            errors
+                .push(Problem::new("invalid-key", format!("{} is declared twice", e.key)).at(&at));
         }
         minted.push((e.key.clone(), minter.mint("entity", &e.key[2..])));
     }
@@ -691,8 +690,7 @@ pub fn assert_facts<H: MemoryHost + ?Sized>(
         }
         let label = match label_literal(&e.label, &pv) {
             Ok(l)
-                if !l.value().trim().is_empty()
-                    && l.value().chars().count() <= MAX_LABEL_CHARS =>
+                if !l.value().trim().is_empty() && l.value().chars().count() <= MAX_LABEL_CHARS =>
             {
                 l
             }
@@ -708,8 +706,7 @@ pub fn assert_facts<H: MemoryHost + ?Sized>(
             }
             Err(err) => {
                 errors.push(
-                    Problem::new("invalid-term", format!("label: {err}"))
-                        .at(format!("{at}.label")),
+                    Problem::new("invalid-term", format!("label: {err}")).at(format!("{at}.label")),
                 );
                 Literal::new_simple_literal("")
             }
@@ -1296,8 +1293,7 @@ fn check_terms<H: MemoryHost + ?Sized>(
             continue;
         }
         let entry = report.as_ref().and_then(|rep| predicate(rep, p.as_str()));
-        let mut ok =
-            entry.is_some_and(|e| e.observed.triples > 0 || !e.declared.types.is_empty());
+        let mut ok = entry.is_some_and(|e| e.observed.triples > 0 || !e.declared.types.is_empty());
         if !ok && lookups < MAX_LOOKUPS {
             lookups += 1;
             ok = r
@@ -1442,8 +1438,7 @@ fn check_iris<H: MemoryHost + ?Sized>(
                         types: Vec::new(),
                         context: None,
                     };
-                    let (linked, _, _) =
-                        link(host, r, setup.as_ref().expect("set"), &m, 3, ctx)?;
+                    let (linked, _, _) = link(host, r, setup.as_ref().expect("set"), &m, 3, ctx)?;
                     pr.candidates = linked
                         .candidates
                         .iter()
@@ -1564,8 +1559,7 @@ fn check_literals<H: MemoryHost + ?Sized>(
         if !rep.basis.is_exact() && is_object(r.snap(), &f.p, l) {
             continue;
         }
-        let (objects, sampled) =
-            host.entry_objects(ds, r.snap(), &rep, entry, r.deadline, ctx)?;
+        let (objects, sampled) = host.entry_objects(ds, r.snap(), &rep, entry, r.deadline, ctx)?;
         if let Some(issue) = literal_issue(&f.p, l, Meet::Pattern, &objects.literals, terms) {
             let mut message = issue.message;
             if let Some(n) = sampled {

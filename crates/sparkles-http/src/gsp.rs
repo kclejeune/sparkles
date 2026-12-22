@@ -98,6 +98,7 @@ enum Export {
 /// Graph Store GET body: the triples or quads `what` names, of one snapshot,
 /// serialized while scanning (see [`stream`]) under the result-size budget. Returns the
 /// body and, for a body returned whole, its bytes and quads.
+#[allow(clippy::too_many_arguments)]
 async fn graph_body(
     st: Arc<AppState>,
     ds: Arc<Dataset>,

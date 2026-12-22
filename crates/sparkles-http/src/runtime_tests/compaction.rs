@@ -363,8 +363,10 @@ fn the_flags_make_the_policy() {
     }
     let c = Cli::parse_from(["x"]).a.state().unwrap();
     assert!(c.enabled);
-    let mut expected = CompactionPolicy::default();
-    expected.max_delta_mb = sparkles_runtime::server_memory::default_compaction_max_delta_mb();
+    let expected = CompactionPolicy {
+        max_delta_mb: sparkles_runtime::server_memory::default_compaction_max_delta_mb(),
+        ..CompactionPolicy::default()
+    };
     assert_eq!(c.policy, expected);
     assert_eq!(c.max_running, 1);
     assert!(c.threads >= 1 && c.io_bytes_per_sec.is_none());

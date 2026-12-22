@@ -5,9 +5,7 @@ use super::assert::sparql_term;
 use super::error::ToolError;
 use super::evidence_budget::EvidenceBudget;
 use super::host::{MemoryHost, Outcome};
-use super::reader::{
-    DEFAULT_GRAPH, RDF_TYPE, dataset_prefixes, evidence_bytes, iri_arg, parse,
-};
+use super::reader::{DEFAULT_GRAPH, RDF_TYPE, dataset_prefixes, evidence_bytes, iri_arg, parse};
 use crate::schema::constraints::PropertyConstraint;
 use oxrdf::{Graph, NamedOrBlankNode, Term, Triple};
 use serde::Deserialize;
@@ -132,11 +130,11 @@ pub fn shape_template<H: MemoryHost + ?Sized>(
             graph.insert(Triple::new(s, p, o).as_ref());
         }
         drop(rows);
-        graph_templates(&graph, selected, deadline, &charge).map_err(|e| match e
-            .downcast::<crate::Error>()
-        {
-            Ok(error) => ctx.engine(error),
-            Err(error) => ToolError::bad_argument(format!("invalid shapesGraph: {error}")),
+        graph_templates(&graph, selected, deadline, &charge).map_err(|e| {
+            match e.downcast::<crate::Error>() {
+                Ok(error) => ctx.engine(error),
+                Err(error) => ToolError::bad_argument(format!("invalid shapesGraph: {error}")),
+            }
         })?
     } else {
         let guard = mds.dataset.write_guard().ok_or_else(unavailable)?;

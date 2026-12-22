@@ -317,7 +317,8 @@ mod tests {
         }))
         .unwrap();
         ds.validation().guard().set_shacl(guard).unwrap();
-        let template = |args: Value| Operation::Template.run(&ds, &args.to_string(), &Control::none());
+        let template =
+            |args: Value| Operation::Template.run(&ds, &args.to_string(), &Control::none());
         assert_eq!(
             template(json!({})).unwrap()["classes"],
             json!(["urn:Project"])
@@ -420,7 +421,9 @@ mod tests {
         let ds = Dataset::memory();
         ds.update(fixture["setup"].as_str().unwrap()).unwrap();
         let mem = ds.agent_memory();
-        let linked = mem.link_entities(&fixture["link"], &Control::none()).unwrap();
+        let linked = mem
+            .link_entities(&fixture["link"], &Control::none())
+            .unwrap();
         assert_eq!(linked["mentions"][0]["verdict"], "exact");
         assert_eq!(
             linked["mentions"][0]["candidates"][0]["evidence"]["iri"],

@@ -116,7 +116,8 @@ struct DatasetFacts {
 
 fn facts(st: &AppState, ds: &Dataset, p: &Principal, reasoning: bool) -> ApiResult<DatasetFacts> {
     let snap = ds.store.snapshot();
-    let opts = crate::CallerContext::for_caller(st, ds, p).options(&Params::empty(), Endpoint::Query);
+    let opts =
+        crate::CallerContext::for_caller(st, ds, p).options(&Params::empty(), Endpoint::Query);
     let view = match p.view(&ds.name, Endpoint::Query) {
         Some(v) => {
             let prep = sparkles::access::Preparation::for_request(&opts)?;

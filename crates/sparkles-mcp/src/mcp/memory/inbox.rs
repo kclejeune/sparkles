@@ -379,7 +379,12 @@ struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    fn new(t: &'a Tools<'a>, ds: &'a Arc<Dataset>, r: &'a Reader, ctx: &'a ErrorContext<'a>) -> Self {
+    fn new(
+        t: &'a Tools<'a>,
+        ds: &'a Arc<Dataset>,
+        r: &'a Reader,
+        ctx: &'a ErrorContext<'a>,
+    ) -> Self {
         Checker {
             t,
             ds,

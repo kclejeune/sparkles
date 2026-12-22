@@ -9,7 +9,9 @@
 use parking_lot::Mutex;
 #[cfg(test)]
 use sparkles::sparql::QueryResult;
-use sparkles::sparql::{CursorOptions, ExecutionMode, Failed, ParsedQuery, QueryExecution, QueryOptions};
+use sparkles::sparql::{
+    CursorOptions, ExecutionMode, Failed, ParsedQuery, QueryExecution, QueryOptions,
+};
 use sparkles::store::Snapshot;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;

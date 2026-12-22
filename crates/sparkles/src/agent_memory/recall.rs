@@ -1228,7 +1228,10 @@ fn conflicts<H: MemoryHost + ?Sized>(
     let view = host.info_view(ds);
     let layer = match r.constraints(&mds.dataset, view.as_deref()) {
         Ok(Some(l)) => l,
-        Ok(None) | Err(Error::Unsupported(_)) | Err(Error::NotFound(_)) | Err(Error::Invalid(_)) => {
+        Ok(None)
+        | Err(Error::Unsupported(_))
+        | Err(Error::NotFound(_))
+        | Err(Error::Invalid(_)) => {
             return Ok(Vec::new());
         }
         Err(e) => return Err(ctx.engine(e)),

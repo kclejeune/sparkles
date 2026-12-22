@@ -355,7 +355,10 @@ mod tests {
 
     #[test]
     fn transfer_class_limit_uses_shared_fallback_and_scales_small_containers() {
-        assert_eq!(class_limit_for(None), class_limit_for(Some(FALLBACK_CAPACITY)));
+        assert_eq!(
+            class_limit_for(None),
+            class_limit_for(Some(FALLBACK_CAPACITY))
+        );
         assert_eq!(class_limit_for(None), 32 << 20);
         assert_eq!(class_limit_for(Some(64 << 20)), 4 << 20);
         assert_eq!(class_limit_for(Some(128 << 20)), 8 << 20);

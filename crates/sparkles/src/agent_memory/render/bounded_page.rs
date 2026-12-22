@@ -3,12 +3,12 @@ use super::{
     bounded::{TermFormat, term_text},
     *,
 };
-use oxrdf::{NamedOrBlankNodeRef, TermRef};
-use serde::ser::{Error as _, SerializeMap, SerializeSeq};
 use crate::{
     Error, Result,
     sparql::output::{NativeBudget, NativeReservation, OwnedJson, OwnedText},
 };
+use oxrdf::{NamedOrBlankNodeRef, TermRef};
+use serde::ser::{Error as _, SerializeMap, SerializeSeq};
 use std::{cell::RefCell, fmt, io};
 
 #[derive(Clone, Debug)]

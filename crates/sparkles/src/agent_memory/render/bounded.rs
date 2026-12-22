@@ -1,11 +1,11 @@
 //! Borrowed formatting for the physical owned compact response path.
 //! No recursive RDF-star traversal or intermediate cell String is constructed.
 use super::*;
-use oxrdf::{LiteralRef, TermRef};
 use crate::{
     error::Result,
     sparql::output::{NativeBudget, OwnedText},
 };
+use oxrdf::{LiteralRef, TermRef};
 use std::fmt;
 
 pub fn term_text(
@@ -180,13 +180,13 @@ impl fmt::Display for TermFormat<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxrdf::{BlankNode, NamedNode};
     use crate::{
         access::Preparation,
         error::{BudgetKind, Error},
         sparql::pool::QueryPool,
         task::Control,
     };
+    use oxrdf::{BlankNode, NamedNode};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},

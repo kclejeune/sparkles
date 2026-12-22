@@ -245,12 +245,7 @@ fn serve_from_a_fuseki_configuration() {
     .unwrap();
     let (mut child, port) = common::ServerProcess::start(
         common::serve()
-            .args([
-                "--data",
-                "data",
-                "--fuseki-config",
-                "config.ttl",
-            ])
+            .args(["--data", "data", "--fuseki-config", "config.ttl"])
             .current_dir(d.path()),
         &d.path().join("server.log"),
     );

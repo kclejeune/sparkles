@@ -702,8 +702,10 @@ pub struct AutoCompactArgs {
 impl AutoCompactArgs {
     /// The server's automatic compaction from the flags.
     pub fn state(&self) -> anyhow::Result<AutoCompact> {
-        let mut policy = CompactionPolicy::default();
-        policy.max_delta_mb = crate::server_memory::default_compaction_max_delta_mb();
+        let policy = CompactionPolicy {
+            max_delta_mb: crate::server_memory::default_compaction_max_delta_mb(),
+            ..CompactionPolicy::default()
+        };
         Ok(AutoCompact {
             enabled: !self.no_auto_compact,
             policy,

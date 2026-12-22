@@ -639,7 +639,12 @@ impl MemoryHost for EmbeddedHost {
         })
     }
 
-    fn outside_ingest_profile(&self, _ds: &MemoryDataset, _profile: &str, _predicate: &str) -> bool {
+    fn outside_ingest_profile(
+        &self,
+        _ds: &MemoryDataset,
+        _profile: &str,
+        _predicate: &str,
+    ) -> bool {
         false
     }
 }

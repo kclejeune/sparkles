@@ -150,13 +150,7 @@ impl Reader {
                 if opts.graphs.is_none() {
                     opts.graphs = Some(Arc::new(crate::access::GraphAccess::all()));
                 }
-                sparql::select_source_cursor(
-                    view.read_source(),
-                    ds.store(),
-                    q,
-                    &opts,
-                    cursor_opts,
-                )
+                sparql::select_source_cursor(view.read_source(), ds.store(), q, &opts, cursor_opts)
             }
         }
     }

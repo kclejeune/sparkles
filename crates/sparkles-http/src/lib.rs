@@ -205,14 +205,12 @@ pub(crate) use gsp::{lookup_param, tabular_lookup};
 
 #[cfg(test)]
 pub use params::query_options_for_test;
-use params::{
-    content_type, format_param, query_options, query_reasoning, truthy, update_timeout,
-};
 pub use params::{
     OutFormat, Params, SPARKLES_REASONING, WriteDeadline, aggregate_errors_param, author,
     body_write_options, cancel_on_drop, dataset_write_precondition, demand_view, negotiate,
     reasoning_mode, timeout_param, with_reasoning, with_timeout,
 };
+use params::{content_type, format_param, query_options, query_reasoning, truthy, update_timeout};
 
 pub use reasoning::with_historical_stale_read;
 use reasoning::{
