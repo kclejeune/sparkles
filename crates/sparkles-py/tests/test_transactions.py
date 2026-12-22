@@ -76,6 +76,18 @@ def test_dropped_transaction_rolls_back(ds: Dataset) -> None:
     assert len(ds) == n + 1
 
 
+def test_dropped_transaction_allows_immediate_persistent_reopen(tmp_path) -> None:
+    path = tmp_path / "implicit-drop-db"
+    ds = Dataset(path)
+    tx = ds.transaction()
+    tx.add(Triple(ex("uncommitted"), ex("p"), Literal(1)))
+    ds.close()
+    del tx
+    with Dataset(path) as reopened:
+        assert not reopened.ask("ASK { <http://ex.org/uncommitted> ?p ?o }")
+        assert reopened.add(Triple(ex("after"), ex("p"), Literal(2)))
+
+
 def test_writers_on_other_threads_wait(ds: Dataset) -> None:
     done = threading.Event()
 

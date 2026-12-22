@@ -65,21 +65,45 @@ impl PyViews {
         let ds = self.write(py)?;
         py.detach(|| ds.views().rebuild(name)).py(py)
     }
-    #[pyo3(signature=(name, timeout=60.0))]
+    #[pyo3(signature=(name, timeout=60.0, *, cancel=None))]
     fn wait_built<'py>(
         &self,
         py: Python<'py>,
         name: &str,
         timeout: f64,
+        cancel: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.ds(py)?;
-        let timeout = crate::interrupt::parse_deadline(Some(timeout))?.unwrap();
-        let v = py
-            .detach(|| {
-                ds.views()
-                    .wait_built(name, timeout.saturating_duration_since(Instant::now()))
-            })
-            .py(py)?;
+        let name = name.to_string();
+        let extra = crate::interrupt::additional(cancel)?;
+        let v = crate::interrupt::controlled(py, cancel, None, Some(timeout), move |ctl| {
+            // Wait in short slices so cancellation stops waiting promptly without
+            // restarting the overall deadline.
+            let slice = Duration::from_millis(25);
+            loop {
+                ctl.check()?;
+                if let Some(extra) = &extra {
+                    extra.check()?;
+                }
+                let left = match ctl.deadline {
+                    Some(d) => d.saturating_duration_since(Instant::now()),
+                    None => slice,
+                };
+                match ds.views().wait_built(&name, left.min(slice)) {
+                    Ok(info) => return Ok(info),
+                    Err(sparkles::Error::Timeout) => {
+                        ctl.check()?;
+                        if let Some(extra) = &extra {
+                            extra.check()?;
+                        }
+                        if ctl.deadline.is_some_and(|d| Instant::now() >= d) {
+                            return Err(sparkles::Error::Timeout);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        })?;
         admin::to_py(py, &v)
     }
     /// The rows of a view as `{"columns", "commit", "rows"}`, each row a tuple of terms

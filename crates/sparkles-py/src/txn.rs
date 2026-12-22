@@ -282,9 +282,19 @@ impl PyTransaction {
 
 impl Drop for PyTransaction {
     fn drop(&mut self) {
-        // dropping the TxnWorker closes its channel so the worker rolls back
-        if self.is_open() {
-            self.release();
+        // Synchronously roll back, join the worker, and release the dataset handle so
+        // an immediate persistent-directory reopen after implicit drop cannot race.
+        let slot = self.slot.get_mut().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(slot, Slot::Ended) {
+            Slot::Open(worker, ds) => {
+                worker.abort();
+                self.release();
+                drop(ds);
+            }
+            Slot::Busy => {
+                self.release();
+            }
+            Slot::Ended => {}
         }
     }
 }

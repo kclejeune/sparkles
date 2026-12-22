@@ -128,6 +128,7 @@ SPILL_PATHS = [
 # toolchain, which run everything.
 BINDING_SURFACE = [
     "crates/sparkles/*",
+    "crates/sparkles-binding-support/*",
     "docs/openapi.json",
     "docs/openapi-*.json",
     "docs/api-compatibility.toml",

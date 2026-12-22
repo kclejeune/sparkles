@@ -28,6 +28,7 @@ python3.pkgs.buildPythonPackage {
     extraFilesets = [
       ../LICENSE
       ../crates/sparkles/bindings.toml
+      ../testsuite/memory/demo21-core.json
       ../crates/sparkles-py/LICENSE
       ../crates/sparkles-py/pyproject.toml
       ../crates/sparkles-py/THIRD_PARTY_LICENSES.md

@@ -38,7 +38,20 @@ fn number(a: &Value, key: &str) -> Result<Option<u64>> {
 }
 
 pub fn run(ds: &Dataset, op: &str, a: &Value, ctl: &Control) -> Result<Value> {
+    run_with_cancellation(ds, op, a, ctl, None)
+}
+
+pub fn run_with_cancellation(
+    ds: &Dataset,
+    op: &str,
+    a: &Value,
+    ctl: &Control,
+    cancellation: Option<sparkles::task::Cancellation>,
+) -> Result<Value> {
     ctl.check()?;
+    if let Some(c) = &cancellation {
+        c.check()?;
+    }
     let text = |key: &str| {
         a[key]
             .as_str()
@@ -48,6 +61,7 @@ pub fn run(ds: &Dataset, op: &str, a: &Value, ctl: &Control) -> Result<Value> {
     let branch = || text("branch");
     let write = sparkles::guard::WriteOptions {
         cancel: Some(ctl.cancel.flag()),
+        cancellation: cancellation.clone(),
         deadline: ctl.deadline,
         ..Default::default()
     };
@@ -128,6 +142,10 @@ pub fn run(ds: &Dataset, op: &str, a: &Value, ctl: &Control) -> Result<Value> {
                 .runs
                 .into_iter()
                 .map(|r| {
+                    ctl.check()?;
+                    if let Some(c) = &cancellation {
+                        c.check()?;
+                    }
                     let changed = stale.of(&r)?;
                     Ok(r.into_json(Some(&changed)))
                 })

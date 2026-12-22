@@ -1624,8 +1624,12 @@ class Gate(_HandleBase):
         timeout: float | None = None,
     ) -> Any:
         """Return the required gate suites configured for a branch."""
-        return await self._call(
-            lambda ds: ds.gate.get(branch), cancel=cancel, timeout=timeout
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.gate.get(
+                branch, cancel=tok, timeout=rem
+            ),
+            cancel=cancel,
+            timeout=timeout,
         )
 
     async def set(
@@ -1637,8 +1641,10 @@ class Gate(_HandleBase):
         timeout: float | None = None,
     ) -> Any:
         """Replace the required gate suites configured for a branch."""
-        return await self._call(
-            lambda ds: ds.gate.set(branch, suites),
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.gate.set(
+                branch, suites, cancel=tok, timeout=rem
+            ),
             cancel=cancel,
             timeout=timeout,
             write=True,
@@ -1654,8 +1660,10 @@ class Gate(_HandleBase):
         timeout: float | None = None,
     ) -> Any:
         """List gate runs recorded for a branch."""
-        return await self._call(
-            lambda ds: ds.gate.runs(branch, after=after, limit=limit),
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.gate.runs(
+                branch, after=after, limit=limit, cancel=tok, timeout=rem
+            ),
             cancel=cancel,
             timeout=timeout,
         )
@@ -1668,8 +1676,10 @@ class Gate(_HandleBase):
         timeout: float | None = None,
     ) -> Any:
         """Perform a gated merge with an explicit override request."""
-        return await self._call(
-            lambda ds: ds.gate.merge(request),
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.gate.merge(
+                request, cancel=tok, timeout=rem
+            ),
             cancel=cancel,
             timeout=timeout,
             write=True,
@@ -1706,6 +1716,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
     async def axioms(
@@ -1748,6 +1759,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
     async def entities(
@@ -1780,6 +1792,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
     async def search(
@@ -1814,6 +1827,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
     async def hierarchy(
@@ -1858,6 +1872,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
     async def individuals(
@@ -1896,6 +1911,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
     async def kept_classification(
@@ -1936,6 +1952,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
     async def term(
@@ -1970,6 +1987,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
     async def entity(
@@ -2010,6 +2028,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
     async def check(
@@ -2042,6 +2061,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
     async def edit(
@@ -2132,6 +2152,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
     async def classify(
@@ -2184,7 +2205,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
-            write=target is not None,
+            write=target is not None or imports == "fetch",
         )
 
     async def parse(
@@ -2213,6 +2234,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
     async def dl_query(
@@ -2253,6 +2275,7 @@ class Ontologies(_HandleBase):
             ),
             cancel=cancel,
             timeout=timeout,
+            write=imports == "fetch",
         )
 
 
@@ -2339,8 +2362,10 @@ class Views(_HandleBase):
         cancel: CancelToken | None = None,
     ) -> Any:
         """Wait until an incremental view finishes building."""
-        return await self._call(
-            lambda ds: ds.views.wait_built(name, timeout=timeout),
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.views.wait_built(
+                name, timeout=60.0 if rem is None else rem, cancel=tok
+            ),
             cancel=cancel,
             timeout=timeout,
         )

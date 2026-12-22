@@ -46,8 +46,13 @@ mod imp {
         timeout: Option<f64>,
         cancel: Option<&Bound<'_, PyAny>>,
         author: Option<String>,
-    ) -> PyResult<(QueryOptions, Arc<AtomicBool>)> {
+    ) -> PyResult<(
+        QueryOptions,
+        Arc<AtomicBool>,
+        Option<sparkles::task::Cancellation>,
+    )> {
         let flag = interrupt::flag(cancel)?;
+        let extra = interrupt::additional(cancel)?;
         let mut opts = QueryOptions::default();
         if let Some(t) = timeout {
             let d = Duration::try_from_secs_f64(t).map_err(|_| {
@@ -61,9 +66,11 @@ mod imp {
             opts.write.deadline = Some(deadline);
         }
         opts.cancel = Some(flag.clone());
+        opts.cancellation = extra.clone();
         opts.write.cancel = Some(flag.clone());
+        opts.write.cancellation = extra.clone();
         opts.write.author = author.map(Into::into);
-        Ok((opts, flag))
+        Ok((opts, flag, extra))
     }
 
     fn string(m: &Bound<'_, PyAny>, key: &str) -> PyResult<Option<String>> {
@@ -249,12 +256,23 @@ mod imp {
         req.at = at.map(at_from_py).transpose()?;
         req.lang = lang;
         req.writable = writable;
-        let (opts, flag) = options(timeout, cancel, None)?;
+        let (opts, flag, extra) = options(timeout, cancel, None)?;
+        let deadline = opts.write.deadline;
         if nested {
-            let model = interrupt::run(py, &flag, move || ds.forms().nested_model(&req, &opts))?;
+            let model = interrupt::controlled_with_deadline(
+                py,
+                flag,
+                extra,
+                None,
+                deadline,
+                move |_ctl| ds.forms().nested_model(&req, &opts),
+            )?;
             return admin::to_py(py, &model);
         }
-        let model = interrupt::run(py, &flag, move || ds.forms().model(&req, &opts))?;
+        let model =
+            interrupt::controlled_with_deadline(py, flag, extra, None, deadline, move |_ctl| {
+                ds.forms().model(&req, &opts)
+            })?;
         admin::to_py(py, &model)
     }
 
@@ -409,11 +427,13 @@ mod imp {
         cancel: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let change = change(py, change_arg, settings(py, settings_arg)?)?;
-        let (opts, flag) = options(timeout, cancel, author)?;
-        let j = interrupt::run(py, &flag, move || {
-            let c = ds.forms().check(&change, &opts)?;
-            Ok(check_json(&ds, &c))
-        })?;
+        let (opts, flag, extra) = options(timeout, cancel, author)?;
+        let deadline = opts.write.deadline;
+        let j =
+            interrupt::controlled_with_deadline(py, flag, extra, None, deadline, move |_ctl| {
+                let c = ds.forms().check(&change, &opts)?;
+                Ok(check_json(&ds, &c))
+            })?;
         admin::to_py(py, &j)
     }
 
@@ -428,11 +448,12 @@ mod imp {
         cancel: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let change = change(py, change_arg, settings(py, settings_arg)?)?;
-        let (opts, flag) = options(timeout, cancel, author)?;
+        let (opts, flag, extra) = options(timeout, cancel, author)?;
+        let deadline = opts.write.deadline;
         let focus = change.focus.clone();
-        let saved = interrupt::run(py, &flag, {
+        let saved = interrupt::controlled_write_with_deadline(py, flag, extra, None, deadline, {
             let ds = ds.clone();
-            move || ds.forms().save(&change, &opts)
+            move |_ctl| ds.forms().save(&change, &opts)
         })?;
         match saved {
             sparkles::forms::FormSaved::Saved(receipt) => {

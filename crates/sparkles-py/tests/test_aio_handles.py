@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from sparkles import FEATURES, CancelToken, CancelledError, aio
+from sparkles import FEATURES, CancelToken, CancelledError, Dataset, QueryTimeoutError, aio
 
 PACK = Path(__file__).resolve().parents[3] / "testsuite/memory/demo21-core.json"
 
@@ -256,6 +258,201 @@ def test_aio_graphql_handle() -> None:
             assert await ds.graphql.sdl() is None
             assert await ds.graphql.config.get() is None
             assert await ds.graphql.config.reset() is False
+            await ds.update(
+                "PREFIX ex: <http://ex.org/> INSERT DATA { ex:a a ex:Item ; ex:name 'A' }"
+            )
+            drafted = await ds.graphql.draft(timeout=None)
+            assert isinstance(drafted, dict)
+        await assert_no_owned_threads()
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif("ontology" not in FEATURES, reason="requires ontology feature")
+def test_aio_ontology_write_classification_and_commit_preservation() -> None:
+    async def run() -> None:
+        async with aio.Dataset() as ds:
+            seen_writes: list[bool] = []
+            orig = aio.Ontologies._controlled
+
+            async def spy(self, fn, *, cancel=None, progress=None, timeout=None, write=False):
+                seen_writes.append(write)
+                return await orig(
+                    self, fn, cancel=cancel, progress=progress, timeout=timeout, write=write
+                )
+
+            handle = ds.ontology
+            handle._controlled = spy.__get__(handle, aio.Ontologies)  # type: ignore[method-assign]
+            await handle.summary(imports=True)
+            assert seen_writes[-1] is False
+            await handle.summary(imports="fetch")
+            assert seen_writes[-1] is True
+            await handle.classify(target=None, imports=True)
+            assert seen_writes[-1] is False
+            await handle.classify(target="urn:inferred", imports=True)
+            assert seen_writes[-1] is True
+            await handle.edit(add=["Declaration(Class(<http://ex.org/Widget>))"])
+            assert seen_writes[-1] is True
+            await handle.remove_entity("http://ex.org/Widget")
+            assert seen_writes[-1] is True
+        await assert_no_owned_threads()
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif("shacl" not in FEATURES, reason="requires shacl feature")
+def test_forms_save_respects_combined_caller_cancellation(tmp_path: Path) -> None:
+    settings = {"shapes": "graphs", "graphs": ["urn:shapes"]}
+    change = {
+        "focus": "http://ex.org/alice",
+        "changes": [
+            {
+                "field": "<http://ex.org/name>",
+                "remove": [{"type": "literal", "value": "Alice Lima"}],
+                "add": [{"type": "literal", "value": "Alice Cancelled"}],
+            }
+        ],
+        "expect": {"<http://ex.org/name>": [{"type": "literal", "value": "Alice Lima"}]},
+    }
+    with Dataset(tmp_path / "forms-cancel-db") as ds:
+        ds.update(
+            'PREFIX ex: <http://ex.org/> INSERT DATA { ex:alice a ex:Person ; ex:name "Alice Lima" . }'
+        )
+        ds.load(
+            """
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            @prefix ex: <http://ex.org/> .
+            @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+            ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
+              sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:datatype xsd:string ] .
+            """,
+            "turtle",
+            to_graph="urn:shapes",
+        )
+        holder_ready = threading.Event()
+        release_holder = threading.Event()
+
+        def hold_writer() -> None:
+            with ds.transaction() as tx:
+                holder_ready.set()
+                release_holder.wait(5)
+                tx.rollback()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            holder = pool.submit(hold_writer)
+            assert holder_ready.wait(5)
+            owned = CancelToken()
+            caller = CancelToken()
+            combined = owned._with_cancel(caller)
+            saving = pool.submit(
+                lambda: ds.forms.save(change, settings=settings, cancel=combined)
+            )
+            time.sleep(0.05)
+            caller.cancel()
+            with pytest.raises(CancelledError):
+                saving.result(timeout=5)
+            release_holder.set()
+            holder.result(timeout=5)
+        assert not owned.cancelled
+        assert not ds.ask(
+            'ASK { <http://ex.org/alice> <http://ex.org/name> "Alice Cancelled" }'
+        )
+
+
+def test_gate_merge_respects_combined_cancellation_and_deadline() -> None:
+    async def run() -> None:
+        async with aio.Dataset() as ds:
+            topic = await ds.branches.create("topic")
+            main_info = next(b for b in await ds.branches.list() if b["name"] == "main")
+            request = {
+                "source": "topic",
+                "target": "main",
+                "expectSource": 0,
+                "expectTarget": 0,
+                "expectSourceId": topic["id"],
+                "expectTargetId": main_info["id"],
+                "checks": ["suite"],
+                "reason": "override",
+            }
+            caller = CancelToken()
+            caller.cancel()
+            with pytest.raises(CancelledError):
+                await ds.gate.merge(request, cancel=caller)
+            owned = CancelToken()
+            combined = owned._with_cancel(caller)
+            native = await ds._ensure_open()
+            with pytest.raises(CancelledError):
+                native.gate.merge(request, cancel=combined)
+
+            holder_ready = threading.Event()
+            release_holder = threading.Event()
+
+            def hold_writer() -> None:
+                with native.transaction() as tx:
+                    holder_ready.set()
+                    release_holder.wait(5)
+                    tx.rollback()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                holder = pool.submit(hold_writer)
+                assert holder_ready.wait(5)
+                with pytest.raises(QueryTimeoutError):
+                    native.gate.merge(request, timeout=0.05)
+                live_caller = CancelToken()
+                live_combined = CancelToken()._with_cancel(live_caller)
+                merging = pool.submit(
+                    lambda: native.gate.merge(request, cancel=live_combined)
+                )
+                time.sleep(0.05)
+                live_caller.cancel()
+                with pytest.raises(CancelledError):
+                    merging.result(timeout=5)
+                release_holder.set()
+                holder.result(timeout=5)
+        await assert_no_owned_threads()
+
+    asyncio.run(run())
+
+
+def test_views_wait_built_honors_remaining_timeout_and_cancellation() -> None:
+    async def run() -> None:
+        async with aio.Dataset() as ds:
+            # Verify caller and combined cancellation stop wait_built before waiting.
+            caller = CancelToken()
+            caller.cancel()
+            with pytest.raises(CancelledError):
+                await ds.views.wait_built("missing", timeout=5.0, cancel=caller)
+            native = await ds._ensure_open()
+            combined = CancelToken()._with_cancel(caller)
+            with pytest.raises(CancelledError):
+                native.views.wait_built("missing", timeout=5.0, cancel=combined)
+
+            # Verify queued wait passes remaining timeout, not the full initial timeout.
+            seen_timeouts: list[float] = []
+
+            class SpyViews:
+                def wait_built(self, name: str, timeout: float = 60.0, *, cancel=None):
+                    seen_timeouts.append(timeout)
+                    assert cancel is not None
+                    return {"name": name, "ready": True}
+
+            class SpyDataset:
+                views = SpyViews()
+
+            orig = ds._ensure_open
+
+            async def slow_open():
+                await asyncio.sleep(0.08)
+                return SpyDataset()
+
+            ds._ensure_open = slow_open  # type: ignore[method-assign]
+            try:
+                result = await ds.views.wait_built("items", timeout=0.2)
+            finally:
+                ds._ensure_open = orig  # type: ignore[method-assign]
+            assert result == {"name": "items", "ready": True}
+            assert len(seen_timeouts) == 1
+            assert seen_timeouts[0] < 0.18
         await assert_no_owned_threads()
 
     asyncio.run(run())
