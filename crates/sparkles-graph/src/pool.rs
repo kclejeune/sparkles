@@ -209,6 +209,48 @@ impl Par {
         }
     }
 
+    pub(crate) fn sort_by_key<T: Send, K: Ord>(
+        &self,
+        data: &mut [T],
+        key: impl Fn(&T) -> K + Sync,
+    ) {
+        match &self.pool {
+            Some(p) if data.len() > 1 << 14 => p.install(|| data.par_sort_unstable_by_key(&key)),
+            _ => data.sort_unstable_by_key(key),
+        }
+    }
+
+    /// Divide variable-length rows at node boundaries, preserving disjoint
+    /// mutable slices and using only this call's admitted worker pool.
+    pub(crate) fn rows_mut<T: Send>(
+        &self,
+        data: &mut [T],
+        off: &[u64],
+        f: impl Fn(usize, usize, &mut [T]) -> Result<()> + Sync,
+    ) -> Result<()> {
+        fn split<T: Send>(
+            lo: usize,
+            data: &mut [T],
+            off: &[u64],
+            f: &(impl Fn(usize, usize, &mut [T]) -> Result<()> + Sync),
+        ) -> Result<()> {
+            if off.len() <= crate::BLOCK + 1 {
+                return f(lo, lo + off.len() - 1, data);
+            }
+            let mid = off.len() / 2;
+            let (a, b) = data.split_at_mut((off[mid] - off[0]) as usize);
+            let (left, right) = rayon::join(
+                || split(lo, a, &off[..=mid], f),
+                || split(lo + mid, b, &off[mid..], f),
+            );
+            left.and(right)
+        }
+        match &self.pool {
+            Some(p) if off.len() > crate::BLOCK + 1 => p.install(|| split(0, data, off, &f)),
+            _ => f(0, off.len() - 1, data),
+        }
+    }
+
     /// Sort `data`; equal elements are indistinguishable to the caller.
     pub fn sort<T: Ord + Send>(&self, data: &mut [T]) {
         match &self.pool {

@@ -18,7 +18,7 @@ pub fn count(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<u32>> {
 
 #[doc(hidden)]
 pub fn count_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Vec<u32>> {
-    let s = g.simple(ctl)?;
+    let s = g.simple_view(Some(par), ctl)?;
     let counts = count_in_u64(&s, par, ctl)?;
     let out = checked_u32_counts(&counts, ctl)?;
     drop(counts);
@@ -39,13 +39,27 @@ fn checked_u32_counts(counts: &[AtomicU64], ctl: &Control) -> Result<Vec<u32>> {
     Ok(out.into_output())
 }
 
+/// The first element is below the target. Gallop only on skewed tails.
+#[inline]
+fn advance(row: &[u32], other: usize, target: u32) -> usize {
+    if row.len() <= other.saturating_mul(8) || row[1] >= target {
+        return 1;
+    }
+    let mut end = 2;
+    while end < row.len() && row[end] < target {
+        end *= 2;
+    }
+    let start = end / 2 + 1;
+    start + row[start..end.min(row.len())].partition_point(|&x| x < target)
+}
+
 fn count_in_u64(s: &Csr, par: &Par, ctl: &Control) -> Result<Buffer<AtomicU64>> {
     let n = s.n();
     let mut work = Work::new(ctl)?;
     // rank by (degree, index)
     let mut order = Buffer::collect("triangles-order", n, 0..n as u32, ctl)?;
     ctl.check()?;
-    order.sort_unstable_by_key(|&u| (s.deg(u), u));
+    par.sort_by_key(&mut order, |&u| (s.deg(u), u));
     ctl.check()?;
     let mut rank = Buffer::<u32>::zeroed("triangles-rank", n, ctl)?;
     for (c, chunk) in order.chunks(CHECK_EVERY).enumerate() {
@@ -56,27 +70,49 @@ fn count_in_u64(s: &Csr, par: &Par, ctl: &Control) -> Result<Buffer<AtomicU64>> 
     }
     // the neighbours of higher rank, sorted by rank: half the stored edges
     let mut off = Buffer::<u64>::zeroed("triangles-offsets", n + 1, ctl)?;
-    let mut adj = Buffer::<u32>::new("triangles-edges", s.nnz() / 2, ctl)?;
-    // the longest list of higher neighbours, which bounds the steps of one merge
-    let mut longest = 0usize;
-    for u in 0..n as u32 {
-        let start = adj.len();
-        let row = s.row(u);
-        work.tick("triangles-orient")?;
-        let ru = rank[u as usize];
-        for chunk in row.chunks(CHECK_EVERY) {
-            work.tick_n(chunk.len(), "triangles-orient")?;
-            for &v in chunk {
-                let rv = rank[v as usize];
-                if rv > ru {
-                    adj.push(rv)?;
-                }
+    par.chunks_mut(&mut off[1..], BLOCK, |lo, counts| {
+        let mut work = Work::new(ctl)?;
+        for (j, count) in counts.iter_mut().enumerate() {
+            let u = lo + j;
+            work.tick("triangles-orient")?;
+            for chunk in s.row(u as u32).chunks(CHECK_EVERY) {
+                work.tick_n(chunk.len(), "triangles-orient")?;
+                *count += chunk
+                    .iter()
+                    .filter(|&&v| rank[v as usize] > rank[u])
+                    .count() as u64;
             }
         }
-        adj[start..].sort_unstable();
-        longest = longest.max(adj.len() - start);
-        off[u as usize + 1] = adj.len() as u64;
+        Ok(())
+    })?;
+    let mut longest = 0;
+    for u in 0..n {
+        work.tick("triangles-orient")?;
+        longest = longest.max(off[u + 1] as usize);
+        let base = off[u];
+        off[u + 1] += base;
     }
+    let mut adj = Buffer::<u32>::zeroed("triangles-edges", off[n] as usize, ctl)?;
+    par.rows_mut(&mut adj, &off, |lo, hi, dst| {
+        let mut work = Work::new(ctl)?;
+        for u in lo..hi {
+            work.tick("triangles-orient")?;
+            let start = (off[u] - off[lo]) as usize;
+            let mut end = start;
+            for chunk in s.row(u as u32).chunks(CHECK_EVERY) {
+                work.tick_n(chunk.len(), "triangles-orient")?;
+                for &v in chunk {
+                    let rv = rank[v as usize];
+                    if rv > rank[u] {
+                        dst[end] = rv;
+                        end += 1;
+                    }
+                }
+            }
+            dst[start..end].sort_unstable();
+        }
+        Ok(())
+    })?;
     // work in rank space: node r has the neighbours up[r]
     let tri_buffer = Buffer::collect(
         "triangles-counts",
@@ -99,8 +135,8 @@ fn count_in_u64(s: &Csr, par: &Par, ctl: &Control) -> Result<Buffer<AtomicU64>> 
             let mut found = 0u64;
             while i < a.len() && j < b.len() {
                 match a[i].cmp(&b[j]) {
-                    std::cmp::Ordering::Less => i += 1,
-                    std::cmp::Ordering::Greater => j += 1,
+                    std::cmp::Ordering::Less => i += advance(&a[i..], b.len() - j, b[j]),
+                    std::cmp::Ordering::Greater => j += advance(&b[j..], a.len() - i, a[i]),
                     std::cmp::Ordering::Equal => {
                         let t = a[i];
                         tri[order_s[t as usize] as usize].fetch_add(1, Ordering::Relaxed);
@@ -172,7 +208,7 @@ pub fn clustering(g: &Graph, par: &Par, ctl: &Control) -> Result<Clustering> {
 
 #[doc(hidden)]
 pub fn clustering_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Clustering> {
-    let s = g.simple(ctl)?;
+    let s = g.simple_view(Some(par), ctl)?;
     let counts = count_in_u64(&s, par, ctl)?;
     let triangles = checked_u32_counts(&counts, ctl)?;
     let mut coefficient = Buffer::new("clustering-output", s.n(), ctl)?;
@@ -237,7 +273,7 @@ pub fn clustering_graphalytics_view(
     if n == 0 {
         return Ok(Vec::new());
     }
-    let incoming = g.inn(ctl)?;
+    let incoming = g.inn_parallel(ctl, Some(par))?;
     let inn = &*incoming;
     let mut work = Work::new(ctl)?;
 
@@ -514,16 +550,16 @@ mod tests {
         let _lcc = clustering_graphalytics(&g, &Par::single(), &ctl).unwrap();
         assert_eq!(10_000 - ctl.remaining(), 800);
 
-        // `count` retains only the simple CSR (808 bytes) and returned Vec<u32> (400 bytes),
-        // not the dropped 800-byte scratch AtomicU64 counter buffer.
+        // The symmetric simple CSR is borrowed. Only the 400-byte counts
+        // remain charged after releasing the 800-byte atomic scratch.
         let ctl = make_ctl(10_000);
         let _t = count(&g, &Par::single(), &ctl).unwrap();
-        assert_eq!(10_000 - ctl.remaining(), 808 + 400);
+        assert_eq!(10_000 - ctl.remaining(), 400);
 
-        // `clustering` retains simple CSR (808) + Vec<u32> (400) + Vec<f64> (800) = 2,008.
+        // Clustering retains the counts and the coefficients.
         let ctl = make_ctl(10_000);
         let _c = clustering(&g, &Par::single(), &ctl).unwrap();
-        assert_eq!(10_000 - ctl.remaining(), 808 + 400 + 800);
+        assert_eq!(10_000 - ctl.remaining(), 400 + 800);
 
         // Two clustering calls sharing a 5,500-byte budget both succeed once the first
         // call releases its 800-byte scratch counter charge.

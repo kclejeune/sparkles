@@ -12,7 +12,7 @@ pub fn run(g: &Graph, ctl: &Control) -> Result<Vec<u32>> {
 
 #[doc(hidden)]
 pub fn run_view(g: super::graph::GraphView<'_>, ctl: &Control) -> Result<Vec<u32>> {
-    let s = g.simple(ctl)?;
+    let s = g.simple_view(None, ctl)?;
     let n = s.n();
     let mut work = Work::new(ctl)?;
     let mut deg = Buffer::collect(
@@ -77,6 +77,99 @@ pub fn run_view(g: super::graph::GraphView<'_>, ctl: &Control) -> Result<Vec<u32
     Ok(deg.into_output())
 }
 
+/// Peel one degree level at a time. Only the transition from k+1 to
+/// k enqueues a neighbour. Concurrent visits cannot lower its core below k.
+#[doc(hidden)]
+pub fn run_parallel(
+    g: super::graph::GraphView<'_>,
+    par: &super::Par,
+    ctl: &Control,
+) -> Result<Vec<u32>> {
+    if par.threads() == 1 || g.n() < super::BLOCK * 2 {
+        return run_view(g, ctl);
+    }
+    let simple = g.simple_view(Some(par), ctl)?;
+    peel(&simple, par, ctl)
+}
+
+fn peel(s: &super::Csr, par: &super::Par, ctl: &Control) -> Result<Vec<u32>> {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let n = s.n();
+    let degree = Buffer::collect(
+        "kcore-degree",
+        n,
+        (0..n as u32).map(|u| AtomicU32::new(s.deg(u) as u32)),
+        ctl,
+    )?;
+    let mut remaining = Buffer::collect("kcore-order", n, 0..n as u32, ctl)?;
+    let mut frontier = Buffer::new("kcore-frontier", n, ctl)?;
+    let mut work = Work::new(ctl)?;
+    let mut level = 0;
+    while !remaining.is_empty() {
+        ctl.check()?;
+        let mut kept = 0;
+        let mut next = u32::MAX;
+        for i in 0..remaining.len() {
+            work.tick("kcore-order")?;
+            let u = remaining[i];
+            let d = degree[u as usize].load(Relaxed);
+            if d == level {
+                frontier.push(u)?;
+            } else if d > level {
+                next = next.min(d);
+                remaining[kept] = u;
+                kept += 1;
+            }
+        }
+        remaining.truncate(kept);
+        if frontier.is_empty() {
+            level = next;
+            continue;
+        }
+        while !frontier.is_empty() {
+            let parts = par.blocks(frontier.len(), super::BLOCK / 8, |lo, hi| {
+                let mut work = Work::new(ctl)?;
+                let mut found = super::memory::Growing::new("kcore-next", ctl)?;
+                for &u in &frontier[lo..hi] {
+                    work.tick("kcore-peel")?;
+                    for chunk in s.row(u).chunks(super::CHECK_EVERY) {
+                        work.tick_n(chunk.len(), "kcore-peel")?;
+                        for &v in chunk {
+                            let d = &degree[v as usize];
+                            let mut old = d.load(Relaxed);
+                            while old > level {
+                                match d.compare_exchange_weak(old, old - 1, Relaxed, Relaxed) {
+                                    Ok(_) => {
+                                        if old == level + 1 {
+                                            found.push(v)?;
+                                        }
+                                        break;
+                                    }
+                                    Err(now) => old = now,
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(found)
+            })?;
+            frontier.clear();
+            for part in parts {
+                ctl.check()?;
+                frontier.extend(&part)?;
+            }
+        }
+        level += 1;
+    }
+    Ok(Buffer::collect(
+        "kcore-output",
+        n,
+        degree.iter().map(|d| d.load(Relaxed)),
+        ctl,
+    )?
+    .into_output())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::testutil::*;
@@ -87,6 +180,30 @@ mod tests {
         // a b c triangle, c-d, d-e
         let g = ugraph(5, &[(0, 1), (1, 2), (2, 0), (2, 3), (3, 4)]);
         assert_eq!(run(&g, &Control::unlimited()).unwrap(), vec![2, 2, 2, 1, 1]);
+    }
+
+    #[test]
+    fn parallel_peeling_and_simple_merge_match_serial() {
+        let n = 2 * crate::BLOCK as u32 + 17;
+        let edges: Vec<_> = (0..n - 2)
+            .flat_map(|i| [(i, i), (i, i + 1), (i, i + 2), (i + 1, i)])
+            .collect();
+        let g = digraph(n, &edges);
+        let ctl = Control::unlimited();
+        let par = crate::Par::with_threads(3);
+        assert_eq!(
+            run_parallel(g.as_view(), &par, &ctl).unwrap(),
+            run(&g, &ctl).unwrap()
+        );
+        let s = ugraph(n, &[(1, 2), (2, 3), (3, 1)]);
+        assert!(matches!(
+            s.as_view().simple_view(Some(&par), &ctl).unwrap(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            run_parallel(s.as_view(), &par, &ctl).unwrap(),
+            run(&s, &ctl).unwrap()
+        );
     }
 
     #[test]
@@ -135,6 +252,16 @@ mod tests {
                 }
             }
             assert_eq!(got, core);
+            let ctl = Control::unlimited();
+            assert_eq!(
+                peel(
+                    &g.simple(&ctl).unwrap(),
+                    &super::super::Par::with_threads(3),
+                    &ctl
+                )
+                .unwrap(),
+                core
+            );
         }
     }
 }

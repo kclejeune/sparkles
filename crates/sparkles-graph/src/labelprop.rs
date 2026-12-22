@@ -30,8 +30,19 @@ pub fn run_view(
     let n = g.n();
     let mut label = Buffer::collect("labelprop-label", n, 0..n as u32, ctl)?;
     let mut next = Buffer::<u32>::zeroed("labelprop-next", n, ctl)?;
-    let incoming = g.inn(ctl)?;
+    let incoming = g.inn_parallel(ctl, Some(par))?;
     let inn = &*incoming;
+    // A node's vote can change only if an input label changed last round.
+    // Both directions participate, even on a directed projection.
+    let mut changed = Buffer::<u64>::zeroed(
+        "labelprop-changed",
+        if max_iterations > 1 {
+            n.div_ceil(64)
+        } else {
+            0
+        },
+        ctl,
+    )?;
     let mut iterations = 0;
     let mut converged = false;
     for it in 0..max_iterations {
@@ -41,6 +52,7 @@ pub fn run_view(
             let mut work = Work::new(ctl)?;
             // the labels around one node, charged as the largest row needs
             let mut seen: Growing<(u32, f64)> = Growing::new("labelprop-seen", ctl)?;
+            let mut histogram = Growing::<(u32, u32)>::new("labelprop-histogram", ctl)?;
             let sides: &[&super::Csr] = if g.symmetric { &[g.out] } else { &[g.out, inn] };
             // the rows of the chunk are counted at once while they stay within an interval
             let hi = lo + chunk.len();
@@ -50,9 +62,57 @@ pub fn run_view(
             }
             for (i, slot) in chunk.iter_mut().enumerate() {
                 let u = (lo + i) as u32;
-                seen.clear();
                 for (&counted, csr) in counted.iter().zip(sides) {
                     work.row(counted, &csr.off, u as usize, "labelprop-node")?;
+                }
+                let neighbours = || sides.iter().flat_map(|csr| csr.row(u).iter().copied());
+                if it != 0 && !neighbours().any(|v| changed[v as usize / 64] & (1 << (v % 64)) != 0)
+                {
+                    *slot = prev[u as usize];
+                    continue;
+                }
+                let degree = || sides.iter().map(|csr| csr.deg(u)).sum::<usize>();
+                if !g.weighted() && degree() <= u32::MAX as usize {
+                    let degree = degree();
+                    let mut votes = neighbours().map(|v| prev[v as usize]);
+                    if degree <= 2 {
+                        *slot = votes.min().unwrap_or(prev[u as usize]);
+                        continue;
+                    }
+                    let mut small = [(0u32, 0u32); 32];
+                    let table = if degree <= 16 {
+                        &mut small[..]
+                    } else {
+                        let slots = degree
+                            .checked_mul(2)
+                            .and_then(usize::checked_next_power_of_two)
+                            .ok_or_else(|| super::bad("labelprop", "neighbour count overflows"))?;
+                        histogram.clear();
+                        histogram.extend(std::iter::repeat_n((0, 0), slots))?;
+                        &mut histogram[..]
+                    };
+                    let mask = table.len() - 1;
+                    let mut best = (u32::MAX, 0);
+                    for (j, l) in (&mut votes).enumerate() {
+                        if j % CHECK_EVERY == CHECK_EVERY - 1 {
+                            ctl.check()?;
+                        }
+                        let mut h = (l.wrapping_mul(0x9e37_79b9) as usize) & mask;
+                        while table[h].1 != 0 && table[h].0 != l {
+                            h = (h + 1) & mask;
+                        }
+                        table[h].0 = l;
+                        table[h].1 += 1;
+                        let count = table[h].1;
+                        if count > best.1 || (count == best.1 && l < best.0) {
+                            best = (l, count);
+                        }
+                    }
+                    *slot = best.0;
+                    continue;
+                }
+                seen.clear();
+                for csr in sides {
                     let (r, w) = (csr.row(u), csr.wrow(u));
                     match w {
                         Some(w) => seen
@@ -86,11 +146,22 @@ pub fn run_view(
         })?;
         iterations = it + 1;
         let mut same = true;
-        for (a, b) in label.chunks(CHECK_EVERY).zip(next.chunks(CHECK_EVERY)) {
-            ctl.check()?;
+        for (block, (a, b)) in label.chunks(64).zip(next.chunks(64)).enumerate() {
+            if (block * 64).is_multiple_of(CHECK_EVERY) {
+                ctl.check()?;
+            }
             if a != b {
                 same = false;
-                break;
+                if iterations == max_iterations {
+                    break;
+                }
+                changed[block] = a
+                    .iter()
+                    .zip(b)
+                    .enumerate()
+                    .fold(0, |bits, (i, (x, y))| bits | (u64::from(x != y) << i));
+            } else if iterations < max_iterations {
+                changed[block] = 0;
             }
         }
         std::mem::swap(&mut label, &mut next);
@@ -187,6 +258,19 @@ mod tests {
                     assert_eq!(o.label, want, "case {case}, symmetric {symmetric}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn hub_multiplicities_and_oscillating_components_match_each_round() {
+        let mut edges = (1..150).map(|i| (0, i)).collect::<Vec<_>>();
+        edges.extend([(0, 71), (0, 71), (3, 0), (150, 151), (152, 152)]);
+        let g = digraph(155, &edges);
+        for it in 1..=7 {
+            let out = run(&g, it, &Par::single(), &Control::unlimited()).unwrap();
+            assert_eq!(out.label, reference(155, &edges, false, it));
+            assert_eq!(out.iterations, it);
+            assert!(!out.converged);
         }
     }
 

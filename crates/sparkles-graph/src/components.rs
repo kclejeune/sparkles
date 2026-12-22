@@ -107,12 +107,109 @@ pub fn scc(g: &Graph, ctl: &Control) -> Result<Components> {
 
 #[doc(hidden)]
 pub fn scc_view(g: GraphView<'_>, ctl: &Control) -> Result<Components> {
+    tarjan(g, None, ctl)
+}
+
+/// Trim isolated sources and sinks, remove one high-degree pivot SCC
+/// with parallel forward and backward searches, then run Tarjan on the
+/// remainder. Keep the transpose-free path under a finite memory cap.
+#[doc(hidden)]
+pub fn scc_parallel(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Components> {
+    if g.symmetric {
+        return wcc_view(g, par, ctl);
+    }
+    if par.threads() <= 1
+        || g.n() < 2 * BLOCK
+        || g.m() < 2 * g.n()
+        || ctl.inner.limit != u64::MAX
+        || ctl.memory_hook().is_some()
+    {
+        return scc_view(g, ctl);
+    }
+    tarjan(g, Some(par), ctl)
+}
+
+fn pivot_scc(g: GraphView<'_>, par: &Par, roots: &mut [u32], ctl: &Control) -> Result<()> {
+    use Ordering::Relaxed;
+    let n = g.n();
+    let incoming = g.inn_parallel(ctl, Some(par))?;
+    let mut work = Work::new(ctl)?;
+    let mut pivot = None;
+    let mut largest = 0;
+    for (i, root) in roots.iter_mut().enumerate() {
+        work.tick("scc-trim")?;
+        let u = i as u32;
+        let degree = g.out.deg(u).min(incoming.deg(u));
+        if degree == 0 {
+            *root = u;
+        }
+        if degree > largest {
+            largest = degree;
+            pivot = Some(u);
+        }
+    }
+    let Some(pivot) = pivot else {
+        return Ok(());
+    };
+    let marks = Buffer::collect("scc-reach", n, (0..n).map(|_| AtomicU32::new(0)), ctl)?;
+    let mut frontier = Growing::new("scc-frontier", ctl)?;
+    for (csr, bit) in [(g.out, 1), (&*incoming, 2)] {
+        marks[pivot as usize].fetch_or(bit, Relaxed);
+        frontier.push(pivot)?;
+        let mut depth = 0;
+        while !frontier.is_empty() {
+            // A partial intersection need not be strongly connected.
+            // Abandon the entire pivot pass on a high-diameter graph.
+            if depth == 64 {
+                return Ok(());
+            }
+            depth += 1;
+            let parts = par.blocks(frontier.len(), BLOCK / 8, |lo, hi| {
+                let mut work = Work::new(ctl)?;
+                let mut next = Growing::new("scc-next", ctl)?;
+                for &u in &frontier[lo..hi] {
+                    work.tick("scc-reach")?;
+                    for chunk in csr.row(u).chunks(CHECK_EVERY) {
+                        work.tick_n(chunk.len(), "scc-reach")?;
+                        for &v in chunk {
+                            let m = &marks[v as usize];
+                            if m.load(Relaxed) & bit == 0 && m.fetch_or(bit, Relaxed) & bit == 0 {
+                                next.push(v)?;
+                            }
+                        }
+                    }
+                }
+                Ok(next)
+            })?;
+            frontier.clear();
+            for part in parts {
+                for chunk in part.chunks(CHECK_EVERY) {
+                    work.tick_n(chunk.len(), "scc-frontier")?;
+                    frontier.extend(chunk.iter().copied())?;
+                }
+            }
+        }
+    }
+    for (i, root) in roots.iter_mut().enumerate() {
+        work.tick("scc-intersection")?;
+        if marks[i].load(Relaxed) == 3 {
+            *root = pivot;
+        }
+    }
+    Ok(())
+}
+
+fn tarjan(g: GraphView<'_>, par: Option<&Par>, ctl: &Control) -> Result<Components> {
     let n = g.n();
     const UNSEEN: u32 = u32::MAX;
-    let mut index = Buffer::splat("scc-index", n, UNSEEN, ctl)?;
+    let mut root = Buffer::splat("scc-root", n, UNSEEN, ctl)?;
+    if let Some(par) = par {
+        pivot_scc(g, par, &mut root, ctl)?;
+    }
+    // A preassigned vertex has a finished component and is off the stack.
+    let mut index = Buffer::collect("scc-index", n, root.iter().copied(), ctl)?;
     let mut low = Buffer::<u32>::zeroed("scc-low", n, ctl)?;
     let mut on_stack = Buffer::splat("scc-on-stack", n, false, ctl)?;
-    let mut root = Buffer::splat("scc-root", n, UNSEEN, ctl)?;
     let mut stack: Growing<u32> = Growing::new("scc-stack", ctl)?;
     let mut call: Growing<(u32, u32)> = Growing::new("scc-call", ctl)?;
     let mut work = Work::new(ctl)?;
@@ -206,6 +303,26 @@ mod tests {
         let c = wcc(&a1(), &Par::single(), &Control::unlimited()).unwrap();
         assert_eq!(c.count, 3);
         assert_eq!(c.comp, vec![0, 0, 0, 0, 0, 1, 1, 2]);
+    }
+
+    #[test]
+    fn pivot_and_trim_match_tarjan_including_abandoned_frontiers() {
+        let ctl = Control::unlimited();
+        let par = Par::with_threads(3);
+        for n in [12, 200] {
+            let mut edges: Vec<_> = (0..n).map(|i| (i, (i + 1) % n)).collect();
+            edges.extend([
+                (n, 0),
+                (0, n + 1),
+                (n + 1, n + 2),
+                (n + 2, n + 1),
+                (0, n + 3),
+            ]);
+            let g = digraph(n + 5, &edges);
+            let gold = scc(&g, &ctl).unwrap();
+            let got = tarjan(g.as_view(), Some(&par), &ctl).unwrap();
+            assert_eq!(got.comp, gold.comp);
+        }
     }
 
     #[test]

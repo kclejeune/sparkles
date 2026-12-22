@@ -574,6 +574,10 @@ impl<T: Ord> Heap<T> {
         Ok(())
     }
 
+    pub(crate) fn peek(&self) -> Option<&T> {
+        self.heap.peek()
+    }
+
     #[inline]
     #[doc(hidden)]
     pub fn pop(&mut self) -> Option<T> {

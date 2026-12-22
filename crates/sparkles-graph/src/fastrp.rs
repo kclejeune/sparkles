@@ -50,6 +50,14 @@ fn normalize(v: &mut [f32]) {
     }
 }
 
+fn accumulate(dest: &mut [f32], row: &[f32], weight: f64) {
+    let norm = row.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+    let inv = (norm > 0.0).then(|| (1.0 / norm) as f32);
+    for (s, &x) in dest.iter_mut().zip(row) {
+        *s += inv.map_or(x, |inv| x * inv) * weight as f32;
+    }
+}
+
 /// The embeddings, `dimension` values for each node, in node order.
 pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<f32>> {
     run_view(g.as_view(), p, par, ctl)
@@ -83,106 +91,194 @@ pub fn run_view(
         .checked_mul(d)
         .filter(|len| len.checked_mul(std::mem::size_of::<f32>() * 3).is_some())
         .ok_or_else(|| bad("fastRP", "the embeddings of this graph are too large"))?;
-    // the vectors of the last round, of this round and the sum, each charged to the call
-    // before it is allocated
+    // Allocate the sum only when a contributing round needs it.
     let sqrt_s = 3f32.sqrt();
     let mut prev = Buffer::<f32>::zeroed("fastrp-round", len, ctl)?;
     // one polling unit per 128 values of a vector, so a node of a wide embedding counts
     // for more than one of a narrow embedding
     let units = d.div_ceil(128);
-    par.chunks_mut(&mut prev, (BLOCK / 8).max(1) * d, |lo, chunk| {
-        let mut work = Work::new(ctl)?;
-        for (i, v) in chunk.chunks_mut(d).enumerate() {
-            work.tick_n(units, "fastrp-initialize")?;
-            let u = lo / d + i;
-            let mut rng = Rng::for_item(p.seed, u as u64);
-            for x in v.iter_mut() {
-                let r = rng.next_f64();
-                *x = if r < 1.0 / 6.0 {
-                    sqrt_s
-                } else if r < 1.0 / 3.0 {
-                    -sqrt_s
-                } else {
-                    0.0
-                };
-            }
-            if p.normalization_strength != 0.0 {
-                let deg = (g.out.deg(u as u32) as f64).max(1.0);
-                let scale = deg.powf(p.normalization_strength) as f32;
-                for x in v.iter_mut() {
-                    *x *= scale;
-                }
-            }
-        }
-        Ok(())
-    })?;
-    let mut sum = Buffer::<f32>::zeroed("fastrp-sum", len, ctl)?;
-    let add = |sum: &mut [f32], round: &[f32], weight: f64, par: &Par| -> Result<()> {
-        if weight == 0.0 {
-            return Ok(());
-        }
-        par.chunks_mut(sum, (BLOCK / 8).max(1) * d, |lo, chunk| {
+    let block = (BLOCK / 8).max(1) * d;
+    let mut weight = p.node_self_influence;
+    let mut weights = &p.iteration_weights[..];
+    if weight == 0.0 && p.normalization_strength == 0.0 && !weights.is_empty() {
+        // Each pair of bits encodes 0, +sqrt(3) or -sqrt(3). Keep the
+        // generator order and the f32 product and sum order of the dense path.
+        let stride = d.div_ceil(4);
+        let mut codes = Buffer::<u8>::zeroed("fastrp-ternary", n * stride, ctl)?;
+        par.chunks_mut(&mut codes, (BLOCK / 8).max(1) * stride, |lo, chunk| {
             let mut work = Work::new(ctl)?;
-            for (i, v) in chunk.chunks_mut(d).enumerate() {
-                work.tick_n(units, "fastrp-add")?;
-                let u = lo / d + i;
-                let r = &round[u * d..(u + 1) * d];
-                // the round's vector normalized, in the same arithmetic as `normalize`
-                let norm = r.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-                let inv = if norm > 0.0 {
-                    Some((1.0 / norm) as f32)
-                } else {
-                    None
-                };
-                for (s, &x) in v.iter_mut().zip(r) {
-                    let x = inv.map_or(x, |inv| x * inv);
-                    *s += x * weight as f32;
+            for (i, row) in chunk.chunks_mut(stride).enumerate() {
+                work.tick_n(units, "fastrp-initialize")?;
+                let mut rng = Rng::for_item(p.seed, (lo / stride + i) as u64);
+                for j in 0..d {
+                    let r = rng.next_f64();
+                    let code = if r < 1.0 / 6.0 {
+                        1
+                    } else if r < 1.0 / 3.0 {
+                        2
+                    } else {
+                        0
+                    };
+                    row[j / 4] |= code << (2 * (j % 4));
                 }
             }
             Ok(())
-        })
-    };
-    add(&mut sum, &prev, p.node_self_influence, par)?;
-    // the propagated round needs a second array only when there is a propagation
-    let mut cur = Buffer::<f32>::zeroed(
-        "fastrp-next",
-        if p.iteration_weights.is_empty() {
-            0
-        } else {
-            len
-        },
-        ctl,
-    )?;
-    for &weight in &p.iteration_weights {
-        ctl.check()?;
-        let prev_ref = &*prev;
-        par.chunks_mut(&mut cur, (BLOCK / 8).max(1) * d, |lo, chunk| {
+        })?;
+        par.chunks_mut(&mut prev, block, |lo, chunk| {
             let mut work = Work::new(ctl)?;
-            for (i, v) in chunk.chunks_mut(d).enumerate() {
+            for (i, dest) in chunk.chunks_mut(d).enumerate() {
                 let u = (lo / d + i) as u32;
-                v.fill(0.0);
                 let (row, w) = (g.out.row(u), g.out.wrow(u));
-                work.tick_n((row.len() + 1).saturating_mul(units), "fastrp-propagate")?;
-                let total: f64 = match w {
-                    Some(w) => w.iter().map(|&x| x as f64).sum(),
-                    None => row.len() as f64,
-                };
+                work.tick_n(units, "fastrp-propagate")?;
+                let total = w.map_or(row.len() as f64, |w| w.iter().map(|&x| x as f64).sum());
                 if total <= 0.0 {
                     continue;
                 }
-                for (k, &x) in row.iter().enumerate() {
-                    let share = (w.map_or(1.0, |w| w[k] as f64) / total) as f32;
-                    let src = &prev_ref[x as usize * d..(x as usize + 1) * d];
-                    for (a, b) in v.iter_mut().zip(src) {
-                        *a += b * share;
+                for (j, &x) in row.iter().enumerate() {
+                    work.tick_n(units, "fastrp-propagate")?;
+                    let share = (w.map_or(1.0, |w| w[j] as f64) / total) as f32;
+                    let table = [0.0 * share, sqrt_s * share, -sqrt_s * share, 0.0];
+                    let start = x as usize * stride;
+                    for (out, &byte) in dest.chunks_mut(4).zip(&codes[start..start + stride]) {
+                        for (k, lane) in out.iter_mut().enumerate() {
+                            *lane += table[((byte >> (k * 2)) & 3) as usize];
+                        }
                     }
                 }
             }
             Ok(())
         })?;
-        std::mem::swap(&mut prev, &mut cur);
-        add(&mut sum, &prev, weight, par)?;
+        weight = weights[0];
+        weights = &weights[1..];
+    } else {
+        par.chunks_mut(&mut prev, (BLOCK / 8).max(1) * d, |lo, chunk| {
+            let mut work = Work::new(ctl)?;
+            for (i, v) in chunk.chunks_mut(d).enumerate() {
+                work.tick_n(units, "fastrp-initialize")?;
+                let u = lo / d + i;
+                let mut rng = Rng::for_item(p.seed, u as u64);
+                for x in v.iter_mut() {
+                    let r = rng.next_f64();
+                    *x = if r < 1.0 / 6.0 {
+                        sqrt_s
+                    } else if r < 1.0 / 3.0 {
+                        -sqrt_s
+                    } else {
+                        0.0
+                    };
+                }
+                if p.normalization_strength != 0.0 {
+                    let deg = (g.out.deg(u as u32) as f64).max(1.0);
+                    let scale = deg.powf(p.normalization_strength) as f32;
+                    for x in v.iter_mut() {
+                        *x *= scale;
+                    }
+                }
+            }
+            Ok(())
+        })?;
     }
+    // Keep unnormalized rows for propagation. A zero-weight prefix can
+    // ping-pong between two buffers. For the last round, accumulate into
+    // the spare buffer with just one temporary row per worker.
+    let mut sum = None;
+    let mut spare = Buffer::<f32>::zeroed("fastrp-next", len, ctl)?;
+    for (round, &next_weight) in weights.iter().enumerate() {
+        ctl.check()?;
+        let propagate = |u: u32, v: &mut [f32], work: &mut Work<'_>| -> Result<()> {
+            v.fill(0.0);
+            let (row, w) = (g.out.row(u), g.out.wrow(u));
+            work.tick_n(units, "fastrp-propagate")?;
+            let total: f64 = match w {
+                Some(w) => w.iter().map(|&x| x as f64).sum(),
+                None => row.len() as f64,
+            };
+            if total <= 0.0 {
+                return Ok(());
+            }
+            for (k, &x) in row.iter().enumerate() {
+                work.tick_n(units, "fastrp-propagate")?;
+                let share = (w.map_or(1.0, |w| w[k] as f64) / total) as f32;
+                let src = &prev[x as usize * d..(x as usize + 1) * d];
+                let (dst, tail) = v.as_chunks_mut::<16>();
+                let (src, rest) = src.as_chunks::<16>();
+                for (a, b) in dst.iter_mut().zip(src) {
+                    for j in 0..16 {
+                        a[j] += b[j] * share;
+                    }
+                }
+                for (a, b) in tail.iter_mut().zip(rest) {
+                    *a += b * share;
+                }
+            }
+            Ok(())
+        };
+        if round + 1 == weights.len() {
+            let mut result = sum.take().unwrap_or(spare);
+            par.chunks_mut(&mut result, block, |lo, chunk| {
+                let mut work = Work::new(ctl)?;
+                let mut scratch = Buffer::<f32>::zeroed("fastrp-final-row", d, ctl)?;
+                for (i, dest) in chunk.chunks_mut(d).enumerate() {
+                    let u = lo / d + i;
+                    if weight != 0.0 {
+                        work.tick_n(units, "fastrp-add")?;
+                        accumulate(dest, &prev[u * d..(u + 1) * d], weight);
+                    }
+                    propagate(u as u32, &mut scratch, &mut work)?;
+                    if next_weight != 0.0 {
+                        work.tick_n(units, "fastrp-add")?;
+                        accumulate(dest, &scratch, next_weight);
+                    }
+                    work.tick_n(units, "fastrp-normalize")?;
+                    normalize(dest);
+                }
+                Ok(())
+            })?;
+            return Ok(result.into_output());
+        }
+        if weight != 0.0 {
+            if sum.is_none() {
+                sum = Some(Buffer::<f32>::zeroed("fastrp-sum", len, ctl)?);
+            }
+            let dest = sum.as_mut().unwrap();
+            par.chunks_mut(dest, block, |lo, chunk| {
+                let mut work = Work::new(ctl)?;
+                for (i, v) in chunk.chunks_mut(d).enumerate() {
+                    work.tick_n(units, "fastrp-add")?;
+                    let at = lo + i * d;
+                    accumulate(v, &prev[at..at + d], weight);
+                }
+                Ok(())
+            })?;
+        }
+        par.chunks_mut(&mut spare, block, |lo, chunk| {
+            let mut work = Work::new(ctl)?;
+            for (i, v) in chunk.chunks_mut(d).enumerate() {
+                propagate((lo / d + i) as u32, v, &mut work)?;
+            }
+            Ok(())
+        })?;
+        std::mem::swap(&mut prev, &mut spare);
+        // The old input becomes a clean destination only for the final sum.
+        if round + 2 == weights.len() && sum.is_none() {
+            for chunk in spare.chunks_mut(crate::CHECK_EVERY) {
+                ctl.check()?;
+                chunk.fill(0.0);
+            }
+        }
+        weight = next_weight;
+    }
+    // Only one contributing round remains.
+    let mut sum = spare;
+    par.chunks_mut(&mut sum, block, |lo, chunk| {
+        let mut work = Work::new(ctl)?;
+        for (i, v) in chunk.chunks_mut(d).enumerate() {
+            work.tick_n(units, "fastrp-add")?;
+            let at = lo + i * d;
+            accumulate(v, &prev[at..at + d], weight);
+        }
+        Ok(())
+    })?;
     par.chunks_mut(&mut sum, (BLOCK / 8).max(1) * d, |_, chunk| {
         let mut work = Work::new(ctl)?;
         for v in chunk.chunks_mut(d) {
@@ -213,6 +309,33 @@ mod tests {
         }
         e.push((5, 6));
         ugraph(12, &e)
+    }
+
+    #[test]
+    fn packed_first_round_is_bit_exact_at_dimension_boundaries() {
+        let g = two_cliques();
+        for dimension in [1, 3, 4, 15, 16, 17, 129] {
+            for weights in [vec![1.0], vec![0.0, 1.0, 1.0], vec![1.0, -0.5, 0.25]] {
+                let mut p = Params {
+                    dimension,
+                    iteration_weights: weights,
+                    ..Params::default()
+                };
+                let ctl = Control::unlimited();
+                let par = Par::single();
+                let packed = run(&g, &p, &par, &ctl).unwrap();
+                // A tiny nonzero strength selects the dense initializer but
+                // its degree factor rounds to exactly 1 in every row.
+                p.normalization_strength = f64::MIN_POSITIVE;
+                let dense = run(&g, &p, &par, &ctl).unwrap();
+                assert!(
+                    packed
+                        .iter()
+                        .zip(dense)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        }
     }
 
     #[test]

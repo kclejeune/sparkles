@@ -63,7 +63,7 @@ pub fn run_view(
             stats,
         });
     }
-    let incoming = g.inn(ctl)?;
+    let incoming = g.inn_parallel(ctl, Some(par))?;
     let inn = &*incoming;
     let out = g.out;
     let weighted = out.w.is_some();

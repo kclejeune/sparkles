@@ -75,7 +75,12 @@ impl Level {
         (&self.adj[r.clone()], &self.w[r])
     }
 
+    #[cfg(test)]
     fn from_csr(c: &Csr, ctl: &Control) -> Result<Level> {
+        Self::from_csr_parallel(c, &super::Par::single(), ctl)
+    }
+
+    fn from_csr_parallel(c: &Csr, par: &super::Par, ctl: &Control) -> Result<Level> {
         let n = c.n();
         let mut work = Work::new(ctl)?;
         let off = Buffer::collect(
@@ -99,10 +104,15 @@ impl Level {
             w.push(c.w.as_ref().map_or(1.0, |w| w[i] as f64))?;
         }
         let mut k = Buffer::<f64>::zeroed("community-degrees", n, ctl)?;
-        for u in 0..n {
-            work.tick_n(off[u + 1] - off[u] + 1, "community-degrees")?;
-            k[u] = w[off[u]..off[u + 1]].iter().sum();
-        }
+        par.chunks_mut(&mut k, super::BLOCK, |lo, chunk| {
+            let mut work = Work::new(ctl)?;
+            for (i, degree) in chunk.iter_mut().enumerate() {
+                let u = lo + i;
+                work.tick_n(off[u + 1] - off[u] + 1, "community-degrees")?;
+                *degree = w[off[u]..off[u + 1]].iter().sum();
+            }
+            Ok(())
+        })?;
         let m2 = k.iter().sum();
         Ok(Level {
             off,
@@ -901,6 +911,16 @@ pub fn run(g: &Graph, p: &Params, ctl: &Control) -> Result<Output> {
 
 #[doc(hidden)]
 pub fn run_view(g: super::graph::GraphView<'_>, p: &Params, ctl: &Control) -> Result<Output> {
+    run_parallel(g, p, &super::Par::single(), ctl)
+}
+
+#[doc(hidden)]
+pub fn run_parallel(
+    g: super::graph::GraphView<'_>,
+    p: &Params,
+    par: &super::Par,
+    ctl: &Control,
+) -> Result<Output> {
     if p.resolution <= 0.0 {
         return Err(bad("louvain", "resolution must be above 0"));
     }
@@ -911,16 +931,19 @@ pub fn run_view(g: super::graph::GraphView<'_>, p: &Params, ctl: &Control) -> Re
     if n == 0 {
         return Ok(Output { levels, modularity });
     }
-    let base = Level::from_csr(&sym, ctl)?;
+    let base = Level::from_csr_parallel(&sym, par, ctl)?;
     let mut rng = Rng::new(p.seed);
-    let mut lv = Level::from_csr(&sym, ctl)?;
+    // The first local sweep reads exactly the level used for modularity.
+    // Keep one copy until a coarser level is actually built.
+    let mut coarse = None;
     let mut comm = Buffer::collect("community-membership", n, 0..n as u32, ctl)?;
     // the node of the current level that each original node is in
     let mut node_of = Buffer::collect("community-node-of", n, 0..n as u32, ctl)?;
     let mut last_q = f64::NEG_INFINITY;
     for level in 0..p.max_levels.max(1) {
         ctl.check()?;
-        local_moving(&lv, &mut comm, p.resolution, p.max_sweeps, ctl)?;
+        let lv = coarse.as_ref().unwrap_or(&base);
+        local_moving(lv, &mut comm, p.resolution, p.max_sweeps, ctl)?;
         let mut dense = Buffer::collect("community-dense", comm.len(), comm.iter().copied(), ctl)?;
         let count = renumber(&mut dense, ctl)?;
         let mut flat = Buffer::collect(
@@ -952,7 +975,7 @@ pub fn run_view(g: super::graph::GraphView<'_>, p: &Params, ctl: &Control) -> Re
         // aggregate: by the communities (Louvain) or by the refinement of them (Leiden)
         let (parts, pcount) = if p.leiden {
             refine(
-                &lv,
+                lv,
                 &dense,
                 p.resolution,
                 p.randomness.max(1e-9),
@@ -973,12 +996,15 @@ pub fn run_view(g: super::graph::GraphView<'_>, p: &Params, ctl: &Control) -> Re
         for u in 0..lv.n() {
             start[parts[u] as usize] = dense[u];
         }
-        let mut work = Work::new(ctl)?;
-        for x in node_of.iter_mut() {
-            work.tick("community-node-of")?;
-            *x = parts[*x as usize];
-        }
-        lv = next;
+        par.chunks_mut(&mut node_of, super::BLOCK, |_, rows| {
+            let mut work = Work::new(ctl)?;
+            for x in rows {
+                work.tick("community-node-of")?;
+                *x = parts[*x as usize];
+            }
+            Ok(())
+        })?;
+        coarse = Some(next);
         comm = start;
     }
     Ok(Output { levels, modularity })

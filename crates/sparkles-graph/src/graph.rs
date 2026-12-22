@@ -91,10 +91,15 @@ impl Csr {
     /// A separately owned transpose, charged until its vectors have been dropped.
     #[doc(hidden)]
     pub fn transpose(&self, ctl: &Control) -> Result<OwnedCsr> {
-        self.transpose_reserved(ctl, Reservation::new(ctl, self.transpose_bytes()?)?)
+        self.transpose_reserved(ctl, Reservation::new(ctl, self.transpose_bytes()?)?, None)
     }
 
-    fn transpose_reserved(&self, ctl: &Control, reservation: Reservation) -> Result<OwnedCsr> {
+    fn transpose_reserved(
+        &self,
+        ctl: &Control,
+        reservation: Reservation,
+        par: Option<&Par>,
+    ) -> Result<OwnedCsr> {
         let n = self.n();
         let mut work = Work::new(ctl)?;
         // The owner exists before allocation so every error drops its vectors first.
@@ -132,16 +137,61 @@ impl Csr {
                 owner.csr.w.as_mut().unwrap().push(0.0);
             }
         }
-        for u in 0..n as u32 {
-            work.tick("incoming-source")?;
-            for i in self.range(u) {
-                work.tick("incoming-scatter")?;
-                let v = self.adj[i] as usize;
-                let p = at[v] as usize;
-                at[v] += 1;
-                owner.csr.adj[p] = u;
-                if let (Some(dst), Some(src)) = (owner.csr.w.as_mut(), self.w.as_ref()) {
-                    dst[p] = src[i];
+        if let Some(par) =
+            par.filter(|p| p.threads() > 1 && n >= super::BLOCK && self.nnz() / n >= 16)
+        {
+            // Split by destination near the median edge. Both workers
+            // traverse the source rows in order. Each owns its cursors
+            // and output range, including all equal-destination weights.
+            let mid = owner
+                .csr
+                .off
+                .partition_point(|&e| e < self.nnz() as u64 / 2)
+                .min(n);
+            let base = owner.csr.off[mid] as usize;
+            let (a, b) = at.split_at_mut(mid);
+            let (left, right) = owner.csr.adj.split_at_mut(base);
+            let (lw, rw) = if let Some(w) = &mut owner.csr.w {
+                let (x, y) = w.split_at_mut(base);
+                (Some(x), Some(y))
+            } else {
+                (None, None)
+            };
+            let mut halves = [(a, left, lw), (b, right, rw)];
+            par.chunks_mut(&mut halves, 1, |side, part| {
+                let (cursors, adj, weights) = &mut part[0];
+                let (first, start) = if side == 0 { (0, 0) } else { (mid, base) };
+                let mut work = Work::new(ctl)?;
+                for u in 0..n as u32 {
+                    work.tick("incoming-source")?;
+                    let row = self.row(u);
+                    let cut = row.partition_point(|&v| (v as usize) < mid);
+                    let range = if side == 0 { 0..cut } else { cut..row.len() };
+                    for j in range {
+                        work.tick("incoming-scatter")?;
+                        let cursor = &mut cursors[row[j] as usize - first];
+                        let pos = *cursor as usize - start;
+                        *cursor += 1;
+                        adj[pos] = u;
+                        if let (Some(dst), Some(src)) = (weights.as_mut(), self.w.as_ref()) {
+                            dst[pos] = src[self.off[u as usize] as usize + j];
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        } else {
+            for u in 0..n as u32 {
+                work.tick("incoming-source")?;
+                for i in self.range(u) {
+                    work.tick("incoming-scatter")?;
+                    let v = self.adj[i] as usize;
+                    let p = at[v] as usize;
+                    at[v] += 1;
+                    owner.csr.adj[p] = u;
+                    if let (Some(dst), Some(src)) = (owner.csr.w.as_mut(), self.w.as_ref()) {
+                        dst[p] = src[i];
+                    }
                 }
             }
         }
@@ -253,6 +303,10 @@ impl<'a> GraphView<'a> {
     }
 
     pub fn inn(&self, ctl: &Control) -> Result<Incoming<'a>> {
+        self.inn_parallel(ctl, None)
+    }
+
+    pub(crate) fn inn_parallel(&self, ctl: &Control, par: Option<&Par>) -> Result<Incoming<'a>> {
         ctl.check()?;
         if self.symmetric {
             return Ok(Incoming {
@@ -283,7 +337,7 @@ impl<'a> GraphView<'a> {
         if self.inn.inn.get().is_none() {
             #[cfg(test)]
             memory::probe::at(memory::probe::Point::Initializing);
-            let owner = self.out.transpose_reserved(ctl, reservation)?;
+            let owner = self.out.transpose_reserved(ctl, reservation, par)?;
             #[cfg(test)]
             memory::probe::at(memory::probe::Point::Publishing);
             ctl.check()?;
@@ -324,6 +378,103 @@ impl<'a> GraphView<'a> {
 
     pub fn bytes(&self) -> u64 {
         self.ids.len() as u64 * 8 + self.out.bytes() + self.inn.get().map_or(0, |i| i.bytes())
+    }
+
+    /// Kernels that ignore weights can borrow a canonical symmetric projection.
+    /// As in simple(), symmetric certifies that both directions are present.
+    pub(super) fn simple_view(
+        &self,
+        par: Option<&super::Par>,
+        ctl: &Control,
+    ) -> Result<std::borrow::Cow<'a, Csr>> {
+        if self.symmetric {
+            let mut work = Work::new(ctl)?;
+            for u in 0..self.n() as u32 {
+                work.tick("simple-rows")?;
+                let mut last = None;
+                for chunk in self.out.row(u).chunks(CHECK_EVERY) {
+                    work.tick_n(chunk.len(), "simple-rows")?;
+                    for &v in chunk {
+                        if v == u || last.is_some_and(|prev| prev >= v) {
+                            return self
+                                .materialize_simple(par, ctl)
+                                .map(std::borrow::Cow::Owned);
+                        }
+                        last = Some(v);
+                    }
+                }
+            }
+            return Ok(std::borrow::Cow::Borrowed(self.out));
+        }
+        self.materialize_simple(par, ctl)
+            .map(std::borrow::Cow::Owned)
+    }
+
+    fn materialize_simple(&self, par: Option<&super::Par>, ctl: &Control) -> Result<Csr> {
+        let n = self.n();
+        let Some(par) = par.filter(|p| p.threads() > 1 && n >= super::BLOCK * 2) else {
+            return self.simple(ctl);
+        };
+        let incoming = self.inn_parallel(ctl, Some(par))?;
+        let other = |u| {
+            if self.symmetric {
+                &[][..]
+            } else {
+                incoming.row(u)
+            }
+        };
+        let mut off = Buffer::<u64>::zeroed("simple-offsets", n + 1, ctl)?;
+        par.chunks_mut(&mut off[1..], super::BLOCK, |lo, degrees| {
+            let mut work = Work::new(ctl)?;
+            for (i, degree) in degrees.iter_mut().enumerate() {
+                let u = (lo + i) as u32;
+                try_for_each_simple_neighbour(
+                    u,
+                    self.out.row(u),
+                    other(u),
+                    &mut work,
+                    "simple-rows",
+                    |_, _| {
+                        *degree += 1;
+                        Ok(())
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        let mut work = Work::new(ctl)?;
+        for i in 1..=n {
+            work.tick("simple-offsets")?;
+            let base = off[i - 1];
+            off[i] += base;
+        }
+        let edges = usize::try_from(off[n])
+            .map_err(|_| super::bad("projection", "edge count overflows"))?;
+        let mut adj = Buffer::<u32>::zeroed("simple-edges", edges, ctl)?;
+        par.rows_mut(&mut adj, &off, |lo, hi, part| {
+            let mut work = Work::new(ctl)?;
+            let mut pos = 0;
+            for u in lo as u32..hi as u32 {
+                try_for_each_simple_neighbour(
+                    u,
+                    self.out.row(u),
+                    other(u),
+                    &mut work,
+                    "simple-rows",
+                    |v, _| {
+                        part[pos] = v;
+                        pos += 1;
+                        Ok(())
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(Csr {
+            off: off.into_output(),
+            adj: adj.into_output(),
+            w: None,
+        })
     }
 
     pub fn simple(&self, ctl: &Control) -> Result<Csr> {
@@ -673,23 +824,60 @@ impl Graph {
         let mut weights = weighted
             .then(|| Buffer::new("projection-weights", keys.len(), ctl))
             .transpose()?;
-        let mut work = Work::new(ctl)?;
-        for &(k, wb) in &*keys {
-            work.tick("projection-csr")?;
-            let row = (k >> 32) as usize + 1;
-            off[row] = off[row]
-                .checked_add(1)
-                .ok_or_else(|| super::bad("projection", "row count overflows"))?;
-            adj.push(k as u32)?;
+        if par.threads() > 1 && keys.len() >= 8 * super::BLOCK {
+            // Each sorted key range has a fixed destination. A single
+            // lower bound per block locates its first source, then one
+            // forward scan determines all offsets, including empty rows.
+            par.chunks_mut(&mut off[1..], super::BLOCK, |lo, ends| {
+                let mut work = Work::new(ctl)?;
+                let mut j = keys.partition_point(|&(k, _)| (k >> 32) < lo as u64);
+                for (i, end) in ends.iter_mut().enumerate() {
+                    work.tick("projection-prefix")?;
+                    while j < keys.len() && (keys[j].0 >> 32) == (lo + i) as u64 {
+                        work.tick("projection-csr")?;
+                        j += 1;
+                    }
+                    *end = j as u64;
+                }
+                Ok(())
+            })?;
+            adj.extend_within(std::iter::repeat_n(0, keys.len()))?;
+            par.chunks_mut(&mut adj, super::BLOCK, |lo, dst| {
+                ctl.check()?;
+                for (out, &(k, _)) in dst.iter_mut().zip(&keys[lo..]) {
+                    *out = k as u32;
+                }
+                Ok(())
+            })?;
             if let Some(w) = &mut weights {
-                w.push(f32::from_bits(wb))?;
+                w.extend_within(std::iter::repeat_n(0.0, keys.len()))?;
+                par.chunks_mut(w, super::BLOCK, |lo, dst| {
+                    ctl.check()?;
+                    for (out, &(_, bits)) in dst.iter_mut().zip(&keys[lo..]) {
+                        *out = f32::from_bits(bits);
+                    }
+                    Ok(())
+                })?;
             }
-        }
-        for i in 0..n {
-            work.tick("projection-prefix")?;
-            off[i + 1] = off[i + 1]
-                .checked_add(off[i])
-                .ok_or_else(|| super::bad("projection", "offset sum overflows"))?;
+        } else {
+            let mut work = Work::new(ctl)?;
+            for &(k, wb) in &*keys {
+                work.tick("projection-csr")?;
+                let row = (k >> 32) as usize + 1;
+                off[row] = off[row]
+                    .checked_add(1)
+                    .ok_or_else(|| super::bad("projection", "row count overflows"))?;
+                adj.push(k as u32)?;
+                if let Some(w) = &mut weights {
+                    w.push(f32::from_bits(wb))?;
+                }
+            }
+            for i in 0..n {
+                work.tick("projection-prefix")?;
+                off[i + 1] = off[i + 1]
+                    .checked_add(off[i])
+                    .ok_or_else(|| super::bad("projection", "offset sum overflows"))?;
+            }
         }
         drop(keys);
         ctl.check()?;
@@ -792,6 +980,33 @@ fn merge_rows(a: &[u32], b: &[u32], out: &mut Buffer<u32>) -> Result<()> {
 mod tests {
     use super::super::testutil::*;
     use super::*;
+
+    #[test]
+    fn parallel_projection_and_transpose_preserve_parallel_weights() {
+        let n = super::super::BLOCK as u64;
+        let m = n * 16;
+        let raw = RawEdges {
+            nodes: (0..n).collect(),
+            src: (0..m).map(|i| i / 16).collect(),
+            dst: (0..m).map(|i| (i / 2 * 31) % n).collect(),
+            w: Some((0..m).map(|i| (i % 31) as f32).collect()),
+            symmetric: false,
+        };
+        let ctl = Control::unlimited();
+        let par = Par::with_threads(3);
+        let a = Graph::build(raw.clone(), Aggregate::None, &Par::single(), &ctl).unwrap();
+        let b = Graph::build(raw, Aggregate::None, &par, &ctl).unwrap();
+        let compare = |x: &Csr, y: &Csr| {
+            assert_eq!(x.off, y.off);
+            assert_eq!(x.adj, y.adj);
+            assert_eq!(x.w, y.w);
+        };
+        compare(&a.out, &b.out);
+        compare(
+            &a.inn(&ctl).unwrap(),
+            &b.as_view().inn_parallel(&ctl, Some(&par)).unwrap(),
+        );
+    }
 
     #[test]
     fn builds_sorted_rows() {

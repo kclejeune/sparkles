@@ -120,6 +120,9 @@ pub fn sssp_view(g: GraphView<'_>, sources: &[u32], par: &Par, ctl: &Control) ->
             return Err(bad("sssp", "a negative edge weight"));
         }
     }
+    if par.threads() > 1 && n >= 2 * BLOCK && w.len() >= 4 * n {
+        return delta_sssp(g, sources, par, ctl);
+    }
     let mut dist = Buffer::splat("sssp-distance", n, f64::INFINITY, ctl)?;
     let mut heap: Heap<Reverse<(OrdF64, u32)>> = Heap::new(ctl)?;
     for &s in sources {
@@ -144,6 +147,105 @@ pub fn sssp_view(g: GraphView<'_>, sources: &[u32], par: &Par, ctl: &Control) ->
     }
     drop(heap);
     Ok(dist.into_output())
+}
+
+/// Process a distance interval in parallel, draining new improvements to
+/// that interval before advancing. The heap stores exact distances so sparse
+/// buckets and weights near f32::MAX need no conversion to integer indices.
+/// All edges are relaxed on each improvement, including zero-cost edges.
+fn delta_sssp(g: GraphView<'_>, sources: &[u32], par: &Par, ctl: &Control) -> Result<Vec<f64>> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let w = g.out.w.as_deref().expect("weighted projection");
+    let mut sample = [0.0f32; 256];
+    let mut count = 0;
+    for &v in w.iter().step_by(w.len().div_ceil(sample.len()).max(1)) {
+        if v.is_finite() && v > 0.0 {
+            sample[count] = v;
+            count += 1;
+        }
+    }
+    sample[..count].sort_unstable_by(f32::total_cmp);
+    let delta = if count == 0 {
+        1.0
+    } else {
+        f64::from(sample[count / 2])
+    };
+    let n = g.n();
+    let dist = Buffer::collect(
+        "sssp-distance",
+        n,
+        (0..n).map(|_| AtomicU64::new(f64::INFINITY.to_bits())),
+        ctl,
+    )?;
+    let mut heap = Heap::new(ctl)?;
+    let mut work = Work::new(ctl)?;
+    for &s in sources {
+        work.tick("sssp-sources")?;
+        if dist[s as usize].swap(0, Relaxed) != 0 {
+            heap.push(Reverse((OrdF64(0.0), s)))?;
+        }
+    }
+    let mut frontier = Growing::new("sssp-frontier", ctl)?;
+    while let Some(&Reverse((OrdF64(first), _))) = heap.peek() {
+        ctl.check()?;
+        let bucket = (first / delta).floor();
+        frontier.clear();
+        while let Some(&Reverse((OrdF64(d), u))) = heap.peek() {
+            if (d / delta).floor() != bucket {
+                break;
+            }
+            heap.pop();
+            work.tick("sssp-stale")?;
+            if dist[u as usize].load(Relaxed) == d.to_bits() {
+                frontier.push((d, u))?;
+            }
+        }
+        let parts = par.blocks(frontier.len(), BLOCK / 8, |lo, hi| {
+            let mut next = Growing::new("sssp-next", ctl)?;
+            let mut work = Work::new(ctl)?;
+            for &(d, u) in &frontier[lo..hi] {
+                work.tick("sssp-relax")?;
+                if dist[u as usize].load(Relaxed) != d.to_bits() {
+                    continue;
+                }
+                let weights = g.out.wrow(u).expect("weighted projection");
+                for (edges, costs) in g
+                    .out
+                    .row(u)
+                    .chunks(CHECK_EVERY)
+                    .zip(weights.chunks(CHECK_EVERY))
+                {
+                    work.tick_n(edges.len(), "sssp-relax")?;
+                    for (&v, &cost) in edges.iter().zip(costs) {
+                        let candidate = d + f64::from(cost);
+                        // Nonnegative finite doubles sort by their unsigned bits.
+                        let slot = &dist[v as usize];
+                        let bits = candidate.to_bits();
+                        if bits < slot.load(Relaxed) && bits < slot.fetch_min(bits, Relaxed) {
+                            next.push((candidate, v))?;
+                        }
+                    }
+                }
+            }
+            Ok(next)
+        })?;
+        for part in parts {
+            for &(d, v) in part.iter() {
+                work.tick("sssp-queue")?;
+                if dist[v as usize].load(Relaxed) == d.to_bits() {
+                    heap.push(Reverse((OrdF64(d), v)))?;
+                }
+            }
+        }
+    }
+    drop((frontier, heap));
+    Ok(Buffer::collect(
+        "sssp-output",
+        n,
+        dist.iter().map(|d| f64::from_bits(d.load(Relaxed))),
+        ctl,
+    )?
+    .into_output())
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -209,6 +311,17 @@ mod tests {
             "bfs peak {} bytes for {n} nodes",
             ctl.peak()
         );
+    }
+
+    #[test]
+    fn delta_buckets_match_exact_heap_distances() {
+        let mut g = digraph(8, &[(0, 1), (0, 2), (1, 3), (2, 1), (3, 4), (4, 1), (5, 6)]);
+        g.out.w = Some(vec![3.0, 0.25, 0.0, f32::MIN_POSITIVE, f32::MAX, 0.0, 0.75]);
+        let ctl = Control::unlimited();
+        let sources = &[0, 0, 5];
+        let serial = sssp(&g, sources, &Par::single(), &ctl).unwrap();
+        let delta = delta_sssp(g.as_view(), sources, &Par::with_threads(3), &ctl).unwrap();
+        assert_eq!(serial, delta);
     }
 
     #[test]

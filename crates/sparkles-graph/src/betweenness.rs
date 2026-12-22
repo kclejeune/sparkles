@@ -58,15 +58,23 @@ pub fn run_view(g: GraphView<'_>, p: &Params, par: &Par, ctl: &Control) -> Resul
         sources.truncate(p.samples);
         sources.sort_unstable();
     }
-    let incoming = g.inn(ctl)?;
+    let incoming = g.inn_parallel(ctl, Some(par))?;
     let inn = &*incoming;
     let threads = par.threads();
+    let local = if n >= 1024 && sources.len() >= 16 {
+        component_slots(g, inn, ctl)?
+    } else {
+        None
+    };
+    let (slots, width) = local
+        .as_ref()
+        .map_or((&[][..], n), |(map, width)| (&map[..], *width));
     let per = sources.len().div_ceil(threads.max(1)).max(1);
     // per block of sources: the score array and the working arrays of one source, each
     // charged before it is allocated, and the Dijkstra heap as it grows
     let parts = par.blocks(sources.len(), per, |lo, hi| {
         let mut acc = Buffer::<f64>::zeroed("betweenness-scores", n, ctl)?;
-        let mut w = Search::new(n, ctl)?;
+        let mut w = Search::new(width, slots, ctl)?;
         let mut work = Work::new(ctl)?;
         for &s in &sources[lo..hi] {
             work.tick("betweenness-source")?;
@@ -174,8 +182,63 @@ fn scale_pow2(mut val: f64, mut shift: i64) -> f64 {
     if neg { -out } else { out }
 }
 
+/// Every edge stays inside one weak component. Number vertices locally
+/// but keep global IDs in queues, heaps and output to preserve tie order.
+/// Stop on a giant component before the map outweighs the scratch saving.
+fn component_slots(
+    g: GraphView<'_>,
+    inn: &super::Csr,
+    ctl: &Control,
+) -> Result<Option<(Buffer<u32>, usize)>> {
+    let n = g.n();
+    let mut slots = Buffer::splat("betweenness-slots", n, u32::MAX, ctl)?;
+    let mut queue = super::memory::Growing::new("betweenness-component", ctl)?;
+    let mut work = Work::new(ctl)?;
+    let mut width = 0;
+    for start in 0..n {
+        work.tick("betweenness-components")?;
+        if slots[start] != u32::MAX {
+            continue;
+        }
+        slots[start] = 0;
+        queue.clear();
+        queue.push(start as u32)?;
+        let mut head = 0;
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            for row in [g.out.row(u), if g.symmetric { &[] } else { inn.row(u) }] {
+                for chunk in row.chunks(CHECK_EVERY) {
+                    work.tick_n(chunk.len(), "betweenness-components")?;
+                    for &v in chunk {
+                        if slots[v as usize] == u32::MAX {
+                            if queue.len() >= n / 2 {
+                                return Ok(None);
+                            }
+                            slots[v as usize] = queue.len() as u32;
+                            queue.push(v)?;
+                        }
+                    }
+                }
+            }
+        }
+        width = width.max(queue.len());
+    }
+    Ok(Some((slots, width)))
+}
+
+#[inline]
+fn slot(slots: &[u32], u: u32) -> usize {
+    if slots.is_empty() {
+        u as usize
+    } else {
+        slots[u as usize] as usize
+    }
+}
+
 /// The arrays of one single-source search.
-struct Search {
+struct Search<'a> {
+    slots: &'a [u32],
     dist: Buffer<f64>,
     sigma: Buffer<f64>,
     /// Binary exponents for `sigma`, allocated lazily only when counts exceed
@@ -188,9 +251,10 @@ struct Search {
     heap: Heap<Reverse<(OrdF64, u32)>>,
 }
 
-impl Search {
-    fn new(n: usize, ctl: &Control) -> Result<Search> {
+impl<'a> Search<'a> {
+    fn new(n: usize, slots: &'a [u32], ctl: &Control) -> Result<Self> {
         Ok(Search {
+            slots,
             dist: Buffer::splat("betweenness-distance", n, f64::INFINITY, ctl)?,
             sigma: Buffer::zeroed("betweenness-paths", n, ctl)?,
             sigma_exp: None,
@@ -205,7 +269,7 @@ impl Search {
         work.tick_n(self.order.len() + 1, "betweenness-reset")?;
         if let Some(exp) = &mut self.sigma_exp {
             for &v in self.order.iter() {
-                let vi = v as usize;
+                let vi = slot(self.slots, v);
                 self.dist[vi] = f64::INFINITY;
                 self.sigma[vi] = 0.0;
                 exp[vi] = 0;
@@ -214,7 +278,7 @@ impl Search {
             }
         } else {
             for &v in self.order.iter() {
-                let vi = v as usize;
+                let vi = slot(self.slots, v);
                 self.dist[vi] = f64::INFINITY;
                 self.sigma[vi] = 0.0;
                 self.delta[vi] = 0.0;
@@ -249,26 +313,26 @@ impl Search {
 
     fn bfs(&mut self, g: GraphView<'_>, s: u32, ctl: &Control, work: &mut Work<'_>) -> Result<()> {
         self.reset(work)?;
-        self.dist[s as usize] = 0.0;
-        self.sigma[s as usize] = 1.0;
+        self.dist[slot(self.slots, s)] = 0.0;
+        self.sigma[slot(self.slots, s)] = 1.0;
         if let Some(exp) = &mut self.sigma_exp {
-            exp[s as usize] = 0;
+            exp[slot(self.slots, s)] = 0;
         }
         self.order.push(s)?;
         let mut head = 0;
         while head < self.order.len() {
             let u = self.order[head];
             head += 1;
-            let du = self.dist[u as usize];
+            let du = self.dist[slot(self.slots, u)];
             let row = g.out.row(u);
             work.tick_n(row.len() + 1, "betweenness-bfs")?;
             for &v in row {
-                if self.dist[v as usize].is_infinite() {
-                    self.dist[v as usize] = du + 1.0;
+                if self.dist[slot(self.slots, v)].is_infinite() {
+                    self.dist[slot(self.slots, v)] = du + 1.0;
                     self.order.push_within(v);
                 }
-                if self.dist[v as usize] == du + 1.0 {
-                    self.add_sigma(v as usize, u as usize, ctl)?;
+                if self.dist[slot(self.slots, v)] == du + 1.0 {
+                    self.add_sigma(slot(self.slots, v), slot(self.slots, u), ctl)?;
                 }
             }
         }
@@ -283,27 +347,27 @@ impl Search {
         work: &mut Work<'_>,
     ) -> Result<()> {
         self.reset(work)?;
-        self.dist[s as usize] = 0.0;
-        self.sigma[s as usize] = 1.0;
+        self.dist[slot(self.slots, s)] = 0.0;
+        self.sigma[slot(self.slots, s)] = 1.0;
         if let Some(exp) = &mut self.sigma_exp {
-            exp[s as usize] = 0;
+            exp[slot(self.slots, s)] = 0;
         }
         self.heap.push(Reverse((OrdF64(0.0), s)))?;
         // nodes settle in order of distance and are collected in `order` as they do
         while let Some(Reverse((OrdF64(d), u))) = self.heap.pop() {
             // a stale entry, or a node reached by two paths of equal length that already
             // settled
-            if d > self.dist[u as usize] || self.done[u as usize] {
+            if d > self.dist[slot(self.slots, u)] || self.done[slot(self.slots, u)] {
                 work.tick("betweenness-stale")?;
                 continue;
             }
-            self.done[u as usize] = true;
+            self.done[slot(self.slots, u)] = true;
             self.order.push_within(u);
             let (row, ws) = (g.out.row(u), g.out.wrow(u).unwrap_or_default());
             work.tick_n(row.len() + 1, "betweenness-dijkstra")?;
             for (i, &v) in row.iter().enumerate() {
                 let nd = d + ws[i] as f64;
-                let dv = self.dist[v as usize];
+                let dv = self.dist[slot(self.slots, v)];
                 if !nd.is_finite() {
                     return Err(bad("betweenness", "shortest-path distance is not finite"));
                 }
@@ -316,14 +380,14 @@ impl Search {
                     ));
                 }
                 if nd < dv {
-                    self.dist[v as usize] = nd;
-                    self.sigma[v as usize] = self.sigma[u as usize];
+                    self.dist[slot(self.slots, v)] = nd;
+                    self.sigma[slot(self.slots, v)] = self.sigma[slot(self.slots, u)];
                     if let Some(exp) = &mut self.sigma_exp {
-                        exp[v as usize] = exp[u as usize];
+                        exp[slot(self.slots, v)] = exp[slot(self.slots, u)];
                     }
                     self.heap.push(Reverse((OrdF64(nd), v)))?;
                 } else if nd == dv {
-                    self.add_sigma(v as usize, u as usize, ctl)?;
+                    self.add_sigma(slot(self.slots, v), slot(self.slots, u), ctl)?;
                 }
             }
         }
@@ -344,36 +408,41 @@ impl Search {
             // the in-edges.
             let (row, ws) = (inn.row(w), inn.wrow(w));
             work.tick_n(row.len() + 1, "betweenness-accumulate")?;
-            let dw = self.dist[w as usize];
+            let dw = self.dist[slot(self.slots, w)];
             if let Some(exp) = &self.sigma_exp {
-                let (mw, ew) = normalize_scaled(self.sigma[w as usize], exp[w as usize]);
-                let weight = 1.0 + self.delta[w as usize];
+                let (mw, ew) =
+                    normalize_scaled(self.sigma[slot(self.slots, w)], exp[slot(self.slots, w)]);
+                let weight = 1.0 + self.delta[slot(self.slots, w)];
                 for (k, &u) in row.iter().enumerate() {
-                    let du = self.dist[u as usize];
+                    let du = self.dist[slot(self.slots, u)];
                     if du.is_infinite() {
                         continue;
                     }
                     let len = ws.map_or(1.0, |ws| ws[k] as f64);
                     if du + len == dw {
-                        let (mu, eu) = normalize_scaled(self.sigma[u as usize], exp[u as usize]);
-                        self.delta[u as usize] += scale_pow2((mu / mw) * weight, eu - ew);
+                        let (mu, eu) = normalize_scaled(
+                            self.sigma[slot(self.slots, u)],
+                            exp[slot(self.slots, u)],
+                        );
+                        self.delta[slot(self.slots, u)] += scale_pow2((mu / mw) * weight, eu - ew);
                     }
                 }
             } else {
-                let coeff = (1.0 + self.delta[w as usize]) / self.sigma[w as usize];
+                let coeff =
+                    (1.0 + self.delta[slot(self.slots, w)]) / self.sigma[slot(self.slots, w)];
                 for (k, &u) in row.iter().enumerate() {
-                    let du = self.dist[u as usize];
+                    let du = self.dist[slot(self.slots, u)];
                     if du.is_infinite() {
                         continue;
                     }
                     let len = ws.map_or(1.0, |ws| ws[k] as f64);
                     if du + len == dw {
-                        self.delta[u as usize] += self.sigma[u as usize] * coeff;
+                        self.delta[slot(self.slots, u)] += self.sigma[slot(self.slots, u)] * coeff;
                     }
                 }
             }
             if w != s {
-                acc[w as usize] += self.delta[w as usize];
+                acc[w as usize] += self.delta[slot(self.slots, w)];
             }
         }
         Ok(())
@@ -384,6 +453,28 @@ impl Search {
 mod tests {
     use super::super::testutil::*;
     use super::*;
+
+    #[test]
+    fn scratch_slots_are_reused_across_directed_components() {
+        let edges: Vec<_> = (0..400)
+            .flat_map(|i| [(3 * i + 2, 3 * i + 1), (3 * i + 1, 3 * i)])
+            .collect();
+        let g = digraph(1200, &edges);
+        let ctl = Control::unlimited();
+        let inn = g.inn(&ctl).unwrap();
+        assert_eq!(
+            component_slots(g.as_view(), &inn, &ctl).unwrap().unwrap().1,
+            3
+        );
+        let scores = run(&g, &Params::default(), &Par::with_threads(3), &ctl).unwrap();
+        assert!(
+            scores
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .all(|&c| c == [0.0, 1.0, 0.0])
+        );
+    }
 
     #[test]
     fn path_graph() {
