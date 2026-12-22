@@ -915,7 +915,7 @@ mod tests {
         let (anchor, bound) = store
             .index_preflight(&[], c.head(), &mut Scan::new(), &mut out)
             .unwrap();
-        let bound = bound + size_of_val(&*c.lits);
+        let bound = bound + c.literal_heap();
         assert!(out.admit_dl(bound));
         // the third check of the bounds stops the staging of the 4,096 postings
         out.checks_left.set(Some(2));
@@ -961,7 +961,7 @@ mod tests {
         let (anchor, bound) = store
             .index_preflight(c.body(), c.head(), &mut Scan::new(), &mut out)
             .unwrap();
-        let bound = bound + size_of_val(&*c.lits);
+        let bound = bound + c.literal_heap();
         assert!(out.admit_dl(bound));
         out.cadence.set(0);
         out.checks_left.set(Some(2));

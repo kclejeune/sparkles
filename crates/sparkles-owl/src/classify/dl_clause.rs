@@ -874,9 +874,12 @@ pub fn rank(ix: &Index, a: Ex) -> (u8, Ex) {
 
 /// A context clause: its body, then its head, each sorted.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct Clause {
-    lits: Box<[Lit]>,
-    body: u32,
+pub enum Clause {
+    // These literals live in the Store's contiguous Stored slab or the
+    // message table's stable segment. No separate allocation or offset
+    // is needed for a unit or binary clause.
+    Inline { lits: [Lit; 2], len: u8, body: u8 },
+    Wide { lits: Box<[Lit]>, body: u32 },
 }
 
 impl Clause {
@@ -893,15 +896,26 @@ impl Clause {
     /// without a copy when `body` is empty (and `body` when `head` is empty), and uses an
     /// exact-capacity combined buffer otherwise.
     pub(super) fn from_sorted(mut body: Vec<Lit>, head: Vec<Lit>) -> Clause {
+        if body.len() + head.len() <= 2 {
+            let mut lits = [Lit(0); 2];
+            let len = body.len() + head.len();
+            lits[..body.len()].copy_from_slice(&body);
+            lits[body.len()..len].copy_from_slice(&head);
+            return Clause::Inline {
+                lits,
+                len: len as u8,
+                body: body.len() as u8,
+            };
+        }
         if body.is_empty() {
-            return Clause {
+            return Clause::Wide {
                 lits: head.into_boxed_slice(),
                 body: 0,
             };
         }
         let b = body.len() as u32;
         if head.is_empty() {
-            return Clause {
+            return Clause::Wide {
                 lits: body.into_boxed_slice(),
                 body: b,
             };
@@ -909,7 +923,7 @@ impl Clause {
         let total = body.len() + head.len();
         if body.capacity() == total {
             body.extend(head);
-            return Clause {
+            return Clause::Wide {
                 lits: body.into_boxed_slice(),
                 body: b,
             };
@@ -919,7 +933,7 @@ impl Clause {
         lits.extend_from_slice(&head);
         drop(body);
         drop(head);
-        Clause {
+        Clause::Wide {
             lits: lits.into_boxed_slice(),
             body: b,
         }
@@ -928,6 +942,9 @@ impl Clause {
     /// Upper bound on temporary copy/shrink allocation in [`Clause::from_sorted`].
     fn build_alloc_bound(body: &Vec<Lit>, head: &Vec<Lit>) -> Option<usize> {
         let total = body.len().checked_add(head.len())?;
+        if total <= 2 {
+            return Some(0);
+        }
         let bytes = total.checked_mul(std::mem::size_of::<Lit>())?;
         if body.is_empty() {
             Some(if head.len() == head.capacity() {
@@ -948,21 +965,37 @@ impl Clause {
         }
     }
     #[inline]
+    fn parts(&self) -> (&[Lit], usize) {
+        match self {
+            Self::Inline { lits, len, body } => (&lits[..*len as usize], *body as usize),
+            Self::Wide { lits, body } => (lits, *body as usize),
+        }
+    }
+
+    #[inline]
     pub fn body(&self) -> &[Lit] {
-        &self.lits[..self.body as usize]
+        let (lits, n) = self.parts();
+        &lits[..n]
     }
     #[inline]
     pub fn head(&self) -> &[Lit] {
-        &self.lits[self.body as usize..]
+        let (lits, n) = self.parts();
+        &lits[n..]
+    }
+    fn literal_heap(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Wide { lits, .. } => size_of_val(lits.as_ref()),
+        }
     }
     pub fn bytes(&self) -> usize {
-        std::mem::size_of::<Clause>() + self.lits.len() * 8
+        std::mem::size_of::<Clause>() + self.literal_heap()
     }
     /// A signature of the literals: one bit for each, by a hash, so that a clause whose
     /// signature has a bit that another's lacks does not subsume it.
     #[cfg(test)]
     pub fn sig(&self) -> u64 {
-        self.lits.iter().fold(0, |s, l| s | l.sig_bit())
+        self.parts().0.iter().fold(0, |s, l| s | l.sig_bit())
     }
     /// Whether this clause subsumes `other`: its body and its head are subsets of
     /// `other`'s.
@@ -2101,7 +2134,7 @@ impl Store {
             + self
                 .clauses
                 .iter()
-                .map(|s| s.c.lits.len() * std::mem::size_of::<Lit>())
+                .map(|s| s.c.literal_heap())
                 .sum::<usize>()
             + self.queue.capacity() * std::mem::size_of::<std::cmp::Reverse<(u32, u32)>>()
             + self.preds.capacity() * std::mem::size_of::<u32>()
@@ -2115,7 +2148,7 @@ impl Store {
             + self
                 .staged_postings
                 .as_ref()
-                .map_or(0, |(c, _)| size_of_val(&*c.lits))
+                .map_or(0, |(c, _)| c.literal_heap())
             + map_vec_bytes(&self.by_eq)
             + map_vec_bytes(&self.by_lit)
             + map_vec_bytes(&self.by_body)
@@ -2812,7 +2845,7 @@ impl Store {
     #[cfg(test)]
     fn add_growth_bound(&self, c: &Clause) -> Option<usize> {
         let anchor = self.anchor(c.body(), &mut || Some(()))?;
-        size_of_val(&*c.lits).checked_add(self.add_index_growth_bound(
+        c.literal_heap().checked_add(self.add_index_growth_bound(
             c.body(),
             c.head(),
             anchor,
@@ -2938,7 +2971,7 @@ impl Store {
                 }
             }
         }
-        let bytes = size_of_val(&*c.lits);
+        let bytes = c.literal_heap();
         self.staged_postings = None;
         self.owned_bytes -= bytes;
         Some(bytes)
@@ -2964,7 +2997,7 @@ impl Store {
         anchor: Option<Lit>,
     ) -> usize {
         let id = self.clauses.len() as u32;
-        let mut delta = c.lits.len() * std::mem::size_of::<Lit>();
+        let mut delta = c.literal_heap();
         let cand = Cand::new(&c, sig, id);
         match c.head().last() {
             None => match anchor {
@@ -3057,7 +3090,7 @@ impl Store {
         };
         let ok = (|| {
             let (anchor, index) = self.index_preflight(c.body(), c.head(), scan, out)?;
-            let Some(bound) = index.checked_add(size_of_val(&*c.lits)) else {
+            let Some(bound) = index.checked_add(c.literal_heap()) else {
                 out.speculative_overflow();
                 return None;
             };
@@ -3115,10 +3148,10 @@ impl Store {
             }
         }
         self.owned_bytes += postings;
-        if staged < c.lits.len() || !plan.retire(self, scan, out) {
+        if staged < c.parts().0.len() || !plan.retire(self, scan, out) {
             let mut kept = postings;
             if staged > 0 {
-                let bytes = size_of_val(&*c.lits);
+                let bytes = c.literal_heap();
                 self.owned_bytes += bytes;
                 kept += bytes;
                 self.staged_postings = Some((c, staged));
@@ -4427,18 +4460,40 @@ fn priority(c: &Clause, weight_heads: bool) -> u32 {
     if weight_heads {
         // Process short conclusions before expanding clauses with many alternatives.
         // Horn clauses still come first at equal scores. Only processing order changes.
-        let weighted = c.lits.len().saturating_add(c.head().len());
+        let weighted = c.parts().0.len().saturating_add(c.head().len());
         return u32::try_from(weighted)
             .unwrap_or(u32::MAX)
             .saturating_mul(2)
             | u32::from(!horn);
     }
-    (!horn as u32) << 16 | c.lits.len() as u32
+    (!horn as u32) << 16 | c.parts().0.len() as u32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_clauses_live_in_the_store_slot() {
+        assert_eq!(size_of::<Clause>(), 24);
+        for n in 0..=4 {
+            let lits: Vec<_> = (1..=n).map(Lit::x).collect();
+            for split in 0..=lits.len() {
+                let c = Clause::new(lits[..split].to_vec(), lits[split..].to_vec());
+                assert_eq!(c.body(), &lits[..split]);
+                assert_eq!(c.head(), &lits[split..]);
+                assert_eq!(
+                    c.literal_heap(),
+                    if n <= 2 {
+                        0
+                    } else {
+                        size_of_val(lits.as_slice())
+                    }
+                );
+                assert_eq!(c.clone(), c);
+            }
+        }
+    }
 
     #[test]
     fn subsumption_reads_body_and_head() {
