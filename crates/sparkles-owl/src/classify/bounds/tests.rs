@@ -5141,6 +5141,31 @@ fn leaf_inverse_slot_range_keeps_the_second_witness_satisfiable() {
 }
 
 #[test]
+fn ordered_ancestor_chains_share_prefixes_without_extending_the_parent() {
+    let input = ontology(
+        "SubClassOf(:B :A) SubClassOf(:C :B) SubClassOf(:D :C)
+         SubClassOf(:E :D) SubClassOf(:F :D)",
+    );
+    let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+    let tax = classify(&refs, &Limits::default()).0.taxonomy;
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let rows = closure(&tax, false, &s).unwrap().unwrap();
+    let [a, b, c, d, e, f] =
+        ["A", "B", "C", "D", "E", "F"].map(|name| tax.node_of(&class(name)).unwrap() as u32);
+    let chain = [rows.top, a, b, c, d];
+    assert_eq!(rows.above.ids, chain);
+    for (i, node) in [a, b, c, d, e, f].into_iter().enumerate() {
+        assert_eq!(&rows.above[node as usize], &chain[..(i + 1).min(5)]);
+    }
+    assert_eq!(meter.mark(), closure_bytes(&rows));
+}
+
+#[test]
 fn leaf_range_ancestors_poll_inside_a_wide_row() {
     use std::fmt::Write;
     use std::sync::{

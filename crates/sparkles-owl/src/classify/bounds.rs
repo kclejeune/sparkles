@@ -344,6 +344,7 @@ fn is(c: &C, iri: &str) -> bool {
 
 /// All single-parent siblings have the same strict ancestors. Store their
 /// sorted row once and share its range, including when a guard is hidden.
+/// Ordered chains can also reuse each preceding row as an exact prefix.
 /// Offsets address the aggregate payload, which can exceed u32 even though
 /// node identifiers cannot.
 struct Ancestors {
@@ -702,8 +703,18 @@ fn closure(tax: &Taxonomy, plain: bool, s: &Scratch<'_>) -> Result<Option<Closur
                     if !s.spend(1 + ap.len())? {
                         return Ok(None);
                     }
-                    s.reserve(&mut row, 1 + ap.len())?;
                     let pu = p as u32;
+                    // Extend the final payload range only when adding p
+                    // preserves sorted order. The parent's range remains
+                    // unchanged, as do any siblings already sharing it.
+                    if above.ranges[p].end == above.ids.len() && ap.last().is_none_or(|&v| v < pu) {
+                        s.push(&mut above.ids, pu)?;
+                        above.ranges[x as usize] = above.ranges[p].start..above.ids.len();
+                        state[x as usize] = 2;
+                        stack.pop();
+                        continue;
+                    }
+                    s.reserve(&mut row, 1 + ap.len())?;
                     let pos = ap.partition_point(|&v| v < pu);
                     for &v in &ap[..pos] {
                         scan.step()?;
