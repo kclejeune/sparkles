@@ -4,6 +4,33 @@ fn rows(c: Cands<'_>) -> Vec<u32> {
     c.iter().collect()
 }
 
+#[test]
+fn terminal_export_preserves_live_rows_and_equality_probes() {
+    for equality in [false, true] {
+        let budget = Budget::unlimited();
+        let mut graph = Graph::try_with_capacity(0, &budget).unwrap();
+        graph
+            .try_add_batch((0..1024).map(|i| [i, 8, i + 1]))
+            .unwrap();
+        graph.kill(&[10, 8, 11]).unwrap();
+        if equality {
+            let mut eq =
+                crate::equiv::EquivTable::new(9, true, FxHashSet::default(), &budget).unwrap();
+            eq.union(1, 2049).unwrap();
+            graph.set_equiv(Some(eq));
+        }
+        let before = graph.live_facts().collect::<Vec<_>>();
+        let prior = graph.heap_bytes();
+        graph.prepare_terminal_export().unwrap();
+        assert!(graph.heap_bytes() < prior);
+        assert!(graph.live_facts().eq(before));
+        if equality {
+            assert!(graph.position(&[1, 8, 2]).is_some());
+            assert!(graph.position(&[10, 8, 11]).is_none());
+        }
+    }
+}
+
 /// Growing a graph fact by fact from nothing charges each buffer once while it is
 /// resized and not again after: the peak stays near the final heap, plus the keyed
 /// entries of 16 bytes per new fact that sorting the batch's runs holds for a moment.
@@ -681,4 +708,43 @@ fn shard_reserve_add_and_merge_account_for_rehash_in_place_and_doubling() {
         drop(g);
         assert_eq!(tight_b.used(), 0);
     }
+}
+
+#[test]
+fn tagged_rows_promote_losslessly_even_with_spare_capacity() {
+    let budget = Budget::unlimited();
+    let mut g = Graph::try_with_capacity(0, &budget).unwrap();
+    let input: Vec<_> = (0..32768u64)
+        .map(|i| [(i % 16) << 60 | i, 27, (8 << 60) | ((1 << 28) - i - 1)])
+        .collect();
+    g.append_unique_unindexed(&input, Held::new(&budget))
+        .unwrap();
+    g.index_pending().unwrap();
+    assert_eq!(g.tier.row_width(), 12);
+    assert!(g.facts().eq(input.iter().copied()));
+    g.try_reserve_rows(1, 16).unwrap();
+    let wide = [1 << 28, 27, u64::MAX];
+    let tight = Budget::new(Some(g.heap_bytes() + 32768));
+    g.set_budget(&tight).unwrap();
+    let used = tight.used();
+    assert!(
+        g.prepare_batch(&[wide], None, None, "promotion", &mut || Ok(()))
+            .is_err()
+    );
+    assert_eq!(tight.used(), used);
+    assert_eq!(g.tier.row_width(), 12);
+    assert!(g.facts().eq(input.iter().copied()));
+    g.set_budget(&budget).unwrap();
+    let prepared = g
+        .prepare_batch(&[wide], None, None, "promotion", &mut || Ok(()))
+        .unwrap();
+    assert_eq!(g.tier.row_width(), 12);
+    g.commit_batch(&[wide], prepared);
+    assert_eq!(g.tier.row_width(), ROW);
+    assert!(g.facts().eq(input.iter().copied().chain([wide])));
+    for (i, t) in input.iter().enumerate() {
+        assert_eq!(g.position(t), Some(i as u32));
+    }
+    assert_eq!(g.position(&wide), Some(input.len() as u32));
+    assert!(budget.used() >= g.heap_bytes());
 }

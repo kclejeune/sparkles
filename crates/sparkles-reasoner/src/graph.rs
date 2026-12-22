@@ -22,7 +22,7 @@
 
 use crate::budget::{Budget, BudgetFailure, Held, Meter, table_bytes, table_capacity};
 use crate::facts::{Base, Memo, Probe, ProbeFilter};
-use crate::tier::{PreparedTierBatch, ROW, Tier};
+use crate::tier::{PreparedTierBatch, ROW, Tier, rows};
 use hashbrown::HashTable;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -682,6 +682,22 @@ impl Graph {
         self.held.budget()
     }
 
+    /// After the last rule probe, export reads the live row sequence and
+    /// the base. Equality expansion also probes canonical triples by hash.
+    /// Keep that index intact whenever equality is active.
+    pub(crate) fn prepare_terminal_export(&mut self) -> Result<(), BudgetFailure> {
+        self.tier.drop_probe_orders();
+        for shard in &mut self.in_base {
+            *shard = FxHashSet::default();
+        }
+        if self.equiv.as_ref().is_none_or(|eq| eq.is_empty()) {
+            for shard in &mut self.index {
+                *shard = HashTable::new();
+            }
+        }
+        self.settle()
+    }
+
     /// Bring the charge of the graph's heap in line with [`heap_bytes`](Self::heap_bytes),
     /// releasing what freed allocations held (and charging, past the limit if need be,
     /// what grew beyond the estimates).
@@ -734,7 +750,11 @@ impl Graph {
         }
         let spare_rows = self.tier.capacity().saturating_sub(self.tier.count());
         let extra_rows = missing.saturating_sub(spare_rows);
-        let row_bytes = extra_rows.saturating_mul(ROW);
+        let row_bytes = extra_rows.saturating_mul(if self.tier.capacity() == 0 {
+            rows::COMPACT_ROW
+        } else {
+            self.tier.row_width()
+        });
 
         let spare_index: usize = self
             .index
@@ -760,9 +780,10 @@ impl Graph {
         let (len, cap) = (self.tier.count(), self.tier.capacity());
         if cap - len < min {
             let new = len + want.max(min);
-            self.held.try_grow(new * ROW)?;
+            let width = self.tier.row_width();
+            self.held.try_grow(new * width)?;
             self.tier.reserve_exact(new - len);
-            self.held.shrink(cap * ROW);
+            self.held.shrink(cap * width);
         }
         let (min, want) = (min.div_ceil(SHARDS), want.div_ceil(SHARDS));
         for s in 0..SHARDS {
@@ -1216,13 +1237,17 @@ impl Graph {
                 if tbl.find(h, |&r| tier.eq(r, &t)).is_none() {
                     let (rel_grow, rel_old) = tier.rel_growth(t[1]);
                     m.add(rel_grow)?;
-                    if tier.count() == tier.capacity() {
-                        // the new buffers, while the old ones are alive
-                        let old = tier.capacity();
-                        let next = (old * 2).max(16);
-                        m.add(next * ROW)?;
-                        tier.reserve_exact(next - tier.count());
-                        m.sub(old * ROW);
+                    let old = tier.capacity();
+                    let next = if tier.count() == old {
+                        (old * 2).max(16)
+                    } else {
+                        old
+                    };
+                    if let Some(plan) = tier.plan_rows(next, || rows::fits(&t)) {
+                        let prior = old * tier.row_width();
+                        m.add(plan.bytes())?;
+                        tier.apply_rows(plan);
+                        m.sub(prior);
                     }
                     if tbl.len() == tbl.capacity() {
                         let old_bytes = tbl.allocation_size();
@@ -1381,11 +1406,8 @@ impl Graph {
         } else {
             cap
         };
-        let mut commit_grow = if next > cap {
-            next.checked_mul(ROW).ok_or_else(|| budget.overflow())?
-        } else {
-            0
-        };
+        let row_plan = self.tier.plan_rows(next, || rows.iter().all(rows::fits));
+        let mut commit_grow = row_plan.map_or(0, rows::Plan::bytes);
         for (tbl, &cnt) in self.index.iter().zip(&shard_counts) {
             if cnt > 0 {
                 commit_grow = commit_grow
@@ -1465,8 +1487,8 @@ impl Graph {
         commit_held.try_grow(commit_grow)?;
         scratch_held.try_grow(scratch_grow)?;
         // All fallible memory admission is complete; graph mutations below are infallible.
-        if next > cap {
-            self.tier.reserve_exact(next - start);
+        if let Some(plan) = row_plan {
+            self.tier.apply_rows(plan);
         }
         for &t in rows {
             self.tier.push(t);
@@ -1848,15 +1870,18 @@ impl Graph {
         } else {
             cap
         };
-        if next > cap {
-            grow += next * ROW;
+        let row_plan = self
+            .tier
+            .plan_rows(next, || outs.iter().flatten().all(rows::fits));
+        if let Some(plan) = row_plan {
+            grow += plan.bytes();
         }
         for (tbl, ks) in self.index.iter().zip(&kept) {
             grow += shard_reserve_charge(tbl, ks.len());
         }
         work.try_grow(grow)?;
-        if next > cap {
-            self.tier.reserve_exact(next - start);
+        if let Some(plan) = row_plan {
+            self.tier.apply_rows(plan);
         }
         let mut item = 0;
         for (i, &w) in bits.iter().enumerate() {

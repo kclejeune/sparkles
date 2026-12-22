@@ -3557,7 +3557,7 @@ fn materialize_admitted(
             }
             let w = match prepared {
                 Some(p) => apply_changes_of(&mut txn, &snap, &d.terms, p)?,
-                None => write_full(&mut txn, &snap, &d, opts, None)?,
+                None => write_full_admitted(Some(exec), &mut txn, &snap, &d, opts, None)?,
             };
             laps.lap("write");
             Ok((d, groups, state, method, changes, warnings, w))
@@ -3787,7 +3787,7 @@ fn materialize_admitted(
     let budget = layer_budget
         .unwrap_or_else(|| Budget::for_run(opts.max_memory, opts.memory_parent.clone()));
     let keep_records = inc.cache.is_some_and(|cache| cache.limit() > 0);
-    let d = exec.install(|| {
+    let mut d = exec.install(|| {
         let derive = |capture| {
             derive_here(
                 snap.clone(),
@@ -3813,6 +3813,16 @@ fn materialize_admitted(
     laps.lap("derive");
     // Validate witness options before staging or interning any terms into `txn`.
     let wanted_witness_cap = wanted_witnesses(opts)?;
+    // Only the terminal graph export can give up its lookup orders.
+    // A cache limit can change before publication, even if it is zero now.
+    if opts.storage == Storage::Graph
+        && inc.cache.is_none()
+        && wanted_witness_cap.is_none()
+        && opts.analysis.is_none()
+        && controls.parity.is_none()
+    {
+        d.graph.prepare_terminal_export()?;
+    }
     progress(opts, 0.8, "writing inferred graph");
     let done = {
         let staged = (|| -> anyhow::Result<Done> {
@@ -3831,7 +3841,8 @@ fn materialize_admitted(
                     &mut generalized_held,
                 )?
             } else {
-                write_full(
+                write_full_admitted(
+                    Some(exec),
                     &mut txn,
                     &snap,
                     &d,
@@ -4508,7 +4519,7 @@ pub(crate) struct Written {
     staging_held: Option<Held>,
 }
 
-/// Captured spooling metrics for deterministic unit tests of [`write_full`].
+/// Captured spooling metrics for deterministic unit tests of [`write_full_admitted`].
 #[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TestWriteFullSpoolStats {
@@ -5166,7 +5177,7 @@ fn in_memory_peak_quad_bytes(upper: u128) -> usize {
     }
 }
 
-/// Compute bounded [`QuadRunOptions`] for [`write_full`] from the remaining budget,
+/// Compute bounded [`QuadRunOptions`] for [`write_full_admitted`] from the remaining budget,
 /// accounting for the full spill, compaction, and replay codec working set.
 ///
 /// Returns `(options, is_fixed)` where `is_fixed` is `true` only when a test override
@@ -5432,8 +5443,80 @@ fn map_write_error(err: sparkles_core::Error) -> anyhow::Error {
     }
 }
 
-/// Replace the inferred graph with the valid derived triples of a full run using bounded
-/// memory via [`SortedQuadSpooler`] and [`WriteTxn::replace_graph_runs`](sparkles_core::store::WriteTxn::replace_graph_runs).
+/// Only the transaction thread can intern new terms. Workers prepare
+/// store-native triples directly and keep local ids in first-use order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportRow {
+    Generalized([u64; 3]),
+    Local([u64; 3]),
+    Stored([Id; 3]),
+}
+
+impl ExportRow {
+    fn prepare(t: [u64; 3], terms: &Terms) -> Self {
+        if !terms.valid(&t) {
+            Self::Generalized(t)
+        } else if t.iter().any(|&x| Id(x).tag() == Tag::Local) {
+            Self::Local(t)
+        } else {
+            Self::Stored(t.map(Id))
+        }
+    }
+}
+
+fn export_rows(
+    exec: Option<&pool::Exec>,
+    d: &Derivation,
+    cancel: Option<&AtomicBool>,
+    mut emit: impl FnMut(ExportRow) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let graph = &d.graph;
+    let terms = &d.terms;
+    let Some(exec) = exec.filter(|_| {
+        d.threads > 1
+            && graph.derived_len() >= 65536
+            && graph.equiv().is_none_or(|e| e.is_empty())
+            && graph.components().is_none_or(|c| c.is_empty())
+    }) else {
+        d.stream_derived(cancel, |t| {
+            emit(ExportRow::prepare(t, terms))?;
+            Ok(true)
+        })?;
+        return Ok(());
+    };
+    // Bound the staging area independently of graph size. The spooler
+    // remains the sole owner of the charged, spillable output buffer.
+    const WINDOW: usize = 4096;
+    let mut rows = [None; WINDOW];
+    for start in (graph.offset()..graph.len()).step_by(WINDOW) {
+        let n = WINDOW.min((graph.len() - start) as usize);
+        exec.install(|| {
+            use rayon::prelude::*;
+            rows[..n]
+                .par_iter_mut()
+                .with_min_len(128)
+                .enumerate()
+                .try_for_each(|(i, row)| -> anyhow::Result<()> {
+                    if i.is_multiple_of(128) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        anyhow::bail!("reasoning cancelled");
+                    }
+                    let id = start + i as u32;
+                    *row = graph
+                        .alive(id)
+                        .then(|| graph.triple(id))
+                        .filter(|t| !ir::lower::is_key(t[1]))
+                        .map(|t| ExportRow::prepare(t, terms));
+                    Ok(())
+                })
+        })?;
+        for &row in rows[..n].iter().flatten() {
+            emit(row)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn write_full(
     txn: &mut sparkles_core::store::WriteTxn<'_>,
     snap: &Snapshot,
@@ -5441,7 +5524,20 @@ fn write_full(
     opts: &ReasonOptions,
     generalized_out: Option<(&mut FxHashSet<[u64; 3]>, &mut Held)>,
 ) -> anyhow::Result<Written> {
-    let res = write_full_inner(txn, snap, d, opts, generalized_out);
+    write_full_admitted(None, txn, snap, d, opts, generalized_out)
+}
+
+/// Replace the inferred graph with the valid derived triples of a full run using bounded
+/// memory via [`SortedQuadSpooler`] and [`WriteTxn::replace_graph_runs`](sparkles_core::store::WriteTxn::replace_graph_runs).
+fn write_full_admitted(
+    exec: Option<&pool::Exec>,
+    txn: &mut sparkles_core::store::WriteTxn<'_>,
+    snap: &Snapshot,
+    d: &Derivation,
+    opts: &ReasonOptions,
+    generalized_out: Option<(&mut FxHashSet<[u64; 3]>, &mut Held)>,
+) -> anyhow::Result<Written> {
+    let res = write_full_inner(exec, txn, snap, d, opts, generalized_out);
     if res.is_err()
         && let Err(r) = txn.discard_terms()
     {
@@ -5451,6 +5547,7 @@ fn write_full(
 }
 
 fn write_full_inner(
+    exec: Option<&pool::Exec>,
     txn: &mut sparkles_core::store::WriteTxn<'_>,
     snap: &Snapshot,
     d: &Derivation,
@@ -5528,7 +5625,7 @@ fn write_full_inner(
     // Stream both explicit derived triples and implicitly represented equivalence
     // components (`owl:sameAs` union-find + compact symmetric+transitive components)
     // directly into the bounded spooler without materializing `Vec<[Id; 4]>`.
-    d.stream_derived(opts.cancel.as_deref(), |t| {
+    export_rows(exec, d, opts.cancel.as_deref(), |row| {
         streamed += 1;
         if streamed > opts.max_inferred {
             return Err(InferredLimitExceeded {
@@ -5537,7 +5634,7 @@ fn write_full_inner(
             }
             .into());
         }
-        if !d.valid(&t) {
+        if let ExportRow::Generalized(t) = row {
             w.generalized += 1;
             if let Some((gen_out, gen_held)) = generalized_out.as_mut()
                 && !gen_out.contains(&t)
@@ -5562,7 +5659,7 @@ fn write_full_inner(
                     gen_out.insert(t);
                 }
             }
-            return Ok(true);
+            return Ok(());
         }
         let mut cur_len = spooler.buffered_quads();
         let mut old_buf_bytes = 0usize;
@@ -5726,14 +5823,18 @@ fn write_full_inner(
                 g
             }
         };
-        let ids = store_ids(txn, &d.terms, &mut w.stored, &t)?;
+        let ids = match row {
+            ExportRow::Stored(ids) => ids,
+            ExportRow::Local(t) => store_ids(txn, &d.terms, &mut w.stored, &t)?,
+            ExportRow::Generalized(_) => unreachable!(),
+        };
         spooler
             .push_checked([ids[0], ids[1], ids[2], g], check_core_cancel)
             .map_err(map_write_error)?;
         if old_buf_bytes > 0 {
             held.shrink(old_buf_bytes);
         }
-        Ok(true)
+        Ok(())
     })?;
 
     if is_cancelled() {
@@ -7147,6 +7248,64 @@ mod derivation_tests {
         };
         assert_eq!(d.derived().collect::<Vec<_>>(), vec![triple]);
         assert_eq!(d.derived().filter(|t| !d.valid(t)).count(), 0);
+    }
+
+    #[test]
+    fn parallel_export_keeps_generalized_local_and_store_rows_in_serial_order() {
+        let store = Store::in_memory(sparkles_core::store::StoreOptions::default());
+        store
+            .load(&[sparkles_core::io::Source::from_bytes(
+                b"<http://example.org/s> <http://example.org/p> <http://example.org/o> .".to_vec(),
+                sparkles_core::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let p = snap.lookup_iri("http://example.org/p").unwrap().0;
+        let terms = Terms::new(snap);
+        let q = terms
+            .id_for(&NamedNode::new_unchecked("urn:q").into())
+            .unwrap();
+        let budget = Budget::unlimited();
+        let mut graph = graph::Graph::try_with_capacity(0, &budget).unwrap();
+        let rows: Vec<_> = (0..65539)
+            .map(|i| {
+                let t = Id::new(Tag::BNode, i).0;
+                match i % 4 {
+                    0 => [t, p, t],
+                    1 => [t, q, t],
+                    2 => [Id::new(Tag::Int, i).0, p, t],
+                    _ => [t, ir::lower::key(ir::RelId(0)), t],
+                }
+            })
+            .collect();
+        graph
+            .append_unique_unindexed(&rows, Held::new(&budget))
+            .unwrap();
+        graph.index_pending().unwrap();
+        graph.kill(&rows[9]).unwrap();
+        graph.prepare_terminal_export().unwrap();
+        let d = Derivation {
+            graph,
+            terms,
+            rules: 0,
+            iterations: 0,
+            warnings: WorkingWarnings::new(&budget),
+            budget,
+            defaults: None,
+            base_scans: 0,
+            threads: 2,
+            relation_part: None,
+        };
+        let exec = pool::Exec::admit(Some(2), None, None).unwrap();
+        let mut want = d.derived().map(|t| ExportRow::prepare(t, &d.terms));
+        export_rows(Some(&exec), &d, None, |row| {
+            assert_eq!(want.next(), Some(row));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(want.next(), None);
+        assert!(export_rows(Some(&exec), &d, Some(&AtomicBool::new(true)), |_| panic!()).is_err());
     }
 
     /// An `owl-rl` derivation with `owl:sameAs` compression, whose closure for the cache

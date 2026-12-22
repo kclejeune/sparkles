@@ -419,7 +419,7 @@ impl BinaryJoinSpec {
                 if end < ids.len() {
                     // Use exponential galloping (`group_end`) in O(log G) instead of a
                     // linear scan across a hot join key.
-                    let boundary_key = col.of_row(&rows[(ids[end - 1] - off) as usize]);
+                    let boundary_key = col.of_row(&rows.get((ids[end - 1] - off) as usize));
                     end = group_end(ids, end - 1, boundary_key, rows, off, col);
                 }
                 if out.len() == out.capacity() {
@@ -495,50 +495,59 @@ fn gallop_lower_bound(
     ids: &[u32],
     mut pos: usize,
     target: u64,
-    rows: &[Row],
+    rows: &super::Rows,
     off: u32,
     col: KeyCol,
 ) -> usize {
     let n = ids.len();
-    if pos >= n || col.of_row(&rows[(ids[pos] - off) as usize]) >= target {
+    if pos >= n || col.of_row(&rows.get((ids[pos] - off) as usize)) >= target {
         return pos;
     }
     let mut step = 1usize;
     let mut hi = pos + 1;
-    while hi < n && col.of_row(&rows[(ids[hi] - off) as usize]) < target {
+    while hi < n && col.of_row(&rows.get((ids[hi] - off) as usize)) < target {
         pos = hi;
         step <<= 1;
         hi = pos.saturating_add(step);
     }
     let end = hi.min(n);
     pos + 1
-        + ids[pos + 1..end].partition_point(|&id| col.of_row(&rows[(id - off) as usize]) < target)
+        + ids[pos + 1..end]
+            .partition_point(|&id| col.of_row(&rows.get((id - off) as usize)) < target)
 }
 
 /// Find the end index `e > start` of the contiguous key group equal to `key` in `ids[start..]`.
 #[inline]
-fn group_end(ids: &[u32], start: usize, key: u64, rows: &[Row], off: u32, col: KeyCol) -> usize {
+fn group_end(
+    ids: &[u32],
+    start: usize,
+    key: u64,
+    rows: &super::Rows,
+    off: u32,
+    col: KeyCol,
+) -> usize {
     let n = ids.len();
     let mut e = start + 1;
     // Fast linear check for typical small groups (1..=8 rows).
     let linear_end = (start + 8).min(n);
-    while e < linear_end && col.of_row(&rows[(ids[e] - off) as usize]) == key {
+    while e < linear_end && col.of_row(&rows.get((ids[e] - off) as usize)) == key {
         e += 1;
     }
-    if e < linear_end || e == n || col.of_row(&rows[(ids[e] - off) as usize]) != key {
+    if e < linear_end || e == n || col.of_row(&rows.get((ids[e] - off) as usize)) != key {
         return e;
     }
     // Gallop for large key groups (e.g. 10,000 instances of a class).
     let mut step = 8usize;
     let mut lo = e;
     let mut hi = lo.saturating_add(step);
-    while hi < n && col.of_row(&rows[(ids[hi] - off) as usize]) == key {
+    while hi < n && col.of_row(&rows.get((ids[hi] - off) as usize)) == key {
         lo = hi;
         step <<= 1;
         hi = lo.saturating_add(step);
     }
     let end = hi.min(n);
-    lo + 1 + ids[lo + 1..end].partition_point(|&id| col.of_row(&rows[(id - off) as usize]) == key)
+    lo + 1
+        + ids[lo + 1..end].partition_point(|&id| col.of_row(&rows.get((id - off) as usize)) == key)
 }
 
 struct JoinExec<'a> {
@@ -827,8 +836,8 @@ impl<'a> JoinExec<'a> {
                 if self.aborted() {
                     return;
                 }
-                let k0 = ocol.of_row(&rows[(outer_ids[i0] - off) as usize]);
-                let k1 = icol.of_row(&rows[(inner_ids[i1] - off) as usize]);
+                let k0 = ocol.of_row(&rows.get((outer_ids[i0] - off) as usize));
+                let k1 = icol.of_row(&rows.get((inner_ids[i1] - off) as usize));
                 if k0 < k1 {
                     i0 = gallop_lower_bound(outer_ids, i0 + 1, k1, rows, off, ocol);
                     continue;
@@ -846,7 +855,7 @@ impl<'a> JoinExec<'a> {
                     if (outer_filter_range && (r0 < olo || r0 >= ohi)) || !tier.alive(r0) {
                         continue;
                     }
-                    let o0 = ocol.other_of_row(&rows[(r0 - off) as usize]);
+                    let o0 = ocol.other_of_row(&rows.get((r0 - off) as usize));
                     if oconst.is_some_and(|c| c != o0) {
                         continue;
                     }
@@ -857,7 +866,7 @@ impl<'a> JoinExec<'a> {
                         if (inner_filter_range && (r1 < ilo || r1 >= ihi)) || !tier.alive(r1) {
                             continue;
                         }
-                        let o1 = icol.other_of_row(&rows[(r1 - off) as usize]);
+                        let o1 = icol.other_of_row(&rows.get((r1 - off) as usize));
                         if iconst.is_some_and(|c| c != o1) || (must_eq && o0 != o1) {
                             continue;
                         }
@@ -922,7 +931,7 @@ impl<'a> JoinExec<'a> {
             if self.aborted() {
                 return;
             }
-            let k = ocol.of_row(&rows[(outer_ids[i0] - off) as usize]);
+            let k = ocol.of_row(&rows.get((outer_ids[i0] - off) as usize));
             let e0 = group_end(outer_ids, i0, k, rows, off, ocol);
 
             // Check whether at least one row in this outer group is live and passes outer filters.
@@ -933,7 +942,7 @@ impl<'a> JoinExec<'a> {
                 }
                 if (!outer_filter_range || (r0 >= olo && r0 < ohi))
                     && tier.alive(r0)
-                    && oconst.is_none_or(|c| c == ocol.other_of_row(&rows[(r0 - off) as usize]))
+                    && oconst.is_none_or(|c| c == ocol.other_of_row(&rows.get((r0 - off) as usize)))
                 {
                     any_live = true;
                     break;
@@ -1024,7 +1033,7 @@ impl<'a> JoinExec<'a> {
                 }
                 let next = gallop_lower_bound(ids1, *pos1, k, rows, off, icol);
                 *pos1 = next;
-                if next < ids1.len() && icol.of_row(&rows[(ids1[next] - off) as usize]) == k {
+                if next < ids1.len() && icol.of_row(&rows.get((ids1[next] - off) as usize)) == k {
                     let end1 = group_end(ids1, next, k, rows, off, icol);
                     for &r1 in &ids1[next..end1] {
                         if self.aborted() {
@@ -1033,7 +1042,7 @@ impl<'a> JoinExec<'a> {
                         if (*filter1 && (r1 < ilo || r1 >= ihi)) || !tier.alive(r1) {
                             continue;
                         }
-                        let o1 = icol.other_of_row(&rows[(r1 - off) as usize]);
+                        let o1 = icol.other_of_row(&rows.get((r1 - off) as usize));
                         if iconst.is_some_and(|c| c != o1) {
                             continue;
                         }
@@ -1061,7 +1070,7 @@ impl<'a> JoinExec<'a> {
                 if (outer_filter_range && (r0 < olo || r0 >= ohi)) || !tier.alive(r0) {
                     continue;
                 }
-                let o0 = ocol.other_of_row(&rows[(r0 - off) as usize]);
+                let o0 = ocol.other_of_row(&rows.get((r0 - off) as usize));
                 if oconst.is_some_and(|c| c != o0) {
                     continue;
                 }

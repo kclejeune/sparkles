@@ -27,6 +27,8 @@
 //! rebuilt. A second bitmap marks the facts that count as explicit.
 
 pub(crate) mod compact;
+pub(crate) mod rows;
+use rows::Rows;
 pub(crate) mod join;
 pub(crate) mod order;
 pub(crate) mod records;
@@ -501,7 +503,7 @@ pub(crate) struct Tier {
     /// the first id: ids before it are the base tier's
     offset: u32,
     /// the facts by id, each with the index of its relation in `rels`
-    rows: Vec<Row>,
+    rows: Rows,
     rels: Vec<Rel>,
     /// the predicate of each relation, by its index in `rels`: a dense copy of `Rel::p`,
     /// so that reading a fact's triple reads eight bytes of one small array and not a
@@ -522,11 +524,20 @@ pub(crate) struct Tier {
 }
 
 impl Tier {
+    /// The final row scan still needs predicate IDs, flags and tombstones.
+    pub(super) fn drop_probe_orders(&mut self) {
+        self.by_s = None;
+        self.by_o = None;
+        self.records = None;
+        self.rels = Vec::new();
+        self.rel_of = FxHashMap::default();
+    }
+
     pub fn new(offset: u32) -> Tier {
         Tier {
             records: None,
             offset,
-            rows: Vec::new(),
+            rows: Rows::new(),
             rels: Vec::new(),
             preds: Vec::new(),
             rel_of: FxHashMap::default(),
@@ -554,7 +565,7 @@ impl Tier {
     }
 
     pub fn set_offset(&mut self, offset: u32) {
-        debug_assert!(self.rows.is_empty());
+        debug_assert_eq!(self.rows.len(), 0);
         self.offset = offset;
     }
 
@@ -579,6 +590,18 @@ impl Tier {
         self.rows.capacity()
     }
 
+    pub(crate) fn row_width(&self) -> usize {
+        self.rows.width()
+    }
+
+    pub(crate) fn plan_rows(&self, cap: usize, fits: impl FnOnce() -> bool) -> Option<rows::Plan> {
+        self.rows.plan(cap, fits)
+    }
+
+    pub(crate) fn apply_rows(&mut self, plan: rows::Plan) {
+        self.rows.apply(plan);
+    }
+
     pub fn reserve_exact(&mut self, n: usize) {
         self.rows.reserve_exact(n);
     }
@@ -590,7 +613,7 @@ impl Tier {
 
     #[inline]
     pub fn triple(&self, id: u32) -> Triple {
-        let r = &self.rows[self.at(id)];
+        let r = self.rows.get(self.at(id));
         [r.s, self.preds[r.ri as usize], r.o]
     }
 
@@ -598,7 +621,7 @@ impl Tier {
     /// predicate.
     #[inline]
     pub fn eq(&self, id: u32, t: &Triple) -> bool {
-        let r = &self.rows[self.at(id)];
+        let r = self.rows.get(self.at(id));
         // one test of the three, without a branch on each component read from the row,
         // which the processor would otherwise follow before it issues the next probe
         (r.s == t[0]) & (r.o == t[2]) & (self.preds[r.ri as usize] == t[1])
@@ -611,8 +634,8 @@ impl Tier {
 
     /// The facts at row indexes `[a, b)`, in id order, dead ones included.
     pub fn facts_range(&self, a: usize, b: usize) -> impl Iterator<Item = Triple> + '_ {
-        self.rows[a..b]
-            .iter()
+        (a..b)
+            .map(|i| self.rows.get(i))
             .map(|r| [r.s, self.preds[r.ri as usize], r.o])
     }
 
@@ -700,7 +723,7 @@ impl Tier {
         let i = self.at(id);
         set_bit(&mut self.dead, i, true);
         self.dead_rows += 1;
-        self.rels[self.rows[i].ri as usize].dead += 1;
+        self.rels[self.rows.get(i).ri as usize].dead += 1;
         for o in [&mut self.by_s, &mut self.by_o].into_iter().flatten() {
             o.dead += 1;
         }
@@ -754,7 +777,7 @@ impl Tier {
     }
 
     #[inline]
-    pub(crate) fn rows(&self) -> &[Row] {
+    fn rows(&self) -> &Rows {
         &self.rows
     }
 
@@ -798,8 +821,8 @@ impl Tier {
             }
         }
         if any_dropped {
-            let rows = &self.rows[(lo - self.offset) as usize..(hi - self.offset) as usize];
-            for row in rows {
+            for id in lo..hi {
+                let row = self.rows.get((id - self.offset) as usize);
                 let r = &self.rels[row.ri as usize];
                 if r.dropped_hi > lo && keep(r.p) {
                     n += 1;
@@ -858,8 +881,8 @@ impl Tier {
         }
         let off = self.offset;
         let rows = &self.rows;
-        let key_s = move |id: u32| rows[(id - off) as usize].s;
-        let key_o = move |id: u32| rows[(id - off) as usize].o;
+        let key_s = move |id: u32| rows.get((id - off) as usize).s;
+        let key_o = move |id: u32| rows.get((id - off) as usize).o;
         let mut c = Cands::with_bounds(lo, hi);
         match (s, p, o) {
             (Some(s), Some(p), None) => {
@@ -908,8 +931,8 @@ impl Tier {
         }
         let off = self.offset;
         let rows = &self.rows;
-        let key_s = move |id: u32| rows[(id - off) as usize].s;
-        let key_o = move |id: u32| rows[(id - off) as usize].o;
+        let key_s = move |id: u32| rows.get((id - off) as usize).s;
+        let key_o = move |id: u32| rows.get((id - off) as usize).o;
         let mut c = Cands::with_bounds(lo, hi);
         let mut charged = 0usize;
         let res = match (s, p, o) {
@@ -961,7 +984,7 @@ impl Tier {
     /// The heap of the rows, the relations with their orders, the orders over the whole
     /// tier and the bitmaps, by capacity.
     pub fn heap_bytes(&self) -> usize {
-        let mut n = self.rows.capacity() * ROW;
+        let mut n = self.rows.capacity() * self.rows.width();
         n += self.records.as_ref().map_or(0, records::Records::bytes);
         n += self.rels.capacity() * size_of::<Rel>();
         n += self.preds.capacity() * size_of::<u64>();
@@ -995,9 +1018,9 @@ impl Tier {
         m.add(n * size_of::<u32>() + compact::sort_bytes(n) + Run::bytes_for(live))?;
         let ids: Vec<u32> = (off..off + n as u32).collect();
         let (run, keys, ghosts) = if subjects {
-            compact::sorted_live(&ids, &|id: u32| rows[(id - off) as usize].s, &keep, m)?
+            compact::sorted_live(&ids, &|id: u32| rows.get((id - off) as usize).s, &keep, m)?
         } else {
-            compact::sorted_live(&ids, &|id: u32| rows[(id - off) as usize].o, &keep, m)?
+            compact::sorted_live(&ids, &|id: u32| rows.get((id - off) as usize).o, &keep, m)?
         };
         drop(ids);
         m.sub(n * size_of::<u32>() + compact::sort_bytes(n));
@@ -1029,7 +1052,8 @@ impl Tier {
             + nrels * size_of::<Result<usize, BudgetFailure>>();
         m.add(scratch)?;
         let mut counts = vec![0usize; nrels + 1];
-        for r in &self.rows[start..] {
+        for i in start..self.rows.len() {
+            let r = self.rows.get(i);
             counts[r.ri as usize + 1] += 1;
         }
         for i in 0..nrels {
@@ -1037,7 +1061,8 @@ impl Tier {
         }
         let mut at = counts.clone();
         let mut grouped = vec![0u32; n];
-        for (j, r) in self.rows[start..].iter().enumerate() {
+        for j in 0..n {
+            let r = self.rows.get(start + j);
             grouped[at[r.ri as usize]] = first + j as u32;
             at[r.ri as usize] += 1;
         }
@@ -1049,12 +1074,12 @@ impl Tier {
             dead,
             ..
         } = self;
-        let (rows, dead): (&[Row], &[u64]) = (rows, dead);
+        let (rows, dead): (&Rows, &[u64]) = (rows, dead);
         let keep = move |id: u32| alive_in(dead, (id - off) as usize);
         // each order sorts by its key and then id, so that the ids a probe finds ascend
         // within a run
-        let key_s = move |id: u32| rows[(id - off) as usize].s;
-        let key_o = move |id: u32| rows[(id - off) as usize].o;
+        let key_s = move |id: u32| rows.get((id - off) as usize).s;
+        let key_o = move |id: u32| rows.get((id - off) as usize).o;
         let (budget, strict) = (m.budget(), m.strict());
         let grouped_ref = &grouped;
         let counts = &counts;
@@ -1193,7 +1218,7 @@ impl Tier {
                 max_kill,
                 max_flag,
                 pred: 0,
-                rows_next_cap: 0,
+                row_plan: None,
                 ids_retain_alive: false,
                 ids_next_cap: 0,
                 rel_subj: None,
@@ -1216,18 +1241,26 @@ impl Tier {
             .try_grow(rel_grow)
             .map_err(|e| e.with_context(ctx.into()))?;
 
-        let rows_next_cap = if start + n > self.rows.capacity() {
-            let mut next = self.rows.capacity();
-            while next < start + n {
-                next = (next * 2).max(16);
+        let mut next = self.rows.capacity();
+        while next < start + n {
+            next = (next * 2).max(16);
+        }
+        let mut fits = self.rows.can_pack(next);
+        if fits {
+            for block in triples.chunks(1024) {
+                check()?;
+                if !block.iter().all(rows::fits) {
+                    fits = false;
+                    break;
+                }
             }
+        }
+        let row_plan = self.rows.plan(next, || fits);
+        if let Some(plan) = row_plan {
             commit_held
-                .try_grow(next * ROW)
+                .try_grow(plan.bytes())
                 .map_err(|e| e.with_context(ctx.into()))?;
-            next
-        } else {
-            0
-        };
+        }
 
         let keep = |id: u32| alive_in(&self.dead, (id - off) as usize);
         let existing_rel = self.rel(pred);
@@ -1273,8 +1306,8 @@ impl Tier {
             .map_err(|e| e.with_context(ctx.into()))?;
         let new_ids: Vec<u32> = (first..first + n as u32).collect();
 
-        let existing_key_s = |id: u32| self.rows[(id - off) as usize].s;
-        let existing_key_o = |id: u32| self.rows[(id - off) as usize].o;
+        let existing_key_s = |id: u32| self.rows.get((id - off) as usize).s;
+        let existing_key_o = |id: u32| self.rows.get((id - off) as usize).o;
         let new_key_s = |id: u32| triples[(id - first) as usize][0];
         let new_key_o = |id: u32| triples[(id - first) as usize][2];
 
@@ -1354,7 +1387,7 @@ impl Tier {
             max_kill,
             max_flag,
             pred,
-            rows_next_cap,
+            row_plan,
             ids_retain_alive,
             ids_next_cap,
             rel_subj,
@@ -1381,9 +1414,8 @@ impl Tier {
             return;
         }
         let first = self.len();
-        if batch.rows_next_cap > 0 {
-            self.rows
-                .reserve_exact(batch.rows_next_cap - self.rows.len());
+        if let Some(plan) = batch.row_plan {
+            self.rows.apply(plan);
         }
         for &t in triples {
             self.push(t);
@@ -1438,7 +1470,7 @@ pub(crate) struct PreparedTierBatch {
     max_kill: Option<u32>,
     max_flag: Option<u32>,
     pred: u64,
-    rows_next_cap: usize,
+    row_plan: Option<rows::Plan>,
     ids_retain_alive: bool,
     ids_next_cap: usize,
     rel_subj: Option<PreparedOrderUpdate>,
