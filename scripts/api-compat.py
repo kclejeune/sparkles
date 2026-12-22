@@ -1240,7 +1240,12 @@ def main(argv=None):
                 raise InputError('unknown compatibility entry surface')
         if args.check_manifest and (args.current or args.baseline or args.surface):
             raise InputError('--check-manifest checks all surfaces and does not take comparison overrides')
-        surfaces = ['http', 'cli'] if args.check_manifest else [args.surface or 'http']
+        # --check-manifest has no live CLI tree: validate both pinned CLI captures here,
+        # and let the Rust test compare the live clap tree against both baselines.
+        if args.check_manifest:
+            validate_cli(load_json(safe_path(ROOT, data['cli']['path'])))
+            validate_cli(core_cli())
+        surfaces = ['http'] if args.check_manifest else [args.surface or 'http']
         diagnostics = []
         core_diagnostics = []
         core_surfaces = {'http', 'rust', 'bindings', 'features'} if args.check_manifest else set(surfaces)
@@ -1251,14 +1256,11 @@ def main(argv=None):
             current = args.current or (ROOT / 'docs/openapi.json' if surface == 'http' else None)
             if surface == 'cli':
                 captured = core_cli()
-                if not args.check_manifest and current is None:
+                if current is None:
                     raise InputError('CLI comparison requires generated --current tree')
-                # The cheap task checks the captured tree against the old exceptions.
-                # Rust supplies the live tree for comparison against both captures.
-                tree = captured if args.check_manifest else load_json(current)
+                tree = load_json(current)
                 diagnostics.extend(compare_cli(load_json(baseline), tree))
-                if not args.check_manifest:
-                    core_diagnostics.extend(compare_cli(captured, tree))
+                core_diagnostics.extend(compare_cli(captured, tree))
             else:
                 doc = load_json(current)
                 previous = normalize_baseline_http(load_json(baseline), data)

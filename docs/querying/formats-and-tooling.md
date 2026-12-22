@@ -19,8 +19,8 @@ Sparkles supports RDF 1.2 object triple terms, reification, and directional lite
 
 The `sparkles` binary bundles the server, [TDB2-style database commands](../specs/G05-command-line-tools.md), and [Jena-compatible file tools](../USAGE.md#file-tools).
 
-- Database commands cover `load`, `query`, `update`, `patch`, `dump`, `compact`, `compaction`, `clone`, `stats`, `log`, `check`, `diff`, `snapshot`, `backup`, `repo`, `infer`, `shacl`, `shex`, `validation`, `schema`, `queries`, `graphql`, `text-index`, `vector`, `geo-index`, `quota`, `describe-settings`, and `vocab-index`.
-- Remote-capable commands (`load`, `query`, `update`, `patch`, `vector`, `compaction`, `quota`, and `describe-settings`) target servers via `--server` and `--dataset`, or via `SPARKLES_SERVER` with saved logins.
+- Database commands cover `load`, `query`, `update`, `patch`, `dump`, `compact`, `compaction`, `clone`, `stats`, `log`, `check`, `diff`, `snapshot`, `backup`, `repo`, `infer`, `shacl`, `shex`, `validation`, `schema`, `queries`, `graphql`, `index`, `quota`, and `describe-settings`.
+- Remote-capable commands (`load`, `query`, `update`, `patch`, `index vector`, `compaction`, `quota`, and `describe-settings`) target servers via `--server` and `--dataset`, or via `SPARKLES_SERVER` with saved logins.
 - File and protocol tools provide `convert` (`riot`), `qparse` and `uparse` (SSE and physical plans), `compare` (`rdfdiff`, RDFC-1.0), `rsparql`, `rupdate`, `rset`, and `rdfpatch`.
 - Validation and documentation tools include `iri` and `langtag` (also available in `convert --check`, `load --check`, and `/$/validate/iri`, with `--strict` promoting warnings), plus `sparkles completions` (bash, zsh, fish, elvish, PowerShell) and `sparkles man` ([USAGE.md](../USAGE.md#shell-completions-and-man-pages)).
 

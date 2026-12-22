@@ -93,7 +93,7 @@ Confirm these changes:
 
 ## Evidence policies, valid time, and withdrawal
 
-For multi-reviewer governance, independent support tracking, valid-time intervals, and explicit claim withdrawal, run Sparkles with the [evidence profile](../../ai/graphrag-and-ingestion.md#evidence-profile) (`sparkles::evidence::profile(1)`) and [valid-time profile](../../ai/graphrag-and-ingestion.md#valid-time-profile) (`sparkles::valid_time::profile(1)`). Start a local server against a dataset and configure the six managed graph roles (`sourceRecords`, `proposals`, `decisions`, `supports`, `identity`, and `projections`) plus a named review policy via `PUT /$/evidence/museum/settings`. Once enabled, Sparkles locks those graphs in `managed.json` and rejects direct writes with `409 profile-managed-graph`.
+For multi-reviewer governance, independent support tracking, valid-time intervals, and explicit claim withdrawal, run Sparkles with the [evidence profile](../../ai/graphrag-and-ingestion.md#evidence-profile) (`sparkles::evidence::profile(1)`) and [valid-time profile](../../ai/graphrag-and-ingestion.md#valid-time-profile) (`sparkles::valid_time::profile(1)`). Start a local server against a dataset and configure the six managed graph roles (`sourceRecords`, `proposals`, `decisions`, `supports`, `identity`, and `projections`) plus a named review policy via `PUT /$/settings/museum/evidence`. Once enabled, Sparkles locks those graphs in `managed.json` and rejects direct writes with `409 profile-managed-graph`.
 
 ```sh
 curl -fsS -X PUT http://127.0.0.1:3030/$/evidence/museum/settings \

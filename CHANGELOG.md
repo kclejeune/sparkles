@@ -4602,6 +4602,30 @@ The channel `type` of `GET /$/notifications` and of a test send's answer can be
 `email`. Clients that match the type against `webhook` and `ntfy` alone need a case for
 it.
 
+Pre-v1 simplification trims superseded HTTP routes, query modes, CLI flags and legacy
+subcommands:
+
+- SPARQL query, stored query and algorithm routes accept `execution=auto` (the default)
+  and `execution=streaming`; `execution=eager`, `serve --default-execution` and the
+  `eager` choice on `sparkles query --execution` and `sparkles reason query --execution`
+  are removed now that all queries execute through the cursor engine.
+- Pre-C19 duplicate settings write routes `PUT /$/assistant/{ds}`,
+  `PUT /$/evidence/{ds}/settings`, `PUT /$/ingest/{ds}/settings` and `PUT /$/memory/{ds}`
+  are removed in favour of the layered `/$/settings/{ds}/{kind}` routes. The library
+  operation `evidence.configure` remains available directly in Rust and bindings.
+- `sparkles serve` removes `--no-watch-config` (use `--watch-config=false`),
+  `--no-warm-up`, `--no-code-prefault`, `--idle-release-ms`, `--request-cpus`,
+  `--http-compression-level`, `--http-compression-algorithms` and the hidden
+  `--auto-compact-*` tuning flags, and renames `--views-memory` to `--views-memory-mb`.
+- Global flags `--no-group-commit` (use `SPARKLES_GROUP_COMMIT=0`) and
+  `--wal-prealloc-kb` are removed, along with the legacy subcommands `geo-index`,
+  `text-dict`, `text-index`, `vector` (replaced by `sparkles index`) and `vocab-index`.
+- `sparkles mcp` aligns its limits with `sparkles serve` (`--max-bytes` and
+  `--result-max-rows` replace `--mcp-max-bytes` and `--mcp-max-rows`) and removes
+  `--mcp-profile` and `--mcp-tools`.
+- `sparkles history --format` removes the `json` alias (`ndjson` is canonical), and
+  `sparkles infer` / `sparkles reason` remove the hidden `--equality` flag.
+
 ### Added
 
 Query-time reasoning keeps its derived tables across commits that change nothing the

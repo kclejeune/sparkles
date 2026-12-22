@@ -108,15 +108,15 @@ Sources: [IDs](../crates/sparkles-core/src/id.rs), [vocabularies](../crates/spar
 
 All optimizations live in `sparkles-core` so embedded callers share them. Toggle switches live in [`Optimizations`](../crates/sparkles-core/src/sparql/ctx.rs) (`QueryOptions`, `SPARKLES_DISABLE_OPTIMIZATIONS`). See [OPTIMIZATIONS.md](internals/OPTIMIZATIONS.md) and implementations in [joinorder.rs](../crates/sparkles-core/src/sparql/joinorder.rs), [leapfrog.rs](../crates/sparkles-core/src/sparql/join/leapfrog.rs), [inequality.rs](../crates/sparkles-core/src/sparql/join/inequality.rs), [factorize.rs](../crates/sparkles-core/src/sparql/factorize.rs), [sortkey.rs](../crates/sparkles-core/src/sparql/sortkey.rs), [indexjoin.rs](../crates/sparkles-core/src/sparql/indexjoin.rs), [exec.rs](../crates/sparkles-core/src/sparql/exec.rs), [bound_service.rs](../crates/sparkles-core/src/sparql/bound_service.rs), and [enhancer.rs](../crates/sparkles-core/src/sparql/enhancer.rs).
 
-### Eager execution and streaming cursors
+### Streaming cursors and disk spill
 
 | Mode | Selection and behavior | Memory and spill |
 |---|---|---|
-| Eager | `execution=eager`, initial bindings, write transactions; materializes columnar tables. | Charges engine state against query budgets. |
-| Streaming cursor | Default for automatic reads and [streaming queries](specs/X05-streaming-query-execution.md); pulls bounded batches. | Pipeline barriers (hash builds, `DISTINCT`, aggregates, sorts, `DESCRIBE`) retain state. |
+| Automatic (`auto`) | Default across HTTP, CLI, Node, and JVM; runs through the cursor executor (including queries with initial bindings), buffering small answers up to 1 MiB before committing headers so pre-commit errors return an error status. | Charges engine state against query budgets; pipeline barriers (hash builds, `DISTINCT`, aggregates, sorts, `DESCRIBE`) retain bounded state. |
+| Streaming (`streaming`) | Commits HTTP headers and streams from the first cursor batch. | Pulls bounded batches with visible, budgeted materialization barriers. |
 | Disk spill | Server default (`--spill off` disables) ([design](specs/X08-disk-spill-and-server-memory.md)). | Spills oversized sorts, groups, `DISTINCT`, hash joins, and merge joins to disk. |
 
-Automatic execution is default across HTTP, CLI, Node, and JVM. Unsupported operators materialize within budgets unless `RejectMaterialization` is set. HTTP streaming uses bounded response queues with cancellation and backpressure; query budgets charge engine state, not client copies or shared caches.
+Unsupported operators materialize within budgets unless `RejectMaterialization` is set. HTTP streaming uses bounded response queues with cancellation and backpressure; query budgets charge engine state, not client copies or shared caches.
 
 ### Cache boundaries
 
@@ -161,7 +161,7 @@ sequenceDiagram
 
 Each persistent dataset pairs a UUID with a monotonic commit sequence mirrored in receipts and HTTP headers. Checksummed WAL replay separates committed records from torn tails; uncertain sync failures poison the writer to prevent sequence reuse while the commit catalog repairs from durable storage.
 
-Group commit is enabled by default (`--no-group-commit` disables) so concurrent writes share one durability fence and publish only the durable prefix. Bulk loads, forced commits, and writes during full-text rebuilds use the direct path. Full-text updates index only after the durability fence and spatial views travel in speculative snapshots, so no on-disk index references an unsynced commit. In-memory stores share the commit model without disk persistence.
+Group commit is enabled by default (`SPARKLES_GROUP_COMMIT=off` disables) so concurrent writes share one durability fence and publish only the durable prefix. Bulk loads, forced commits, and writes during full-text rebuilds use the direct path. Full-text updates index only after the durability fence and spatial views travel in speculative snapshots, so no on-disk index references an unsynced commit. In-memory stores share the commit model without disk persistence.
 
 ### Write guards and dry-run previews
 
