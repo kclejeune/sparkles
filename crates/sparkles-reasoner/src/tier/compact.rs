@@ -73,6 +73,61 @@ fn sort(e: &mut [Entry]) {
     }
 }
 
+/// Split a large run by its highest differing byte. Each bucket can
+/// finish independently. Distribution swaps equal keys too, so the final
+/// comparison includes the full key and fact ID. The two fixed directories
+/// live on the stack and the run needs no additional heap admission.
+fn parallel_radix(e: &mut [Entry]) {
+    const BINS: usize = 256;
+    let first = e[0].0;
+    let differ = e
+        .par_iter()
+        .with_min_len(PAR_MIN)
+        .map(|x| x.0 ^ first)
+        .reduce(|| 0, |a, b| a | b);
+    if differ == 0 {
+        // Incoming IDs already ascend.
+        return;
+    }
+    let shift = (63 - differ.leading_zeros()) & !7;
+    let bucket = |x: Entry| ((x.0 >> shift) & 255) as usize;
+    let mut end = [0usize; BINS];
+    for &x in e.iter() {
+        end[bucket(x)] += 1;
+    }
+    // A skewed top byte leaves almost all the work in one bucket.
+    if *end.iter().max().unwrap() > e.len() / 2 {
+        return sort(e);
+    }
+    let mut next = [0usize; BINS];
+    let mut offset = 0;
+    for (start, count) in next.iter_mut().zip(&mut end) {
+        *start = offset;
+        offset += *count;
+        *count = offset;
+    }
+    for b in 0..BINS {
+        while next[b] < end[b] {
+            let target = bucket(e[next[b]]);
+            e.swap(next[b], next[target]);
+            next[target] += 1;
+        }
+    }
+    fn finish(entries: &mut [Entry], ends: &[usize], start: usize) {
+        if ends.len() == 1 || entries.len() < PAR_MIN {
+            return sort(entries);
+        }
+        let mid = ends.len() / 2;
+        let split = ends[mid - 1];
+        let (left, right) = entries.split_at_mut(split - start);
+        rayon::join(
+            || finish(left, &ends[..mid], start),
+            || finish(right, &ends[mid..], split),
+        );
+    }
+    finish(e, &end, 0);
+}
+
 /// Sort entries whose ids ascend by key, and so by key and then id, by least significant
 /// digit: a counting pass per digit in which the keys differ, between the entries and a
 /// second buffer of their size.
@@ -118,6 +173,8 @@ fn sorted_entries(ids: &[u32], key: &(impl Fn(u32) -> u64 + Sync)) -> Vec<Entry>
     let mut e = keyed(ids, key);
     if by_digits(e.len()) {
         e = digit_sorted(e);
+    } else if e.len() >= 4 * RADIX_MIN {
+        parallel_radix(&mut e);
     } else {
         sort(&mut e);
     }
@@ -696,6 +753,22 @@ mod tests {
             ids.windows(2)
                 .all(|w| (key(w[0]), w[0]) < (key(w[1]), w[1]))
         );
+    }
+
+    #[test]
+    fn parallel_radix_preserves_full_keys_and_fact_order() {
+        for shift in [0, 24, 56] {
+            let mut entries: Vec<_> = (0..100_000u32)
+                .map(|i| {
+                    let byte = u64::from(i.wrapping_mul(37) % 256);
+                    ((byte << shift) | u64::from(i % 3), i)
+                })
+                .collect();
+            let mut expected = entries.clone();
+            expected.sort_unstable();
+            parallel_radix(&mut entries);
+            assert_eq!(entries, expected);
+        }
     }
 
     /// A sort by digits equals the comparison sort, over keys that differ in few digits,

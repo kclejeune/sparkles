@@ -2305,6 +2305,78 @@ impl Local {
             .any(|x| self.off[x] < self.off[x + 1] && terms.kind(self.ids[x]) == Kind::Literal)
     }
 
+    /// A full component with uniform out-degree has fixed-width gaps
+    /// per source. Fill disjoint row slices in the exact serial order.
+    /// Only take a complete batch that fits before the next flush. The
+    /// ordinary emitter handles all other frontiers and budget refusals.
+    fn parallel_gaps(
+        &self,
+        q: u64,
+        mine: &[u32],
+        missing: usize,
+        sink: &mut Sink<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> anyhow::Result<bool> {
+        use rayon::prelude::*;
+        if missing < 65536
+            || !self.emit.is_empty()
+            || mine.len() < 2
+            || missing >= sink.batch - sink.out.len()
+            || rayon::current_num_threads() == 1
+            || !missing.is_multiple_of(mine.len())
+        {
+            return Ok(false);
+        }
+        let width = missing / mine.len();
+        let mut poll = Poll::new(cancel);
+        for &x in mine {
+            poll.tick(1)?;
+            if self.ids.len() - self.out(x).len() != width {
+                return Ok(false);
+            }
+        }
+        let start = sink.out.len();
+        let end = start + missing;
+        let old = sink.out.capacity();
+        if end > old {
+            let bytes = end.checked_mul(size_of::<Triple>()).ok_or(Overflow)?;
+            if sink.held.try_grow(bytes).is_err() {
+                return Ok(false);
+            }
+            sink.out.reserve_exact(missing);
+            if sink.out.capacity() > end {
+                sink.held
+                    .try_grow((sink.out.capacity() - end) * size_of::<Triple>())?;
+            }
+            sink.held.shrink(old * size_of::<Triple>());
+        }
+        while sink.out.len() < end {
+            poll.tick(POLL_EVERY)?;
+            sink.out
+                .resize(end.min(sink.out.len() + POLL_EVERY), [0; 3]);
+        }
+        sink.out[start..]
+            .par_chunks_mut(width)
+            .zip(mine.par_iter())
+            .try_for_each(|(row, &x)| -> anyhow::Result<()> {
+                let mut poll = Poll::new(cancel);
+                let a = self.ids[x as usize];
+                let mut edges = self.out(x).iter().copied().peekable();
+                let mut pos = 0;
+                for (z, &b) in self.ids.iter().enumerate() {
+                    poll.tick(1)?;
+                    if edges.next_if_eq(&(z as u32)).is_none() {
+                        row[pos] = if self.reversed { [b, q, a] } else { [a, q, b] };
+                        pos += 1;
+                    }
+                }
+                debug_assert_eq!(pos, width);
+                Ok(())
+            })?;
+        sink.total += missing;
+        Ok(true)
+    }
+
     /// The pairs `(x, z)` of the transitive closure, for the nodes that emit, that are
     /// not edges, without `x = z` when `irreflexive`, into `sink`.
     fn transitive(
@@ -2368,6 +2440,12 @@ impl Local {
                 sink.budget()
                     .check_fit_after(reclaimable, needed)
                     .map_err(|e| e.with_context(" (closing a transitive relation)".into()))?;
+                if !irreflexive
+                    && matches!(targets, Targets::All)
+                    && self.parallel_gaps(q, mine, missing_c, sink, cancel)?
+                {
+                    return Ok(());
+                }
                 if missing_c != 0 {
                     if let Targets::Bits(row) = &mut targets {
                         row.order(poll)?;
@@ -3753,6 +3831,32 @@ mod directed_tests {
             drop(sink);
             assert_eq!(budget.used(), 0);
         }
+    }
+
+    #[test]
+    fn parallel_full_component_preserves_prefix_and_source_order() {
+        let mut local = path_with_returns(300, &[(299, 0)]);
+        local.reversed = true;
+        let budget = Budget::unlimited();
+        let mut graph = Graph::default();
+        let mut sink = Sink::new(&mut graph, &budget, 0, 300 * 299 + 1);
+        sink.batch = sink.room + 1;
+        sink.emit([9, 5, 1]).unwrap();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
+            .install(|| {
+                local.transitive(7, false, &mut sink, None).unwrap();
+            });
+        let expected = (0..300).flat_map(|x| {
+            (0..300)
+                .filter(move |&z| z != (x + 1) % 300)
+                .map(move |z| [z, 7, x])
+        });
+        assert_eq!(sink.total, sink.room);
+        assert_eq!(sink.out[0], [9, 5, 1]);
+        assert!(sink.out[1..].iter().copied().eq(expected));
     }
 
     #[test]
