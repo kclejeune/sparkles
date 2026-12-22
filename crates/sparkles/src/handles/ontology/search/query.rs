@@ -1,6 +1,6 @@
 //! A search over the entity index: the tiers in order, each ranked, until the page is full.
 
-use super::index::{ANY_GRAPH, Field, Index, LOCAL_NAME, PROPS, TYPES, Texts};
+use super::index::{ANY_GRAPH, Field, Index, LOCAL_NAME, PROPS, Posting, TYPES, Texts, Words};
 use super::text::{chars, name_words, normalize, normalize_mapped, source_ranges, words};
 use super::{MatchKind, SearchRequest};
 use crate::id::Id;
@@ -593,19 +593,10 @@ impl<'a, 's> Ranker<'a, 's> {
 
 /// The sorted ids of the values with a word that starts with `p`.
 fn prefix_postings(ix: &Index, p: &[u8]) -> Vec<u32> {
-    let hi = successor(p);
-    let range = match &hi {
-        Some(h) => ix
-            .words
-            .range::<[u8], _>((Bound::Included(p), Bound::Excluded(h.as_slice()))),
-        None => ix
-            .words
-            .range::<[u8], _>((Bound::Included(p), Bound::Unbounded)),
-    };
     let mut out: Vec<u32> = Vec::new();
     let mut lists = 0;
-    for (_, l) in range {
-        out.extend_from_slice(l);
+    for (_, l) in ix.words.prefix(p) {
+        out.extend(l.iter(ix));
         lists += 1;
     }
     if lists > 1 {
@@ -635,12 +626,26 @@ fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
+fn intersect_posting(ix: &Index, cands: &[u32], list: Posting<'_>) -> Vec<u32> {
+    let mut next = list.iter(ix).peekable();
+    cands
+        .iter()
+        .copied()
+        .filter(|&v| {
+            while next.peek().is_some_and(|&id| id < v) {
+                next.next();
+            }
+            next.peek() == Some(&v)
+        })
+        .collect()
+}
+
 /// The values whose words cover every term, the last one by prefix when `last_prefix`.
 fn word_candidates(ix: &Index, terms: &[String], last_prefix: bool) -> Vec<u32> {
     let Some((last, rest)) = terms.split_last() else {
         return Vec::new();
     };
-    let mut lists: Vec<&Vec<u32>> = Vec::with_capacity(rest.len());
+    let mut lists: Vec<Posting<'_>> = Vec::with_capacity(rest.len());
     for t in rest {
         match ix.words.get(t.as_bytes()) {
             Some(l) => lists.push(l),
@@ -651,13 +656,16 @@ fn word_candidates(ix: &Index, terms: &[String], last_prefix: bool) -> Vec<u32> 
         return if last_prefix {
             prefix_postings(ix, last.as_bytes())
         } else {
-            ix.words.get(last.as_bytes()).cloned().unwrap_or_default()
+            ix.words
+                .get(last.as_bytes())
+                .map(|l| l.iter(ix).collect())
+                .unwrap_or_default()
         };
     }
     lists.sort_by_key(|l| l.len());
-    let mut cands: Vec<u32> = lists[0].clone();
+    let mut cands: Vec<u32> = lists[0].iter(ix).collect();
     for l in &lists[1..] {
-        cands = intersect(&cands, l);
+        cands = intersect_posting(ix, &cands, *l);
         if cands.is_empty() {
             return cands;
         }
@@ -666,18 +674,9 @@ fn word_candidates(ix: &Index, terms: &[String], last_prefix: bool) -> Vec<u32> 
         // the postings of the words the last term begins, when they are few, else a
         // check of each candidate's words
         let p = last.as_bytes();
-        let hi = successor(p);
-        let range = match &hi {
-            Some(h) => ix
-                .words
-                .range::<[u8], _>((Bound::Included(p), Bound::Excluded(h.as_slice()))),
-            None => ix
-                .words
-                .range::<[u8], _>((Bound::Included(p), Bound::Unbounded)),
-        };
         let mut total = 0usize;
         let mut small = true;
-        for (_, l) in range {
+        for (_, l) in ix.words.prefix(p) {
             total += l.len();
             if total > 4 * cands.len() + 64 {
                 small = false;
@@ -700,7 +699,7 @@ fn word_candidates(ix: &Index, terms: &[String], last_prefix: bool) -> Vec<u32> 
         cands
     } else {
         match ix.words.get(last.as_bytes()) {
-            Some(l) => intersect(&cands, l),
+            Some(l) => intersect_posting(ix, &cands, l),
             None => Vec::new(),
         }
     }
@@ -837,6 +836,58 @@ pub(super) fn run_capped<'a>(
     (out, more, q)
 }
 
+/// Walk the packed dictionary as an implicit trie. A dead DFA state skips
+/// the entire prefix range. Common prefixes share their transition stack.
+fn walk_words<'a>(
+    words: &'a Words,
+    dfa: &DFA,
+    settle: Option<usize>,
+    mut emit: impl FnMut(&'a [u8], Posting<'a>, u8),
+) {
+    let mut i = 0;
+    let mut states = vec![dfa.initial_state()];
+    let mut prev: &[u8] = &[];
+    'word: while i < words.packed_len() {
+        let key = words.key(i);
+        let shared = prev
+            .iter()
+            .zip(key)
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(states.len() - 1);
+        states.truncate(shared + 1);
+        prev = key;
+        for (j, &b) in key.iter().enumerate().skip(shared) {
+            let state = dfa.transition(states[j], b);
+            if state == SINK_STATE {
+                let prefix = &key[..=j];
+                let mut hi = words.packed_len();
+                i += 1;
+                while i < hi {
+                    let mid = i + (hi - i) / 2;
+                    if words.key(mid).starts_with(prefix) {
+                        i = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                continue 'word;
+            }
+            states.push(state);
+        }
+        let list = words.posting(i);
+        if list.len() > 0
+            && let Distance::Exact(d) = dfa.distance(states[key.len()])
+        {
+            emit(key, list, d);
+        }
+        i += 1;
+    }
+    walk(&words.tail, dfa, settle, |k, list, d| {
+        emit(k, Posting::tail(list), d)
+    });
+}
+
 /// The fuzzy tier: texts whose beginning is within the query's edits, and texts whose
 /// words match the query's words with edits.
 fn fuzzy(ix: &Index, q: &mut Query, r: &mut Ranker<'_, '_>) {
@@ -857,41 +908,32 @@ fn fuzzy(ix: &Index, q: &mut Query, r: &mut Ranker<'_, '_>) {
     }
     // the words each term matches, with the fewest edits for each
     let n = q.terms.len();
-    let mut sets: Vec<FxHashMap<&[u8], u8>> = Vec::with_capacity(n);
+    // Keep posting references from the dictionary walk. Every word occurs
+    // once per walk, and the union below orders hits by value then distance.
+    type Matches<'a> = Vec<(Posting<'a>, u8)>;
+    let mut sets: Vec<Matches<'_>> = Vec::with_capacity(n);
     let mut any_edit = false;
     for (i, t) in q.terms.iter().enumerate() {
-        let last = i + 1 == n;
-        let prefix = last && q.last_prefix;
+        let prefix = i + 1 == n && q.last_prefix;
         let d = max_edits(chars(t), prefix);
-        let mut m: FxHashMap<&[u8], u8> = FxHashMap::default();
+        let mut m = Matches::new();
         if d > 0 {
             any_edit = true;
             let a = dfa(t, d, prefix);
             let settle = prefix.then(|| chars(t) + d as usize);
-            walk(&ix.words, &a, settle, |w, _, dist| {
-                m.insert(w, dist);
+            q.fuzzy[i].clear();
+            walk_words(&ix.words, &a, settle, |w, postings, dist| {
+                m.push((postings, dist));
+                if dist > 0 {
+                    q.fuzzy[i].insert(Box::<[u8]>::from(w));
+                }
             });
-            q.fuzzy[i] = m
-                .iter()
-                .filter(|(_, d)| **d > 0)
-                .map(|(w, _)| Box::<[u8]>::from(*w))
-                .collect();
         } else if prefix {
-            let hi = successor(t.as_bytes());
-            let range = match &hi {
-                Some(h) => ix.words.range::<[u8], _>((
-                    Bound::Included(t.as_bytes()),
-                    Bound::Excluded(h.as_slice()),
-                )),
-                None => ix
-                    .words
-                    .range::<[u8], _>((Bound::Included(t.as_bytes()), Bound::Unbounded)),
-            };
-            for (w, _) in range {
-                m.insert(w, 0);
+            for (_, list) in ix.words.prefix(t.as_bytes()) {
+                m.push((list, 0));
             }
-        } else if let Some((w, _)) = ix.words.get_key_value(t.as_bytes()) {
-            m.insert(w, 0);
+        } else if let Some(list) = ix.words.get(t.as_bytes()) {
+            m.push((list, 0));
         }
         if m.is_empty() {
             return;
@@ -901,24 +943,17 @@ fn fuzzy(ix: &Index, q: &mut Query, r: &mut Ranker<'_, '_>) {
     if !any_edit {
         return;
     }
-    // each term's values with the fewest edits, as sorted lists, intersected from the
-    // shortest
-    let union = |m: &FxHashMap<&[u8], u8>| -> Vec<(u32, u8)> {
-        let mut out: Vec<(u32, u8)> = Vec::new();
-        for (w, &d) in m {
-            if let Some(l) = ix.words.get(*w) {
-                out.extend(l.iter().map(|&v| (v, d)));
-            }
+    let union = |m: &Matches<'_>| -> Vec<(u32, u8)> {
+        let mut out = Vec::new();
+        for &(list, d) in m {
+            out.extend(list.iter(ix).map(|v| (v, d)));
         }
         out.sort_unstable();
         out.dedup_by_key(|(v, _)| *v);
         out
     };
-    let size = |m: &FxHashMap<&[u8], u8>| -> usize {
-        m.keys().map(|w| ix.words.get(*w).map_or(0, Vec::len)).sum()
-    };
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| size(&sets[i]));
+    order.sort_by_cached_key(|&i| sets[i].iter().map(|(l, _)| l.len()).sum::<usize>());
     let mut cands = union(&sets[order[0]]);
     for &i in &order[1..] {
         let other = union(&sets[i]);
@@ -1066,6 +1101,58 @@ mod tests {
         assert_eq!(max_edits(4, true), 1);
         assert_eq!(max_edits(7, true), 1);
         assert_eq!(max_edits(8, true), 2);
+    }
+
+    #[test]
+    fn packed_words_and_new_postings_match_tree_walks() {
+        let mut ix = Index::default();
+        for w in [
+            "a",
+            "aa",
+            "glucose",
+            "glucoside",
+            "gluten",
+            "glué",
+            "膵臓",
+            "膵臓炎",
+            "éthyl",
+        ] {
+            ix.words
+                .tail
+                .insert(w.as_bytes().into(), vec![0, 1, 127, 255, 65536, 1 << 28]);
+        }
+        let old = ix.words.tail.clone();
+        let mut memory = crate::reasoning::memory::Memory::new(None, None);
+        ix.words.pack(1 << 29, &mut memory, &|| Ok(())).unwrap();
+        assert!(ix.words.tail.is_empty());
+        for (k, expected) in &old {
+            assert_eq!(
+                &ix.words.get(k).unwrap().iter(&ix).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        for word in ["a", "glucsoe", "glu", "膵臓", "éthyl", "glué"] {
+            for prefix in [false, true] {
+                let d = dfa(word, 2, prefix);
+                let settle = prefix.then(|| chars(word) + 2);
+                let mut expected = Vec::new();
+                walk(&old, &d, settle, |w, _, distance| {
+                    expected.push((w, distance))
+                });
+                let mut got = Vec::new();
+                walk_words(&ix.words, &d, settle, |w, _, distance| {
+                    got.push((w, distance))
+                });
+                assert_eq!(got, expected);
+            }
+        }
+        ix.words
+            .tail
+            .insert(b"glucose".as_slice().into(), vec![1 << 30]);
+        assert_eq!(ix.words.len(), old.len());
+        let list = ix.words.get(b"glucose").unwrap();
+        assert_eq!(list.len(), 7);
+        assert_eq!(list.iter(&ix).last(), Some(1 << 30));
     }
 
     #[test]

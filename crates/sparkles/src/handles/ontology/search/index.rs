@@ -245,6 +245,196 @@ pub(super) struct Node {
 /// Normalized whole texts and the values that have them.
 pub(super) type Texts = BTreeMap<Box<[u8]>, SmallVec<[u32; 2]>>;
 
+/// A row in the immutable dictionary. One sentinel terminates the last row.
+/// Value ids are append-only until compaction, so the mutable tail of a
+/// posting always follows the immutable ids. Deletes leave the bytes in
+/// place and decrement the live count once per distinct word.
+#[derive(Clone, Copy)]
+struct Row {
+    key: u32,
+    start: u32,
+    live: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Words {
+    keys: Vec<u8>,
+    ids: Vec<u8>,
+    rows: Vec<Row>,
+    frozen: usize,
+    pub(super) tail: BTreeMap<Box<[u8]>, Vec<u32>>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Posting<'a> {
+    bytes: &'a [u8],
+    count: usize,
+    tail: &'a [u32],
+}
+
+impl<'a> Posting<'a> {
+    pub fn tail(ids: &'a [u32]) -> Self {
+        Self {
+            tail: ids,
+            ..Self::default()
+        }
+    }
+
+    pub fn len(self) -> usize {
+        self.count + self.tail.len()
+    }
+
+    pub fn iter(self, ix: &'a Index) -> impl Iterator<Item = u32> + 'a {
+        let mut bytes = self.bytes;
+        let mut id = 0u32;
+        std::iter::from_fn(move || {
+            let mut shift = 0;
+            loop {
+                let (&b, rest) = bytes.split_first()?;
+                bytes = rest;
+                id += u32::from(b & 127) << shift;
+                if b < 128 {
+                    return Some(id);
+                }
+                shift += 7;
+            }
+        })
+        .filter(move |&v| ix.dead_values == 0 || ix.values[v as usize].live())
+        .chain(self.tail.iter().copied())
+    }
+}
+
+impl Words {
+    pub fn len(&self) -> usize {
+        self.rows.iter().filter(|r| r.live > 0).count()
+            + self.tail.keys().filter(|k| self.find(k).is_none()).count()
+    }
+
+    pub fn packed_len(&self) -> usize {
+        self.rows.len().saturating_sub(1)
+    }
+
+    pub fn key(&self, i: usize) -> &[u8] {
+        &self.keys[self.rows[i].key as usize..self.rows[i + 1].key as usize]
+    }
+
+    pub fn posting(&self, i: usize) -> Posting<'_> {
+        let r = self.rows[i];
+        Posting {
+            bytes: &self.ids[r.start as usize..self.rows[i + 1].start as usize],
+            count: r.live as usize,
+            tail: &[],
+        }
+    }
+
+    fn find(&self, word: &[u8]) -> Option<usize> {
+        let i = self.lower(word);
+        (i < self.packed_len() && self.rows[i].live > 0 && self.key(i) == word).then_some(i)
+    }
+
+    pub fn lower(&self, word: &[u8]) -> usize {
+        let (mut lo, mut hi) = (0, self.packed_len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.key(mid) < word {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    pub fn get(&self, word: &[u8]) -> Option<Posting<'_>> {
+        let mut list = self.find(word).map(|i| self.posting(i)).unwrap_or_default();
+        if let Some(tail) = self.tail.get(word) {
+            list.tail = tail;
+        }
+        (list.len() > 0).then_some(list)
+    }
+
+    pub fn prefix<'a>(&'a self, p: &'a [u8]) -> impl Iterator<Item = (&'a [u8], Posting<'a>)> + 'a {
+        use std::ops::Bound;
+        (self.lower(p)..self.packed_len())
+            .take_while(move |&i| self.key(i).starts_with(p))
+            .filter(|&i| self.rows[i].live > 0)
+            .map(|i| (self.key(i), self.posting(i)))
+            .chain(
+                self.tail
+                    .range::<[u8], _>((Bound::Included(p), Bound::Unbounded))
+                    .take_while(move |(k, _)| k.starts_with(p))
+                    .map(|(k, ids)| (&**k, Posting::tail(ids))),
+            )
+    }
+
+    pub(super) fn pack(
+        &mut self,
+        values: usize,
+        memory: &mut Memory,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let mut keys = 0usize;
+        let mut ids = 0usize;
+        for (i, (word, list)) in self.tail.iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                check()?;
+            }
+            keys += word.len();
+            let mut prev = 0;
+            for (j, &v) in list.iter().enumerate() {
+                if j.is_multiple_of(16384) && j != 0 {
+                    check()?;
+                }
+                ids += (32 - ((v - prev) | 1).leading_zeros()).div_ceil(7) as usize;
+                prev = v;
+            }
+        }
+        if keys > u32::MAX as usize || ids > u32::MAX as usize || self.tail.is_empty() {
+            return Ok(());
+        }
+        let base = memory.bytes();
+        let extra = keys + ids + (self.tail.len() + 1) * size_of::<Row>() + 48;
+        if memory.grow(extra as u64).is_err() {
+            return Ok(());
+        }
+        self.keys = Vec::with_capacity(keys);
+        self.ids = Vec::with_capacity(ids);
+        self.rows = Vec::with_capacity(self.tail.len() + 1);
+        for (i, (word, list)) in std::mem::take(&mut self.tail).into_iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                check()?;
+            }
+            self.rows.push(Row {
+                key: self.keys.len() as u32,
+                start: self.ids.len() as u32,
+                live: list.len() as u32,
+            });
+            self.keys.extend_from_slice(&word);
+            let mut prev = 0;
+            for (j, v) in list.into_iter().enumerate() {
+                if j.is_multiple_of(16384) && j != 0 {
+                    check()?;
+                }
+                let mut gap = v - prev;
+                while gap >= 128 {
+                    self.ids.push(gap as u8 | 128);
+                    gap >>= 7;
+                }
+                self.ids.push(gap as u8);
+                prev = v;
+            }
+        }
+        self.rows.push(Row {
+            key: keys as u32,
+            start: ids as u32,
+            live: 0,
+        });
+        self.frozen = values;
+        memory.shrink_to(base);
+        Ok(())
+    }
+}
+
 /// The entity index of one state of a branch.
 #[derive(Default)]
 pub(super) struct Index {
@@ -271,7 +461,7 @@ pub(super) struct Index {
     /// the normalized whole text of synonym and short-form values
     pub alts: Texts,
     /// the words of every value, each with the sorted ids of the values that have it
-    pub words: BTreeMap<Box<[u8]>, Vec<u32>>,
+    pub words: Words,
     pub nodes: Vec<Node>,
     node_ids: FxHashMap<Box<str>, u32>,
     free_nodes: Vec<u32>,
@@ -592,12 +782,12 @@ impl Index {
             for w in words(&n) {
                 if !seen.contains(&w) {
                     seen.push(w);
-                    insert_sorted(self.words.entry(w.as_bytes().into()).or_default(), id);
+                    insert_sorted(self.words.tail.entry(w.as_bytes().into()).or_default(), id);
                 }
             }
             if prop == LOCAL_NAME {
                 for w in name_words(text) {
-                    insert_sorted(self.words.entry(w.as_bytes().into()).or_default(), id);
+                    insert_sorted(self.words.tail.entry(w.as_bytes().into()).or_default(), id);
                 }
             }
         }
@@ -646,11 +836,17 @@ impl Index {
             if prop == LOCAL_NAME {
                 ws.extend(name_words(&text));
             }
+            ws.sort_unstable();
+            ws.dedup();
             for w in ws {
-                if let Some(list) = self.words.get_mut(w.as_bytes()) {
+                if (v as usize) < self.words.frozen {
+                    if let Some(i) = self.words.find(w.as_bytes()) {
+                        self.words.rows[i].live -= 1;
+                    }
+                } else if let Some(list) = self.words.tail.get_mut(w.as_bytes()) {
                     remove_sorted(list, v);
                     if list.is_empty() {
-                        self.words.remove(w.as_bytes());
+                        self.words.tail.remove(w.as_bytes());
                     }
                 }
             }
@@ -1088,6 +1284,12 @@ impl Index {
                 Ok(true)
             })?;
         }
+        drop(ids);
+        drop(quads);
+        ix.words.pack(ix.values.len(), g.memory, check)?;
+        let bytes = ix.bytes() as u64;
+        g.memory.cover(bytes)?;
+        g.memory.shrink_to(bytes);
         Ok(ix)
     }
 
@@ -1351,7 +1553,13 @@ impl Index {
                 b += v.capacity() * 4 + ALLOC;
             }
         }
-        for (k, v) in &self.words {
+        b += self.words.keys.capacity()
+            + self.words.ids.capacity()
+            + self.words.rows.capacity() * size_of::<Row>();
+        if !self.words.rows.is_empty() {
+            b += 3 * ALLOC;
+        }
+        for (k, v) in &self.words.tail {
             b += k.len() + ALLOC + 16 + 24 + v.capacity() * 4 + ALLOC + BTREE;
         }
         for n in &self.nodes {
@@ -1443,10 +1651,11 @@ impl Index {
                 out.push(format!("full {} {}", String::from_utf8_lossy(k), value(v)));
             }
         }
-        for (k, vs) in &self.words {
+        for (k, posting) in self.words.prefix(b"") {
+            let vs: Vec<_> = posting.iter(self).collect();
             assert!(!vs.is_empty());
             assert!(vs.windows(2).all(|w| w[0] < w[1]));
-            for &v in vs {
+            for v in vs {
                 out.push(format!("word {} {}", String::from_utf8_lossy(k), value(v)));
             }
         }
