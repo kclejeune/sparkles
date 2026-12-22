@@ -2583,3 +2583,33 @@ fn materialized_inference_views_lazy_traversal_and_control_polling_on_wide_bgp()
         "expected Cancelled, got {err:?}"
     );
 }
+
+#[test]
+fn count_bgp_build_and_delta_agree_with_the_fresh_bag() {
+    for q in [
+        "SELECT ?v WHERE { [] :p ?v }",
+        "SELECT ?v WHERE { ?s :p ?v . ?s :p ?w }",
+        "SELECT ?v WHERE { GRAPH ?g { ?g :p ?v } }",
+        "SELECT * WHERE {}",
+    ] {
+        let store = Store::in_memory(StoreOptions::default());
+        upd(&store,&format!("{PREFIX} INSERT DATA {{ :a :p 1, 2 . :b :p 2 . GRAPH :g {{ :g :p 2 . :other :p 1 }} }}")).unwrap();
+        let parsed = sparql::parse_query(&format!("{PREFIX}{q}"), None, &[]).unwrap();
+        let mut c = Circuit::new(compile(&parsed, None).unwrap(), None);
+        c.set_provenance(super::prov::Provenance::Count).unwrap();
+        c.build(store.snapshot(), &Control::none()).unwrap();
+        for edit in [
+            "",
+            "DELETE DATA { :a :p 1 . GRAPH :g { :g :p 2 } }; INSERT DATA { :b :p 3 . GRAPH :g { :g :p 3 } }",
+        ] {
+            if !edit.is_empty() {
+                upd(&store, &format!("{PREFIX}{edit}")).unwrap();
+                step(&store, &mut c);
+            }
+            check(&store, &c, q, edit);
+            for (row, w) in c.result.iter() {
+                assert_eq!(c.annotation(row).unwrap().count, w, "{q} after {edit}");
+            }
+        }
+    }
+}

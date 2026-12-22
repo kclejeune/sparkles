@@ -311,6 +311,7 @@ pub struct Runtime {
     /// Orders mode observations taken concurrently outside the registry.
     next_mode_sample: AtomicU64,
     reg: Mutex<Registry>,
+    predicates: Mutex<super::footprint::Subscriptions>,
     /// Atomic mirror of `reg.mode_gen` updated under `reg` so readers and rounds can
     /// detect a newer recorded mode generation without reacquiring `reg` under `cell.state`.
     mode_gen: AtomicU64,
@@ -426,6 +427,7 @@ impl Runtime {
             host_seq: AtomicU64::new(0),
             next_mode_sample: AtomicU64::new(0),
             reg: Mutex::new(reg),
+            predicates: Mutex::default(),
             mode_gen: AtomicU64::new(0),
             defs,
             epoch: Mutex::new(0),

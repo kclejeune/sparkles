@@ -14,17 +14,20 @@ pub mod linear;
 pub mod matching;
 pub mod path;
 pub mod recompute;
+mod slab;
+pub use slab::RowSlab;
 pub mod template;
 pub mod window;
 
 use super::pass::Pass;
 use super::persist::{Reader, Writer};
 use super::prov::{self, AChanges, AnnMap, Provenance};
-use super::zset::{Changes, Row, row_bytes};
-use rustc_hash::FxHashMap;
+use super::zset::{Changes, Row};
+
 use sparkles_core::error::Result;
 use sparkles_core::id::Id;
 use std::convert::Infallible;
+use std::sync::{Arc, Weak};
 
 pub use sparkles_core::view_contract::{Mode, PlanNode};
 
@@ -107,7 +110,7 @@ impl Node {
         p.check_control()?;
         let schema = self.schema.clone();
         match &mut self.op {
-            Op::Bgp(o) => o.init_a(p),
+            Op::Bgp(o) => o.init_annotated(p, &schema),
             Op::Filter(o) => o.init_a(p),
             Op::Extend(o) => o.init_a(p),
             Op::Project(o) => o.init_a(p),
@@ -584,105 +587,155 @@ impl Merge {
     }
 }
 
+/// Intern identical arrangement snapshots at the same committed frontier.
+/// Each subscriber admits the full allocation and detaches on its first
+/// change. Weak entries last one round and do not pin a retired view.
+#[derive(Default)]
+pub(crate) struct ArrangementPool {
+    entries: rustc_hash::FxHashMap<(u64, u64), Weak<RowSlab<i64>>>,
+}
+
+impl ArrangementPool {
+    fn intern(&mut self, generation: u64, arr: &mut Arrangement) {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        let slab = &arr.0;
+        // Bound both the comparison under the round lock and the cost
+        // of detaching an arrangement whose input changes frequently.
+        if slab.is_empty() || slab.bytes() > 1024 * 1024 {
+            return;
+        }
+        slab.width.hash(&mut h);
+        slab.key.hash(&mut h);
+        for (row, w) in slab.iter() {
+            if row
+                .iter()
+                .any(|id| id.tag() == sparkles_core::id::Tag::Local)
+            {
+                return;
+            }
+            row.hash(&mut h);
+            w.hash(&mut h);
+        }
+        let key = (generation, h.finish());
+        if let Some(other) = self.entries.get(&key).and_then(Weak::upgrade) {
+            // Preserve probe and checkpoint order even under a hash collision.
+            if slab.width == other.width
+                && slab.key == other.key
+                && slab.key.as_ref().map(Vec::capacity) == other.key.as_ref().map(Vec::capacity)
+                && slab.bytes() == other.bytes()
+                && slab.iter().eq(other.iter())
+            {
+                arr.0 = other;
+            }
+        } else if self.entries.len() < 64 {
+            self.entries.insert(key, Arc::downgrade(slab));
+        }
+    }
+
+    pub(crate) fn share(&mut self, generation: u64, n: &mut Node) {
+        if let Op::Join(j) = &mut n.op {
+            if let Some(a) = &mut j.larr {
+                self.intern(generation, a);
+            }
+            if let Some(a) = &mut j.rarr {
+                self.intern(generation, a);
+            }
+        }
+        if let Op::Match(m) = &mut n.op
+            && let Some(a) = &mut m.rarr
+        {
+            self.intern(generation, a);
+        }
+        for child in n.children_mut() {
+            self.share(generation, child);
+        }
+    }
+}
+
 /// Rows with their weights, indexed by a key of some of their columns (spec F13 §3.5).
 #[derive(Clone, Debug, Default)]
-pub struct Arrangement {
-    key: Vec<usize>,
-    width: usize,
-    map: FxHashMap<Row, FxHashMap<Row, i64>>,
-    len: usize,
-}
+pub struct Arrangement(Arc<RowSlab<i64>>);
 
 impl Arrangement {
     pub fn new(key: Vec<usize>, width: usize) -> Arrangement {
-        Arrangement {
-            key,
-            width,
-            map: FxHashMap::default(),
-            len: 0,
-        }
+        Self(Arc::new(RowSlab::new(width, Some(key))))
     }
-
-    /// Remove every row.
     pub fn clear(&mut self) {
-        self.map = FxHashMap::default();
-        self.len = 0;
+        if let Some(own) = Arc::get_mut(&mut self.0) {
+            own.clear();
+        } else {
+            self.0 = Arc::new(RowSlab::new(self.0.width, self.0.key.clone()));
+        }
     }
-
     pub fn key_of(&self, r: &[Id]) -> Row {
-        self.key.iter().map(|&i| r[i]).collect()
+        self.0
+            .key
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|&c| r[c])
+            .collect()
     }
-
-    pub fn add(&mut self, r: &Row, w: i64) {
-        if w == 0 {
-            return;
-        }
-        let k = self.key_of(r);
-        let bucket = self.map.entry(k.clone()).or_default();
-        let e = bucket.entry(r.clone()).or_insert(0);
-        if *e == 0 {
-            self.len += 1;
-        }
-        *e += w;
-        if *e == 0 {
-            bucket.remove(r);
-            self.len -= 1;
-            if bucket.is_empty() {
-                self.map.remove(&k);
-            }
-        }
-    }
-
     pub fn apply(&mut self, c: &[(Row, i64)]) {
         for (r, w) in c {
             self.add(r, *w);
         }
     }
-
-    /// The rows with key `k`.
-    pub fn get(&self, k: &[Id]) -> impl Iterator<Item = (&Row, i64)> + '_ {
-        self.map
-            .get(k)
-            .into_iter()
-            .flat_map(|b| b.iter().map(|(r, w)| (r, *w)))
+    pub fn add(&mut self, r: &[Id], w: i64) {
+        if w != 0 {
+            let n = self.0.get(r).unwrap_or_default() + w;
+            Arc::make_mut(&mut self.0).set(r, (n != 0).then_some(n));
+        }
     }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&Row, i64)> + '_ {
-        self.map
-            .values()
-            .flat_map(|b| b.iter().map(|(r, w)| (r, *w)))
+    pub fn get(&self, k: &[Id]) -> impl Iterator<Item = (&[Id], i64)> + '_ {
+        self.0.bucket(k)
     }
-
+    pub fn iter(&self) -> impl Iterator<Item = (&[Id], i64)> {
+        self.0.iter()
+    }
+    const HEADER: u64 =
+        (std::mem::size_of::<RowSlab<i64>>() + 2 * std::mem::size_of::<usize>()) as u64;
     pub fn bytes(&self) -> u64 {
-        self.len as u64 * row_bytes(self.width) + self.map.len() as u64 * row_bytes(self.key.len())
+        self.0.bytes()
+            + Self::HEADER
+            + self
+                .0
+                .key
+                .as_ref()
+                .map_or(0, |key| (key.capacity() * size_of::<usize>()) as u64)
     }
-
+    pub fn growth(&mut self) -> u64 {
+        // A Weak reference in another build may upgrade during this pass.
+        // Only a unique allocation is certain to stay private until add.
+        let detach = if Arc::get_mut(&mut self.0).is_none() {
+            self.bytes()
+        } else {
+            0
+        };
+        self.0.growth() + detach
+    }
     pub fn save(&self, w: &mut Writer) -> Result<()> {
-        w.u64(self.len as u64);
+        w.u64(self.0.len() as u64);
         for (r, n) in self.iter() {
             w.row(r)?;
             w.i64(n);
         }
         Ok(())
     }
-
     pub fn load(&mut self, r: &mut Reader) -> Result<()> {
-        self.map = FxHashMap::default();
-        self.len = 0;
+        self.clear();
         let n = r.u64()?;
-        let mut charged = 0u64;
+        let mut charged = 0;
         for _ in 0..n {
             let row = r.row()?;
-            if row.len() != self.width {
+            if row.len() != self.0.width {
                 return Err(sparkles_core::error::Error::Corrupt(
                     "a view's state holds a row of another width".into(),
                 ));
             }
             let w = r.i64()?;
-            let next = self
-                .bytes()
-                .saturating_add(row_bytes(self.width))
-                .saturating_add(row_bytes(self.key.len()));
+            let next = self.bytes() + self.growth();
             if next > charged {
                 r.charge_state(next - charged)?;
                 charged = next;
@@ -721,7 +774,7 @@ pub(crate) fn for_each_side_match(
     which: super::pass::Which,
     key: &[Id],
     seed: &[(usize, Id)],
-    mut f: impl FnMut(&Row, i64, &Pass) -> Result<()>,
+    mut f: impl FnMut(&[Id], i64, &Pass) -> Result<()>,
 ) -> Result<()> {
     match arr {
         Some(a) => {
@@ -757,7 +810,7 @@ pub(crate) fn for_each_side_match_a(
     which: super::pass::Which,
     key: &[Id],
     seed: &[(usize, Id)],
-    mut f: impl FnMut(&Row, i64, &prov::Ann, &Pass) -> Result<()>,
+    mut f: impl FnMut(&[Id], i64, &prov::Ann, &Pass) -> Result<()>,
 ) -> Result<()> {
     match (arr, ann) {
         (Some(a), Some(m)) => {
@@ -799,7 +852,7 @@ pub fn side_matches_a(
     match (arr, ann) {
         (Some(a), Some(m)) => Ok(a
             .get(key)
-            .map(|(r, w)| (r.clone(), w, prov::get(m, r, p.prov)))
+            .map(|(r, w)| (r.into(), w, prov::get(m, r, p.prov)))
             .collect()),
         _ => match node.as_bgp() {
             Some(b) => b.probe_a(p, which, seed),
@@ -821,7 +874,7 @@ pub fn side_matches(
     seed: &[(usize, Id)],
 ) -> Result<Changes> {
     match arr {
-        Some(a) => Ok(a.get(key).map(|(r, w)| (r.clone(), w)).collect()),
+        Some(a) => Ok(a.get(key).map(|(r, w)| (r.into(), w)).collect()),
         None => match node.as_bgp() {
             Some(b) => b.probe(p, which, seed),
             None => Err(sparkles_core::error::Error::Corrupt(
@@ -829,4 +882,35 @@ pub fn side_matches(
             )),
         },
     }
+}
+
+#[test]
+fn shared_arrangements_check_generation_and_detach_on_write_or_clear() {
+    let mut pool = ArrangementPool::default();
+    let make = || {
+        let mut a = Arrangement::new(vec![0], 1);
+        a.add(&[Id::from_i64(7).unwrap()], 3);
+        a
+    };
+    let mut a = make();
+    let mut b = make();
+    let mut c = make();
+    pool.intern(1, &mut a);
+    pool.intern(1, &mut b);
+    pool.intern(2, &mut c);
+    assert!(Arc::ptr_eq(&a.0, &b.0));
+    assert!(!Arc::ptr_eq(&a.0, &c.0));
+    let before = a.bytes() + a.growth();
+    a.add(&[Id::from_i64(9).unwrap()], 5);
+    assert!(a.bytes() + b.bytes() <= before);
+    assert_eq!(a.iter().count(), 2);
+    assert_eq!(b.iter().count(), 1);
+    let mut d = make();
+    pool.intern(1, &mut d);
+    assert!(Arc::ptr_eq(&b.0, &d.0));
+    d.clear();
+    assert_eq!(d.iter().count(), 0);
+    a.clear();
+    assert_eq!(b.iter().next().unwrap().1, 3);
+    assert_eq!(a.iter().count(), 0);
 }

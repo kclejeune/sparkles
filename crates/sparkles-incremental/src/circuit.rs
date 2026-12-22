@@ -66,11 +66,12 @@ impl DeltaSet {
         let mut at = after;
         let o = ChangesOptions {
             max_commits: 1000,
+            max_quads: MAX_PASS_CHANGES as u64,
             cancel: Some(control.cancel.flag()),
             deadline: control.deadline,
             ..Default::default()
         };
-        while at < snap.commit {
+        'pages: while at < snap.commit {
             let page = match store.commit_deltas(at, &o) {
                 Ok(p) => p,
                 Err(_) => {
@@ -88,12 +89,19 @@ impl DeltaSet {
                 }
                 if !c.complete {
                     d.complete = false;
+                    break 'pages;
                 }
-                for q in &c.removed {
-                    *net.entry(*q).or_insert(0) -= 1;
-                }
-                for q in &c.added {
-                    *net.entry(*q).or_insert(0) += 1;
+                for (qs, sign) in [(&c.removed, -1), (&c.added, 1)] {
+                    for q in qs {
+                        let n = net.entry(*q).or_default();
+                        *n += sign;
+                        if *n == 0 {
+                            net.remove(q);
+                        } else if net.len() > MAX_PASS_CHANGES {
+                            d.complete = false;
+                            break 'pages;
+                        }
+                    }
                 }
                 at = c.seq;
             }
@@ -129,6 +137,7 @@ impl DeltaSet {
         let mut net: FxHashMap<[Id; 4], i64> = FxHashMap::default();
         let o = ChangesOptions {
             max_commits: 1000,
+            max_quads: MAX_PASS_CHANGES as u64,
             cancel: Some(control.cancel.flag()),
             deadline: control.deadline,
             ..Default::default()
@@ -148,6 +157,9 @@ impl DeltaSet {
                     return None;
                 }
                 listed += c.added.len() + c.removed.len();
+                if listed > MAX_PASS_CHANGES {
+                    return None;
+                }
                 for q in &c.removed {
                     *net.entry(*q).or_insert(0) -= 1;
                 }
@@ -156,9 +168,6 @@ impl DeltaSet {
                 }
                 at = c.seq;
                 commits.push_back(c);
-            }
-            if listed > MAX_PASS_CHANGES {
-                return None;
             }
         }
         let (mut added, mut removed) = (Vec::new(), Vec::new());
@@ -1580,7 +1589,7 @@ impl Circuit {
         }
         p.prov = self.prov;
         if !self.prov.is_none() {
-            p.facts = Some(&mut self.facts);
+            p.facts = Some(std::cell::RefCell::new(&mut self.facts));
         }
         (p, &mut self.root)
     }
@@ -2536,6 +2545,18 @@ impl Circuit {
         d: &DeltaSet,
         control: &Control,
     ) -> Result<ChargedAdvance> {
+        self.advance_indexed(d, control, None)
+    }
+
+    pub(crate) fn advance_indexed(
+        &mut self,
+        d: &DeltaSet,
+        control: &Control,
+        index: Option<(
+            &super::footprint::PredicateIndex,
+            &parking_lot::Mutex<super::footprint::Subscriptions>,
+        )>,
+    ) -> Result<ChargedAdvance> {
         self.clear_moves();
         let snap = d.snapshot.clone();
         // A failed pass left state that holds changes after `self.applied`, which no
@@ -2677,6 +2698,17 @@ impl Circuit {
             self.managed_generation = new_gen;
             return Ok(out);
         }
+        if !self.resolved.as_ref().is_some_and(|r| r.current(&snap)) {
+            self.resolved = Some(self.footprint.resolve(&snap));
+        }
+        if let Some((index, subscriptions)) = index
+            && !index.routes(self.resolved.as_mut().unwrap(), subscriptions)
+            && (!snap.union_default_graph
+                || vis.everything()
+                || !self.root.depends_on_default_existence())
+        {
+            return self.skip_to(snap);
+        }
         // An unrestricted view reads the shared delta in place, so a view whose
         // footprint the changes miss copies none of them.
         let (added, removed): (Quads<'_>, Quads<'_>) = if vis.everything() {
@@ -2699,9 +2731,6 @@ impl Circuit {
                 ),
             )
         };
-        if !self.resolved.as_ref().is_some_and(|r| r.current(&snap)) {
-            self.resolved = Some(self.footprint.resolve(&snap));
-        }
         let touched = self
             .resolved
             .as_ref()

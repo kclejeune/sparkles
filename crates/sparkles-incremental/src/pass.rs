@@ -36,7 +36,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// An estimate's snapshot (`true`: the new one), permutation and key prefix.
-type EstimateKey = (bool, Perm, Vec<u64>);
+type EstimateKey = (bool, Perm, Prefix);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Prefix([u64; 3], usize);
+
+impl Prefix {
+    fn new<const N: usize>(ids: [u64; N]) -> Self {
+        let mut values = [0; 3];
+        values[..N].copy_from_slice(&ids);
+        Self(values, N)
+    }
+    fn ids(&self) -> &[u64] {
+        &self.0[..self.1]
+    }
+}
 
 /// Which snapshot a probe reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,7 +180,7 @@ pub struct Pass<'a> {
     /// the annotation the circuit keeps (spec F13 §5)
     pub prov: super::prov::Provenance,
     /// the keys of quads met so far, when the circuit keeps an annotation
-    pub facts: Option<&'a mut super::prov::FactCache>,
+    pub facts: Option<RefCell<&'a mut super::prov::FactCache>>,
     /// the quads scans visited, for tests
     #[cfg(test)]
     pub scanned: std::cell::Cell<u64>,
@@ -181,7 +195,8 @@ pub struct Pass<'a> {
     /// during each call so `Tag::Local` ids resolve and intern on demand.
     agg_ctx: Option<Arc<Ctx>>,
     union_changes: Option<Vec<([Id; 3], i64)>>,
-    work: u64,
+    union_lease: Option<ScratchLease>,
+    work: std::cell::Cell<u64>,
 }
 
 /// Changes from absorbing annotations into an arrangement, with their live charge.
@@ -282,14 +297,15 @@ impl<'a> Pass<'a> {
             ctx: None,
             agg_ctx: None,
             union_changes: None,
-            work: 0,
+            union_lease: None,
+            work: Default::default(),
         }
     }
 
     /// Check the deadline and the cancel flag every so often.
-    pub fn tick(&mut self) -> Result<()> {
-        self.work += 1;
-        if self.work.is_multiple_of(1024) {
+    pub fn tick(&self) -> Result<()> {
+        self.work.set(self.work.get() + 1);
+        if self.work.get().is_multiple_of(1024) {
             self.check_control()?;
         }
         Ok(())
@@ -481,13 +497,13 @@ impl<'a> Pass<'a> {
     }
 
     /// The key of quad `q` of this pass's id space (spec F13 §5.1).
-    pub fn fact_key(&mut self, q: &[Id; 4]) -> super::prov::FactKey {
-        if let Some(k) = self.facts.as_ref().and_then(|f| f.get(q)) {
+    pub fn fact_key(&self, q: &[Id; 4]) -> super::prov::FactKey {
+        if let Some(k) = self.facts.as_ref().and_then(|f| f.borrow().get(q)) {
             return k;
         }
         let k = self.fact_key_of(q);
-        if let Some(f) = self.facts.as_mut() {
-            f.insert(*q, k);
+        if let Some(f) = self.facts.as_ref() {
+            f.borrow_mut().insert(*q, k);
         }
         k
     }
@@ -500,7 +516,7 @@ impl<'a> Pass<'a> {
     }
 
     /// The annotation of one derivation that matched `quads`.
-    pub fn fact_ann(&mut self, quads: &[[Id; 4]]) -> super::prov::Ann {
+    pub fn fact_ann(&self, quads: &[[Id; 4]]) -> super::prov::Ann {
         let atoms = match self.prov {
             super::prov::Provenance::Count => Vec::new(),
             _ => quads
@@ -558,7 +574,7 @@ impl<'a> Pass<'a> {
         }
         #[cfg(test)]
         self.estimated.set(self.estimated.get() + 1);
-        let n = self.snap(w).estimate(perm, &key.2);
+        let n = self.snap(w).estimate(perm, prefix.ids());
         self.estimates.borrow_mut().insert(key, n);
         n
     }
@@ -605,6 +621,7 @@ impl<'a> Pass<'a> {
         let (perm, prefix) = scan_prefix(s, p, o, g);
         let mut stop = false;
         let mut each = |q: [Id; 4]| -> Result<bool> {
+            self.tick()?;
             #[cfg(test)]
             self.scanned.set(self.scanned.get() + 1);
             if s.is_some_and(|x| x != q[0])
@@ -623,24 +640,29 @@ impl<'a> Pass<'a> {
             }
             f(q, true)
         };
-        snap.scan(perm, &prefix, |c| {
-            match c {
-                Chunk::Block(b, from, to) => {
-                    for i in from..to {
-                        if !each(perm.to_quad(&b.key(i)))? {
+        snap.scan_checked(
+            perm,
+            prefix.ids(),
+            || self.tick(),
+            |c| {
+                match c {
+                    Chunk::Block(b, from, to) => {
+                        for i in from..to {
+                            if !each(perm.to_quad(&b.key(i)))? {
+                                stop = true;
+                                break;
+                            }
+                        }
+                    }
+                    Chunk::Row(k) => {
+                        if !each(perm.to_quad(&k))? {
                             stop = true;
-                            break;
                         }
                     }
                 }
-                Chunk::Row(k) => {
-                    if !each(perm.to_quad(&k))? {
-                        stop = true;
-                    }
-                }
-            }
-            Ok(!stop)
-        })
+                Ok(!stop)
+            },
+        )
     }
 
     /// Whether snapshot `w` holds a visible quad `(s, p, o)` in a named graph: the
@@ -661,26 +683,47 @@ impl<'a> Pass<'a> {
         Ok(found)
     }
 
+    pub(crate) fn cached_union_changes(&self) -> &[([Id; 3], i64)] {
+        self.union_changes.as_deref().unwrap_or_default()
+    }
+
     /// The changes of the union default graph: each triple whose presence in some
     /// visible named graph changed, with `+1` or `−1`.
     pub fn union_changes(&mut self) -> Result<&[([Id; 3], i64)]> {
         if self.union_changes.is_none() {
+            use sparkles_budget::sizes::{table_bytes_for, table_grown, vec_grown};
+            let mut seen_lease = self.scratch_lease();
+            let mut out_lease = self.scratch_lease();
             let mut seen: FxHashSet<[Id; 3]> = FxHashSet::default();
             let mut out = Vec::new();
             for q in self.added.iter().chain(self.removed.iter()) {
+                self.tick()?;
                 if q[3] == Id::DEFAULT_GRAPH {
                     continue;
                 }
                 let t = [q[0], q[1], q[2]];
+                if seen.len() == seen.capacity() && !seen.contains(&t) {
+                    let cap = table_grown(seen.capacity(), seen.len(), 1);
+                    seen_lease.try_set(
+                        (table_bytes_for::<[Id; 3]>(seen.capacity())
+                            + table_bytes_for::<[Id; 3]>(cap)) as u64,
+                    )?;
+                }
                 if !seen.insert(t) {
                     continue;
                 }
                 let before = self.in_union(Which::Old, t)?;
                 let after = self.in_union(Which::New, t)?;
                 if before != after {
+                    if out.len() == out.capacity() {
+                        let cap = vec_grown(out.capacity(), out.len(), 1, 32);
+                        out_lease.try_set(((out.capacity() + cap) * 32) as u64)?;
+                    }
                     out.push((t, if after { 1 } else { -1 }));
                 }
             }
+            out_lease.try_set((out.capacity() * 32) as u64)?;
+            self.union_lease = Some(out_lease);
             self.union_changes = Some(out);
         }
         Ok(self.union_changes.as_deref().unwrap_or_default())
@@ -1082,18 +1125,18 @@ impl<'a> Pass<'a> {
 }
 
 /// The permutation and key prefix that a scan with these positions bound reads.
-fn scan_prefix(s: Option<Id>, p: Option<Id>, o: Option<Id>, g: GraphSel) -> (Perm, Vec<u64>) {
+fn scan_prefix(s: Option<Id>, p: Option<Id>, o: Option<Id>, g: GraphSel) -> (Perm, Prefix) {
     match (s, p, o, g) {
-        (Some(s), Some(p), Some(o), _) => (Perm::Spo, vec![s.0, p.0, o.0]),
-        (Some(s), Some(p), None, _) => (Perm::Spo, vec![s.0, p.0]),
-        (Some(s), None, Some(o), _) => (Perm::Sop, vec![s.0, o.0]),
-        (None, Some(p), Some(o), _) => (Perm::Pos, vec![p.0, o.0]),
-        (Some(s), None, None, _) => (Perm::Spo, vec![s.0]),
-        (None, Some(p), None, _) => (Perm::Pso, vec![p.0]),
-        (None, None, Some(o), _) => (Perm::Osp, vec![o.0]),
-        (None, None, None, GraphSel::Exact(g)) => (Perm::Gspo, vec![g.0]),
-        (None, None, None, GraphSel::Default) => (Perm::Gspo, vec![Id::DEFAULT_GRAPH.0]),
-        (None, None, None, GraphSel::Named) => (Perm::Spo, vec![]),
+        (Some(s), Some(p), Some(o), _) => (Perm::Spo, Prefix::new([s.0, p.0, o.0])),
+        (Some(s), Some(p), None, _) => (Perm::Spo, Prefix::new([s.0, p.0])),
+        (Some(s), None, Some(o), _) => (Perm::Sop, Prefix::new([s.0, o.0])),
+        (None, Some(p), Some(o), _) => (Perm::Pos, Prefix::new([p.0, o.0])),
+        (Some(s), None, None, _) => (Perm::Spo, Prefix::new([s.0])),
+        (None, Some(p), None, _) => (Perm::Pso, Prefix::new([p.0])),
+        (None, None, Some(o), _) => (Perm::Osp, Prefix::new([o.0])),
+        (None, None, None, GraphSel::Exact(g)) => (Perm::Gspo, Prefix::new([g.0])),
+        (None, None, None, GraphSel::Default) => (Perm::Gspo, Prefix::new([Id::DEFAULT_GRAPH.0])),
+        (None, None, None, GraphSel::Named) => (Perm::Spo, Prefix::new([])),
     }
 }
 

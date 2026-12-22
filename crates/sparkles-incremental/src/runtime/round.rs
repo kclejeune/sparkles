@@ -3,7 +3,111 @@
 
 use super::*;
 
-type Deltas = Mutex<FxHashMap<u64, Arc<DeltaSet>>>;
+use crate::footprint::PredicateIndex;
+
+struct SharedDelta {
+    delta: DeltaSet,
+    predicates: Option<PredicateIndex>,
+}
+
+impl SharedDelta {
+    fn new(delta: DeltaSet) -> Arc<Self> {
+        let predicates = PredicateIndex::of(&delta);
+        Arc::new(Self { delta, predicates })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Window {
+    net: Option<Arc<SharedDelta>>,
+    arrangements: crate::ops::ArrangementPool,
+    replay: std::sync::Weak<Mutex<Replay>>,
+}
+
+type Deltas = Mutex<FxHashMap<u64, Window>>;
+
+fn shared_delta(store: &Store, from: u64, deltas: &Deltas) -> Arc<SharedDelta> {
+    deltas
+        .lock()
+        .entry(from)
+        .or_default()
+        .net
+        .get_or_insert_with(|| SharedDelta::new(DeltaSet::read(store, from, &Control::none())))
+        .clone()
+}
+
+/// Readers advancing together share one intermediate transition. A
+/// straggler reads its own remaining suffix. No round pins the entire
+/// sequence of derived snapshots or waits for a busy cell to catch up.
+struct Replay {
+    steps: crate::circuit::Steps,
+    at: u64,
+    last: Option<Arc<SharedDelta>>,
+    failed: bool,
+}
+
+impl Replay {
+    fn open(
+        store: &Store,
+        from: u64,
+        control: &Control,
+        deltas: &Deltas,
+    ) -> Option<Arc<Mutex<Self>>> {
+        let mut cache = deltas.lock();
+        let window = cache.entry(from).or_default();
+        if let Some(shared) = window.replay.upgrade() {
+            return Some(shared);
+        }
+        let shared = Self::read(store, from, control)?;
+        window.replay = Arc::downgrade(&shared);
+        Some(shared)
+    }
+
+    fn read(store: &Store, from: u64, control: &Control) -> Option<Arc<Mutex<Self>>> {
+        let steps = DeltaSet::steps(store, from, control)?;
+        Some(Arc::new(Mutex::new(Self {
+            steps,
+            at: from,
+            last: None,
+            failed: false,
+        })))
+    }
+
+    fn step(&mut self, from: u64) -> ReplayStep {
+        if let Some(last) = &self.last
+            && last.delta.after == from
+        {
+            return ReplayStep::Next(last.clone());
+        }
+        if self.at != from {
+            return ReplayStep::Lagged;
+        }
+        if self.failed {
+            return ReplayStep::Failed;
+        }
+        self.last = None;
+        match self.steps.next() {
+            None => ReplayStep::Done,
+            Some(Err(_)) => {
+                self.failed = true;
+                ReplayStep::Failed
+            }
+            Some(Ok(step)) => {
+                self.at = step.snapshot.commit;
+                let shared = SharedDelta::new(step);
+                self.last = Some(shared.clone());
+                ReplayStep::Next(shared)
+            }
+        }
+    }
+}
+
+enum ReplayStep {
+    Next(Arc<SharedDelta>),
+    Lagged,
+    Failed,
+    Done,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -254,6 +358,21 @@ impl Runtime {
         match status {
             Status::Building => {
                 self.build(store, cell, &mut st, &mut deferred);
+                let c = &mut st.circuit;
+                if c.access.is_none()
+                    && c.evidence_mask.is_none()
+                    && c.evidence_key().is_none()
+                    && c.inference.is_none()
+                    && c.provenance().is_none()
+                    && let Some(snap) = &c.snap
+                {
+                    deltas
+                        .lock()
+                        .entry(c.applied)
+                        .or_default()
+                        .arrangements
+                        .share(snap.generation.uid, &mut c.root);
+                }
                 *worked = true;
             }
             Status::Ready => {
@@ -462,35 +581,77 @@ impl Runtime {
             // originally appeared to be only one step away.
             #[cfg(test)]
             store.failpoint("view-retention-sampled");
-            let Some(mut steps) = (!ev_changed)
-                .then(|| DeltaSet::steps(store, from, &self.control()))
+            // Share the ordinary read and old snapshot only when the
+            // actual result spans exactly one commit, even if head moved
+            // after sampling. Longer runs must expose every transition.
+            if !ev_changed && head.commit == from + 1 {
+                let shared = shared_delta(store, from, deltas);
+                if shared.delta.complete
+                    && shared.delta.snapshot.commit == from + 1
+                    && !st.evidence_mismatch(&shared.delta.snapshot)
+                    && shared.delta.snapshot.generation.uid == head.generation.uid
+                {
+                    self.apply_delta(
+                        store,
+                        cell,
+                        st,
+                        &shared.delta,
+                        shared.predicates.as_ref(),
+                        deferred,
+                    );
+                    return true;
+                }
+            }
+            let Some(mut replay) = (!ev_changed)
+                .then(|| Replay::open(store, from, &self.control(), deltas))
                 .flatten()
             else {
                 st.clear_history();
                 self.build(store, cell, st, deferred);
                 return true;
             };
-            while let Some(step) = steps.next() {
-                let Ok(step) = step else {
-                    self.build(store, cell, st, deferred);
-                    return true;
-                };
-                self.apply_delta(store, cell, st, &step, deferred);
-                if !cell.info.lock().status_ready() || self.closed.load(Ordering::Acquire) {
+            loop {
+                let at = st.circuit.applied;
+                let next = replay.lock().step(at);
+                match next {
+                    ReplayStep::Done => break,
+                    ReplayStep::Lagged => {
+                        let Some(new) = Replay::read(store, at, &self.control()) else {
+                            st.clear_history();
+                            self.build(store, cell, st, deferred);
+                            break;
+                        };
+                        replay = new;
+                        continue;
+                    }
+                    ReplayStep::Failed => {
+                        self.build(store, cell, st, deferred);
+                        break;
+                    }
+                    ReplayStep::Next(step) => self.apply_delta(
+                        store,
+                        cell,
+                        st,
+                        &step.delta,
+                        step.predicates.as_ref(),
+                        deferred,
+                    ),
+                }
+                if !cell.info.lock().status_ready()
+                    || self.closed.load(Ordering::Acquire)
+                    || st.circuit.applied <= at
+                {
                     break;
                 }
             }
             return true;
         }
-        let d = deltas
-            .lock()
-            .entry(from)
-            .or_insert_with(|| Arc::new(DeltaSet::read(store, from, &Control::none())))
-            .clone();
+        let shared = shared_delta(store, from, deltas);
+        let d = &shared.delta;
         if d.snapshot.commit <= from {
             return false;
         }
-        self.apply_delta(store, cell, st, &d, deferred);
+        self.apply_delta(store, cell, st, d, shared.predicates.as_ref(), deferred);
         true
     }
 
@@ -500,6 +661,7 @@ impl Runtime {
         cell: &Cell,
         st: &mut Slot,
         d: &DeltaSet,
+        index: Option<&PredicateIndex>,
         deferred: &mut DeferredDrops,
     ) {
         let from = st.circuit.applied;
@@ -515,7 +677,9 @@ impl Runtime {
             cell.info.lock().status = Status::Building;
         }
         let t0 = Instant::now();
-        let r = st.circuit.advance_charged(d, &self.control());
+        let r =
+            st.circuit
+                .advance_indexed(d, &self.control(), index.map(|i| (i, &self.predicates)));
         let took = t0.elapsed();
         match r {
             Ok(crate::circuit::ChargedAdvance::Skipped) => {
@@ -1246,4 +1410,44 @@ mod budget_regressions {
         assert_eq!(after.rows, 1);
         assert!(matches!(after.state, ViewState::Current));
     }
+}
+
+#[test]
+fn aligned_retainers_share_a_transition_and_lagged_readers_replay_their_suffix() {
+    use sparkles_core::sparql::{QueryOptions, update::update};
+    use sparkles_core::store::StoreOptions;
+    let store = Store::in_memory(StoreOptions::default());
+    let at = store.snapshot().commit;
+    for verb in ["INSERT", "DELETE", "INSERT"] {
+        update(
+            &store,
+            &format!("{verb} DATA {{ <urn:s> <urn:p> <urn:o> }}"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+    }
+    let cache = Deltas::default();
+    let a = Replay::open(&store, at, &Control::none(), &cache).unwrap();
+    let b = Replay::open(&store, at, &Control::none(), &cache).unwrap();
+    let ReplayStep::Next(one) = a.lock().step(at) else {
+        panic!()
+    };
+    let ReplayStep::Next(shared) = b.lock().step(at) else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&one, &shared));
+    assert_eq!(one.delta.added.len(), 1);
+    let ReplayStep::Next(two) = a.lock().step(at + 1) else {
+        panic!()
+    };
+    assert_eq!(two.delta.removed.len(), 1);
+    assert!(matches!(a.lock().step(at + 2), ReplayStep::Next(_)));
+    assert!(matches!(b.lock().step(at + 1), ReplayStep::Lagged));
+    let b = Replay::read(&store, at + 1, &Control::none()).unwrap();
+    let ReplayStep::Next(again) = b.lock().step(at + 1) else {
+        panic!()
+    };
+    assert_eq!(two.delta.removed, again.delta.removed);
+    assert!(matches!(b.lock().step(at + 2), ReplayStep::Next(_)));
+    assert!(matches!(b.lock().step(at + 3), ReplayStep::Done));
 }

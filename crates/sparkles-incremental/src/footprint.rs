@@ -9,6 +9,7 @@ use oxrdf::Term;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::Id;
 use sparkles_core::store::Snapshot;
+use std::sync::{Arc, OnceLock};
 
 /// The graph an entry reads.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +71,8 @@ pub struct Resolved {
     union: bool,
     /// the generation and delta vocabulary size the constants were resolved against
     at: (u64, u64),
+    unresolved: bool,
+    subscription: Option<(Arc<()>, u16)>,
 }
 
 impl Footprint {
@@ -131,10 +134,14 @@ impl Footprint {
                 FGraph::Named => RGraph::Named,
                 FGraph::Graph(t) => match snap.lookup_term(t) {
                     Some(i) => RGraph::Graph(i),
-                    None => continue,
+                    None => {
+                        r.unresolved = true;
+                        continue;
+                    }
                 },
             };
             let (Some(s), Some(p), Some(o)) = (id(&e.s), id(&e.p), id(&e.o)) else {
+                r.unresolved = true;
                 continue;
             };
             if g == RGraph::Any {
@@ -181,6 +188,7 @@ impl Resolved {
         if self.all {
             return;
         }
+        self.subscription = None;
         match (s, p, o) {
             (None, None, None) => {
                 self.all = true;
@@ -205,7 +213,10 @@ impl Resolved {
 
     /// Whether the resolution still holds for `snap`.
     pub fn current(&self, snap: &Snapshot) -> bool {
-        self.at == (snap.generation.uid, snap.dvocab_len) && self.union == snap.union_default_graph
+        // IDs in a committed generation are stable as the dictionary grows.
+        self.at.0 == snap.generation.uid
+            && self.union == snap.union_default_graph
+            && (self.at.1 == snap.dvocab_len || (!self.unresolved && self.at.1 < snap.dvocab_len))
     }
 
     fn entry_matches(&self, e: &REntry, q: &[Id; 4]) -> bool {
@@ -244,6 +255,17 @@ impl Resolved {
         self.all || self.any_preds.contains(&p)
     }
 
+    /// A negative answer proves a miss without looking at individual
+    /// quads. Wildcards must still run the exact visibility-aware check.
+    pub(crate) fn may_read(&self, mut has: impl FnMut(Id) -> bool) -> bool {
+        self.all
+            || !self.any_p.is_empty()
+            || !self.any_free.is_empty()
+            || self.by_p.keys().chain(&self.any_preds).any(|&p| has(p))
+            || self.any_ps.iter().chain(&self.any_po).any(|&(p, _)| has(p))
+            || self.any_pso.iter().any(|t| has(t[1]))
+    }
+
     /// Whether a changed quad can affect the circuit.
     pub fn matches(&self, q: &[Id; 4]) -> bool {
         if self.matches_triple(&[q[0], q[1], q[2]]) {
@@ -263,9 +285,155 @@ impl Resolved {
     }
 }
 
+/// Inverted subscriptions for one runtime. Each predicate bucket holds
+/// the bits of the circuits that read it. Both kinds of collision only
+/// add candidates. The exact visibility and quad checks still decide hits.
+/// A fresh epoch bounds stale registrations without a lock on cell drop.
+pub(crate) struct Subscriptions {
+    epoch: Arc<()>,
+    count: u16,
+    readers: [u64; 256],
+    wildcard: u64,
+}
+
+impl Default for Subscriptions {
+    fn default() -> Self {
+        Self {
+            epoch: Arc::new(()),
+            count: 0,
+            readers: [0; 256],
+            wildcard: 0,
+        }
+    }
+}
+
+fn bucket(p: Id) -> usize {
+    (p.0.wrapping_mul(0x9e3779b97f4a7c15) >> 56) as usize
+}
+
+impl Subscriptions {
+    fn register(&mut self, r: &mut Resolved) {
+        if self.count == 4096 {
+            *self = Self::default();
+        }
+        let bit = 1u64 << (self.count % 64);
+        if r.may_read(|p| {
+            self.readers[bucket(p)] |= bit;
+            false
+        }) {
+            self.wildcard |= bit;
+        }
+        r.subscription = Some((self.epoch.clone(), self.count));
+        self.count += 1;
+    }
+}
+
+struct Audience {
+    epoch: Arc<()>,
+    count: u16,
+    readers: u64,
+}
+
+/// Shared by all consumers of one immutable delta. The inverted index
+/// is consulted once, even if several workers process the delta.
+#[derive(Default)]
+pub(crate) struct PredicateIndex {
+    changed: [u64; 4],
+    audience: OnceLock<Audience>,
+}
+
+impl PredicateIndex {
+    pub(crate) fn of(d: &crate::circuit::DeltaSet) -> Option<Self> {
+        if d.added.is_empty() && d.removed.is_empty() {
+            return None;
+        }
+        let mut index = Self::default();
+        for q in d.added.iter().chain(&d.removed) {
+            index.mark(q[1]);
+        }
+        Some(index)
+    }
+
+    fn mark(&mut self, p: Id) {
+        let i = bucket(p);
+        self.changed[i / 64] |= 1 << (i % 64);
+    }
+
+    pub(crate) fn routes(
+        &self,
+        r: &mut Resolved,
+        subscriptions: &parking_lot::Mutex<Subscriptions>,
+    ) -> bool {
+        let audience = self.audience.get_or_init(|| {
+            let dispatch = subscriptions.lock();
+            let mut readers = dispatch.wildcard;
+            for (i, &word) in self.changed.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    readers |= dispatch.readers[i * 64 + bits.trailing_zeros() as usize];
+                    bits &= bits - 1;
+                }
+            }
+            Audience {
+                epoch: dispatch.epoch.clone(),
+                count: dispatch.count,
+                readers,
+            }
+        });
+        if let Some((epoch, ticket)) = &r.subscription
+            && Arc::ptr_eq(epoch, &audience.epoch)
+            && *ticket < audience.count
+        {
+            return audience.readers & (1 << (ticket % 64)) != 0;
+        }
+        // New resolutions and registrations after the round took its
+        // snapshot must match against the changed predicates directly.
+        let mut dispatch = subscriptions.lock();
+        if r.subscription
+            .as_ref()
+            .is_none_or(|(epoch, _)| !Arc::ptr_eq(epoch, &dispatch.epoch))
+        {
+            dispatch.register(r);
+        }
+        drop(dispatch);
+        r.may_read(|p| {
+            let i = bucket(p);
+            self.changed[i / 64] & (1 << (i % 64)) != 0
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_tracks_new_resolutions_wildcards_and_epoch_changes() {
+        let registry = parking_lot::Mutex::new(Subscriptions::default());
+        let mut a = Resolved::default();
+        a.add_triple_pattern(None, Some(Id(1)), None);
+        let mut b = Resolved::default();
+        b.add_triple_pattern(Some(Id(5)), Some(Id(2)), None);
+        let mut wildcard = Resolved::all();
+        let changed = || {
+            let mut d = PredicateIndex::default();
+            d.mark(Id(2));
+            d
+        };
+        for _ in 0..2 {
+            let d = changed();
+            assert!(!d.routes(&mut a, &registry));
+            assert!(d.routes(&mut b, &registry));
+            assert!(d.routes(&mut wildcard, &registry));
+        }
+        let previous = changed();
+        assert!(!previous.routes(&mut a, &registry));
+        *registry.lock() = Subscriptions::default();
+        assert!(changed().routes(&mut b, &registry));
+        a.add_triple_pattern(None, Some(Id(2)), None);
+        assert!(previous.routes(&mut a, &registry));
+        assert!(changed().routes(&mut a, &registry));
+    }
 
     #[test]
     fn triple_pattern_matching_and_wildcards() {

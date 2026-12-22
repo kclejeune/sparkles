@@ -1726,7 +1726,7 @@ impl C {
         Node {
             op: Op::Distinct(Box::new(Distinct {
                 inner,
-                weights: ZSet::new(),
+                weights: super::ops::RowSlab::new(schema.len(), None),
             })),
             schema,
             certain,
@@ -2205,7 +2205,7 @@ pub fn compile(q: &Query, whole: Option<&str>) -> Result<Compiled> {
             root = Node {
                 op: Op::Distinct(Box::new(Distinct {
                     inner: t,
-                    weights: ZSet::new(),
+                    weights: super::ops::RowSlab::new(schema.len(), None),
                 })),
                 schema: schema.clone(),
                 certain: schema,

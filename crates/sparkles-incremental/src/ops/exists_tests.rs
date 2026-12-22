@@ -2394,3 +2394,48 @@ fn exists_indexed_randomized_differential_history() {
         }
     }
 }
+
+#[test]
+fn reverse_anchor_tracks_both_sides_of_a_multi_hop_edit() {
+    let store = Store::in_memory(StoreOptions::default());
+    upd(
+        &store,
+        "INSERT DATA { :a :v 1 . :b :v 2 . :c :v 3 . :a :knows :x . :x :via :y . :y :age 4 }",
+    );
+    let q = "SELECT ?p ?v WHERE { ?p :v ?v FILTER EXISTS { ?p :knows ?x . ?x :via ?y . ?y :age ?b FILTER(?b > ?v) } }";
+    let mut c = build_circuit(&store, q);
+    for (edit, expected) in [
+        ("DELETE DATA { :y :age 4 }", 1),
+        ("INSERT DATA { :other :age 7 }", 0),
+        ("INSERT DATA { :x :via :other }", 1),
+        ("DELETE DATA { :x :via :other . :other :age 7 }", 1),
+    ] {
+        upd(&store, edit);
+        advance(&store, &mut c);
+        assert_matches_oracle(&store, &c, q, edit);
+        assert_eq!(find_exists(&c.root).unwrap().last_inspected(), expected);
+    }
+}
+
+#[test]
+fn extrema_preserve_equal_supports_empty_groups_and_mixed_domains() {
+    let store = Store::in_memory(StoreOptions::default());
+    upd(
+        &store,
+        "INSERT DATA { :a :v 2, 3 . :a :knows :x, :y . :x :age 3 . :y :age 3 }",
+    );
+    let queries=[">",">=","<","<="].map(|op|format!("SELECT ?p ?v WHERE {{ ?p :v ?v FILTER EXISTS {{ ?p :knows ?x . ?x :age ?b FILTER(?b {op} ?v) }} }}"));
+    let mut circuits = queries.each_ref().map(|q| build_circuit(&store, q));
+    for edit in [
+        "DELETE DATA { :y :age 3 }",
+        "DELETE DATA { :x :age 3 }",
+        "INSERT DATA { :x :age 2.5 . :y :age \"bad\" }",
+        "INSERT DATA { :x :age 1 }",
+    ] {
+        upd(&store, edit);
+        for (c, q) in circuits.iter_mut().zip(&queries) {
+            advance(&store, c);
+            assert_matches_oracle(&store, c, q, edit);
+        }
+    }
+}

@@ -54,9 +54,8 @@ pub struct MatchOp {
     pub expr: Option<Expression>,
     pub m: Merge,
     /// left rows by join key: weight and match count
-    lstate: FxHashMap<Row, FxHashMap<Row, (i64, i64)>>,
-    lrows: usize,
-    rarr: Option<Arrangement>,
+    lstate: super::RowSlab<(i64, i64)>,
+    pub(super) rarr: Option<Arrangement>,
     /// the annotations of the left rows, when the circuit keeps them (spec F13 §5)
     lann: Option<AnnMap>,
     /// for `EXISTS`, the sum of the annotations of each left row's matches
@@ -74,14 +73,15 @@ impl MatchOp {
             .as_bgp()
             .is_none()
             .then(|| Arrangement::new(m.key.iter().map(|k| k.1).collect(), right.schema.len()));
+        let lstate =
+            super::RowSlab::new(left.schema.len(), Some(m.key.iter().map(|k| k.0).collect()));
         MatchOp {
             mode,
             left,
             right,
             expr,
             m,
-            lstate: FxHashMap::default(),
-            lrows: 0,
+            lstate,
             rarr,
             lann: None,
             sann: None,
@@ -137,7 +137,7 @@ impl MatchOp {
         p: &mut Pass,
         w: Which,
         a: &Row,
-        mut f: impl FnMut(&Row, i64, &Ann, &Pass) -> Result<()>,
+        mut f: impl FnMut(&[Id], i64, &Ann, &Pass) -> Result<()>,
     ) -> Result<()> {
         let key = self.m.key_left(a);
         let seed = self.m.seed_right(a);
@@ -160,7 +160,7 @@ impl MatchOp {
         }
         let mut expr_lease = p.scratch_lease();
         let mut chunk_lease = p.scratch_lease();
-        let mut flush = |p: &mut Pass, chunk: &mut Vec<(&Row, i64, &Ann)>| -> Result<()> {
+        let mut flush = |p: &mut Pass, chunk: &mut Vec<(&[Id], i64, &Ann)>| -> Result<()> {
             if chunk.is_empty() {
                 return Ok(());
             }
@@ -177,7 +177,7 @@ impl MatchOp {
             }
             Ok(())
         };
-        let mut visit = |p: &mut Pass, rows: &mut dyn Iterator<Item = (&Row, i64, &Ann)>| {
+        let mut visit = |p: &mut Pass, rows: &mut dyn Iterator<Item = (&[Id], i64, &Ann)>| {
             let mut chunk = Vec::new();
             for (b, wb, ab) in rows {
                 if !self.pair_compatible(a, b) {
@@ -208,7 +208,7 @@ impl MatchOp {
                     )
                 })?;
                 let (probed, probe_lease) = bgp.probe_a_charged(p, w, &seed)?;
-                let result = visit(p, &mut probed.iter().map(|(b, wb, ab)| (b, *wb, ab)));
+                let result = visit(p, &mut probed.iter().map(|(b, wb, ab)| (&b[..], *wb, ab)));
                 drop(probed);
                 drop(probe_lease);
                 result
@@ -259,8 +259,7 @@ impl MatchOp {
         let rw = self.right.schema.len();
         let (r, r_leases) = if let (Some(rarr), Some(rann)) = (&mut self.rarr, &mut self.rann) {
             let lw = self.left.schema.len();
-            let other = self.lrows as u64 * (row_bytes(lw) + 8)
-                + self.lstate.len() as u64 * row_bytes(self.m.key.len())
+            let other = self.lstate.bytes()
                 + [&self.lann, &self.sann]
                     .into_iter()
                     .flatten()
@@ -275,7 +274,12 @@ impl MatchOp {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + rarr.bytes() + prov::map_bytes(rann, rw) + per_row + a.bytes();
+                let est = other
+                    + rarr.bytes()
+                    + rarr.growth()
+                    + prov::map_bytes(rann, rw)
+                    + per_row
+                    + a.bytes();
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -300,7 +304,7 @@ impl MatchOp {
             rindex.entry(self.m.key_right(b)).or_default().push(i);
         }
         self.lstate.clear();
-        self.lrows = 0;
+
         let mut lann = std::mem::take(&mut self.lann).unwrap_or_default();
         let mut sann = std::mem::take(&mut self.sann);
         lann.clear();
@@ -324,6 +328,7 @@ impl MatchOp {
             let ann_est = self.bytes()
                 + prov::map_bytes(&lann, lw)
                 + sann.as_ref().map_or(0, |s| prov::map_bytes(s, lw))
+                + self.lstate.growth()
                 + per_left
                 + row_bytes(lw)
                 + aa.bytes();
@@ -499,8 +504,8 @@ impl MatchOp {
                 if scratch_bytes > scratch_lease.bytes() {
                     scratch_lease.try_set(scratch_bytes)?;
                 }
-                hits.push((a.clone(), i));
-                touched.entry(a.clone()).or_insert(v);
+                hits.push((a.into(), i));
+                touched.entry(a.into()).or_insert(v);
                 Ok(())
             })?;
         }
@@ -591,8 +596,7 @@ impl MatchOp {
         drop(dl);
         drop(dl_eff_lease);
         let (dr, dr_leases) = if let (Some(rarr), Some(rann)) = (&mut self.rarr, &mut self.rann) {
-            let other = self.lrows as u64 * (row_bytes(lw) + 8)
-                + self.lstate.len() as u64 * row_bytes(self.m.key.len())
+            let other = self.lstate.bytes()
                 + prov::map_bytes(&lann, lw)
                 + sann.as_ref().map_or(0, |s| prov::map_bytes(s, lw));
             let per_row = row_bytes(rw) * 2 + row_bytes(self.m.key.len());
@@ -601,7 +605,12 @@ impl MatchOp {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + rarr.bytes() + prov::map_bytes(rann, rw) + per_row + a.bytes();
+                let est = other
+                    + rarr.bytes()
+                    + rarr.growth()
+                    + prov::map_bytes(rann, rw)
+                    + per_row
+                    + a.bytes();
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -757,7 +766,7 @@ impl MatchOp {
         for (idx, (a, _, v)) in new.iter().enumerate() {
             let ann_b =
                 prov::map_bytes(&lann, lw) + sann.as_ref().map_or(0, |s| prov::map_bytes(s, lw));
-            let est = self.bytes() + ann_b + per_left;
+            let est = self.bytes() + ann_b + self.lstate.growth() + per_left;
             if est > tracked {
                 p.sync_op_state(&mut tracked, est)?;
             }
@@ -834,32 +843,11 @@ impl MatchOp {
         Ok(out)
     }
 
-    fn get(&self, a: &Row) -> (i64, i64) {
-        self.lstate
-            .get(&self.m.key_left(a))
-            .and_then(|b| b.get(a))
-            .copied()
-            .unwrap_or((0, 0))
+    fn get(&self, a: &[Id]) -> (i64, i64) {
+        self.lstate.get(a).unwrap_or_default()
     }
-
-    fn set(&mut self, a: &Row, v: (i64, i64)) {
-        let k = self.m.key_left(a);
-        let bucket = self.lstate.entry(k.clone()).or_default();
-        let had = bucket.contains_key(a);
-        if v.0 == 0 {
-            if had {
-                bucket.remove(a);
-                self.lrows -= 1;
-            }
-            if bucket.is_empty() {
-                self.lstate.remove(&k);
-            }
-        } else {
-            if !had {
-                self.lrows += 1;
-            }
-            bucket.insert(a.clone(), v);
-        }
+    fn set(&mut self, a: &[Id], v: (i64, i64)) {
+        self.lstate.set(a, (v.0 != 0).then_some(v));
     }
 
     /// Visit right rows at snapshot `w` that satisfy the condition with left row `a`,
@@ -869,7 +857,7 @@ impl MatchOp {
         p: &mut Pass,
         w: Which,
         a: &Row,
-        mut f: impl FnMut(&Row, i64, &Pass) -> Result<()>,
+        mut f: impl FnMut(&[Id], i64, &Pass) -> Result<()>,
     ) -> Result<()> {
         let key = self.m.key_left(a);
         let seed = self.m.seed_right(a);
@@ -892,7 +880,7 @@ impl MatchOp {
         let mut expr_lease = p.scratch_lease();
         match self.rarr.as_ref() {
             Some(arr) => {
-                let mut chunk: Vec<(&Row, i64)> = Vec::new();
+                let mut chunk: Vec<(&[Id], i64)> = Vec::new();
                 for (b, wb) in arr.get(&key) {
                     if !self.pair_compatible(a, b) {
                         continue;
@@ -926,7 +914,7 @@ impl MatchOp {
             None => match self.right.as_bgp() {
                 Some(bgp) => {
                     let (probed, probe_lease) = bgp.probe_charged(p, w, &seed)?;
-                    let mut chunk: Vec<(&Row, i64)> = Vec::new();
+                    let mut chunk: Vec<(&[Id], i64)> = Vec::new();
                     for (b, wb) in &probed {
                         if !self.pair_compatible(a, b) {
                             continue;
@@ -972,14 +960,12 @@ impl MatchOp {
         &self,
         p: &mut Pass,
         b: &Row,
-        mut f: impl FnMut(&Row, (i64, i64), &Pass) -> Result<()>,
+        mut f: impl FnMut(&[Id], (i64, i64), &Pass) -> Result<()>,
     ) -> Result<()> {
         let key = self.m.key_right(b);
-        let Some(bk) = self.lstate.get(&key) else {
-            return Ok(());
-        };
+        let bk = self.lstate.bucket(&key);
         if self.expr.is_none() {
-            for (a, &v) in bk {
+            for (a, v) in bk {
                 if self.pair_compatible(a, b) {
                     f(a, v, p)?;
                 }
@@ -987,8 +973,8 @@ impl MatchOp {
             return Ok(());
         }
         let mut expr_lease = p.scratch_lease();
-        let mut chunk: Vec<(&Row, (i64, i64))> = Vec::new();
-        for (a, &v) in bk {
+        let mut chunk: Vec<(&[Id], (i64, i64))> = Vec::new();
+        for (a, v) in bk {
             if !self.pair_compatible(a, b) {
                 continue;
             }
@@ -1037,15 +1023,11 @@ impl MatchOp {
         let mut tracked = self.bytes();
         let mut rindex_lease = p.scratch_lease();
         let rw = self.right.schema.len();
-        rindex_lease.try_reserve(
-            (r.len() as u64).saturating_mul(row_bytes(rw) + row_bytes(self.m.key.len())),
-        )?;
-        let mut rindex = Arrangement::new(self.m.key.iter().map(|k| k.1).collect(), rw);
-        rindex.apply(&r);
-        if let Some(rarr) = &mut self.rarr {
+        // Reuse the retained arrangement for the initial join. Only a
+        // stateless BGP side needs a temporary index during construction.
+        let rindex = if let Some(rarr) = &mut self.rarr {
             let lw = self.left.schema.len();
-            let other = self.lrows as u64 * (row_bytes(lw) + 8)
-                + self.lstate.len() as u64 * row_bytes(self.m.key.len())
+            let other = self.lstate.bytes()
                 + [&self.lann, &self.sann]
                     .into_iter()
                     .flatten()
@@ -1059,16 +1041,33 @@ impl MatchOp {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + rarr.bytes() + per_row;
+                let est = other + rarr.bytes() + rarr.growth() + per_row;
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
                 rarr.add(row, *w);
             }
             p.sync_op_state(&mut tracked, other + rarr.bytes())?;
-        }
+            rarr.clone()
+        } else {
+            rindex_lease.try_reserve(
+                (r.len() as u64).saturating_mul(row_bytes(rw) + row_bytes(self.m.key.len())),
+            )?;
+            let mut rindex = Arrangement::new(self.m.key.iter().map(|k| k.1).collect(), rw);
+            for (row, w) in &r {
+                p.tick()?;
+                let peak = rindex.bytes() + rindex.growth();
+                if peak > rindex_lease.bytes() {
+                    rindex_lease.try_set(peak)?;
+                }
+                rindex.add(row, *w);
+            }
+            rindex
+        };
+        drop(r);
+        drop(r_leases);
         self.lstate.clear();
-        self.lrows = 0;
+
         p.sync_op_state(&mut tracked, self.bytes())?;
         let out_width = if self.mode == MatchMode::LeftJoin {
             self.m.out.len()
@@ -1095,7 +1094,7 @@ impl MatchOp {
                     }
                 }
             } else {
-                let mut chunk: Vec<(&Row, i64)> = Vec::new();
+                let mut chunk: Vec<(&[Id], i64)> = Vec::new();
                 for (b, wb) in rindex.get(&self.m.key_left(a)) {
                     if !self.pair_compatible(a, b) {
                         continue;
@@ -1131,7 +1130,7 @@ impl MatchOp {
                     }
                 }
             }
-            let est = self.bytes() + per_left;
+            let est = self.bytes() + self.lstate.growth() + per_left;
             if est > tracked {
                 p.sync_op_state(&mut tracked, est)?;
             }
@@ -1148,8 +1147,6 @@ impl MatchOp {
         p.sync_op_state(&mut tracked, self.bytes())?;
         drop(rindex);
         drop(rindex_lease);
-        drop(r);
-        drop(r_leases);
         drop(l);
         drop(l_leases);
         p.push_output_lease(out_lease);
@@ -1204,14 +1201,13 @@ impl MatchOp {
                 if scratch_bytes > scratch_lease.bytes() {
                     scratch_lease.try_set(scratch_bytes)?;
                 }
-                *dm.entry(a.clone()).or_insert(0) += *wb;
-                touched.entry(a.clone()).or_insert(v);
+                *dm.entry(a.into()).or_insert(0) += *wb;
+                touched.entry(a.into()).or_insert(v);
                 Ok(())
             })?;
         }
         if let Some(rarr) = &mut self.rarr {
-            let other = self.lrows as u64 * (row_bytes(lw) + 8)
-                + self.lstate.len() as u64 * row_bytes(self.m.key.len())
+            let other = self.lstate.bytes()
                 + [&self.lann, &self.sann]
                     .into_iter()
                     .flatten()
@@ -1223,7 +1219,7 @@ impl MatchOp {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + rarr.bytes() + per_row;
+                let est = other + rarr.bytes() + rarr.growth() + per_row;
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -1290,7 +1286,7 @@ impl MatchOp {
         }
         let per_left = row_bytes(lw) + 8 + row_bytes(self.m.key.len());
         for (idx, (a, _, v)) in new.iter().enumerate() {
-            let est = self.bytes() + per_left;
+            let est = self.bytes() + self.lstate.growth() + per_left;
             if est > tracked {
                 p.sync_op_state(&mut tracked, est)?;
             }
@@ -1337,8 +1333,7 @@ impl MatchOp {
 
     pub fn bytes(&self) -> u64 {
         let lw = self.left.schema.len();
-        self.lrows as u64 * (row_bytes(lw) + 8)
-            + self.lstate.len() as u64 * row_bytes(self.m.key.len())
+        self.lstate.bytes()
             + self.rarr.as_ref().map_or(0, |a| a.bytes())
             + [&self.lann, &self.sann]
                 .into_iter()
@@ -1352,8 +1347,8 @@ impl MatchOp {
     }
 
     pub fn clear(&mut self) {
-        self.lstate = FxHashMap::default();
-        self.lrows = 0;
+        self.lstate.clear();
+
         if let Some(a) = &mut self.rarr {
             a.clear();
         }
@@ -1366,13 +1361,11 @@ impl MatchOp {
     }
 
     pub fn save(&self, w: &mut Writer) -> Result<()> {
-        w.u64(self.lrows as u64);
-        for bucket in self.lstate.values() {
-            for (a, (n, m)) in bucket {
-                w.row(a)?;
-                w.i64(*n);
-                w.i64(*m);
-            }
+        w.u64(self.lstate.len() as u64);
+        for (a, (n, m)) in self.lstate.iter() {
+            w.row(a)?;
+            w.i64(n);
+            w.i64(m);
         }
         if let Some(a) = &self.rarr {
             a.save(w)?;
@@ -1384,11 +1377,11 @@ impl MatchOp {
     }
 
     pub fn load(&mut self, r: &mut Reader) -> Result<()> {
-        self.lstate = FxHashMap::default();
-        self.lrows = 0;
+        self.lstate.clear();
+
         let n = r.u64()?;
         let lw = self.left.schema.len();
-        let per = row_bytes(lw) + 8 + row_bytes(self.m.key.len());
+        let mut charged = 0;
         for _ in 0..n {
             let a = r.row()?;
             if a.len() != lw {
@@ -1398,7 +1391,11 @@ impl MatchOp {
             }
             let w = r.i64()?;
             let m = r.i64()?;
-            r.charge_state(per)?;
+            let next = self.lstate.bytes() + self.lstate.growth();
+            if next > charged {
+                r.charge_state(next - charged)?;
+                charged = next;
+            }
             self.set(&a, (w, m));
         }
         if let Some(a) = &mut self.rarr {

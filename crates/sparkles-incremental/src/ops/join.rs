@@ -14,6 +14,7 @@ use super::{Arrangement, Merge, Node, for_each_side_match_a};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use sparkles_core::error::Result;
+use sparkles_core::id::Id;
 
 #[derive(Clone, Debug)]
 pub struct Join {
@@ -86,7 +87,12 @@ impl Join {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + larr.bytes() + prov::map_bytes(lann, lw) + per_row + a.bytes();
+                let est = other
+                    + larr.bytes()
+                    + larr.growth()
+                    + prov::map_bytes(lann, lw)
+                    + per_row
+                    + a.bytes();
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -116,7 +122,12 @@ impl Join {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + rarr.bytes() + prov::map_bytes(rann, rw) + per_row + a.bytes();
+                let est = other
+                    + rarr.bytes()
+                    + rarr.growth()
+                    + prov::map_bytes(rann, rw)
+                    + per_row
+                    + a.bytes();
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -199,7 +210,12 @@ impl Join {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + larr.bytes() + prov::map_bytes(lann, lw) + per_row + a.bytes();
+                let est = other
+                    + larr.bytes()
+                    + larr.growth()
+                    + prov::map_bytes(lann, lw)
+                    + per_row
+                    + a.bytes();
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -260,7 +276,12 @@ impl Join {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + rarr.bytes() + prov::map_bytes(rann, rw) + per_row + a.bytes();
+                let est = other
+                    + rarr.bytes()
+                    + rarr.growth()
+                    + prov::map_bytes(rann, rw)
+                    + per_row
+                    + a.bytes();
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -341,7 +362,7 @@ impl Join {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + larr.bytes() + per_row;
+                let est = other + larr.bytes() + larr.growth() + per_row;
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -358,7 +379,7 @@ impl Join {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + rarr.bytes() + per_row;
+                let est = other + rarr.bytes() + rarr.growth() + per_row;
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -424,8 +445,12 @@ impl Join {
          -> Result<()> {
             for (row, weight) in rows {
                 p.tick()?;
-                let mut emit = |other: &Row, w: i64, pass: &Pass| -> Result<()> {
-                    let (a, b) = if left { (row, other) } else { (other, row) };
+                let mut emit = |other: &[Id], w: i64, pass: &Pass| -> Result<()> {
+                    let (a, b) = if left {
+                        (&row[..], other)
+                    } else {
+                        (other, &row[..])
+                    };
                     if merge.compatible(a, b) {
                         pass.preadmit_changes_push(out, width, lease)?;
                         out.push((merge.merge(a, b), weight * w));
@@ -584,7 +609,7 @@ impl Join {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + larr.bytes() + per_row;
+                let est = other + larr.bytes() + larr.growth() + per_row;
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }
@@ -603,7 +628,7 @@ impl Join {
                 if idx % 1024 == 1023 {
                     p.tick()?;
                 }
-                let est = other + rarr.bytes() + per_row;
+                let est = other + rarr.bytes() + rarr.growth() + per_row;
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
                 }

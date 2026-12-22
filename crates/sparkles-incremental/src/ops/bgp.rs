@@ -3,8 +3,7 @@
 //! The change of `P1 ⋈ … ⋈ Pn` is the sum over `i` of `P1..P(i−1)` at the new snapshot,
 //! joined with the change of `Pi`, joined with `P(i+1)..Pn` at the old snapshot. Each
 //! term starts from the changed quads that match `Pi` and probes the other patterns
-//! through the store's permutations, choosing at each step the pattern with the most
-//! positions bound. A pattern's matches are never copied.
+//! through the store's permutations, choosing the smallest estimated range first.
 //!
 //! Blank nodes of the patterns and the inner variables of rewritten paths are hidden
 //! slots: they join like variables and are projected away, so a solution's weight
@@ -12,7 +11,7 @@
 
 use super::super::budget::ScratchLease;
 use super::super::pass::{GraphSel, Pass, Which};
-use super::super::prov::AChanges;
+use super::super::prov::{AChanges, Ann, Provenance};
 use super::super::zset::{Changes, Row};
 use oxrdf::Term;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -193,56 +192,8 @@ impl Bgp {
             .collect()
     }
 
-    /// Visit the quads of snapshot `w` that match `rp` under binding `b`; in the union
-    /// default graph, each triple once with the default graph's id.
-    fn scan(
-        p: &Pass,
-        w: Which,
-        rp: &RPat,
-        b: &[Id],
-        f: &mut dyn FnMut([Id; 4]) -> Result<()>,
-    ) -> Result<()> {
-        if rp.never() {
-            return Ok(());
-        }
-        let val = |r: R| match r {
-            R::Id(c) => Some(c),
-            R::Var(s) if !b[s].is_undef() => Some(b[s]),
-            _ => None,
-        };
-        let (s, pr, o) = (val(rp.s), val(rp.p), val(rp.o));
-        match rp.g {
-            RG::Never => Ok(()),
-            RG::Union => {
-                let mut seen = rustc_hash::FxHashSet::default();
-                p.scan(w, s, pr, o, GraphSel::Named, &mut |q| {
-                    if seen.insert([q[0], q[1], q[2]]) {
-                        f([q[0], q[1], q[2], Id::DEFAULT_GRAPH])?;
-                    }
-                    Ok(true)
-                })
-            }
-            g => {
-                let sel = match g {
-                    RG::Default => GraphSel::Default,
-                    RG::Id(x) => GraphSel::Exact(x),
-                    RG::Var(v) if !b[v].is_undef() => GraphSel::Exact(b[v]),
-                    _ => GraphSel::Named,
-                };
-                p.scan(w, s, pr, o, sel, &mut |q| {
-                    f(q)?;
-                    Ok(true)
-                })
-            }
-        }
-    }
-
-    /// The index's estimate of the quads that [`scan`](Self::scan) visits for pattern
-    /// `rp` under binding `b`.
-    fn estimate(p: &Pass, w: Which, rp: &RPat, b: &[Id]) -> u64 {
-        if rp.never() {
-            return 0;
-        }
+    /// Freeze the scan bounds before backtracking changes the binding.
+    fn bounds(rp: &RPat, b: &[Id]) -> (Option<Id>, Option<Id>, Option<Id>, GraphSel) {
         let val = |r: R| match r {
             R::Id(c) => Some(c),
             R::Var(s) if !b[s].is_undef() => Some(b[s]),
@@ -254,64 +205,44 @@ impl Bgp {
             RG::Var(v) if !b[v].is_undef() => GraphSel::Exact(b[v]),
             _ => GraphSel::Named,
         };
-        p.estimate(w, val(rp.s), val(rp.p), val(rp.o), sel)
+        (val(rp.s), val(rp.p), val(rp.o), sel)
     }
 
-    /// Extend binding `b` by the patterns in `rest`, each read at `which(j)`.
+    fn estimate(p: &Pass, w: Which, rp: &RPat, b: &[Id]) -> u64 {
+        if rp.never() {
+            return 0;
+        }
+        let (s, pr, o, g) = Self::bounds(rp, b);
+        p.estimate(w, s, pr, o, g)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn extend(
         &self,
-        p: &mut Pass,
+        p: &Pass,
         rps: &[RPat],
         which: &dyn Fn(usize) -> Which,
         rest: &mut Vec<usize>,
-        b: &[Id],
+        b: &mut [Id],
         w: i64,
         out: &mut Changes,
         out_lease: &mut ScratchLease,
     ) -> Result<()> {
-        p.tick()?;
-        if rest.is_empty() {
-            p.preadmit_changes_push(out, self.out.len(), out_lease)?;
-            let row: Row = self.out.iter().map(|&s| b[s]).collect();
-            out.push((row, w));
-            return Ok(());
-        }
-        let (k, _) = rest
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, j)| rps[**j].bound(b))
-            .expect("rest is not empty");
-        let j = rest.swap_remove(k);
-        let mut found_lease = p.scratch_lease();
-        let mut found: Vec<Vec<Id>> = Vec::new();
-        let row_sz = (b.len() as u64) * 8 + std::mem::size_of::<Vec<Id>>() as u64;
-        Self::scan(p, which(j), &rps[j], b, &mut |q| {
-            let mut nb = b.to_vec();
-            if rps[j].bind(&q, &mut nb) {
-                let next_cap = sparkles_budget::sizes::vec_grown(
-                    found.capacity(),
-                    found.len(),
-                    1,
-                    std::mem::size_of::<Vec<Id>>(),
-                );
-                let need = (next_cap as u64) * std::mem::size_of::<Vec<Id>>() as u64
-                    + (found.len() as u64 + 1).saturating_mul(row_sz);
-                if need > found_lease.bytes() {
-                    found_lease.try_set(need)?;
-                }
-                found.push(nb);
-            }
-            Ok(())
-        })?;
-        for nb in found {
-            self.extend(p, rps, which, rest, &nb, w, out, out_lease)?;
-        }
-        drop(found_lease);
-        rest.push(j);
-        let last = rest.len() - 1;
-        rest.swap(k, last);
-        Ok(())
+        Self::walk(
+            p,
+            rps,
+            which,
+            rest,
+            b,
+            &mut Vec::new(),
+            false,
+            &mut |b, _| {
+                p.preadmit_changes_push(out, self.out.len(), out_lease)?;
+                let row: Row = self.out.iter().map(|&s| b[s]).collect();
+                out.push((row, w));
+                Ok(())
+            },
+        )
     }
 
     /// The quad that represents triple `t` of the union default graph at snapshot `w`:
@@ -337,32 +268,129 @@ impl Bgp {
         Ok(best.map(|(_, q)| q))
     }
 
-    /// Visit the matches of `rp` under `b` at snapshot `w`, each with the stored quad
-    /// behind it: the quad itself, or for the union default graph its triple's
-    /// representative.
-    fn scan_sources(
+    /// Stream one source per visible triple. All named scans order graph
+    /// last, including across the base/delta merge and block boundaries.
+    fn sources(
         p: &Pass,
         w: Which,
-        rp: &RPat,
-        b: &[Id],
-        f: &mut dyn FnMut([Id; 4], [Id; 4]),
+        rp: RPat,
+        bounds: (Option<Id>, Option<Id>, Option<Id>, GraphSel),
+        annotated: bool,
+        f: &mut dyn FnMut([Id; 4]) -> Result<()>,
     ) -> Result<()> {
-        if !matches!(rp.g, RG::Union) {
-            return Self::scan(p, w, rp, b, &mut |q| {
-                f(q, q);
-                Ok(())
-            });
-        }
-        let mut found: Vec<[Id; 4]> = Vec::new();
-        Self::scan(p, w, rp, b, &mut |q| {
-            found.push(q);
-            Ok(())
+        let (s, pr, o, g) = bounds;
+        let mut best: Option<[Id; 4]> = None;
+        p.scan(w, s, pr, o, g, &mut |q| {
+            if !matches!(rp.g, RG::Union) {
+                f(q)?;
+                return Ok(true);
+            }
+            if let Some(old) = best {
+                if old[..3] == q[..3] {
+                    if annotated
+                        && !matches!(p.prov, Provenance::Count)
+                        && p.fact_key_of(&q) < p.fact_key_of(&old)
+                    {
+                        best = Some(q);
+                    }
+                    return Ok(true);
+                }
+                f(old)?;
+            }
+            best = Some(q);
+            Ok(true)
         })?;
-        for q in found {
-            if let Some(src) = Self::representative(p, w, [q[0], q[1], q[2]])? {
-                f(q, src);
+        if let Some(q) = best {
+            f(q)?;
+        }
+        Ok(())
+    }
+
+    /// A pattern writes at most four previously empty slots. Restore all
+    /// of them even when a repeated variable fails halfway through a bind.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn walk(
+        p: &Pass,
+        rps: &[RPat],
+        which: &dyn Fn(usize) -> Which,
+        rest: &mut Vec<usize>,
+        b: &mut [Id],
+        trail: &mut Vec<[Id; 4]>,
+        annotated: bool,
+        emit: &mut dyn FnMut(&[Id], &[[Id; 4]]) -> Result<()>,
+    ) -> Result<()> {
+        p.tick()?;
+        if rest.is_empty() {
+            return emit(b, trail);
+        }
+        let k = if rest.len() == 1 {
+            0
+        } else {
+            (0..rest.len())
+                .min_by_key(|&k| {
+                    let j = rest[k];
+                    (
+                        Self::estimate(p, which(j), &rps[j], b),
+                        std::cmp::Reverse(rps[j].bound(b)),
+                    )
+                })
+                .unwrap()
+        };
+        let j = rest.swap_remove(k);
+        let rp = rps[j];
+        if !rp.never() {
+            let bounds = Self::bounds(&rp, b);
+            let graph = match rp.g {
+                RG::Var(i) => R::Var(i),
+                _ => R::Never,
+            };
+            let clear = [rp.s, rp.p, rp.o, graph].map(|slot| match slot {
+                R::Var(i) if b[i].is_undef() => Some(i),
+                _ => None,
+            });
+            let stream = rest.len() < 8;
+            let mut visit = |src: [Id; 4]| {
+                let mut q = src;
+                if matches!(rp.g, RG::Union) {
+                    q[3] = Id::DEFAULT_GRAPH;
+                }
+                if rp.bind(&q, b) {
+                    if annotated {
+                        trail.push(src);
+                    }
+                    Self::walk(p, rps, which, rest, b, trail, annotated, emit)?;
+                    if annotated {
+                        trail.pop();
+                    }
+                }
+                for i in clear.into_iter().flatten() {
+                    b[i] = Id::UNDEF;
+                }
+                Ok(())
+            };
+            if stream {
+                Self::sources(p, which(j), rp, bounds, annotated, &mut visit)?;
+            } else {
+                // Limit simultaneously pinned scans for very deep joins.
+                let mut rows = Vec::new();
+                let mut lease = p.scratch_lease();
+                Self::sources(p, which(j), rp, bounds, annotated, &mut |src| {
+                    if rows.len() == rows.capacity() {
+                        let cap =
+                            sparkles_budget::sizes::vec_grown(rows.capacity(), rows.len(), 1, 32);
+                        lease.try_set((cap as u64) * 32)?;
+                    }
+                    rows.push(src);
+                    Ok(())
+                })?;
+                for src in rows {
+                    visit(src)?;
+                }
             }
         }
+        rest.push(j);
+        let last = rest.len() - 1;
+        rest.swap(k, last);
         Ok(())
     }
 
@@ -373,11 +401,11 @@ impl Bgp {
     #[allow(clippy::too_many_arguments)]
     fn extend_a(
         &self,
-        p: &mut Pass,
+        p: &Pass,
         rps: &[RPat],
         which: &dyn Fn(usize) -> Which,
         rest: &mut Vec<usize>,
-        b: &[Id],
+        b: &mut [Id],
         w: i64,
         sign: i64,
         trail: &mut Vec<[Id; 4]>,
@@ -385,97 +413,66 @@ impl Bgp {
         out_ann_bytes: &mut u64,
         out_lease: &mut ScratchLease,
     ) -> Result<()> {
-        p.tick()?;
-        if rest.is_empty() {
-            let a = p.fact_ann(trail).scaled(sign);
-            p.preadmit_achanges_push(out, self.out.len(), out_ann_bytes, a.bytes(), out_lease)?;
-            let row: Row = self.out.iter().map(|&s| b[s]).collect();
-            out.push((row, w, a));
-            return Ok(());
-        }
-        // the build matches every pattern here rather than through the query engine, so
-        // it reads the pattern with the fewest estimated quads next
-        let (k, _) = rest
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, j)| {
-                let rp = &rps[**j];
-                (
-                    Self::estimate(p, which(**j), rp, b),
-                    std::cmp::Reverse(rp.bound(b)),
-                )
-            })
-            .expect("rest is not empty");
-        let j = rest.swap_remove(k);
-        let mut found_lease = p.scratch_lease();
-        let mut found: Vec<(Vec<Id>, [Id; 4])> = Vec::new();
-        let mut scan_err: Option<sparkles_core::error::Error> = None;
-        let row_sz = (b.len() as u64) * 8 + std::mem::size_of::<(Vec<Id>, [Id; 4])>() as u64;
-        Self::scan_sources(p, which(j), &rps[j], b, &mut |q, src| {
-            if scan_err.is_some() {
-                return;
-            }
-            let mut nb = b.to_vec();
-            if rps[j].bind(&q, &mut nb) {
-                let next_cap = sparkles_budget::sizes::vec_grown(
-                    found.capacity(),
-                    found.len(),
-                    1,
-                    std::mem::size_of::<(Vec<Id>, [Id; 4])>(),
-                );
-                let need = (next_cap as u64) * std::mem::size_of::<(Vec<Id>, [Id; 4])>() as u64
-                    + (found.len() as u64 + 1).saturating_mul(row_sz);
-                if need > found_lease.bytes()
-                    && let Err(e) = found_lease.try_set(need)
-                {
-                    scan_err = Some(e);
-                    return;
-                }
-                found.push((nb, src));
-            }
-        })?;
-        if let Some(e) = scan_err {
-            return Err(e);
-        }
-        for (nb, src) in found {
-            trail.push(src);
-            self.extend_a(
-                p,
-                rps,
-                which,
-                rest,
-                &nb,
-                w,
-                sign,
-                trail,
-                out,
-                out_ann_bytes,
-                out_lease,
-            )?;
-            trail.pop();
-        }
-        drop(found_lease);
-        rest.push(j);
-        let last = rest.len() - 1;
-        rest.swap(k, last);
-        Ok(())
+        Self::walk(
+            p,
+            rps,
+            which,
+            rest,
+            b,
+            trail,
+            !matches!(p.prov, Provenance::Count),
+            &mut |b, trail| {
+                let a = p.fact_ann(trail).scaled(sign);
+                p.preadmit_achanges_push(out, self.out.len(), out_ann_bytes, a.bytes(), out_lease)?;
+                let row: Row = self.out.iter().map(|&s| b[s]).collect();
+                out.push((row, w, a));
+                Ok(())
+            },
+        )
     }
 
     /// [`init`](Self::init) with annotations. The query engine does not report the
     /// quads behind a row, so the patterns are matched here, at the new snapshot.
+    pub(super) fn init_annotated(&mut self, p: &mut Pass, schema: &[u32]) -> Result<AChanges> {
+        // A BGP has exactly one count per derivation, including duplicate
+        // projections. Keep this below DISTINCT and null extension.
+        if matches!(p.prov, Provenance::Count) && p.inference.is_none() {
+            let mark = p.output_lease_mark();
+            let rows = self.init(p, schema)?;
+            let _inputs = p.take_output_leases_since(mark);
+            return Self::count_rows(p, rows);
+        }
+        self.init_a(p)
+    }
+
+    fn count_rows(p: &mut Pass, rows: Changes) -> Result<AChanges> {
+        let mut lease = p.scratch_lease();
+        let mut out = AChanges::new();
+        let mut bytes = 0;
+        for (row, w) in rows {
+            p.tick()?;
+            let ann = Ann::Count(w);
+            p.preadmit_achanges_push(&out, row.len(), &mut bytes, ann.bytes(), &mut lease)?;
+            out.push((row, w, ann));
+        }
+        p.push_output_lease(lease);
+        Ok(out)
+    }
+
+    /// Match the annotated pattern directly when no projected schema is available.
     pub fn init_a(&mut self, p: &mut Pass) -> Result<AChanges> {
         let rps = self.resolve(p);
         let mut out = AChanges::new();
         let mut out_lease = p.scratch_lease();
         let mut out_ann_bytes = 0u64;
         let mut rest: Vec<usize> = (0..rps.len()).collect();
-        let b = vec![Id::UNDEF; self.slots];
+        let mut b = vec![Id::UNDEF; self.slots];
         self.extend_a(
             p,
             &rps,
             &|_| Which::New,
             &mut rest,
-            &b,
+            &mut b,
             1,
             1,
             &mut Vec::new(),
@@ -490,20 +487,40 @@ impl Bgp {
     /// The changes of the union default graph's representatives: for each triple whose
     /// named-graph quads changed, the triple with the representative it loses or gains,
     /// the weight of its change of presence and the sign of the annotation's change.
-    fn union_seeds(p: &Pass) -> Result<Vec<Seed>> {
+    fn union_seeds(p: &Pass, lease: &mut ScratchLease) -> Result<Vec<Seed>> {
+        use sparkles_budget::sizes::{table_bytes_for, vec_grown};
+        let mut seen_lease = p.scratch_lease();
         let mut seen: rustc_hash::FxHashSet<[Id; 3]> = Default::default();
         let mut out = Vec::new();
         for q in p.added.iter().chain(p.removed.iter()) {
+            p.tick()?;
             if q[3] == Id::DEFAULT_GRAPH {
                 continue;
             }
             let t = [q[0], q[1], q[2]];
+            if seen.len() == seen.capacity() && !seen.contains(&t) {
+                let cap = table_grown(seen.capacity(), seen.len(), 1);
+                seen_lease.try_set(
+                    (table_bytes_for::<[Id; 3]>(seen.capacity()) + table_bytes_for::<[Id; 3]>(cap))
+                        as u64,
+                )?;
+            }
             if !seen.insert(t) {
                 continue;
             }
             let at = [t[0], t[1], t[2], Id::DEFAULT_GRAPH];
             let old = Self::representative(p, Which::Old, t)?;
             let new = Self::representative(p, Which::New, t)?;
+            if old == new {
+                continue;
+            }
+            let add = if old.is_some() && new.is_some() { 2 } else { 1 };
+            if out.capacity() - out.len() < add {
+                let width = std::mem::size_of::<Seed>();
+                let cap = vec_grown(out.capacity(), out.len(), add, width);
+                lease.try_set(((out.capacity() + cap) * width) as u64)?;
+                out.reserve_exact(cap - out.len());
+            }
             match (old, new) {
                 (None, Some(r)) => out.push((at, r, 1, 1)),
                 (Some(r), None) => out.push((at, r, -1, -1)),
@@ -521,6 +538,15 @@ impl Bgp {
     /// changed quad and the quads it joined. A pattern over the union default graph is
     /// seeded by the changes of its triples' representatives.
     pub fn delta_a(&mut self, p: &mut Pass) -> Result<AChanges> {
+        if matches!(p.prov, Provenance::Count) && p.new.union_default_graph && p.inference.is_none()
+        {
+            // The count changes only with triple presence, never with the
+            // identity of a union representative.
+            let mark = p.output_lease_mark();
+            let rows = self.delta(p)?;
+            let _inputs = p.take_output_leases_since(mark);
+            return Self::count_rows(p, rows);
+        }
         let mut out = AChanges::new();
         if p.added.is_empty() && p.removed.is_empty() {
             return Ok(out);
@@ -529,29 +555,38 @@ impl Bgp {
         let mut out_ann_bytes = 0u64;
         let rps = self.resolve(p);
         let n = rps.len();
+        let mut seed_lease = p.scratch_lease();
         let union_seeds = if rps.iter().any(|r| matches!(r.g, RG::Union)) {
-            Self::union_seeds(p)?
+            Self::union_seeds(p, &mut seed_lease)?
         } else {
             Vec::new()
         };
         let mut trail = Vec::with_capacity(n);
+        let mut rest = Vec::with_capacity(n);
+        let mut b = vec![Id::UNDEF; self.slots];
         for i in 0..n {
             if rps[i].never() {
                 continue;
             }
-            let seeds: Vec<Seed> = if matches!(rps[i].g, RG::Union) {
-                union_seeds.clone()
-            } else {
-                p.added
-                    .iter()
-                    .map(|q| (*q, *q, 1, 1))
-                    .chain(p.removed.iter().map(|q| (*q, *q, -1, -1)))
-                    .collect()
-            };
-            let mut rest: Vec<usize> = (0..n).filter(|&j| j != i).collect();
+            rest.clear();
+            rest.extend((0..n).filter(|&j| j != i));
             let which = |j: usize| if j < i { Which::New } else { Which::Old };
-            for (q, src, w, s) in seeds {
-                let mut b = vec![Id::UNDEF; self.slots];
+            let union = matches!(rps[i].g, RG::Union);
+            let ordinary = p
+                .added
+                .iter()
+                .map(|q| (*q, *q, 1, 1))
+                .chain(p.removed.iter().map(|q| (*q, *q, -1, -1)));
+            let merged = union_seeds.iter().copied();
+            for (q, src, w, s) in ordinary
+                .take(if union { 0 } else { usize::MAX })
+                .chain(merged.take(if union { usize::MAX } else { 0 }))
+            {
+                p.tick()?;
+                if !rps[i].matches_consts(&q) {
+                    continue;
+                }
+                b.fill(Id::UNDEF);
                 if rps[i].bind(&q, &mut b) {
                     trail.clear();
                     trail.push(src);
@@ -560,7 +595,7 @@ impl Bgp {
                         &rps,
                         &which,
                         &mut rest,
-                        &b,
+                        &mut b,
                         w,
                         s,
                         &mut trail,
@@ -604,7 +639,7 @@ impl Bgp {
             &rps,
             &|_| w,
             &mut rest,
-            &b,
+            &mut b,
             1,
             1,
             &mut Vec::new(),
@@ -664,33 +699,49 @@ impl Bgp {
         let mut out_lease = p.scratch_lease();
         let rps = self.resolve(p);
         let n = rps.len();
-        let union_changes: Vec<([Id; 3], i64)> = if rps.iter().any(|r| matches!(r.g, RG::Union)) {
-            p.union_changes()?.to_vec()
-        } else {
-            Vec::new()
-        };
+        if rps.iter().any(|r| matches!(r.g, RG::Union)) {
+            p.union_changes()?;
+        }
+        let union_changes = p.cached_union_changes();
+        let mut rest = Vec::with_capacity(n);
+        let mut b = vec![Id::UNDEF; self.slots];
         for i in 0..n {
             if rps[i].never() {
                 continue;
             }
-            let seeds: Vec<([Id; 4], i64)> = if matches!(rps[i].g, RG::Union) {
-                union_changes
-                    .iter()
-                    .map(|(t, w)| ([t[0], t[1], t[2], Id::DEFAULT_GRAPH], *w))
-                    .collect()
-            } else {
-                p.added
-                    .iter()
-                    .map(|q| (*q, 1))
-                    .chain(p.removed.iter().map(|q| (*q, -1)))
-                    .collect()
-            };
-            let mut rest: Vec<usize> = (0..n).filter(|&j| j != i).collect();
+            rest.clear();
+            rest.extend((0..n).filter(|&j| j != i));
             let which = |j: usize| if j < i { Which::New } else { Which::Old };
-            for (q, w) in seeds {
-                let mut b = vec![Id::UNDEF; self.slots];
+            let union = matches!(rps[i].g, RG::Union);
+            let ordinary = p
+                .added
+                .iter()
+                .map(|q| (*q, *q, 1, 1))
+                .chain(p.removed.iter().map(|q| (*q, *q, -1, -1)));
+            let merged = union_changes.iter().map(|(t, w)| {
+                let q = [t[0], t[1], t[2], Id::DEFAULT_GRAPH];
+                (q, q, *w, *w)
+            });
+            for (q, _, w, _) in ordinary
+                .take(if union { 0 } else { usize::MAX })
+                .chain(merged.take(if union { usize::MAX } else { 0 }))
+            {
+                p.tick()?;
+                if !rps[i].matches_consts(&q) {
+                    continue;
+                }
+                b.fill(Id::UNDEF);
                 if rps[i].bind(&q, &mut b) {
-                    self.extend(p, &rps, &which, &mut rest, &b, w, &mut out, &mut out_lease)?;
+                    self.extend(
+                        p,
+                        &rps,
+                        &which,
+                        &mut rest,
+                        &mut b,
+                        w,
+                        &mut out,
+                        &mut out_lease,
+                    )?;
                 }
             }
         }
@@ -734,7 +785,16 @@ impl Bgp {
         let mut out = Changes::new();
         let mut out_lease = p.scratch_lease();
         let mut rest: Vec<usize> = (0..rps.len()).collect();
-        self.extend(p, rps, &|_| w, &mut rest, &b, 1, &mut out, &mut out_lease)?;
+        self.extend(
+            p,
+            rps,
+            &|_| w,
+            &mut rest,
+            &mut b,
+            1,
+            &mut out,
+            &mut out_lease,
+        )?;
         Ok((out, out_lease))
     }
 

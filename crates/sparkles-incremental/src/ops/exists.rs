@@ -24,7 +24,7 @@
 
 use super::super::budget::ScratchLease;
 use super::super::footprint::{Footprint, Resolved};
-use super::super::pass::Pass;
+use super::super::pass::{GraphSel, Pass, Which};
 use super::super::persist::{Reader, Writer};
 use super::super::prov::{AChanges, Ann, Provenance};
 use super::super::zset::{Changes, Row};
@@ -637,6 +637,80 @@ impl Probe {
     }
 }
 
+/// One hop toward a projected probe within a mandatory BGP. A single
+/// shared variable suffices for a conservative candidate set.
+#[derive(Clone, Copy, Debug)]
+struct Hop {
+    probe: usize,
+    from: usize,
+    to: usize,
+}
+
+fn anchors(expr: &Expression, projections: &[Option<usize>]) -> Vec<Option<Hop>> {
+    let Expression::Exists(gp) = expr else {
+        return Vec::new();
+    };
+    let body = match gp.as_ref() {
+        GraphPattern::Filter { inner, .. } => inner.as_ref(),
+        other => other,
+    };
+    let GraphPattern::Bgp { patterns } = body else {
+        return Vec::new();
+    };
+    if patterns.len() != projections.len()
+        || patterns.len() > 32
+        || projections.iter().all(Option::is_some)
+    {
+        return Vec::new();
+    }
+    let vars: Vec<_> = patterns
+        .iter()
+        .map(|t| {
+            [
+                match &t.subject {
+                    TermPattern::Variable(v) => Some(v),
+                    _ => None,
+                },
+                match &t.predicate {
+                    NamedNodePattern::Variable(v) => Some(v),
+                    _ => None,
+                },
+                match &t.object {
+                    TermPattern::Variable(v) => Some(v),
+                    _ => None,
+                },
+            ]
+        })
+        .collect();
+    let mut hops = vec![None; patterns.len()];
+    let mut queue = std::collections::VecDeque::new();
+    for (i, pr) in projections.iter().enumerate() {
+        if pr.is_some() {
+            queue.push_back((i, 0));
+        }
+    }
+    while let Some((probe, depth)) = queue.pop_front() {
+        if depth == 4 {
+            continue;
+        }
+        for (i, slots) in vars.iter().enumerate() {
+            if projections[i].is_some() || hops[i].is_some() {
+                continue;
+            }
+            for (from, v) in slots.iter().enumerate() {
+                if v.is_some()
+                    && let Some(to) = vars[probe].iter().position(|x| x == v)
+                {
+                    hops[i] = Some(Hop { probe, from, to });
+                    queue.push_back((i, depth + 1));
+                    break;
+                }
+            }
+        }
+    }
+    hops
+}
+
 /// A probe with its constants resolved to ids of a snapshot.
 #[derive(Clone, Copy, Debug)]
 enum RSlot {
@@ -1047,6 +1121,7 @@ pub struct ExistsOp {
     /// For each probe in `probes`, its deduplicated projection index in `projections`
     /// (`None` when `unscoped` or when the probe binds 0 outer columns).
     probe_proj: Vec<Option<usize>>,
+    anchors: Vec<Option<Hop>>,
     unscoped: bool,
     /// Dense table of live input rows (`weight != 0`) and whether the condition held.
     entries: Vec<RowEntry>,
@@ -1075,6 +1150,7 @@ impl Clone for ExistsOp {
             footprint: self.footprint.clone(),
             probes: self.probes.clone(),
             probe_proj: self.probe_proj.clone(),
+            anchors: self.anchors.clone(),
             unscoped: self.unscoped,
             entries: self.entries.clone(),
             row_index,
@@ -1112,6 +1188,7 @@ impl ExistsOp {
         }
         ExistsOp {
             inner,
+            anchors: anchors(&expr, &probe_proj),
             expr,
             footprint,
             probes: probes.probes,
@@ -1407,6 +1484,141 @@ impl ExistsOp {
         }
     }
 
+    /// For a positive two-edge chain with a single inequality, group
+    /// the candidate rows by their bound start node. Read the extremum
+    /// from the current snapshot, so deleting one of several equal maxima
+    /// still leaves the others. Other comparison domains use substitution.
+    fn integer_extrema(&self, p: &Pass, refs: &[&[Id]]) -> Result<Option<Vec<bool>>> {
+        use spargebra::algebra::Expression as E;
+        use sparkles_core::id::Tag;
+        if self.unscoped || p.inference.is_some() || p.new.union_default_graph {
+            return Ok(None);
+        }
+        let E::Exists(gp) = &self.expr else {
+            return Ok(None);
+        };
+        let GraphPattern::Filter { expr, inner } = gp.as_ref() else {
+            return Ok(None);
+        };
+        let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+            return Ok(None);
+        };
+        let [edge, value] = patterns.as_slice() else {
+            return Ok(None);
+        };
+        let (lhs, rhs, max, equal) = match expr {
+            E::Greater(a, b) => (a, b, true, false),
+            E::GreaterOrEqual(a, b) => (a, b, true, true),
+            E::Less(a, b) => (a, b, false, false),
+            E::LessOrEqual(a, b) => (a, b, false, true),
+            _ => return Ok(None),
+        };
+        let (
+            E::Variable(test),
+            E::Variable(limit),
+            TermPattern::Variable(start),
+            TermPattern::Variable(mid),
+            TermPattern::Variable(join),
+            TermPattern::Variable(end),
+            NamedNodePattern::NamedNode(link),
+            NamedNodePattern::NamedNode(attr),
+        ) = (
+            lhs.as_ref(),
+            rhs.as_ref(),
+            &edge.subject,
+            &edge.object,
+            &value.subject,
+            &value.object,
+            &edge.predicate,
+            &value.predicate,
+        )
+        else {
+            return Ok(None);
+        };
+        let col = |name: &str| {
+            self.inner
+                .schema
+                .iter()
+                .position(|&v| p.vars[v as usize] == name)
+        };
+        if mid != join
+            || end != test
+            || mid == end
+            || col(mid.as_str()).is_some()
+            || col(end.as_str()).is_some()
+        {
+            return Ok(None);
+        }
+        let (Some(start), Some(limit), Some(link), Some(attr)) = (
+            col(start.as_str()),
+            col(limit.as_str()),
+            p.new.lookup_iri(link.as_str()),
+            p.new.lookup_iri(attr.as_str()),
+        ) else {
+            return Ok(None);
+        };
+        let mut values = TrackedMap::new(p);
+        let mut flags = Vec::with_capacity(refs.len());
+        for r in refs {
+            p.tick()?;
+            let key = r[start];
+            if key.is_undef() || key.tag() == Tag::Local || r[limit].tag() != Tag::Int {
+                return Ok(None);
+            }
+            let limit = r[limit].as_i64();
+            let best = if let Some(&v) = values.inner.get(&key) {
+                v
+            } else {
+                let mut best: Option<i64> = None;
+                let mut valid = true;
+                p.scan(
+                    Which::New,
+                    Some(key),
+                    Some(link),
+                    None,
+                    GraphSel::Default,
+                    &mut |q| {
+                        p.tick()?;
+                        p.scan(
+                            Which::New,
+                            Some(q[2]),
+                            Some(attr),
+                            None,
+                            GraphSel::Default,
+                            &mut |q| {
+                                p.tick()?;
+                                if q[2].tag() != Tag::Int {
+                                    valid = false;
+                                    return Ok(false);
+                                }
+                                let v = q[2].as_i64();
+                                best = Some(
+                                    best.map_or(v, |old| if max { old.max(v) } else { old.min(v) }),
+                                );
+                                Ok(true)
+                            },
+                        )?;
+                        Ok(valid)
+                    },
+                )?;
+                if !valid {
+                    return Ok(None);
+                }
+                // A bounded memo suffices for repeated thresholds at one key.
+                if values.inner.len() < 1024 {
+                    values.insert(key, best)?;
+                }
+                best
+            };
+            flags.push(
+                best.is_some_and(|v| {
+                    (equal && v == limit) || if max { v > limit } else { v < limit }
+                }),
+            );
+        }
+        Ok(Some(flags))
+    }
+
     /// Evaluate the condition on borrowed row slices, pre-admitting the returned flags.
     fn eval_refs(&self, p: &mut Pass, refs: &[&[Id]]) -> Result<Guarded<Vec<bool>>> {
         let mut lease = p.scratch_lease();
@@ -1414,6 +1626,9 @@ impl ExistsOp {
             return Ok(Guarded::new(Vec::new(), lease));
         }
         lease.try_set(refs.len() as u64)?;
+        if let Some(flags) = self.integer_extrema(p, refs)? {
+            return Ok(Guarded::new(flags, lease));
+        }
         let v = p.eval(&self.inner.schema, refs, &self.expr, true)?;
         let out: Vec<bool> = v
             .into_iter()
@@ -1509,6 +1724,90 @@ impl ExistsOp {
         Some(ProjKey(vals))
     }
 
+    fn collect_postings(
+        &self,
+        pidx: usize,
+        pr: &RProbe,
+        q: &[Id; 4],
+        union: bool,
+        matched_postings: &mut TrackedSet<(u32, ProjKey)>,
+    ) -> Result<()> {
+        let proj = &self.projections[pidx];
+        if proj.present_masks == 0 {
+            return Ok(());
+        }
+        if let Some(binding) = Self::match_probe(pr, &proj.cols, proj.arity, q, union) {
+            let full_mask = (1u8 << proj.arity) - 1;
+            if proj.present_masks == (1u16 << full_mask) {
+                if proj.postings.contains_key(&binding) {
+                    matched_postings.insert((pidx as u32, binding))?;
+                }
+            } else {
+                let mut masks = proj.present_masks;
+                while masks != 0 {
+                    let mask = masks.trailing_zeros() as u8;
+                    masks &= masks - 1;
+                    let probe_key = binding.masked(mask);
+                    if proj.postings.contains_key(&probe_key) {
+                        matched_postings.insert((pidx as u32, probe_key))?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Follow the same complete path on each side of a commit. Each
+    /// changed solution has a witness entirely on one side. Extra joins
+    /// ignored here are enforced by the normal evaluator.
+    #[allow(clippy::too_many_arguments)]
+    fn reverse(
+        &self,
+        p: &Pass,
+        side: Which,
+        probes: &[RProbe],
+        i: usize,
+        q: &[Id; 4],
+        remaining: &mut usize,
+        hits: &mut TrackedSet<(u32, ProjKey)>,
+    ) -> Result<bool> {
+        let Some(Some(hop)) = self.anchors.get(i) else {
+            return Ok(false);
+        };
+        let next = &probes[hop.probe];
+        let mut bounds = [next.s, next.p, next.o].map(|r| match r {
+            RSlot::Const(v) => Some(v),
+            _ => None,
+        });
+        bounds[hop.to] = Some(q[hop.from]);
+        let [s, pred, o] = bounds;
+        let union = p.new.union_default_graph;
+        let graph = if union {
+            GraphSel::Named
+        } else {
+            GraphSel::Default
+        };
+        let mut complete = true;
+        p.scan_examined(side, s, pred, o, graph, &mut |row, visible| {
+            p.tick()?;
+            if *remaining == 0 {
+                complete = false;
+                return Ok(false);
+            }
+            *remaining -= 1;
+            if visible {
+                if let Some(idx) = next.proj {
+                    self.collect_postings(idx, next, &row, union, hits)?;
+                } else {
+                    complete = self.reverse(p, side, probes, hop.probe, &row, remaining, hits)?;
+                }
+            }
+            Ok(complete)
+        })?;
+        Ok(complete)
+    }
+
     /// The live row ids whose answer the pass can have changed: none when its changes miss
     /// the condition's footprint, all live rows on an unscoped change, and otherwise the
     /// deduplicated union of projection-indexed posting lists for every compatible binding
@@ -1534,41 +1833,36 @@ impl ExistsOp {
         if !all {
             let probes = self.resolved_probes(p)?;
             let union = p.new.union_default_graph;
+            let mut remaining = 16_384;
             'quads: for q in p.added.iter().chain(p.removed.iter()) {
                 p.tick()?;
-                for pr in &probes.inner {
+                for (i, pr) in probes.inner.iter().enumerate() {
                     match pr.proj {
                         None => {
                             if Self::match_probe(pr, &[0; 4], 0, q, union).is_some() {
-                                all = true;
-                                break 'quads;
-                            }
-                        }
-                        Some(pidx) => {
-                            let proj = &self.projections[pidx];
-                            if proj.present_masks == 0 {
-                                continue;
-                            }
-                            if let Some(binding) =
-                                Self::match_probe(pr, &proj.cols, proj.arity, q, union)
-                            {
-                                let full_mask = (1u8 << proj.arity) - 1;
-                                if proj.present_masks == (1u16 << full_mask) {
-                                    if proj.postings.contains_key(&binding) {
-                                        matched_postings.insert((pidx as u32, binding))?;
-                                    }
-                                } else {
-                                    let mut masks = proj.present_masks;
-                                    while masks != 0 {
-                                        let mask = masks.trailing_zeros() as u8;
-                                        masks &= masks - 1;
-                                        let probe_key = binding.masked(mask);
-                                        if proj.postings.contains_key(&probe_key) {
-                                            matched_postings.insert((pidx as u32, probe_key))?;
-                                        }
+                                if p.inference.is_some() || probes.inner.len() != self.anchors.len()
+                                {
+                                    all = true;
+                                    break 'quads;
+                                }
+                                for side in [Which::Old, Which::New] {
+                                    if !self.reverse(
+                                        p,
+                                        side,
+                                        &probes.inner,
+                                        i,
+                                        q,
+                                        &mut remaining,
+                                        &mut matched_postings,
+                                    )? {
+                                        all = true;
+                                        break 'quads;
                                     }
                                 }
                             }
+                        }
+                        Some(pidx) => {
+                            self.collect_postings(pidx, pr, q, union, &mut matched_postings)?;
                         }
                     }
                 }
