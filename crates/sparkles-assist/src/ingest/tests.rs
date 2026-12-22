@@ -2944,6 +2944,9 @@ async fn assistant_status_reports_ingest_and_extract_pairs() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"]["valid"], true, "{v}");
+    let (s, v) = send(&router, req("GET", "/$/assistant/org", Value::Null)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["ingest"], false, "{v}");
     let (s, v) = send(&router, req("PUT", "/$/settings/org/assistant", json!({
         "enabled": true, "ingest": true, "send": "documents",
@@ -3459,6 +3462,9 @@ async fn narrowing_the_model_allow_list_blocks_a_stale_extract_override() {
         ),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["status"]["valid"], true, "{v}");
+    let (status, v) = send(&app, req("GET", "/$/assistant/org", Value::Null)).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["ingest"], true, "{v}");
     let mut config = st.models().unwrap().config.clone();

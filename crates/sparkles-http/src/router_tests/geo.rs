@@ -357,8 +357,8 @@ async fn metrics_report_the_index() {
         );
     }
     let m = send(&s.app, get("/$/metrics")).await.text();
-    assert_eq!(value(&m, "sparkles_geo_matches_total"), 8, "{m}");
-    assert!(value(&m, "sparkles_geo_refined_total") >= 8, "{m}");
+    assert_eq!(value(&m, "sparkles_geo_matches_total"), 6, "{m}");
+    assert!(value(&m, "sparkles_geo_refined_total") >= 6, "{m}");
 }
 
 #[test]

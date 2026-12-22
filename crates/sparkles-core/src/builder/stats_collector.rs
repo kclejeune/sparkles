@@ -633,8 +633,7 @@ mod tests {
     fn wide_subject_signatures_fit_the_shared_permutation_pool() {
         const PREDICATES: u64 = 58_564;
         const SUBJECTS: u64 = 917_505;
-        let plan =
-            memory::BuildPlan::for_capacity(&mut Default::default(), Some(16 << 30)).unwrap();
+        let plan = memory::BuildPlan::for_capacity(&mut Default::default(), None).unwrap();
         let limit = plan.share(512);
         let pool = memory::pool(limit);
         // PSO and POS each retain 65,536 run slots while SPO grows.
