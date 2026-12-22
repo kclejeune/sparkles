@@ -2,8 +2,54 @@
 
 ## Unreleased
 
+### Performance recovery
+
+- **Perf Recovery #1 (`271186f95`).** Settled spill frame credit before `ORDER BY`
+  expression evaluation, derived direct probe bounds from fixed star and key prefixes,
+  added single-ID group probes and per-chunk integer tag extrema, covered vocabulary
+  scratch and decoding under the live spill frame, inlined dense vocabulary rank checks
+  with single checked point-offset validation, and skipped consecutive duplicate
+  disclosure links in pinned guard scans.
+
+### Pre-v1 simplification
+
+- **Core execution and memory (`S1`–`S3`).** Enabled automatic streaming cursors to
+  apply initial bindings directly instead of forcing eager execution, unified eager
+  `SERVICE` decoding onto the streaming cursor reader, scaled default `StoreOptions`,
+  `BuildOptions` and server/CLI memory caps from host and cgroup headroom, tightened
+  default `OutboundPolicy` response and query limits to `32 MiB` / `128 MiB`, bounded
+  default `views_memory`, cut `ValidateOptions` over to `cancel`, removed legacy v1/v2
+  text entity shims and removed eight undocumented OWL classifier environment toggles.
+- **Bindings and crate boundaries (`S4`–`S6`).** Extracted transport-free
+  `sparkles::agent_memory::AgentMemory` into `sparkles` (decoupling `sparkles-py` and
+  `sparkles-node` from `sparkles-mcp`), introduced canonical
+  `sparkles::error_class::ErrorCategory` and shared `crates/sparkles-binding-support`
+  helpers, moved Python `PyTransaction` onto `TxnWorker`, and completed full 26-handle
+  `sparkles.aio` parity by adding the final nine async handles (`graph`, `forms`,
+  `agent_memory`, `evidence`, `ontology`, `jobs`, `gate`, `views`, and `graphql`).
+  Superseded CLI flags, legacy subcommands and duplicate pre-C19 `PUT` settings routes
+  were removed (listed under [Compatibility](#compatibility)).
+
 ### Wave F
 
+- **Bindings and MCP parity (`F1`, `F7` Part 2).** Added view and live-query controls
+  across MCP, Python, Node.js and JVM, Python and Node.js kept-classification selectors,
+  Python mapping cancellation and timeouts, durable job read/submit/cancel and gate
+  controls across bindings and MCP, query-time reasoning settings across bindings,
+  `sparkles queries --server`, shared transaction snapshot statistics across Python,
+  Node.js and JVM, `sparkles.aio` bulk load/patch/clone/backup operations, and
+  cross-platform binding workflows for Linux, macOS and Windows on x64 and arm64.
+- **Server, SERVICE, cloning, history, previews and tabular imports (`F2` Part 2).**
+  Added the `SERVICE` cache admin route, host-scoped Prometheus metrics and
+  `imports=fetch` cancellation, preserved paused views in in-memory clones, added local
+  `load`/`patch`/`infer` previews and general `If-Match` commit preconditions for SPARQL
+  Update, added remote branch relinking and archive clone transfers, restored snapshot
+  text indexes from history-enabled backups, and added CSVW `warn` and `fail` error
+  modes.
+- **Release gate replay and UI screenshots (`F8`, `F9` Part 1).** Added functional
+  multi-dataset catalog recovery replay (`restore.py`) verifying branches, pinned C25
+  evidence, paused C26 jobs, search indexes and changed grants alongside Demo 2.1 and
+  Demo 2.4 functional replays, and refreshed all 77 pinned Web UI gallery screenshots.
 - Server candidates include seven native archives, separate debug symbols,
   checksums and two multi-architecture images. The release workflow signs build
   provenance, publishes the images and Helm chart and prepares a draft release.
@@ -26,7 +72,6 @@
   named vector configurations separately.
 - OpenAPI describes `Sparkles-Write-Source` and retryable write backpressure.
   A malformed identifier returns `400` even when the query pool is busy.
-
 - Native Graphalytics tests compare BFS, WCC, PageRank, CDLP, LCC and SSSP
   against the pinned directed and undirected examples.
 - Permissive SERVICE reads replay late-head JSON in place. Fuseki assembler
@@ -4625,6 +4670,14 @@ subcommands:
   `--mcp-profile` and `--mcp-tools`.
 - `sparkles history --format` removes the `json` alias (`ndjson` is canonical), and
   `sparkles infer` / `sparkles reason` remove the hidden `--equality` flag.
+- Default `OutboundPolicy` response and per-query transfer caps tighten from
+  `256 MiB` / `1024 MiB` to `32 MiB` / `128 MiB`.
+- Triple-access protections remove the legacy `hide_inferences` boolean; use
+  `inferences` (`"hide"`, `"show"`, or `"supported"`, default `"hide"`).
+- Transport-free `AgentMemory` moves to `sparkles::agent_memory` (removing the
+  `sparkles-mcp` dependency from `sparkles-py` and `sparkles-node`), and Rust and
+  language bindings map engine errors through canonical
+  `sparkles::error_class::ErrorCategory`.
 
 ### Added
 
