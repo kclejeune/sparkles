@@ -154,12 +154,25 @@ def _run_sparql_suite(endpoint: str, runs: int, timeout_s: int, extra: dict[str,
             continue
         digests[qname] = sc.digest_tsv_answer(body)
         samples: list[float] = []
+        fail_note = ""
         for _ in range(runs):
-            c2, _, ms, _ = sc.sparql_request(endpoint, qtext, timeout_s=timeout_s, extra_fields=extra)
+            try:
+                c2, _, ms, _ = sc.sparql_request(endpoint, qtext, timeout_s=timeout_s, extra_fields=extra)
+            except Exception as exc:  # noqa: BLE001
+                fail_note = str(exc)
+                break
             if c2 != 200:
+                fail_note = f"HTTP {c2}"
                 break
             samples.append(ms)
-        timings[qname] = {"status": sc.STATUS_OK if samples else sc.STATUS_ERROR, "latency": sc.latency_summary(samples)}
+        ok_all = len(samples) == runs
+        timings[qname] = {
+            "status": sc.STATUS_OK if ok_all else sc.STATUS_ERROR,
+            "completed_runs": len(samples),
+            "expected_runs": runs,
+            "note": "" if ok_all else fail_note,
+            "latency": sc.latency_summary(samples),
+        }
     st = sc.STATUS_OK if all(v.get("status") == sc.STATUS_OK for v in timings.values()) else "partial"
     return timings, digests, st
 
@@ -169,8 +182,7 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     if not b:
         return sc.unavailable_entry("sparkles", "sparkles binary not found")
     bin_path = sc.stage_binary(b, out_dir)
-    store = out_dir / "stores" / "sparkles"
-    store.mkdir(parents=True, exist_ok=True)
+    store = sc.allocate_store_dir(out_dir, "sparkles")
     logs = out_dir / "logs"
     use_systemd = sc.enforce_memory_cap_policy(args)
     allow_uncapped = args.allow_uncapped
@@ -251,7 +263,14 @@ def _eval_postgis(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, An
             Path(os.devnull), timeout_s=args.timeout_s, memory_cap_gb=0, use_systemd=False,
         )
         timings[name] = {"status": res.status, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3), "note": res.note}
-    return {"name": "postgis", "status": sc.STATUS_OK, "note": "queries preloaded bench_poi/bench_poly tables", "metrics": {"queries": timings}, "answer_digests": {}}
+    all_ok = all(v.get("status") == sc.STATUS_OK for v in timings.values())
+    return {
+        "name": "postgis",
+        "status": sc.STATUS_OK if all_ok else "partial",
+        "note": "queries preloaded bench_poi/bench_poly tables" if all_ok else "one or more PostGIS queries failed",
+        "metrics": {"queries": timings},
+        "answer_digests": {},
+    }
 
 
 def _eval_qlever_geo(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path, port: int, input_file: Path | None) -> dict[str, Any]:
@@ -261,33 +280,44 @@ def _eval_qlever_geo(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Pat
         return sc.unavailable_entry("qlever", "qlever-index / qlever-server not found")
     if input_file is None:
         return sc.unavailable_entry("qlever", "qlever GeoSPARQL comparator requires --input N-Triples dump on NVMe")
-    store = out_dir / "stores" / "qlever"
-    store.mkdir(parents=True, exist_ok=True)
+    store = sc.allocate_store_dir(out_dir, "qlever")
     logs = out_dir / "logs"
-    use_systemd = not args.no_systemd
+    use_systemd = sc.enforce_memory_cap_policy(args)
+    allow_uncapped = args.allow_uncapped
     (store / "settings.json").write_text(json.dumps({"num-triples-per-batch": 1_000_000}), encoding="utf-8")
     load_res = sc.run_managed_command(
         [qi, "-i", "bench", "-F", "nt", "-f", str(input_file), "-p", "true", "-s", "settings.json"],
         logs / "geo-load-qlever.log", timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-        use_systemd=use_systemd, cwd=store, disk_paths=[store],
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped, cwd=store, disk_paths=[store],
     )
     if load_res.status != sc.STATUS_OK:
+        if not args.keep_data:
+            shutil.rmtree(store, ignore_errors=True)
         return {"name": "qlever", "status": load_res.status, "note": load_res.note, "metrics": {"load": {"status": load_res.status, "elapsed_s": load_res.elapsed_s}}, "answer_digests": {}}
     srv = sc.start_managed_server(
         "geo-qlever",
         [qs, "-i", "bench", "-p", str(port), "-m", f"{max(2, args.memory_cap_gb - 4)}G", "-c", "2G", "-e", "0B", "-s", f"{args.timeout_s}s"],
         port, f"http://127.0.0.1:{port}/", f"http://127.0.0.1:{port}/?cmd=stats",
-        logs / "geo-serve-qlever.log", memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, cwd=store, disk_paths=[store],
+        logs / "geo-serve-qlever.log", memory_cap_gb=args.memory_cap_gb,
+        use_systemd=use_systemd, allow_uncapped=allow_uncapped, cwd=store, disk_paths=[store],
     )
+    metrics: dict[str, Any] = {"load": {"elapsed_s": load_res.elapsed_s}}
+    digests: dict[str, Any] = {}
+    q_st = sc.STATUS_ERROR
+    note = ""
     try:
         ok, st = srv.wait_ready(timeout_s=min(600.0, float(args.timeout_s)))
         if not ok:
-            return {"name": "qlever", "status": st, "note": f"server not ready ({st})", "metrics": {"serve_resources": srv.stop()}, "answer_digests": {}}
-        timings, digests, q_st = _run_sparql_suite(f"http://127.0.0.1:{port}/", cfg["warm_runs"], args.timeout_s, extra={})
-        return {"name": "qlever", "status": q_st, "note": "", "metrics": {"load": {"elapsed_s": load_res.elapsed_s}, "queries": timings, "serve_resources": srv.stop()}, "answer_digests": digests}
+            q_st = st
+            note = f"server not ready ({st})"
+        else:
+            timings, digests, q_st = _run_sparql_suite(f"http://127.0.0.1:{port}/", cfg["warm_runs"], args.timeout_s, extra={})
+            metrics["queries"] = timings
     finally:
+        metrics["serve_resources"] = srv.stop()
         if not args.keep_data:
             shutil.rmtree(store, ignore_errors=True)
+    return {"name": "qlever", "status": q_st, "note": note, "metrics": metrics, "answer_digests": digests}
 
 
 def build_parser() -> argparse.ArgumentParser:

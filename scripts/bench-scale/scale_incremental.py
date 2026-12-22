@@ -185,8 +185,7 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     if not b:
         return sc.unavailable_entry("sparkles", "sparkles binary not found")
     bin_path = sc.stage_binary(b, out_dir)
-    store = out_dir / "stores" / "sparkles"
-    store.mkdir(parents=True, exist_ok=True)
+    store = sc.allocate_store_dir(out_dir, "sparkles")
     logs = out_dir / "logs"
     use_systemd = sc.enforce_memory_cap_policy(args)
     allow_uncapped = args.allow_uncapped
@@ -265,18 +264,29 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
 
         init_ok, init_bytes, init_bad = _wait_views_current(base_url, reg_ok, min(120.0, float(args.timeout_s)))
         metrics["initial_views_sync"] = {"all_current": init_ok, "state_bytes": init_bytes, "bad_views": init_bad}
+        if not init_ok:
+            return {
+                "name": "sparkles",
+                "status": sc.STATUS_ERROR,
+                "note": f"initial view sync failed (bad_views={init_bad}, expected={reg_ok})",
+                "metrics": metrics,
+                "answer_digests": {},
+            }
 
-        # Drive paced write burst at target TPS (4 triples per item) and measure true commit-to-view latency.
+        # Drive serialized commit + view catch-up batches, recording update ACK,
+        # post-ACK commit-to-view catch-up, and total submit-to-view latencies separately.
         items_per_batch = max(1, cfg["batch_triples"] // 4)
         batches_per_s = max(1.0, cfg["write_tps"] / (items_per_batch * 4))
         interval_s = 1.0 / batches_per_s
         ack_ms: list[float] = []
         c2v_ms: list[float] = []
+        s2v_ms: list[float] = []
         errors = 0
         catchup_timeouts = 0
         triples_sent = 0
         last_state_bytes = init_bytes
-        t_end = time.monotonic() + cfg["burst_s"]
+        burst_t0 = time.monotonic()
+        t_end = burst_t0 + cfg["burst_s"]
         seq = 0
         while time.monotonic() < t_end:
             tick = time.monotonic()
@@ -285,13 +295,16 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
             try:
                 t_send = time.perf_counter()
                 code, _, ms, _ = sc.sparql_request(upd_url, upd, is_update=True, timeout_s=args.timeout_s)
+                t_ack = time.perf_counter()
                 if 200 <= code < 300:
                     ack_ms.append(ms)
                     triples_sent += items_per_batch * 4
-                    synced, sb, bad = _wait_views_current(base_url, reg_ok, min(30.0, float(args.timeout_s)))
+                    synced, sb, _ = _wait_views_current(base_url, reg_ok, min(30.0, float(args.timeout_s)))
+                    t_sync = time.perf_counter()
                     last_state_bytes = sb
                     if synced:
-                        c2v_ms.append((time.perf_counter() - t_send) * 1000.0)
+                        c2v_ms.append((t_sync - t_ack) * 1000.0)
+                        s2v_ms.append((t_sync - t_send) * 1000.0)
                     else:
                         catchup_timeouts += 1
                 else:
@@ -301,6 +314,7 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
             rem = interval_s - (time.monotonic() - tick)
             if rem > 0:
                 time.sleep(rem)
+        burst_elapsed_s = max(0.001, time.monotonic() - burst_t0)
 
         # Compare one incremental view read vs equivalent full recompute query
         view_read_q = (
@@ -311,12 +325,16 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
         c_fr, _, recompute_ms, _ = sc.sparql_request(sparql_url, views[2][2], timeout_s=args.timeout_s)
         stats = _fetch_json(f"{base_url}/$/stats/bench")
         metrics["burst"] = {
+            "mode": "serialized-commit-and-catchup",
+            "target_tps": cfg["write_tps"],
+            "achieved_tps": round(triples_sent / burst_elapsed_s, 2),
             "triples_committed": triples_sent,
             "batches": seq,
             "errors": errors,
             "catchup_timeouts": catchup_timeouts,
             "update_ack_latency": sc.latency_summary(ack_ms),
             "commit_to_view_latency": sc.latency_summary(c2v_ms),
+            "submit_to_view_latency": sc.latency_summary(s2v_ms),
             "view_state_bytes": last_state_bytes,
             "view_read_status": c_vr,
             "view_read_ms": round(inc_read_ms, 3),
@@ -329,7 +347,8 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
         if not args.keep_data:
             shutil.rmtree(store, ignore_errors=True)
     all_ok = (
-        guard_res.status == sc.STATUS_OK
+        init_ok
+        and guard_res.status == sc.STATUS_OK
         and reg_ok == len(views)
         and errors == 0
         and catchup_timeouts == 0

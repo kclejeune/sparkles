@@ -104,8 +104,7 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     if not b:
         return sc.unavailable_entry("sparkles", "sparkles binary not found")
     bin_path = sc.stage_binary(b, out_dir)
-    store = out_dir / "stores" / "sparkles"
-    store.mkdir(parents=True, exist_ok=True)
+    store = sc.allocate_store_dir(out_dir, "sparkles")
     logs = out_dir / "logs"
     use_systemd = sc.enforce_memory_cap_policy(args)
     allow_uncapped = args.allow_uncapped
@@ -197,7 +196,8 @@ def _eval_gapbs(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path, ed
     res = sc.run_managed_command(
         [pr_bin, "-f", str(edges_file), "-i", "20", "-n", "1"],
         logs / "graph-gapbs-pr.log",
-        timeout_s=args.timeout_s, memory_cap_gb=args.memory_cap_gb, use_systemd=not args.no_systemd,
+        timeout_s=args.timeout_s, memory_cap_gb=args.memory_cap_gb,
+        use_systemd=sc.enforce_memory_cap_policy(args), allow_uncapped=args.allow_uncapped,
     )
     return {"name": "gapbs", "status": res.status, "note": res.note, "metrics": {"pageRank": {"elapsed_s": res.elapsed_s, "resources": res.resources}}, "answer_digests": {}}
 

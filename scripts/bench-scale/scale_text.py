@@ -73,7 +73,7 @@ SPARKLES_QUERIES: dict[str, str] = {
     "entity-fuzzy-typeahead": (
         "PREFIX text: <http://jena.apache.org/text#>\n"
         "SELECT ?s ?score ?rank WHERE {\n"
-        '  (?s ?score ?rank) text:entity ("name:quokka AND body:marsupial" 20) .\n'
+        '  (?s ?score ?rank) text:entity ("name:quoka~1 AND body:marsupial" 20) .\n'
         "}\n"
     ),
     "filtered-sparql-text-join": (
@@ -218,12 +218,25 @@ def _run_queries(endpoint: str, queries: dict[str, str], runs: int, timeout_s: i
             continue
         digests[qname] = sc.digest_tsv_answer(body)
         samples: list[float] = []
+        fail_note = ""
         for _ in range(runs):
-            c2, _, ms, _ = sc.sparql_request(endpoint, qtext, timeout_s=timeout_s, extra_fields=extra)
+            try:
+                c2, _, ms, _ = sc.sparql_request(endpoint, qtext, timeout_s=timeout_s, extra_fields=extra)
+            except Exception as exc:  # noqa: BLE001
+                fail_note = str(exc)
+                break
             if c2 != 200:
+                fail_note = f"HTTP {c2}"
                 break
             samples.append(ms)
-        timings[qname] = {"status": sc.STATUS_OK if samples else sc.STATUS_ERROR, "latency": sc.latency_summary(samples)}
+        ok_all = len(samples) == runs
+        timings[qname] = {
+            "status": sc.STATUS_OK if ok_all else sc.STATUS_ERROR,
+            "completed_runs": len(samples),
+            "expected_runs": runs,
+            "note": "" if ok_all else fail_note,
+            "latency": sc.latency_summary(samples),
+        }
     st = sc.STATUS_OK if all(v.get("status") == sc.STATUS_OK for v in timings.values()) else "partial"
     return timings, digests, st
 
@@ -279,8 +292,7 @@ def _run_comparator(
     port: int,
     input_file: Path | None,
 ) -> dict[str, Any]:
-    store = out_dir / "stores" / comp
-    store.mkdir(parents=True, exist_ok=True)
+    store = sc.allocate_store_dir(out_dir, comp)
     logs_dir = out_dir / "logs"
     use_systemd = sc.enforce_memory_cap_policy(args)
     allow_uncapped = args.allow_uncapped
@@ -329,19 +341,23 @@ def _run_comparator(
             [tools["index"], "-i", "bench", "-F", "nt", "-f", str(input_file), "-p", "true", "-s", "settings.json"],
             logs_dir / "text-load-qlever.log",
             timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, cwd=store, disk_paths=[store],
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped, cwd=store, disk_paths=[store],
         )
         metrics["load"] = {"status": load_res.status, "elapsed_s": load_res.elapsed_s, "resources": load_res.resources}
         if load_res.status != sc.STATUS_OK:
+            if not args.keep_data:
+                shutil.rmtree(store, ignore_errors=True)
             return {"name": comp, "status": load_res.status, "note": load_res.note, "metrics": metrics, "answer_digests": {}}
         build_res = sc.run_managed_command(
             [tools["index"], "-i", "bench", "-A", "-W"],
             logs_dir / "text-build-qlever.log",
             timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, cwd=store, disk_paths=[store],
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped, cwd=store, disk_paths=[store],
         )
         metrics["index_build"] = {"status": build_res.status, "elapsed_s": build_res.elapsed_s, "resources": build_res.resources}
         if build_res.status != sc.STATUS_OK:
+            if not args.keep_data:
+                shutil.rmtree(store, ignore_errors=True)
             return {"name": comp, "status": build_res.status, "note": build_res.note, "metrics": metrics, "answer_digests": {}}
         serve_cmd = [
             tools["server"], "-i", "bench", "-t", "-p", str(port),
@@ -364,28 +380,34 @@ def _run_comparator(
             [tools["loader"], "--loc", str(tdb_dir), str(input_file)],
             logs_dir / "text-load-jena.log",
             timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, env=env, disk_paths=[tdb_dir],
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped, env=env, disk_paths=[tdb_dir],
         )
         metrics["load"] = {"status": load_res.status, "elapsed_s": load_res.elapsed_s, "resources": load_res.resources}
         if load_res.status != sc.STATUS_OK:
+            if not args.keep_data:
+                shutil.rmtree(store, ignore_errors=True)
             return {"name": comp, "status": load_res.status, "note": load_res.note, "metrics": metrics, "answer_digests": {}}
         fhome = Path(tools["server"]).resolve().parent
         fjar = fhome / "fuseki-server.jar"
         if not fjar.is_file():
             fjar = fhome.parent / "fuseki-server.jar"
         if not fjar.is_file():
+            if not args.keep_data:
+                shutil.rmtree(store, ignore_errors=True)
             return sc.unavailable_entry(comp, "fuseki-server.jar not located alongside fuseki-server")
         build_res = sc.run_managed_command(
             [tools["java"], f"-Xmx{max(2, args.memory_cap_gb - 4)}G", "-cp", str(fjar), "jena.textindexer", f"--desc={cfg_file}"],
             logs_dir / "text-build-jena.log",
             timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, env=env, disk_paths=[idx_dir],
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped, env=env, disk_paths=[idx_dir],
         )
         metrics["index_build"] = {
             "status": build_res.status, "elapsed_s": build_res.elapsed_s,
             "index_bytes": sc.dir_bytes(idx_dir), "resources": build_res.resources,
         }
         if build_res.status != sc.STATUS_OK:
+            if not args.keep_data:
+                shutil.rmtree(store, ignore_errors=True)
             return {"name": comp, "status": build_res.status, "note": build_res.note, "metrics": metrics, "answer_digests": {}}
         env["JVM_ARGS"] = f"-Xmx{max(2, args.memory_cap_gb - 4)}G"
         serve_cmd = [tools["server"], f"--config={cfg_file}", "--port", str(port)]

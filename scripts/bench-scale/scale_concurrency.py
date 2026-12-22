@@ -188,8 +188,7 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     if not b:
         return sc.unavailable_entry("sparkles", "sparkles binary not found")
     bin_path = sc.stage_binary(b, out_dir)
-    store = out_dir / "stores" / "sparkles"
-    store.mkdir(parents=True, exist_ok=True)
+    store = sc.allocate_store_dir(out_dir, "sparkles")
     logs = out_dir / "logs"
     use_systemd = sc.enforce_memory_cap_policy(args)
     allow_uncapped = args.allow_uncapped
@@ -244,10 +243,29 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
             shutil.rmtree(store, ignore_errors=True)
     oom_kills = metrics["serve_resources"].get("oom_kills_seen", 0)
     metrics["zero_oom_kills"] = oom_kills == 0
+    tiers_ok = bool(metrics["tiers"]) and all(
+        t.get("errors", 0) == 0
+        and t.get("timeouts", 0) == 0
+        and (
+            t.get("read_latency", {}).get("count", 0)
+            + t.get("write_latency", {}).get("count", 0)
+            + t.get("adversarial_latency", {}).get("count", 0)
+        ) > 0
+        for t in metrics["tiers"]
+    )
+    if not metrics["zero_oom_kills"]:
+        final_status = sc.STATUS_OOM
+        note = f"observed {oom_kills} cgroup oom_kill event(s)"
+    elif tiers_ok:
+        final_status = sc.STATUS_OK
+        note = ""
+    else:
+        final_status = "partial"
+        note = "one or more concurrency tiers had request errors, timeouts, or zero successes"
     return {
         "name": "sparkles",
-        "status": sc.STATUS_OK if metrics["zero_oom_kills"] else sc.STATUS_OOM,
-        "note": "",
+        "status": final_status,
+        "note": note,
         "metrics": metrics,
         "answer_digests": {},
     }

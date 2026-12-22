@@ -277,8 +277,7 @@ def _run_comparator(
     port: int,
     data_file: Path | None,
 ) -> dict[str, Any]:
-    store = out_dir / "stores" / comp
-    store.mkdir(parents=True, exist_ok=True)
+    store = sc.allocate_store_dir(out_dir, comp)
     logs_dir = out_dir / "logs"
     use_systemd = sc.enforce_memory_cap_policy(args)
     allow_uncapped = args.allow_uncapped
@@ -321,13 +320,15 @@ def _run_comparator(
             load_res = sc.run_managed_command(
                 load_cmd, logs_dir / "core-load-oxigraph.log",
                 timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-                use_systemd=use_systemd, unit_name="core-load-oxigraph", disk_paths=[store],
+                use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+                unit_name="core-load-oxigraph", disk_paths=[store],
             )
         else:
             load_res = sc.run_managed_command(
                 load_cmd, logs_dir / "core-load-oxigraph.log",
                 timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-                use_systemd=use_systemd, unit_name="core-load-oxigraph", disk_paths=[store],
+                use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+                unit_name="core-load-oxigraph", disk_paths=[store],
                 feeder=lambda p: feed_ntriples(p, cfg["entities"], args.seed),
             )
         serve_cmd = [
@@ -347,7 +348,8 @@ def _run_comparator(
         load_res = sc.run_managed_command(
             load_cmd, logs_dir / "core-load-qlever.log",
             timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, unit_name="core-load-qlever", cwd=store, disk_paths=[store],
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+            unit_name="core-load-qlever", cwd=store, disk_paths=[store],
         )
         serve_cmd = [
             tools["server"], "-i", "bench", "-p", str(port),
@@ -365,7 +367,8 @@ def _run_comparator(
         load_res = sc.run_managed_command(
             load_cmd, logs_dir / "core-load-jena.log",
             timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, unit_name="core-load-jena", env=env, disk_paths=[store],
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+            unit_name="core-load-jena", env=env, disk_paths=[store],
         )
         env["JVM_ARGS"] = f"-Xmx{max(2, args.memory_cap_gb - 4)}G"
         serve_cmd = [tools["server"], f"--timeout={args.timeout_s * 1000}", "--port", str(port), "--loc", str(store), "/bench"]
@@ -379,7 +382,8 @@ def _run_comparator(
         load_res = sc.run_managed_command(
             load_cmd, logs_dir / "core-load-fluree.log",
             timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
-            use_systemd=use_systemd, unit_name="core-load-fluree", cwd=store, disk_paths=[store],
+            use_systemd=use_systemd, allow_uncapped=allow_uncapped,
+            unit_name="core-load-fluree", cwd=store, disk_paths=[store],
         )
         env["FLUREE_CACHE_MAX_MB"] = str(max(512, (args.memory_cap_gb - 4) * 512))
         env["FLUREE_PATH_MAX_VISITED"] = "20000000"

@@ -18,6 +18,7 @@ import json
 import math
 import os
 import shutil
+import struct
 import sys
 import time
 import urllib.request
@@ -45,14 +46,20 @@ ACL_PRED = "http://example.org/aclGroup"
 PROV_PRED = "http://www.w3.org/ns/prov#wasDerivedFrom"
 
 
+def _to_f32_list(vec: list[float]) -> list[float]:
+    """Round-trip through IEEE 754 binary32 so Sparkles and Qdrant share identical values."""
+    packed = struct.pack(f"<{len(vec)}f", *vec)
+    return list(struct.unpack(f"<{len(vec)}f", packed))
+
+
 def make_unit_vector(rng: sc.SplitMix64, dim: int) -> list[float]:
     raw = [rng.next_gaussian() for _ in range(dim)]
     norm = math.sqrt(sum(v * v for v in raw)) or 1.0
-    return [v / norm for v in raw]
+    return _to_f32_list([v / norm for v in raw])
 
 
 def format_vec_literal(vec: list[float]) -> str:
-    return "[" + ",".join(f"{v:.5g}" for v in vec) + "]"
+    return "[" + ",".join(f"{v:.9g}" for v in vec) + "]"
 
 
 def _iter_vectors(n_vectors: int, dim: int, seed: int, vectors_file: Path | None) -> Iterator[list[float]]:
@@ -154,8 +161,7 @@ def _eval_sparkles(
     port: int,
     vectors_file: Path | None,
 ) -> dict[str, Any]:
-    store = out_dir / "stores" / "sparkles"
-    store.mkdir(parents=True, exist_ok=True)
+    store = sc.allocate_store_dir(out_dir, "sparkles")
     logs = out_dir / "logs"
     use_systemd = sc.enforce_memory_cap_policy(args)
     allow_uncapped = args.allow_uncapped

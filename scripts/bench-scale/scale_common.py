@@ -30,6 +30,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -737,7 +738,7 @@ def run_managed_command(
     timeout_s: float = 3600.0,
     memory_cap_gb: int = DEFAULT_MEMORY_CAP_GB,
     use_systemd: bool = True,
-    allow_uncapped: bool = True,
+    allow_uncapped: bool = False,
     unit_name: str | None = None,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
@@ -911,7 +912,7 @@ def start_managed_server(
     *,
     memory_cap_gb: int = DEFAULT_MEMORY_CAP_GB,
     use_systemd: bool = True,
-    allow_uncapped: bool = True,
+    allow_uncapped: bool = False,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     disk_paths: Sequence[Path] = (),
@@ -1208,6 +1209,14 @@ def prepare_out_dir(suite_name: str, scale: str, explicit: str | None, allow_ove
         )
     (out_dir / "logs").mkdir(parents=True, exist_ok=True)
     return out_dir
+
+
+def allocate_store_dir(out_dir: Path, name: str) -> Path:
+    """Create a fresh, exclusively owned store directory safe for cleanup on failure."""
+    stores_root = out_dir / "stores"
+    stores_root.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", name)
+    return Path(tempfile.mkdtemp(prefix=f"{safe}-", dir=str(stores_root)))
 
 
 def exit_code_for_status(status: str) -> int:
