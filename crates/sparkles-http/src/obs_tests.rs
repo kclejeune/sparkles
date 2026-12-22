@@ -1622,6 +1622,17 @@ async fn readiness_reports_phase_and_datasets() {
 #[tokio::test]
 async fn server_info_lists_the_limits() {
     let s = server_with(|st| st.limits.max_result_bytes = None);
+    let expected_query_memory = sparkles_runtime::server_memory::query_memory_bytes(
+        None,
+        sparkles_runtime::server_memory::Profile::Default,
+        None,
+    )
+    .unwrap_or(0);
+    assert!(expected_query_memory > 0);
+    assert_eq!(
+        s.state.limits.query_memory_bytes.unwrap_or(0),
+        expected_query_memory
+    );
     let j = get(&s.app, "/$/server").await.json();
     assert_eq!(
         j["limits"],
@@ -1629,8 +1640,8 @@ async fn server_info_lists_the_limits() {
             "timeoutSeconds": 30.0,
             "updateTimeoutSeconds": 0.0,
             "maxTimeoutSeconds": 1800.0,
-            "queryMemoryBytes": 8u64 << 30,
-            "classifyMemoryBytes": 8u64 << 30,
+            "queryMemoryBytes": expected_query_memory,
+            "classifyMemoryBytes": expected_query_memory,
             "maxOntologyTriples": 5_000_000,
             "maxResultBytes": 0,
             "maxExportBytes": 0,

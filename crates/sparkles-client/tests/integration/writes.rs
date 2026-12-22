@@ -216,13 +216,24 @@ async fn multipart_readers_share_one_budget_and_veto_replay_together() {
     assert_eq!(sent.len(), 2);
     for r in sent.iter() {
         assert_eq!(r.uri, "/ds/upload?receipt=true");
-        assert_eq!(
-            std::str::from_utf8(&r.bytes)
-                .unwrap()
-                .matches("abc")
-                .count(),
-            2
-        );
+        // Parse multipart parts using the request's boundary so a random hex boundary
+        // containing "abc" cannot affect the payload count.
+        let content_type = r.headers["content-type"].to_str().unwrap();
+        let boundary = content_type
+            .split("boundary=")
+            .nth(1)
+            .unwrap()
+            .trim_matches('"');
+        let delimiter = format!("--{boundary}");
+        let body = std::str::from_utf8(&r.bytes).unwrap();
+        let payloads: Vec<&str> = body
+            .split(&delimiter)
+            .filter_map(|part| {
+                part.split_once("\r\n\r\n")
+                    .map(|(_, p)| p.trim_end_matches("\r\n"))
+            })
+            .collect();
+        assert_eq!(payloads, vec!["abc", "abc"]);
     }
 }
 

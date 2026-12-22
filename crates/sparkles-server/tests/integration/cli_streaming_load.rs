@@ -180,7 +180,7 @@ fn remote_stdin_retry_is_explicit_and_never_follows_a_redirect() {
     use super::cli_update_support::HttpProbe;
     let d = tempfile::tempdir().unwrap();
     const REFUSAL: &str = r#"{"writeOutcome":"not-committed","retryable":true}"#;
-    const RECEIPT: &str = r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7}}"#;
+    const RECEIPT: &str = r#"{"dataset":"ds","datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7,"ref":"commit:7","kind":"upload","generation":"gen-1","bulk":false}}"#;
     for (status, replay, attempts) in [
         ("503 Busy\r\nRetry-After: 0", false, 1),
         ("503 Busy\r\nRetry-After: 0", true, 2),
@@ -470,11 +470,11 @@ fn compressed_ofn_legacy_preflight_uses_bounded_decoded_stdin() {
                     0 => ("404 Not Found", "{}"),
                     1 => (
                         "200 OK",
-                        r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7}}"#,
+                        r#"{"dataset":"ds","datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7,"ref":"commit:7","kind":"upload","generation":"gen-1","bulk":false}}"#,
                     ),
                     _ => (
                         "200 OK",
-                        r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":8}}"#,
+                        r#"{"dataset":"ds","datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":8,"ref":"commit:8","kind":"upload","generation":"gen-2","bulk":false}}"#,
                     ),
                 })
             },
