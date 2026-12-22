@@ -1325,8 +1325,15 @@ impl Segments {
         if map.len() <= READ_AT_OPEN {
             will_need(IoFile::of_perm(perm), &map, 0, map.len());
         }
-        let hinted = control.filled(blocks.len().div_ceil(64))?;
-        let sparse_reads = control.filled(blocks.len())?;
+        // Range children only supply directory entries. The parent owns
+        // the generation-wide density counters and skips directory hints.
+        let local = if descriptor.is_some() {
+            0
+        } else {
+            blocks.len()
+        };
+        let hinted = control.filled(local.div_ceil(64))?;
+        let sparse_reads = control.filled(local)?;
         Ok(Segments {
             children: Vec::new(),
             map: Bytes::Map(map),

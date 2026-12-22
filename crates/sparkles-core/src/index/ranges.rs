@@ -48,7 +48,16 @@ impl Drop for Member {
     }
 }
 
+// Keep the process charge with the shared block array across independently
+// opened readers. The caller's own budget still charges its full view.
+struct BlockDirectory {
+    blocks: Arc<Vec<BlockMeta>>,
+    _charge: crate::format6::mappings::Metadata,
+}
+
 pub(super) struct Ranges {
+    perm: Perm,
+    directory: Arc<BlockDirectory>,
     members: Vec<Member>,
     _metadata: crate::format6::mappings::Metadata,
     retired: std::sync::OnceLock<Vec<Option<Arc<Mmap>>>>,
@@ -170,27 +179,66 @@ impl PermIndex {
         )?;
         control.reserve(&mut members, ranges.len())?;
         control.reserve(&mut segments.children, ranges.len())?;
+        let count = ranges.iter().try_fold(0usize, |sum, r| {
+            if r.blocks == 0 || r.meta.bytes != u64::from(r.blocks) * META_BYTES as u64 {
+                return Err(bad("range metadata size"));
+            }
+            sum.checked_add(r.blocks as usize)
+                .ok_or_else(|| bad("block count overflow"))
+        })?;
+        let bytes = (count as u64)
+            .checked_mul(size_of::<BlockMeta>() as u64)
+            .ok_or_else(|| bad("block directory size"))?;
+        let shared =
+            LIVE.lock()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find_map(|reader| {
+                    (reader.perm == perm
+                        && reader.members.len() == ranges.len()
+                        && reader.members.iter().zip(ranges).all(|(m, r)| {
+                            m.physical.shift == d.shift && m.physical.descriptor == *r
+                        }))
+                    .then(|| reader.directory.clone())
+                });
+        let mut charge = crate::format6::mappings::Metadata::default();
+        if shared.is_some() {
+            control.charge(bytes)?;
+        } else {
+            // Reserve once. Geometric growth across ranges can otherwise
+            // hold both directories while the vector moves.
+            charge.reserve(bytes)?;
+            control.reserve(&mut blocks, count)?;
+        }
         let mut rows = 0;
+        let mut start = 0;
+        let mut previous = None;
         for r in ranges {
             control.check(0)?;
             let stem = dir.join(r.owner.stem(perm.name()));
-            let start = blocks.len();
-            metadata.reserve(
-                u64::from(r.blocks) * (size_of::<BlockMeta>() + size_of::<usize>() + 8) as u64,
-            )?;
-            let raw = control.read_file(&stem.with_extension("meta"))?;
-            if raw.len() != r.blocks as usize * META_BYTES {
+            let end = start + r.blocks as usize;
+            metadata.reserve(u64::from(r.blocks) * (size_of::<usize>() + 8) as u64)?;
+            // Validate every record even when another reader already has
+            // the directory. A copied file may have changed independently.
+            use std::io::Read;
+            let mut file = File::open(stem.with_extension("meta"))?;
+            if file.metadata()?.len() != r.meta.bytes {
                 return Err(bad("range metadata size"));
             }
-            control.reserve(&mut blocks, start + r.blocks as usize)?;
             let (mut local, mut offset) = (0u64, 0u64);
-            for record in raw.as_chunks::<META_BYTES>().0 {
+            let mut batch = [0u8; META_BYTES * 64];
+            for i in start..end {
+                let slot = (i - start) % 64;
+                if slot == 0 {
+                    file.read_exact(&mut batch[..(end - i).min(64) * META_BYTES])?;
+                }
+                let record = &batch[slot * META_BYTES..(slot + 1) * META_BYTES];
                 control.check(0)?;
                 let mut b = BlockMeta::read(record);
                 if b.rows == 0
                     || b.rows as usize > BLOCK_ROWS
                     || b.first > b.last
-                    || blocks.last().is_some_and(|m| m.last >= b.first)
+                    || previous.is_some_and(|last| last >= b.first)
                     || b.row_start != local
                     || b.offset != offset
                 {
@@ -204,20 +252,35 @@ impl PermIndex {
                 offset = offset
                     .checked_add(b.col_len.iter().copied().map(u64::from).sum())
                     .ok_or_else(|| bad("column offsets"))?;
-                blocks.push(b);
+                previous = Some(b.last);
+                if let Some(directory) = &shared {
+                    let original = &directory.blocks[i];
+                    if original.first != b.first
+                        || original.last != b.last
+                        || original.rows != b.rows
+                        || original.row_start != b.row_start
+                        || original.offset != b.offset
+                        || original.col_len != b.col_len
+                    {
+                        return Err(bad("conflicting shared block metadata"));
+                    }
+                } else {
+                    blocks.push(b);
+                }
             }
-            control.drop_vec(raw);
+            drop(file);
+            let current = &shared.as_ref().map_or(&blocks, |d| &*d.blocks)[start..end];
             if local != r.rows
                 || offset != r.dat.bytes
-                || blocks[start].first != r.first
-                || blocks.last().unwrap().last != r.last
+                || current[0].first != r.first
+                || current.last().unwrap().last != r.last
             {
                 return Err(bad("range endpoints or length"));
             }
             let child = Segments::open_with(
                 &stem.with_extension("seg"),
                 perm,
-                &blocks[start..],
+                current,
                 control,
                 Some(&r.seg),
             )?;
@@ -228,7 +291,7 @@ impl PermIndex {
                 return Err(bad("segment header"));
             }
 
-            for (b, m) in blocks[start..].iter().enumerate() {
+            for (b, m) in current.iter().enumerate() {
                 control.check(0)?;
                 let mut sums = [0u64; 4];
                 let mut last = None;
@@ -252,7 +315,7 @@ impl PermIndex {
                 }
             }
             segments.children.push((start, child));
-            rows += local;
+            rows = rows.checked_add(local).ok_or_else(|| bad("row overflow"))?;
             let id = (r.owner.build, r.owner.slot, perm);
             let mut table = SHARED.lock();
             let physical = if let Some(old) = table.get(&id).and_then(Weak::upgrade) {
@@ -280,10 +343,18 @@ impl PermIndex {
                 physical,
                 lock: Mutex::default(),
             });
+            start = end;
         }
-        segments.hinted = control.filled(blocks.len().div_ceil(64))?;
-        segments.sparse_reads = control.filled(blocks.len())?;
+        segments.sparse_reads = control.filled(count)?;
+        let directory = shared.unwrap_or_else(|| {
+            Arc::new(BlockDirectory {
+                blocks: Arc::new(blocks),
+                _charge: charge,
+            })
+        });
         let ranges = Arc::new(Ranges {
+            perm,
+            directory,
             members,
             _metadata: metadata,
             retired: Default::default(),
@@ -298,7 +369,7 @@ impl PermIndex {
         Ok(Self {
             perm,
             rows,
-            blocks: Arc::new(blocks),
+            blocks: ranges.directory.blocks.clone(),
             segs: Arc::new(segments),
             data: None,
             uid: next_uid(),
