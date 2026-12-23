@@ -12,7 +12,7 @@ use crate::{BackupError, Code, Manifest, Repository};
 use futures::TryStreamExt;
 use object_store::{GetOptions, ObjectMeta, ObjectStore};
 pub(crate) use pages::encode;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Parse a plaintext manifest. Legacy JSON is bounded by [`MAX_MANIFEST_BYTES`].
 /// Larger objects use SPKM version 1 framing, with the same inner format
@@ -81,8 +81,9 @@ pub(crate) fn validate_for_repo(
     m: &Manifest,
     marker: &crate::layout::Marker,
     index_formats: &[u32],
+    ctl: &crate::Ctl,
 ) -> Result<()> {
-    validate(m, marker.piece_bytes, index_formats)?;
+    validate_controlled(m, marker.piece_bytes, index_formats, ctl)?;
     if marker.chunking.is_none()
         && m.datasets()
             .iter()
@@ -120,9 +121,19 @@ pub(crate) fn manifest_format(branch: Option<&str>) -> u32 {
 /// `gen-NNNN/commit.json` has the dataset id and `baseSeq <= commit.seq`) are the
 /// restore's.
 pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result<()> {
+    validate_controlled(m, piece_bytes, index_formats, &crate::Ctl::default())
+}
+
+pub(crate) fn validate_controlled(
+    m: &Manifest,
+    piece_bytes: u64,
+    index_formats: &[u32],
+    ctl: &crate::Ctl,
+) -> Result<()> {
+    ctl.check()?;
     let bad = |field: &str, msg: String| Err(BackupError::invalid_backup(field, msg));
     if m.is_run() {
-        return crate::run::validate(m, piece_bytes, index_formats);
+        return crate::run::validate(m, piece_bytes, index_formats, ctl);
     }
     if !m.members.is_empty() {
         return bad("members", "unexpected run members".into());
@@ -261,16 +272,33 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
     if m.files.is_empty() {
         return bad("files", "empty".into());
     }
+    // Reuse the path index for both closure checks and duplicate detection.
+    // Reject an impossible inventory before sizing the generation index.
+    if m.retained.len() > m.files.len() / 2 {
+        return bad("retained", "missing generation files".into());
+    }
+    let mut seen = HashSet::new();
+    let mut has_text = false;
+    for (i, f) in m.files.iter().enumerate() {
+        ctl.check()?;
+        if !seen.insert(f.path.as_str()) {
+            return bad(
+                &format!("files[{i}].path"),
+                format!("{:?} appears twice", f.path),
+            );
+        }
+        has_text |= crate::history::text_settings(&f.path);
+    }
     if m.index_format == 6 {
         for name in ["meta.json", "stats.json"] {
             let path = format!("{}/{name}", m.generation);
-            if !m.files.iter().any(|f| f.path == path) {
+            if !seen.contains(path.as_str()) {
                 return bad("files", format!("missing {path}"));
             }
         }
     }
     // a feature this build does not know changes what the backup means: refused
-    crate::history::validate(m)?;
+    let retained = crate::history::validate(m, &seen, has_text, ctl)?;
     let features = sparkles_core::formats::BACKUP_MANIFEST_FEATURES;
     if let Some(f) = m.requires.iter().find(|f| !features.contains(&f.as_str())) {
         return Err(BackupError::new(
@@ -282,7 +310,7 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
             ),
         ));
     }
-    let mut seen = HashSet::with_capacity(m.files.len());
+    let definitions = m.requires.iter().any(|r| r == "definitions");
     let mut total = 0u64;
     let history_v2 = m
         .requires
@@ -297,6 +325,7 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
     let chunker_required = m.requires.iter().any(|f| f == crate::chunking::FEATURE);
     let mut chunked_files = false;
     for (i, f) in m.files.iter().enumerate() {
+        ctl.check()?;
         let field = |k: &str| format!("files[{i}].{k}");
         if let Some(crate::chunking::Chunker::Unknown(name)) = &f.chunker {
             return Err(BackupError::new(
@@ -368,7 +397,7 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
             );
         }
         if let Some(d) = &f.definition {
-            check_definition(m, i, f, d)?;
+            check_definition(m, i, f, d, definitions)?;
         } else if !(valid_backup_path(&f.path)
             || (crate::history::text_settings(&f.path)
                 && f.size <= crate::history::MAX_TEXT_SETTINGS
@@ -383,15 +412,12 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
             && source_manifest.is_none()
             && let Some((dir, _)) = f.path.split_once('/')
             && dir != m.generation
-            && !m.retained.iter().any(|g| g.name == dir)
+            && !retained.contains(dir)
         {
             return bad(
                 &field("path"),
                 format!("{:?} is outside the generation {}", f.path, m.generation),
             );
-        }
-        if !seen.insert(f.path.as_str()) {
-            return bad(&field("path"), format!("{:?} appears twice", f.path));
         }
         if !valid_blob_id(&f.sha256) {
             return bad(&field("sha256"), format!("{:?} is not a SHA-256", f.sha256));
@@ -401,6 +427,9 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
         }
         let mut sum = 0u64;
         for (j, b) in f.blobs.iter().enumerate() {
+            if j.is_multiple_of(1024) {
+                ctl.check()?;
+            }
             if !valid_blob_id(&b.id) {
                 return bad(
                     &format!("files[{i}].blobs[{j}].id"),
@@ -477,10 +506,11 @@ fn check_definition(
     i: usize,
     f: &crate::FileEntry,
     d: &crate::DefinitionRef,
+    definitions: bool,
 ) -> Result<()> {
     let bad =
         |k: &str, msg: String| Err(BackupError::invalid_backup(&format!("files[{i}].{k}"), msg));
-    if !m.requires.iter().any(|r| r == "definitions") {
+    if !definitions {
         return Err(BackupError::invalid_backup(
             "requires",
             format!(
@@ -713,9 +743,45 @@ pub(crate) async fn read_manifest(
     Ok((m, bytes))
 }
 
+pub(crate) type GenerationFiles<'a> = HashMap<&'a str, &'a crate::FileEntry>;
+
+/// Build one borrowed index per inventory. Each generation consumes its
+/// own entries during the metadata check without rescanning other files.
+pub(crate) fn generation_files<'a>(
+    m: &'a Manifest,
+    ctl: &crate::Ctl,
+) -> Result<HashMap<&'a str, GenerationFiles<'a>>> {
+    let mut generations = HashMap::<_, GenerationFiles<'_>>::new();
+    for f in &m.files {
+        ctl.check()?;
+        if let Some((g, name)) = f.path.split_once('/')
+            && g.starts_with("gen-")
+        {
+            generations.entry(g).or_default().insert(name, f);
+        }
+    }
+    Ok(generations)
+}
+
+#[cfg(test)]
+pub(crate) fn check_index(m: &Manifest, generation: &str, bytes: &[u8]) -> Result<()> {
+    let ctl = crate::Ctl::default();
+    let files = generation_files(m, &ctl)?
+        .remove(generation)
+        .unwrap_or_default();
+    check_generation(m, generation, bytes, files, &ctl)
+}
+
 /// Bind F05's flat file list to the authenticated generation metadata before
 /// publication and restore. Each retained directory has its own format.
-pub(crate) fn check_index(m: &Manifest, generation: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn check_generation(
+    m: &Manifest,
+    generation: &str,
+    bytes: &[u8],
+    mut files: GenerationFiles<'_>,
+    ctl: &crate::Ctl,
+) -> Result<()> {
+    ctl.check()?;
     let bad = |why: &str| BackupError::invalid_backup("files", format!("{generation}: {why}"));
     let meta = sparkles_core::builder::parse_index_meta(bytes, generation, Some(&m.server.version))
         .map_err(|e| match e {
@@ -735,14 +801,6 @@ pub(crate) fn check_index(m: &Manifest, generation: &str, bytes: &[u8]) -> Resul
     let Some(d) = meta.directory else {
         return Ok(());
     };
-    let mut files: std::collections::HashMap<_, _> = m
-        .files
-        .iter()
-        .filter_map(|f| {
-            let (g, name) = f.path.split_once('/')?;
-            (g == generation).then_some((name, f))
-        })
-        .collect();
     if files
         .remove("meta.json")
         .is_none_or(|f| f.sha256 != crate::blob::blob_id(bytes))
@@ -750,6 +808,7 @@ pub(crate) fn check_index(m: &Manifest, generation: &str, bytes: &[u8]) -> Resul
         return Err(bad("meta.json digest mismatch"));
     }
     for (name, desc) in d.files() {
+        ctl.check()?;
         if files
             .remove(name.as_str())
             .is_none_or(|f| f.size != desc.bytes || f.sha256 != desc.sha256 || f.chunker.is_some())

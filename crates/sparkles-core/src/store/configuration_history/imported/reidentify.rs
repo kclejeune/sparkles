@@ -79,7 +79,7 @@ impl DiskClosure {
     /// imported source under `evidence-history/imports/`. Returns `Ok(None)` if
     /// `origin.json` is absent and no orphan `imports/` directory exists.
     pub(in crate::store) fn load(root: &Path, preparation: &Preparation) -> Result<Option<Self>> {
-        Self::load_inner(root, None, preparation)
+        Self::load_inner(root, None, preparation, false)
     }
 
     /// Like [`Self::load`], additionally checking `origin.json` against the live
@@ -89,13 +89,36 @@ impl DiskClosure {
         family: &crate::store::family::Family,
         preparation: &Preparation,
     ) -> Result<Option<Self>> {
-        Self::load_inner(root, Some(family), preparation)
+        Self::load_inner(root, Some(family), preparation, false)
+    }
+
+    // Each node retains a directory descriptor. Refuse oversized replication
+    // closures before loading these handles, and again before pinning payloads.
+    const REPLICATION_HANDLES: usize = 32;
+
+    pub(in crate::store) fn replication_files(
+        root: &Path,
+        existing_files: usize,
+        preparation: &Preparation,
+        control: &WriteOptions,
+    ) -> Result<Vec<CapturedFile>> {
+        control.check()?;
+        let Some(closure) = Self::load_inner(root, None, preparation, true)? else {
+            return Ok(Vec::new());
+        };
+        if closure_import_file_count(&closure).is_none_or(|n| n > Self::REPLICATION_HANDLES) {
+            return Err(crate::Error::Conflict(
+                "replication import descriptor budget exhausted".into(),
+            ));
+        }
+        capture_loaded_imports(&closure, existing_files, preparation, control)
     }
 
     fn load_inner(
         root: &Path,
         actual_family: Option<&crate::store::family::Family>,
         preparation: &Preparation,
+        replication: bool,
     ) -> Result<Option<Self>> {
         let info = opening_origin_info(root, preparation)?;
         if let Some(family) = actual_family {
@@ -122,6 +145,11 @@ impl DiskClosure {
         let origin = Origin::decode(&encoded.value, preparation)?;
         let imports = history.child("imports", true, preparation)?;
         let count = origin.value.sources.len();
+        if replication && count >= Self::REPLICATION_HANDLES {
+            return Err(crate::Error::Conflict(
+                "replication import directory budget exhausted".into(),
+            ));
+        }
         let held = preparation.reserve(
             (std::mem::size_of::<Self>() as u64 + 512)
                 .checked_add(
@@ -999,7 +1027,16 @@ pub(in crate::store) fn capture_import_files(
     let Some(closure) = DiskClosure::load(root, preparation)? else {
         return Ok(Vec::new());
     };
-    check_manifest_file_budget(existing_files, closure_import_file_count(&closure))?;
+    capture_loaded_imports(&closure, existing_files, preparation, control)
+}
+
+fn capture_loaded_imports(
+    closure: &DiskClosure,
+    existing_files: usize,
+    preparation: &Preparation,
+    control: &WriteOptions,
+) -> Result<Vec<CapturedFile>> {
+    check_manifest_file_budget(existing_files, closure_import_file_count(closure))?;
     let mut out = Vec::new();
     let origin_file = closure
         .history_dir
@@ -1011,7 +1048,7 @@ pub(in crate::store) fn capture_import_files(
         len: origin_file.metadata()?.len(),
         src: FileSource::File(origin_file),
     });
-    pin_closure_import_members(&closure, existing_files, &mut out, preparation, control)?;
+    pin_closure_import_members(closure, existing_files, &mut out, preparation, control)?;
     Ok(out)
 }
 

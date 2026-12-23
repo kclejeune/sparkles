@@ -2,13 +2,13 @@
 //! family's mutable settings paths after a backup has selected its data head.
 use super::*;
 use crate::guard::WriteOptions;
-use crate::store::{CapturedFile, FileKind, FileSource};
+use crate::store::{CapturedFile, FileKind, FileSource, backup::CaptureBudget};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 
-// Each history entry needs more than 256 bytes in the existing 16 MiB backup
-// manifest. Refuse a closure that cannot fit it before retaining more handles.
+// Keep the original publication-count guard independently of the larger
+// paged archive encoding. Each captured entry consumes metadata and I/O.
 pub(in crate::store) const MAX_FILES: usize = (16 << 20) / 256;
 
 fn controlled_preparation(control: &WriteOptions) -> Result<Preparation> {
@@ -78,7 +78,17 @@ pub(in crate::store) fn files(
     installed: &Installed,
     control: &WriteOptions,
 ) -> Result<Vec<CapturedFile>> {
-    files_with_imports(root, dataset_id, installed, control, true)
+    files_for_capture(root, dataset_id, installed, control, None)
+}
+
+pub(in crate::store) fn files_for_capture(
+    root: &Path,
+    dataset_id: Uuid,
+    installed: &Installed,
+    control: &WriteOptions,
+    budget: Option<&mut CaptureBudget>,
+) -> Result<Vec<CapturedFile>> {
+    files_with_imports(root, dataset_id, installed, control, true, budget)
 }
 
 /// Capture only the native lineage closure, `managed.json`, and owner settings
@@ -89,7 +99,7 @@ pub(in crate::store) fn files_native_only(
     installed: &Installed,
     control: &WriteOptions,
 ) -> Result<Vec<CapturedFile>> {
-    files_with_imports(root, dataset_id, installed, control, false)
+    files_with_imports(root, dataset_id, installed, control, false, None)
 }
 
 fn files_with_imports(
@@ -98,6 +108,7 @@ fn files_with_imports(
     installed: &Installed,
     control: &WriteOptions,
     include_imports: bool,
+    mut budget: Option<&mut CaptureBudget>,
 ) -> Result<Vec<CapturedFile>> {
     control.check()?;
     let preparation = controlled_preparation(control)?;
@@ -125,11 +136,24 @@ fn files_with_imports(
             .ok_or_else(|| unavailable("configuration capture path is not UTF-8"))?
             .replace(std::path::MAIN_SEPARATOR, "/");
         let file = pinned_file(&path, digest, &preparation, control)?;
+        // Linking a validated publication would change ctime and could
+        // invalidate another capture verifying that descriptor concurrently.
         files.push(CapturedFile {
             path: path_name,
             kind: FileKind::Immutable,
             len: file.metadata()?.len(),
-            src: FileSource::File(file),
+            src: match &mut budget {
+                Some(budget) => {
+                    let src = budget.retain(file)?;
+                    if let FileSource::Bytes(bytes) = &src
+                        && Sha256Digest::of_bytes(bytes, preparation.control())? != digest
+                    {
+                        return Err(unavailable("captured configuration copy differs"));
+                    }
+                    src
+                }
+                None => FileSource::File(file),
+            },
         });
         Ok(())
     };
@@ -184,7 +208,6 @@ fn files_with_imports(
             }
         }
     }
-    drop(retain);
     // Registry encoding is bounded by the already validated generation. Its
     // temporary bytes are admitted, hashed and discarded; callers retain the FD.
     let _registry = preparation.reserve(MAX_BYTES as u64)?;
@@ -218,13 +241,25 @@ fn files_with_imports(
         });
     }
     if include_imports {
-        let imported_files = crate::store::configuration_history::capture_import_files(
-            root,
-            files.len(),
-            &preparation,
-            control,
-        )?;
-        if files.len().saturating_add(imported_files.len()) >= MAX_FILES {
+        // The imported closure authenticates its own directory handles
+        // before opening any payload descriptors.
+        let used = files.len();
+        let imported_files = if budget.is_some() {
+            crate::store::configuration_history::DiskClosure::replication_files(
+                root,
+                used,
+                &preparation,
+                control,
+            )?
+        } else {
+            crate::store::configuration_history::capture_import_files(
+                root,
+                used,
+                &preparation,
+                control,
+            )?
+        };
+        if used.saturating_add(imported_files.len()) >= MAX_FILES {
             return Err(unavailable(
                 "configuration closure exceeds backup manifest limits",
             ));

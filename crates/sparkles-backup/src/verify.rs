@@ -148,12 +148,14 @@ impl Repository {
                 m,
                 &self.marker,
                 sparkles_core::formats::READABLE_INDEX_FORMATS,
+                ctl,
             ) {
                 // another index format is intact, only not restorable by this build
                 Ok(()) => None,
                 Err(e) if matches!(e.code(), Code::IncompatibleFormat | Code::NotImplemented) => {
                     None
                 }
+                Err(e) if e.is_cancelled() => return Err(e),
                 Err(e) => Some(e.message().to_string()),
             }
             .or_else(|| check_blob_ids(m).err());
@@ -292,12 +294,14 @@ impl Repository {
                 && !m.is_run()
                 && (m.index_format == 6 || !m.retained.is_empty())
             {
+                let mut inventory = crate::manifest::generation_files(m, ctl)?;
                 for generation in crate::manifest::index_generations(m) {
+                    ctl.check()?;
+                    let entries = inventory.remove(generation).unwrap_or_default();
                     let path = format!("{generation}/meta.json");
-                    let f = m
-                        .files
-                        .iter()
-                        .find(|f| f.path == path && f.size <= 64 << 20)
+                    let f = entries
+                        .get("meta.json")
+                        .filter(|f| f.size <= 64 << 20)
                         .ok_or_else(|| BackupError::invalid_backup("files", &path))?;
                     let mut bytes = Vec::new();
                     for b in &f.blobs {
@@ -312,7 +316,7 @@ impl Repository {
                         );
                         req.get += 1;
                     }
-                    crate::manifest::check_index(m, generation, &bytes)?;
+                    crate::manifest::check_generation(m, generation, &bytes, entries, ctl)?;
                 }
             }
             let v = BackupVerify {

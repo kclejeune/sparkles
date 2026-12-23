@@ -389,24 +389,36 @@ impl Repository {
                         == security.epoch().map(u64::from)
             });
             crate::repo::sort_newest_first(&mut ms);
-            let parent = ms.into_iter().find(|m| {
-                crate::manifest::validate_for_repo(
-                    m,
+            let mut parent = None;
+            for m in ms {
+                ctl.check()?;
+                match crate::manifest::validate_for_repo(
+                    &m,
                     &self.marker,
                     std::slice::from_ref(&index_format),
-                )
-                .is_ok()
-            });
+                    ctl,
+                ) {
+                    Ok(()) => {
+                        parent = Some(m);
+                        break;
+                    }
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => continue,
+                }
+            }
+            let mut append = std::collections::HashMap::new();
+            if let Some(p) = parent.as_ref().filter(|p| p.generation == generation) {
+                for entry in &p.files {
+                    ctl.check()?;
+                    if entry.kind == FileKind::Append {
+                        append.insert(entry.path.as_str(), entry);
+                    }
+                }
+            }
             let mut plans = Vec::with_capacity(files.len());
             for (i, f) in files.iter().enumerate() {
-                let prior = parent
-                    .as_ref()
-                    .filter(|p| p.generation == generation)
-                    .and_then(|p| {
-                        p.files
-                            .iter()
-                            .find(|e| e.path == f.path && e.kind == FileKind::Append)
-                    });
+                ctl.check()?;
+                let prior = append.get(f.path.as_str()).copied();
                 let plan = match (f.kind, prior) {
                     (FileKind::Append, Some(prior)) if prior.size > 0 && prior.size <= f.len => {
                         self.plan_append(&files, i, prior, piece, ctl, security)
@@ -626,20 +638,31 @@ impl Repository {
             &manifest,
             &self.marker,
             sparkles_core::formats::READABLE_INDEX_FORMATS,
+            ctl,
         )?;
         if manifest.index_format == 6 || !manifest.retained.is_empty() {
+            let summaries = crate::history::captured_summaries(&files, || ctl.check())?;
+            let mut inventory = crate::manifest::generation_files(&manifest, ctl)?;
             for generation in crate::manifest::index_generations(&manifest) {
+                ctl.check()?;
+                let entries = inventory.remove(generation).unwrap_or_default();
                 let path = format!("{generation}/meta.json");
-                let f = files
-                    .iter()
-                    .find(|f| f.path == path && f.len <= 64 << 20)
+                let f = summaries
+                    .get(path.as_str())
+                    .filter(|f| f.len <= 64 << 20)
                     .ok_or_else(|| BackupError::invalid_backup("files", &path))?;
-                crate::manifest::check_index(&manifest, generation, &Source::read_file(f)?)?;
                 if !manifest.retained.is_empty() {
-                    crate::history::check_sets(&files, generation, Some(&manifest), || {
+                    crate::history::check_sets(&summaries, generation, Some(&entries), || {
                         ctl.check()
                     })?;
                 }
+                crate::manifest::check_generation(
+                    &manifest,
+                    generation,
+                    &Source::read_file(f)?,
+                    entries,
+                    ctl,
+                )?;
             }
         }
         // A retained descriptor can still read bytes changed in place after

@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use zeroize::Zeroizing;
 
 pub(super) const MAGIC: &[u8; 4] = b"SPKM";
-const VERSION: u8 = 1;
+const VERSION: u8 = sparkles_core::formats::BACKUP_MANIFEST_PAGES.writes as u8;
 const PAGE: usize = 4 << 20;
 const MAX_PAGES: usize = 32;
 pub(super) const MAX_STORED: u64 = 192 << 20;

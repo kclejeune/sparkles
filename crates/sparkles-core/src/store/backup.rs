@@ -7,8 +7,9 @@
 //! generation so that history garbage collection keeps its directory until the lease is
 //! dropped. After the lock it opens a read handle for every file of the generation and
 //! reads through them (`pread`), so a compaction or bulk commit during the upload does
-//! not affect the backup. Replication pins immutable files by hard link
-//! inside the leased generation and opens them only for positioned reads.
+//! not affect the backup. Replication takes a bounded set of handles and
+//! snapshots small immutable files from their already selected descriptors.
+//! The server pins immutable members under the lease and opens them on demand.
 
 use super::Store;
 
@@ -52,9 +53,6 @@ pub enum FileSource {
     /// a read handle opened while the writer lock was held; read with positioned reads
     /// ([`CapturedFile::read_at`]) up to [`CapturedFile::len`] only
     File(std::fs::File),
-    /// An immutable replication member, pinned independently of its live name.
-    #[doc(hidden)]
-    Pinned(ReplicationPin),
     /// content rendered at capture time (`prefixes.json`) or read whole after it
     Bytes(Arc<[u8]>),
     /// a read handle as [`File`](Self::File), whose first bytes are served from `head`
@@ -67,57 +65,147 @@ pub enum FileSource {
     },
 }
 
-/// A private link preserves the inode across eviction, rename and unlink.
-/// Keeping the directory inside the leased generation also bounds orphan
-/// lifetime after a crash to the lifetime of that generation.
-#[derive(Debug)]
-pub struct ReplicationPin {
-    dir: Arc<tempfile::TempDir>,
-    index: usize,
-    dev: u64,
-    ino: u64,
+/// The original capture API exposes either real descriptors or complete
+/// byte strings. Bound both forms across the generation and all sidecars.
+/// Keep large files open rather than copying them into the process.
+#[derive(Default)]
+pub(super) struct CaptureBudget {
+    bytes: u64,
+    descriptors: usize,
+    pins: Option<ReplicationPins>,
+}
+
+/// Only the server requests these pins. Legacy captures still expose every
+/// member directly as a FileSource. Keep the private links alive until the
+/// last downloading request releases the generation.
+#[derive(Default)]
+pub(super) struct ReplicationPins {
+    files: std::collections::BTreeMap<String, ReplicationPin>,
+    #[cfg(unix)]
+    directories: std::collections::BTreeMap<u64, tempfile::TempDir>,
+}
+
+struct ReplicationPin {
+    path: std::path::PathBuf,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64),
 }
 
 impl ReplicationPin {
-    fn capture(
-        dir: &Arc<tempfile::TempDir>,
-        index: usize,
-        path: &Path,
-    ) -> Result<(FileSource, u64)> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(path)?;
-        if !meta.is_file() {
-            return Err(Error::Corrupt("invalid replication capture member".into()));
+    fn open(&self) -> std::io::Result<File> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let pin = Self {
-            dir: dir.clone(),
-            index,
-            dev: meta.dev(),
-            ino: meta.ino(),
+        let file = options.open(&self.path)?;
+        let meta = file.metadata()?;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino()) == self.identity
         };
-        std::fs::hard_link(path, pin.path())?;
-        pin.open(meta.len())?;
-        Ok((FileSource::Pinned(pin), meta.len()))
-    }
-
-    fn path(&self) -> std::path::PathBuf {
-        self.dir.path().join(self.index.to_string())
-    }
-
-    fn open(&self, len: u64) -> std::io::Result<File> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.path())?;
-        let m = file.metadata()?;
-        if !m.is_file() || (m.dev(), m.ino(), m.len()) != (self.dev, self.ino, len) {
+        #[cfg(not(unix))]
+        let same = false;
+        if !same || !meta.is_file() || meta.len() != self.len {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "replication capture member changed",
+                "replication pin changed",
             ));
         }
         Ok(file)
+    }
+
+    fn member(&self, path: &str) -> std::io::Result<CapturedFile> {
+        Ok(CapturedFile {
+            path: path.into(),
+            kind: FileKind::Immutable,
+            len: self.len,
+            src: FileSource::File(self.open()?),
+        })
+    }
+}
+
+impl CaptureBudget {
+    const MAX_DESCRIPTORS: usize = 64;
+    const MAX_BYTES: u64 = 16 << 20;
+
+    /// Link on the member's own filesystem while the verified file (and,
+    /// for a cold range, the cache slot) is still held. Never trust a name
+    /// without comparing it to the selected open descriptor.
+    #[cfg(unix)]
+    pub(super) fn pin(&mut self, name: &str, source: &Path, file: &File) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let Some(pins) = &mut self.pins else {
+            return Ok(false);
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || pins.files.contains_key(name) {
+            return Err(Error::Corrupt(
+                "invalid or duplicate replication member".into(),
+            ));
+        }
+        let dir = match pins.directories.entry(meta.dev()) {
+            std::collections::btree_map::Entry::Occupied(dir) => dir.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let parent = source
+                    .parent()
+                    .ok_or_else(|| Error::Corrupt("missing replication parent".into()))?;
+                let dir = tempfile::Builder::new()
+                    .prefix(".replication-")
+                    .tempdir_in(parent)?;
+                entry.insert(dir)
+            }
+        };
+        let pin = ReplicationPin {
+            path: dir.path().join(pins.files.len().to_string()),
+            identity: (meta.dev(), meta.ino()),
+            len: meta.len(),
+        };
+        if let Err(e) = std::fs::hard_link(source, &pin.path) {
+            // Separate bind mounts can report the same st_dev. Retain the
+            // selected descriptor or bytes within the ordinary admission cap.
+            return match e.raw_os_error() {
+                Some(libc::EXDEV | libc::EOPNOTSUPP | libc::EMLINK | libc::EPERM) => Ok(false),
+                _ => Err(e.into()),
+            };
+        }
+        pin.open()?;
+        pins.files.insert(name.to_owned(), pin);
+        Ok(true)
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn pin(&mut self, _: &str, _: &Path, _: &File) -> Result<bool> {
+        Ok(false)
+    }
+
+    pub(super) fn retain(&mut self, mut file: File) -> Result<FileSource> {
+        use std::io::Read;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(Error::Corrupt("invalid replication capture member".into()));
+        }
+        let len = meta.len();
+        if len <= 128 << 10 && len <= Self::MAX_BYTES - self.bytes {
+            self.bytes += len;
+            let mut bytes = vec![0; len as usize];
+            file.read_exact(&mut bytes)?;
+            if file.metadata()?.len() != len {
+                return Err(Error::Corrupt("replication capture member changed".into()));
+            }
+            return Ok(FileSource::Bytes(bytes.into()));
+        }
+        if self.descriptors == Self::MAX_DESCRIPTORS {
+            return Err(Error::Conflict(
+                "replication capture descriptor budget exhausted".into(),
+            ));
+        }
+        self.descriptors += 1;
+        Ok(FileSource::File(file))
     }
 }
 
@@ -126,7 +214,7 @@ impl FileSource {
     pub fn descriptor(&self) -> Option<&std::fs::File> {
         match self {
             FileSource::File(f) | FileSource::Patched { file: f, .. } => Some(f),
-            FileSource::Bytes(_) | FileSource::Pinned(_) => None,
+            FileSource::Bytes(_) => None,
         }
     }
 }
@@ -153,12 +241,7 @@ impl CapturedFile {
             return Ok(0);
         }
         let mut n = buf.len().min((self.len - offset) as usize);
-        let opened;
         let f = match &self.src {
-            FileSource::Pinned(pin) => {
-                opened = pin.open(self.len)?;
-                &opened
-            }
             FileSource::Patched { file, head } => {
                 if offset < head.len() as u64 {
                     let start = offset as usize;
@@ -215,6 +298,41 @@ impl CapturedFile {
     }
 }
 
+/// Retain the original release callback interface for other lease users.
+pub(super) trait LeaseRelease: Send + Sync {
+    fn release(self: Box<Self>);
+    fn pins(&self) -> Option<&ReplicationPins> {
+        None
+    }
+}
+
+impl<F: FnOnce() + Send + Sync> LeaseRelease for F {
+    fn release(self: Box<Self>) {
+        self()
+    }
+}
+
+struct CaptureOwner {
+    inner: Option<Box<dyn LeaseRelease>>,
+    pins: Option<ReplicationPins>,
+    owner: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl LeaseRelease for CaptureOwner {
+    fn pins(&self) -> Option<&ReplicationPins> {
+        self.pins.as_ref().or_else(|| self.inner.as_ref()?.pins())
+    }
+    fn release(self: Box<Self>) {
+        drop(self.pins);
+        if let Some(inner) = self.inner {
+            inner.release();
+        }
+        if let Some(owner) = self.owner {
+            owner();
+        }
+    }
+}
+
 /// Keeps a captured generation leased (history GC keeps its directory) until dropped.
 /// Dropping it removes the lease and runs a best-effort history collection
 /// ([`Store::try_collect_history`]): if the writer is busy, the next collection point
@@ -225,7 +343,7 @@ pub struct LeaseGuard {
     /// the lease's label, shown in `HistoryStatus` as `backup:<label>`
     pub(super) label: String,
     /// removes the lease (and collects); run once, on drop
-    pub(super) release: Option<Box<dyn FnOnce() + Send + Sync>>,
+    pub(super) release: Option<Box<dyn LeaseRelease>>,
 }
 
 impl LeaseGuard {
@@ -240,12 +358,10 @@ impl LeaseGuard {
 
     /// Keep an additional owner alive until this capture is released.
     pub fn hold_owner(&mut self, owner: Box<dyn FnOnce() + Send + Sync>) {
-        let release = self.release.take();
-        self.release = Some(Box::new(move || {
-            if let Some(r) = release {
-                r();
-            }
-            owner();
+        self.release = Some(Box::new(CaptureOwner {
+            inner: self.release.take(),
+            pins: None,
+            owner: Some(owner),
         }));
     }
 
@@ -272,7 +388,7 @@ impl std::fmt::Debug for LeaseGuard {
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
         if let Some(release) = self.release.take() {
-            release();
+            release.release();
         }
     }
 }
@@ -1373,6 +1489,43 @@ impl BackupCapture {
         self.files.iter().find(|f| f.path == path)
     }
 
+    fn pins(&self) -> Option<&ReplicationPins> {
+        self.lease.release.as_ref()?.pins()
+    }
+
+    /// All members of the server capture, including those opened on demand.
+    #[doc(hidden)]
+    pub fn replication_members(&self) -> impl Iterator<Item = (&str, FileKind, u64)> {
+        self.files
+            .iter()
+            .map(|f| (f.path.as_str(), f.kind, f.len))
+            .chain(
+                self.pins()
+                    .into_iter()
+                    .flat_map(|p| &p.files)
+                    .map(|(name, pin)| (name.as_str(), FileKind::Immutable, pin.len)),
+            )
+    }
+
+    /// Resolve only manifest members. A positioned read owns one transient
+    /// descriptor, independent of the number of files in this snapshot.
+    #[doc(hidden)]
+    pub fn read_replication_piece(
+        &self,
+        name: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<()> {
+        if let Some(pin) = self.pins().and_then(|p| p.files.get(name)) {
+            return pin.member(name)?.read_exact_at(offset, buf);
+        }
+        self.file(name)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "unknown capture member")
+            })?
+            .read_exact_at(offset, buf)
+    }
+
     /// Write every captured file (up to its captured length) into the directory `dir`,
     /// which must not exist: the result is the database as it was right after
     /// `commit`, which opens with head `commit.seq`. For tests and local copies; files
@@ -1396,7 +1549,7 @@ impl BackupCapture {
         let mut directories = std::collections::BTreeSet::new();
         directories.insert(tmp.path().join(&self.generation));
         let mut buf = vec![0u8; 1 << 20];
-        for f in &self.files {
+        let mut write_member = |f: &CapturedFile| -> Result<()> {
             let path = tmp.path().join(&f.path);
             if let Some(p) = path.parent() {
                 std::fs::create_dir_all(p)?;
@@ -1420,6 +1573,15 @@ impl BackupCapture {
                 off += n as u64;
             }
             out.sync_all()?;
+            Ok(())
+        };
+        for file in &self.files {
+            write_member(file)?;
+        }
+        if let Some(pins) = self.pins() {
+            for (name, pin) in &pins.files {
+                write_member(&pin.member(name)?)?;
+            }
         }
         if self.index_format == crate::format6::VERSION {
             let dir = tmp.path().join(&self.generation);
@@ -1437,9 +1599,8 @@ impl BackupCapture {
             )?;
         }
         let required = self
-            .files
-            .iter()
-            .any(|file| file.path.starts_with("evidence-history/"));
+            .replication_members()
+            .any(|(name, _, _)| name.starts_with("evidence-history/"));
         crate::check::configuration_history(tmp.path(), required, &crate::task::Control::none())?;
         // A synced file is not sufficient to persist its name in each newly
         // created parent. Persist descendants before their parents, then publish.
@@ -1580,6 +1741,7 @@ fn capture_source_manifests(
     root: &Path,
     cut: u64,
     control: &crate::guard::WriteOptions,
+    mut budget: Option<&mut CaptureBudget>,
 ) -> Result<Vec<CapturedFile>> {
     use super::source_manifests::{DIRECTORY, file_seq};
     let entries = match std::fs::read_dir(root.join(DIRECTORY)) {
@@ -1593,19 +1755,64 @@ fn capture_source_manifests(
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if file_seq(&name)
-            .is_none_or(|seq| seq > cut || store.source_manifest_digest(seq).is_none())
-            || !entry.file_type()?.is_file()
-        {
+        let Some(digest) = file_seq(&name)
+            .filter(|seq| *seq <= cut)
+            .and_then(|seq| store.source_manifest_digest(seq))
+        else {
+            continue;
+        };
+        if !entry.file_type()?.is_file() {
             continue;
         }
-        let file = File::open(entry.path())?;
-        files.push(CapturedFile {
-            path: format!("{DIRECTORY}/{name}"),
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(entry.path())?;
+        let len = file.metadata()?.len();
+        if budget.is_some() && len > super::source_manifests::MAX_BYTES as u64 {
+            return Err(Error::Corrupt(
+                "oversized replication source manifest".into(),
+            ));
+        }
+        let path = format!("{DIRECTORY}/{name}");
+        let pinned = match &mut budget {
+            Some(budget) => budget.pin(&path, &entry.path(), &file)?,
+            None => false,
+        };
+        let member = CapturedFile {
+            path,
             kind: FileKind::Immutable,
-            len: file.metadata()?.len(),
-            src: FileSource::File(file),
-        });
+            len,
+            src: match &mut budget {
+                Some(budget) if !pinned => budget.retain(file)?,
+                _ => FileSource::File(file),
+            },
+        };
+        if budget.is_some() {
+            use sha2::{Digest, Sha256};
+            let mut sha = Sha256::new();
+            let mut buffer = [0; 64 << 10];
+            let mut offset = 0;
+            while offset < len {
+                control.check()?;
+                let n = (len - offset).min(buffer.len() as u64) as usize;
+                member.read_exact_at(offset, &mut buffer[..n])?;
+                sha.update(&buffer[..n]);
+                offset += n as u64;
+            }
+            if crate::annotations::hex(&sha.finalize()) != digest {
+                return Err(Error::Corrupt(
+                    "replication source manifest differs from its publication".into(),
+                ));
+            }
+        }
+        if !pinned {
+            files.push(member);
+        }
     }
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
@@ -1780,6 +1987,28 @@ impl Store {
         control: &crate::guard::WriteOptions,
         lease_kind: crate::history::LeaseKind,
     ) -> Result<BackupCapture> {
+        self.capture_with_pins(label, control, lease_kind, false)
+    }
+
+    /// Server-only capture. Immutable members may be held by the lease and
+    /// must be enumerated and read via replication_members and read_replication_piece.
+    #[doc(hidden)]
+    pub fn streaming_replication_capture(&self, label: &str) -> Result<BackupCapture> {
+        self.capture_with_pins(
+            label,
+            &Default::default(),
+            crate::history::LeaseKind::Capture,
+            true,
+        )
+    }
+
+    fn capture_with_pins(
+        &self,
+        label: &str,
+        control: &crate::guard::WriteOptions,
+        lease_kind: crate::history::LeaseKind,
+        streaming: bool,
+    ) -> Result<BackupCapture> {
         if self.root.is_none() || self.history.is_none() {
             return Err(Error::unsupported(
                 "backups of in-memory datasets are not supported",
@@ -1796,6 +2025,7 @@ impl Store {
             control,
             None,
             lease_kind,
+            streaming,
             &mut capture_metadata,
         )? {
             return Ok(data);
@@ -1805,6 +2035,7 @@ impl Store {
             control,
             None,
             lease_kind,
+            streaming,
             &mut capture_metadata,
         )? {
             Some((data, _)) => Ok(data),
@@ -1851,13 +2082,7 @@ impl Store {
     /// the capture's lease is dropped.
     pub fn into_backup_capture(self, label: &str) -> Result<BackupCapture> {
         let mut c = self.backup_capture(label)?;
-        let release = c.lease.release.take();
-        c.lease.release = Some(Box::new(move || {
-            if let Some(r) = release {
-                r();
-            }
-            drop(self);
-        }));
+        c.lease.hold_owner(Box::new(move || drop(self)));
         Ok(c)
     }
 
@@ -2358,7 +2583,9 @@ impl Store {
         if let Some(root) = self.root()
             && self.branching.ident.is_none()
         {
-            files.extend(capture_source_manifests(self, root, head.seq, &control)?);
+            files.extend(capture_source_manifests(
+                self, root, head.seq, &control, None,
+            )?);
         }
         files.extend(snapshot_sources);
         files.extend(history_files);
@@ -2505,6 +2732,7 @@ impl Store {
             control,
             preparation,
             crate::history::LeaseKind::Backup,
+            false,
             capture_metadata,
         )
     }
@@ -2515,6 +2743,7 @@ impl Store {
         control: &crate::guard::WriteOptions,
         preparation: Option<&crate::access::Preparation>,
         lease_kind: crate::history::LeaseKind,
+        streaming: bool,
         capture_metadata: &mut dyn FnMut() -> Result<Option<CapturedFile>>,
     ) -> Result<Option<(BackupCapture, Option<CapturedOriginal>)>> {
         let check_preparation = || preparation.map_or(Ok(()), |preparation| preparation.check());
@@ -2636,7 +2865,7 @@ impl Store {
         let branch_staging: Arc<parking_lot::Mutex<Option<tempfile::TempDir>>> =
             Arc::new(parking_lot::Mutex::new(None));
         let branch_staging_drop = branch_staging.clone();
-        let lease = LeaseGuard {
+        let mut lease = LeaseGuard {
             generation: gen_no,
             label: label.to_string(),
             release: Some(Box::new(move || {
@@ -2649,15 +2878,11 @@ impl Store {
         let gdir = root.join(&generation);
         let mut gen_files = Vec::new();
         let mut wal_head = wal_head;
-        let pins = (lease_kind == crate::history::LeaseKind::Capture)
-            .then(|| {
-                tempfile::Builder::new()
-                    .prefix(".capture-")
-                    .suffix(".tmp")
-                    .tempdir_in(&gdir)
-                    .map(Arc::new)
-            })
-            .transpose()?;
+        let mut budget =
+            (lease_kind == crate::history::LeaseKind::Capture).then(|| CaptureBudget {
+                pins: streaming.then(ReplicationPins::default),
+                ..Default::default()
+            });
         let names = match BackupCapture::partitioned_files(
             &gdir,
             Some(&snap.generation.meta),
@@ -2688,13 +2913,21 @@ impl Store {
                 gen_files.push((name, FileSource::File(f), len));
                 continue;
             }
-            let capture = |path: &Path| -> Result<(FileSource, u64)> {
-                if let Some(dir) = &pins
+            let capture = |path: &Path| -> Result<Option<(FileSource, u64)>> {
+                let f = File::open(path)?;
+                if let Some(budget) = &mut budget
                     && !APPEND_FILES.contains(&name.as_str())
                 {
-                    return ReplicationPin::capture(dir, gen_files.len(), path);
+                    // These members determine reader requirements or can be
+                    // retagged by a branch after capture.
+                    if !matches!(name.as_str(), "stats.bin" | "commit.json")
+                        && budget.pin(&format!("{generation}/{name}"), path, &f)?
+                    {
+                        return Ok(None);
+                    }
+                    let len = f.metadata()?.len();
+                    return Ok(Some((budget.retain(f)?, len)));
                 }
-                let f = File::open(path)?;
                 let len = match name.as_str() {
                     "wal.log" => wal_len,
                     "delta.vocab" => 0,
@@ -2704,15 +2937,17 @@ impl Store {
                     Some(head) => FileSource::Patched { file: f, head },
                     None => FileSource::File(f),
                 };
-                Ok((src, len))
+                Ok(Some((src, len)))
             };
-            let (src, len) = if let Some(d) = &snap.generation.meta.directory {
+            let member = if let Some(d) = &snap.generation.meta.directory {
                 super::tier::with_member(d, &gdir, &name, capture)?
             } else {
                 let mut capture = capture;
                 capture(&gdir.join(&name))?
             };
-            gen_files.push((name, src, len));
+            if let Some((src, len)) = member {
+                gen_files.push((name, src, len));
+            }
         }
         self.failpoint("backup-capture-unlocked");
         check_preparation()?;
@@ -2795,11 +3030,12 @@ impl Store {
                     *branch_staging.lock() = Some(staging);
                     (captured?, Some(retagged.value), Some(base_seq))
                 } else {
-                    let captured = super::managed_history::capture::files(
+                    let captured = super::managed_history::capture::files_for_capture(
                         &family_root,
                         self.owner_dataset_id(),
                         installed,
                         control,
+                        budget.as_mut(),
                     );
                     control.check()?;
                     check_preparation()?;
@@ -2907,7 +3143,13 @@ impl Store {
         files.extend(index_settings);
         files.extend(import_journal);
         if self.branching.ident.is_none() {
-            files.extend(capture_source_manifests(self, root, head.seq, control)?);
+            files.extend(capture_source_manifests(
+                self,
+                root,
+                head.seq,
+                control,
+                budget.as_mut(),
+            )?);
         }
         files.extend(snapshot_sources);
         files.extend(history_files);
@@ -2931,6 +3173,13 @@ impl Store {
         check_preparation()?;
         if !self.same_managed_state(&managed_state) {
             return Ok(None);
+        }
+        if let Some(pins) = budget.and_then(|b| b.pins) {
+            lease.release = Some(Box::new(CaptureOwner {
+                inner: lease.release.take(),
+                pins: Some(pins),
+                owner: None,
+            }));
         }
         Ok(Some((
             BackupCapture {
@@ -5826,54 +6075,275 @@ mod tests {
     }
 
     #[test]
-    fn four_replication_captures_release_their_private_links() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("db");
-        let store = Store::open(&root, StoreOptions::default()).unwrap();
-        ins(&store, 1);
-        let captures: Vec<_> = (0..4)
-            .map(|i| store.replication_capture(&format!("r{i}")).unwrap())
-            .collect();
-        let mut paths = Vec::new();
-        for capture in &captures {
-            let mut pins = 0;
-            for file in &capture.files {
-                if let FileSource::Pinned(pin) = &file.src {
-                    pins += 1;
-                    paths.push(pin.path());
-                    assert!(file.src.descriptor().is_none());
-                    assert!(pin.path().is_file());
-                }
+    fn simultaneous_replication_captures_bound_source_and_publication_handles() {
+        use crate::store::source_manifests::{ANNOTATION, DIRECTORY};
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("db");
+        let store = history_store(&root);
+        let sources = root.join(DIRECTORY);
+        std::fs::create_dir_all(&sources).unwrap();
+        let settings = crate::evidence::Settings::default();
+        let canonical = settings.canonical(&crate::task::Control::none()).unwrap();
+        for i in 0..48 {
+            let bytes = format!("source-{i}");
+            let message = format!(
+                "{ANNOTATION}{}",
+                crate::annotations::hex(&Sha256::digest(bytes.as_bytes()))
+            );
+            store
+                .replace_with(
+                    crate::store::ReplaceTarget::Default,
+                    &[crate::io::Source::from_bytes(
+                        format!("<urn:s> <urn:p> <urn:v{i}> .").into_bytes(),
+                        oxrdfio::RdfFormat::NTriples,
+                        None,
+                    )],
+                    crate::commit::CommitKind::Load,
+                    &crate::guard::WriteOptions {
+                        message: Some(message.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            std::fs::write(
+                sources.join(format!("{}.json", store.head_commit().seq)),
+                bytes,
+            )
+            .unwrap();
+            store
+                .enable_managed(
+                    crate::managed::OwnerKind::Evidence,
+                    crate::managed::OwnerEntry::for_settings(
+                        1,
+                        settings.managed_graphs(),
+                        canonical.bytes(),
+                    ),
+                    canonical.bytes(),
+                )
+                .unwrap();
+        }
+        std::fs::write(sources.join("999999.json"), "future").unwrap();
+        let captures = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..4)
+                .map(|i| {
+                    let store = &store;
+                    scope.spawn(move || {
+                        store
+                            .streaming_replication_capture(&format!("r{i}"))
+                            .unwrap()
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut retained = 0;
+        for cap in &captures {
+            // A downstream exhaustive match must continue to compile.
+            retained += cap
+                .files
+                .iter()
+                .filter(|f| match &f.src {
+                    FileSource::File(_) | FileSource::Patched { .. } => true,
+                    FileSource::Bytes(_) => false,
+                })
+                .count();
+            assert_eq!(
+                cap.replication_members()
+                    .filter(|(path, _, _)| path.starts_with(DIRECTORY))
+                    .count(),
+                48
+            );
+            assert!(
+                cap.files
+                    .iter()
+                    .filter(|f| f.path.contains("/generations/"))
+                    .count()
+                    >= 48
+            );
+            assert!(
+                !cap.replication_members()
+                    .any(|(path, _, _)| path == "source-manifests/999999.json")
+            );
+        }
+        assert!(retained <= 4 * 12, "{retained} retained descriptors");
+        for prefix in [DIRECTORY, "evidence-history/"] {
+            let (name, _, _) = captures[0]
+                .replication_members()
+                .find(|(path, _, _)| {
+                    path.starts_with(prefix)
+                        && (prefix == DIRECTORY || path.contains("/generations/"))
+                })
+                .unwrap();
+            let before = std::fs::read(root.join(name)).unwrap();
+            super::super::write_atomic(&root.join(name), b"replacement").unwrap();
+            for cap in &captures {
+                let mut got = vec![0; before.len()];
+                cap.read_replication_piece(name, 0, &mut got).unwrap();
+                assert_eq!(got, before);
             }
-            assert!(pins > 10);
+            if prefix != DIRECTORY {
+                super::super::write_atomic(&root.join(name), &before).unwrap();
+            }
         }
         drop(captures);
-        assert!(paths.iter().all(|p| !p.exists()));
+        assert!(matches!(
+            store.streaming_replication_capture("substitution"),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(leases(&store), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_pins_check_identity_and_follow_the_last_reader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path(), StoreOptions::default()).unwrap();
+        ins(&store, 1);
+        let expected = store.replication_capture("legacy").unwrap();
+        let mut capture = store.streaming_replication_capture("streaming").unwrap();
+        capture.lease.hold_owner(Box::new(|| {}));
+        let pins = capture.pins().unwrap();
+        assert!(!pins.files.is_empty());
+        assert_eq!(expected.files.len(), capture.replication_members().count());
+        for file in &expected.files {
+            let mut wanted = vec![0; file.len as usize];
+            let mut got = vec![0; wanted.len()];
+            file.read_exact_at(0, &mut wanted).unwrap();
+            capture
+                .read_replication_piece(&file.path, 0, &mut got)
+                .unwrap();
+            assert_eq!(got, wanted);
+        }
+        let (name, pin) = pins.files.iter().find(|(_, p)| p.len > 0).unwrap();
+        let dir = pin.path.parent().unwrap().to_owned();
+        super::super::write_atomic(&pin.path, &vec![0; pin.len as usize]).unwrap();
+        assert_eq!(
+            capture
+                .read_replication_piece(name, 0, &mut [0])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        drop(capture);
+        assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_link_count_can_exceed_the_descriptor_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("data");
+        File::create(&source).unwrap().set_len(1 << 20).unwrap();
+        let mut budget = CaptureBudget {
+            pins: Some(ReplicationPins::default()),
+            ..Default::default()
+        };
+        let file = File::open(&source).unwrap();
+        let count = CaptureBudget::MAX_DESCRIPTORS * 4;
+        for i in 0..count {
+            assert!(budget.pin(&format!("range-{i}"), &source, &file).unwrap());
+        }
+        drop(file);
+        std::fs::remove_file(&source).unwrap();
+        assert_eq!((budget.bytes, budget.descriptors), (0, 0));
+        let pins = budget.pins.unwrap();
+        assert_eq!(pins.files.len(), count);
+        for pin in pins.files.values() {
+            assert_eq!(pin.open().unwrap().metadata().unwrap().len(), 1 << 20);
+        }
     }
 
     #[test]
-    fn replication_pins_survive_replacement_without_retained_descriptors() {
+    fn replication_descriptor_admission_refuses_before_open_file_exhaustion() {
+        let mut budget = CaptureBudget::default();
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("member");
-        std::fs::write(&path, b"first").unwrap();
-        let dir = Arc::new(tempfile::tempdir_in(root.path()).unwrap());
-        let (src, len) = ReplicationPin::capture(&dir, 0, &path).unwrap();
-        let member = CapturedFile {
-            src,
-            len,
-            kind: FileKind::Immutable,
-            path: "member".into(),
+        let path = root.path().join("large");
+        File::create(&path).unwrap().set_len(1 << 20).unwrap();
+        let files = (0..CaptureBudget::MAX_DESCRIPTORS)
+            .map(|_| budget.retain(File::open(&path).unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), budget.descriptors);
+        assert!(matches!(
+            budget.retain(File::open(&path).unwrap()),
+            Err(Error::Conflict(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replication_reads_cold_members_after_cross_device_cache_eviction() {
+        use crate::store::{
+            CompactOptions, PartialMode,
+            tier::{SegmentBackend, SegmentTier},
         };
-        assert!(member.src.descriptor().is_none());
-        std::fs::remove_file(&path).unwrap();
-        std::fs::write(&path, b"other").unwrap();
-        let mut buf = [0; 5];
-        member.read_exact_at(0, &mut buf).unwrap();
-        assert_eq!(&buf, b"first");
-        std::fs::rename(&path, dir.path().join("0")).unwrap();
-        assert!(member.read_exact_at(0, &mut buf).is_err());
-        drop(member);
-        assert_eq!(Arc::strong_count(&dir), 1);
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        #[derive(Default)]
+        struct Backend(parking_lot::Mutex<BTreeMap<String, Vec<u8>>>);
+        impl SegmentBackend for Backend {
+            fn id(&self) -> uuid::Uuid {
+                uuid::Uuid::from_u128(1)
+            }
+            fn create(&self, key: &str, _: u64, data: &mut dyn Read) -> Result<String> {
+                let mut bytes = Vec::new();
+                data.read_to_end(&mut bytes)?;
+                self.0.lock().insert(key.into(), bytes);
+                Ok("1".into())
+            }
+            fn get(&self, key: &str, _: &str) -> Result<Box<dyn Read + Send>> {
+                Ok(Box::new(std::io::Cursor::new(self.0.lock()[key].clone())))
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let Ok(cache) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        if tmp.path().metadata().unwrap().dev() == cache.path().metadata().unwrap().dev() {
+            return;
+        }
+        let tier = SegmentTier::open(cache.path(), Arc::new(Backend::default()), 1 << 20).unwrap();
+        let store = Store::open(
+            &tmp.path().join("db"),
+            StoreOptions {
+                segment_tier: Some(tier.clone()),
+                cache_bytes: 0,
+                result_cache_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upd(
+            &store,
+            "INSERT DATA { <urn:s> <urn:p> <urn:o> . GRAPH <urn:g> { <urn:s> <urn:q> <urn:x> } }",
+        );
+        store
+            .compact_with(&CompactOptions {
+                format6: true,
+                partial: Some(PartialMode::Always),
+                ..Default::default()
+            })
+            .unwrap();
+        let capture = store.streaming_replication_capture("tiered").unwrap();
+        assert!(capture.pins().unwrap().directories.len() >= 2);
+        let cached = || {
+            std::fs::read_dir(cache.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|x| x == "dat"))
+                .count()
+        };
+        assert!(cached() > 0);
+        tier.evict().unwrap();
+        assert_eq!(cached(), 0);
+        let restored = tmp.path().join("restored");
+        capture.write_to(&restored).unwrap();
+        assert_eq!(
+            dump(&Store::open(&restored, StoreOptions::default()).unwrap()),
+            dump(&store)
+        );
     }
 
     #[test]

@@ -61,7 +61,7 @@ impl ProtectedVersions {
     pub async fn verify_manifest(&self, repo: &Repository, ctl: &Ctl) -> Result<Manifest> {
         ctl.check()?;
         self.check(repo)?;
-        self.read(repo, &repo.security().await?).await
+        self.read(repo, &repo.security().await?, ctl).await
     }
 
     /// Verify the pinned metadata, then compare the current version IDs. Only
@@ -124,10 +124,11 @@ impl ProtectedVersions {
         &self,
         repo: &Repository,
         security: &crate::security::Security,
+        ctl: &Ctl,
     ) -> Result<Manifest> {
         self.check(repo)?;
         let (m, _, digest) = repo
-            .protected_manifest(&self.name, Some(&self.manifest), security)
+            .protected_manifest(&self.name, Some(&self.manifest), security, ctl)
             .await?;
         let ids = blob_ids(&m);
         if digest != self.manifest_sha256
@@ -162,7 +163,8 @@ impl Repository {
             ));
         }
         let security = self.security().await?;
-        let (m, version, manifest_sha256) = self.protected_manifest(name, None, &security).await?;
+        let (m, version, manifest_sha256) =
+            self.protected_manifest(name, None, &security, ctl).await?;
         let blobs = futures::stream::iter(blob_ids(&m).into_iter().map(str::to_owned))
             .boxed()
             .map(|id| async move {
@@ -228,6 +230,7 @@ impl Repository {
         name: &str,
         version: Option<&String>,
         security: &crate::security::Security,
+        ctl: &Ctl,
     ) -> Result<(Manifest, String, String)> {
         let mut opts = RetentionHead::options();
         opts.head = false;
@@ -252,6 +255,7 @@ impl Repository {
             &m,
             &self.marker,
             sparkles_core::formats::READABLE_INDEX_FORMATS,
+            ctl,
         )?;
         Ok((m, actual, crate::blob::blob_id(&stored)))
     }

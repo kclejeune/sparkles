@@ -66,7 +66,7 @@ pub(crate) fn check_version(m: &Manifest) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate(m: &Manifest, piece: u64, formats: &[u32]) -> Result<()> {
+pub(crate) fn validate(m: &Manifest, piece: u64, formats: &[u32], ctl: &crate::Ctl) -> Result<()> {
     check_version(m)?;
     let server = m.dataset.kind == "server";
     if !layout::valid_backup_name(&m.name)
@@ -100,10 +100,11 @@ pub(crate) fn validate(m: &Manifest, piece: u64, formats: &[u32]) -> Result<()> 
                 "invalid or duplicate dataset in run",
             ));
         }
-        crate::manifest::validate(ds, piece, formats)?;
+        crate::manifest::validate_controlled(ds, piece, formats, ctl)?;
     }
     let mut paths = HashSet::new();
     for f in &m.files {
+        ctl.check()?;
         if !(f.path == "config.json"
             || (server
                 && (SERVER_FILES.contains(&f.path.as_str())

@@ -27,6 +27,9 @@ use std::sync::Arc;
 
 /// The most runs merged at once.
 pub(super) const FAN_IN: usize = 64;
+/// Stop opening input files well before a final merge. One additional
+/// descriptor is needed for the writer during compaction.
+const LIVE_RUNS: usize = 32;
 /// The least buffer that a run holds before it is written.
 const MIN_RUN_BYTES: u64 = 64 << 10;
 /// The fewest rows a run holds unless its input ends.
@@ -75,6 +78,7 @@ impl Key {
 /// Credit follows a file through every pass. While producing a merged file
 /// both its key and the keys of every input are live.
 struct Run {
+    depth: usize,
     file: Arc<SpillRun>,
     _credit: OwnedCharge,
 }
@@ -91,6 +95,7 @@ pub(super) struct External {
     sort: Node,
     keys: Keys,
     runs: Vec<Run>,
+    internal: bool,
     /// The sort footprint at which a run is written.
     threshold: u64,
     /// The rows of a run's frames, which let [`FAN_IN`] frames share a quarter of the
@@ -163,6 +168,7 @@ impl External {
             sort,
             keys,
             runs: Vec::new(),
+            internal: false,
             threshold: 0,
             frame_rows: crate::spill::FRAME_ROWS,
             merge: None,
@@ -308,6 +314,10 @@ impl External {
         let mut piece = usize::MAX;
         let mut at = 0;
         while at < table.len {
+            // A failed merge cannot be retried as a smaller sort piece.
+            if self.runs.len() == LIVE_RUNS {
+                self.compact(ctx)?;
+            }
             // Earlier pieces may have grown the value cache or retained run handles.
             let fit = usize::try_from(
                 ctx.memory_room()
@@ -356,7 +366,11 @@ impl External {
         let mut raw = matches!(self.keys, Keys::Raw(_))
             .then(|| ctx.charge(Self::raw_scratch_bytes(piece.charge.bytes(), n)))
             .transpose()?;
-        piece.table = exec::sort_run(ctx, &self.sort, piece.table, report)?;
+        if self.internal {
+            self.sort_internal(ctx, &mut piece)?;
+        } else {
+            piece.table = exec::sort_run(ctx, &self.sort, piece.table, report)?;
+        }
         // Raw Sort can add order metadata. Keep that part of its credit.
         piece
             .charge
@@ -392,6 +406,7 @@ impl External {
         self.written = self.written.saturating_add(run.bytes());
         self.run_count += 1;
         self.runs.push(Run {
+            depth: 0,
             file: Arc::new(run),
             _credit: credit,
         });
@@ -457,6 +472,78 @@ impl External {
         }
     }
 
+    // DISTINCT tuples are scratch space. Their caller admits the raw
+    // permutation and duplicate columns. Only the GROUP result is output.
+    fn sort_internal(&self, ctx: &Ctx, piece: &mut Buffer) -> Result<()> {
+        ctx.check()?;
+        ctx.check_rows(piece.table.len)?;
+        piece.table.sort_by_vars(&self.columns);
+        ctx.check()
+    }
+
+    // Merge the shallowest adjacent siblings first. Equal-depth pairs
+    // carry to the next level, so appending many runs does not repeatedly
+    // rewrite a large prefix. Adjacency preserves ties. Use two inputs
+    // during ingestion since the unsorted buffer is still charged.
+    fn compact(&mut self, ctx: &Arc<Ctx>) -> Result<()> {
+        ctx.check()?;
+        let at = self
+            .runs
+            .windows(2)
+            .enumerate()
+            .min_by_key(|(_, pair)| {
+                let (a, b) = (pair[0].depth, pair[1].depth);
+                (a != b, a.max(b))
+            })
+            .expect("at least two runs")
+            .0;
+        let _handles = ctx.charge((2 * size_of::<Run>()) as u64)?;
+        let pair: Vec<_> = self.runs.drain(at..at + 2).collect();
+        let original = pair.iter().map(|r| r.file.max_frame_rows()).max().unwrap();
+        let merged = self.merge_group(ctx, pair, original, 2, self.run_bytes())?;
+        self.passes = self.passes.max(merged.depth);
+        self.runs.insert(at, merged);
+        Ok(())
+    }
+
+    fn merge_group(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        group: Vec<Run>,
+        original: usize,
+        fan_in: usize,
+        credit_bytes: u64,
+    ) -> Result<Run> {
+        let depth = group.iter().map(|r| r.depth).max().unwrap() + 1;
+        let credit = OwnedCharge::new(ctx, credit_bytes)?;
+        let short = group
+            .iter()
+            .map(|r| usize::from(r.file.source_frame_rows))
+            .max()
+            .expect("nonempty merge group");
+        let frame_rows = self.merge_frame_rows(ctx, &group, original, fan_in);
+        let _writer = ctx.charge(self.frame_writer_bytes(frame_rows))?;
+        let mut out = Buffer::new(ctx, &self.columns, frame_rows)?;
+        let mut merger = Merger::new(ctx, group, &self.keys, self.columns.len())?;
+        let mut writer = self.query.create(SpillKind::SortRun, self.columns.len())?;
+        merger.write(
+            ctx,
+            &self.keys,
+            &mut out.table.cols,
+            &mut writer,
+            short,
+            frame_rows,
+        )?;
+        let mut run = writer.finish()?;
+        run.source_frame_rows = short as u16;
+        self.written = self.written.saturating_add(run.bytes());
+        Ok(Run {
+            depth,
+            file: Arc::new(run),
+            _credit: credit,
+        })
+    }
+
     /// Merge the runs down to [`FAN_IN`] or to what memory holds, then start the
     /// final merge.
     pub(super) fn finish(&mut self, ctx: &Arc<Ctx>) -> Result<()> {
@@ -507,32 +594,13 @@ impl External {
                 .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
             while old.len() > 1 {
                 let group: Vec<_> = old.by_ref().take(fan_in).collect();
-                let credit = OwnedCharge::new(ctx, self.merge_run_bytes())?;
-                let short = group
-                    .iter()
-                    .map(|r| usize::from(r.file.source_frame_rows))
-                    .max()
-                    .expect("nonempty merge group");
-                let frame_rows = self.merge_frame_rows(ctx, &group, original, fan_in);
-                let _writer = ctx.charge(self.frame_writer_bytes(frame_rows))?;
-                let mut out = Buffer::new(ctx, &self.columns, frame_rows)?;
-                let mut merger = Merger::new(ctx, group, &self.keys, self.columns.len())?;
-                let mut writer = self.query.create(SpillKind::SortRun, self.columns.len())?;
-                merger.write(
+                runs.push(self.merge_group(
                     ctx,
-                    &self.keys,
-                    &mut out.table.cols,
-                    &mut writer,
-                    short,
-                    frame_rows,
-                )?;
-                let mut run = writer.finish()?;
-                run.source_frame_rows = short as u16;
-                self.written = self.written.saturating_add(run.bytes());
-                runs.push(Run {
-                    file: Arc::new(run),
-                    _credit: credit,
-                });
+                    group,
+                    original,
+                    fan_in,
+                    self.merge_run_bytes(),
+                )?);
             }
             runs.extend(old);
             self.passes += 1;
@@ -593,6 +661,7 @@ impl DistinctRows {
         let vars: Vec<_> = (0..width as VarId).collect();
         let node = Node::leaf(Kind::Sort(vars.clone()), vars.clone(), 1.0, String::new());
         let mut sort = External::new(ctx, &node, &vars).expect("spill enabled");
+        sort.internal = true;
         sort.start(ctx);
         let capacity = (ctx.memory_room() / 16 / (width as u64 * 8)).clamp(1, 65536) as usize;
         Ok(Self {
@@ -628,7 +697,11 @@ impl DistinctRows {
         Ok(())
     }
 
-    pub(in crate::sparql) fn count(mut self, ctx: &Arc<Ctx>, counts: &mut [u64]) -> Result<()> {
+    pub(in crate::sparql) fn count(
+        mut self,
+        ctx: &Arc<Ctx>,
+        counts: &mut [u64],
+    ) -> Result<(u64, usize)> {
         let mut previous = Vec::<Id>::with_capacity(self.sort.width);
         let mut visit = |b: &Buffer| -> Result<()> {
             for row in 0..b.table.len {
@@ -650,22 +723,23 @@ impl DistinctRows {
             Ok(())
         };
         let Some(mut tail) = self.pending.take() else {
-            return Ok(());
+            return Ok((0, 0));
         };
         if !self.sort.spilled() {
             let _scratch = ctx.charge(External::raw_scratch_bytes(
                 tail.charge.bytes(),
                 tail.table.len,
             ))?;
-            tail.table = exec::sort_run(ctx, &self.sort.sort, tail.table, &mut Report::default())?;
-            return visit(&tail);
+            self.sort.sort_internal(ctx, &mut tail)?;
+            visit(&tail)?;
+            return Ok((0, 0));
         }
         self.sort.write_run(ctx, tail)?;
         self.sort.finish(ctx)?;
         while let Some(batch) = self.sort.next(ctx, self.capacity)? {
             visit(&batch)?;
         }
-        Ok(())
+        Ok((self.sort.written, self.sort.passes))
     }
 }
 
@@ -1169,6 +1243,156 @@ mod head_reload_tests {
         ctx.spill = Some(Arc::new(spill.query(limit)));
         ctx.enable_cursor_accounting().unwrap();
         (spill, ctx.into_shared())
+    }
+
+    #[test]
+    fn bounded_ingestion_keeps_ties_and_releases_cancelled_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        // Both concurrent queries must be able to reserve their first
+        // 64 MiB extent. Keep the per-query disk limit unchanged.
+        let spill = Spill::open(&SpillOptions {
+            dir: dir.path().to_path_buf(),
+            max_bytes: 128 << 20,
+            query_bytes: 64 << 20,
+            min_free_bytes: 0,
+            encrypted: true,
+        })
+        .unwrap();
+        std::thread::scope(|scope| {
+            for cancel in [false, true] {
+                let spill = &spill;
+                scope.spawn(move || {
+                    let store = Store::in_memory(StoreOptions::default());
+                    let mut ctx = Ctx::new(store.snapshot());
+                    ctx.mem_limit = 1 << 20;
+                    ctx.spill = Some(Arc::new(spill.query(None)));
+                    ctx.enable_cursor_accounting().unwrap();
+                    let ctx = ctx.into_shared();
+                    let vars = [ctx.var("k"), ctx.var("pos")];
+                    let node = Node::leaf(
+                        Kind::OrderBy {
+                            keys: vec![(Expr::Var(vars[0]), true)],
+                            limit: Some(91),
+                        },
+                        vars.to_vec(),
+                        1.0,
+                        String::new(),
+                    );
+                    let baseline = ctx.live_bytes();
+                    let mut top = External::new(&ctx, &node, &vars).unwrap();
+                    top.start(&ctx);
+                    let mut distinct = DistinctRows::new(&ctx, 2).unwrap();
+                    distinct.capacity = 2;
+                    for i in 0..(LIVE_RUNS * 4) {
+                        let mut batch = Buffer::new(&ctx, &vars, 1).unwrap();
+                        batch.table.push_row(&[Id::bnode(0), Id::bnode(i as u64)]);
+                        top.write_run(&ctx, batch).unwrap();
+                        for j in 0..2 {
+                            distinct
+                                .push(&ctx, 0, std::iter::once(Id::bnode(((i + j) % 41) as u64)))
+                                .unwrap();
+                        }
+                        assert!(top.runs.len() <= LIVE_RUNS);
+                        assert!(distinct.sort.runs.len() <= LIVE_RUNS);
+                    }
+                    assert!(top.passes > 0 && distinct.sort.passes > 0);
+                    let mut counts = [0];
+                    if cancel {
+                        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        assert!(top.compact(&ctx).is_err());
+                        assert!(distinct.count(&ctx, &mut counts).is_err());
+                    } else {
+                        let (bytes, passes) = distinct.count(&ctx, &mut counts).unwrap();
+                        assert_eq!(counts, [41]);
+                        assert!(bytes > 0 && passes > 1);
+                        top.finish(&ctx).unwrap();
+                        let mut positions = Vec::new();
+                        while let Some(batch) = top.next(&ctx, 15).unwrap() {
+                            positions.extend_from_slice(&batch.table.cols[1]);
+                        }
+                        assert_eq!(positions, (0..91).map(Id::bnode).collect::<Vec<_>>());
+                    }
+                    drop(top);
+                    assert_eq!(ctx.live_bytes(), baseline);
+                });
+            }
+        });
+        assert_eq!(spill.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn internal_distinct_tuples_do_not_consume_produced_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spill, _) = sort_context(dir.path(), false);
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = 256 << 10;
+        ctx.max_rows_produced = 1;
+        ctx.spill = Some(Arc::new(spill.query(None)));
+        ctx.enable_cursor_accounting().unwrap();
+        let ctx = ctx.into_shared();
+        for n in [20, 4096] {
+            let mut rows = DistinctRows::new(&ctx, 2).unwrap();
+            for i in 0..n {
+                rows.push(&ctx, 0, std::iter::once(Id::bnode(i % 13)))
+                    .unwrap();
+            }
+            let mut counts = [0];
+            let (bytes, _) = rows.count(&ctx, &mut counts).unwrap();
+            assert_eq!(counts, [13]);
+            assert_eq!(bytes > 0, n == 4096);
+            assert_eq!(ctx.rows_produced(), 0);
+            assert!(ctx.check_output_rows(2).is_err());
+        }
+        assert_eq!(spill.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn group_reports_distinct_merges_on_its_only_output_page() {
+        use super::super::{CursorOptions, FallbackPolicy, Operator};
+        use crate::sparql::{plan::Agg, table::Table};
+        let dir = tempfile::tempdir().unwrap();
+        let (spill, ctx) = sort_context(dir.path(), false);
+        let v = ctx.var("v");
+        let count = ctx.var("count");
+        let mut input = Table::new(vec![v]);
+        for i in 0..4096 {
+            input.push_row(&[Id::bnode(i % 123)]);
+        }
+        let values = Node::leaf(Kind::Values(input), vec![v], 4096.0, String::new());
+        let mut node = Node::leaf(
+            Kind::Group {
+                keys: Vec::new(),
+                aggs: vec![(
+                    count,
+                    Agg {
+                        func: spargebra::algebra::AggregateFunction::Count,
+                        expr: Some(Expr::Var(v)),
+                        distinct: true,
+                        fold: None,
+                        registered: None,
+                    },
+                )],
+            },
+            vec![count],
+            1.0,
+            String::new(),
+        );
+        node.children.push(values);
+        let mut root = Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+        let options = CursorOptions {
+            batch_rows: 64,
+            ..Default::default()
+        };
+        let batch = root.next(&ctx, &options, 1).unwrap().unwrap();
+        assert_eq!(batch.table.cols[0], [Id::from_i64(123).unwrap()]);
+        let counters = root.info.counters.as_ref().unwrap();
+        let written = ctx.spill.as_ref().unwrap().written_bytes();
+        assert!(written > 0);
+        assert_eq!(counters["spilledBytes"], written);
+        assert!(counters["spillPasses"].as_u64().unwrap() >= 2);
+        assert!(root.next(&ctx, &options, 1).unwrap().is_none());
+        assert_eq!(spill.reserved_bytes(), 0);
     }
 
     #[test]
@@ -2227,6 +2451,7 @@ fn spill_merge_head_admits_wide_order_keys_incrementally() {
         Merger::new(
             &ctx,
             vec![Run {
+                depth: 0,
                 file: run,
                 _credit: OwnedCharge::new(&ctx, 0).unwrap()
             }],
@@ -2354,6 +2579,7 @@ fn assert_spill_merge_keeps_geometry_key(column_key: bool) {
     let runs = runs
         .into_iter()
         .map(|file| Run {
+            depth: 0,
             file,
             _credit: OwnedCharge::new(&ctx, 0).unwrap(),
         })

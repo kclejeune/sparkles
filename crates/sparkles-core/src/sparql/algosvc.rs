@@ -1909,7 +1909,7 @@ fn rows(
             let (coef, tri) = if spec.graphalytics {
                 (algo::triangles::clustering_graphalytics(g, par, ctl)?, None)
             } else {
-                let r = algo::triangles::clustering(g, par, ctl)?;
+                let r = algo::triangles::clustering_u64(g, par, ctl)?;
                 (r.coefficient, Some(r.triangles))
             };
             let (c_coef, c_tri) = (b.col(o.coefficient), b.col(o.triangles));

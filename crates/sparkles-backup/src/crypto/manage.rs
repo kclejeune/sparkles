@@ -679,10 +679,11 @@ impl Repository {
                 .map(|entry| entry.manifest)
                 .collect::<Result<Vec<_>>>()?;
             for manifest in &manifests {
-                crate::manifest::validate(
+                crate::manifest::validate_controlled(
                     manifest,
                     self.marker.piece_bytes,
                     sparkles_core::formats::READABLE_INDEX_FORMATS,
+                    ctl,
                 )?;
             }
             if manifests.iter().any(|m| {

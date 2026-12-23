@@ -189,7 +189,7 @@ impl Repository {
                     continue;
                 }
             }
-            check_manifest(self, &source)?;
+            check_manifest(self, &source, ctl)?;
             if let Some(existing) = find_manifest(destination, &source.name).await? {
                 verify_existing(
                     destination,
@@ -240,7 +240,7 @@ impl Repository {
                 copied.stats.added_bytes += m.stats.added_bytes;
             }
             copied.members = members;
-            check_manifest(destination, &copied)?;
+            check_manifest(destination, &copied, ctl)?;
             guards.0.check_live().await?;
             ctl.check()?;
             let (body, _) = crate::manifest::encode(&copied, &transfer.target_security, ctl)?;
@@ -424,14 +424,14 @@ impl Transfer<'_> {
     }
 }
 
-fn check_manifest(repo: &Repository, manifest: &Manifest) -> Result<()> {
+fn check_manifest(repo: &Repository, manifest: &Manifest, ctl: &Ctl) -> Result<()> {
     if manifest.repository_id != repo.id() {
         return Err(BackupError::invalid_backup(
             "repositoryId",
             "does not match the repository marker",
         ));
     }
-    crate::manifest::validate_for_repo(manifest, &repo.marker, READABLE_INDEX_FORMATS)
+    crate::manifest::validate_for_repo(manifest, &repo.marker, READABLE_INDEX_FORMATS, ctl)
 }
 
 async fn find_manifest(repo: &Repository, name: &str) -> Result<Option<Manifest>> {
@@ -449,7 +449,7 @@ async fn verify_existing(
     security: &Security,
     ctl: &Ctl,
 ) -> Result<()> {
-    check_manifest(repo, &existing)?;
+    check_manifest(repo, &existing, ctl)?;
     // A copy preserves source metadata. Repository ids, encryption and blob ids
     // depend on the destination. Compare the complete plaintext file descriptions.
     let mut comparable = existing.clone();

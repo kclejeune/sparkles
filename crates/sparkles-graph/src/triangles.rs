@@ -12,7 +12,12 @@ use crate::Result;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The number of triangles each node is on.
-pub fn count(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<u64>> {
+pub fn count(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<u32>> {
+    count_view(g.as_view(), par, ctl)
+}
+
+/// Counts without the legacy 32-bit result limit.
+pub fn count_u64(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<u64>> {
     count_u64_view(g.as_view(), par, ctl)
 }
 
@@ -217,6 +222,12 @@ fn large<'a>(
 
 pub struct Clustering {
     pub coefficient: Vec<f64>,
+    pub triangles: Vec<u32>,
+}
+
+/// Clustering with wide per-node triangle counts.
+pub struct WideClustering {
+    pub coefficient: Vec<f64>,
     pub triangles: Vec<u64>,
 }
 
@@ -228,9 +239,36 @@ pub fn clustering(g: &Graph, par: &Par, ctl: &Control) -> Result<Clustering> {
 
 #[doc(hidden)]
 pub fn clustering_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Clustering> {
+    let (coefficient, triangles) = clustering_with(g, par, ctl, checked_u32_counts)?;
+    Ok(Clustering {
+        coefficient,
+        triangles,
+    })
+}
+
+/// Clustering without the legacy 32-bit result limit.
+pub fn clustering_u64(g: &Graph, par: &Par, ctl: &Control) -> Result<WideClustering> {
+    clustering_u64_view(g.as_view(), par, ctl)
+}
+
+#[doc(hidden)]
+pub fn clustering_u64_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<WideClustering> {
+    let (coefficient, triangles) = clustering_with(g, par, ctl, wide_counts)?;
+    Ok(WideClustering {
+        coefficient,
+        triangles,
+    })
+}
+
+fn clustering_with<T>(
+    g: GraphView<'_>,
+    par: &Par,
+    ctl: &Control,
+    convert: fn(&[AtomicU64], &Control) -> Result<Vec<T>>,
+) -> Result<(Vec<f64>, Vec<T>)> {
     let s = g.simple_view(Some(par), ctl)?;
     let counts = count_in_u64(&s, par, ctl)?;
-    let triangles = wide_counts(&counts, ctl)?;
+    let triangles = convert(&counts, ctl)?;
     let mut coefficient = Buffer::new("clustering-output", s.n(), ctl)?;
     let mut work = Work::new(ctl)?;
     for u in 0..s.n() as u32 {
@@ -243,10 +281,7 @@ pub fn clustering_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Clu
         })?;
     }
     drop(counts);
-    Ok(Clustering {
-        coefficient: coefficient.into_output(),
-        triangles,
-    })
+    Ok((coefficient.into_output(), triangles))
 }
 
 /// Out-of-line polling loop for directed triangle merges whose node exceeds one interval.
@@ -572,15 +607,29 @@ mod tests {
         let _lcc = clustering_graphalytics(&g, &Par::single(), &ctl).unwrap();
         assert_eq!(10_000 - ctl.remaining(), 800);
 
+        let legacy = Control::unlimited();
+        let old: Vec<u32> = count(&g, &Par::single(), &legacy).unwrap();
+        let Clustering {
+            triangles,
+            coefficient,
+        } = clustering(&g, &Par::single(), &legacy).unwrap();
+        let wide = clustering_u64(&g, &Par::single(), &legacy).unwrap();
+        assert_eq!(old, triangles);
+        assert_eq!(
+            wide.triangles,
+            old.into_iter().map(u64::from).collect::<Vec<_>>()
+        );
+        assert_eq!(coefficient, wide.coefficient);
+
         // The symmetric simple CSR is borrowed. Only the 800-byte counts
         // remain charged after releasing the 800-byte atomic scratch.
         let ctl = make_ctl(10_000);
-        let _t = count(&g, &Par::single(), &ctl).unwrap();
+        let _t: Vec<u64> = count_u64(&g, &Par::single(), &ctl).unwrap();
         assert_eq!(10_000 - ctl.remaining(), 800);
 
         // Clustering retains the counts and the coefficients.
         let ctl = make_ctl(10_000);
-        let _c = clustering(&g, &Par::single(), &ctl).unwrap();
+        let _c = clustering_u64(&g, &Par::single(), &ctl).unwrap();
         assert_eq!(10_000 - ctl.remaining(), 800 + 800);
 
         // Two clustering calls sharing a 5,500-byte budget both succeed once the first
@@ -627,7 +676,7 @@ mod tests {
                     adj[b as usize][a as usize] = true;
                 }
             }
-            let mut want = vec![0u64; n as usize];
+            let mut want = vec![0u32; n as usize];
             for a in 0..n as usize {
                 for b in a + 1..n as usize {
                     for c in b + 1..n as usize {

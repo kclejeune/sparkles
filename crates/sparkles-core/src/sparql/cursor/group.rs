@@ -172,6 +172,7 @@ impl Group {
                     .output(ctx, vars, cap)?
                     .expect("nonempty pass");
                 self.spilled = self.grouping.spilled;
+                self.passes = self.grouping.passes;
                 let mut output = Buffer { table, charge };
                 output.reconcile()?;
                 return Ok(Some(output));

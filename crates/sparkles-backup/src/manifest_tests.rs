@@ -82,6 +82,57 @@ fn parse_refuses_what_it_cannot_read() {
 }
 
 #[test]
+fn paged_manifest_has_a_separate_registry_entry() {
+    let framing = sparkles_core::formats::KINDS
+        .iter()
+        .find(|kind| kind.id == "backup-manifest-pages")
+        .unwrap();
+    assert_eq!(framing.writes, 1);
+    assert_eq!(framing.reads, &[1]);
+    assert_eq!(sparkles_core::formats::BACKUP_MANIFEST.writes, 2);
+    assert!(pages::check_version_byte(framing.writes as u8).is_ok());
+    assert!(pages::check_version_byte(2).is_err());
+}
+
+#[test]
+fn large_retained_inventory_checks_paths_and_cancellation() {
+    let mut m = good();
+    m.requires.push(crate::history::FEATURE.into());
+    let mut history = file("history.json", &[1]);
+    history.kind = sparkles_core::store::FileKind::Meta;
+    m.files.push(history);
+    for i in 1..=4096 {
+        let name = format!("gen-{i:04}");
+        m.files.push(file(&format!("{name}/commit.json"), &[8]));
+        m.files.push(file(&format!("{name}/meta.json"), &[8]));
+        m.retained.push(crate::history::Generation {
+            name,
+            base_seq: 0,
+            end_seq: m.commit.seq,
+        });
+    }
+    m.generation = "gen-4096".into();
+    let ctl = crate::Ctl::default();
+    validate_controlled(&m, PIECE, &[2], &ctl).unwrap();
+    let inventory = generation_files(&m, &ctl).unwrap();
+    assert_eq!(inventory.len(), 4096);
+    assert_eq!(inventory["gen-4096"]["meta.json"].size, 8);
+    m.files.pop();
+    assert_eq!(field_of(&m).0, Code::InvalidBackup);
+    ctl.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        validate_controlled(&m, PIECE, &[2], &ctl)
+            .unwrap_err()
+            .is_cancelled()
+    );
+    assert!(
+        crate::history::validate(&m, &HashSet::from(["history.json"]), false, &ctl)
+            .unwrap_err()
+            .is_cancelled()
+    );
+}
+
+#[test]
 fn a_good_manifest_validates() {
     validate(&good(), PIECE, &[2]).unwrap();
     assert_eq!(logical_size(&good()), 8 + 64 + 207);

@@ -278,13 +278,16 @@ impl Repository {
                 None,
             ),
             #[cfg(feature = "s3")]
-            Selection::Protected(pins) => (pins.read(self, &security).await?, Some(&pins.blobs)),
+            Selection::Protected(pins) => {
+                (pins.read(self, &security, &o.ctl).await?, Some(&pins.blobs))
+            }
         };
         let reader = Reader { security, versions };
         manifest::validate_for_repo(
             &m,
             &self.marker,
             sparkles_core::formats::READABLE_INDEX_FORMATS,
+            &o.ctl,
         )?;
         if run.is_some_and(|expected| expected != m.is_run()) {
             return Err(BackupError::new(
@@ -371,13 +374,22 @@ impl Repository {
         )?;
         o.ctl.report(0.02, "downloading");
         self.download(&m, tmp, &o.ctl, reader, lock, space).await?;
+        let mut inventory = manifest::generation_files(&m, &o.ctl)?;
         for generation in manifest::index_generations(&m) {
+            o.ctl.check()?;
             let path = tmp.join(generation).join("meta.json");
             if std::fs::metadata(&path)?.len() > 64 << 20 {
                 return Err(BackupError::invalid_backup("files", "oversized meta.json").into());
             }
-            manifest::check_index(&m, generation, &std::fs::read(path)?)?;
+            manifest::check_generation(
+                &m,
+                generation,
+                &std::fs::read(path)?,
+                inventory.remove(generation).unwrap_or_default(),
+                &o.ctl,
+            )?;
         }
+        drop(inventory);
         o.ctl.check()?;
 
         if let Some(paused) = paused {

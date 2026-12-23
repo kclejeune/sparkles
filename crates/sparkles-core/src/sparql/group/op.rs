@@ -985,6 +985,11 @@ impl Grouping {
                 }
             }
         }
+        for acc in &mut self.accs {
+            let (written, passes) = acc.take_spill();
+            self.spilled = self.spilled.saturating_add(written);
+            self.passes = self.passes.saturating_add(passes);
+        }
         ctx.check()?;
         self.memory.trim()?;
         out.len = n;
@@ -1881,6 +1886,49 @@ mod tests {
     }
 
     #[test]
+    fn multiple_spill_counts_admit_growth_and_old_vector_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: dir.path().to_path_buf(),
+            max_bytes: 64 << 20,
+            query_bytes: 64 << 20,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        let mut ctx = test_ctx();
+        ctx.mem_limit = 256 << 10;
+        ctx.spill = Some(Arc::new(spill.query(None)));
+        ctx.enable_cursor_accounting().unwrap();
+        let ctx = ctx.into_shared();
+        let key = ctx.var("k");
+        let val = ctx.var("v");
+        let aggs: Vec<_> = (0..4)
+            .map(|i| {
+                (
+                    ctx.var(&format!("a{i}")),
+                    make_agg(AggregateFunction::Count, Some(Expr::Var(val)), true),
+                )
+            })
+            .collect();
+        let baseline = ctx.live_bytes();
+        let mut group = Grouping::new(&ctx, &[key], &aggs, &[key, val], true, true).unwrap();
+        for i in 0..1024 {
+            group.insert(&ctx, &[Id::bnode(i)]).unwrap();
+        }
+        assert_eq!(group.memory.bytes - group.memory.base, 4 * 1024 * 8);
+        assert!(group.accs.iter().all(|a| a.init_overlap(1) == 1024 * 8));
+        group.memory.trim().unwrap();
+        let hold = ctx.charge(ctx.memory_room() - 4 * 1024 * 8).unwrap();
+        assert!(group.insert(&ctx, &[Id::bnode(1024)]).is_err());
+        assert_eq!(group.groups, 1024);
+        drop(hold);
+        drop(group);
+        assert!(ctx.mem_peak() <= ctx.mem_limit);
+        assert_eq!(ctx.live_bytes(), baseline);
+    }
+
+    #[test]
     fn spilling_count_distinct_ignores_unbound_and_counts_whole_rows() {
         let dir = tempfile::tempdir().unwrap();
         let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
@@ -1928,7 +1976,10 @@ mod tests {
             assert_eq!(t.cols[1], [Id::from_i64(4096).unwrap()]);
             assert_eq!(t.cols[2], [Id::from_i64(4097).unwrap()]);
         }
-        assert!(ctx.spill.as_ref().unwrap().files() > 1);
+        let query = ctx.spill.as_ref().unwrap();
+        assert!(query.files() > 1);
+        assert_eq!(grouping.spilled, query.written_bytes());
+        assert!(grouping.passes >= 2);
         drop(grouping);
         assert_eq!(spill.reserved_bytes(), 0);
     }

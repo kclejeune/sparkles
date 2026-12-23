@@ -592,6 +592,11 @@ pub trait Accumulator: Send {
         self.finish_with(ctx, group, scratch)
     }
 
+    /// Drain completed internal sorts once, even when output is paginated.
+    fn take_spill(&mut self) -> (u64, usize) {
+        (0, 0)
+    }
+
     /// Read the current value of group `group` without destroying its state, for
     /// persistent callers such as incremental views.
     fn read(&mut self, _ctx: &Ctx, _group: usize) -> Result<Id> {
@@ -4337,9 +4342,22 @@ impl Distinct {
 pub(super) struct SpillCount {
     rows: Option<Box<crate::sparql::cursor::extsort::DistinctRows>>,
     counts: Vec<u64>,
+    spill: (u64, usize),
 }
 
 impl Accumulator for SpillCount {
+    fn init_growth(&self, groups: usize) -> u64 {
+        vec_growth(&self.counts, groups)
+    }
+
+    fn init_overlap(&self, groups: usize) -> u64 {
+        vec_overlap(&self.counts, groups)
+    }
+
+    fn take_spill(&mut self) -> (u64, usize) {
+        std::mem::take(&mut self.spill)
+    }
+
     fn init(&mut self, groups: usize) {
         self.counts.resize(self.counts.len() + groups, 0);
     }
@@ -4390,7 +4408,7 @@ impl Accumulator for SpillCount {
 
     fn finish(&mut self, ctx: &Ctx, group: usize) -> Result<Id> {
         if let Some(rows) = self.rows.take() {
-            rows.count(
+            self.spill = rows.count(
                 &ctx.shared().expect("shared spill context"),
                 &mut self.counts,
             )?;

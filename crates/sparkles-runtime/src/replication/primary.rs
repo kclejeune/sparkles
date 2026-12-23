@@ -1078,7 +1078,7 @@ pub async fn create_capture(
             if !start_epoch.is_stable() {
                 return Err(history_superseded_error());
             }
-            let cap = match ds_handle.store.replication_capture(&id_clone) {
+            let cap = match ds_handle.store.streaming_replication_capture(&id_clone) {
                 Ok(c) => c,
                 Err(e) => {
                     if !ds_handle.store.check_history_epoch(start_epoch) {
@@ -1146,12 +1146,11 @@ pub async fn create_capture(
             }
 
             let files: Vec<CaptureFileEntry> = cap
-                .files
-                .iter()
-                .map(|f| CaptureFileEntry {
-                    path: f.path.clone(),
-                    kind: format!("{:?}", f.kind).to_ascii_lowercase(),
-                    size: f.len,
+                .replication_members()
+                .map(|(path, kind, size)| CaptureFileEntry {
+                    path: path.to_owned(),
+                    kind: kind.as_str().to_owned(),
+                    size,
                 })
                 .collect();
 
@@ -1280,42 +1279,33 @@ pub async fn download_piece(
 
     let (bytes, digest_hdr) =
         tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), ApiError> {
-            let Some(file) = cap_clone.capture.files.iter().find(|f| f.path == rel_path) else {
+            let Some(file) = cap_clone.manifest.files.iter().find(|f| f.path == rel_path) else {
                 return Err(ApiError::not_found(&format!(
                     "file '{rel_path}' not in capture"
                 )));
             };
             let offset = piece_idx.checked_mul(piece_bytes).ok_or_else(|| {
-                ApiError::bad_request(&format!("piece {piece_idx} offset overflow for '{rel_path}'"))
+                ApiError::bad_request(&format!(
+                    "piece {piece_idx} offset overflow for '{rel_path}'"
+                ))
             })?;
-            if file.len == 0 && piece_idx == 0 {
+            if file.size == 0 && piece_idx == 0 {
                 let d: [u8; 32] = Sha256::digest([]).into();
                 let b64 = base64::engine::general_purpose::STANDARD.encode(d);
                 return Ok((Vec::new(), format!("sha-256=:{b64}:")));
             }
-            if offset >= file.len {
+            if offset >= file.size {
                 return Err(ApiError::bad_request(&format!(
                     "piece {piece_idx} is out of range for '{rel_path}' (size {})",
-                    file.len
+                    file.size
                 )));
             }
-            let to_read = (file.len - offset).min(piece_bytes) as usize;
+            let to_read = (file.size - offset).min(piece_bytes) as usize;
             let mut buf = vec![0u8; to_read];
-            let mut filled = 0usize;
-            while filled < to_read {
-                let n = file
-                    .read_at(offset + filled as u64, &mut buf[filled..])
-                    .map_err(Error::Io)?;
-                if n == 0 {
-                    break;
-                }
-                filled += n;
-            }
-            if filled != to_read {
-                return Err(ApiError::internal(&format!(
-                    "short read on capture file '{rel_path}' at offset {offset}: expected {to_read} bytes, read {filled}"
-                )));
-            }
+            cap_clone
+                .capture
+                .read_replication_piece(&rel_path, offset, &mut buf)
+                .map_err(Error::Io)?;
             let d: [u8; 32] = Sha256::digest(&buf).into();
             let b64 = base64::engine::general_purpose::STANDARD.encode(d);
             Ok((buf, format!("sha-256=:{b64}:")))

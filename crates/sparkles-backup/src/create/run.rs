@@ -180,6 +180,7 @@ impl Repository {
             &m,
             &self.marker,
             sparkles_core::formats::READABLE_INDEX_FORMATS,
+            &o.ctl,
         )?;
         self.finish(m, o, guard, &security).await
     }

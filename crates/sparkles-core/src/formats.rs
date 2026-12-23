@@ -674,6 +674,19 @@ pub const BACKUP_SLOTS: FileKind = FileKind {
     reads: &[2],
 };
 
+/// Outer framing for backup manifests whose JSON exceeds 16 MiB.
+/// Requires an SPKM v1 reader in addition to the inner dataset or run
+/// reader. At most 32 pages of 4 MiB are allowed, with a 192 MiB stored
+/// limit including envelopes. Smaller manifests keep their legacy encoding.
+pub const BACKUP_MANIFEST_PAGES: FileKind = FileKind {
+    id: "backup-manifest-pages",
+    files: "paged dataset and run manifests",
+    marker: "magic `SPKM` and a format byte",
+    class: Class::Archive,
+    writes: 1,
+    reads: &[1],
+};
+
 /// The manifest of a backup, which records the index format of the backed-up
 /// generation (`indexFormat`, read with [`INDEX`]) and the release that wrote it.
 pub const BACKUP_MANIFEST: FileKind = FileKind {
@@ -929,6 +942,7 @@ pub const KINDS: &[&FileKind] = &[
     &BACKUP_BLOB,
     &BACKUP_SLOTS,
     &BACKUP_MANIFEST,
+    &BACKUP_MANIFEST_PAGES,
     &BACKUP_RUN,
     &BACKUP_STORAGE,
     &BACKUP_DEFINITION,

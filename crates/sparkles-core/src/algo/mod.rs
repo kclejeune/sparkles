@@ -641,7 +641,15 @@ pub mod triangles {
     use super::{Control, Graph, Par};
     use crate::error::Result;
 
-    pub use sparkles_graph::triangles::Clustering;
+    pub use sparkles_graph::triangles::{Clustering, WideClustering};
+
+    pub fn clustering_u64(g: &Graph, par: &Par, ctl: &Control) -> Result<WideClustering> {
+        Ok(sparkles_graph::triangles::clustering_u64_view(
+            g.as_view(),
+            par.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
 
     /// The number of triangles at each node, including counts above u32::MAX.
     pub fn count_u64(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<u64>> {

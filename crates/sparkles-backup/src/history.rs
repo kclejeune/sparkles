@@ -185,8 +185,11 @@ impl Retained {
         // abandons the entire capture without publishing a partial inventory.
         // Validate pinned descriptors after releasing the writer. Collection
         // may already have unlinked their paths.
-        for generation in legacy {
-            check_sets(&files, &generation, None, || Ok(control.check()?))?;
+        if !legacy.is_empty() {
+            let summaries = captured_summaries(&files, || Ok(control.check()?))?;
+            for generation in legacy {
+                check_sets(&summaries, &generation, None, || Ok(control.check()?))?;
+            }
         }
         for (path, pin) in pending {
             control.check()?;
@@ -229,13 +232,30 @@ impl Retained {
     }
 }
 
+pub(crate) fn captured_summaries(
+    files: &[CapturedFile],
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<std::collections::HashMap<&str, &CapturedFile>> {
+    let mut summaries = std::collections::HashMap::new();
+    for file in files {
+        check()?;
+        if file.path.ends_with("/meta.json")
+            || file.path.ends_with("/stats.json")
+            || file.path.ends_with("/stats.bin")
+        {
+            summaries.insert(file.path.as_str(), file);
+        }
+    }
+    Ok(summaries)
+}
+
 /// Read only the sidecar descriptor from a potentially large legacy summary.
 /// At publication compare against the bytes actually uploaded, since a pinned
 /// descriptor can still change in place after capture.
 pub(crate) fn check_sets(
-    files: &[CapturedFile],
+    files: &std::collections::HashMap<&str, &CapturedFile>,
     generation: &str,
-    uploaded: Option<&Manifest>,
+    uploaded: Option<&crate::manifest::GenerationFiles<'_>>,
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     #[derive(serde::Deserialize)]
@@ -251,10 +271,7 @@ pub(crate) fn check_sets(
     let binary = format!("{generation}/stats.bin");
     let bad =
         |path: &str| BackupError::invalid_backup("files", format!("missing or mismatched {path}"));
-    let file = files
-        .iter()
-        .find(|f| f.path == summary)
-        .ok_or_else(|| bad(&summary))?;
+    let file = files.get(summary.as_str()).ok_or_else(|| bad(&summary))?;
     check()?;
     let mut input = SummaryReader {
         file,
@@ -268,25 +285,19 @@ pub(crate) fn check_sets(
     }
     if let Some(m) = uploaded {
         let digest = input.hash.finish();
-        if !m
-            .files
-            .iter()
-            .any(|f| f.path == summary && f.sha256 == digest)
-        {
+        if m.get("stats.json").is_none_or(|f| f.sha256 != digest) {
             return Err(bad(&summary));
         }
         if let Some(d) = desc.binary
-            && !m
-                .files
-                .iter()
-                .any(|f| f.path == binary && f.size == d.bytes && f.sha256 == d.sha256)
+            && m.get("stats.bin")
+                .is_none_or(|f| f.size != d.bytes || f.sha256 != d.sha256)
         {
             return Err(bad(&binary));
         }
     } else if let Some(d) = desc.binary {
         let f = files
-            .iter()
-            .find(|f| f.path == binary && f.len == d.bytes)
+            .get(binary.as_str())
+            .filter(|f| f.len == d.bytes)
             .ok_or_else(|| bad(&binary))?;
         let mut hash = crate::blob::Hasher::new();
         let mut buf = [0; 16384];
@@ -319,22 +330,28 @@ impl std::io::Read for SummaryReader<'_> {
     }
 }
 
-pub(crate) fn validate(m: &Manifest) -> Result<()> {
+pub(crate) fn validate<'a>(
+    m: &'a Manifest,
+    paths: &std::collections::HashSet<&str>,
+    has_text: bool,
+    ctl: &crate::Ctl,
+) -> Result<std::collections::HashSet<&'a str>> {
+    let mut generations = std::collections::HashSet::new();
     let required = m.requires.iter().any(|s| s == FEATURE);
     let text = m.requires.iter().any(|s| s == TEXT_FEATURE);
-    if text != m.files.iter().any(|f| text_settings(&f.path)) || (text && !required) {
+    if text != has_text || (text && !required) {
         return Err(BackupError::invalid_backup(
             "requires",
             "inconsistent snapshot text inventory",
         ));
     }
     if !required && m.retained.is_empty() {
-        return Ok(());
+        return Ok(generations);
     }
     let bad =
         || BackupError::invalid_backup("retained", "inconsistent retained generation inventory");
     if !required
-        || !m.files.iter().any(|f| f.path == "history.json")
+        || !paths.contains("history.json")
         || m.dataset.kind != "persistent"
         || m.dataset.branch.is_some()
         || m.retained
@@ -345,6 +362,7 @@ pub(crate) fn validate(m: &Manifest) -> Result<()> {
     }
     let mut previous = 0;
     for g in &m.retained {
+        ctl.check()?;
         let n: u32 = g
             .name
             .strip_prefix("gen-")
@@ -359,13 +377,14 @@ pub(crate) fn validate(m: &Manifest) -> Result<()> {
         }
         for name in ["commit.json", "meta.json"] {
             let path = format!("{}/{name}", g.name);
-            if !m.files.iter().any(|f| f.path == path) {
+            if !paths.contains(path.as_str()) {
                 return Err(bad());
             }
         }
+        generations.insert(g.name.as_str());
         previous = n;
     }
-    Ok(())
+    Ok(generations)
 }
 
 pub(crate) fn check_restored(store: &Store, expected: &[Generation]) -> Result<()> {
