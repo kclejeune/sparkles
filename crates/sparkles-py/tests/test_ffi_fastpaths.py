@@ -517,3 +517,33 @@ def test_main_thread_and_worker_thread_queries() -> None:
         assert d.ask("ASK { ?s ?p ?o }")
     t.join()
     assert results == [30] * 20
+
+
+def test_lexical_getters_and_common_datatypes_reuse_python_objects() -> None:
+    for term in (NamedNode("urn:example:non-ascii-ü"), Literal("hello 🌐")):
+        assert term.value is term.value
+    assert Literal("one").datatype is Literal("two").datatype
+    assert Literal(1).datatype is Literal(2).datatype
+    assert Literal(1).datatype != Literal("one").datatype
+
+
+def test_arrow_stream_owns_remaining_rows() -> None:
+    pa = pytest.importorskip("pyarrow")
+    ds = wide_dataset(2050)
+    result = ds.select("SELECT ?s ?o ?missing WHERE { ?s <http://ex.org/p> ?o }")
+    next(result)
+    reader = pa.RecordBatchReader.from_stream(result)
+    assert list(result) == []
+    first = reader.read_next_batch()
+    assert first.num_rows + reader.read_all().num_rows == 2049
+    reader.close()
+    assert first.column(0)[0].as_py().startswith("<http://ex.org/s")
+    assert first.column(2).null_count == first.num_rows
+
+
+def test_arrow_empty_projection_preserves_bag_size() -> None:
+    pa = pytest.importorskip("pyarrow")
+    source = Dataset().select("SELECT * WHERE { {} UNION {} }")
+    table = pa.RecordBatchReader.from_stream(source).read_all()
+    assert table.num_columns == 0
+    assert table.num_rows == 2

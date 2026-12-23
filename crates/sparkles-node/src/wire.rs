@@ -4,7 +4,10 @@
 //! header words: the number of term entries (entry 0 stands for unbound), the number of
 //! rows, the cells per row and a flags word whose bit 0 says the result is drained. Four
 //! words per term entry follow, then the cells of every row in order. A cell is the index
-//! of a term entry, or 0 when the variable is unbound.
+//! of a term entry, or 0 when the variable is unbound. With SELECT dictionary
+//! continuation, flags >> 1 gives the number of preceding nonzero entries.
+//! Cells and term references use global indexes, text offsets remain frame-local.
+//! A zero base starts a new dictionary.
 //!
 //! A term entry is `kind, a, b, c`, where `a` and `b` are UTF-16 offsets into the text,
 //! so that JavaScript can cut the term's text with `slice` and need not decode bytes.
@@ -235,8 +238,12 @@ pub struct TermTable {
     ids: FxHashMap<u64, u32>,
     /// the entries of the keys that `keyed` decoded, each with the round of the query
     /// batch that last asked the memory budget for it
-    keys: FxHashMap<u64, (u32, u32)>,
-    round: u32,
+    keys: FxHashMap<u64, (u32, u64)>,
+    round: u64,
+    // Only SELECT consumers that negotiate continuation keep dictionary
+    // numbers across frames. Text and the cell buffer still move to N-API.
+    base: u32,
+    prior_bytes: usize,
     /// the entries of the datatype IRIs, which few batches have more than a handful of
     datatypes: Vec<(std::ops::Range<usize>, u32)>,
     budget: Budget,
@@ -309,6 +316,8 @@ impl TermTable {
             ids: FxHashMap::default(),
             keys: FxHashMap::default(),
             round: 0,
+            base: 0,
+            prior_bytes: 0,
             datatypes: Vec::new(),
             text_credit: budget.reserve(0)?,
             budget,
@@ -331,7 +340,7 @@ impl TermTable {
     }
 
     fn rollback(&mut self, m: TableMark) {
-        let old_count = (m.entries_len / 4) as u32;
+        let old_count = self.base + (m.entries_len / 4) as u32;
         self.text.truncate(m.text_len);
         self.units = m.units;
         self.ascii = m.ascii;
@@ -351,12 +360,8 @@ impl TermTable {
         self.text.len() + size_of::<u32>() * (HEADER + self.entries.len() + cells)
     }
 
-    /// Discard the speculative last row immediately before finish. The lookup maps
-    /// are never used again, so only the transmitted fields need to be truncated.
     pub fn trim_last(&mut self, mark: TableMark) {
-        self.text.truncate(mark.text_len);
-        self.ascii = mark.ascii;
-        self.entries.truncate(mark.entries_len);
+        self.rollback(mark);
     }
 
     fn push_text(&mut self, s: &str) -> sparkles::Result<(u32, u32)> {
@@ -393,7 +398,7 @@ impl TermTable {
 
     fn push_entry(&mut self, kind: u32, a: u32, b: u32, c: u32) -> sparkles::Result<u32> {
         grow(&mut self.entries, 4, &mut self.scratch)?;
-        let id = self.len() as u32;
+        let id = self.base + self.len() as u32;
         self.entries.extend([kind, a, b, c]);
         Ok(id)
     }
@@ -584,6 +589,17 @@ impl TermTable {
         width: usize,
         done: bool,
     ) -> sparkles::Result<WireBatch> {
+        self.publish(cells, rows, width, done, None)
+    }
+
+    pub fn publish(
+        mut self,
+        cells: Vec<u32>,
+        rows: usize,
+        width: usize,
+        done: bool,
+        retain: Option<&mut Option<Self>>,
+    ) -> sparkles::Result<WireBatch> {
         let words = HEADER + self.entries.len() + cells.len();
         let credit = self.budget.reserve(words * size_of::<u32>())?;
         let mut data = Vec::with_capacity(words);
@@ -591,16 +607,38 @@ impl TermTable {
             self.len() as u32,
             rows as u32,
             width as u32,
-            u32::from(done),
+            u32::from(done) | (self.base << 1),
         ]);
         data.extend_from_slice(&self.entries);
         data.extend_from_slice(&cells);
+        let text = Text {
+            text: std::mem::take(&mut self.text),
+            ascii: self.ascii,
+            _credit: std::mem::replace(&mut self.text_credit, Credit::Scan),
+        };
+        let cell_bytes = cells.capacity() * size_of::<u32>();
+        drop(cells);
+        if let Some(slot) = retain {
+            self.base += self.len() as u32 - 1;
+            self.prior_bytes += text.text.len();
+            // Reset between frames only. Oversized frames remain deliverable.
+            if self.base <= 65536
+                && self.keys.len() <= 65536
+                && self.prior_bytes <= 4 << 20
+                && self.index.is_empty()
+            {
+                self.scratch.release(cell_bytes)?;
+                self.text_credit = self.budget.reserve(0)?;
+                self.units = 0;
+                self.ascii = true;
+                self.entries.truncate(4);
+                self.datatypes.clear();
+                self.next_query_batch();
+                *slot = Some(self);
+            }
+        }
         Ok(WireBatch {
-            text: Text {
-                text: self.text,
-                ascii: self.ascii,
-                _credit: self.text_credit,
-            },
+            text,
             data: Words {
                 values: data,
                 _credit: credit,

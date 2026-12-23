@@ -120,30 +120,34 @@ function lateHeadBudgetExceeded(): never {
 }
 
 // Keep one token/row at a time; tokens may span UTF-8 chunks.
-async function* tokens(
+// Tokenize synchronously within a decoded chunk. A promise marks a refill,
+// so parsing a binding pays for I/O only when it actually crosses chunks.
+function* tokens(
   reader: Pick<BodyReader, 'read'>,
   lateHead: LateHeadAdmission,
-): AsyncGenerator<string> {
+): Generator<string | Promise<void>> {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let buffer = '';
+  let pos = 0;
   let eof = false;
   async function more() {
     const r = await reader.read();
     eof = r.done;
     try {
-      buffer += decoder.decode(r.value, { stream: !eof });
+      buffer = decoder.decode(r.value, { stream: !eof });
+      pos = 0;
     } catch {
       malformed('Invalid UTF-8 in SPARQL JSON');
     }
   }
   while (true) {
-    buffer = buffer.replace(/^[ \t\r\n]+/, '');
-    if (!buffer.length) {
+    while (pos < buffer.length && ' \t\r\n'.includes(buffer[pos])) pos++;
+    if (pos === buffer.length) {
       if (eof) return;
-      await more();
+      yield more();
       continue;
     }
-    const first = buffer[0];
+    const first = buffer[pos];
     if (lateHead.phase === 'row-start') {
       if (first === ']') lateHead.phase = 'off';
       else {
@@ -160,60 +164,89 @@ async function* tokens(
         if (limit === 0) lateHeadBudgetExceeded();
         lateHead.units--;
       }
+      pos++;
       yield first;
-      buffer = buffer.slice(1);
       continue;
     }
-    let end = -1;
-    if (first === '"') {
-      let escaped = false;
-      const scanEnd = Math.min(buffer.length, limit);
-      for (let i = 1; i < scanEnd; i++) {
-        if (!escaped && buffer[i] === '"') {
-          end = i + 1;
+    const quoted = first === '"';
+    let start = pos;
+    if (quoted) pos++;
+    let escaped = false;
+    let units = 0;
+    let part = '';
+    const parts: string[] = [];
+    while (true) {
+      let complete = false;
+      while (pos < buffer.length && units + pos - start <= limit) {
+        const ch = buffer[pos];
+        if (!quoted && ' \t\r\n{}[]:,'.includes(ch)) {
+          complete = true;
           break;
         }
-        if (!escaped && buffer[i] === '\\') escaped = true;
-        else escaped = false;
+        pos++;
+        if (quoted && !escaped && ch === '"') {
+          complete = true;
+          break;
+        }
+        escaped = !escaped && ch === '\\';
       }
-    } else {
-      // Look one character beyond the allowance for the token delimiter.
-      const m = /^[^ \t\r\n{}\[\]:,]+(?=[ \t\r\n{}\[\]:,])/.exec(
-        buffer.length > limit ? buffer.slice(0, limit + 1) : buffer,
-      );
-      if (m) end = m[0].length;
-      else if (eof) end = buffer.length;
-    }
-    const size = end < 0 ? buffer.length : end;
-    if (size > limit || (staging && end < 0 && first === '"' && size === limit)) {
-      if (staging) lateHeadBudgetExceeded();
-      throw new BudgetExceededError('SPARQL JSON token exceeds 64 MiB');
-    }
-    if (end < 0) {
+      units += pos - start;
+      if (units > limit || (staging && quoted && !complete && units === limit)) {
+        if (staging) lateHeadBudgetExceeded();
+        throw new BudgetExceededError('SPARQL JSON token exceeds 64 MiB');
+      }
+      part += buffer.slice(start, pos);
+      if (complete || (eof && !quoted)) {
+        if (staging) lateHead.units -= units;
+        yield parts.length ? parts.join('') + part : part;
+        break;
+      }
       if (eof) malformed('Incomplete SPARQL JSON');
-      await more();
-      continue;
+      // Collapse small fragments in bounded groups, including single-byte streams.
+      if (part.length >= 16384) {
+        parts.push(part);
+        part = '';
+      }
+      yield more();
+      start = 0;
     }
-    if (staging) lateHead.units -= end;
-    const token = buffer.slice(0, end);
-    buffer = buffer.slice(end);
-    yield token;
   }
 }
+
+type Parse<T> = Generator<Promise<void>, T>;
+async function runParser<T>(parser: Parse<T>): Promise<T> {
+  for (;;) {
+    const step = parser.next();
+    if (step.done) return step.value;
+    await step.value;
+  }
+}
+
 class JsonTokens {
   position = 0;
-  constructor(private stream: AsyncIterator<string>) {}
-  async take() {
-    const r = await this.stream.next();
-    if (r.done) return undefined;
-    this.position += r.value.length;
-    return r.value;
+  constructor(private stream: Generator<string | Promise<void>>) {}
+  private *read(): Parse<string | undefined> {
+    for (;;) {
+      const r = this.stream.next();
+      if (r.done) return undefined;
+      if (typeof r.value === 'string') {
+        this.position += r.value.length;
+        return r.value;
+      }
+      yield r.value;
+    }
   }
-  async next() {
-    return (await this.take()) ?? malformed('Unexpected end of SPARQL JSON');
+  private *required(): Parse<string> {
+    return (yield* this.read()) ?? malformed('Unexpected end of SPARQL JSON');
+  }
+  take() {
+    return runParser(this.read());
+  }
+  next() {
+    return runParser(this.required());
   }
   async expect(value: string) {
-    if ((await this.next()) !== value) malformed(`Expected ${value} in SPARQL JSON`);
+    if ((await this.next()) !== value) malformed('Expected ' + value + ' in SPARQL JSON');
   }
   key(token: string): string {
     const key = this.primitive(token);
@@ -227,30 +260,33 @@ class JsonTokens {
       return malformed('Invalid SPARQL JSON token');
     }
   }
-  async value(first?: string, depth = 0, start = this.position): Promise<unknown> {
+  value(first?: string) {
+    return runParser(this.parseValue(first));
+  }
+  private *parseValue(first?: string, depth = 0, start = this.position): Parse<unknown> {
     if (depth > 64) malformed('SPARQL JSON nesting exceeds 64');
     if (this.position - start > LIMIT)
       throw new BudgetExceededError('SPARQL JSON object exceeds 64 MiB');
-    const token = first ?? (await this.next());
+    const token = first ?? (yield* this.required());
     if (token !== '{' && token !== '[') return this.primitive(token);
     const result: Record<string, unknown> | unknown[] = token === '{' ? Object.create(null) : [];
     const end = token === '{' ? '}' : ']';
-    let t = await this.next();
+    let t = yield* this.required();
     if (t === end) return result;
     while (true) {
-      if (Array.isArray(result)) result.push(await this.value(t, depth + 1, start));
+      if (Array.isArray(result)) result.push(yield* this.parseValue(t, depth + 1, start));
       else {
         const key = this.key(t);
         if (Object.hasOwn(result, key)) malformed('Duplicate JSON object member');
-        await this.expect(':');
-        result[key] = await this.value(undefined, depth + 1, start);
+        if ((yield* this.required()) !== ':') malformed('Expected : in SPARQL JSON');
+        result[key] = yield* this.parseValue(undefined, depth + 1, start);
       }
       if (this.position - start > LIMIT)
         throw new BudgetExceededError('SPARQL JSON object exceeds 64 MiB');
-      t = await this.next();
+      t = yield* this.required();
       if (t === end) return result;
       if (t !== ',') malformed('Invalid SPARQL JSON delimiter');
-      t = await this.next();
+      t = yield* this.required();
     }
   }
 }

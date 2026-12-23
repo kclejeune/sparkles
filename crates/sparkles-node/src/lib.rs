@@ -755,8 +755,7 @@ impl NativeDataset {
         match mode {
             sparkles::sparql::ExecutionMode::Eager => {}
             sparkles::sparql::ExecutionMode::Auto => {
-                // Automatic execution opens a cursor for every query. An eager answer,
-                // which it no longer returns, would carry its first batch from this call.
+                // Auto SELECT computes its first wire frame under the opening permit.
                 let permit = query_permit(&v, &flag, deadline).await?;
                 let first = first_batch_option(&v);
                 let cancellation = flag.clone();
@@ -765,7 +764,43 @@ impl NativeDataset {
                         sparkles::sparql::QueryExecution::Eager(result) => {
                             NativeResult::query(result.into_result()).with_first(first)
                         }
-                        cursor => NativeResult::streaming(cursor, cancellation),
+                        cursor => {
+                            let result = NativeResult::streaming(cursor, cancellation)?;
+                            if let Some(Cursor {
+                                rows: Rows::Streaming(state),
+                                ..
+                            }) = result.cursor.lock().as_mut()
+                            {
+                                state.continued = v["continueTerms"].as_bool() == Some(true);
+                            }
+                            // Opening already owns a permit. Preserve the point at
+                            // which iteration failures surface to the JS caller.
+                            if let Some((rows, bytes)) = first
+                                && result.is_select()
+                            {
+                                match pull(
+                                    &result.cursor,
+                                    &result.statistics,
+                                    &result.cancel,
+                                    &result.close_requested,
+                                    rows,
+                                    bytes,
+                                ) {
+                                    Ok(Some(batch)) => *result.first.lock() = Some(batch),
+                                    Ok(None) => {
+                                        *result.first.lock() =
+                                            Some(TermTable::new(Budget::Scan)?.finish(
+                                                vec![],
+                                                0,
+                                                0,
+                                                true,
+                                            )?)
+                                    }
+                                    Err(e) => *result.first_error.lock() = Some(e),
+                                }
+                            }
+                            Ok(result)
+                        }
                     }
                 })
                 .await?;
@@ -1004,16 +1039,17 @@ impl NativeDataset {
             return Ok(None);
         }
         let request = input::read(&self.handles, &text, &data).map_err(err)?;
-        let snap = shared.ds.snapshot();
-        match request
-            .contains(0, &snap, self.handles.epoch())
-            .map_err(err)?
-        {
-            Some(found) => Ok(Some(found)),
-            None => sparkles::embed::contains_in(&snap, &request.pattern(0).map_err(err)?)
-                .map(Some)
-                .map_err(err),
+        self.contains_terms_request(shared, request)
+    }
+    #[napi]
+    #[allow(clippy::too_many_arguments)]
+    pub fn contains_handles(&self, s: u32, p: u32, o: u32, g: u32) -> napi::Result<Option<bool>> {
+        let shared = self.get(false)?;
+        if shared.ds.store().root().is_some() {
+            return Ok(None);
         }
+        let request = input::quad_handles(&self.handles, [s, p, o, g]).map_err(err)?;
+        self.contains_terms_request(shared, request)
     }
     /// Pin the snapshot before JavaScript begins pulling the input iterator.
     #[napi]
@@ -1084,35 +1120,23 @@ impl NativeDataset {
     ) -> napi::Result<PromiseRaw<'env, bool>> {
         let shared = self.get(true)?;
         let request = input::read(&self.handles, &text, &data).map_err(err)?;
-        if request.rows != 1 {
-            return Err(invalid("expected one quad"));
-        }
-        let handles = self.handles.clone();
-        let flag = cancel.flag.clone();
-        env.spawn_future(async move {
-            let _permit = permit(shared.writers.clone(), &Value::Null, &flag).await?;
-            blocking(move || {
-                let epoch = handles.epoch();
-                let r = write_options(&Value::Null, flag).and_then(|opts| {
-                    shared.ds.transaction_receipt_with(opts, |tx| {
-                        if insert {
-                            request.insert(tx, epoch)
-                        } else {
-                            request.remove(tx, epoch)
-                        }
-                    })
-                });
-                match r {
-                    Ok((n, _)) => Ok(n > 0),
-                    Err(e) => {
-                        // the ids of terms the transaction added are gone with it
-                        handles.invalidate();
-                        Err(e)
-                    }
-                }
-            })
-            .await
-        })
+        self.write_one_request(env, insert, request, cancel, shared)
+    }
+    #[napi(ts_return_type = "Promise<boolean>")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_one_handles<'env>(
+        &self,
+        env: &'env napi::Env,
+        insert: bool,
+        s: u32,
+        p: u32,
+        o: u32,
+        g: u32,
+        cancel: &Cancellation,
+    ) -> napi::Result<PromiseRaw<'env, bool>> {
+        let shared = self.get(true)?;
+        let request = input::quad_handles(&self.handles, [s, p, o, g]).map_err(err)?;
+        self.write_one_request(env, insert, request, cancel, shared)
     }
     #[napi]
     pub async fn matched(
@@ -1288,6 +1312,36 @@ fn graph_row(r: &QueryResult, pos: usize) -> Option<oxrdf::QuadRef<'_>> {
     }
 }
 
+// Keep an immutable snapshot of a small plan. Its counters change on every
+// pull. Deep plans still use the engine's depth-protected serializer, and
+// no lazy value retains a cursor, query grant, snapshot or prepared owner.
+type SavedJson = Box<dyn Fn() -> String + Send + Sync>;
+
+fn save_plan(
+    plan: &sparkles::sparql::CursorPlan,
+    serialize: impl FnOnce() -> sparkles::Result<String>,
+) -> sparkles::Result<SavedJson> {
+    fn small(p: &sparkles::sparql::CursorPlan, left: &mut usize) -> bool {
+        if *left == 0
+            || !p.operator.children.is_empty()
+            || p.operator.prepared_diagnostics.is_some()
+        {
+            return false;
+        }
+        *left -= 1;
+        p.children.iter().all(|child| small(child, left))
+    }
+    if small(plan, &mut 16) {
+        let owned = plan.clone();
+        Ok(Box::new(move || {
+            serde_json::to_string(&owned).expect("serializable plan")
+        }))
+    } else {
+        let json = serialize()?;
+        Ok(Box::new(move || json.clone()))
+    }
+}
+
 fn cursor_stats_json(stats: &sparkles::sparql::CursorStats, plan: &str, sent: usize) -> String {
     format!(
         "{{\"stats\":{},\"plan\":{plan},\"sentRows\":{sent}}}",
@@ -1299,7 +1353,7 @@ fn cursor_stats_json(stats: &sparkles::sparql::CursorStats, plan: &str, sent: us
 /// binding's failure even if the engine already considers the cursor complete.
 fn close_cursor_for_wire_error(
     lock: &mut Option<Cursor>,
-    statistics: &Mutex<Option<String>>,
+    statistics: &Mutex<Option<SavedJson>>,
     error: &EngineError,
 ) {
     let Some(mut cursor) = lock.take() else {
@@ -1318,11 +1372,8 @@ fn close_cursor_for_wire_error(
     };
     stats.status = sparkles::sparql::CursorStatus::Failed;
     stats.error = Some(error.to_string());
-    *statistics.lock() = Some(cursor_stats_json(
-        &stats,
-        plan.as_deref().unwrap_or("null"),
-        cursor.pos,
-    ));
+    let json = cursor_stats_json(&stats, plan.as_deref().unwrap_or("null"), cursor.pos);
+    *statistics.lock() = Some(Box::new(move || json.clone()));
 }
 
 /// One batch of a result in the binary form of `wire`, or `None` once it is drained.
@@ -1334,7 +1385,7 @@ fn close_cursor_for_wire_error(
 /// anything to close.
 fn pull(
     cursor: &Mutex<Option<Cursor>>,
-    statistics: &Mutex<Option<String>>,
+    statistics: &Mutex<Option<SavedJson>>,
     cancel: &Option<Arc<AtomicBool>>,
     close_requested: &AtomicBool,
     max_rows: u32,
@@ -1361,7 +1412,7 @@ fn pull(
 
 fn encode_batch(
     lock: &mut Option<Cursor>,
-    statistics: &Mutex<Option<String>>,
+    statistics: &Mutex<Option<SavedJson>>,
     cancel: &Option<Arc<AtomicBool>>,
     close_requested: &AtomicBool,
     max_rows: u32,
@@ -1371,7 +1422,14 @@ fn encode_batch(
         return Ok(None);
     };
     let max_rows = max_rows.clamp(1, 65536) as usize;
-    let mut table = TermTable::new(c.rows.budget())?;
+    let previous = match &mut c.rows {
+        Rows::Streaming(state) => state.dictionary.take(),
+        _ => None,
+    };
+    let mut table = match previous {
+        Some(table) => table,
+        None => TermTable::new(c.rows.budget())?,
+    };
     let mut cells: Vec<u32> = Vec::new();
     let mut rows = 0usize;
     let mut width = 0usize;
@@ -1541,8 +1599,8 @@ fn encode_batch(
     }
     if rows == 0 {
         match &c.rows {
-            Rows::Streaming(state) => *statistics.lock() = Some(state.stats_json(c.pos, false)?),
-            Rows::Graph(state) => *statistics.lock() = Some(state.stats_json(c.pos, false)?),
+            Rows::Streaming(state) => *statistics.lock() = Some(state.save_stats(c.pos, false)?),
+            Rows::Graph(state) => *statistics.lock() = Some(state.save_stats(c.pos, false)?),
             _ => {}
         }
         lock.take();
@@ -1559,13 +1617,22 @@ fn encode_batch(
             _ => false,
         };
     }
-    let eager = matches!(c.rows, Rows::Query(_) | Rows::Collected(_) | Rows::Scan(..));
-    let done = drained && eager;
-    let batch = table.finish(cells, rows, width, done)?;
-    c.pos += rows;
-    if done {
+    let retain = match &mut c.rows {
+        Rows::Streaming(state) if state.continued && !drained => Some(&mut state.dictionary),
+        _ => None,
+    };
+    let batch = table.publish(cells, rows, width, drained, retain)?;
+    if drained {
+        match &c.rows {
+            Rows::Streaming(state) => {
+                *statistics.lock() = Some(state.save_stats(c.pos + rows, false)?)
+            }
+            Rows::Graph(state) => *statistics.lock() = Some(state.save_stats(c.pos + rows, false)?),
+            _ => {}
+        }
         lock.take();
     } else {
+        c.pos += rows;
         // stamped once the batch is built, which is the query's own time
         c.returned = Some(Instant::now());
     }
@@ -1591,13 +1658,15 @@ fn cursor_batch<T>(
 }
 
 struct SelectCursor {
+    continued: bool,
+    dictionary: Option<TermTable>,
     cursor: sparkles::sparql::QueryCursor,
     batch: Option<sparkles::sparql::QueryBatch>,
     row: usize,
     closed_by_cancel: bool,
 }
 impl SelectCursor {
-    fn stats_json(&self, sent: usize, closing: bool) -> sparkles::Result<String> {
+    fn save_stats(&self, sent: usize, closing: bool) -> sparkles::Result<SavedJson> {
         let mut stats = self.cursor.stats();
         if self.closed_by_cancel && stats.status == sparkles::sparql::CursorStatus::Failed {
             stats.status = sparkles::sparql::CursorStatus::Stopped;
@@ -1613,7 +1682,8 @@ impl SelectCursor {
                 sparkles::sparql::CursorStatus::Open
             };
         }
-        Ok(cursor_stats_json(&stats, &self.cursor.plan_json()?, sent))
+        let plan = save_plan(self.cursor.plan(), || self.cursor.plan_json())?;
+        Ok(Box::new(move || cursor_stats_json(&stats, &plan(), sent)))
     }
 }
 struct GraphStream {
@@ -1623,7 +1693,7 @@ struct GraphStream {
     closed_by_cancel: bool,
 }
 impl GraphStream {
-    fn stats_json(&self, sent: usize, closing: bool) -> sparkles::Result<String> {
+    fn save_stats(&self, sent: usize, closing: bool) -> sparkles::Result<SavedJson> {
         let mut stats = self.cursor.stats();
         if self.closed_by_cancel && stats.status == sparkles::sparql::CursorStatus::Failed {
             stats.status = sparkles::sparql::CursorStatus::Stopped;
@@ -1639,7 +1709,8 @@ impl GraphStream {
                 sparkles::sparql::CursorStatus::Open
             };
         }
-        Ok(cursor_stats_json(&stats, &self.cursor.plan_json()?, sent))
+        let plan = save_plan(self.cursor.plan(), || self.cursor.plan_json())?;
+        Ok(Box::new(move || cursor_stats_json(&stats, &plan(), sent)))
     }
 }
 enum Rows {
@@ -1706,13 +1777,21 @@ impl Cursor {
 pub struct NativeResult {
     cursor: Arc<Mutex<Option<Cursor>>>,
     metadata: String,
-    statistics: Arc<Mutex<Option<String>>>,
+    plan: Option<SavedJson>,
+    statistics: Arc<Mutex<Option<SavedJson>>>,
     cancel: Option<Arc<AtomicBool>>,
     close_requested: Arc<AtomicBool>,
     /// the first batch, computed in the call that made the result (see `with_first`)
     first: Mutex<Option<WireBatch>>,
+    first_error: Mutex<Option<EngineError>>,
 }
 impl NativeResult {
+    fn is_select(&self) -> bool {
+        self.cursor
+            .lock()
+            .as_ref()
+            .is_some_and(|c| matches!(c.rows, Rows::Streaming(_)))
+    }
     fn query(result: QueryResult) -> Self {
         let kind = match result.kind {
             QueryKind::Select => "bindings",
@@ -1737,10 +1816,12 @@ impl NativeResult {
                 returned: None,
             }))),
             metadata,
+            plan: None,
             statistics: Default::default(),
             cancel: None,
             close_requested: Default::default(),
             first: Mutex::new(None),
+            first_error: Default::default(),
         }
     }
     fn streaming(execution: OpenCursor, cancel: Arc<AtomicBool>) -> sparkles::Result<Self> {
@@ -1773,16 +1854,25 @@ impl NativeResult {
             QueryExecution::Eager(r) => format!(",\"size\":{}", r.result().len()),
             _ => String::new(),
         };
+        let plan: SavedJson = match &execution {
+            QueryExecution::Select(c) => save_plan(c.plan(), || c.plan_json())?,
+            QueryExecution::Graph(c) => save_plan(c.plan(), || c.plan_json())?,
+            _ => {
+                let json = execution.plan_json()?;
+                Box::new(move || json.clone())
+            }
+        };
         let metadata = format!(
-            "{{\"type\":{kind:?},\"variables\":{},\"value\":{},\"execution\":{chosen:?}{size},\"timing\":{},\"plan\":{}}}",
+            r#"{{"type":{kind:?},"variables":{},"value":{},"execution":{chosen:?}{size},"timing":{}}}"#,
             serde_json::to_string(&variables).unwrap(),
             serde_json::to_string(&value).unwrap(),
-            serde_json::to_string(&execution.stats().timing).unwrap(),
-            execution.plan_json()?
+            serde_json::to_string(&execution.stats().timing).unwrap()
         );
         let rows = match execution {
             QueryExecution::Eager(r) => Rows::Collected(r),
             QueryExecution::Select(cursor) => Rows::Streaming(Box::new(SelectCursor {
+                continued: false,
+                dictionary: None,
                 cursor: *cursor,
                 batch: None,
                 row: 0,
@@ -1804,10 +1894,12 @@ impl NativeResult {
                 returned: Some(Instant::now()),
             }))),
             metadata,
+            plan: Some(plan),
             statistics: Default::default(),
             cancel: Some(cancel),
             close_requested: Default::default(),
             first: Mutex::new(None),
+            first_error: Default::default(),
         })
     }
     /// Compute the first batch now, in the native task that made the result, so that
@@ -1847,10 +1939,12 @@ impl NativeResult {
                 returned: None,
             }))),
             metadata: r#"{"type":"quads"}"#.into(),
+            plan: None,
             statistics: Default::default(),
             cancel: None,
             close_requested: Default::default(),
             first: Mutex::new(None),
+            first_error: Default::default(),
         }
     }
 }
@@ -1865,7 +1959,22 @@ impl Drop for NativeResult {
 impl NativeResult {
     #[napi]
     pub fn info(&self) -> String {
+        match &self.plan {
+            Some(plan) => format!(
+                r#"{},"plan":{}}}"#,
+                self.metadata.strip_suffix('}').unwrap(),
+                plan()
+            ),
+            None => self.metadata.clone(),
+        }
+    }
+    #[napi]
+    pub fn summary(&self) -> String {
         self.metadata.clone()
+    }
+    #[napi]
+    pub fn plan(&self) -> Option<String> {
+        self.plan.as_ref().map(|plan| plan())
     }
     #[napi]
     pub async fn close(&self) -> napi::Result<()> {
@@ -1881,11 +1990,11 @@ impl NativeResult {
                 match &mut cursor.rows {
                     Rows::Streaming(state) => {
                         state.cursor.close();
-                        *statistics.lock() = Some(state.stats_json(cursor.pos, true)?);
+                        *statistics.lock() = Some(state.save_stats(cursor.pos, true)?);
                     }
                     Rows::Graph(state) => {
                         state.cursor.close();
-                        *statistics.lock() = Some(state.stats_json(cursor.pos, true)?);
+                        *statistics.lock() = Some(state.save_stats(cursor.pos, true)?);
                     }
                     _ => {}
                 }
@@ -1898,16 +2007,16 @@ impl NativeResult {
     pub async fn stats(&self) -> napi::Result<String> {
         let cursor = self.cursor.clone();
         let statistics = self.statistics.clone();
-        let metadata = self.metadata.clone();
+        let metadata = self.info();
         blocking(move || {
             if let Some(cursor) = cursor.lock().as_ref() {
                 match &cursor.rows {
-                    Rows::Streaming(state) => return state.stats_json(cursor.pos, false),
-                    Rows::Graph(state) => return state.stats_json(cursor.pos, false),
+                    Rows::Streaming(state) => return Ok(state.save_stats(cursor.pos, false)?()),
+                    Rows::Graph(state) => return Ok(state.save_stats(cursor.pos, false)?()),
                     _ => {}
                 }
             }
-            Ok(statistics.lock().as_ref().cloned().unwrap_or(metadata))
+            Ok(statistics.lock().as_ref().map_or(metadata, |save| save()))
         })
         .await
     }
@@ -1923,6 +2032,9 @@ impl NativeResult {
         max_rows: u32,
         max_bytes: u32,
     ) -> napi::Result<Option<WireBatch>> {
+        if let Some(e) = self.first_error.lock().take() {
+            return Err(err(e));
+        }
         let cursor = self.cursor.clone();
         let statistics = self.statistics.clone();
         let cancel = self.cancel.clone();
@@ -2100,89 +2212,24 @@ impl NativeTransaction {
             return Err(invalid("transaction was aborted by an earlier failure"));
         }
         let request = input::read(&self.handles, &text, &data).map_err(err)?;
-        let epoch = self.handles.epoch();
-        let op = move |tx: &mut sparkles::Transaction<'_>| {
-            if insert {
-                request.insert(tx, epoch)
-            } else {
-                request.remove(tx, epoch)
-            }
-        };
-        let poisoned = self.poisoned.clone();
-        let settle = move |r: sparkles::Result<u32>| {
-            if r.is_err() {
-                poisoned.store(true, Ordering::Relaxed)
-            }
-            r.map_err(err)
-        };
-        let worker = self.inner.clone();
-        let Some(guard) = worker.try_lock() else {
-            // another call holds the worker, so wait for it on the pool
-            return env
-                .spawn_future(async move {
-                    let r = tokio::task::spawn_blocking(move || {
-                        worker
-                            .lock()
-                            .as_ref()
-                            .ok_or_else(|| EngineError::invalid("transaction ended"))?
-                            .run(op)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(EngineError::invalid(e.to_string())));
-                    settle(r)
-                })
-                .map(Either::B);
-        };
-        let Some(w) = guard.as_ref() else {
-            return settle(Err(EngineError::invalid("transaction ended"))).map(Either::A);
-        };
-        let op = if self.memory {
-            match w.try_here(op) {
-                Ok(r) => return settle(r).map(Either::A),
-                Err(op) => op,
-            }
-        } else {
-            op
-        };
-        // The request goes straight to the transaction's thread. A small write answers
-        // within microseconds, so this thread waits for it for a few microseconds and
-        // returns the answer itself, which wakes no other thread. A later answer comes
-        // through a promise.
-        let handoff = Arc::new(Mutex::new(Handoff::Waiting));
-        let reply = Reply(Some(handoff.clone()));
-        let submitted = w.submit(op, move |r| reply.send(r));
-        drop(guard);
-        if let Err(e) = submitted {
-            return settle(Err(e)).map(Either::A);
+        self.write_request(env, insert, request)
+    }
+    #[napi(ts_return_type = "number | Promise<number>")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_handles<'env>(
+        &self,
+        env: &'env napi::Env,
+        insert: bool,
+        s: u32,
+        p: u32,
+        o: u32,
+        g: u32,
+    ) -> napi::Result<Either<u32, PromiseRaw<'env, u32>>> {
+        if self.poisoned.load(Ordering::Relaxed) {
+            return Err(invalid("transaction was aborted by an earlier failure"));
         }
-        let start = Instant::now();
-        let mut round = 0u32;
-        loop {
-            if let Some(r) = handoff.lock().take_ready() {
-                return settle(r).map(Either::A);
-            }
-            round = round.wrapping_add(1);
-            if round.is_multiple_of(64) && start.elapsed() >= INLINE_WAIT {
-                break;
-            }
-            std::hint::spin_loop();
-        }
-        let (send, answer) = tokio::sync::oneshot::channel();
-        {
-            let mut state = handoff.lock();
-            if let Some(r) = state.take_ready() {
-                return settle(r).map(Either::A);
-            }
-            *state = Handoff::Promised(send);
-        }
-        env.spawn_future(async move {
-            settle(
-                answer
-                    .await
-                    .unwrap_or_else(|_| Err(EngineError::invalid("transaction ended"))),
-            )
-        })
-        .map(Either::B)
+        let request = input::quad_handles(&self.handles, [s, p, o, g]).map_err(err)?;
+        self.write_request(env, insert, request)
     }
     #[napi]
     pub async fn query(
@@ -2383,6 +2430,159 @@ impl NativeTransaction {
     }
 }
 
+impl NativeDataset {
+    fn contains_terms_request(
+        &self,
+        shared: Arc<Shared>,
+        request: input::Request,
+    ) -> napi::Result<Option<bool>> {
+        let snap = shared.ds.snapshot();
+        match request
+            .contains(0, &snap, self.handles.epoch())
+            .map_err(err)?
+        {
+            Some(found) => Ok(Some(found)),
+            None => sparkles::embed::contains_in(&snap, &request.pattern(0).map_err(err)?)
+                .map(Some)
+                .map_err(err),
+        }
+    }
+}
+
+impl NativeDataset {
+    fn write_one_request<'env>(
+        &self,
+        env: &'env napi::Env,
+        insert: bool,
+        request: input::Request,
+        cancel: &Cancellation,
+        shared: Arc<Shared>,
+    ) -> napi::Result<PromiseRaw<'env, bool>> {
+        if request.rows != 1 {
+            return Err(invalid("expected one quad"));
+        }
+        let handles = self.handles.clone();
+        let flag = cancel.flag.clone();
+        env.spawn_future(async move {
+            let _permit = permit(shared.writers.clone(), &Value::Null, &flag).await?;
+            blocking(move || {
+                let epoch = handles.epoch();
+                let r = write_options(&Value::Null, flag).and_then(|opts| {
+                    shared.ds.transaction_receipt_with(opts, |tx| {
+                        if insert {
+                            request.insert(tx, epoch)
+                        } else {
+                            request.remove(tx, epoch)
+                        }
+                    })
+                });
+                match r {
+                    Ok((n, _)) => Ok(n > 0),
+                    Err(e) => {
+                        // the ids of terms the transaction added are gone with it
+                        handles.invalidate();
+                        Err(e)
+                    }
+                }
+            })
+            .await
+        })
+    }
+}
+
+impl NativeTransaction {
+    fn write_request<'env>(
+        &self,
+        env: &'env napi::Env,
+        insert: bool,
+        request: input::Request,
+    ) -> napi::Result<Either<u32, PromiseRaw<'env, u32>>> {
+        let epoch = self.handles.epoch();
+        let op = move |tx: &mut sparkles::Transaction<'_>| {
+            if insert {
+                request.insert(tx, epoch)
+            } else {
+                request.remove(tx, epoch)
+            }
+        };
+        let poisoned = self.poisoned.clone();
+        let settle = move |r: sparkles::Result<u32>| {
+            if r.is_err() {
+                poisoned.store(true, Ordering::Relaxed)
+            }
+            r.map_err(err)
+        };
+        let worker = self.inner.clone();
+        let Some(guard) = worker.try_lock() else {
+            // another call holds the worker, so wait for it on the pool
+            return env
+                .spawn_future(async move {
+                    let r = tokio::task::spawn_blocking(move || {
+                        worker
+                            .lock()
+                            .as_ref()
+                            .ok_or_else(|| EngineError::invalid("transaction ended"))?
+                            .run(op)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(EngineError::invalid(e.to_string())));
+                    settle(r)
+                })
+                .map(Either::B);
+        };
+        let Some(w) = guard.as_ref() else {
+            return settle(Err(EngineError::invalid("transaction ended"))).map(Either::A);
+        };
+        let op = if self.memory {
+            match w.try_here(op) {
+                Ok(r) => return settle(r).map(Either::A),
+                Err(op) => op,
+            }
+        } else {
+            op
+        };
+        // The request goes straight to the transaction's thread. A small write answers
+        // within microseconds, so this thread waits for it for a few microseconds and
+        // returns the answer itself, which wakes no other thread. A later answer comes
+        // through a promise.
+        let handoff = Arc::new(Mutex::new(Handoff::Waiting));
+        let reply = Reply(Some(handoff.clone()));
+        let submitted = w.submit(op, move |r| reply.send(r));
+        drop(guard);
+        if let Err(e) = submitted {
+            return settle(Err(e)).map(Either::A);
+        }
+        let start = Instant::now();
+        let mut round = 0u32;
+        loop {
+            if let Some(r) = handoff.lock().take_ready() {
+                return settle(r).map(Either::A);
+            }
+            round = round.wrapping_add(1);
+            if round.is_multiple_of(64) && start.elapsed() >= INLINE_WAIT {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        let (send, answer) = tokio::sync::oneshot::channel();
+        {
+            let mut state = handoff.lock();
+            if let Some(r) = state.take_ready() {
+                return settle(r).map(Either::A);
+            }
+            *state = Handoff::Promised(send);
+        }
+        env.spawn_future(async move {
+            settle(
+                answer
+                    .await
+                    .unwrap_or_else(|_| Err(EngineError::invalid("transaction ended"))),
+            )
+        })
+        .map(Either::B)
+    }
+}
+
 #[cfg(test)]
 mod history_error_tests {
     use super::*;
@@ -2451,6 +2651,8 @@ mod history_error_tests {
         assert_eq!(preloaded.len(), 3);
         let cursor = Arc::new(Mutex::new(Some(Cursor {
             rows: Rows::Streaming(Box::new(SelectCursor {
+                continued: false,
+                dictionary: None,
                 cursor: *select_cursor,
                 batch: Some(preloaded),
                 row: 0,
@@ -2459,7 +2661,7 @@ mod history_error_tests {
             pos: 0,
             returned: None,
         })));
-        let statistics: Arc<Mutex<Option<String>>> = Default::default();
+        let statistics: Arc<Mutex<Option<SavedJson>>> = Default::default();
         let close_requested = AtomicBool::new(false);
 
         // First pull publishes 1 row cleanly (`c.pos == 1`).
@@ -2521,6 +2723,8 @@ mod history_error_tests {
         // (calls `batch.term()` and observes `cancel3`).
         let cursor3 = Arc::new(Mutex::new(Some(Cursor {
             rows: Rows::Streaming(Box::new(SelectCursor {
+                continued: false,
+                dictionary: None,
                 cursor: *select_cursor3,
                 batch: Some(preloaded3),
                 row: 0,
@@ -2541,7 +2745,7 @@ mod history_error_tests {
             "row 0 was encoded into the discarded in-flight batch before row 1 cancelled"
         );
         state3.cursor.close();
-        let final_json3 = state3.stats_json(taken3.pos, true).unwrap();
+        let final_json3 = state3.save_stats(taken3.pos, true).unwrap()();
         let parsed3: Value = serde_json::from_str(&final_json3).unwrap();
         assert_eq!(parsed3["stats"]["status"], "stopped");
         assert_eq!(
@@ -2555,7 +2759,7 @@ mod history_error_tests {
             unreachable!();
         };
         state.cursor.close();
-        let final_json = state.stats_json(taken.pos, true).unwrap();
+        let final_json = state.save_stats(taken.pos, true).unwrap()();
         let parsed: Value = serde_json::from_str(&final_json).unwrap();
         assert_eq!(parsed["stats"]["status"], "stopped");
         assert_eq!(parsed["sentRows"], 1);
@@ -2591,6 +2795,8 @@ mod history_error_tests {
         );
         let mut lock = Some(Cursor {
             rows: Rows::Streaming(Box::new(SelectCursor {
+                continued: false,
+                dictionary: None,
                 cursor: *select_cursor,
                 batch: Some(buffered),
                 row: 0,
@@ -2599,14 +2805,14 @@ mod history_error_tests {
             pos: 2,
             returned: None,
         });
-        let statistics: Mutex<Option<String>> = Default::default();
+        let statistics: Mutex<Option<SavedJson>> = Default::default();
         let error = EngineError::invalid("wire batch text exceeds u32 UTF-16 offset limit");
         close_cursor_for_wire_error(&mut lock, &statistics, &error);
         assert!(lock.is_none());
         let saved = statistics
             .lock()
-            .clone()
-            .expect("final statistics must be recorded on wire error");
+            .as_ref()
+            .expect("final statistics must be recorded on wire error")();
         let parsed: Value = serde_json::from_str(&saved).unwrap();
         assert_eq!(parsed["stats"]["status"], "failed");
         assert_eq!(parsed["stats"]["error"], error.to_string());

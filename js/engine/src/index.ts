@@ -78,7 +78,7 @@ function termsOf(handle: NativeDataset) {
   if (!terms) termCaches.set(handle, (terms = new TermCache()));
   return terms;
 }
-const defaults = { batchSize: 1024, batchBytes: 1 << 20, longTransactionWarningMs: 30_000 };
+const defaults = { batchSize: 8192, batchBytes: 1 << 20, longTransactionWarningMs: 30_000 };
 /** rows of a match's first batch when it is computed on the JavaScript thread */
 const INLINE_ROWS = 16;
 /** the information of a quad scan, which `info()` would only repeat */
@@ -291,6 +291,7 @@ function updateResult(text: string): UpdateResult {
 /** A query's wire options, asking for the first batch to come with the result. */
 function queryWireOptions(options: QueryOptions) {
   const object = wireObject(options);
+  object.continueTerms = !options.factory;
   object.firstBatch = [
     options.batchSize ?? defaults.batchSize,
     options.batchBytes ?? defaults.batchBytes,
@@ -304,13 +305,32 @@ const pattern = (
   g?: RDF.Term | null,
 ) => JSON.stringify([s, p, o, g].map((v) => (v == null ? null : encodeTerm(v))));
 
+function resultInfo(handle: NativeResult) {
+  const info = JSON.parse(handle.summary());
+  if (!Object.hasOwn(info, 'plan')) {
+    let cached: unknown;
+    Object.defineProperty(info, 'plan', {
+      get() {
+        const raw = cached === undefined && handle.plan();
+        if (raw) cached = JSON.parse(raw);
+        return cached;
+      },
+    });
+  }
+  return info;
+}
+
 class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
   readonly type: 'bindings' | 'quads';
   readonly variables: RDF.Variable[];
   readonly size?: number;
   readonly timing: unknown;
-  readonly plan: unknown;
+  private info: any;
+  get plan(): unknown {
+    return this.info.plan;
+  }
   private batch: T[] = [];
+  private dictionary: (() => RDF.Term)[] = [];
   /** the index in `batch` of the next item */
   private position = 0;
   /** the size of the batch being consumed, for the prefetch threshold */
@@ -334,7 +354,7 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     private handle: NativeResult,
     private options: QueryOptions,
     private onClose: () => void = () => {},
-    info: any = JSON.parse(handle.info()),
+    info: any = resultInfo(handle),
   ) {
     this.type = info.type;
     this.variables = (info.variables ?? []).map(factory.variable!);
@@ -342,7 +362,7 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     if (this.names.length > 4) this.index = new Map(this.names.map((name, i) => [name, i]));
     this.size = info.size;
     this.timing = info.timing;
-    this.plan = info.plan;
+    this.info = info;
     // A first batch that came with the result is decoded now, so that `next()` can hand
     // out its items at once.
     const first = handle.takeFirst();
@@ -381,17 +401,28 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
       this.drained = true;
     }
     if (this.type === 'quads') return decodeQuads({ text, data }, this.options.factory) as T[];
-    const getter = detachedCells(text, data, this.options.factory);
+    const base = data[3] >>> 1;
+    if (!base) this.dictionary = [];
+    const getter = detachedCells(text, data, this.options.factory, this.dictionary);
     const out: T[] = new Array(rows);
     let cell = 4 + 4 * entries;
-    for (let r = 0; r < rows; r++) {
-      const cells = new Array<(() => RDF.Term) | undefined>(width);
-      for (let col = 0; col < width; col++) {
-        const id = data[cell++];
-        if (id) cells[col] = getter(id);
+    // Only detached getters escape. Small slabs bound unrelated retention
+    // when a consumer keeps a single binding past close or dictionary reset.
+    for (let r = 0; r < rows;) {
+      const count = Math.min(rows - r, this.options.factory || text.length > 65536 ? 1 : 32);
+      const cells = new Array<(() => RDF.Term) | undefined>(width * count);
+      for (let i = 0; i < count; i++, r++) {
+        for (let col = 0; col < width; col++) {
+          const id = data[cell++];
+          if (id) cells[i * width + col] = getter(id);
+        }
+        out[r] = new LazyBindings(this.names, cells, readCell, i * width, this.index) as T;
       }
-      out[r] = new LazyBindings(this.names, cells, readCell, 0, this.index) as T;
     }
+    // Resolve any dependencies now. No old wire frame is needed on a hit.
+    if (!this.exhausted && !this.options.factory)
+      for (let i = 1; i < entries; i++) getter(base + i);
+    if (this.exhausted) this.dictionary = [];
     return out;
   }
   /** The next decoded item, asking for the following batch once half of this one is used. */
@@ -473,6 +504,7 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    this.dictionary = [];
     this.batch = [];
     this.position = 0;
     this.prefetched = undefined;
@@ -533,7 +565,7 @@ abstract class Queryable implements SparqlDataset {
   protected result(
     handle: NativeResult,
     options: QueryOptions,
-    info: any = JSON.parse(handle.info()),
+    info: any = resultInfo(handle),
   ): QueryResult {
     if (info.type === 'boolean') {
       handle.close();
@@ -1318,7 +1350,7 @@ export class Dataset extends Queryable implements QueryAdministration {
   protected override result(
     handle: NativeResult,
     options: QueryOptions,
-    info: any = JSON.parse(handle.info()),
+    info: any = resultInfo(handle),
   ): QueryResult {
     if (info.type === 'boolean') {
       handle.close();
@@ -1402,7 +1434,10 @@ export class Dataset extends Queryable implements QueryAdministration {
         this.check();
         const { text, data } = this.terms.encodeQuad(quad);
         try {
-          found = this.handle.containsTerms(text, data);
+          found =
+            text === null
+              ? this.handle.containsHandles(data[0], data[1], data[2], data[3])
+              : this.handle.containsTerms(text, data);
         } catch (e) {
           this.terms.forget();
           throw nativeError(e);
@@ -1463,7 +1498,7 @@ export class Dataset extends Queryable implements QueryAdministration {
    * predicate, takes the general transaction path, which reports it as before.
    */
   private writeOne(insert: boolean, quad: RDF.Quad): Promise<boolean> {
-    let request: { text: string; data: Uint32Array };
+    let request: ReturnType<TermCache['encodeQuad']>;
     try {
       this.check(true);
       request = this.terms.encodeQuad(quad);
@@ -1479,7 +1514,10 @@ export class Dataset extends Queryable implements QueryAdministration {
       { publishedWins: true } as OperationOptions,
       (cancel) => {
         try {
-          return this.handle.writeOne(insert, request.text, request.data, cancel);
+          const { data } = request;
+          if (request.text === null)
+            return this.handle.writeOneHandles(insert, data[0], data[1], data[2], data[3], cancel);
+          return this.handle.writeOne(insert, request.text, data, cancel);
         } catch (e) {
           this.terms.forget();
           throw e;
@@ -2055,9 +2093,14 @@ type Interrupt = typeof ABORTED | typeof WORKER_ENDED;
 
 // Sliced V8 strings can retain the entire dictionary. Decode independent ranges
 // from the UTF-16 backing copy once per entry, including nested triple terms.
-function detachedCells(text: string, data: Uint32Array, f?: RDF.DataFactory) {
+function detachedCells(
+  text: string,
+  data: Uint32Array,
+  f?: RDF.DataFactory,
+  cache?: (() => RDF.Term)[],
+) {
   const bytes = Buffer.from(text, 'utf16le');
-  return wireCells((a, b) => bytes.toString('utf16le', 2 * a, 2 * b), data, f);
+  return wireCells((a, b) => bytes.toString('utf16le', 2 * a, 2 * b), data, f, cache);
 }
 const readCell = (get: () => RDF.Term) => get();
 
@@ -2271,6 +2314,8 @@ export class Transaction extends Queryable {
       ? terms.encode(quads)
       : terms.encodeQuad(quads as RDF.Quad);
     try {
+      if (text === null)
+        return this.handle.writeHandles(insert, data[0], data[1], data[2], data[3]);
       return this.handle.write(insert, text, data);
     } catch (e) {
       terms.forget();
@@ -2280,7 +2325,7 @@ export class Transaction extends Queryable {
   protected override result(
     handle: NativeResult,
     options: QueryOptions,
-    info: any = JSON.parse(handle.info()),
+    info: any = resultInfo(handle),
   ): QueryResult {
     if (info.type === 'boolean') {
       void handle.close();

@@ -48,6 +48,12 @@ public object SparklesJni {
     @JvmField
     public val ENABLED: Boolean = groups.isNotEmpty() && load()
 
+    private val extensions = ENABLED && try {
+        readExtensions() == 1
+    } catch (_: UnsatisfiedLinkError) {
+        false
+    }
+
     /** Beginning a read transaction, and freeing one. */
     @JvmField
     public val READ: Boolean = ENABLED && "read" in groups
@@ -142,14 +148,43 @@ public object SparklesJni {
     public fun contains(t: FfiReadTxn, pattern: ByteArray): Boolean = contains(t, pattern, pattern.size)
 
     /** Whether a quad matches the pattern in the first `len` bytes of `pattern`. */
+    // Keep one exact, bounded encoding on each calling thread. The IDs name
+    // immutable vocabulary terms only. Membership always uses the current pin.
+    private class Probe {
+        val ids = LongArray(5)
+        val key = ByteArray(512)
+        var size = -1
+    }
+    private val probes = ThreadLocal.withInitial { Probe() }
+
+    private fun probe(ds: Long, txn: Long, pattern: ByteArray, len: Int): Boolean {
+        val cached = probes.get()
+        val ids = cached.ids
+        if (len == cached.size && java.util.Arrays.equals(cached.key, 0, len, pattern, 0, len)) {
+            // counted native call
+            val hit = jni { containsByIds(ds, txn, ids[0], ids[1], ids[2], ids[3], ids[4]) }
+            if (hit >= 0) return hit != 0
+        }
+        cached.size = -1
+        // counted native call
+        val answer = jni { resolveProbe(ds, txn, pattern, len, ids) }
+        if (ids[0] != 0L) {
+            pattern.copyInto(cached.key, endIndex = len)
+            cached.size = len
+        }
+        return answer
+    }
+
     public fun contains(ds: FfiDataset, pattern: ByteArray, len: Int): Boolean {
         if (!CONTAINS) return ds.contains(exact(pattern, len))
+        if (extensions && len in 1..512 && len <= pattern.size) return ds.uniffiBorrowHandle { probe(it, 0, pattern, len) }
         // counted native call
         return ds.uniffiBorrowHandle { jni { containsHead(it, pattern, len) } }
     }
 
     public fun contains(t: FfiReadTxn, pattern: ByteArray, len: Int): Boolean {
         if (!CONTAINS) return t.contains(exact(pattern, len))
+        if (extensions && len in 1..512 && len <= pattern.size) return t.uniffiBorrowHandle { probe(0, it, pattern, len) }
         // counted native call
         return t.uniffiBorrowHandle { jni { containsRead(it, pattern, len) } }
     }
@@ -199,6 +234,72 @@ public object SparklesJni {
         // counted native call
         val batch = t.uniffiBorrowHandle { jni { findRead(it, pattern, len, firstRows, out) } }
         return findResult(batch, out[0])
+    }
+
+    public fun executeOneShot(ds: FfiDataset, patterns: ByteArray): ByteArray? {
+        if (!QUERY || !FIND || !extensions) return null
+        // counted native call
+        return ds.uniffiBorrowHandle { jni { executeOneShotNative(it, 0, patterns) } }
+    }
+
+    public fun executeOneShot(txn: FfiReadTxn, patterns: ByteArray): ByteArray? {
+        if (!QUERY || !FIND || !extensions) return null
+        // counted native call
+        return txn.uniffiBorrowHandle { jni { executeOneShotNative(0, it, patterns) } }
+    }
+
+    public fun findNamed(ds: FfiDataset, pattern: ByteArray, len: Int, rows: Int): FindResult {
+        if (!FIND || !extensions) return find(ds, pattern, len, rows)
+        val out = OUT.get()
+        // counted native call
+        val bytes = ds.uniffiBorrowHandle { jni { findNamedNative(it, 0, pattern, len, rows, out) } }
+        return findResult(bytes, out[0])
+    }
+
+    public fun findNamed(txn: FfiReadTxn, pattern: ByteArray, len: Int, rows: Int): FindResult {
+        if (!FIND || !extensions) return find(txn, pattern, len, rows)
+        val out = OUT.get()
+        // counted native call
+        val bytes = txn.uniffiBorrowHandle { jni { findNamedNative(0, it, pattern, len, rows, out) } }
+        return findResult(bytes, out[0])
+    }
+
+    public val directFind: Boolean get() = FIND && extensions
+
+    public val directQuery: Boolean get() = QUERY && extensions
+
+    /** One iterator owns the writable buffer. Decode under the same lease,
+     * copying every node and cell before the next native call. */
+    public class Frames {
+        private val buffer = ByteBuffer.allocateDirect(256 * 1024)
+        private val view = buffer.asReadOnlyBuffer()
+        private val empty = ByteArray(0)
+
+        @Synchronized
+        public fun find(cursor: FfiCursor, rows: Int, decode: (ByteBuffer) -> Unit): Boolean? {
+            if (!directFind) return null
+            // counted native call
+            val frame = cursor.uniffiBorrowHandle { jni { cursorDirect(it, rows, buffer) } }
+            if (frame == 0L) return null
+            decode(view.clear().limit((frame ushr 1).toInt()))
+            return frame and 1L != 0L
+        }
+
+        @Synchronized
+        public fun query(q: FfiQuery, cursor: FfiSelectCursor?, rows: Int, decode: (ByteBuffer) -> Unit): TimedBatch {
+            check(directQuery)
+            val out = OUT.get()
+            // counted native call
+            val bytes = if (cursor != null) {
+                cursor.uniffiBorrowHandle { jni { queryDirect(0, it, rows, buffer, out) } }
+            } else {
+                q.uniffiBorrowHandle { jni { queryDirect(it, 0, rows, buffer, out) } }
+            }
+            val done = out[0] != 0L
+            val nanos = out[1]
+            if (bytes == null) decode(view.clear().limit(out[2].toInt()))
+            return TimedBatch(bytes ?: empty, done, nanos)
+        }
     }
 
     private fun findResult(batch: ByteArray, cursor: Long): FindResult =
@@ -366,6 +467,13 @@ public object SparklesJni {
     }
 
     @JvmStatic private external fun selfTestNative(kind: Int): Int
+    @JvmStatic private external fun resolveProbe(ds: Long, txn: Long, pattern: ByteArray, len: Int, out: LongArray): Boolean
+    @JvmStatic private external fun containsByIds(ds: Long, txn: Long, uid: Long, s: Long, p: Long, o: Long, g: Long): Int
+    @JvmStatic private external fun executeOneShotNative(ds: Long, txn: Long, patterns: ByteArray): ByteArray?
+    @JvmStatic private external fun readExtensions(): Int
+    @JvmStatic private external fun queryDirect(query: Long, cursor: Long, rows: Int, buffer: ByteBuffer, out: LongArray): ByteArray?
+    @JvmStatic private external fun cursorDirect(cursor: Long, rows: Int, buffer: ByteBuffer): Long
+    @JvmStatic private external fun findNamedNative(ds: Long, txn: Long, pattern: ByteArray, len: Int, rows: Int, out: LongArray): ByteArray
     @JvmStatic private external fun abiVersion(): Int
     @JvmStatic private external fun beginRead(dataset: Long): Long
     @JvmStatic private external fun hasQueryInferenceNative(dataset: Long): Boolean

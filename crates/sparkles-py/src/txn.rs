@@ -400,15 +400,23 @@ impl PyTransaction {
 
     fn __contains__(&self, py: Python<'_>, quad: &Bound<'_, PyAny>) -> PyResult<bool> {
         let q = quad_from_py(quad)?;
-        let quads = self.run_op(py, move |tx| {
-            tx.find(
-                Some(q.graph_name.as_ref()),
-                Some(&q.subject),
-                Some(&q.predicate),
-                Some(&q.object),
+        self.run_op(py, move |tx| {
+            use sparkles::embed::{GraphMatch, QuadPattern, contains_in};
+            let graph = match q.graph_name {
+                oxrdf::GraphName::DefaultGraph => GraphMatch::Default,
+                oxrdf::GraphName::NamedNode(n) => GraphMatch::Named(n.into()),
+                oxrdf::GraphName::BlankNode(b) => GraphMatch::Named(b.into()),
+            };
+            contains_in(
+                &tx.snapshot(),
+                &QuadPattern {
+                    graph,
+                    subject: Some(q.subject),
+                    predicate: Some(q.predicate),
+                    object: Some(q.object),
+                },
             )
-        })?;
-        Ok(!quads.is_empty())
+        })
     }
 
     /// Run an algorithm on the transaction's private snapshot.

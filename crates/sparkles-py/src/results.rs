@@ -1,5 +1,5 @@
-//! Iterators over quads and query results. Terms become Python objects one at a time;
-//! the work that reads the store runs in batches without the GIL.
+//! Iterators over quads and query results. The work that reads the store runs in
+//! batches without the GIL. SELECT batches share small Python terms by id.
 
 use crate::errors::{EngineResult, invalid};
 use crate::io::{
@@ -369,6 +369,10 @@ fn distinct_bytes(ids: usize, index: usize) -> u64 {
 /// The batch belongs to the iterator. A solution handed out owns its Python objects and
 /// the native handles of its unread large terms, and keeps nothing else of its batch.
 struct SolBatch {
+    // Initialized outside the state lock while attached to Python. Large
+    // cells stay detached until looked up, even on the row-wise path.
+    objects: pyo3::sync::PyOnceLock<Vec<Option<Py<PyAny>>>>,
+    precompute: bool,
     rows: usize,
     width: usize,
     /// `rows * width` ids, row by row
@@ -390,21 +394,9 @@ struct SolBatch {
     _scratch: OutputReservation,
 }
 
-/// A cell of a row handed out by a batch.
-enum Cell {
-    Unbound,
-    /// a term of the batch's `decoded` rows, by its id and row there
-    Small(Id, usize),
-    /// a large term, as its own copy
-    Large(DetachedTerm),
-}
-
-/// The cells of one row, with a handle on the batch's decoded terms that the small cells
-/// borrow while they become Python objects. The handle is dropped with the row, once its
-/// objects are made, and copies no term.
 struct RowCells {
-    decoded: OwnedRows,
-    cells: Box<[Cell]>,
+    batch: Arc<SolBatch>,
+    row: usize,
 }
 
 impl SolBatch {
@@ -413,23 +405,26 @@ impl SolBatch {
         decoded_term(&self.decoded, &self.index, id)
     }
 
-    /// The cells of `row`.
-    fn cells(&self, row: usize) -> RowCells {
-        let cells = self.ids[row * self.width..(row + 1) * self.width]
-            .iter()
-            .map(|&id| match self.index.get(&id) {
-                None => Cell::Unbound,
-                Some(&at) if self.large.is_empty() => Cell::Small(id, at),
-                Some(&at) => match self.large.binary_search_by_key(&at, |(row, _)| *row) {
-                    Ok(i) => Cell::Large(self.large[i].1.clone()),
-                    Err(_) => Cell::Small(id, at),
-                },
-            })
-            .collect();
-        RowCells {
-            decoded: self.decoded.clone(),
-            cells,
+    fn objects(&self, py: Python<'_>, cache: &TermCache) -> PyResult<&[Option<Py<PyAny>>]> {
+        if let Some(objects) = self.objects.get(py) {
+            return Ok(objects);
         }
+        let mut objects: Vec<_> = (0..self.decoded.len()).map(|_| None).collect();
+        for (&id, &at) in &self.index {
+            if let Some(t) = self
+                .decoded
+                .row(at)
+                .ok()
+                .and_then(|r| r.values()[0].as_ref())
+                && !is_large(t)
+            {
+                objects[at] = Some(cache.get(py, id, t)?.unbind());
+            }
+        }
+        // Another consumer may have initialized the same batch during a
+        // Python allocation. Never hold a lock over conversion or decref.
+        let _ = self.objects.set(py, objects);
+        Ok(self.objects.get(py).unwrap())
     }
 }
 
@@ -445,7 +440,7 @@ fn decoded_term<'a>(
 /// The rows of a batch not yet handed out, which `sparkles.rdflib` converts whole,
 /// reading each term where it was decoded.
 pub(crate) struct SolRows {
-    batch: SolBatch,
+    batch: Arc<SolBatch>,
     start: usize,
 }
 
@@ -469,7 +464,7 @@ struct SolState {
     /// the next row of the result to read into a batch
     row: usize,
     /// the batch being handed out, and its next row
-    batch: Option<SolBatch>,
+    batch: Option<Arc<SolBatch>>,
     next: usize,
     cache: Arc<TermCache>,
 }
@@ -487,7 +482,10 @@ impl SolState {
             self.batch = None;
             return None;
         }
-        let cells = batch.cells(self.next);
+        let cells = RowCells {
+            batch: batch.clone(),
+            row: self.next,
+        };
         self.next += 1;
         if self.next == batch.rows {
             self.batch = None;
@@ -553,26 +551,38 @@ impl PyQuerySolutions {
         row: RowCells,
         cache: &TermCache,
     ) -> PyResult<PyQuerySolution> {
-        let RowCells { decoded, cells } = row;
-        let mut objects = Vec::with_capacity(cells.len());
+        let RowCells { batch, row } = row;
+        // A page larger than the term cache must observe eviction in row
+        // order. Do not let the precomputed array keep evicted objects alive.
+        let ready = if batch.precompute {
+            batch.objects(py, cache)?
+        } else {
+            &[]
+        };
+        let mut objects = Vec::with_capacity(batch.width);
         let mut large = Vec::new();
-        for (column, cell) in cells.into_vec().into_iter().enumerate() {
-            objects.push(match cell {
-                Cell::Unbound => None,
-                Cell::Small(id, at) => {
-                    match decoded.row(at).ok().and_then(|r| r.values()[0].as_ref()) {
-                        Some(t) => Some(cache.get(py, id, t)?.unbind()),
-                        None => None,
-                    }
-                }
-                Cell::Large(term) => {
+        for (column, id) in batch.ids[row * batch.width..(row + 1) * batch.width]
+            .iter()
+            .enumerate()
+        {
+            let object = if let Some(&at) = batch.index.get(id) {
+                if let Some(Some(object)) = ready.get(at) {
+                    Some(object.clone_ref(py))
+                } else if let Ok(i) = batch.large.binary_search_by_key(&at, |(row, _)| *row) {
                     large.push(LargeSlot {
                         column,
-                        cell: Mutex::new(LargeCell::Term(term)),
+                        cell: Mutex::new(LargeCell::Term(batch.large[i].1.clone())),
                     });
                     None
+                } else if let Some(term) = decoded_term(&batch.decoded, &batch.index, *id) {
+                    Some(cache.get(py, *id, term)?.unbind())
+                } else {
+                    None
                 }
-            });
+            } else {
+                None
+            };
+            objects.push(object);
         }
         Ok(PyQuerySolution {
             vars: self.vars.clone(),
@@ -581,6 +591,85 @@ impl PyQuerySolutions {
                 large: (!large.is_empty()).then(|| large.into_boxed_slice()),
             },
         })
+    }
+}
+
+/// Private owner passed to the optional PyArrow adapter. Each pull builds
+/// Arrow validity bits, offsets and UTF-8 data without Python row or term objects.
+#[pyclass]
+struct ArrowSource {
+    source: PyQuerySolutions,
+    pending: Option<SolRows>,
+}
+
+type ArrowBuffers<'py> = (
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+);
+
+#[pymethods]
+impl ArrowSource {
+    fn pull<'py>(&mut self, py: Python<'py>) -> PyResult<Option<(usize, Vec<ArrowBuffers<'py>>)>> {
+        py.check_signals()?;
+        let rows = match self.pending.take() {
+            Some(rows) => rows,
+            None => match self.source.take_batch(py)? {
+                Some(rows) => rows,
+                None => return Ok(None),
+            },
+        };
+        let (len, columns) = py.detach(|| {
+            use std::io::Write;
+            let mut columns: Vec<_> = (0..rows.width())
+                .map(|_| {
+                    (
+                        vec![0u8; rows.len().div_ceil(8)],
+                        vec![0u8; 8],
+                        Vec::<u8>::new(),
+                    )
+                })
+                .collect();
+            // Repeated large terms occupy one decoded slot but must be expanded
+            // for Arrow. Stop at a row boundary, allowing one oversized row.
+            let mut size = 0;
+            let mut len = 0;
+            for r in 0..rows.len() {
+                for (c, (valid, offsets, data)) in columns.iter_mut().enumerate() {
+                    if let Some(term) = rows.term(r, c) {
+                        valid[r / 8] |= 1 << (r % 8);
+                        let before = data.len();
+                        write!(data, "{term}").expect("writing to a Vec");
+                        size += data.len() - before;
+                    }
+                    offsets.extend_from_slice(&(data.len() as i64).to_ne_bytes());
+                }
+                len += 1;
+                if size >= 4 << 20 {
+                    break;
+                }
+            }
+            (len, columns)
+        });
+        if len < rows.len() {
+            self.pending = Some(SolRows {
+                start: rows.start + len,
+                batch: rows.batch,
+            });
+        }
+        Ok(Some((
+            len,
+            columns
+                .into_iter()
+                .map(|(valid, offsets, data)| {
+                    (
+                        PyBytes::new(py, &valid),
+                        PyBytes::new(py, &offsets),
+                        PyBytes::new(py, &data),
+                    )
+                })
+                .collect(),
+        )))
     }
 }
 
@@ -616,6 +705,45 @@ impl PyQuerySolutions {
         };
         next.map(|(row, cache)| self.solution(py, row, &cache))
             .transpose()
+    }
+
+    /// Consume the remaining solutions as Arrow large strings in RDF term syntax.
+    #[pyo3(signature = (requested_schema=None))]
+    fn __arrow_c_stream__<'py>(
+        slf: Bound<'py, Self>,
+        requested_schema: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        py.import("pyarrow")?; // Fail before transferring the source.
+        let module = py.import("sparkles._arrow")?;
+        let vars = slf.borrow().vars.names().to_vec();
+        // Transfer the iterator once. Only the reader can advance the result.
+        let source = {
+            let this = slf.borrow();
+            let mut st = this.state.lock().unwrap();
+            if st.result.is_none() {
+                return Err(invalid(py, "the solutions were already consumed"));
+            }
+            let state = SolState {
+                result: st.result.take(),
+                row: st.row,
+                batch: st.batch.take(),
+                next: st.next,
+                cache: st.cache.clone(),
+            };
+            PyQuerySolutions {
+                vars: this.vars.clone(),
+                state: Mutex::new(state),
+            }
+        };
+        module.getattr("stream")?.call1((
+            ArrowSource {
+                source,
+                pending: None,
+            },
+            vars,
+            requested_schema,
+        ))
     }
 
     /// Write the solutions as SPARQL results in `format` (`json`, `xml`, `csv` or `tsv`,
@@ -747,14 +875,23 @@ fn fill_solutions(st: &mut SolState, rowwise: bool) -> sparkles::Result<()> {
             .and_then(|r| r.values()[0].as_ref())
             .filter(|t| is_large(t))
     };
-    let count = if rowwise {
-        (0..decoded.len())
-            .filter(|&at| large_term(at).is_some())
-            .count()
-    } else {
-        0
-    };
+    let mut count = 0;
+    let mut payload = 0u64;
+    if rowwise {
+        for at in 0..decoded.len() {
+            if let Some(t) = decoded.row(at)?.values()[0].as_ref() {
+                match term_bytes(t) {
+                    Some(n) if n <= TERM_CACHE_TERM_MAX => payload = payload.saturating_add(n),
+                    _ => count += 1,
+                }
+            }
+        }
+    }
     keep += count as u64 * LARGE_BYTES;
+    let precompute = rowwise && decoded.len() <= TERM_CACHE_MAX && payload <= TERM_CACHE_BYTES;
+    if precompute {
+        keep += decoded.len() as u64 * std::mem::size_of::<Option<Py<PyAny>>>() as u64;
+    }
     if keep <= scratch.bytes() {
         scratch.release_to(keep)?;
     } else {
@@ -768,7 +905,9 @@ fn fill_solutions(st: &mut SolState, rowwise: bool) -> sparkles::Result<()> {
             }
         }
     }
-    st.batch = Some(SolBatch {
+    st.batch = Some(Arc::new(SolBatch {
+        objects: Default::default(),
+        precompute,
         rows,
         width,
         ids,
@@ -777,7 +916,7 @@ fn fill_solutions(st: &mut SolState, rowwise: bool) -> sparkles::Result<()> {
         large,
         rowwise,
         _scratch: scratch,
-    });
+    }));
     st.row = end;
     Ok(())
 }
@@ -1394,18 +1533,23 @@ mod tests {
         let (snap, result) = large_result();
         let mut st = state(result);
         fill_solutions(&mut st, true).unwrap();
-        let RowCells { decoded, cells } = st.pop().unwrap();
+        let RowCells { batch, row } = st.pop().unwrap();
+        let at = batch.index[&batch.ids[row * batch.width + 1]];
+        let term = batch
+            .large
+            .iter()
+            .find(|(i, _)| *i == at)
+            .unwrap()
+            .1
+            .clone();
         assert_eq!(st.batch.as_ref().unwrap().large.len(), 1);
         // a solution drops the batch's decoded terms once its small cells are objects
-        drop(decoded);
+        drop(batch);
         drop(st);
         assert!(
             snap.upgrade().is_none(),
             "the large cell keeps the snapshot"
         );
-        let Cell::Large(term) = &cells[1] else {
-            panic!("the object is a large cell");
-        };
         assert!(matches!(term.as_term(), Term::Literal(l) if l.value().len() == LARGE));
     }
 

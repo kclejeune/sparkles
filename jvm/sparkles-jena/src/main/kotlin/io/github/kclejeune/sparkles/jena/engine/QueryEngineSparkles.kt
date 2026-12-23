@@ -4,6 +4,7 @@ import io.github.kclejeune.sparkles.jena.DatasetGraphSparkles
 import io.github.kclejeune.sparkles.jena.SparklesFallback
 import io.github.kclejeune.sparkles.jena.Sparkles
 import io.github.kclejeune.sparkles.jena.internal.CancelWatcher
+import io.github.kclejeune.sparkles.jena.internal.PatternBatch
 import io.github.kclejeune.sparkles.jena.internal.RowBatch
 import io.github.kclejeune.sparkles.jena.internal.RowDecoder
 import io.github.kclejeune.sparkles.jena.internal.ffi.ErrorKind
@@ -41,6 +42,7 @@ import org.apache.jena.sparql.engine.QueryIterator
 import org.apache.jena.sparql.engine.binding.Binding
 import org.apache.jena.sparql.engine.binding.BindingBase
 import org.apache.jena.sparql.engine.iterator.QueryIteratorBase
+import org.apache.jena.sparql.engine.iterator.QueryIterPlainWrapper
 import org.apache.jena.sparql.engine.main.QueryEngineMain
 import org.apache.jena.sparql.engine.main.StageBuilder
 import org.apache.jena.sparql.engine.binding.BindingFactory
@@ -149,13 +151,59 @@ public object QueryEngineSparkles {
         if (mode == SparklesFallback.AUTO && SmallQueries.route(query, dsg, context, input)) {
             context.set(Sparkles.FALLBACK_REASON, "the query fits the small-query find limit")
             dsg.handle.smallQueries.incrementAndGet()
-            return arqPlan(query, dsg, input, context)
+            val local = if (input.isEmpty && !unionDefaultGraph(dsg, context) &&
+                SparklesJni.QUERY && SparklesJni.directFind && FallbackDetector.hooks(context) == null
+            ) starContext(dsg, context) else context
+            return arqPlan(query, dsg, input, local)
         }
         dsg.handle.nativeQueries.incrementAndGet()
         val text = sparklesText(query)
         val opts = requestOptions(dsg, context, input.takeUnless { it.isEmpty })
         val iter = QueryIterSparkles(dsg, query, text, opts, input, context, mode)
         return PlanOp(OpLabel.create("sparkles", OpTable.unit()), null, iter)
+    }
+
+    // Leave all algebra around the BGP to ARQ. Each unbound object
+    // must introduce a fresh variable, so the join is a Cartesian product.
+    private fun starContext(dsg: DatasetGraphSparkles, original: Context): Context {
+        val context = original.copy()
+        val standard = StageBuilder.chooseStageGenerator(original)
+        StageBuilder.setGenerator(context) stage@{ pattern, input, exec ->
+            val graph = exec.activeGraph as? GraphViewSparkles
+            if (!input.isJoinIdentity || graph == null || graph.dataset !== dsg ||
+                !Quad.isDefaultGraph(graph.graphName) || pattern.size() !in 1..8
+            ) return@stage standard.execute(pattern, input, exec)
+            val vars = LinkedHashSet<Var>()
+            val request = PatternBatch(pattern.size())
+            for (t in pattern.list) {
+                val obj = t.`object`
+                if (!t.subject.isURI || !t.predicate.isURI ||
+                    !(obj.isURI || obj.isLiteral || (Var.isNamedVar(obj) && vars.add(Var.alloc(obj))))
+                ) return@stage standard.execute(pattern, input, exec)
+                request.add(Quad.defaultGraphIRI, t.subject, t.predicate, if (obj.isVariable) null else obj)
+            }
+            val signal = Context.getCancelSignal(original)
+            fun checkCancelled() {
+                if (Thread.currentThread().isInterrupted || signal?.get() == true) {
+                    throw org.apache.jena.query.QueryCancelledException()
+                }
+            }
+            checkCancelled()
+            val bytes = dsg.source().executeOneShot(request.toByteArray())
+            checkCancelled()
+            if (bytes == null) return@stage standard.execute(pattern, input, exec)
+            input.close()
+            val decoder = RowDecoder()
+            val batch = decoder.decode(bytes)
+            val names = vars.toTypedArray()
+            val index = BindingSparkles.indexOf(names)
+            val nodes = decoder.nodes()
+            val answers: List<Binding> = (0 until batch.rows).map { row ->
+                BindingSparkles(null, names, index, nodes, batch.cells, row * names.size)
+            }
+            QueryIterPlainWrapper.create(answers.iterator(), exec)
+        }
+        return context
     }
 
     // Only an unbound root on the original default graph can be replaced
@@ -315,6 +363,7 @@ internal class QueryIterSparkles(
     private var drained = false
     @Volatile private var delegate: QueryIterator? = null
     private val decoder = RowDecoder()
+    private var frames: SparklesJni.Frames? = null
     private var batch: RowBatch? = null
     /** The decoder's terms when [batch] was decoded, which the batch's bindings resolve their cells with. */
     private var nodes: Array<Node?> = NO_NODES
@@ -454,7 +503,14 @@ internal class QueryIterSparkles(
         CancelWatcher.watch(q, cancelSignal)
         val b = try {
             // one native call reads the batch and takes its native time
-            if (c != null) {
+            if (SparklesJni.directQuery) {
+                val scratch = frames ?: SparklesJni.Frames().also { frames = it }
+                scratch.query(q, c, LATER_ROWS) {
+                    batch = decoder.decode(it)
+                    nodes = decoder.nodes()
+                    row = 0
+                }
+            } else if (c != null) {
                 SparklesJni.nextBatchTimed(c, LATER_ROWS)
             } else {
                 SparklesJni.nextBatchTimed(q, LATER_ROWS)
@@ -475,7 +531,7 @@ internal class QueryIterSparkles(
             CancelWatcher.unwatch(q)
         }
         dsg.handle.queryTimeNanos.addAndGet(b.nativeNanos)
-        setBatch(b.batch)
+        if (b.batch.isNotEmpty()) setBatch(b.batch)
         if (b.done) {
             done = true
             drained = true
@@ -510,6 +566,7 @@ internal class QueryIterSparkles(
     }
 
     private fun release() {
+        frames = null
         cursor?.let {
             it.release()
             it.close()

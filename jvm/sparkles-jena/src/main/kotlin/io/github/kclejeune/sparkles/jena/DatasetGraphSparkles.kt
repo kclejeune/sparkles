@@ -99,7 +99,9 @@ public class DatasetGraphSparkles internal constructor(
 
     internal fun findQuads(g: Node?, s: Node?, p: Node?, o: Node?, namedOnly: Boolean): QuadIter {
         val src = source()
-        val first = withPattern(g, s, p, o) { b, n -> src.find(b, n, FIRST_FIND_ROWS) }
+        val first = withPattern(g, s, p, o) { b, n ->
+            if (namedOnly) src.findNamed(b, n, FIRST_FIND_ROWS) else src.find(b, n, FIRST_FIND_ROWS)
+        }
         return QuadIter(first, txn(), g != null && Quad.isUnionGraph(g), namedOnly)
     }
 

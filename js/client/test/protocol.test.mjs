@@ -1223,3 +1223,19 @@ test('portable query settings validate scope, method, body and unsupported contr
     ['DELETE', '/$/describe/wiki%20books', ''],
   ]);
 });
+
+test('split JSON strings retain escape and UTF-8 state across refills', async () => {
+  for (const chunk of [1, 7, 8192]) {
+    const value = 'a"\\🪐\n'.repeat(chunk === 1 ? 50 : 8192);
+    const input = stream(
+      JSON.stringify({
+        head: { vars: ['s'] },
+        results: { bindings: [{ s: { type: 'literal', value } }] },
+      }),
+      { chunk },
+    );
+    const ds = dataset(async () => new Response(input.body, { headers: jsonHeaders }));
+    const result = await ds.select('SELECT * WHERE {}');
+    assert.equal((await result.toArray())[0].get('s').value, value);
+  }
+});

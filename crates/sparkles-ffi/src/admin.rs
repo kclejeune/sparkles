@@ -264,10 +264,7 @@ impl FfiDataset {
             .ds
             .store()
             .snapshot_at(&at.parse::<At>()?, &Default::default())?;
-        Ok(Arc::new(FfiReadTxn {
-            ds: self.inner.clone(),
-            snap,
-        }))
+        Ok(FfiReadTxn::pin(self.inner.clone(), snap))
     }
 
     pub fn commits(
@@ -506,10 +503,7 @@ fn dump_snapshot(
 #[uniffi::export]
 impl FfiReadTxn {
     pub fn fork(&self) -> Arc<FfiReadTxn> {
-        Arc::new(Self {
-            ds: self.ds.clone(),
-            snap: self.snap.clone(),
-        })
+        Self::pin(self.ds.clone(), self.snap.clone())
     }
     pub fn export_path(
         &self,

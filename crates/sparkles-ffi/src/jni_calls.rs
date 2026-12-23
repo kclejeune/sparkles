@@ -689,6 +689,193 @@ unsafe fn find_result(env: Env, r: crate::FindResult, out: jlongArray) -> FfiRes
     Ok(array)
 }
 
+// Optional ABI-8 extensions. Older libraries lack this probe, in which
+// case Kotlin uses the original calls and filters defaults locally.
+// SAFETY: unique JNI-mangled symbol.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_readExtensions(
+    _env: Env,
+    _class: jclass,
+) -> jint {
+    1
+}
+
+// SAFETY: unique JNI-mangled symbol.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_resolveProbe(
+    env: Env,
+    _class: jclass,
+    dataset: jlong,
+    txn: jlong,
+    pattern: jbyteArray,
+    len: jint,
+    out: jlongArray,
+) -> jboolean {
+    call(env, false, || {
+        // SAFETY: local JNI arrays and exactly one live, counted borrow.
+        // No address escapes this invocation.
+        unsafe {
+            let pattern = read_prefix(env, pattern, len)?;
+            let mut ids = [0; 5];
+            let answer = if txn != 0 {
+                let t = borrow::<FfiReadTxn>(txn)?;
+                t.reader(&t.ds.labels()).resolve_probe(&pattern, &mut ids)?
+            } else {
+                let ds = borrow::<FfiDataset>(dataset)?;
+                ds.reader(&ds.head(), &ds.inner.labels())
+                    .resolve_probe(&pattern, &mut ids)?
+            };
+            set_outs(env, out, &ids)?;
+            Ok(answer)
+        }
+    })
+}
+
+// SAFETY: unique JNI-mangled symbol.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_containsByIds(
+    env: Env,
+    _class: jclass,
+    dataset: jlong,
+    txn: jlong,
+    uid: jlong,
+    s: jlong,
+    p: jlong,
+    o: jlong,
+    g: jlong,
+) -> jint {
+    call(env, -1, || {
+        use sparkles::id::{Id, Tag};
+        // SAFETY: Kotlin holds its counted borrow across this call, including
+        // the snapshot acquisition. Never use a commit number as an identity.
+        let snap = unsafe {
+            if txn != 0 {
+                borrow::<FfiReadTxn>(txn)?.snap.clone()
+            } else {
+                borrow::<FfiDataset>(dataset)?.head()
+            }
+        };
+        let ids = [s, p, o, g].map(|v| Id(v as u64));
+        if uid == 0
+            || snap.generation.uid != uid as u64
+            || snap.union_default_graph
+            || ids
+                .iter()
+                .enumerate()
+                .any(|(i, id)| !(id.tag() == Tag::Vocab || (i == 3 && *id == Id::DEFAULT_GRAPH)))
+        {
+            return Ok(-1);
+        }
+        Ok(i32::from(snap.contains(&ids)?))
+    })
+}
+
+// SAFETY: unique JNI-mangled symbol.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_executeOneShotNative(
+    env: Env,
+    _class: jclass,
+    dataset: jlong,
+    txn: jlong,
+    patterns: jbyteArray,
+) -> jbyteArray {
+    call(env, null_mut(), || {
+        // SAFETY: Kotlin pins exactly one owner through uniffiBorrowHandle
+        // and passes a local byte array. No JNI reference escapes this call.
+        unsafe {
+            let patterns = read_bytes(env, patterns)?;
+            let result = if txn != 0 {
+                let t = borrow::<FfiReadTxn>(txn)?;
+                t.reader(&t.ds.labels()).execute_one_shot(&patterns)?
+            } else {
+                let ds = borrow::<FfiDataset>(dataset)?;
+                ds.reader(&ds.head(), &ds.inner.labels())
+                    .execute_one_shot(&patterns)?
+            };
+            match result {
+                Some(bytes) => new_bytes(env, &bytes),
+                None => Ok(null_mut()),
+            }
+        }
+    })
+}
+
+// SAFETY: unique JNI-mangled symbol.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_findNamedNative(
+    env: Env,
+    _class: jclass,
+    dataset: jlong,
+    txn: jlong,
+    pattern: jbyteArray,
+    len: jint,
+    first_rows: jint,
+    out: jlongArray,
+) -> jbyteArray {
+    call(env, null_mut(), || {
+        // SAFETY: the arrays are local JNI references. Kotlin holds the
+        // counted borrow and reachability fence on the single nonzero owner.
+        unsafe {
+            check_out(env, out)?;
+            let pattern = read_prefix(env, pattern, len)?;
+            let rows = first_rows.max(0) as u32;
+            let result = if txn != 0 {
+                let t = borrow::<FfiReadTxn>(txn)?;
+                t.reader(&t.ds.labels())
+                    .find_filtered(&pattern, rows, true)?
+            } else {
+                let ds = borrow::<FfiDataset>(dataset)?;
+                ds.reader(&ds.head(), &ds.inner.labels())
+                    .find_filtered(&pattern, rows, true)?
+            };
+            find_result(env, result, out)
+        }
+    })
+}
+
+// SAFETY: unique JNI-mangled symbol.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_cursorDirect(
+    env: Env,
+    _class: jclass,
+    cursor: jlong,
+    rows: jint,
+    buffer: jni_sys::jobject,
+) -> jlong {
+    call(env, 0, || {
+        if buffer.is_null() {
+            return Ok(0);
+        }
+        // SAFETY: Kotlin passes a private, writable direct ByteBuffer under
+        // an exclusive lease. The local reference and counted cursor borrow
+        // live through this call. No address is stored or handed to a worker.
+        let (c, capacity, address) = unsafe {
+            (
+                borrow::<FfiCursor>(cursor)?,
+                (jni(env).GetDirectBufferCapacity)(env, buffer),
+                (jni(env).GetDirectBufferAddress)(env, buffer),
+            )
+        };
+        if capacity <= 0 || address.is_null() {
+            return Ok(0);
+        }
+        let result = c.next_batch_deliver(rows.max(0) as u32, |batch| {
+            let n = batch.batch.len();
+            if n > capacity as usize || n > i32::MAX as usize {
+                // Leave the frame staged for the original byte[] path.
+                return DeliverResult::Retryable(None);
+            }
+            // SAFETY: the two owners are distinct and the capacity check
+            // covers the complete byte range. Byte copies need no alignment.
+            unsafe {
+                std::ptr::copy_nonoverlapping(batch.batch.as_ptr(), address.cast::<u8>(), n);
+            }
+            DeliverResult::Delivered(((n as jlong) << 1) | batch.done as jlong)
+        })?;
+        Ok(result.unwrap_or(0))
+    })
+}
+
 // SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_findHead(
@@ -977,6 +1164,69 @@ unsafe fn timed_batch(
     Ok(array)
 }
 
+/// Later query batches normally fit the caller's reusable direct scratch.
+/// An oversized row is delivered through the existing array path in the
+/// same call. A query batch, unlike a find frame, cannot be pulled twice.
+// SAFETY: unique JNI-mangled symbol.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_queryDirect(
+    env: Env,
+    _class: jclass,
+    query: jlong,
+    cursor: jlong,
+    rows: jint,
+    buffer: jni_sys::jobject,
+    out: jlongArray,
+) -> jbyteArray {
+    call(env, null_mut(), || {
+        // SAFETY: the counted borrow of the correct owner, the output array
+        // and a private, exclusively leased direct buffer live through this call.
+        let (capacity, address) = unsafe {
+            check_out_len(env, out, 3)?;
+            if buffer.is_null() {
+                return Err(FfiError::new(
+                    ErrorKind::Malformed,
+                    "null direct query buffer",
+                ));
+            }
+            (
+                (jni(env).GetDirectBufferCapacity)(env, buffer),
+                (jni(env).GetDirectBufferAddress)(env, buffer),
+            )
+        };
+        let rows = rows.max(0) as u32;
+        let (batch, nanos) = if cursor != 0 {
+            // SAFETY: uniffiBorrowHandle protects the cursor for this call.
+            let c = unsafe { borrow::<FfiSelectCursor>(cursor)? };
+            (c.next_batch(rows)?, c.take_native_nanos())
+        } else {
+            // SAFETY: uniffiBorrowHandle protects the query for this call.
+            let q = unsafe { borrow::<FfiQuery>(query)? };
+            (q.next_batch(rows)?, q.take_native_nanos())
+        };
+        let n = batch.batch.len();
+        if address.is_null() || capacity <= 0 || n > capacity as usize || n > i32::MAX as usize {
+            // SAFETY: output slots were checked before advancing the query.
+            return unsafe { timed_batch(env, batch, nanos, out) };
+        }
+        // SAFETY: source and destination have distinct owners. The capacity
+        // check covers all n bytes. Neither pointer is stored or returned.
+        unsafe {
+            std::ptr::copy_nonoverlapping(batch.batch.as_ptr(), address.cast::<u8>(), n);
+            set_outs(
+                env,
+                out,
+                &[
+                    batch.done as jlong,
+                    nanos.min(i64::MAX as u64) as jlong,
+                    n as jlong,
+                ],
+            )?;
+        }
+        Ok(null_mut())
+    })
+}
+
 /// `FfiQuery::next_batch` and `take_native_nanos` in one call: the batch, `done` in
 /// `out[0]` and the nanoseconds in `out[1]`. `out` is checked before the query advances.
 // SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
@@ -1072,7 +1322,15 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         // `uniffiCloneHandle` keep the wrapper strongly reachable via
         // `Reference.reachabilityFence(this)` across every native call so GC-triggered
         // cleanup cannot run while a borrow is in flight.
-        unsafe { free::<FfiReadTxn>(txn) };
+        if txn != 0 {
+            // SAFETY: the clean action transfers its counted owner exactly once.
+            let owner = unsafe {
+                <FfiReadTxn as HandleAlloc<UniFfiTag>>::consume_handle(Handle::from_raw_unchecked(
+                    txn as u64,
+                ))
+            };
+            FfiReadTxn::recycle(owner);
+        }
         Ok(())
     })
 }

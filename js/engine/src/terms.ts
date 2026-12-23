@@ -49,8 +49,9 @@ export class TermCache {
   private text = '';
   private units = 0;
 
-  /** Encode one quad, as `encode([quad])` does. */
-  encodeQuad(q: RDF.Quad): { text: string; data: Uint32Array } {
+  /** If all four cells are already numbered, return the scratch cells with
+   * null text. The synchronous native entry point pins them before yielding. */
+  encodeQuad(q: RDF.Quad): { text: string | null; data: Uint32Array } {
     try {
       this.begin(1);
       if (!q || q.termType !== 'Quad') throw new InvalidInputError('Expected an RDF quad');
@@ -60,6 +61,7 @@ export class TermCache {
         this.cell(q.object),
         this.cell(q.graph),
       );
+      if (!this.reset && this.entries === 1) return { text: null, data: this.cells };
       return this.end(1);
     } catch (e) {
       this.forget();

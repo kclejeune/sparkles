@@ -80,6 +80,17 @@ pub struct Dataset {
     pub(crate) alias: Option<Arc<str>>,
 }
 
+// Keep only immutable settings and a weak view source. A resolved DESCRIBE
+// handler would both pin this dataset and reuse a previous request's definition.
+struct CachedQueryDefaults {
+    revisions: (u64, u64),
+    rdfs: Option<Arc<RdfsOnRead>>,
+    extra: Vec<String>,
+    describe: crate::sparql::describe::DescribeOptions,
+    aggregate_errors: crate::sparql::AggregateErrors,
+    views: Arc<crate::handles::views::Source>,
+}
+
 // Query options are sampled before the statement is parsed. Resolve a named
 // handler only when a DESCRIBE actually requests a resource.
 struct LazyDescribe {
@@ -306,6 +317,8 @@ pub struct DatasetState {
     /// monotonic counter bumped on every dataset query-config change (reasoning record,
     /// query-time reasoning setting, RDFS on read) so watchers detect A -> B -> A races
     query_config_revision: std::sync::atomic::AtomicU64,
+    query_defaults: RwLock<Option<Arc<CachedQueryDefaults>>>,
+    pub(crate) idle_writer: Mutex<Option<std::sync::mpsc::Sender<crate::embed::Session>>>,
     /// the installed write-time validation (`validation.json`)
     pub validation: RwLock<Option<WriteGuard>>,
     /// Serializes settings changes through publication to the dataset handle.
@@ -950,6 +963,8 @@ impl Dataset {
             rdfs: RwLock::new(rdfs),
             query_reasoning: RwLock::new(query_reasoning),
             query_config_revision: std::sync::atomic::AtomicU64::new(0),
+            query_defaults: Default::default(),
+            idle_writer: Default::default(),
             validation: RwLock::new(validation),
             #[cfg(any(feature = "shacl", feature = "shex"))]
             validation_update: Mutex::new(()),
@@ -1808,14 +1823,55 @@ impl Dataset {
     /// `default_graph_extra` to leave the inferences out or setting `rdfs` to `None` to
     /// turn RDFS on read off for one query.
     pub fn query_options(&self) -> QueryOptions {
-        let state = &self.inner;
-        let (rdfs, default_graph_extra) = crate::reasoning::mode::materialized(state);
-        self.query_options_from_sampled(
-            rdfs,
-            default_graph_extra,
-            state.store.describe_settings(),
-            state.store.aggregate_errors(),
+        let defaults = self.cached_defaults();
+        self.options_with_views(
+            defaults.rdfs.clone(),
+            defaults.extra.clone(),
+            defaults.describe.clone(),
+            defaults.aggregate_errors,
+            defaults.views.clone(),
         )
+    }
+
+    fn cached_defaults(&self) -> Arc<CachedQueryDefaults> {
+        let state = &self.inner;
+        let revisions = || {
+            (
+                self.query_config_revision(),
+                state.store.query_config_revision(),
+            )
+        };
+        loop {
+            let before = revisions();
+            if let Some(hit) = state.query_defaults.read().as_ref()
+                && hit.revisions == before
+                && revisions() == before
+            {
+                return hit.clone();
+            }
+            // Do not hold the cache lock while sampling mutable settings.
+            let (rdfs, extra) = crate::reasoning::mode::materialized(state);
+            let defaults = Arc::new(CachedQueryDefaults {
+                revisions: before,
+                rdfs,
+                extra,
+                describe: state.store.describe_settings(),
+                aggregate_errors: state.store.aggregate_errors(),
+                views: self.view_source(),
+            });
+            let mut slot = state.query_defaults.write();
+            if before == revisions() {
+                *slot = Some(defaults.clone());
+                return defaults;
+            }
+        }
+    }
+
+    fn view_source(&self) -> Arc<crate::handles::views::Source> {
+        Arc::new(crate::handles::views::Source {
+            evaluated: None,
+            state: self.inner.reference.clone(),
+        })
     }
 
     pub(crate) fn describe_handler(
@@ -1861,6 +1917,23 @@ impl Dataset {
         describe: crate::sparql::describe::DescribeOptions,
         aggregate_errors: crate::sparql::AggregateErrors,
     ) -> QueryOptions {
+        self.options_with_views(
+            rdfs,
+            default_graph_extra,
+            describe,
+            aggregate_errors,
+            self.view_source(),
+        )
+    }
+
+    fn options_with_views(
+        &self,
+        rdfs: Option<Arc<RdfsOnRead>>,
+        default_graph_extra: Vec<String>,
+        describe: crate::sparql::describe::DescribeOptions,
+        aggregate_errors: crate::sparql::AggregateErrors,
+        views: Arc<crate::handles::views::Source>,
+    ) -> QueryOptions {
         let state = &self.inner;
         QueryOptions {
             rdfs,
@@ -1879,10 +1952,7 @@ impl Dataset {
             aggregate_errors: Some(aggregate_errors),
             pool: state.pool.clone(),
             algo_projections: Some(state.algo.clone()),
-            views: Some(Arc::new(crate::handles::views::Source {
-                evaluated: None,
-                state: self.inner.reference.clone(),
-            })),
+            views: Some(views),
             defaults_applied: true,
             ..Default::default()
         }
@@ -2518,8 +2588,44 @@ pub struct Transaction<'s> {
 
 impl Transaction<'_> {
     pub fn insert(&mut self, quad: QuadRef<'_>) -> Result<bool> {
-        let ids = self.txn.encode_quad(&quad.into_owned(), &mut self.labels)?;
-        self.txn.insert(ids)
+        let s = self.intern_ref(quad.subject.into())?;
+        let p = self.intern_ref(quad.predicate.into())?;
+        let o = self.intern_ref(quad.object)?;
+        let g = match quad.graph_name {
+            GraphNameRef::DefaultGraph => Id::DEFAULT_GRAPH,
+            GraphNameRef::NamedNode(n) => self.intern_ref(n.into())?,
+            GraphNameRef::BlankNode(b) => self.intern_ref(b.into())?,
+        };
+        self.txn.insert([s, p, o, g])
+    }
+
+    fn intern_ref(&mut self, term: oxrdf::TermRef<'_>) -> Result<Id> {
+        use oxrdf::TermRef;
+        match term {
+            TermRef::BlankNode(b) => {
+                if let Some(id) = self.labels.get(b.as_str()) {
+                    return Ok(*id);
+                }
+                let id = self.txn.new_bnode();
+                self.labels.insert(b.as_str().to_owned(), id);
+                return Ok(id);
+            }
+            TermRef::Triple(_) => {
+                return self.txn.intern_scoped(&term.into_owned(), &mut self.labels);
+            }
+            TermRef::Literal(l) => {
+                if let Some(id) = crate::id::inline_literal(l.value(), l.datatype().as_str()) {
+                    return Ok(id);
+                }
+                if crate::sparql::cdt::is_cdt(l.datatype().as_str()) && l.value().contains("_:") {
+                    return self.txn.intern_scoped(&term.into_owned(), &mut self.labels);
+                }
+            }
+            TermRef::NamedNode(_) => {}
+        }
+        let mut key = Vec::with_capacity(crate::id::term_key_len(term).unwrap_or_default());
+        crate::id::write_term_ref_key(term, &mut key);
+        self.txn.intern_key(&key)
     }
 
     pub fn insert_triple(&mut self, t: &Triple) -> Result<bool> {
@@ -2534,26 +2640,13 @@ impl Transaction<'_> {
     /// Remove a quad; blank nodes are matched by the labels this store hands out
     /// (`find` results) or by labels inserted earlier in this transaction.
     pub fn remove(&mut self, quad: QuadRef<'_>) -> Result<bool> {
-        let view = self.txn.view();
-        let bn = |b: &oxrdf::BlankNode, labels: &HashMap<String, Id>| {
-            labels
-                .get(b.as_str())
-                .copied()
-                .or_else(|| crate::store::parse_bnode_label(b.as_str()))
-        };
-        let s = match quad.subject {
-            oxrdf::NamedOrBlankNodeRef::NamedNode(n) => view.lookup_iri(n.as_str()),
-            oxrdf::NamedOrBlankNodeRef::BlankNode(b) => bn(&b.into_owned(), &self.labels),
-        };
-        let p = view.lookup_iri(quad.predicate.as_str());
-        let o = match quad.object {
-            oxrdf::TermRef::BlankNode(b) => bn(&b.into_owned(), &self.labels),
-            t => view.lookup_term(&t.into_owned()),
-        };
+        let s = self.removal_id(quad.subject.into());
+        let p = self.removal_id(quad.predicate.into());
+        let o = self.removal_id(quad.object);
         let g = match quad.graph_name {
             GraphNameRef::DefaultGraph => Some(Id::DEFAULT_GRAPH),
-            GraphNameRef::NamedNode(n) => view.lookup_iri(n.as_str()),
-            GraphNameRef::BlankNode(b) => bn(&b.into_owned(), &self.labels),
+            GraphNameRef::NamedNode(n) => self.removal_id(n.into()),
+            GraphNameRef::BlankNode(b) => self.removal_id(b.into()),
         };
         match (s, p, o, g) {
             (Some(s), Some(p), Some(o), Some(g)) => self.txn.delete([s, p, o, g]),
@@ -2638,8 +2731,14 @@ impl Transaction<'_> {
                 .or_else(|| crate::store::parse_bnode_label(b.as_str())),
             oxrdf::TermRef::NamedNode(n) => self.txn.lookup_key(&crate::id::iri_key(n.as_str())),
             t => {
-                let t = t.into_owned();
-                crate::id::inline_id(&t).or_else(|| self.txn.lookup_key(&crate::id::term_key(&t)))
+                if let oxrdf::TermRef::Literal(l) = t
+                    && let Some(id) = crate::id::inline_literal(l.value(), l.datatype().as_str())
+                {
+                    return Some(id);
+                }
+                let mut key = Vec::with_capacity(crate::id::term_key_len(t).unwrap_or_default());
+                crate::id::write_term_ref_key(t, &mut key);
+                self.txn.lookup_key(&key)
             }
         }
     }
@@ -3068,6 +3167,29 @@ pub(crate) fn scan_plan(
     })
 }
 
+// Graph-last permutations place all named occurrences together, including
+// across refill boundaries. Preserve graph-first iteration order on ties.
+pub(crate) enum UnionSeen {
+    Adjacent(Option<[Id; 3]>),
+    Unordered(FxHashSet<[Id; 3]>),
+}
+impl UnionSeen {
+    fn new(plan: Option<&ScanPlan>) -> Self {
+        if plan.is_some_and(|p| p.named_only && p.perm.order()[3] != G) {
+            Self::Unordered(Default::default())
+        } else {
+            Self::Adjacent(None)
+        }
+    }
+
+    pub(crate) fn insert(&mut self, triple: [Id; 3]) -> bool {
+        match self {
+            Self::Adjacent(last) => last.replace(triple) != Some(triple),
+            Self::Unordered(set) => set.insert(triple),
+        }
+    }
+}
+
 /// Index-backed pattern matching: picks the permutation with the longest bound prefix.
 fn find_quads(
     snap: &Snapshot,
@@ -3080,7 +3202,7 @@ fn find_quads(
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    let mut seen = FxHashSet::default();
+    let mut seen = UnionSeen::new(Some(&plan));
     for k in snap.scan_keys(plan.perm, &plan.prefix)? {
         let q = plan.perm.to_quad(&k);
         if !plan.matches(&q) {
@@ -3099,6 +3221,11 @@ fn find_quads(
 /// Keys read per batch by [`QuadIter`].
 const QUAD_BATCH: usize = 4096;
 
+#[cfg(feature = "inline-scans")]
+type ScanKeys = smallvec::SmallVec<[Key; 16]>;
+#[cfg(not(feature = "inline-scans"))]
+type ScanKeys = Vec<Key>;
+
 /// The quads of a pattern on one snapshot, from [`Dataset::quads`]. It reads up to 4096
 /// keys at a time and decodes each quad when it is returned. An error ends the
 /// iteration after it is returned.
@@ -3109,9 +3236,10 @@ pub struct QuadIter {
     /// where the next batch starts; `None` once the scan is done
     next: Option<Key>,
     hi: Key,
-    pub(crate) batch: std::vec::IntoIter<Key>,
+    pub(crate) batch: <ScanKeys as IntoIterator>::IntoIter,
     /// triples already returned (union graph only)
-    pub(crate) seen: FxHashSet<[Id; 3]>,
+    pub(crate) seen: UnionSeen,
+    pub(crate) exclude_default: bool,
 }
 
 impl QuadIter {
@@ -3128,10 +3256,27 @@ impl QuadIter {
             next: plan.as_ref().map(|_| pad(0)),
             hi: pad(u64::MAX),
             snap,
+            seen: UnionSeen::new(plan.as_ref()),
+            exclude_default: false,
             plan,
-            batch: Vec::new().into_iter(),
-            seen: FxHashSet::default(),
+            batch: ScanKeys::new().into_iter(),
         }
+    }
+
+    /// Skip the stored default graph without deduplicating named occurrences.
+    /// A wildcard GSPO scan can seek directly past the entire default range.
+    #[doc(hidden)]
+    pub fn named_graphs_only(mut self) -> Self {
+        if let Some(plan) = &self.plan
+            && plan.perm == Perm::Gspo
+            && plan.prefix.is_empty()
+            && self.batch.len() == 0
+            && let Some(next) = &mut self.next
+        {
+            next[0] = next[0].max(Id::DEFAULT_GRAPH.0 + 1);
+        }
+        self.exclude_default = true;
+        self
     }
 
     /// The snapshot the quads are read from.
@@ -3151,7 +3296,7 @@ impl QuadIter {
         let (Some(plan), Some(lo)) = (&self.plan, self.next) else {
             return Ok(false);
         };
-        let mut keys = Vec::with_capacity(QUAD_BATCH);
+        let mut keys = ScanKeys::new();
         let visit = |c: crate::store::Chunk<'_>| {
             match c {
                 crate::store::Chunk::Block(b, s, e) => {
@@ -3210,7 +3355,7 @@ impl Iterator for QuadIter {
             };
             let plan = self.plan.as_ref()?;
             let q = plan.perm.to_quad(&k);
-            if !plan.matches(&q) {
+            if (self.exclude_default && q[G] == Id::DEFAULT_GRAPH) || !plan.matches(&q) {
                 continue;
             }
             if plan.named_only && !self.seen.insert([q[0], q[1], q[2]]) {
@@ -3535,6 +3680,28 @@ mod tests {
     const EX: &str = "http://ex.org/";
     fn n(l: &str) -> NamedNode {
         NamedNode::new(format!("{EX}{l}")).unwrap()
+    }
+
+    #[test]
+    fn defaults_follow_both_revisions_and_do_not_keep_the_dataset_alive() {
+        let ds = Dataset::memory();
+        let weak = ds.state_reference();
+        let first = ds.cached_defaults();
+        assert!(Arc::ptr_eq(&first, &ds.cached_defaults()));
+        ds.inner.bump_query_config_revision();
+        let second = ds.cached_defaults();
+        assert!(!Arc::ptr_eq(&first, &second));
+        ds.store()
+            .set_aggregate_errors_setting(Some(crate::sparql::AggregateErrors::Spec))
+            .unwrap();
+        assert_eq!(
+            ds.query_options().aggregate_errors,
+            Some(crate::sparql::AggregateErrors::Spec)
+        );
+        ds.store().set_aggregate_errors_setting(None).unwrap();
+        assert!(!Arc::ptr_eq(&second, &ds.cached_defaults()));
+        drop(ds);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

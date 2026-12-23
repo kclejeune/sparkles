@@ -103,16 +103,12 @@ impl PyShaclResult {
 
     #[getter]
     fn constraint_component(&self) -> PyNamedNode {
-        PyNamedNode {
-            inner: self.constraint_component.clone(),
-        }
+        PyNamedNode::from(self.constraint_component.clone())
     }
 
     #[getter]
     fn severity(&self) -> PyNamedNode {
-        PyNamedNode {
-            inner: self.severity.clone(),
-        }
+        PyNamedNode::from(self.severity.clone())
     }
 
     #[getter]

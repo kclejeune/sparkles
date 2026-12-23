@@ -140,6 +140,86 @@ fn find_all(ds: &FfiDataset, pat: &[u8]) -> Vec<Vec<Option<Term>>> {
 }
 
 #[test]
+fn recycle_releases_snapshot_and_only_reuses_unique_owners() {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let original = ds.begin_read();
+    FfiReadTxn::recycle(original.clone());
+    assert!(ds.inner.idle_read.lock().is_none());
+    let addr = Arc::as_ptr(&original);
+    let other = ds.begin_read();
+    let old_seq = other.commit_seq();
+    FfiReadTxn::recycle(original);
+    assert!(ds.inner.idle_read.lock().as_ref().unwrap().pin.is_none());
+    ds.load_bytes(
+        b"<urn:s> <urn:p> <urn:o> .".to_vec(),
+        "nt".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    let fresh = ds.begin_read();
+    assert_eq!(Arc::as_ptr(&fresh), addr);
+    assert!(fresh.commit_seq() > old_seq);
+    assert_eq!(other.commit_seq(), old_seq);
+    assert_eq!(other.count(pattern(G::Any, None, None, None)).unwrap(), 0);
+}
+
+#[test]
+fn one_shot_star_is_bounded_and_snapshot_local() {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let old = ds.begin_read();
+    let (s, p, q) = (iri("s"), iri("p"), iri("q"));
+    let w = ds.begin_write(None, true).unwrap().unwrap();
+    let mut b = Vec::new();
+    for i in 0..3 {
+        op(&mut b, true, None, &s, &p, &Literal::from(i).into());
+        op(&mut b, true, None, &s, &q, &Literal::from(i).into());
+    }
+    w.apply(b).unwrap();
+    w.commit().unwrap();
+    let mut request = pattern(G::Default, Some(&s), Some(&p), None);
+    request.extend(pattern(G::Default, Some(&s), Some(&q), None));
+    let labels = ds.inner.labels();
+    let t = ds.begin_read();
+    let reader = t.reader(&labels);
+    let result = reader.execute_one_shot(&request).unwrap().unwrap();
+    let answers = rows(&result, &mut Vec::new());
+    assert_eq!(answers.len(), 9);
+    assert_eq!(
+        answers
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        9
+    );
+    let empty = old
+        .reader(&labels)
+        .execute_one_shot(&request)
+        .unwrap()
+        .unwrap();
+    assert!(rows(&empty, &mut Vec::new()).is_empty());
+    assert!(
+        reader
+            .execute_one_shot(&request.repeat(2))
+            .unwrap()
+            .is_none()
+    );
+    let any = pattern(G::Any, Some(&s), Some(&q), None);
+    assert!(reader.execute_one_shot(&any).unwrap().is_none());
+    let ground = pattern(
+        G::Default,
+        Some(&s),
+        Some(&p),
+        Some(&Literal::from(1).into()),
+    );
+    let one = reader.execute_one_shot(&ground).unwrap().unwrap();
+    assert_eq!(
+        rows(&one, &mut Vec::new()),
+        vec![Vec::<Option<Term>>::new()]
+    );
+}
+
+#[test]
 fn write_read_and_query() {
     let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
     let g = iri("g");

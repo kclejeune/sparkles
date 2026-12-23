@@ -668,11 +668,13 @@ export function wireCells(
   copy: (a: number, b: number) => string,
   data: Uint32Array,
   f?: RDF.DataFactory,
+  cache: (() => RDF.Term)[] = [],
 ) {
-  const cache: (() => RDF.Term)[] = new Array(data[0]);
+  const base = data[3] >>> 1;
   function cell(i: number): () => RDF.Term {
     if (cache[i]) return cache[i];
-    const m = 4 + 4 * i;
+    if (i <= base) throw new InvalidInputError('Unknown continued term');
+    const m = 4 + 4 * (i - base);
     const kind = data[m],
       a = data[m + 1],
       b = data[m + 2],

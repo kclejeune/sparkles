@@ -15,6 +15,43 @@ fn repr_str(py: Python<'_>, s: &str) -> PyResult<String> {
 
 // ---------------------------------------------------------------------- classes ----
 
+// Cache only the immutable Python spelling. Hashing and equality always
+// use the RDF term, independently of whether the getter has been used.
+macro_rules! lexical_term {
+    ($wrapper:ident, $inner:ty) => {
+        impl From<$inner> for $wrapper {
+            fn from(inner: $inner) -> Self {
+                Self {
+                    inner,
+                    lexical: PyOnceLock::new(),
+                }
+            }
+        }
+        impl PartialEq for $wrapper {
+            fn eq(&self, other: &Self) -> bool {
+                self.inner == other.inner
+            }
+        }
+        impl Eq for $wrapper {}
+        impl std::hash::Hash for $wrapper {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                std::hash::Hash::hash(&self.inner, state);
+            }
+        }
+    };
+}
+
+lexical_term!(PyNamedNode, NamedNode);
+lexical_term!(PyLiteral, Literal);
+const COMMON_TYPES: [oxrdf::NamedNodeRef<'static>; 6] = [
+    xsd::STRING,
+    xsd::INTEGER,
+    xsd::DECIMAL,
+    xsd::DOUBLE,
+    xsd::BOOLEAN,
+    xsd::DATE_TIME,
+];
+
 /// An IRI (`rdflib.URIRef`).
 #[pyclass(
     frozen,
@@ -24,8 +61,8 @@ fn repr_str(py: Python<'_>, s: &str) -> PyResult<String> {
     name = "NamedNode",
     skip_from_py_object
 )]
-#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PyNamedNode {
+    lexical: PyOnceLock<Py<PyString>>,
     pub inner: NamedNode,
 }
 
@@ -34,13 +71,15 @@ impl PyNamedNode {
     #[new]
     fn new(value: &str) -> PyResult<Self> {
         NamedNode::new(value)
-            .map(|inner| PyNamedNode { inner })
+            .map(PyNamedNode::from)
             .map_err(|e| PyValueError::new_err(format!("invalid IRI <{value}>: {e}")))
     }
 
     #[getter]
-    fn value(&self) -> &str {
-        self.inner.as_str()
+    fn value(&self, py: Python<'_>) -> Py<PyString> {
+        self.lexical
+            .get_or_init(py, || PyString::new(py, self.inner.as_str()).unbind())
+            .clone_ref(py)
     }
 
     fn __str__(&self) -> String {
@@ -114,8 +153,8 @@ type LiteralParts = (String, Option<String>, Option<String>, Option<&'static str
     name = "Literal",
     skip_from_py_object
 )]
-#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PyLiteral {
+    lexical: PyOnceLock<Py<PyString>>,
     pub inner: Literal,
 }
 
@@ -136,9 +175,7 @@ impl PyLiteral {
                     "datatype, language and direction need a str value",
                 ));
             }
-            return Ok(PyLiteral {
-                inner: literal_from_native(py, value)?,
-            });
+            return Ok(PyLiteral::from(literal_from_native(py, value)?));
         };
         let text = text.to_str()?;
         let inner = match (language, direction, datatype) {
@@ -172,20 +209,35 @@ impl PyLiteral {
             (None, None, Some(dt)) => Literal::new_typed_literal(text, iri_from_py(dt)?),
             (None, None, None) => Literal::new_simple_literal(text),
         };
-        Ok(PyLiteral { inner })
+        Ok(PyLiteral::from(inner))
     }
 
     /// The lexical form.
     #[getter]
-    fn value(&self) -> &str {
-        self.inner.value()
+    fn value(&self, py: Python<'_>) -> Py<PyString> {
+        self.lexical
+            .get_or_init(py, || PyString::new(py, self.inner.value()).unbind())
+            .clone_ref(py)
+    }
+
+    // The tuple belongs to this interpreter's class, never to a process-global cache.
+    #[classattr]
+    fn _datatypes(py: Python<'_>) -> PyResult<Bound<'_, PyTuple>> {
+        PyTuple::new(
+            py,
+            COMMON_TYPES.map(|dt| PyNamedNode::from(dt.into_owned())),
+        )
     }
 
     #[getter]
-    fn datatype(&self) -> PyNamedNode {
-        PyNamedNode {
-            inner: self.inner.datatype().into_owned(),
+    fn datatype<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let dt = self.inner.datatype();
+        if let Some(i) = COMMON_TYPES.iter().position(|d| *d == dt) {
+            return py.get_type::<Self>().getattr("_datatypes")?.get_item(i);
         }
+        Ok(PyNamedNode::from(dt.into_owned())
+            .into_pyobject(py)?
+            .into_any())
     }
 
     #[getter]
@@ -285,9 +337,7 @@ impl PyTriple {
 
     #[getter]
     fn predicate(&self) -> PyNamedNode {
-        PyNamedNode {
-            inner: self.inner.predicate.clone(),
-        }
+        PyNamedNode::from(self.inner.predicate.clone())
     }
 
     #[getter]
@@ -387,9 +437,7 @@ impl PyQuad {
 
     #[getter]
     fn predicate(&self) -> PyNamedNode {
-        PyNamedNode {
-            inner: self.inner.predicate.clone(),
-        }
+        PyNamedNode::from(self.inner.predicate.clone())
     }
 
     #[getter]
@@ -546,13 +594,11 @@ impl PyVariable {
 
 pub fn term_to_py<'py>(py: Python<'py>, t: &Term) -> PyResult<Bound<'py, PyAny>> {
     Ok(match t {
-        Term::NamedNode(n) => PyNamedNode { inner: n.clone() }
-            .into_pyobject(py)?
-            .into_any(),
+        Term::NamedNode(n) => PyNamedNode::from(n.clone()).into_pyobject(py)?.into_any(),
         Term::BlankNode(b) => PyBlankNode { inner: b.clone() }
             .into_pyobject(py)?
             .into_any(),
-        Term::Literal(l) => PyLiteral { inner: l.clone() }.into_pyobject(py)?.into_any(),
+        Term::Literal(l) => PyLiteral::from(l.clone()).into_pyobject(py)?.into_any(),
         Term::Triple(t) => PyTriple {
             inner: (**t).clone(),
         }
@@ -563,9 +609,9 @@ pub fn term_to_py<'py>(py: Python<'py>, t: &Term) -> PyResult<Bound<'py, PyAny>>
 
 pub fn subject_to_py<'py>(py: Python<'py>, s: &NamedOrBlankNode) -> PyResult<Bound<'py, PyAny>> {
     Ok(match s {
-        NamedOrBlankNode::NamedNode(n) => PyNamedNode { inner: n.clone() }
-            .into_pyobject(py)?
-            .into_any(),
+        NamedOrBlankNode::NamedNode(n) => {
+            PyNamedNode::from(n.clone()).into_pyobject(py)?.into_any()
+        }
         NamedOrBlankNode::BlankNode(b) => PyBlankNode { inner: b.clone() }
             .into_pyobject(py)?
             .into_any(),
@@ -575,9 +621,7 @@ pub fn subject_to_py<'py>(py: Python<'py>, s: &NamedOrBlankNode) -> PyResult<Bou
 pub fn graph_to_py<'py>(py: Python<'py>, g: &GraphName) -> PyResult<Bound<'py, PyAny>> {
     Ok(match g {
         GraphName::DefaultGraph => default_graph(py)?,
-        GraphName::NamedNode(n) => PyNamedNode { inner: n.clone() }
-            .into_pyobject(py)?
-            .into_any(),
+        GraphName::NamedNode(n) => PyNamedNode::from(n.clone()).into_pyobject(py)?.into_any(),
         GraphName::BlankNode(b) => PyBlankNode { inner: b.clone() }
             .into_pyobject(py)?
             .into_any(),

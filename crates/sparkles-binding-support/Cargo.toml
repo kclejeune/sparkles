@@ -8,7 +8,7 @@ repository = "https://github.com/kclejeune/sparkles"
 publish = false
 
 [dependencies]
-sparkles = { path = "../sparkles", features = ["zstd", "brotli"] }
+sparkles = { path = "../sparkles", features = ["zstd", "brotli", "inline-scans"] }
 oxrdf = { version = "0.3", features = ["rdfc-10", "rdf-12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

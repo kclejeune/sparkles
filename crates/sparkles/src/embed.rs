@@ -17,7 +17,6 @@ use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term};
 use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::mpsc::{Receiver, RecvError, Sender, TryRecvError, channel};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Which graphs a [`QuadPattern`] matches.
@@ -102,6 +101,13 @@ pub fn count_in(snap: &Arc<Snapshot>, pattern: &QuadPattern) -> Result<u64> {
     let bound = plan.bound.iter().filter(|b| b.is_some()).count();
     if !plan.named_only && plan.prefix.len() == bound {
         return snap.count(plan.perm, &plan.prefix);
+    }
+    // Counting has no observable order, so even a wildcard union can
+    // group duplicate triples on a graph-last index.
+    let mut plan = plan;
+    if plan.named_only && plan.perm.order()[3] != G {
+        debug_assert!(plan.prefix.is_empty());
+        plan.perm = crate::index::Perm::Spo;
     }
     let mut it = QuadIter::new(snap.clone(), Some(plan));
     let mut n = 0;
@@ -212,7 +218,7 @@ impl QuadIter {
             };
             let plan = self.plan.as_ref()?;
             let q = plan.perm.to_quad(&k);
-            if !plan.matches(&q) {
+            if (self.exclude_default && q[G] == Id::DEFAULT_GRAPH) || !plan.matches(&q) {
                 continue;
             }
             if plan.named_only && !self.seen.insert([q[S], q[P], q[O]]) {
@@ -408,7 +414,7 @@ impl Lending {
 pub struct TxnWorker {
     jobs: Option<Sender<Msg>>,
     base: u64,
-    thread: Option<JoinHandle<()>>,
+    finished: parking_lot::Mutex<Receiver<()>>,
     lending: Arc<Lending>,
 }
 
@@ -461,35 +467,47 @@ impl TxnWorker {
             }),
             pending: Default::default(),
         });
-        let worker_lending = lending.clone();
-        let thread = std::thread::Builder::new()
-            .name("sparkles-txn".into())
-            .spawn(move || {
-                work(
-                    ds,
-                    expect_commit,
-                    opts,
-                    jobs_rx,
-                    started_tx,
-                    worker_lending,
-                    caller,
-                )
-            })?;
-        match started_rx.recv() {
+        let (done, finished) = channel();
+        let idle = ds.inner.idle_writer.lock().take();
+        let session = Session {
+            ds,
+            expect_commit,
+            opts,
+            jobs_rx,
+            started_tx,
+            lending: lending.clone(),
+            caller,
+            done,
+        };
+        let pending = match idle {
+            Some(sender) => sender.send(session).err().map(|e| e.0),
+            None => Some(session),
+        };
+        let spawned = pending
+            .map(|session| {
+                std::thread::Builder::new()
+                    .name("sparkles-txn".into())
+                    .spawn(move || serve(session))
+            })
+            .transpose()?;
+        let admission = started_rx.recv();
+        if !matches!(&admission, Ok(Ok(Some(_)))) {
+            // A refused admission must retire its worker before acknowledging
+            // cancellation. It never becomes the dataset's warm writer.
+            let _ = finished.recv();
+            if let Some(thread) = spawned {
+                let _ = thread.join();
+            }
+        }
+        match admission {
             Ok(Ok(Some(base))) => Ok(Some(TxnWorker {
                 jobs: Some(jobs_tx),
                 base,
-                thread: Some(thread),
+                finished: parking_lot::Mutex::new(finished),
                 lending,
             })),
-            Ok(Ok(None)) => {
-                let _ = thread.join();
-                Ok(None)
-            }
-            Ok(Err(e)) => {
-                let _ = thread.join();
-                Err(e)
-            }
+            Ok(Ok(None)) => Ok(None),
+            Ok(Err(e)) => Err(e),
             Err(_) => Err(Error::invalid("the write transaction could not start")),
         }
     }
@@ -576,7 +594,7 @@ impl TxnWorker {
 
     /// Whether the worker still runs a transaction.
     pub fn is_open(&self) -> bool {
-        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+        matches!(self.finished.lock().try_recv(), Err(TryRecvError::Empty))
     }
 
     /// Commit and wait for the receipt. The writer lock is released when this returns.
@@ -600,9 +618,7 @@ impl TxnWorker {
     }
 
     fn join(&mut self) {
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        let _ = self.finished.get_mut().recv();
     }
 }
 
@@ -614,15 +630,79 @@ impl Drop for TxnWorker {
     }
 }
 
-fn work(
+// The idle slot holds only a sender. Take it before sending a session so
+// that no queued session can form a cycle through its dataset. Contending
+// callers still perform admission independently, with their own deadlines.
+pub(crate) struct Session {
     ds: Dataset,
+    expect_commit: Option<u64>,
+    opts: crate::guard::WriteOptions,
+    jobs_rx: Receiver<Msg>,
+    started_tx: Sender<Result<Option<u64>>>,
+    lending: Arc<Lending>,
+    caller: std::thread::ThreadId,
+    done: Sender<()>,
+}
+
+fn serve(mut session: Session) {
+    loop {
+        let Session {
+            ds,
+            expect_commit,
+            opts,
+            jobs_rx,
+            started_tx,
+            lending,
+            caller,
+            done,
+        } = session;
+        let admitted = work(
+            &ds,
+            expect_commit,
+            opts,
+            jobs_rx,
+            started_tx,
+            lending.clone(),
+            caller,
+        );
+        // Never reuse a thread after a panicking job. All writer guards,
+        // registrations and queued jobs are gone before acknowledging exit.
+        let broken = lending
+            .lent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .broken;
+        let receive = if !admitted || broken {
+            None
+        } else {
+            let mut idle = ds.inner.idle_writer.lock();
+            if idle.is_some() {
+                None
+            } else {
+                let (send, receive) = channel();
+                *idle = Some(send);
+                Some(receive)
+            }
+        };
+        drop(ds);
+        drop(lending);
+        drop(done);
+        let Some(next) = receive.and_then(|rx| rx.recv().ok()) else {
+            return;
+        };
+        session = next;
+    }
+}
+
+fn work(
+    ds: &Dataset,
     expect: Option<u64>,
     opts: crate::guard::WriteOptions,
     jobs: Receiver<Msg>,
     started: Sender<Result<Option<u64>>>,
     lending: Arc<Lending>,
     caller: std::thread::ThreadId,
-) {
+) -> bool {
     let mut reply: Option<Sender<Result<Receipt>>> = None;
     let mut moved = false;
     let mut began = false;
@@ -637,7 +717,7 @@ fn work(
         lending.lend(tx);
         let _ = started.send(Ok(Some(base)));
         loop {
-            let msg = recv_spin(&jobs, WORKER_SPIN);
+            let msg = jobs.recv();
             if lending.reclaim() {
                 match msg {
                     Ok(Msg::Commit(r)) => reply = Some(r),
@@ -653,6 +733,11 @@ fn work(
                     let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(tx)));
                     lending.pending.fetch_sub(1, AtomicOrdering::SeqCst);
                     if ok.is_err() {
+                        lending
+                            .lent
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .broken = true;
                         return Err(Error::invalid("a request in the transaction panicked"));
                     }
                     lending.lend(tx);
@@ -668,15 +753,16 @@ fn work(
     });
     if moved {
         let _ = started.send(Ok(None));
-        return;
+        return false;
     }
     if !began {
         let _ = started.send(r.map(|_| None));
-        return;
+        return false;
     }
     if let Some(reply) = reply {
         let _ = reply.send(r.map(|(_, receipt)| receipt));
     }
+    true
 }
 
 #[cfg(test)]
@@ -709,6 +795,43 @@ mod tests {
             subject: s.map(|s| n(s).into()),
             predicate: p.map(n),
             object: None,
+        }
+    }
+
+    #[test]
+    fn union_and_named_only_keep_distinct_semantics_across_refills() {
+        let ds = Dataset::memory();
+        ds.transaction(|tx| {
+            for i in 0..4100 {
+                let graph = n(&format!("graph{i}"));
+                tx.insert(Quad::new(n("s"), n("p"), n("o"), graph).as_ref())?;
+            }
+            tx.insert(Quad::new(n("s"), n("p"), n("other"), n("extra")).as_ref())?;
+            tx.insert(Quad::new(n("s"), n("p"), n("o"), GraphName::DefaultGraph).as_ref())?;
+            Ok(())
+        })
+        .unwrap();
+        let snap = ds.snapshot();
+        let mut scan = quads_in(snap.clone(), &pat(GraphMatch::Union, Some("s"), None));
+        assert!(scan.next_ids().unwrap().is_ok());
+        assert!(scan.next().unwrap().is_ok());
+        assert!(scan.next_ids().is_none());
+        assert_eq!(
+            count_in(&snap, &pat(GraphMatch::Union, None, None)).unwrap(),
+            2
+        );
+        for s in [None, Some("s")] {
+            let matches =
+                quads_in(snap.clone(), &pat(GraphMatch::Any, s, None)).named_graphs_only();
+            assert_eq!(
+                matches
+                    .map(|q| {
+                        assert_ne!(q.unwrap().graph_name, GraphName::DefaultGraph);
+                        1
+                    })
+                    .sum::<usize>(),
+                4101
+            );
         }
     }
 
@@ -871,6 +994,29 @@ mod tests {
         assert!(ds.branch_info("child").unwrap().note.is_none());
         assert_eq!(ds.branch_info("peer").unwrap().note.as_deref(), Some("ok"));
         ds.delete_branch_with("peer", &Default::default()).unwrap();
+    }
+
+    #[test]
+    fn worker_reuses_only_clean_sessions_and_releases_the_dataset() {
+        let ds = data();
+        let weak = ds.state_reference();
+        let start = || TxnWorker::begin(&ds, None).unwrap().unwrap();
+        let id = |w: &TxnWorker| w.run(|_| Ok(std::thread::current().id())).unwrap();
+        let first = start();
+        let thread = id(&first);
+        first.commit().unwrap();
+        let second = start();
+        assert_eq!(thread, id(&second));
+        second.abort();
+        let broken = start();
+        assert_eq!(thread, id(&broken));
+        assert!(broken.run::<()>(|_| panic!("job")).is_err());
+        broken.abort();
+        let replacement = start();
+        assert_ne!(thread, id(&replacement));
+        replacement.abort();
+        drop(ds);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

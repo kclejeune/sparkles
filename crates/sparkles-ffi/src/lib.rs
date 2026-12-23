@@ -192,6 +192,7 @@ pub struct Capabilities {
 }
 
 pub(crate) struct Inner {
+    idle_read: Mutex<Option<Arc<FfiReadTxn>>>,
     pub(crate) ds: Dataset,
     labels: Option<Arc<RwLock<LabelTable>>>,
     opts: DatasetOptions,
@@ -233,6 +234,7 @@ impl FfiDataset {
             .then(|| Arc::new(RwLock::new(LabelTable::default())));
         Arc::new(FfiDataset {
             inner: Arc::new(Inner {
+                idle_read: Default::default(),
                 ds,
                 labels,
                 term_budget: encode::TermBudget::new(opts.term_cache_size as usize),
@@ -352,10 +354,7 @@ impl FfiDataset {
 
     /// Pin the head snapshot for a read transaction.
     pub fn begin_read(&self) -> Arc<FfiReadTxn> {
-        Arc::new(FfiReadTxn {
-            ds: self.inner.clone(),
-            snap: self.head(),
-        })
+        FfiReadTxn::pin(self.inner.clone(), self.head())
     }
 
     /// Begin a write transaction on a worker thread, waiting for the writer lock. With
@@ -572,11 +571,42 @@ pub fn capabilities() -> Capabilities {
 /// A read transaction: a pinned snapshot. Its calls run on the caller's thread.
 #[derive(uniffi::Object)]
 pub struct FfiReadTxn {
+    pin: Option<ReadPin>,
+}
+
+#[doc(hidden)]
+pub struct ReadPin {
     ds: Arc<Inner>,
     snap: Arc<Snapshot>,
 }
 
+impl std::ops::Deref for FfiReadTxn {
+    type Target = ReadPin;
+    fn deref(&self) -> &ReadPin {
+        self.pin.as_ref().expect("live read owner")
+    }
+}
+
 impl FfiReadTxn {
+    fn pin(ds: Arc<Inner>, snap: Arc<Snapshot>) -> Arc<Self> {
+        let idle = ds.idle_read.lock().take();
+        let mut owner = idle.unwrap_or_else(|| Arc::new(Self { pin: None }));
+        Arc::get_mut(&mut owner).expect("exclusive idle owner").pin = Some(ReadPin { ds, snap });
+        owner
+    }
+
+    // Only the last counted release may recycle an allocation. Empty it
+    // first so neither a historical snapshot nor its dataset stays pinned.
+    // Kotlin always creates a fresh owner, Cleaner and transaction identity.
+    fn recycle(mut owner: Arc<Self>) {
+        if let Some(unique) = Arc::get_mut(&mut owner)
+            && let Some(ReadPin { ds, snap }) = unique.pin.take()
+        {
+            drop(snap);
+            *ds.idle_read.lock() = Some(owner);
+        }
+    }
+
     fn reader<'a>(&'a self, labels: &'a Labels) -> SnapReader<'a> {
         SnapReader {
             snap: &self.snap,

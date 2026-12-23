@@ -19,6 +19,8 @@ export interface NativeBatch {
 }
 /** A query result that JavaScript pulls in batches. */
 export interface NativeResult {
+  summary(): string;
+  plan(): string | null;
   info(): string;
   close(): Promise<void>;
   stats(): Promise<string>;
@@ -34,6 +36,13 @@ export interface NativeTransaction {
    * that changed: at once when the write runs on this thread or the transaction's thread
    * answers within microseconds, else through a promise.
    */
+  writeHandles(
+    insert: boolean,
+    s: number,
+    p: number,
+    o: number,
+    g: number,
+  ): number | Promise<number>;
   write(insert: boolean, text: string, data: Uint32Array): number | Promise<number>;
   query(text: string, options: string, cancel: NativeCancellation): Promise<NativeResult>;
   update(text: string, options: string, cancel: NativeCancellation): Promise<string>;
@@ -96,6 +105,7 @@ export interface NativeDataset {
     firstBytes: number,
   ): NativeBatch | NativeResult | null;
   /** whether the quad of a `TermCache` request is there, in memory; null for a dataset on disk */
+  containsHandles(s: number, p: number, o: number, g: number): boolean | null;
   containsTerms(text: string, data: Uint32Array): boolean | null;
   probes(): NativeProbes;
   matched(pattern: string, firstRows?: number, firstBytes?: number): Promise<NativeResult>;
@@ -115,6 +125,14 @@ export interface NativeDataset {
    * insert or remove the one quad of a `TermCache` request in a transaction of its own;
    * whether it changed
    */
+  writeOneHandles(
+    insert: boolean,
+    s: number,
+    p: number,
+    o: number,
+    g: number,
+    cancel: NativeCancellation,
+  ): Promise<boolean>;
   writeOne(
     insert: boolean,
     text: string,
@@ -220,11 +238,11 @@ export interface NativeCatalog {
 export interface NativeRdfParser {
   push(bytes: Buffer): Promise<void>;
   end(): void;
-  nextQuad(): Promise<string | null>;
+  nextQuads(): Promise<string[] | null>;
   close(): void;
 }
 export interface NativeRdfSerializer {
-  push(quad: string): Promise<void>;
+  push(quad: string[]): Promise<void>;
   end(): void;
   nextBytes(): Promise<Buffer | null>;
   close(): void;

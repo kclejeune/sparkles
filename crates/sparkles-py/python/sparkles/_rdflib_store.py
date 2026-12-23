@@ -127,7 +127,7 @@ class SparklesStore(Store):
         # the Sparkles graph of each plain Graph context read through
         self._graph_names: dict[Identifier, DefaultGraph | NamedNode] = {}
         # converts whole batches of quads and solutions to rdflib nodes natively
-        self._conv = _RdflibNodes(URIRef, self._node, PREFIX)
+        self._conv = _RdflibNodes(URIRef, self._node, PREFIX, RLiteral)
         self._ns: dict[str, URIRef] = {}
         self._pfx: dict[URIRef, str] = {}
         self._ns_loaded = False

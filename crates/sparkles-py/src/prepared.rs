@@ -117,7 +117,7 @@ impl PyPreparedQuery {
         want: Option<&[QueryKind]>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.owner.borrow(py).ds(py)?;
-        let (mut opts, at) = query_options(&args)?;
+        let (mut opts, at) = crate::dataset::build_options(&args, false)?;
         self.validate_bindings(py, &opts)?;
         apply_defaults(py, &ds, &mut opts, &args)?;
         let token = args

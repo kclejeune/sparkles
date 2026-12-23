@@ -119,6 +119,13 @@ pub fn describe_options(
 /// The engine's options for a query's arguments, and the state it reads (`None`: the
 /// last commit). The options always carry a cancellation flag.
 pub fn query_options(args: &QueryArgs<'_>) -> PyResult<(QueryOptions, Option<At>)> {
+    build_options(args, true)
+}
+
+pub(crate) fn build_options(
+    args: &QueryArgs<'_>,
+    require_flag: bool,
+) -> PyResult<(QueryOptions, Option<At>)> {
     let deadline = interrupt::parse_deadline(args.timeout)?;
     if args.max_rows == Some(0)
         || args.max_rows_produced == Some(0)
@@ -137,7 +144,9 @@ pub fn query_options(args: &QueryArgs<'_>) -> PyResult<(QueryOptions, Option<At>
             .unwrap_or_default()
             .into_iter()
             .collect(),
-        cancel: Some(interrupt::flag(args.cancel.as_ref())?),
+        cancel: (require_flag || args.cancel.is_some())
+            .then(|| interrupt::flag(args.cancel.as_ref()))
+            .transpose()?,
         cancellation: interrupt::additional(args.cancel.as_ref())?,
         no_cache: args.no_cache,
         ..Default::default()
@@ -392,7 +401,7 @@ impl PyDataset {
         want: Option<&[QueryKind]>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.ds(py)?;
-        let (mut opts, at) = query_options(&args)?;
+        let (mut opts, at) = build_options(&args, false)?;
         apply_defaults(py, &ds, &mut opts, &args)?;
         // a query may run again (interrupt::run_again), with the cancellation flag of
         // each attempt unless the caller passed a token

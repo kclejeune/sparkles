@@ -25,8 +25,10 @@ internal const val MAX_FIND_ROWS = 4096
 internal sealed interface Source {
     /** `find` of the pattern in the first `len` bytes of `pattern`. */
     fun find(pattern: ByteArray, len: Int, firstRows: Int): FindResult
+    fun findNamed(pattern: ByteArray, len: Int, firstRows: Int): FindResult = find(pattern, len, firstRows)
     fun count(pattern: ByteArray, len: Int): Long
     fun contains(pattern: ByteArray, len: Int): Boolean
+    fun executeOneShot(patterns: ByteArray): ByteArray? = null
 
     fun find(pattern: ByteArray, firstRows: Int): FindResult = find(pattern, pattern.size, firstRows)
     fun count(pattern: ByteArray): Long = count(pattern, pattern.size)
@@ -48,6 +50,8 @@ internal sealed interface Source {
     // The head and read transactions make their small, frequent calls through JNI (SparklesJni).
     class Head(private val ds: FfiDataset) : Source {
         override fun find(pattern: ByteArray, len: Int, firstRows: Int) = ffi { SparklesJni.find(ds, pattern, len, firstRows) }
+        override fun findNamed(pattern: ByteArray, len: Int, firstRows: Int) = ffi { SparklesJni.findNamed(ds, pattern, len, firstRows) }
+        override fun executeOneShot(patterns: ByteArray) = ffi { SparklesJni.executeOneShot(ds, patterns) }
         override fun count(pattern: ByteArray, len: Int) = ffi { SparklesJni.count(ds, pattern, len) }
         override fun contains(pattern: ByteArray, len: Int) = ffi { SparklesJni.contains(ds, pattern, len) }
         override fun containsAll(patterns: ByteArray) = ffi { SparklesJni.containsAll(ds, patterns) }
@@ -60,6 +64,8 @@ internal sealed interface Source {
 
     class Read(private val t: FfiReadTxn) : Source {
         override fun find(pattern: ByteArray, len: Int, firstRows: Int) = ffi { SparklesJni.find(t, pattern, len, firstRows) }
+        override fun findNamed(pattern: ByteArray, len: Int, firstRows: Int) = ffi { SparklesJni.findNamed(t, pattern, len, firstRows) }
+        override fun executeOneShot(patterns: ByteArray) = ffi { SparklesJni.executeOneShot(t, patterns) }
         override fun count(pattern: ByteArray, len: Int) = ffi { SparklesJni.count(t, pattern, len) }
         override fun contains(pattern: ByteArray, len: Int) = ffi { SparklesJni.contains(t, pattern, len) }
         override fun containsAll(patterns: ByteArray) = ffi { SparklesJni.containsAll(t, patterns) }
@@ -105,13 +111,22 @@ internal class QuadIter(
 
     private var closed = false
 
+    private var frames: SparklesJni.Frames? = null
+
+    @Synchronized
     private fun fetch(): Boolean {
         val c = cursor ?: return false
-        val b = ffi { SparklesJni.nextBatch(c, nextSize) }
+        val direct = if (SparklesJni.directFind) {
+            frames ?: SparklesJni.Frames().also { frames = it }
+        } else null
+        val done = ffi { direct?.find(c, nextSize) { batch = decoder.decode(it) } } ?: run {
+            val b = ffi { SparklesJni.nextBatch(c, nextSize) }
+            batch = decoder.decode(b.batch)
+            b.done
+        }
         nextSize = minOf(nextSize * 2, MAX_FIND_ROWS)
-        batch = decoder.decode(b.batch)
         row = 0
-        if (b.done) closeCursor(drained = true)
+        if (done) closeCursor(drained = true)
         return batch.rows > 0
     }
 
@@ -164,6 +179,7 @@ internal class QuadIter(
             it.close()
         }
         cursor = null
+        frames = null
     }
 
     override fun close() {

@@ -325,20 +325,22 @@ internal fun encodeTerms(nodes: List<Node?>): ByteArray {
 }
 
 /** Reads the terms of a batch. */
-internal class ByteReader(private val b: ByteArray, var pos: Int = 0) {
-    fun u8(): Int = b[pos++].toInt() and 0xff
+internal class ByteReader(private val b: ByteArray, var pos: Int = 0, private val direct: java.nio.ByteBuffer? = null) {
+    private var scratch = ByteArray(0)
+    private fun byte(i: Int): Byte = direct?.get(i) ?: b[i]
+    fun u8(): Int = byte(pos++).toInt() and 0xff
 
     fun u16(): Int {
-        val v = (b[pos].toInt() and 0xff) or ((b[pos + 1].toInt() and 0xff) shl 8)
+        val v = (byte(pos).toInt() and 0xff) or ((byte(pos + 1).toInt() and 0xff) shl 8)
         pos += 2
         return v
     }
 
     fun u32(): Int {
-        val v = (b[pos].toInt() and 0xff) or
-            ((b[pos + 1].toInt() and 0xff) shl 8) or
-            ((b[pos + 2].toInt() and 0xff) shl 16) or
-            ((b[pos + 3].toInt() and 0xff) shl 24)
+        val v = (byte(pos).toInt() and 0xff) or
+            ((byte(pos + 1).toInt() and 0xff) shl 8) or
+            ((byte(pos + 2).toInt() and 0xff) shl 16) or
+            ((byte(pos + 3).toInt() and 0xff) shl 24)
         pos += 4
         return v
     }
@@ -356,7 +358,11 @@ internal class ByteReader(private val b: ByteArray, var pos: Int = 0) {
 
     fun string(): String {
         val n = len()
-        val s = String(b, pos, n, StandardCharsets.UTF_8)
+        val s = if (direct == null) String(b, pos, n, StandardCharsets.UTF_8) else {
+            if (scratch.size < n) scratch = ByteArray(maxOf(n, 128))
+            direct.get(pos, scratch, 0, n)
+            String(scratch, 0, n, StandardCharsets.UTF_8)
+        }
         pos += n
         return s
     }
@@ -424,8 +430,11 @@ internal class RowDecoder {
         size = 0
     }
 
-    fun decode(bytes: ByteArray): RowBatch {
-        val r = ByteReader(bytes)
+    fun decode(bytes: ByteArray): RowBatch = decode(ByteReader(bytes))
+
+    fun decode(bytes: java.nio.ByteBuffer): RowBatch = decode(ByteReader(ByteArray(0), direct = bytes))
+
+    private fun decode(r: ByteReader): RowBatch {
         val version = r.u8()
         check(version == ENCODING_VERSION) { "batch encoding $version, expected $ENCODING_VERSION" }
         val flags = r.u8()

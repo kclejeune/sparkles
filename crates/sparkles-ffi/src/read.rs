@@ -392,14 +392,28 @@ impl SnapReader<'_> {
     }
 
     pub fn find(&self, pattern: &[u8], first_rows: u32) -> FfiResult<FindResult> {
+        self.find_filtered(pattern, first_rows, false)
+    }
+
+    pub(crate) fn find_filtered(
+        &self,
+        pattern: &[u8],
+        first_rows: u32,
+        named: bool,
+    ) -> FfiResult<FindResult> {
         let Some(p) = self.pattern(pattern)? else {
             return Ok(FindResult {
                 batch: encode::empty_batch(4),
                 cursor: None,
             });
         };
+        let iter = quads_in(self.snap.clone(), &p);
         let mut st = CursorState {
-            iter: quads_in(self.snap.clone(), &p),
+            iter: if named {
+                iter.named_graphs_only()
+            } else {
+                iter
+            },
             table: TermTable::shared(&self.term_cache),
             peeked: None,
             done: false,
@@ -435,6 +449,79 @@ impl SnapReader<'_> {
         Ok(st.batch(self.snap, self.labels, u32::MAX, usize::MAX)?.0)
     }
 
+    /// Evaluate a small star of independent object variables or ground
+    /// probes. No results escape on overflow, so ARQ may retry its standard
+    /// stage. The caller keeps projection, joins, filters and slicing in ARQ.
+    pub(crate) fn execute_one_shot(&self, bytes: &[u8]) -> FfiResult<Option<Vec<u8>>> {
+        if self.snap.union_default_graph || bytes.len() > 65536 {
+            return Ok(None);
+        }
+        self.labels.with(|resolve, label| {
+            let mut reader = Reader::new(bytes, resolve);
+            let mut columns = Vec::new();
+            let mut rows = 1;
+            let mut count = 0;
+            while !reader.at_end() {
+                count += 1;
+                if count > 8 {
+                    return Ok(None);
+                }
+                let Some(pattern) = pattern_of(
+                    reader.item()?,
+                    reader.item()?,
+                    reader.item()?,
+                    reader.item()?,
+                ) else {
+                    return Ok(None);
+                };
+                if !matches!(pattern.graph, GraphMatch::Default)
+                    || !matches!(pattern.subject, Some(NamedOrBlankNode::NamedNode(_)))
+                    || pattern.predicate.is_none()
+                {
+                    return Ok(None);
+                }
+                if pattern.object.is_some() {
+                    if !contains_in(self.snap, &pattern)? {
+                        rows = 0;
+                    }
+                    continue;
+                }
+                let mut column = Vec::new();
+                let mut scan = quads_in(self.snap.clone(), &pattern);
+                while let Some(q) = scan.next_ids() {
+                    column.push(q?[2]);
+                    if column.len() > 64 {
+                        return Ok(None);
+                    }
+                }
+                rows *= column.len();
+                if rows > 64 {
+                    return Ok(None);
+                }
+                columns.push(column);
+            }
+            if count == 0 {
+                return Ok(None);
+            }
+            let mut table = TermTable::shared(&self.term_cache);
+            let mut writer = RowWriter::new(&mut table, columns.len() as u16);
+            let mut cells = vec![0; columns.len()];
+            for row in 0..rows {
+                let mut offset = row;
+                for (column, cell) in columns.iter().zip(&mut cells).rev() {
+                    let id = column[offset % column.len()];
+                    offset /= column.len();
+                    *cell = writer.cell(id.0, || self.snap.term(id), label);
+                    if *cell == 0 || writer.bytes() > 65536 {
+                        return Ok(None);
+                    }
+                }
+                writer.push_row(&cells);
+            }
+            Ok(Some(writer.finish()))
+        })
+    }
+
     pub fn count(&self, pattern: &[u8]) -> FfiResult<u64> {
         match self.pattern(pattern)? {
             Some(p) => Ok(count_in(self.snap, &p)?),
@@ -447,6 +534,54 @@ impl SnapReader<'_> {
             Some(p) => Ok(contains_in(self.snap, &p)?),
             None => Ok(false),
         }
+    }
+
+    /// Return a complete immutable vocabulary probe when all four terms are
+    /// stable. Never cache a negative lookup or a delta, composite or label ID.
+    pub(crate) fn resolve_probe(&self, pattern: &[u8], out: &mut [i64; 5]) -> FfiResult<bool> {
+        let Some(p) = self.pattern(pattern)? else {
+            return Ok(false);
+        };
+        if !self.snap.union_default_graph
+            && pattern.len() <= 512
+            && let (
+                Some(NamedOrBlankNode::NamedNode(s)),
+                Some(pred),
+                Some(o @ (Term::NamedNode(_) | Term::Literal(_))),
+            ) = (&p.subject, &p.predicate, &p.object)
+            && !matches!(o, Term::Literal(l) if sparkles::sparql::cdt::is_cdt(l.datatype().as_str()))
+            && matches!(
+                p.graph,
+                GraphMatch::Default | GraphMatch::Named(NamedOrBlankNode::NamedNode(_))
+            )
+        {
+            let g = match &p.graph {
+                GraphMatch::Named(NamedOrBlankNode::NamedNode(n)) => {
+                    term_id_in(self.snap, n.as_ref().into())
+                }
+                _ => Some(Id::DEFAULT_GRAPH),
+            };
+            let (Some(s), Some(pred), Some(o), Some(g)) = (
+                term_id_in(self.snap, s.as_ref().into()),
+                term_id_in(self.snap, pred.as_ref().into()),
+                term_id_in(self.snap, o.as_ref()),
+                g,
+            ) else {
+                return Ok(false);
+            };
+            let ids = [s, pred, o, g];
+            if ids
+                .iter()
+                .all(|id| *id == Id::DEFAULT_GRAPH || id.tag() == sparkles::id::Tag::Vocab)
+            {
+                out[0] = self.snap.generation.uid as i64;
+                for (dest, id) in out[1..].iter_mut().zip(ids) {
+                    *dest = id.0 as i64;
+                }
+            }
+            return Ok(self.snap.contains(&ids)?);
+        }
+        Ok(contains_in(self.snap, &p)?)
     }
 
     /// Whether each pattern of a batch matches a quad: one byte per pattern, 1 for a

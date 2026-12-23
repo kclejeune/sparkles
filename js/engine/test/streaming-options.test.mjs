@@ -480,3 +480,46 @@ test(
     t.diagnostic(stdout);
   },
 );
+
+test('automatic batches keep dictionary references, detached rows and a plan after close', async (t) => {
+  const ds = resource(t, Dataset.memory());
+  const text = 'é🪐\u0000';
+  const source = Array.from({ length: 19 }, (_, i) => quad(i, text));
+  await ds.addAll(source);
+  const query = await ds.select(select, { batchSize: 2 });
+  const rows = await query.toArray();
+  assert.equal(rows.length, source.length);
+  assert.equal((await query.stats()).sentRows, rows.length);
+  assert.ok(query.plan);
+  assert.equal(rows[0].get('o').value, text);
+  assert.equal(rows.at(-1).get('o').value, text);
+  assert.equal(new Set(rows.map((r) => r.get('s').value)).size, source.length);
+});
+
+test('automatic SELECT returns the first frame and transmits a repeated term only once', async (t) => {
+  const ds = resource(t, Dataset.memory());
+  const open = (rows) =>
+    ds.handle.query(
+      'SELECT ?v WHERE { VALUES ?v { <urn:shared> <urn:shared> <urn:shared> } }',
+      JSON.stringify({ execution: 'auto', continueTerms: true, firstBatch: [rows, 1 << 20] }),
+      new native.Cancellation(),
+    );
+  const tiny = resource(t, await open(8192));
+  assert.equal(Object.hasOwn(JSON.parse(tiny.summary()), 'plan'), false);
+  const first = tiny.takeFirst();
+  assert.equal(first.data[1], 3);
+  assert.equal(first.data[3] & 1, 1);
+  assert.equal(tiny.takeFirst(), null);
+  assert.deepEqual(JSON.parse(tiny.plan()), JSON.parse(tiny.info()).plan);
+
+  const split = resource(t, await open(2));
+  const head = split.takeFirst();
+  assert.equal(head.data[1], 2);
+  assert.equal(head.data[3], 0);
+  const tail = await split.nextBatch(2, 1 << 20);
+  assert.equal(tail.data[3] >>> 1, head.data[0] - 1);
+  assert.equal(tail.data[3] & 1, 1);
+  assert.equal(tail.text, '');
+  assert.equal(tail.data[0], 1);
+  assert.equal(tail.data.at(-1), head.data.at(-1));
+});

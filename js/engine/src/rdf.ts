@@ -182,6 +182,8 @@ export function parse(
   let life: Lifetime | undefined;
   let handle: NativeRdfParser | undefined;
   let ended = false;
+  let rows: string[] = [];
+  let row = 0;
   let serial: Promise<unknown> = Promise.resolve();
   const start = () => {
     if (life) return;
@@ -237,15 +239,20 @@ export function parse(
         try {
           start();
           const owner = life!;
-          const row = await owner.wait(handle!.nextQuad());
-          if (isStopped(row) || row === null || row === undefined) {
-            ended = true;
-            owner.stop();
-            return { done: true, value: undefined };
+          if (owner.ended && owner.reason !== undefined) throw owner.reason;
+          if (row === rows.length) {
+            const next = await owner.wait(handle!.nextQuads());
+            if (isStopped(next) || next == null) {
+              ended = true;
+              owner.stop();
+              return { done: true, value: undefined };
+            }
+            rows = next;
+            row = 0;
           }
           return {
             done: false,
-            value: decodeTerm(JSON.parse(row as string), options.factory) as RDF.Quad,
+            value: decodeTerm(JSON.parse(rows[row++]), options.factory) as RDF.Quad,
           };
         } catch (e) {
           ended = true;
@@ -258,11 +265,13 @@ export function parse(
     },
     async return() {
       ended = true;
+      rows = [];
       life?.stop();
       return { done: true, value: undefined };
     },
     async throw(e?: unknown) {
       ended = true;
+      rows = [];
       life?.stop(e);
       throw e;
     },
@@ -299,20 +308,47 @@ export function serialize(
   };
   if (life.ended) life.cleanup();
   void (async () => {
+    const ended = Symbol();
     try {
-      while (!life.ended) {
-        const item = await life.wait(Promise.resolve(source.next()));
-        if (isStopped(item) || item.done) break;
-        if (item.value?.termType !== 'Quad') throw new InvalidInputError('Expected an RDF quad');
+      let batch: string[] = [];
+      let bytes = 0;
+      const flush = async () => {
+        if (!batch.length || life.ended) return;
+        const rows = batch;
+        batch = [];
+        bytes = 0;
         try {
-          await life.wait(handle.push(JSON.stringify(encodeTerm(item.value))));
+          await life.wait(handle.push(rows));
         } catch (e) {
-          if (!life.ended && nativeError(e).message.includes('RDF worker ended')) return;
+          // Preserve native syntax errors on the output channel. Errors from
+          // the input iterator must always propagate, even with the same text.
+          if (nativeError(e).message.includes('RDF worker ended')) throw ended;
           throw e;
         }
+      };
+      while (!life.ended) {
+        const step = source.next();
+        let item: IteratorResult<RDF.Quad> | Stopped;
+        if ('then' in step) {
+          // Never hold an interactive producer's output behind its next await.
+          const request = Promise.resolve(step);
+          request.catch(() => {});
+          await flush();
+          item = await life.wait(request);
+        } else item = step;
+        if (isStopped(item) || item.done || life.ended) break;
+        if (item.value?.termType !== 'Quad') throw new InvalidInputError('Expected an RDF quad');
+        const row = JSON.stringify(encodeTerm(item.value));
+        const size = Buffer.byteLength(row);
+        if (bytes + size > CHUNK) await flush();
+        batch.push(row);
+        bytes += size;
+        if (batch.length === 256 || bytes >= CHUNK) await flush();
       }
+      await flush();
       if (!life.ended) handle.end();
     } catch (e) {
+      if (e === ended) return;
       life.stop(nativeError(e));
     }
   })();

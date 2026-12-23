@@ -5,14 +5,13 @@ import io.github.kclejeune.sparkles.jena.internal.ffi.FfiQuery
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
+import java.util.concurrent.locks.LockSupport
 
 /**
  * Passes Jena's cancel signal to queries running in Sparkles. Jena's timeouts set an
  * `AtomicBoolean` in the query's context, which the native query cannot see, so one daemon
  * thread checks the signals of the running queries every 10 ms while active and parks on
- * [changed] when no watches are registered.
+ * a LockSupport permit when no watches are registered.
  */
 internal object CancelWatcher {
     private const val POLL_INTERVAL_MS = 10L
@@ -21,44 +20,33 @@ internal object CancelWatcher {
 
     private val running = ConcurrentHashMap<FfiQuery, Watch>()
     private val loads = ConcurrentHashMap<Watch, SparklesOperation>()
-    private val lock = ReentrantLock()
-    private val changed = lock.newCondition()
-    private var started = false
+    private val sleeping = AtomicBoolean(false)
+    private val watcher by lazy {
+        Thread(::loop, "sparkles-cancel").apply {
+            isDaemon = true
+            start()
+        }
+    }
 
     private fun ensureStartedAndWake() {
-        lock.withLock {
-            if (!started) {
-                started = true
-                Thread(::loop, "sparkles-cancel").apply {
-                    isDaemon = true
-                    start()
-                }
-            } else {
-                changed.signalAll()
-            }
-        }
+        val thread = watcher
+        // Publish the watch first. A racing idle transition either sees it
+        // on the second check or receives a permit, even before park().
+        if (sleeping.get()) LockSupport.unpark(thread)
     }
 
     private fun loop() {
         while (true) {
-            lock.withLock {
-                while (running.isEmpty() && loads.isEmpty()) {
-                    try {
-                        changed.await()
-                    } catch (_: InterruptedException) {
-                        // Daemon watcher has no shutdown target; resume waiting.
-                    }
-                }
+            Thread.interrupted()
+            if (running.isEmpty() && loads.isEmpty()) {
+                sleeping.set(true)
+                if (running.isEmpty() && loads.isEmpty()) LockSupport.park()
+                sleeping.set(false)
+                continue
             }
             poll()
-            lock.withLock {
-                if (running.isNotEmpty() || loads.isNotEmpty()) {
-                    try {
-                        changed.await(POLL_INTERVAL_MS, TimeUnit.MILLISECONDS)
-                    } catch (_: InterruptedException) {
-                        // Re-check active watches on wake.
-                    }
-                }
+            if (running.isNotEmpty() || loads.isNotEmpty()) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(POLL_INTERVAL_MS))
             }
         }
     }
@@ -74,13 +62,12 @@ internal object CancelWatcher {
             }
         }
         for ((q, watch) in running) {
-            if (watch.thread.isInterrupted || watch.signal?.get() == true) {
+            if ((watch.thread.isInterrupted || watch.signal?.get() == true) && running.remove(q, watch)) {
                 try {
                     q.cancel()
                 } catch (_: RuntimeException) {
                     // the query finished and was freed meanwhile
                 }
-                running.remove(q, watch)
             }
         }
     }

@@ -51,6 +51,7 @@ impl Cache {
 pub struct PyRdflibNodes {
     /// `rdflib.URIRef`
     uriref: Option<Py<PyAny>>,
+    literal: Option<Py<PyAny>>,
     /// the plugin's conversion of one Sparkles term, a method of the store, which holds
     /// this object in turn (the cycle is visible to Python's garbage collector)
     convert: Option<Py<PyAny>>,
@@ -105,7 +106,22 @@ impl PyRdflibNodes {
                 if let Some(node) = self.cache.lock().unwrap().literals.get(l) {
                     return Ok(node.clone_ref(py));
                 }
-                let node = self.convert(py)?.call1((term_to_py(py, t)?,))?.unbind();
+                let node = if let Some(literal) = &self.literal {
+                    let constructor = literal.bind(py);
+                    if let Some(lang) = l.language() {
+                        constructor.call1((l.value(), lang))?
+                    } else if l.datatype() == oxrdf::vocab::xsd::STRING {
+                        constructor.call1((l.value(),))?
+                    } else if l.datatype().as_str().starts_with(&self.prefix) {
+                        self.convert(py)?.call1((term_to_py(py, t)?,))?
+                    } else {
+                        let datatype = self.iri(py, &l.datatype().into_owned())?;
+                        constructor.call1((l.value(), py.None(), datatype))?
+                    }
+                } else {
+                    self.convert(py)?.call1((term_to_py(py, t)?,))?
+                }
+                .unbind();
                 let old = {
                     let mut cache = self.cache.lock().unwrap();
                     let old = cache.make_room();
@@ -209,9 +225,16 @@ impl PyRdflibNodes {
 #[pymethods]
 impl PyRdflibNodes {
     #[new]
-    fn new(uriref: Py<PyAny>, convert: Py<PyAny>, prefix: String) -> Self {
+    #[pyo3(signature = (uriref, convert, prefix, literal=None))]
+    fn new(
+        uriref: Py<PyAny>,
+        convert: Py<PyAny>,
+        prefix: String,
+        literal: Option<Py<PyAny>>,
+    ) -> Self {
         PyRdflibNodes {
             uriref: Some(uriref),
+            literal,
             convert: Some(convert),
             prefix,
             cache: Mutex::new(Cache::default()),
@@ -280,6 +303,9 @@ impl PyRdflibNodes {
         if let Some(c) = &self.convert {
             visit.call(c)?;
         }
+        if let Some(l) = &self.literal {
+            visit.call(l)?;
+        }
         if let Some(u) = &self.uriref {
             visit.call(u)?;
         }
@@ -289,6 +315,7 @@ impl PyRdflibNodes {
     fn __clear__(&mut self) {
         self.convert = None;
         self.uriref = None;
+        self.literal = None;
     }
 
     /// Forget the kept nodes.

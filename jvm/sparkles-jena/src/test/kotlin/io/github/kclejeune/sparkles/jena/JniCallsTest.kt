@@ -60,6 +60,70 @@ class JniCallsTest {
         return dsg
     }
 
+    @Test
+    fun namedScansRetainGraphMultiplicityAndSkipDefaults() {
+        val dsg = filled(600)
+        Txn.executeWrite(dsg) {
+            dsg.add(iri("other"), iri("s0"), iri("p0"), NodeFactory.createLiteralString("v0"))
+        }
+        Txn.executeRead(dsg) {
+            val all = dsg.findNG(Node.ANY, Node.ANY, Node.ANY, Node.ANY).asSequence().toList()
+            assertEquals(601, all.size)
+            assertTrue(all.none { it.isDefaultGraph })
+            val filtered = dsg.findNG(Node.ANY, iri("s0"), iri("p0"), Node.ANY).asSequence().toList()
+            assertEquals(setOf(iri("g"), iri("other")), filtered.map { it.graph }.toSet())
+        }
+    }
+
+    @Test
+    fun binaryPatternsAndDirectFramesPreserveEarlierValues() {
+        val ds = filled(80)
+        assumeTrue(SparklesJni.directQuery && SparklesJni.directFind)
+        val request = PatternBatch(2)
+        request.add(Quad.defaultGraphIRI, iri("s0"), iri("p0"), null)
+        request.add(Quad.defaultGraphIRI, iri("s0"), iri("p10"), null)
+        SparklesJni.beginRead(ds.handle.ffi).use { tx ->
+            val decoder = RowDecoder()
+            val batch = decoder.decode(SparklesJni.executeOneShot(tx, request.toByteArray())!!)
+            assertEquals(1, batch.rows)
+            assertEquals(listOf("v0", "v10"), batch.cells.map { decoder.node(it)!!.literalLexicalForm })
+        }
+        val query = "SELECT ?o { ?s ?p ?o }"
+        ds.handle.ffi.prepareQuery(query, defaultQueryOpts()).use { q ->
+            val frames = SparklesJni.Frames()
+            val decoder = RowDecoder()
+            val first = decoder.decode(SparklesJni.executeTimed(q, 1).execution.batch)
+            val nodes = decoder.nodes()
+            val saved = nodes[first.cells.single() - 1]
+            var count = first.rows
+            do {
+                val timed = frames.query(q, null, 5) {
+                    assertTrue(it.isReadOnly)
+                    count += decoder.decode(it).rows
+                }
+                assertTrue(timed.batch.isEmpty())
+                assertTrue(timed.nativeNanos >= 0)
+            } while (!timed.done)
+            assertEquals(80, count)
+            assertEquals(saved, nodes[first.cells.single() - 1])
+        }
+    }
+
+    @Test
+    fun cachedProbeMustRevalidateVocabularyAndCurrentPin() {
+        val ds = filled(10)
+        ds.compact()
+        val quad = Quad.create(Quad.defaultGraphIRI, iri("s0"), iri("p0"), NodeFactory.createLiteralString("v0"))
+        val encoded = encodePattern(quad.graph, quad.subject, quad.predicate, quad.`object`)
+        SparklesJni.beginRead(ds.handle.ffi).use { old ->
+            repeat(2) { assertTrue(SparklesJni.contains(old, encoded, encoded.size)) }
+            Txn.executeWrite(ds) { ds.delete(quad) }
+            assertFalse(ds.contains(quad))
+            assertTrue(SparklesJni.contains(old, encoded, encoded.size))
+            assertFalse(filled(0).contains(quad))
+        }
+    }
+
     @AfterEach
     fun close() {
         open.forEach { it.close() }

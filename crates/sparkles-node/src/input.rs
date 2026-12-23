@@ -259,6 +259,35 @@ impl Text<'_> {
     }
 }
 
+/// A hot quad contains four references to this dataset's current handle
+/// table. Pin them together before any asynchronous work. The normal
+/// request operations still check positions, vocabulary UID and rollback epoch.
+pub fn quad_handles(handles: &Handles, values: [u32; 4]) -> Result<Request> {
+    let table = handles.table.lock();
+    let mut pinned = Vec::with_capacity(4);
+    let mut cells = [0; 4];
+    for (i, &value) in values.iter().enumerate() {
+        if value & HANDLE_BIT == 0 {
+            return Err(Error::invalid("expected a term handle"));
+        }
+        cells[i] = match values[..i].iter().position(|&v| v == value) {
+            Some(j) => cells[j],
+            None => {
+                pinned.push(
+                    resolve(&table, &[], value)?.ok_or_else(|| Error::invalid("missing handle"))?,
+                );
+                pinned.len() as u32
+            }
+        };
+    }
+    Ok(Request {
+        rows: 1,
+        width: 4,
+        handles: pinned,
+        cells: Cells::Inline(cells),
+    })
+}
+
 /// Read a request, keeping the terms it gives handles. A request that fails empties the
 /// table, and JavaScript then starts its own over.
 pub fn read(handles: &Handles, text: &str, data: &[u32]) -> Result<Request> {
