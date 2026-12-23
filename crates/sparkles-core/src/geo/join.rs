@@ -687,6 +687,67 @@ pub(super) fn same_frame(a: &Geom, b: &Geom) -> bool {
             (Some(x), Some(y)) if x.is_wgs84() && y.is_wgs84())
 }
 
+/// A point is strictly inside a rectangular shell exactly when both
+/// coordinates lie in the open intervals. Prove that the shell follows
+/// four monotone, alternating axis runs before using that test. Closure
+/// then forces opposite runs to cover the same interval. A ring starting
+/// mid-side, with holes, or with any reversal takes the ordinary path.
+///
+/// Bound the work per pair on arbitrary polygons. The spatial benchmark's
+/// administrative states have 52 edges, including collinear subdivisions.
+fn rectangular_contains(region: &Geom, point: &Geom) -> Option<bool> {
+    use super::georust::Geometry;
+    let (Geometry::Polygon(poly), Geometry::Point(q)) = (&region.g, &point.g) else {
+        return None;
+    };
+    let ring = &poly.exterior().0;
+    if !(5..=129).contains(&ring.len())
+        || !poly.interiors().is_empty()
+        || region.empty
+        || point.empty
+        || !same_frame(region, point)
+        || !q.x().is_finite()
+        || !q.y().is_finite()
+        || ring.first() != ring.last()
+    {
+        return None;
+    }
+    let start = ring[0];
+    let mut opposite = start;
+    let mut runs = 0;
+    let mut previous = None;
+    for edge in ring.windows(2) {
+        let (a, b) = (edge[0], edge[1]);
+        if !a.x.is_finite() || !a.y.is_finite() {
+            return None;
+        }
+        let direction = match (a.x == b.x, a.y == b.y) {
+            (true, false) => (true, b.y > a.y),
+            (false, true) => (false, b.x > a.x),
+            _ => return None,
+        };
+        if previous == Some(direction) {
+            continue;
+        }
+        if previous.is_some_and(|(vertical, _)| vertical == direction.0) {
+            return None;
+        }
+        previous = Some(direction);
+        runs += 1;
+        if runs == 3 {
+            opposite = a;
+        } else if runs > 4 {
+            return None;
+        }
+    }
+    (runs == 4).then(|| {
+        start.x.min(opposite.x) < q.x()
+            && q.x() < start.x.max(opposite.x)
+            && start.y.min(opposite.y) < q.y()
+            && q.y() < start.y.max(opposite.y)
+    })
+}
+
 impl<T: std::borrow::Borrow<JoinTest>> Exact<T> {
     pub(super) fn new(ctx: &Ctx, test: T) -> Result<Self> {
         test.borrow().check_config(ctx)?;
@@ -809,6 +870,17 @@ impl<T: std::borrow::Borrow<JoinTest>> Exact<T> {
     ) -> (bool, bool) {
         if !self.sized(a, b) {
             return (false, true);
+        }
+        // Both join engines reach this point after candidate and vertex
+        // admission. Avoid constructing a topology graph, cell grid and
+        // edge tree for a test that needs none of them.
+        let rectangular = match self.test.borrow() {
+            JoinTest::Relation(super::Relation::SfContains) => rectangular_contains(a, b),
+            JoinTest::Relation(super::Relation::SfWithin) => rectangular_contains(b, a),
+            _ => None,
+        };
+        if let Some(answer) = rectangular {
+            return (answer, true);
         }
         if !self.prepares()
             || (a.vertices < PREPARE_MIN_VERTICES && b.vertices < PREPARE_MIN_VERTICES)
@@ -2648,6 +2720,114 @@ mod tests {
             }
         }
         items
+    }
+
+    #[test]
+    fn q5_state_refinement_matches_scalar_without_preparing_rectangles() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let charge = ctx.charge(0).unwrap();
+        let mut charged = 0;
+        let mut cache = PreparedCache::for_worker(&ctx, 1);
+        let parse = |s: &str| Arc::new(crate::geo::parse(s, WKT_LITERAL).unwrap());
+        let state = grid_cell_wkt(0., 0., 1., 1., 13);
+        for shell in [state.as_str(), "POLYGON((1 1,1 0,0 0,0 1,1 1))"] {
+            let region = parse(shell);
+            for text in [
+                "POINT(0.5 0.5)",
+                "POINT(0 0)",
+                "POINT(0 0.5)",
+                "POINT(0.5 1)",
+                "POINT(0.9999999999999999 0.5)",
+                "POINT(1.0000000000000002 0.5)",
+            ] {
+                let q = parse(text);
+                for (r, a, b) in [
+                    (Relation::SfContains, &region, &q),
+                    (Relation::SfWithin, &q, &region),
+                ] {
+                    let expected = relate::relation(a, b, r).unwrap();
+                    let test = Exact::new(&ctx, JoinTest::Relation(r)).unwrap();
+                    assert_eq!(
+                        test.holds_cached(
+                            &mut cache,
+                            &charge,
+                            &mut charged,
+                            (Id::UNDEF, a),
+                            (Id::UNDEF, b)
+                        ),
+                        (expected, true),
+                        "{text}"
+                    );
+                }
+            }
+        }
+        assert_eq!(charged, 0);
+        assert_eq!(cache.backing_capacity(), (0, 0, 0, 0));
+        let q = parse("POINT(0.5 0.5)");
+        for shell in [
+            "POLYGON((0 0,1 0,0.8 1,0 1,0 0))",
+            "POLYGON((0 0,1 0,1 1,0 1,0 0),(0.2 0.2,0.2 0.8,0.8 0.8,0.8 0.2,0.2 0.2))",
+            "POLYGON((0 0,1 0,0.5 0,0.5 1,0 1,0 0))",
+            "POLYGON((0 0,1 0,1 1,0.5 1,0.5 0.2,0 0.2,0 0))",
+            "<http://www.opengis.net/def/crs/EPSG/0/3857> POLYGON((0 0,1 0,1 1,0 1,0 0))",
+        ] {
+            assert_eq!(rectangular_contains(&parse(shell), &q), None);
+        }
+    }
+
+    /// Compare the old per-state preparation and the join's point test
+    /// independently of parsing, SPARQL planning and result serialization.
+    #[test]
+    #[ignore = "local geo-q5 refinement diagnostic"]
+    fn q5_state_refinement_cost() {
+        use std::hint::black_box;
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let test = Exact::new(&ctx, JoinTest::Relation(Relation::SfContains)).unwrap();
+        let points: Vec<_> = (0..63)
+            .map(|i| {
+                let x = (i as f64 + 0.5) / 63.;
+                Arc::new(crate::geo::parse(&format!("POINT({x} 0.5)"), WKT_LITERAL).unwrap())
+            })
+            .collect();
+        for indexed in [true, false] {
+            let mut g = crate::geo::parse(&grid_cell_wkt(0., 0., 1., 1., 13), WKT_LITERAL).unwrap();
+            if indexed {
+                g.build_approx();
+            }
+            let state = Arc::new(g);
+            for fast in [false, true, true, false] {
+                let start = std::time::Instant::now();
+                let mut hits = 0;
+                let charge = ctx.charge(0).unwrap();
+                let mut charged = 0;
+                let mut cache = PreparedCache::for_worker(&ctx, 1);
+                for i in 1..=1600 {
+                    let prep = (!fast).then(|| Prepared::new(black_box(state.clone())));
+                    for q in &points {
+                        let ok = if let Some(p) = &prep {
+                            test.holds_left(p, black_box(q)).0
+                        } else {
+                            test.holds_cached(
+                                &mut cache,
+                                &charge,
+                                &mut charged,
+                                (Id(i), black_box(&state)),
+                                (Id::UNDEF, black_box(q)),
+                            )
+                            .0
+                        };
+                        hits += usize::from(ok);
+                    }
+                }
+                assert_eq!(hits, 1600 * points.len());
+                eprintln!(
+                    "indexed={indexed} fast={fast} hits={hits} {:?}",
+                    start.elapsed()
+                );
+            }
+        }
     }
 
     #[test]

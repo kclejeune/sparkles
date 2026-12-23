@@ -596,9 +596,7 @@ pub(crate) fn by_id_checked(ctx: &Ctx, id: Id) -> crate::error::Result<Option<Ge
     Ok(g)
 }
 
-/// The geometry column's entry for a stored literal, when the dataset's spatial index
-/// holds one for `id` (without decoding the geometry record).
-pub(crate) fn entry_from_column(ctx: &Ctx, id: Id) -> Option<Arc<super::column::ColumnEntry>> {
+fn column_for(ctx: &Ctx, id: Id) -> Option<&super::column::Column> {
     if !matches!(id.tag(), crate::id::Tag::Vocab | crate::id::Tag::Delta) {
         return None;
     }
@@ -607,7 +605,13 @@ pub(crate) fn entry_from_column(ctx: &Ctx, id: Id) -> Option<Arc<super::column::
     if base.generation != ctx.snap.generation.uid {
         return None;
     }
-    match base.column.get(id.0)? {
+    Some(&base.column)
+}
+
+/// The geometry column's entry for a stored literal, when the dataset's spatial index
+/// holds one for `id` (without decoding the geometry record).
+pub(crate) fn entry_from_column(ctx: &Ctx, id: Id) -> Option<Arc<super::column::ColumnEntry>> {
+    match column_for(ctx, id)?.get(id.0)? {
         super::column::Slot::Geom(e) => Some(e),
         _ => None,
     }
@@ -616,7 +620,14 @@ pub(crate) fn entry_from_column(ctx: &Ctx, id: Id) -> Option<Arc<super::column::
 /// The geometry column's parse of a stored literal, when the dataset's spatial index
 /// has one for `id`.
 fn from_column(ctx: &Ctx, id: Id) -> Option<GeomRef> {
-    entry_from_column(ctx, id)?.geom(&ctx.snap).ok()
+    // Only the geometry escapes. Keep the mapped directory entry inline
+    // instead of allocating and immediately discarding an Arc per literal.
+    use super::column::{Lookup, Slot};
+    match column_for(ctx, id)?.lookup(id.0)? {
+        Lookup::Mapped(entry) => entry.geom(&ctx.snap).ok(),
+        Lookup::Classified(Slot::Geom(entry)) => entry.geom(&ctx.snap).ok(),
+        Lookup::Classified(_) => None,
+    }
 }
 
 /// Argument `i` of a function call as a geometry: the generation's geometry column for

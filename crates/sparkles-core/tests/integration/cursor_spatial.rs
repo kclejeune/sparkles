@@ -1169,3 +1169,58 @@ fn nearby_zero_radius_visits_late_colocated_feature_without_index() {
     }
     assert_eq!(count(zero.plan()), Some(33));
 }
+
+#[test]
+fn q5_subdivided_states_exclude_shared_borders_and_keep_duplicate_points() {
+    let data = r#"
+        @prefix ex: <http://example.org/> .
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        ex:a a ex:State ; geo:hasDefaultGeometry ex:ga .
+        ex:b a ex:State ; geo:hasDefaultGeometry ex:gb .
+        ex:ga geo:asWKT "POLYGON((0 0,1 0,2 0,3 0,4 0,5 0,6 0,7 0,8 0,8 1,8 2,8 3,8 4,8 5,8 6,8 7,8 8,7 8,6 8,5 8,4 8,3 8,2 8,1 8,0 8,0 7,0 6,0 5,0 4,0 3,0 2,0 1,0 0))"^^geo:wktLiteral .
+        ex:gb geo:asWKT "POLYGON((8 0,16 0,16 8,8 8,8 0))"^^geo:wktLiteral .
+        ex:p1 a ex:Point ; geo:asWKT "POINT(3 3)"^^geo:wktLiteral .
+        ex:p2 a ex:Point ; geo:asWKT "POINT(3 3)"^^geo:wktLiteral .
+        ex:p3 a ex:Point ; geo:asWKT "POINT(9 2)"^^geo:wktLiteral .
+        ex:border a ex:Point ; geo:asWKT "POINT(8 3)"^^geo:wktLiteral .
+        ex:corner a ex:Point ; geo:asWKT "POINT(8 0)"^^geo:wktLiteral .
+    "#;
+    let body = "SELECT ?s ?g WHERE { ?s a ex:State ; geo:hasDefaultGeometry ?sg .
+        ?sg geo:asWKT ?sw . ?g a ex:Point ; geo:asWKT ?w FILTER(geof:sfContains(?sw, ?w)) }";
+    for indexed in [false, true] {
+        let store = Store::in_memory(StoreOptions::default());
+        load(&store, data, RdfFormat::Turtle);
+        if indexed {
+            store.enable_geo(GeoConfig::default()).unwrap();
+            store.wait_geo();
+        }
+        let snap = store.snapshot();
+        assert_parity_all_batches(&snap, body, Some("SpatialJoin"), true);
+        let q = format!(
+            "{P}{}",
+            body.replace("SELECT ?s ?g", "SELECT ?s (COUNT(?g) AS ?n)")
+        ) + " GROUP BY ?s";
+        let run = |on| {
+            let mut switches = sparkles_core::sparql::Optimizations::ALL;
+            switches.spatial_join = on;
+            let opts = QueryOptions {
+                no_cache: true,
+                optimizations: Some(switches),
+                ..Default::default()
+            };
+            let result = query(snap.clone(), &q, &opts).unwrap();
+            bag(result
+                .rows()
+                .unwrap()
+                .iter()
+                .map(|r| r.values().to_vec())
+                .collect())
+        };
+        let expected = run(false);
+        assert_eq!(expected.len(), 2);
+        assert_eq!(run(true), expected);
+        let (actual, _, _) =
+            drain_strict(&snap, &format!("{P}{body}"), &QueryOptions::default(), 1);
+        assert_eq!(actual.len(), 3);
+    }
+}
