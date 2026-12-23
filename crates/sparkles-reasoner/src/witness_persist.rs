@@ -9,7 +9,9 @@
 //! Rebuild both indexes privately and publish only after checking the entire file.
 use super::*;
 use crate::inputs::GraphRef;
+use crate::maintain::Changes;
 use anyhow::{Result, ensure};
+use sparkles_core::formats::REASONING_WITNESSES;
 use sparkles_core::id::Tag;
 use sparkles_core::jobs::Sha256Stream;
 use sparkles_core::store::{Snapshot, Store};
@@ -18,9 +20,8 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
 
-pub(crate) const FILE: &str = "reasoning-witnesses.bin";
+pub(crate) const FILE: &str = REASONING_WITNESSES.files;
 const MAGIC: &[u8; 8] = b"SPKPROOF";
-const VERSION: u32 = 1;
 const LIMIT: usize = 256 << 20;
 const HEADER: usize = 8 + 4 + 64 + 8 + 1 + 4 * 4;
 const RECORD: usize = 24 + 1 + 4;
@@ -102,7 +103,7 @@ impl Scope<'_> {
         )?;
         let mut out = Vec::with_capacity(bytes);
         out.extend_from_slice(MAGIC);
-        out.extend(VERSION.to_le_bytes());
+        out.extend(REASONING_WITNESSES.writes.to_le_bytes());
         out.extend_from_slice(self.identity(w.max)?.as_bytes());
         out.extend(self.snap.dvocab_len.to_le_bytes());
         out.push(w.opaque as u8);
@@ -181,6 +182,20 @@ impl Scope<'_> {
         max: usize,
         budget: &Arc<Budget>,
         cancel: Option<&AtomicBool>,
+        closure: &Closure,
+        changes: &Changes,
+    ) -> Result<Witnesses> {
+        let w = self.decode(root, max, budget, cancel)?;
+        verify_assertions(&w, closure, changes, cancel)?;
+        Ok(w)
+    }
+
+    fn decode(
+        &self,
+        root: &Path,
+        max: usize,
+        budget: &Arc<Budget>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Witnesses> {
         Witnesses::check_max(max)?;
         let _scratch = self.scratch(root, budget)?;
@@ -190,7 +205,8 @@ impl Scope<'_> {
         let mut header = [0; HEADER];
         f.read_exact(&mut header)?;
         let mut h = &header[..];
-        ensure!(&take::<8>(&mut h)? == MAGIC && number(&mut h)? == VERSION);
+        ensure!(&take::<8>(&mut h)? == MAGIC);
+        REASONING_WITNESSES.check(FILE, number(&mut h)?, None)?;
         ensure!(take::<64>(&mut h)? == self.identity(max)?.as_bytes());
         let delta = u64::from_le_bytes(take(&mut h)?);
         ensure!(delta <= self.snap.dvocab_len);
@@ -309,6 +325,102 @@ impl Scope<'_> {
     }
 }
 
+/// The closure holds the previous derived rows but reads the current base.
+/// Undo the input delta for membership checks. A union delta has lost the
+/// prior graph representatives for removals and moves, so rebuild in that case.
+/// Never let a hidden assertion deny a different key from its grounded leaf.
+fn verify_assertions(
+    w: &Witnesses,
+    c: &Closure,
+    changes: &Changes,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    let base = c
+        .graph
+        .base()
+        .ok_or_else(|| anyhow::anyhow!("missing proof base"))?;
+    ensure!(base.one_graph() || (changes.base_removed.is_empty() && changes.base_moved.is_empty()));
+    let budget = w.held.budget();
+    let check = || -> Result<()> {
+        ensure!(!cancel.is_some_and(|c| c.load(Ordering::Relaxed)));
+        Ok(())
+    };
+    let keys = &w.proofs.as_ref().unwrap().keys;
+    let mut held = Held::try_new_exact(budget, keys.len())?;
+    let mut verified = vec![false; keys.len()];
+    ensure!(
+        changes
+            .base_added
+            .len()
+            .saturating_add(changes.base_removed.len())
+            <= LIMIT / size_of::<Triple>()
+    );
+    for t in &changes.base_added {
+        check()?;
+        ensure!(w.asserted_key(t).is_none());
+    }
+    let mut removed = Vec::new();
+    if !changes.base_removed.is_empty() {
+        held.try_grow(w.nodes.len())?;
+        removed = vec![false; w.nodes.len()];
+        for t in &changes.base_removed {
+            check()?;
+            if let Some(i) = w.node(t) {
+                removed[i as usize] = true;
+            }
+        }
+    }
+    // A small file can refer to many graphs or reuse very long terms.
+    // Bound both point reads and cumulative key hashing independently.
+    let mut probes = LIMIT / size_of::<Triple>();
+    let mut bytes = LIMIT;
+    for (index, n) in w.nodes.iter().enumerate() {
+        check()?;
+        ensure!(n.key.is_some() == (kind(c, &n.t) == Kind::Base));
+        let Some(key) = n.key else { continue };
+        let mut terms = Held::new(budget);
+        let [s, p, o] = n.t.map(Id);
+        let sk = witness_key(&c.terms, s.0, &mut terms)?;
+        let pk = witness_key(&c.terms, p.0, &mut terms)?;
+        let ok = witness_key(&c.terms, o.0, &mut terms)?;
+        let mut smallest = None;
+        for g in base.iter_graph_ids() {
+            check()?;
+            ensure!(probes > 0);
+            probes -= 1;
+            if !removed.get(index).copied().unwrap_or(false)
+                && !base.snap.contains(&[s, p, o, g])?
+            {
+                continue;
+            }
+            let mut graph = Held::new(budget);
+            let gk = (g != Id::DEFAULT_GRAPH)
+                .then(|| witness_key(&c.terms, g.0, &mut graph))
+                .transpose()?;
+            let cost = terms.bytes().saturating_add(graph.bytes());
+            ensure!(cost <= bytes);
+            bytes -= cost;
+            let leaf = FactKey::of_keys(&sk, &pk, &ok, gk.as_deref());
+            smallest = Some(smallest.map_or(leaf, |old: FactKey| old.min(leaf)));
+        }
+        ensure!(smallest == Some(key));
+        // A truncated assertion can have lost its own singleton support.
+        if let Ok(i) = keys.binary_search(&key) {
+            ensure!(!verified[i]);
+            verified[i] = true;
+        }
+    }
+    // Stale dictionary slots are harmless. Every referenced slot must
+    // have an assertion so the visibility walk can reach all its users.
+    for (i, key) in keys.iter().enumerate() {
+        if i.is_multiple_of(4096) {
+            check()?;
+        }
+        ensure!(verified[i] || !w.rev.contains_key(key));
+    }
+    Ok(())
+}
+
 fn size(keys: usize, nodes: usize, words: usize, assertions: usize) -> Result<usize> {
     let bytes = (HEADER + TRAILER)
         .saturating_add(keys.saturating_mul(16))
@@ -364,7 +476,7 @@ fn checkpoint_scope_bounds_and_private_decode() {
     drop(w);
     let path = dir.path().join(FILE);
     let pristine = fs::read(&path).unwrap();
-    let load = |scope: &Scope<'_>, budget: &Arc<Budget>| scope.load(dir.path(), 2, budget, None);
+    let load = |scope: &Scope<'_>, budget: &Arc<Budget>| scope.decode(dir.path(), 2, budget, None);
     let w = load(&scope, &budget).unwrap();
     assert_eq!(w.asserted_key(&t), Some(key));
     assert_eq!(w.dependents(&key), [t]);
@@ -377,7 +489,7 @@ fn checkpoint_scope_bounds_and_private_decode() {
     assert_eq!(limited.used(), 0);
     assert!(
         scope
-            .load(dir.path(), 2, &budget, Some(&AtomicBool::new(true)))
+            .decode(dir.path(), 2, &budget, Some(&AtomicBool::new(true)))
             .is_err()
     );
     scope.rules += 1;
@@ -406,4 +518,15 @@ fn checkpoint_scope_bounds_and_private_decode() {
         .unwrap();
     assert!(load(&scope, &budget).is_err());
     assert_eq!(budget.used(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn o4_checkpoint_uses_registered_format() {
+    let kind = sparkles_core::formats::kind("reasoning-witnesses").unwrap();
+    assert_eq!(kind.class, sparkles_core::formats::Class::Derived);
+    assert_eq!(kind.files, FILE);
+    assert_eq!(kind.writes, 1);
+    kind.check(FILE, kind.writes, None).unwrap();
+    assert!(kind.check(FILE, kind.writes + 1, None).is_err());
 }

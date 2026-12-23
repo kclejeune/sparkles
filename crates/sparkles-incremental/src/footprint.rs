@@ -115,16 +115,27 @@ impl Footprint {
     /// The footprint with its constants as ids of `snap`. A constant `snap` does not
     /// hold matches no quad, so its entry is left out.
     pub fn resolve(&self, snap: &Snapshot) -> Resolved {
+        self.resolve_with(snap, |t| {
+            Ok::<_, std::convert::Infallible>(snap.lookup_term(t))
+        })
+        .unwrap()
+    }
+
+    pub(crate) fn resolve_with<E>(
+        &self,
+        snap: &Snapshot,
+        lookup: impl Fn(&Term) -> Result<Option<Id>, E>,
+    ) -> Result<Resolved, E> {
         let mut r = Resolved {
             all: self.all,
             union: snap.union_default_graph,
             at: (snap.generation.uid, snap.dvocab_len),
             ..Default::default()
         };
-        let id = |t: &Option<Term>| -> Option<Option<Id>> {
+        let id = |t: &Option<Term>| -> Result<Option<Option<Id>>, E> {
             match t {
-                None => Some(None),
-                Some(t) => snap.lookup_term(t).map(Some),
+                None => Ok(Some(None)),
+                Some(t) => Ok(lookup(t)?.map(Some)),
             }
         };
         for e in &self.entries {
@@ -132,7 +143,7 @@ impl Footprint {
                 FGraph::Any => RGraph::Any,
                 FGraph::Default => RGraph::Default,
                 FGraph::Named => RGraph::Named,
-                FGraph::Graph(t) => match snap.lookup_term(t) {
+                FGraph::Graph(t) => match lookup(t)? {
                     Some(i) => RGraph::Graph(i),
                     None => {
                         r.unresolved = true;
@@ -140,7 +151,7 @@ impl Footprint {
                     }
                 },
             };
-            let (Some(s), Some(p), Some(o)) = (id(&e.s), id(&e.p), id(&e.o)) else {
+            let (Some(s), Some(p), Some(o)) = (id(&e.s)?, id(&e.p)?, id(&e.o)?) else {
                 r.unresolved = true;
                 continue;
             };
@@ -154,7 +165,7 @@ impl Footprint {
                 }
             }
         }
-        r
+        Ok(r)
     }
 }
 

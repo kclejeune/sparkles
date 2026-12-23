@@ -171,25 +171,35 @@ impl Bgp {
     /// The patterns with their constants resolved at the pass, for
     /// [`probe_with`](Self::probe_with).
     pub(crate) fn resolve(&self, p: &Pass) -> Vec<RPat> {
+        self.resolve_with(p, |t| Ok::<_, std::convert::Infallible>(p.constant(t)))
+            .unwrap()
+    }
+
+    fn resolve_with<E>(
+        &self,
+        p: &Pass,
+        lookup: impl Fn(&Term) -> std::result::Result<Option<Id>, E>,
+    ) -> std::result::Result<Vec<RPat>, E> {
         let r = |s: &Slot| match s {
-            Slot::Var(v) => R::Var(*v),
-            Slot::Const(t) => p.constant(t).map_or(R::Never, R::Id),
+            Slot::Var(v) => Ok(R::Var(*v)),
+            Slot::Const(t) => lookup(t).map(|id| id.map_or(R::Never, R::Id)),
         };
         let union = p.new.union_default_graph || p.merged_graphs.is_some();
-        self.pats
-            .iter()
-            .map(|pt| RPat {
-                s: r(&pt.s),
-                p: r(&pt.p),
-                o: r(&pt.o),
+        let mut out = Vec::with_capacity(self.pats.len());
+        for pt in &self.pats {
+            out.push(RPat {
+                s: r(&pt.s)?,
+                p: r(&pt.p)?,
+                o: r(&pt.o)?,
                 g: match &pt.g {
                     GSlot::Default if union => RG::Union,
                     GSlot::Default => RG::Default,
-                    GSlot::Const(t) => p.constant(t).map_or(RG::Never, RG::Id),
+                    GSlot::Const(t) => lookup(t)?.map_or(RG::Never, RG::Id),
                     GSlot::Var(v) => RG::Var(*v),
                 },
-            })
-            .collect()
+            });
+        }
+        Ok(out)
     }
 
     /// Freeze the scan bounds before backtracking changes the binding.
@@ -700,7 +710,21 @@ impl Bgp {
             return Ok(out);
         }
         let mut out_lease = p.scratch_lease();
-        let rps = self.resolve(p);
+        // The resolved patterns, join order and bindings overlap all probes.
+        let mut workspace = p.scratch_lease();
+        let bytes = self
+            .pats
+            .len()
+            .saturating_mul(size_of::<RPat>() + size_of::<usize>())
+            .saturating_add(self.slots.saturating_mul(size_of::<Id>()));
+        workspace.try_reserve(bytes as u64)?;
+        let rps = self.resolve_with(p, |t| {
+            let mut lease = p.scratch_lease();
+            p.new
+                .lookup_term_controlled(t, &mut |bytes| lease.try_set(bytes as u64), &mut || {
+                    p.check_control()
+                })
+        })?;
         let n = rps.len();
         if rps.iter().any(|r| matches!(r.g, RG::Union)) {
             p.union_changes()?;

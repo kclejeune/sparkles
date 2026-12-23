@@ -2651,3 +2651,81 @@ fn resumed_projected_bgp_nets_copies_without_mutating_the_cell() {
     assert_eq!(delta[0].1, 2);
     assert_eq!(result(&c), before);
 }
+
+fn o4_merged(s: &Store, graph: &str) -> Circuit {
+    let inf = super::Inference::new(None, vec![graph.into()]).unwrap();
+    let parsed = sparql::parse_query(
+        &format!("{PREFIX}SELECT ?x WHERE {{ ?x :age ?age }}"),
+        None,
+        &[],
+    )
+    .unwrap();
+    let mut c = Circuit::new(compile(&parsed, Some(inf.reason())).unwrap(), None);
+    c.inferred_query = Some(Arc::new(parsed));
+    c.inference = Some(Arc::new(inf));
+    c.build(s.snapshot(), &Control::none()).unwrap();
+    assert!(c.merged_bgp);
+    c
+}
+
+#[test]
+fn o4_default_alias_ignores_named_graph_with_that_iri() {
+    let s = store();
+    let alias = sparql::ctx::DEFAULT_GRAPH_IRI;
+    let mut c = o4_merged(&s, alias);
+    let before = result(&c);
+    // Write the physical named graph directly, bypassing SPARQL alias handling.
+    let mut tx = s.write();
+    let q = ["urn:other", "http://ex/age", "urn:object", alias].map(|iri| {
+        tx.intern(&Term::NamedNode(oxrdf::NamedNode::new_unchecked(iri)))
+            .unwrap()
+    });
+    tx.insert(q).unwrap();
+    tx.commit().unwrap();
+    step(&s, &mut c);
+    assert_eq!(result(&c), before);
+    upd(&s, &format!("{PREFIX}INSERT DATA {{ :new :age 42 }}")).unwrap();
+    step(&s, &mut c);
+    assert_eq!(result(&c), result(&o4_merged(&s, alias)));
+}
+
+#[test]
+fn o4_replay_charges_long_literal_and_iri_probes() {
+    let s = store();
+    let start = s.snapshot().commit;
+    upd(&s, &format!("{PREFIX}INSERT DATA {{ :new :age 42 }}")).unwrap();
+    let d = DeltaSet::read(&s, start, &Control::none());
+    let long = "x".repeat(128 << 10);
+    for q in [
+        format!("SELECT ?s WHERE {{ ?s :age \"{long}\" }}"),
+        format!("SELECT ?s WHERE {{ ?s <urn:{long}> ?v }}"),
+    ] {
+        let mut c = circuit(&s, &q);
+        assert!(c.resume_bgp(&d, &Control::none()).is_some());
+        c.set_local_limit(Some(c.bytes() + 8192));
+        let before = c.budget_handle().remaining_local();
+        assert!(c.resume_bgp(&d, &Control::none()).is_none());
+        assert_eq!(c.budget_handle().remaining_local(), before);
+    }
+}
+
+#[test]
+fn o4_merged_graph_charges_long_iri_probe() {
+    let s = store();
+    let mut c = o4_merged(&s, &format!("urn:{}", "x".repeat(128 << 10)));
+    // The insertion resolves a new footprint. The deletion reuses it,
+    // so the graph probe in the pass must enforce the limit on its own.
+    for op in ["INSERT", "DELETE"] {
+        upd(&s, &format!("{PREFIX}{op} DATA {{ :new :age 42 }}")).unwrap();
+        let d = DeltaSet::read(&s, c.applied, &Control::none());
+        c.set_local_limit(Some(c.bytes() + 8192));
+        let before = c.budget_handle().remaining_local();
+        assert!(matches!(
+            c.advance(&d, &Control::none()),
+            Err(sparkles_core::Error::BudgetExceeded(_))
+        ));
+        assert_eq!(c.budget_handle().remaining_local(), before);
+        c.set_local_limit(None);
+        step(&s, &mut c);
+    }
+}

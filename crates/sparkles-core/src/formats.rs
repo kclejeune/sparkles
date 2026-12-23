@@ -602,6 +602,17 @@ pub const DERIVED_LAYER: FileKind = FileKind {
     reads: &[1],
 };
 
+/// Optional grounded proofs for incremental materialization. A reader rebuilds
+/// the witnesses from the closure when it cannot use this file.
+pub const REASONING_WITNESSES: FileKind = FileKind {
+    id: "reasoning-witnesses",
+    files: "reasoning-witnesses.bin",
+    marker: "the little-endian u32 after the SPKPROOF magic",
+    class: Class::Derived,
+    writes: 1,
+    reads: &[1],
+};
+
 /// The persisted kept OWL classification of a dataset or branch (spec F24, roadmap item 1495):
 /// one file per `(assertions, el_only)` slot under `kept-classification/` in the store's
 /// directory, pinned to the dataset, branch, generation, commit and input scope. A file of
@@ -912,6 +923,7 @@ pub const KINDS: &[&FileKind] = &[
     &SERVICE_CACHE,
     &DERIVED_LAYER,
     &KEPT_CLASSIFICATION,
+    &REASONING_WITNESSES,
     &SPILL,
     &BACKUP_LAYOUT,
     &BACKUP_BLOB,

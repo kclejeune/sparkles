@@ -1448,7 +1448,14 @@ pub(crate) fn previous(
             rules: digest,
             inputs,
         }
-        .load(root, max, budget, opts.cancel.as_deref())
+        .load(
+            root,
+            max,
+            budget,
+            opts.cancel.as_deref(),
+            &closure,
+            &changes,
+        )
         .ok()
     });
     Ok(Previous {

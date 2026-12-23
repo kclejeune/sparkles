@@ -1564,7 +1564,7 @@ impl Circuit {
         removed: &'a [[Id; 4]],
         vis: &'a Vis,
         control: &'a Control,
-    ) -> (Pass<'a>, &'a mut Node) {
+    ) -> Result<(Pass<'a>, &'a mut Node)> {
         self.budget.set_local_limit(self.max_memory_bytes);
         let budget_handle = self.budget.handle();
         let pool = self.pool.clone();
@@ -1583,13 +1583,27 @@ impl Circuit {
         p.budget = Some(budget_handle);
         p.pool = pool;
         p.base = self.base.clone();
-        if self.merged_bgp {
+        // Initialization delegates to the query engine. Only the native
+        // delta needs IDs, with the same alias semantics as Ctx::graph_id.
+        if self.merged_bgp && p.old.is_some() {
             let mut ids = [Id::UNDEF; crate::inference::MERGE_LIMIT];
             for (slot, graph) in ids
                 .iter_mut()
                 .zip(&self.inference.as_ref().unwrap().default_graph_extra)
             {
-                *slot = p.new.lookup_iri(graph).unwrap_or(Id::UNDEF);
+                if graph == sparkles_core::sparql::ctx::DEFAULT_GRAPH_IRI {
+                    *slot = Id::DEFAULT_GRAPH;
+                    continue;
+                }
+                let mut lease = p.scratch_lease();
+                *slot = p
+                    .new
+                    .lookup_iri_controlled(
+                        graph,
+                        &mut |bytes| lease.try_set(bytes as u64),
+                        &mut || p.check_control(),
+                    )?
+                    .unwrap_or(Id::UNDEF);
             }
             p.merged_graphs = Some(ids);
         }
@@ -1603,7 +1617,7 @@ impl Circuit {
         if !self.prov.is_none() {
             p.facts = Some(std::cell::RefCell::new(&mut self.facts));
         }
-        (p, &mut self.root)
+        Ok((p, &mut self.root))
     }
 
     /// Run the root's delta, with annotations when the circuit keeps them, pre-admitting
@@ -1919,7 +1933,7 @@ impl Circuit {
         #[cfg(test)]
         circuit_test_hook(CircuitTestPhase::AfterBuildSample);
         let vis = Vis::new(self.access.as_ref(), &eval_snap);
-        let (mut p, root) = self.pass(eval_snap, None, &[], &[], &vis, control);
+        let (mut p, root) = self.pass(eval_snap, None, &[], &[], &vis, control)?;
         p.build_checks = read_checks;
         let width = root.schema.len();
         let budget = p.budget_handle();
@@ -2702,7 +2716,7 @@ impl Circuit {
             }
             let old = d.old()?;
             let (mut p, root) =
-                self.pass(eval_snap, Some(old), &d.added, &d.removed, &vis, control);
+                self.pass(eval_snap, Some(old), &d.added, &d.removed, &vis, control)?;
             p.full = true;
             let res = Self::run_delta(root, &mut p);
             let stats = p.stats;
@@ -2713,7 +2727,18 @@ impl Circuit {
             return Ok(out);
         }
         if !self.resolved.as_ref().is_some_and(|r| r.current(&snap)) {
-            self.resolved = Some(self.footprint.resolve(&snap));
+            self.resolved = Some(if self.merged_bgp {
+                self.footprint.resolve_with(&snap, |t| {
+                    let mut lease = self.scratch_lease();
+                    snap.lookup_term_controlled(
+                        t,
+                        &mut |bytes| lease.try_set(bytes as u64),
+                        &mut || control.check(),
+                    )
+                })?
+            } else {
+                self.footprint.resolve(&snap)
+            });
         }
         if let Some((index, subscriptions)) = index
             && !index.routes(self.resolved.as_mut().unwrap(), subscriptions)
@@ -2764,7 +2789,7 @@ impl Circuit {
             return self.skip_to(snap);
         }
         let old = d.old()?;
-        let (mut p, root) = self.pass(eval_snap, Some(old), &added, &removed, &vis, control);
+        let (mut p, root) = self.pass(eval_snap, Some(old), &added, &removed, &vis, control)?;
         let res = Self::run_delta(root, &mut p);
         let stats = p.stats;
         drop(p);
@@ -2810,6 +2835,7 @@ impl Circuit {
         let mut scratch = self.scratch_lease();
         // One resolved pattern, four binding slots, the output lease
         // vector and the previous output buffer during geometric growth.
+        // delta_rows leases variable-sized lookup keys separately.
         let overlap = changed * std::mem::size_of::<(Row, i64)>();
         scratch.try_reserve((1024 + overlap) as u64).ok()?;
         let vis = Vis::new(None, snap);

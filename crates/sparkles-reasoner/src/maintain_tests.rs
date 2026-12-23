@@ -1293,3 +1293,79 @@ fn cold_proof_checkpoint_recovers_exactness_and_rejects_corruption() {
     }
     assert!(run(&store, Some(seq), 2).1);
 }
+
+#[test]
+fn o4_rejects_rechecksummed_wrong_assertion_before_visibility() {
+    use crate::{Extras, Incremental, Inputs, Profile, ReasonOptions, materialize_incremental};
+    use sparkles_core::access::{GraphAccess, Graphs};
+    use sparkles_core::jobs::Sha256Stream;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), Default::default()).unwrap();
+    sparkles_core::sparql::update::update(
+        &store,
+        "INSERT DATA { <urn:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> .
+         GRAPH <urn:hidden> { <urn:secret> a <urn:A> } }",
+        &Default::default(),
+    )
+    .unwrap();
+    let run = |since| {
+        let cache = Cache::default();
+        let r = materialize_incremental(
+            &store,
+            &Profile::RdfsSimple,
+            &Extras::default(),
+            Incremental {
+                since,
+                cache: Some(&cache),
+            },
+            &ReasonOptions {
+                witnesses: Some(8),
+                inputs: Inputs {
+                    data_graphs: vec![GraphRef::Default, GraphRef::Named("urn:hidden".into())],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (
+            r.receipt.unwrap().commit.seq,
+            r.witnesses.unwrap().built,
+            cache,
+        )
+    };
+    let (since, _, cache) = run(None);
+    drop(cache);
+    let (since, built, cache) = run(Some(since));
+    assert!(!built, "valid checkpoint should restore");
+    drop(cache);
+    let snap = store.snapshot();
+    let id = |s| snap.lookup_iri(s).unwrap();
+    let hidden = [id("urn:secret"), id(rdf::TYPE.as_str()), id("urn:A")];
+    let target = [hidden[0], hidden[1], id("urn:B"), id(crate::INFERRED_GRAPH)];
+    let path = dir.path().join(crate::witness::persist::FILE);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let triple = hidden.map(|i| i.0.to_le_bytes()).concat();
+    let pos = bytes
+        .windows(triple.len())
+        .position(|w| w == triple)
+        .unwrap()
+        + triple.len();
+    assert_ne!(bytes[pos] & 4, 0);
+    bytes[pos + 1] ^= 1; // leave the original leaf in every derived support
+    let end = bytes.len() - 64;
+    let mut hash = Sha256Stream::new();
+    hash.update(&bytes[..end]);
+    bytes[end..].copy_from_slice(hash.finalize_hex().as_bytes());
+    std::fs::write(&path, bytes).unwrap();
+
+    let (_, built, _cache) = run(Some(since));
+    let snap = store.snapshot();
+    assert!(snap.contains(&target).unwrap());
+    let policy = GraphAccess::graphs(
+        Graphs::All.without_iri("urn:hidden").supported(),
+        Graphs::none(),
+    );
+    assert!(!policy.masked(&snap).unwrap().contains(&target).unwrap());
+    assert!(built, "the inconsistent checkpoint must be rebuilt");
+}
