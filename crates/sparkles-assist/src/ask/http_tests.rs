@@ -43,13 +43,14 @@ fn scripted(drafts: Vec<String>) -> MockModel {
 
 /// A server with the organisation graph as `org` and providers `cheap`, `mid` and `top`.
 fn app(urls: [&str; 3], roles: Value) -> (Arc<AppState>, Router) {
-    app_with_root(urls, roles, None)
+    app_with_root(urls, roles, None, None)
 }
 
 fn app_with_root(
     urls: [&str; 3],
     roles: Value,
     root: Option<&std::path::Path>,
+    pool_bytes: Option<u64>,
 ) -> (Arc<AppState>, Router) {
     let mut providers = Map::new();
     for (name, url) in ["cheap", "mid", "top"].into_iter().zip(urls) {
@@ -74,6 +75,7 @@ fn app_with_root(
             Default::default(),
             Duration::from_secs(30),
         ))
+        .with_memory(pool_bytes)
         .build()
         .unwrap()
     } else {
@@ -164,7 +166,7 @@ async fn ask_sse(app: &Router, body: Value) -> Vec<(String, Value)> {
     events(&text)
 }
 
-async fn ask_json(app: &Router, body: Value) -> (StatusCode, Value) {
+pub(super) async fn ask_json(app: &Router, body: Value) -> (StatusCode, Value) {
     let r = Request::post("/org/ask")
         .header("content-type", "application/json")
         .header("accept", "application/json")
@@ -995,6 +997,7 @@ async fn stored_asks_pin_their_selected_state_across_writes() {
         [&m.url(), &m.url(), &m.url()],
         json!({ "draft": [pair("cheap")], "summarize": [pair("cheap")] }),
         Some(dir.path()),
+        None,
     );
     st.get("org")
         .unwrap()
@@ -1081,4 +1084,34 @@ async fn structured_page_grounding_seeds_types_and_predicate_use_without_page_te
     assert!(prompt.contains("memberOf 1"), "{prompt}");
     assert!(!prompt.contains("(about <") && !prompt.contains("untrusted page label"));
     assert_eq!(raw_history(&st)["asks"][0]["question"], "Who is this?");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_reuses_the_request_grant_on_the_blocking_worker() {
+    // The router takes the entire pool. A worker that loses the task-local
+    // grant cannot acquire memory for a second preparation.
+    let dir = tempfile::tempdir().unwrap();
+    let model = scripted(vec![draft(EASY)]);
+    let (st, app) = app_with_root(
+        [&model.url(), &model.url(), &model.url()],
+        json!({"draft": [pair("cheap")]}),
+        Some(dir.path()),
+        Some(sparkles::sparql::pool::INITIAL_GRANT),
+    );
+    let pool = st.catalog.pool().unwrap();
+    assert_eq!(
+        crate::server_memory::initial_grant(&st, pool),
+        pool.capacity()
+    );
+    let (s, v) = put_settings(&app, json!({"enabled": true, "send": "schema"})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, answer) = ask_json(
+        &app,
+        json!({"question": "Which teams are there?", "run": false}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{answer}");
+    assert_eq!(answer["outcome"], "checked", "{answer}");
+    assert_eq!(model.requests().len(), 1);
+    assert_eq!(pool.granted(), 0);
 }

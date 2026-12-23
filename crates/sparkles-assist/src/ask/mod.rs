@@ -75,6 +75,32 @@ pub use sparkles_runtime::ask_types::{
     RoleLists, Turn, resolve_lists,
 };
 
+/// Routing and summary size are shared. Permission to send rows, request
+/// grants and time limits belong to the adapter that admitted the request.
+struct AskDefaults {
+    complexity_threshold: u32,
+    example_score: f64,
+    rows_for_summary: usize,
+}
+
+fn ask_defaults(
+    settings: &crate::assistant::AssistantSettings,
+    model_routing: Option<&crate::models::Routing>,
+) -> AskDefaults {
+    let routing = settings.routing.as_ref();
+    AskDefaults {
+        complexity_threshold: routing
+            .and_then(|r| r.complexity_threshold)
+            .or_else(|| model_routing.and_then(|r| r.complexity_threshold))
+            .unwrap_or(DEFAULT_COMPLEXITY_THRESHOLD),
+        example_score: routing
+            .and_then(|r| r.example_score)
+            .or_else(|| model_routing.and_then(|r| r.example_score))
+            .unwrap_or(DEFAULT_EXAMPLE_SCORE),
+        rows_for_summary: settings.rows_for_summary(),
+    }
+}
+
 /// Admits a model call only while the authority the caller's grants were read under
 /// still holds, checked before every HTTP attempt (C22 §6.3, C25).
 struct AuthorityFence<'a> {

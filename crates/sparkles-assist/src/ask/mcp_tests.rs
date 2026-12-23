@@ -497,6 +497,55 @@ async fn ask_profile_gating_and_tools_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn http_and_mcp_bound_the_same_summary_and_honor_revocation() {
+    let m = scripted(vec![draft_json(TEAMS_QUERY)]);
+    let pair = json!({"provider": "cheap", "model": "m"});
+    let models = make_models(
+        &m.url(),
+        &m.url(),
+        json!({
+            "draft": [pair], "summarize": [pair]
+        }),
+    );
+    let st = make_state(Some(models));
+    let app = crate::http::router(st.clone());
+    let mut client = Client::start(McpServer::new(st.clone(), McpConfig::default()));
+    let request = json!({"question": "Which teams exist?", "summary": true});
+    for send in ["rows", "schema"] {
+        put_assistant(
+            &st,
+            "org",
+            json!({
+                "enabled": true, "send": send, "rowsForSummary": 1
+            }),
+        )
+        .await;
+        let before = m.requests().len();
+        let (status, http) = super::http_tests::ask_json(&app, request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{http}");
+        let mcp = client.structured("ask", request.clone()).await;
+        assert_eq!(mcp["outcome"], "answered", "{mcp}");
+        let requests = m.requests();
+        let summaries: Vec<_> = requests[before..]
+            .iter()
+            .filter(|r| is_summary(r))
+            .collect();
+        if send == "rows" {
+            assert_eq!(summaries.len(), 2);
+            let prompt = mock::prompt_of(summaries[0]);
+            assert_eq!(prompt, mock::prompt_of(summaries[1]));
+            assert!(prompt.contains("[1] ?t = "), "{prompt}");
+            assert!(!prompt.contains("[2] ?t = "), "{prompt}");
+            assert_eq!(mcp["summary"]["citations"], json!([1]));
+        } else {
+            assert!(summaries.is_empty());
+            assert!(http.get("summary").is_none());
+            assert!(mcp.get("summary").is_none());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn ask_answers_repairs_citations_preview_privacy_and_try_harder() {
     // First draft uses an unknown predicate so check_query fails and triggers self-repair.
     let bad_draft = draft_json("SELECT ?t WHERE { ?t ex:nonexistent ?x }");
@@ -924,6 +973,7 @@ async fn ask_auth_graph_visibility_branches_reviewed_only_and_overrides() {
             "ask",
             args_map(json!({
                 "dataset": "org",
+                "summary": true,
                 "question": "List the teams",
                 "provider": "top",
                 "model": "m2"

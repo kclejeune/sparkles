@@ -359,10 +359,12 @@ pub fn run_ask_tool(
         call.principal.clone()
     };
 
+    // Both the dataset and the override must permit rows. MCP carries the
+    // arrival deadline, cancellation and grant on the call. Reading HTTP's
+    // task-local grant here could lose it. Global routing stays unprivileged.
     let rows_allowed = settings.send >= Send::Rows && override_allows_rows;
     let id = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
-    let routing = settings.routing.clone().unwrap_or_default();
-    let model_routing = models.config.routing.clone().unwrap_or_default();
+    let defaults = super::ask_defaults(&settings, models.config.routing.as_ref());
     let repairs = settings.repairs.or(asked_repairs);
     let mut opts = AskOptions {
         about_iri,
@@ -387,18 +389,12 @@ pub fn run_ask_tool(
         run: a.run.unwrap_or(true),
         summary: rows_allowed && a.summary.unwrap_or(true),
         max_rows,
-        rows_for_summary: settings.rows_for_summary(),
+        rows_for_summary: defaults.rows_for_summary,
         deadline: left,
         deadline_at: Some(deadline_at),
         max_tokens,
-        complexity_threshold: routing
-            .complexity_threshold
-            .or(model_routing.complexity_threshold)
-            .unwrap_or(crate::ask::DEFAULT_COMPLEXITY_THRESHOLD),
-        example_score: routing
-            .example_score
-            .or(model_routing.example_score)
-            .unwrap_or(crate::ask::DEFAULT_EXAMPLE_SCORE),
+        complexity_threshold: defaults.complexity_threshold,
+        example_score: defaults.example_score,
         at: at_val,
         branch: branch.clone(),
         reasoning: a.reasoning,

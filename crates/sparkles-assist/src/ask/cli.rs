@@ -367,10 +367,12 @@ fn options(
             lists.insert(Role::Summarize, Vec::new());
         }
     }
+    // Only a local ask without a policy has independent row authority. With a
+    // policy, both the dataset and any forced provider must allow rows. There
+    // is no HTTP task-local grant or policy-scoped global routing on the CLI.
     let summary_allowed = !policy_bearing
         || (settings.send >= crate::assistant::Send::Rows && !forced_summary_blocked);
-    let routing = settings.routing.clone().unwrap_or_default();
-    let model_routing = models.config.routing.clone().unwrap_or_default();
+    let defaults = super::ask_defaults(settings, models.config.routing.as_ref());
     let mut o = AskOptions {
         dataset: args.dataset.clone(),
         question,
@@ -379,7 +381,7 @@ fn options(
         run: !args.no_run,
         summary: !args.no_summary && summary_allowed,
         max_rows: args.max_rows,
-        rows_for_summary: settings.rows_for_summary(),
+        rows_for_summary: defaults.rows_for_summary,
         deadline: Duration::from_secs_f64(args.deadline),
         max_tokens: args.max_tokens,
         lists: Some(lists),
@@ -389,14 +391,8 @@ fn options(
         report_context,
         review_policy: args.review_policy.clone(),
         matching_policy: args.matching_policy.clone(),
-        complexity_threshold: routing
-            .complexity_threshold
-            .or(model_routing.complexity_threshold)
-            .unwrap_or(super::DEFAULT_COMPLEXITY_THRESHOLD),
-        example_score: routing
-            .example_score
-            .or(model_routing.example_score)
-            .unwrap_or(super::DEFAULT_EXAMPLE_SCORE),
+        complexity_threshold: defaults.complexity_threshold,
+        example_score: defaults.example_score,
         ..AskOptions::default()
     };
     settings.repairs.or(repairs_of(args)).apply(&mut o);

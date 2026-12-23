@@ -238,6 +238,49 @@ fn claim_policy_flags_parse_and_reach_options() {
     assert_eq!(o.matching_policy.as_deref(), Some("people"));
 }
 
+#[test]
+fn routing_precedence_does_not_widen_cli_row_authority() {
+    use crate::assistant::{AssistantSettings, Send};
+    use crate::models::Routing;
+    use clap::Parser;
+
+    let mut args = Cmd::try_parse_from(["ask", "org", "Teams?", "--data", "x.ttl"])
+        .unwrap()
+        .ask;
+    let models = models("http://127.0.0.1:9", &[]);
+    let mut settings = AssistantSettings {
+        routing: Some(Routing {
+            complexity_threshold: Some(7),
+            example_score: None,
+        }),
+        rows_for_summary: Some(1),
+        ..Default::default()
+    };
+    let fallback = Routing {
+        complexity_threshold: Some(9),
+        example_score: Some(0.75),
+    };
+    let defaults = super::super::ask_defaults(&settings, Some(&fallback));
+    assert_eq!(defaults.complexity_threshold, 7);
+    assert_eq!(defaults.example_score, 0.75);
+    assert_eq!(defaults.rows_for_summary, 1);
+
+    let build = |args: &AskArgs, settings: &AssistantSettings| {
+        options(args, settings, &models, Vec::new(), "Teams?".into())
+    };
+    let local = build(&args, &settings);
+    assert!(local.summary);
+    assert!(!local.policy_scoped_global && local.grant.is_none());
+    args.review_policy = Some("main".into());
+    let restricted = build(&args, &settings);
+    assert!(!restricted.summary);
+    assert_eq!(restricted.complexity_threshold, local.complexity_threshold);
+    assert_eq!(restricted.example_score, local.example_score);
+    assert_eq!(restricted.rows_for_summary, 1);
+    settings.send = Send::Rows;
+    assert!(build(&args, &settings).summary);
+}
+
 fn evidence_settings() -> sparkles::evidence::Settings {
     use sparkles::evidence::{ClaimKind, ConflictMode, MatchingPolicy, Policy, Settings};
     Settings {

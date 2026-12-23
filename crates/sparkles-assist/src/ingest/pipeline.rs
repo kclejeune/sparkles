@@ -505,6 +505,15 @@ pub struct Limits {
     pub auto_confidence: f64,
 }
 
+impl Limits {
+    fn from_settings(ingest: &crate::mcp::memory::ingest::IngestSettings) -> Self {
+        Self {
+            confirm_tokens: ingest.confirm_tokens.unwrap_or(DEFAULT_CONFIRM_TOKENS),
+            auto_confidence: ingest.auto_confidence.unwrap_or(DEFAULT_AUTO_CONFIDENCE),
+        }
+    }
+}
+
 fn run_inner(r: &mut Run, req: &Request) -> Result<Value, Failed> {
     if req.mode == Mode::Claims {
         return match &req.source {
@@ -599,10 +608,7 @@ fn run_inner(r: &mut Run, req: &Request) -> Result<Value, Failed> {
     let iri = req.iri.as_ref().or(locator.as_ref());
     let profile = req.profile.clone().unwrap_or_else(|| "default".into());
     let ingest = crate::mcp::memory::ingest::ingest_settings(st, &ds);
-    let limits = Limits {
-        confirm_tokens: ingest.confirm_tokens.unwrap_or(DEFAULT_CONFIRM_TOKENS),
-        auto_confidence: ingest.auto_confidence.unwrap_or(DEFAULT_AUTO_CONFIDENCE),
-    };
+    let limits = Limits::from_settings(&ingest);
     // 2. the estimate, before anything is written
     let chunks = crate::mcp::memory::ingest::chunk_bounds(&converted.text, false);
     let vocab = if extract {
@@ -982,10 +988,7 @@ fn run_existing(r: &mut Run, req: &Request, source: &str) -> Result<Value, Faile
     }
     let profile = req.profile.clone().unwrap_or_else(|| "default".into());
     let ingest = crate::mcp::memory::ingest::ingest_settings(st, &ds);
-    let limits = Limits {
-        confirm_tokens: ingest.confirm_tokens.unwrap_or(DEFAULT_CONFIRM_TOKENS),
-        auto_confidence: ingest.auto_confidence.unwrap_or(DEFAULT_AUTO_CONFIDENCE),
-    };
+    let limits = Limits::from_settings(&ingest);
     let vocab = super::extract::Vocabulary::read(r, &profile)?;
     confirm_estimate(
         r,

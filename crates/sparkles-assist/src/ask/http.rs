@@ -280,13 +280,14 @@ async fn ask_route(
         .or_else(|| crate::http::branches::current().filter(|b| b != sparkles::branch::MAIN));
     let cfg = crate::mcp::rest::config(&st, crate::mcp::rest::Mode::Read);
     let max_rows = b.max_rows.unwrap_or(1000).clamp(1, cfg.max_rows.max(1));
+    // A request for a summary cannot override the dataset's row permission.
+    // Only HTTP enables policy-scoped global routing.
     let rows_allowed = settings.send >= Send::Rows;
     let id = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
     let thread = b.thread.clone().unwrap_or_else(|| id.clone());
     let about = b.about.clone();
     let cancel = Arc::new(AtomicBool::new(false));
-    let routing = settings.routing.clone().unwrap_or_default();
-    let model_routing = models.config.routing.clone().unwrap_or_default();
+    let defaults = super::ask_defaults(&settings, models.config.routing.as_ref());
     let repairs = settings.repairs.or(asked);
     let mut o = AskOptions {
         about_iri,
@@ -310,7 +311,7 @@ async fn ask_route(
         run: b.run.unwrap_or(true),
         summary: rows_allowed && b.summary.unwrap_or(true),
         max_rows,
-        rows_for_summary: settings.rows_for_summary(),
+        rows_for_summary: defaults.rows_for_summary,
         deadline: Duration::from_secs_f64(
             settings
                 .deadline_secs
@@ -320,14 +321,8 @@ async fn ask_route(
             .budget
             .per_request
             .unwrap_or(assistant::DEFAULT_TOKENS_PER_REQUEST),
-        complexity_threshold: routing
-            .complexity_threshold
-            .or(model_routing.complexity_threshold)
-            .unwrap_or(super::DEFAULT_COMPLEXITY_THRESHOLD),
-        example_score: routing
-            .example_score
-            .or(model_routing.example_score)
-            .unwrap_or(super::DEFAULT_EXAMPLE_SCORE),
+        complexity_threshold: defaults.complexity_threshold,
+        example_score: defaults.example_score,
         at: b.at,
         branch,
         reasoning,
@@ -336,7 +331,8 @@ async fn ask_route(
         full_results: true,
         cancel: Some(cancel.clone()),
         pairs: Vec::new(),
-        // read on the request's task: the pipeline runs on a blocking thread
+        // Capture the task-local grant here. The blocking worker would
+        // silently read None and lose the request's memory limit.
         grant: crate::server_memory::current_grant(),
         mode: b.mode,
         policy_scoped_global: true,
