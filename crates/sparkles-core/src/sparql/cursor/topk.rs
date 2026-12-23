@@ -131,6 +131,7 @@ impl HeapRows<u32> for Offer<'_> {
 }
 
 pub(super) struct TopK {
+    pub(super) group_depth: Option<usize>,
     keys: Vec<(Expr, bool)>,
     heap: Option<Heap<u32>>,
     slots: Slots,
@@ -149,6 +150,7 @@ impl TopK {
             unreachable!("a top-k node")
         };
         Ok(Self {
+            group_depth: None,
             heap: Some(Heap::new(*k, keys.iter().map(|(_, asc)| *asc).collect())),
             keys: keys.clone(),
             slots: Slots {
@@ -241,6 +243,32 @@ impl TopK {
         let slots = &mut self.slots;
         let mut out = Buffer::new(ctx, &slots.vars, entries.len())?;
         slots.rows.scatter_into(&entries, &mut out.table);
+        if let Some(depth) = self.group_depth {
+            let mut op = child;
+            for _ in 0..depth {
+                op = &mut op.children[0];
+            }
+            let super::State::Group(group) = &mut op.state else {
+                unreachable!("admitted grouping")
+            };
+            for (row, entry) in entries.iter().enumerate() {
+                for (i, &(col, agg)) in group.unfinished.iter().enumerate() {
+                    // Finish once, then copy the value to aliases.
+                    out.table.cols[col][row] =
+                        match group.unfinished[..i].iter().find(|&&(_, a)| a == agg) {
+                            Some(&(src, _)) => out.table.cols[src][row],
+                            None => group.grouping.finish_kept(ctx, entry.seq as usize, agg)?,
+                        };
+                }
+            }
+            if !ctx.should_redact_plan() {
+                op.info.description.push_str(&format!(
+                    " [SUM and AVG finished for the {} of {} groups the sort kept]",
+                    entries.len(),
+                    op.rows
+                ));
+            }
+        }
         out.reconcile()?;
         drop(entries);
         *slots = Slots {
@@ -585,6 +613,7 @@ fn topk_cursor_admits_recycled_key_slots_after_screening() {
         ctx.enable_cursor_accounting().unwrap();
         let ctx = ctx.into_shared();
         let mut topk = TopK {
+            group_depth: None,
             keys,
             heap: Some(heap),
             slots,

@@ -352,9 +352,15 @@ fn tuple_hash(ids: impl Iterator<Item = Id>) -> u64 {
 pub(crate) struct EqualityIndex {
     /// The build rows by key, of which a probe reads only the rows of its own key.
     by_key: HashIndex,
-    /// The build rows whose value is loose.
-    loose: Vec<u32>,
+    fallback: FallbackRows,
     _charge: Option<RetainedCharge>,
+}
+
+/// Value equality compares loose probes with loose build rows. A
+/// lexical probe outside the admitted domain must see the whole build.
+enum FallbackRows {
+    Loose(Vec<u32>),
+    All(usize),
 }
 
 impl EqualityIndex {
@@ -401,25 +407,75 @@ impl EqualityIndex {
         }
         Ok(Self {
             by_key,
-            loose,
+            fallback: FallbackRows::Loose(loose),
             _charge: charge,
         })
+    }
+
+    fn lexical_key(ctx: &Ctx, value: Id) -> Result<Option<Id>> {
+        use std::hash::Hasher;
+        crate::sparql::exec::with_string_lexical(ctx, value, |lexical| {
+            let mut h = rustc_hash::FxHasher::default();
+            h.write(lexical.as_bytes());
+            Ok(Id::new(crate::id::Tag::Local, h.finish()))
+        })
+    }
+
+    /// Hash only lexical bytes. The parent filter still compares the
+    /// original terms, including every collision. Decline mixed builds.
+    pub(crate) fn lexical(
+        ctx: &Ctx,
+        build: &Table,
+        column: usize,
+        probe: usize,
+    ) -> Result<Option<Self>> {
+        let Some(_scratch) = ctx.try_charge_optional(build.len as u64 * 8) else {
+            return Ok(None);
+        };
+        let mut keys = Vec::with_capacity(build.len);
+        for (i, &v) in build.cols[column].iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            let Some(key) = Self::lexical_key(ctx, v)? else {
+                return Ok(None);
+            };
+            keys.push(key);
+        }
+        Ok(Some(Self {
+            fallback: FallbackRows::All(build.len),
+            by_key: HashIndex::from_bound(ctx, &keys, probe)?,
+            _charge: None,
+        }))
     }
 
     /// The build rows that probe value `value` may equal.
     #[inline]
     fn candidates<'a>(&'a self, ctx: &Ctx, value: Id) -> Result<Candidates<'a>> {
-        Ok(match eq_key(ctx, value)? {
-            EqKey::Unbound => Candidates::Keyed(&[], &[]),
-            EqKey::Key(k) => Candidates::Keyed(self.by_key.keyed(k), &[]),
-            EqKey::Loose => Candidates::Keyed(&[], &self.loose),
+        Ok(match &self.fallback {
+            FallbackRows::All(rows) => match Self::lexical_key(ctx, value)? {
+                Some(k) => Candidates::Keyed(self.by_key.keyed(k), &[]),
+                None => Candidates::All(*rows),
+            },
+            FallbackRows::Loose(rows) => match eq_key(ctx, value)? {
+                EqKey::Unbound => Candidates::Keyed(&[], &[]),
+                EqKey::Key(k) => Candidates::Keyed(self.by_key.keyed(k), &[]),
+                EqKey::Loose => Candidates::Keyed(&[], rows),
+            },
         })
+    }
+
+    pub(crate) fn is_lexical(&self) -> bool {
+        matches!(self.fallback, FallbackRows::All(_))
     }
 
     /// The build rows whose value is loose.
     #[cfg(test)]
     pub(crate) fn loose(&self) -> &[u32] {
-        &self.loose
+        match &self.fallback {
+            FallbackRows::Loose(rows) => rows,
+            FallbackRows::All(_) => &[],
+        }
     }
 
     #[cfg(test)]

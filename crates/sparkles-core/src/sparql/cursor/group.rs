@@ -17,13 +17,14 @@
 //! gives it, in the same order. The cost is that the grouping holds the whole of its
 //! largest group, and an ungrouped aggregate holds all of its input, as eager execution
 //! does.
-use super::{Buffer, CursorOptions, Operator, copy_rows, merge};
+use super::{Buffer, CursorOptions, Operator, PendingBuffer, State, copy_rows, merge};
 use crate::error::Result;
 use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::exprcache::Report;
 use crate::sparql::group::{self as grouping, Grouping};
 use crate::sparql::plan::{Agg, Kind, Node};
 use crate::sparql::table::{Table, VarId};
+use crate::sparql::{exec, exprcache};
 use crate::spill::SpillReader;
 use std::sync::Arc;
 
@@ -73,7 +74,10 @@ fn buffer(ctx: &Arc<Ctx>, table: Table) -> Result<Buffer> {
 }
 
 pub(super) struct Group {
-    grouping: Grouping,
+    pub(super) grouping: Grouping,
+    pub(super) unfinished: Vec<(usize, usize)>,
+    pub(super) counted_bind: bool,
+    counts: Option<PendingBuffer>,
     loaded: bool,
     /// The input's variables, which spilled rows keep.
     input: Vec<VarId>,
@@ -91,6 +95,9 @@ impl Group {
         };
         let input = &node.children[0].vars;
         Ok(Self {
+            unfinished: Vec::new(),
+            counted_bind: false,
+            counts: None,
             grouping: Grouping::new(ctx, keys, aggs, input, true, true)?,
             loaded: false,
             input: input.clone(),
@@ -98,6 +105,73 @@ impl Group {
             spilled: 0,
             passes: 0,
         })
+    }
+
+    /// Use the complete table already owned by VALUES. A general child
+    /// would have to be replayed if the optional tally refused its input.
+    fn try_counts(&mut self, ctx: &Arc<Ctx>, child: &mut Operator, vars: &[VarId]) -> Result<()> {
+        let State::Unary(node) = &child.state else {
+            return Ok(());
+        };
+        let Kind::Extend(_, e) = &node.kind else {
+            return Ok(());
+        };
+        let [source] = child.children.as_mut_slice() else {
+            return Ok(());
+        };
+        let t = match &source.state {
+            State::Values { table, at: 0 } => table,
+            State::SharedValues { table, at: 0 } => table.as_ref(),
+            _ => return Ok(()),
+        };
+        let n = t.len;
+        let bytes = (n as u64).saturating_mul(size_of::<exprcache::GroupCount>() as u64);
+        let Some(_groups) = ctx.try_charge_optional(bytes) else {
+            return Ok(());
+        };
+        let Some(groups) = exprcache::grouped_counts(ctx, t, e, &mut Report::default(), |v| {
+            exec::column_rows(ctx, v, e)
+        })?
+        else {
+            return Ok(());
+        };
+        let mut out = Buffer::new(ctx, vars, groups.len())?;
+        for (i, g) in groups.into_iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            out.table.cols[0].push(g.key);
+            let count = exec::count_id(ctx, g.rows)?;
+            for col in &mut out.table.cols[1..] {
+                col.push(count);
+            }
+            out.table.len += 1;
+        }
+        let account = |op: &mut Operator| -> Result<()> {
+            if !op.skip_row_accounting {
+                ctx.check_rows(n)?;
+                if !op.uncounted {
+                    ctx.produced(n)?;
+                }
+            }
+            op.rows = n;
+            op.info.actual_rows = n as i64;
+            op.done = true;
+            op.release_finished();
+            Ok(())
+        };
+        account(source)?;
+        account(child)?;
+        if !ctx.should_redact_plan() {
+            child
+                .info
+                .description
+                .push_str(" [groups counted once per distinct BIND input]");
+        }
+        let mut pending = PendingBuffer::default();
+        pending.set(out);
+        self.counts = Some(pending);
+        Ok(())
     }
 
     fn load(
@@ -159,6 +233,12 @@ impl Group {
         vars: &[VarId],
         cap: usize,
     ) -> Result<Option<Buffer>> {
+        if std::mem::take(&mut self.counted_bind) {
+            self.try_counts(ctx, child, vars)?;
+        }
+        if let Some(counts) = &mut self.counts {
+            return counts.take_batch(ctx, cap);
+        }
         loop {
             if !self.loaded {
                 self.load(ctx, child, options)?;
@@ -169,7 +249,7 @@ impl Group {
                 let charge = OwnedCharge::new(ctx, bytes)?;
                 let table = self
                     .grouping
-                    .output(ctx, vars, cap)?
+                    .output_except(ctx, vars, cap, &mut exec::DirectScratch, &self.unfinished)?
                     .expect("nonempty pass");
                 self.spilled = self.grouping.spilled;
                 self.passes = self.grouping.passes;

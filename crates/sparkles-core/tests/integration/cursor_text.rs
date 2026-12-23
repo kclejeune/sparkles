@@ -558,3 +558,38 @@ fn bounded_ranks_resume_across_updates_and_rollback_and_check_the_cap() {
     assert_eq!(got, eager(&snap, dedup, &opts()).unwrap());
     assert_eq!(got.len(), 40);
 }
+
+#[test]
+fn complete_subject_set_preserves_scores_duplicates_and_unbound_rows() {
+    let s = store(100, TextConfig::default());
+    let snap = s.snapshot();
+    let control = QueryOptions {
+        optimizations: Some(sparkles_core::sparql::Optimizations {
+            text_subject_pushdown: false,
+            ..Default::default()
+        }),
+        ..opts()
+    };
+    for (values, args, expected) in [
+        ("ex:s3 ex:s3 ex:s12", "rdfs:label \"fox\"", true),
+        ("ex:s3 UNDEF ex:s12", "rdfs:label \"fox\"", false),
+        ("ex:s3 ex:s12", "rdfs:label \"fox\" 4", false),
+    ] {
+        let q = format!(
+            "SELECT ?s ?sc WHERE {{ VALUES ?s {{ {values} }} (?s ?sc) text:query ({args}) }} ORDER BY ?s ?sc"
+        );
+        let want = eager(&snap, &q, &control).unwrap();
+        for (o, pushed) in [(&control, false), (&opts(), expected)] {
+            let (got, _, plan) = streamed(&snap, &q, o, &strict(1)).unwrap();
+            assert_eq!(got, want);
+            let text = find(&plan, "TextSearch").unwrap();
+            assert_eq!(
+                text.operator
+                    .description
+                    .contains("searched the 2 subjects"),
+                pushed,
+                "{plan:?}"
+            );
+        }
+    }
+}

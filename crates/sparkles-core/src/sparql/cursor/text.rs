@@ -25,6 +25,8 @@ pub(super) struct Text {
     node: Node,
     opened: bool,
     #[cfg(feature = "text")]
+    subjects: Option<(Vec<crate::id::Id>, crate::sparql::ctx::OwnedCharge)>,
+    #[cfg(feature = "text")]
     reader: Option<(crate::text::Reader, crate::sparql::ctx::OwnedCharge)>,
 }
 
@@ -33,6 +35,8 @@ impl Text {
         Self {
             node,
             opened: false,
+            #[cfg(feature = "text")]
+            subjects: None,
             #[cfg(feature = "text")]
             reader: None,
         }
@@ -44,6 +48,7 @@ impl Text {
         #[cfg(feature = "text")]
         {
             self.reader = None;
+            self.subjects = None;
         }
     }
 
@@ -59,6 +64,41 @@ impl Text {
         }
     }
 
+    /// Only a complete input can restrict the global search. In particular
+    /// a page of the probe side would change which hits later pages see.
+    #[cfg(feature = "text")]
+    pub(super) fn restrict(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        input: &crate::sparql::table::Table,
+    ) -> Result<Option<usize>> {
+        use crate::sparql::ctx::OwnedCharge;
+        use crate::sparql::exec::{TEXT_PUSHDOWN_SUBJECTS, distinct_bound};
+        let Kind::TextSearch(spec) = &self.node.kind else {
+            return Ok(None);
+        };
+        if self.opened || input.is_empty() || !ctx.opt.text_subject_pushdown {
+            return Ok(None);
+        }
+        let Some(col) = spec.subjects_pushable().and_then(|v| input.col_of(v)) else {
+            return Ok(None);
+        };
+        // Cover the set, including rehash overlap, and the ordered ID vector.
+        let cap = input.len.min(TEXT_PUSHDOWN_SUBJECTS + 1) as u64;
+        let Some(mut charge) = OwnedCharge::try_new_optional(ctx, cap * 64 + 256) else {
+            return Ok(None);
+        };
+        let Some(ids) =
+            distinct_bound(ctx, input, col, &mut (0..input.len), TEXT_PUSHDOWN_SUBJECTS)?
+        else {
+            return Ok(None);
+        };
+        let count = ids.len();
+        charge.resize(ids.capacity() as u64 * 8)?;
+        self.subjects = Some((ids, charge));
+        Ok(Some(count))
+    }
+
     /// The next batch of at most `cap` rows, or `None` once the hits have ended.
     #[cfg(feature = "text")]
     pub(super) fn next(&mut self, ctx: &Arc<Ctx>, cap: usize) -> Result<Option<Buffer>> {
@@ -69,8 +109,18 @@ impl Text {
         if !self.opened {
             self.opened = true;
             let mut charge = OwnedCharge::new(ctx, 0)?;
-            let reader =
-                crate::text::Reader::open(ctx, spec, &self.node.vars, &mut |b| charge.resize(b))?;
+            let reader = if let Some((subjects, _held)) = self.subjects.take() {
+                crate::text::Reader::open_in(
+                    ctx,
+                    spec,
+                    &self.node.vars,
+                    Some(&subjects),
+                    false,
+                    &mut |b| charge.resize(b),
+                )?
+            } else {
+                crate::text::Reader::open(ctx, spec, &self.node.vars, &mut |b| charge.resize(b))?
+            };
             self.reader = reader.map(|r| (r, charge));
         }
         let Some((reader, _)) = &mut self.reader else {

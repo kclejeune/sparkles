@@ -10712,3 +10712,170 @@ fn paid_whole_morsels_preserve_work_warnings_and_grants() {
         }
     }
 }
+
+/// Compare a strict, one-row cursor to the control and check the runtime
+/// proof. An equivalent answer from the ordinary path cannot satisfy it.
+fn demand_note(s: &Store, q: &str, opts: &QueryOptions, want: &Rows, note: &str, used: bool) {
+    fn has(p: &sparkles_core::sparql::CursorPlan, note: &str) -> bool {
+        p.operator.description.contains(note) || p.children.iter().any(|child| has(child, note))
+    }
+    let mut cur = select_cursor(s.snapshot(), q, opts, &options(1)).unwrap();
+    let mut got = Vec::new();
+    while let Some(batch) = cur.next_batch().unwrap() {
+        assert_eq!(batch.len(), 1);
+        got.push(batch.row(0).unwrap().values().to_vec());
+    }
+    assert_eq!(&got, want);
+    assert_eq!(cur.status(), CursorStatus::Complete);
+    assert!(!cur.plan().has_materialization());
+    assert_eq!(has(cur.plan(), note), used, "{:?}", cur.plan());
+}
+
+#[test]
+fn counted_bind_merges_results_and_keeps_first_occurrence() {
+    let s = store(0);
+    let values = "-3 2 -2 3 UNDEF \"invalid\" ".repeat(200);
+    for distinct in ["", "DISTINCT "] {
+        let q = format!(
+            "SELECT ?k (COUNT({distinct}*) AS ?n) WHERE {{ VALUES ?x {{ {values} }} BIND(ABS(?x) AS ?k) }} GROUP BY ?k ORDER BY ?k"
+        );
+        let mut opts = QueryOptions {
+            optimizations: Some(sparkles_core::sparql::Optimizations {
+                expr_cache: false,
+                ..Default::default()
+            }),
+            no_cache: true,
+            ..Default::default()
+        };
+        let want = eager(s.snapshot(), &q, &opts).1;
+        assert_eq!(want.len(), 3);
+        let note = "groups counted once per distinct BIND input";
+        demand_note(&s, &q, &opts, &want, note, false);
+        opts.optimizations = None;
+        demand_note(&s, &q, &opts, &want, note, distinct.is_empty());
+    }
+}
+
+#[test]
+fn deferred_group_finishes_kept_aliases_across_ties_and_offset() {
+    let s = store(200);
+    for (order, used) in [("DESC(?n) ?s", true), ("?avg ?sum ?s", false)] {
+        let q = format!(
+            "SELECT ?s (AVG(?x) AS ?avg) (SUM(?x) AS ?sum) (COUNT(*) AS ?n) WHERE {{ ?s <urn:p> ?x }} GROUP BY ?s ORDER BY {order} LIMIT 3 OFFSET 2"
+        );
+        let opts = QueryOptions {
+            optimizations: Some(sparkles_core::sparql::Optimizations {
+                topk_heap: false,
+                ..Default::default()
+            }),
+            no_cache: true,
+            ..Default::default()
+        };
+        let want = eager(s.snapshot(), &q, &opts).1;
+        let note = "groups the sort kept";
+        demand_note(&s, &q, &opts, &want, note, false);
+        demand_note(&s, &q, &QueryOptions::default(), &want, note, used);
+    }
+}
+
+#[test]
+fn sorted_union_merges_only_under_order_free_demand() {
+    let s = store(40);
+    let opts = QueryOptions {
+        optimizations: Some(sparkles_core::sparql::Optimizations {
+            sorted_union_distinct: false,
+            ..Default::default()
+        }),
+        no_cache: true,
+        ..Default::default()
+    };
+    for (query, used) in [
+        (
+            "SELECT (COUNT(*) AS ?n) WHERE { SELECT DISTINCT ?s WHERE { { ?s <urn:p> ?x } UNION { ?s <urn:p> ?y } } }",
+            true,
+        ),
+        (
+            "SELECT DISTINCT ?s WHERE { { ?s <urn:p> ?x } UNION { ?s <urn:p> ?y } } LIMIT 2",
+            false,
+        ),
+    ] {
+        let want = eager(s.snapshot(), query, &opts).1;
+        let note = "merged sorted UNION branches";
+        demand_note(&s, query, &opts, &want, note, false);
+        demand_note(&s, query, &QueryOptions::default(), &want, note, used);
+    }
+}
+
+#[test]
+fn lexical_cross_resumes_without_caching_filtered_pairs_as_a_product() {
+    let s = store(0);
+    let data = (0..30)
+        .map(|i| {
+            format!(
+                "<urn:s{i}> <urn:l> \"{}\" ; <urn:r> \"{}\" .\n",
+                i / 2,
+                i / 2
+            )
+        })
+        .collect::<String>();
+    s.load(&[Source::from_bytes(
+        data.into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    let mut opts = QueryOptions {
+        optimizations: Some(sparkles_core::sparql::Optimizations {
+            keyed_join: false,
+            ..Default::default()
+        }),
+        no_cache: true,
+        ..Default::default()
+    };
+    let q = "SELECT ?s ?t WHERE { ?s <urn:l> ?a . ?t <urn:r> ?b FILTER (?a = ?b) } ORDER BY ?s ?t";
+    let want = eager(s.snapshot(), q, &opts).1;
+    assert_eq!(want.len(), 60);
+    demand_note(&s, q, &opts, &want, "lexical candidates", false);
+    opts.max_rows = Some(100);
+    demand_note(&s, q, &opts, &want, "lexical candidates", true);
+    let product = "SELECT * WHERE { ?s <urn:l> ?a . ?t <urn:r> ?b }";
+    let mut cur = select_cursor(s.snapshot(), product, &opts, &options(7)).unwrap();
+    while let Ok(Some(_)) = cur.next_batch() {}
+    assert_ne!(cur.status(), CursorStatus::Complete);
+}
+
+#[test]
+fn reach_counts_prove_one_bound_endpoint_and_respect_row_headroom() {
+    let s = store(0);
+    let data = "<urn:a> <urn:p> <urn:b> ; <urn:q> <urn:b> . <urn:b> <urn:p> <urn:a> .";
+    s.load(&[Source::from_bytes(
+        data.as_bytes().to_vec(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    for path in [
+        "<urn:a> (<urn:p>|<urn:q>)+ ?x",
+        "?x (<urn:p>|<urn:q>)* <urn:a>",
+    ] {
+        for count in ["?x", "DISTINCT ?x", "*"] {
+            let q = format!("SELECT (COUNT({count}) AS ?n) {{ {path} }}");
+            let opts = QueryOptions::default();
+            let want = eager(s.snapshot(), &q, &opts).1;
+            assert_eq!(want[0][0], Some(oxrdf::Literal::from(2_i64).into()));
+            let note = "reached nodes counted";
+            demand_note(&s, &q, &opts, &want, note, true);
+            demand_note(
+                &s,
+                &q,
+                &QueryOptions {
+                    max_rows: Some(2),
+                    ..opts
+                },
+                &want,
+                note,
+                false,
+            );
+        }
+    }
+}

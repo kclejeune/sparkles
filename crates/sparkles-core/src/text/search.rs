@@ -996,7 +996,7 @@ impl Reader {
         Self::open_in(ctx, spec, vars, None, false, charge)
     }
 
-    fn open_in(
+    pub(crate) fn open_in(
         ctx: &Ctx,
         spec: &TextSpec,
         vars: &[VarId],

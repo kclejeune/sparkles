@@ -928,6 +928,20 @@ impl Grouping {
         cap: usize,
         scratch: &mut dyn ScratchAdmit,
     ) -> Result<Option<Table>> {
+        self.output_except(ctx, vars, cap, scratch, &[])
+    }
+
+    /// In a single in-memory pass the slot of an output row is its input
+    /// ordinal to top-k. Only that consumer may request unfinished columns.
+    pub(crate) fn output_except(
+        &mut self,
+        ctx: &Ctx,
+        vars: &[VarId],
+        cap: usize,
+        scratch: &mut dyn ScratchAdmit,
+        unfinished: &[(usize, usize)],
+    ) -> Result<Option<Table>> {
+        debug_assert!(unfinished.is_empty() || self.query.is_none());
         // Release speculative group-growth headroom before finalizing results,
         // reading deferred spill frames, or interning output terms.
         self.memory.trim()?;
@@ -970,6 +984,10 @@ impl Grouping {
         } else {
             for (a, acc) in self.accs.iter_mut().enumerate() {
                 ctx.check()?;
+                if unfinished.iter().any(|&(_, agg)| agg == a) {
+                    out.cols[nk + a].resize(n, Id::UNDEF);
+                    continue;
+                }
                 for (i, g) in (self.at..self.at + n).enumerate() {
                     if i.is_multiple_of(1024) {
                         ctx.check()?;
@@ -995,6 +1013,21 @@ impl Grouping {
         out.len = n;
         self.at += n;
         Ok(Some(out))
+    }
+
+    /// Finish one retained SUM or AVG. The input ordinal names a slot
+    /// even for ties and screened rows, since the heap counts both.
+    pub(crate) fn finish_kept(&mut self, ctx: &Ctx, slot: usize, agg: usize) -> Result<Id> {
+        ctx.check()?;
+        debug_assert!(self.query.is_none() && slot < self.groups);
+        let acc = &mut self.accs[agg];
+        let release = acc.finish_release(slot);
+        let id = acc.finish_with(ctx, slot, &mut crate::sparql::exec::DirectScratch)?;
+        if release != 0 {
+            self.memory.bytes = self.memory.bytes.saturating_sub(release);
+            self.memory.trim()?;
+        }
+        Ok(id)
     }
 
     /// Free the output pass and start the next one over the rows it passed on, which

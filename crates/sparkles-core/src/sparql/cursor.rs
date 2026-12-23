@@ -2044,7 +2044,18 @@ fn from_prepared(
                 (root, plan, None, Some(charge))
             }
             lookup => {
-                let root = Operator::build_for(&ctx, prepared.node, cursor.fallback, false)?;
+                let root = Operator::build_for_internal(
+                    &ctx,
+                    prepared.node,
+                    cursor.fallback,
+                    false,
+                    true,
+                    if kind == QueryKind::Select {
+                        PullDemand::Select
+                    } else {
+                        PullDemand::Prefix
+                    },
+                )?;
                 let mut plan = root.describe_with_graph_branches(&ctx)?;
                 let fill = match lookup {
                     cached::Lookup::Fill(fill) => {
@@ -3306,6 +3317,7 @@ fn pull_planned<'ctx>(
         FallbackPolicy::AllowMaterialization,
         true,
         planned,
+        PullDemand::Prefix,
     )?;
     let ran = collect::drain(&shared, &node.vars, want, |remaining| {
         root.next(&shared, &options, remaining)
@@ -3725,6 +3737,7 @@ enum State {
         offset: usize,
         remaining: Option<usize>,
     },
+    SortedUnion(Box<distinct::SortedUnion>),
     Union {
         at: usize,
     },
@@ -4349,6 +4362,15 @@ fn native_merge_key(ctx: &Ctx, node: &Node) -> Option<VarId> {
     })
 }
 
+/// A root SELECT can still stop after any batch. Interleaving UNION
+/// branches requires a stronger proof from an order-free group above.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PullDemand {
+    Prefix,
+    Select,
+    UnorderedGroup,
+}
+
 impl Operator {
     fn build(ctx: &Arc<Ctx>, node: Node, fallback: FallbackPolicy) -> Result<Self> {
         Self::build_for(ctx, node, fallback, true)
@@ -4364,7 +4386,7 @@ impl Operator {
         fallback: FallbackPolicy,
         needed: bool,
     ) -> Result<Self> {
-        Self::build_for_internal(ctx, node, fallback, needed, true)
+        Self::build_for_internal(ctx, node, fallback, needed, true, PullDemand::Prefix)
     }
 
     fn build_for_internal(
@@ -4373,6 +4395,7 @@ impl Operator {
         fallback: FallbackPolicy,
         needed: bool,
         check_exists: bool,
+        demand: PullDemand,
     ) -> Result<Self> {
         debug_assert!(check_exists || fallback == FallbackPolicy::AllowMaterialization);
         ctx.check()?;
@@ -4380,8 +4403,14 @@ impl Operator {
             && let [branch] = plans.inputs.as_slice()
         {
             let charge = reserve_graph_branch_copy(ctx, branch, size_of::<SingletonGraph>())?;
-            let mut operator =
-                Self::build_for_internal(ctx, branch.clone(), fallback, needed, check_exists)?;
+            let mut operator = Self::build_for_internal(
+                ctx,
+                branch.clone(),
+                fallback,
+                needed,
+                check_exists,
+                demand,
+            )?;
             let inner = operator.singleton_graph.take();
             operator.singleton_graph = Some(Box::new(SingletonGraph {
                 _inner: inner,
@@ -4502,6 +4531,16 @@ impl Operator {
             Operator::build(ctx, node.children[0].clone(), fallback)?;
         }
         let mut info = exec::describe_node(ctx, &node);
+        // The original description retains the user's COUNT expression.
+        // Only a one-graph, set-valued reach can replace it by COUNT(*).
+        // A denied direct count still counts the ordinary walk's rows.
+        if incremental_group
+            && exec::reach_shape(&node).is_some()
+            && let Kind::Group { aggs, .. } = &mut node.kind
+        {
+            aggs[0].1.expr = None;
+            aggs[0].1.distinct = false;
+        }
         if let Some(op) = count_join_op
             && matches!(node.kind, Kind::Group { .. })
         {
@@ -4517,8 +4556,29 @@ impl Operator {
         }
         info.actual_rows = 0;
         let vars = node.vars.clone();
-        // BIND's optional domain hint needs the intact input plan, not the
-        // empty shape shells left after child operator construction.
+        // ASK, EXISTS and sliced inputs account for every candidate they
+        // pull up to a possible first answer, including rejected pairs.
+        let lexical = if demand == PullDemand::Select
+            && let Some(keys) = exec::string_cross_hint(&node)
+        {
+            let cross = &node.children[0];
+            let product = cross.children[0].est * cross.children[1].est;
+            let bound = ctx
+                .max_rows
+                .min(ctx.rows_within_budget(cross.vars.len() + 1));
+            (product > bound as f64
+                && exec::plain_cross_input(ctx, &cross.children[0])?
+                && exec::plain_cross_input(ctx, &cross.children[1])?)
+            .then_some(keys)
+        } else {
+            None
+        };
+        let counted_bind = incremental_group
+            && ctx.spill.is_none()
+            && !ctx.calls_extensions
+            && exec::counted_bind(ctx, &node).is_some_and(|(_, _, e)| !e.charges_geometry());
+        let deferred = exec::cursor_deferred(ctx, &node);
+        // Compute hints before replacing child plans by shape shells.
         let bind_reuse_admission = match &node.kind {
             Kind::Extend(_, expr) => bind::Reuse::prepare(ctx, expr, node.children.first()),
             _ => None,
@@ -4580,6 +4640,15 @@ impl Operator {
                 Kind::Group { aggs, .. } => aggs.iter().all(|(_, agg)| group::order_free(ctx, agg)),
                 _ => false,
             };
+        let child_demand = match node.kind {
+            Kind::Slice { .. } => PullDemand::Prefix,
+            Kind::Group { .. } if order_free_group && !ctx.calls_extensions => {
+                PullDemand::UnorderedGroup
+            }
+            Kind::Project(_) => demand,
+            _ if demand == PullDemand::UnorderedGroup => PullDemand::Prefix,
+            _ => demand,
+        };
         let needs: Vec<bool> = (0..node.children.len())
             .map(|i| match node.kind {
                 Kind::Slice { offset, limit, .. } if offset > 0 || limit.is_some() => true,
@@ -4635,8 +4704,15 @@ impl Operator {
                         child.est,
                         child.cost,
                     );
-                    Self::build_for_internal(ctx, child, fallback, needed, check_exists)
-                        .map(|op| (shell, op))
+                    Self::build_for_internal(
+                        ctx,
+                        child,
+                        fallback,
+                        needed,
+                        check_exists,
+                        child_demand,
+                    )
+                    .map(|op| (shell, op))
                 })
                 .collect::<Result<Vec<_>>>()?;
             // Join operators read their children's shape from the node. Leave each
@@ -4664,6 +4740,21 @@ impl Operator {
         // A grouping over key runs needs its input ordered on the keys. When the input
         // does not keep that order, a stable sort on the keys, which may spill, gives it.
         let mut children = children;
+        if let Some(keys) = lexical
+            && let State::Binary(binary) = &mut children[0].state
+        {
+            binary.hint_lexical(keys);
+        }
+        if demand == PullDemand::UnorderedGroup
+            && !needed
+            && ctx.opt.sorted_union_distinct
+            && !numbered_distinct
+            && matches!(node.kind, Kind::Distinct)
+            && distinct::sorted_union(ctx, &mut children[0], &vars)
+            && !ctx.should_redact_plan()
+        {
+            info.description.push_str(" [merged sorted UNION branches]");
+        }
         if run_group {
             let keys = group::sort_keys(&node, &node.children[0].vars);
             if !group::grouped_by(&children[0].order, &keys) {
@@ -4938,6 +5029,8 @@ impl Operator {
         } else if let Some(ripple) = ripple {
             State::Ripple(Box::new(ripple))
         } else if let Some(group) = group {
+            let mut group = group;
+            group.counted_bind = counted_bind;
             State::Group(Box::new(group))
         } else if run_group {
             State::RunGroup(Box::new(group::RunGroup::new(&node, &children[0].vars)))
@@ -4967,7 +5060,21 @@ impl Operator {
         } else if index_topk {
             State::IndexTopK(Box::new(topk::IndexTopK::new(node, fallback)))
         } else if heap {
-            State::TopK(Box::new(topk::TopK::new(ctx, &node, &children[0].vars)?))
+            let mut top = topk::TopK::new(ctx, &node, &children[0].vars)?;
+            if let Some((depth, columns)) = deferred {
+                let mut op = &mut children[0];
+                for _ in 0..depth {
+                    if !matches!(op.state, State::Unary(_)) {
+                        break;
+                    }
+                    op = &mut op.children[0];
+                }
+                if let State::Group(group) = &mut op.state {
+                    group.unfinished = columns;
+                    top.group_depth = Some(depth);
+                }
+            }
+            State::TopK(Box::new(top))
         } else if expanding {
             State::Expand(Box::new(expand::Expand::new(node)))
         } else if whole_input {
@@ -5420,15 +5527,21 @@ impl Operator {
             counters.insert("existsProbed".into(), probed.into());
             counters.insert("existsPerRow".into(), per_row.into());
         }
-        // An expanding, whole-input, reifier-scan, or fallback-switching kernel notes its runs in its description.
-        if matches!(
+        // Append-only run notes need just a length check. The kernels
+        // below may also replace a description with one of the same size.
+        let appended = matches!(
             self.state,
-            State::Expand(_)
-                | State::Whole(_)
-                | State::VectorOrder(_)
-                | State::IndexTopK(_)
-                | State::ReifierScan { .. }
-        ) && plan.operator.description != self.info.description
+            State::Text(_) | State::Binary(_) | State::Walk(_) | State::Group(_) | State::Unary(_)
+        ) && plan.operator.description.len() != self.info.description.len();
+        if appended
+            || matches!(
+                self.state,
+                State::Expand(_)
+                    | State::Whole(_)
+                    | State::VectorOrder(_)
+                    | State::IndexTopK(_)
+                    | State::ReifierScan { .. }
+            ) && plan.operator.description != self.info.description
         {
             plan.operator.description.clone_from(&self.info.description);
         }
@@ -5541,6 +5654,11 @@ impl Operator {
                 let Some(count) = walk.count_input(ctx)? else {
                     return Ok(None);
                 };
+                if !ctx.should_redact_plan() {
+                    self.info
+                        .description
+                        .push_str(" [reached nodes counted as the walk found them]");
+                }
                 count
             }
             State::Merge(merge) if merge.supports_count() => {
@@ -5867,6 +5985,17 @@ impl Operator {
                 }
                 State::Binary(binary) => {
                     let batch = binary.next(ctx, &mut self.children, options, &self.vars, cap)?;
+                    if self.rows == 0
+                        && binary
+                            .equality_index
+                            .as_ref()
+                            .is_some_and(|index| index.is_lexical())
+                        && !ctx.should_redact_plan()
+                    {
+                        self.info
+                            .description
+                            .push_str(" [lexical candidates with residual filter]");
+                    }
                     if let Some(spill) = &binary.spill {
                         let mut counters = self.info.counters.take().unwrap_or_default();
                         let stats = &spill.stats;
@@ -6436,6 +6565,9 @@ impl Operator {
                         self.children[0].release_finished();
                     }
                     Some(b)
+                }
+                State::SortedUnion(merge) => {
+                    merge.next(ctx, &mut self.children, options, &self.vars, cap)?
                 }
                 State::Union { at } => {
                     if *at == self.children.len() {
@@ -9878,6 +10010,7 @@ mod retained_variable_tests {
             FallbackPolicy::AllowMaterialization,
             true,
             false,
+            PullDemand::Prefix,
         )
         .unwrap();
 

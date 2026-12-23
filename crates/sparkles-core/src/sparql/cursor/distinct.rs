@@ -648,6 +648,115 @@ impl Distinct {
     }
 }
 
+/// Only an order-insensitive consumer may interleave the branches. Check
+/// actual operator order before opening any head. Missing columns are
+/// constant UNDEF and therefore impose no order requirement.
+pub(super) fn sorted_union(ctx: &Arc<Ctx>, input: &mut super::Operator, vars: &[VarId]) -> bool {
+    use super::State;
+    use crate::sparql::plan::Kind;
+    let union = if matches!(&input.state, State::Unary(n) if matches!(n.kind, Kind::Project(_))) {
+        &mut input.children[0]
+    } else {
+        &mut *input
+    };
+    let n = union.children.len();
+    if !matches!(union.state, State::Union { at: 0 })
+        || !(2..=16).contains(&n)
+        || vars.is_empty()
+        || !vars.iter().all(|v| union.vars.contains(v))
+    {
+        return false;
+    }
+    for branch in &union.children {
+        let plain = match &branch.state {
+            State::Scan(scan) => scan.filter.is_empty(),
+            State::Empty | State::Values { .. } | State::SharedValues { .. } => true,
+            _ => false,
+        };
+        if !plain || !crate::sparql::distinct::ordered_projection(&branch.vars, &branch.order, vars)
+        {
+            return false;
+        }
+    }
+    let Some(held) = crate::sparql::ctx::OwnedCharge::try_new_optional(
+        ctx,
+        (n * size_of::<Option<(Buffer, usize)>>() + vars.len() * size_of::<usize>() + 128) as u64,
+    ) else {
+        return false;
+    };
+    union.state = State::SortedUnion(Box::new(SortedUnion {
+        heads: (0..n).map(|_| None).collect(),
+        keys: vars
+            .iter()
+            .map(|v| union.vars.iter().position(|x| x == v).unwrap())
+            .collect(),
+        _held: held,
+    }));
+    union.order = vars.to_vec();
+    input.order = vars.to_vec();
+    true
+}
+
+/// Retain one bounded head per branch. The existing adjacent DISTINCT
+/// removes duplicates across branches and across output batches.
+pub(super) struct SortedUnion {
+    heads: Vec<Option<(Buffer, usize)>>,
+    keys: Vec<usize>,
+    _held: crate::sparql::ctx::OwnedCharge,
+}
+
+impl SortedUnion {
+    pub(super) fn next(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        children: &mut [super::Operator],
+        options: &super::CursorOptions,
+        vars: &[VarId],
+        cap: usize,
+    ) -> Result<Option<Buffer>> {
+        let mut out = Buffer::new(ctx, vars, cap)?;
+        while out.table.len < cap {
+            if out.table.len.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            for (child, head) in children.iter_mut().zip(&mut self.heads) {
+                if head.is_none()
+                    && !child.done
+                    && let Some(mut b) = child.next(ctx, options, cap.min(64))?
+                {
+                    b.project(vars)?;
+                    *head = Some((b, 0));
+                }
+            }
+            let Some((i, _)) = self
+                .heads
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| h.as_ref().map(|x| (i, x)))
+                .min_by(|(_, (a, x)), (_, (b, y))| {
+                    self.keys
+                        .iter()
+                        .map(|&k| a.table.cols[k][*x].cmp(&b.table.cols[k][*y]))
+                        .find(|o| o.is_ne())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            else {
+                break;
+            };
+            let (batch, at) = self.heads[i].as_mut().unwrap();
+            for (dest, src) in out.table.cols.iter_mut().zip(&batch.table.cols) {
+                dest.push(src[*at]);
+            }
+            out.table.len += 1;
+            *at += 1;
+            if *at == batch.table.len {
+                self.heads[i] = None;
+            }
+        }
+        Ok((out.table.len != 0).then_some(out))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

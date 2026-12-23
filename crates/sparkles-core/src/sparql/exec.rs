@@ -7022,7 +7022,7 @@ pub(super) fn string_cross_hint(n: &Node) -> Option<(VarId, VarId)> {
 /// Keep the first admission deliberately narrow: no expression-bearing inputs,
 /// OPTIONAL, SERVICE or extension operators. Walk iteratively, and only after an
 /// actually oversized product has made candidate pruning worth considering.
-fn plain_cross_input(ctx: &Ctx, n: &Node) -> Result<bool> {
+pub(super) fn plain_cross_input(ctx: &Ctx, n: &Node) -> Result<bool> {
     let mut todo = vec![n];
     let mut examined = 0usize;
     while let Some(n) = todo.pop() {
@@ -7171,7 +7171,7 @@ fn string_lexical_key(key: &[u8]) -> Option<&str> {
 /// Read a borrowed lexical key with controlled vocabulary scratch and live request
 /// controls. `f` must only inspect the borrowed string without calling `ctx.charge()`.
 /// Unlike `Ctx::value` this does not populate the eager decoded-value cache.
-fn with_string_lexical<T>(
+pub(super) fn with_string_lexical<T>(
     ctx: &Ctx,
     id: Id,
     mut f: impl FnMut(&str) -> Result<T>,
@@ -14750,6 +14750,42 @@ struct DeferredTopK<'a> {
     deferred: Vec<bool>,
 }
 
+/// Cursor top-k keeps the in-memory accumulator slots until the heap is
+/// final. A spill pass can reuse those slots, so decline before any pull.
+pub(super) fn cursor_deferred(ctx: &Ctx, node: &Node) -> Option<(usize, Vec<(usize, usize)>)> {
+    let Kind::OrderBy {
+        limit: Some(k),
+        keys,
+    } = &node.kind
+    else {
+        return None;
+    };
+    if ctx.spill.is_some()
+        || ctx.calls_extensions
+        || keys
+            .iter()
+            .any(|(e, _)| super::exprcache::observable(ctx, e).is_some())
+    {
+        return None;
+    }
+    let plan = deferred_topk(ctx, node, *k)?;
+    let mut columns = Vec::new();
+    for (a, &defer) in plan.deferred.iter().enumerate() {
+        if defer {
+            columns.push((plan.keys.len() + a, a));
+        }
+    }
+    // An alias may itself be the source of the next copy. Resolve each
+    // source to its accumulator in input-to-output order.
+    let vars = &node.children[0].vars;
+    for &(_, v, src) in plan.binds.iter().rev() {
+        if let Some(&(_, a)) = columns.iter().find(|&&(col, _)| vars[col] == src) {
+            columns.push((vars.iter().position(|&x| x == v)?, a));
+        }
+    }
+    Some((plan.binds.len(), columns))
+}
+
 /// The [`DeferredTopK`] of an ORDER BY with a LIMIT of `k`, or `None` when its input is
 /// not such a grouping, the sort keys read every SUM and AVG, or the planner expects
 /// too few groups.
@@ -15163,7 +15199,7 @@ impl DeferredTopK<'_> {
 /// BIND node, its variable and its expression. Such a grouping counts the rows of each
 /// distinct input value and evaluates the expression once per value
 /// ([`super::exprcache::grouped_counts`]) instead of binding and grouping every row.
-fn counted_bind<'a>(ctx: &Ctx, n: &'a Node) -> Option<(&'a Node, VarId, &'a Expr)> {
+pub(super) fn counted_bind<'a>(ctx: &Ctx, n: &'a Node) -> Option<(&'a Node, VarId, &'a Expr)> {
     #[cfg(test)]
     if COUNTED_BIND_OFF.with(std::cell::Cell::get) {
         return None;
@@ -15197,35 +15233,44 @@ fn counted_bind<'a>(ctx: &Ctx, n: &'a Node) -> Option<(&'a Node, VarId, &'a Expr
     admitted.then_some((ext, *k, e))
 }
 
-/// A grouping without keys whose one aggregate counts the rows of a transitive path
-/// from a constant end, `COUNT(*)`, `COUNT(?x)` or `COUNT(DISTINCT ?x)` of its other
-/// end: the count of the nodes the walk reaches, which [`Graph::reach_count`] finds
-/// without collecting them, with the path's plan entry. `None` for any other node,
-/// which runs as before. The path reads one graph and, without a range count, reaches
-/// every node once, so the distinct count is the same.
-fn reach_count(ctx: &Ctx, n: &Node) -> Result<Option<(Table, PlanInfo)>> {
+/// A constant endpoint, one graph and a set-valued walk prove that
+/// every emitted endpoint is bound and unique. This also covers a set
+/// of predicates, even when two edges lead to the same endpoint.
+pub(super) fn reach_seed(spec: &PathSpec) -> Option<(u64, VarId, bool)> {
     #[cfg(test)]
     if REACH_COUNT_OFF.with(std::cell::Cell::get) {
-        return Ok(None);
+        return None;
     }
+    if spec.count.is_some()
+        || spec.max_one
+        || spec.graph_var.is_some()
+        || spec.edge_vars.is_some()
+        || (spec.simple.is_none() && spec.preds.is_none())
+    {
+        return None;
+    }
+    match (&spec.subj, &spec.obj) {
+        (PathEnd::Const(s), PathEnd::Var(o)) => Some((s.0, *o, true)),
+        (PathEnd::Var(s), PathEnd::Const(o)) => Some((o.0, *s, false)),
+        _ => None,
+    }
+}
+
+pub(super) fn reach_shape(n: &Node) -> Option<(&Node, &PathSpec, VarId, u64, bool)> {
     let Kind::Group { keys, aggs } = &n.kind else {
-        return Ok(None);
+        return None;
     };
     let ([(var, agg)], [path]) = (&aggs[..], &n.children[..]) else {
-        return Ok(None);
+        return None;
     };
     let Kind::Path {
         spec,
         bound_from_left: false,
     } = &path.kind
     else {
-        return Ok(None);
+        return None;
     };
-    let (start, end, forward) = match (&spec.subj, &spec.obj) {
-        (PathEnd::Const(s), PathEnd::Var(o)) => (s.0, *o, true),
-        (PathEnd::Var(s), PathEnd::Const(o)) => (o.0, *s, false),
-        _ => return Ok(None),
-    };
+    let (start, end, forward) = reach_seed(spec)?;
     let counts_rows = match &agg.expr {
         None => true,
         Some(Expr::Var(v)) => *v == end,
@@ -15238,14 +15283,22 @@ fn reach_count(ctx: &Ctx, n: &Node) -> Result<Option<(Table, PlanInfo)>> {
         || agg.fold.is_some()
         || agg.registered.is_some()
         || !counts_rows
-        || spec.count.is_some()
-        || spec.max_one
-        || spec.graph_var.is_some()
-        || spec.edge_vars.is_some()
-        || (spec.simple.is_none() && spec.preds.is_none())
     {
-        return Ok(None);
+        return None;
     }
+    Some((path, spec, *var, start, forward))
+}
+
+/// A grouping without keys whose one aggregate counts the rows of a transitive path
+/// from a constant end, `COUNT(*)`, `COUNT(?x)` or `COUNT(DISTINCT ?x)` of its other
+/// end: the count of the nodes the walk reaches, which [`Graph::reach_count`] finds
+/// without collecting them, with the path's plan entry. `None` for any other node,
+/// which runs as before. The path reads one graph and, without a range count, reaches
+/// every node once, so the distinct count is the same.
+fn reach_count(ctx: &Ctx, n: &Node) -> Result<Option<(Table, PlanInfo)>> {
+    let Some((path, spec, var, start, forward)) = reach_shape(n) else {
+        return Ok(None);
+    };
     let t0 = Instant::now();
     let sweeps = std::cell::Cell::new(0);
     let g = Graph {
@@ -15272,7 +15325,7 @@ fn reach_count(ctx: &Ctx, n: &Node) -> Result<Option<(Table, PlanInfo)>> {
             i64::try_from(count).unwrap_or(i64::MAX).into(),
         ))?,
     };
-    let mut t = Table::new(vec![*var]);
+    let mut t = Table::new(vec![var]);
     t.push_row(&[id]);
     Ok(Some((t, info)))
 }
@@ -15600,19 +15653,9 @@ impl PathWalk {
     /// the ordinary resumable cursor with its smaller initial allocations.
     pub(super) fn count_input(&self, ctx: &Ctx) -> Result<Option<u64>> {
         let spec = &self.spec;
-        let (start, forward) = match (&spec.subj, &spec.obj) {
-            (PathEnd::Const(s), PathEnd::Var(_)) => (s.0, true),
-            (PathEnd::Var(_), PathEnd::Const(o)) => (o.0, false),
-            _ => return Ok(None),
-        };
-        if spec.simple.is_none()
-            || spec.max_one
-            || spec.count.is_some()
-            || spec.graph_var.is_some()
-            || spec.edge_vars.is_some()
-        {
+        let Some((start, _, forward)) = reach_seed(spec) else {
             return Ok(None);
-        }
+        };
         // Each new endpoint needs at least one edge, apart from the seed.
         // If a row limit could stop the walk, keep the cursor's incremental
         // accounting and its refusal at the first row over the limit.
@@ -16386,31 +16429,35 @@ fn text_vector(ctx: &Ctx, pred: Id, text: &str) -> Result<std::sync::Arc<[f32]>>
 /// rows; else it is a leaf.
 /// Distinct subjects of a join's left side at most, for which the text search on its
 /// right side is restricted to those subjects (a filter of the search).
-const TEXT_PUSHDOWN_SUBJECTS: usize = 4096;
+pub(super) const TEXT_PUSHDOWN_SUBJECTS: usize = 4096;
 
 /// The distinct values of column `c` of `t` (in first-seen order), or `None` when there
 /// are more than `max` or a row leaves the column unbound.
-fn distinct_bound(
+pub(super) fn distinct_bound(
+    ctx: &Ctx,
     t: &Table,
     c: usize,
     rows: &mut dyn Iterator<Item = usize>,
     max: usize,
-) -> Option<Vec<Id>> {
+) -> Result<Option<Vec<Id>>> {
     let mut seen: rustc_hash::FxHashSet<Id> = Default::default();
     let mut out = Vec::new();
-    for r in rows {
+    for (i, r) in rows.enumerate() {
+        if i.is_multiple_of(1024) {
+            ctx.check()?;
+        }
         let id = t.get(r, c);
         if id == Id::UNDEF {
-            return None;
+            return Ok(None);
         }
         if seen.insert(id) {
             if out.len() == max {
-                return None;
+                return Ok(None);
             }
             out.push(id);
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 /// An OPTIONAL's right side that is a triple pattern sorted on a key that every row of
@@ -16459,7 +16506,8 @@ fn text_pushdown(ctx: &Ctx, l: &Table, right: &Node) -> Result<Option<(Table, Pl
     let Some(c) = l.col_of(sv) else {
         return Ok(None);
     };
-    let Some(subjects) = distinct_bound(l, c, &mut (0..l.len()), TEXT_PUSHDOWN_SUBJECTS) else {
+    let Some(subjects) = distinct_bound(ctx, l, c, &mut (0..l.len()), TEXT_PUSHDOWN_SUBJECTS)?
+    else {
         return Ok(None);
     };
     let start = Instant::now();
@@ -16542,10 +16590,18 @@ fn text_bound(
         drop(l);
         one.query_var = None;
         one.lang = spec.lang.clone().or(lang);
-        let subjects = subject_col.and_then(|c| {
+        let subjects = if let Some(c) = subject_col {
             let rows = &by_value[&id];
-            distinct_bound(input, c, &mut rows.iter().copied(), TEXT_PUSHDOWN_SUBJECTS)
-        });
+            distinct_bound(
+                ctx,
+                input,
+                c,
+                &mut rows.iter().copied(),
+                TEXT_PUSHDOWN_SUBJECTS,
+            )?
+        } else {
+            None
+        };
 
         let mut t = crate::text::search_in(ctx, &one, &svars, subjects.as_deref(), true)?;
         drop(one);

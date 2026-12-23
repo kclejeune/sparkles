@@ -152,7 +152,9 @@ pub(crate) struct Binary {
     pub(super) index: Option<HashIndex>,
     counting: bool,
     counts: Option<crate::sparql::join::hash::Counts<Option<RetainedCharge>>>,
-    /// Key definition used to build `index`, when `index` is `Some`.
+    /// Before a cross builds, an equality hint from its parent FILTER.
+    /// After the build, the key definition of `index`, if any. A spill
+    /// clears a hint before selecting its ordinary partition key.
     index_key: Option<JoinKey>,
     /// A keyed OPTIONAL's equality ([`Kind::KeyedLeftJoin`]): its variable's column on
     /// the probe side and on the build side, and once the build input is read, its index.
@@ -338,6 +340,20 @@ impl Binary {
         })
     }
 
+    pub(super) fn hint_lexical(&mut self, (left, right): (VarId, VarId)) {
+        let (probe, build) = if self.probe_side == 0 {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        if self.shared.is_empty()
+            && let Some(p) = self.probe_vars.iter().position(|&v| v == probe)
+            && let Some(b) = self.build_vars.iter().position(|&v| v == build)
+        {
+            self.index_key = Some(JoinKey::Equality(p, b));
+        }
+    }
+
     pub(super) fn clear_index(&mut self) {
         self.counts = None;
         self.index = None;
@@ -397,6 +413,40 @@ impl Binary {
         Ok(())
     }
 
+    /// The left table is already available either as a required build or
+    /// as the plan's VALUES. Never pull an extra child to obtain a hint.
+    #[cfg(feature = "text")]
+    fn restrict_text(&self, ctx: &Arc<Ctx>, children: &mut [Operator]) -> Result<()> {
+        if self.mode != Mode::Inner || !ctx.opt.text_subject_pushdown {
+            return Ok(());
+        }
+        let [left, right] = children else {
+            return Ok(());
+        };
+        let super::State::Text(text) = &mut right.state else {
+            return Ok(());
+        };
+        let input = match &left.state {
+            super::State::Values { table, .. } => table,
+            super::State::SharedValues { table, .. } => table.as_ref(),
+            _ if self.probe_side == 1 && self.counting && ctx.spill.is_none() => {
+                let Some(build) = &self.build else {
+                    return Ok(());
+                };
+                &build.table
+            }
+            _ => return Ok(()),
+        };
+        if let Some(n) = text.restrict(ctx, input)?
+            && !ctx.should_redact_plan()
+        {
+            right.info.description.push_str(&format!(
+                " [searched the {n} subjects of the join's left side]"
+            ));
+        }
+        Ok(())
+    }
+
     fn ensure_probe(
         &mut self,
         ctx: &Arc<Ctx>,
@@ -410,6 +460,10 @@ impl Binary {
         self.set_probe(None);
         self.advance();
         self.row = 0;
+        #[cfg(feature = "text")]
+        if self.probe_side == 1 && children[1].rows == 0 {
+            self.restrict_text(ctx, children)?;
+        }
         let next = children[self.probe_side].next(ctx, options, cap)?;
         self.set_probe(next);
         Ok(self.probe.is_some())
@@ -421,6 +475,10 @@ impl Binary {
         children: &mut [Operator],
         options: &CursorOptions,
     ) -> Result<()> {
+        #[cfg(feature = "text")]
+        if self.probe_side == 0 {
+            self.restrict_text(ctx, children)?;
+        }
         let child = &mut children[1 - self.probe_side];
         let mut build = Buffer::new(ctx, &child.vars, 0)?;
         // A query that may spill keeps the build input to half the room it had, so that
@@ -475,6 +533,22 @@ impl Binary {
                     return self.start_spill(ctx, children, options, build, Some(batch), error);
                 }
                 Err(error) => return Err(error),
+            }
+        }
+        // Keep spill partitioning generic. Once the entire build fits,
+        // a resumable equality probe can prune the oversized product.
+        if let Some(JoinKey::Equality(p, b)) = self.index_key.take() {
+            let (result, refused) =
+                ctx.optional_eval(|| EqualityIndex::lexical(ctx, &build.table, b, p));
+            match result {
+                Ok(Some(index)) => {
+                    self.equality = Some((p, b));
+                    self.equality_index = Some(index);
+                    self.build = Some(build);
+                    return Ok(());
+                }
+                Err(e) if !refused || !crate::sparql::ctx::is_memory_refusal(&e) => return Err(e),
+                _ => {}
             }
         }
         if self.equality.is_some() || self.range.is_some() {
