@@ -21,7 +21,7 @@ use super::GeomRef;
 use super::config::GeoConfig;
 use super::exec::{Counters, config, graph_iri_checked, state};
 use super::geom::Geom;
-use super::join::JoinItem;
+use super::join::{JoinItem, same_frame};
 use super::ops::relate::{self, Prepared};
 use super::search::{self, SearchStats};
 use super::vocab::{self, MetricProperty, Relation};
@@ -60,10 +60,10 @@ struct ConstLit {
 }
 
 /// A distinct literal with its geometry.
-struct Item {
-    lit: Id,
-    geom: GeomRef,
-    bbox: Option<[f64; 4]>,
+pub(super) struct Item {
+    pub(super) lit: Id,
+    pub(super) geom: GeomRef,
+    pub(super) bbox: Option<[f64; 4]>,
 }
 
 /// Execute a [`SpatialRelateSpec`].
@@ -871,27 +871,19 @@ impl<'a> Relate<'a> {
 }
 
 /// Whether two boxes meet (closed).
-fn meets(a: [f64; 4], b: [f64; 4]) -> bool {
+pub(super) fn meets(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
-}
-
-/// Whether `a` and `b` have the same internal coordinates: the same CRS, or both
-/// geographic (longitude, latitude), where a transform changes nothing.
-fn same_frame(a: &Geom, b: &Geom) -> bool {
-    a.crs == b.crs
-        || matches!((a.crs.known(), b.crs.known()),
-            (Some(x), Some(y)) if x.is_wgs84() && y.is_wgs84())
 }
 
 /// `R(a, b)` as the `geof:` function computes it (`b` transformed into `a`'s CRS); an
 /// error, or more vertices than one operation may take, is false.
-fn relation(a: &Geom, b: &Geom, rel: Relation, op_vertices: u64) -> bool {
+pub(super) fn relation(a: &Geom, b: &Geom, rel: Relation, op_vertices: u64) -> bool {
     u64::from(a.vertices) + u64::from(b.vertices) <= op_vertices
         && relate::relation(a, b, rel).unwrap_or(false)
 }
 
 /// Tests of many geometries against one constant geometry, prepared once.
-struct ConstTest {
+pub(super) struct ConstTest {
     q: GeomRef,
     rel: Relation,
     /// `R(q, w)` (else `R(w, q)`)
@@ -901,7 +893,7 @@ struct ConstTest {
 }
 
 impl ConstTest {
-    fn new(q: GeomRef, rel: Relation, q_first: bool, op_vertices: u64) -> ConstTest {
+    pub(super) fn new(q: GeomRef, rel: Relation, q_first: bool, op_vertices: u64) -> ConstTest {
         ConstTest {
             q,
             rel,
@@ -916,7 +908,7 @@ impl ConstTest {
         self.prep.get_or_insert_with(|| Prepared::new(q.clone()))
     }
 
-    fn holds(&mut self, w: &Geom) -> bool {
+    pub(super) fn holds(&mut self, w: &Geom) -> bool {
         if u64::from(w.vertices) + u64::from(self.q.vertices) > self.op_vertices {
             return false;
         }

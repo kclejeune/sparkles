@@ -56,7 +56,7 @@ const ERROR_BATCH: usize = 4096;
 
 /// A distance ordered for the heap of the nearest keys (`total_cmp`).
 #[derive(Clone, Copy, PartialEq)]
-struct Key(f64);
+pub(crate) struct Key(pub(crate) f64);
 
 impl Eq for Key {}
 impl PartialOrd for Key {
@@ -68,6 +68,21 @@ impl Ord for Key {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
         self.0.total_cmp(&o.0)
     }
+}
+
+/// The heap is full only after discounting rows whose key is an error.
+/// Keep ties at the boundary, including geodesic rounding uncertainty.
+pub(crate) fn nearer_than_bound(
+    best: &BinaryHeap<Key>,
+    need: usize,
+    bound: f64,
+    metres_per_unit: f64,
+) -> bool {
+    best.len() >= need
+        && bound > search::PRUNE_EPS_M
+        && best
+            .peek()
+            .is_some_and(|m| m.0 < (bound - search::PRUNE_EPS_M) / metres_per_unit)
 }
 
 /// Runs of the template over batches of the scan's rows.
@@ -275,11 +290,7 @@ pub(crate) fn spatial_knn_materialized<'ctx>(
                 take(keys, &mut best);
                 // no row after this one is nearer than `bound` (allowing for geodesic vs
                 // spherical tiny-angle rounding)
-                let proven = best.len() >= need
-                    && best.peek().is_some_and(|m| {
-                        bound > search::PRUNE_EPS_M
-                            && m.0 < (bound - search::PRUNE_EPS_M) / spec.metres_per_unit
-                    });
+                let proven = nearer_than_bound(&best, need, bound, spec.metres_per_unit);
                 Ok(!proven)
             },
         )?;
@@ -3336,4 +3347,14 @@ mod fastpath_tests {
         .unwrap_err();
         assert!(matches!(err, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory));
     }
+}
+
+#[test]
+fn nearest_bound_requires_a_full_heap_and_excludes_ties() {
+    let best = BinaryHeap::from([Key(1.0)]);
+    let tied = 1000.0 + search::PRUNE_EPS_M;
+    assert!(!nearer_than_bound(&best, 2, 2000.0, 1000.0));
+    assert!(!nearer_than_bound(&best, 1, tied, 1000.0));
+    assert!(nearer_than_bound(&best, 1, tied.next_up(), 1000.0));
+    assert!(!nearer_than_bound(&best, 1, f64::NAN, 1000.0));
 }

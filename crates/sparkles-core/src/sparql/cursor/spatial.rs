@@ -544,23 +544,7 @@ impl NearestJoin {
 // ------------------------------------------------------------- SpatialKnn --
 
 #[cfg(feature = "geo")]
-#[derive(Clone, Copy, PartialEq)]
-struct DistKey(f64);
-
-#[cfg(feature = "geo")]
-impl Eq for DistKey {}
-#[cfg(feature = "geo")]
-impl PartialOrd for DistKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-#[cfg(feature = "geo")]
-impl Ord for DistKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
+use crate::geo::knn::Key as DistKey;
 
 /// Native streaming k-nearest-neighbour cursor (`SpatialKnn`, item 829, group 6 / 8c).
 ///
@@ -900,13 +884,12 @@ impl SpatialKnn {
                             spec.max_metres,
                         )
                         || (st.can_prune_top_k
-                            && st.best.len() >= need
-                            && st.best.peek().is_some_and(|m| {
-                                st.current_bound > crate::geo::search::PRUNE_EPS_M
-                                    && m.0
-                                        < (st.current_bound - crate::geo::search::PRUNE_EPS_M)
-                                            / spec.metres_per_unit
-                            }));
+                            && crate::geo::knn::nearer_than_bound(
+                                &st.best,
+                                need,
+                                st.current_bound,
+                                spec.metres_per_unit,
+                            ));
                     if proven {
                         Self::finalize(
                             ctx,

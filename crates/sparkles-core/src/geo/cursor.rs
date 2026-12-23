@@ -14,14 +14,15 @@ use super::GeomRef;
 use super::column::round_out;
 use super::config::{DistanceModel, GeoConfig};
 use super::exec::{
-    Check, Counters, Scope, Tester, config, counters, pf_tests, pf_windows, radius_windows,
-    scan_keys, state, transpose,
+    Check, Counters, Scope, Tester, config, counters, pf_tests, pf_windows, scan_keys, state,
 };
 use super::geom::Geom;
-use super::join::{DUAL_TREE_MIN, JoinItem, PreparedCache};
+use super::join::{
+    DUAL_TREE_MIN, Exact, JoinItem, PreparedCache, item_box, placed, windows as join_windows,
+};
 use super::memo::{MemoKey, max_vertices, note_crs, noted, parse_value};
-use super::ops::distance;
-use super::ops::relate::{self, Prepared};
+use super::ops::relate::Prepared;
+use super::rewrite::{ConstTest, Item as RelateItem, meets, relation as relate_relation};
 use super::search::{self, Hit, SearchStats, WindowIter, next_key_after};
 use super::tree::{DualTreeCursor, PackedTree};
 use super::vocab::{self, MetricProperty, Relation};
@@ -52,40 +53,6 @@ fn next_cap(len: usize, cap: usize, extra: usize) -> usize {
         cap
     } else {
         cap.saturating_mul(2).max(len.saturating_add(extra)).max(8)
-    }
-}
-
-fn same_frame(a: &Geom, b: &Geom) -> bool {
-    a.crs == b.crs
-        || matches!(
-            (a.crs.known(), b.crs.known()),
-            (Some(x), Some(y)) if x.is_wgs84() && y.is_wgs84()
-        )
-}
-
-fn meets(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
-}
-
-fn placed(b: &[f64; 4]) -> bool {
-    !b[0].is_nan()
-}
-
-fn item_box(g: &Geom) -> Option<[f64; 4]> {
-    if g.empty {
-        return None;
-    }
-    Some(match (g.bbox84(), g.crs.known()) {
-        (Some(b), _) => b,
-        (None, Some(_)) => [-180.0, -90.0, 180.0, 90.0],
-        (None, None) => [f64::NAN; 4],
-    })
-}
-
-fn join_windows(test: &JoinTest, b: [f64; 4]) -> Vec<[f64; 4]> {
-    match test {
-        JoinTest::Within { metres, .. } => radius_windows(b, *metres),
-        _ => vec![b],
     }
 }
 
@@ -1044,56 +1011,6 @@ fn hash_growth<T>(capacity: usize, len: usize) -> u64 {
 
 fn lit_pass_bytes(lit_pass: &FxHashMap<Id, bool>) -> u64 {
     table_bytes(lit_pass.capacity(), size_of::<(Id, bool)>()) as u64
-}
-
-struct RelateItem {
-    lit: Id,
-    geom: GeomRef,
-    bbox: Option<[f64; 4]>,
-}
-
-struct ConstTest {
-    q: GeomRef,
-    rel: Relation,
-    q_first: bool,
-    prep: Option<Prepared>,
-    op_vertices: u64,
-}
-
-impl ConstTest {
-    fn new(q: GeomRef, rel: Relation, q_first: bool, op_vertices: u64) -> Self {
-        Self {
-            q,
-            rel,
-            q_first,
-            prep: None,
-            op_vertices,
-        }
-    }
-
-    fn prepared(&mut self) -> &Prepared {
-        let q = &self.q;
-        self.prep.get_or_insert_with(|| Prepared::new(q.clone()))
-    }
-
-    fn holds(&mut self, w: &Geom) -> bool {
-        if u64::from(w.vertices) + u64::from(self.q.vertices) > self.op_vertices {
-            return false;
-        }
-        let rel = self.rel;
-        if self.q_first {
-            return self.prepared().relation(w, rel).unwrap_or(false);
-        }
-        match rel.converse() {
-            Some(c) if same_frame(w, &self.q) => self.prepared().relation(w, c).unwrap_or(false),
-            _ => relate::relation(w, &self.q, rel).unwrap_or(false),
-        }
-    }
-}
-
-fn relate_relation(a: &Geom, b: &Geom, rel: Relation, op_vertices: u64) -> bool {
-    u64::from(a.vertices) + u64::from(b.vertices) <= op_vertices
-        && relate::relation(a, b, rel).unwrap_or(false)
 }
 
 /// Resumable prefix scanner over one `Perm` + prefix.
@@ -3386,130 +3303,7 @@ impl OwnedIndexSide {
     }
 }
 
-struct ExactTest {
-    test: JoinTest,
-    transposed: Option<String>,
-    model: DistanceModel,
-    op_vertices: u64,
-}
-
-impl ExactTest {
-    fn new(ctx: &Ctx, test: &JoinTest) -> Result<Self> {
-        test.check_config(ctx)?;
-        Ok(Self {
-            test: test.clone(),
-            transposed: match test {
-                JoinTest::Relate(p) => Some(transpose(p)),
-                _ => None,
-            },
-            model: config(ctx).distance,
-            op_vertices: ctx.geo.op_vertices(),
-        })
-    }
-
-    fn sized(&self, a: &Geom, b: &Geom) -> bool {
-        u64::from(a.vertices) + u64::from(b.vertices) <= self.op_vertices
-    }
-
-    fn holds(&self, a: &Geom, b: &Geom) -> (bool, bool) {
-        if !self.sized(a, b) {
-            return (false, true);
-        }
-        match &self.test {
-            JoinTest::Relation(r) => relate::relation_tracked(a, b, *r).unwrap_or((false, false)),
-            JoinTest::Relate(p) => (relate::relate(a, b, p).unwrap_or(false), false),
-            JoinTest::Within { metres, inclusive } => (
-                distance::distance_m(a, b, self.model)
-                    .is_ok_and(|d| d < *metres || *inclusive && d == *metres),
-                false,
-            ),
-        }
-    }
-
-    fn holds_left(&self, a: &Prepared, b: &Geom) -> (bool, bool) {
-        if !self.sized(a.geom(), b) {
-            return (false, true);
-        }
-        match &self.test {
-            JoinTest::Relation(r) => a.relation_tracked(b, *r).unwrap_or((false, false)),
-            JoinTest::Relate(p) => a.relate_tracked(b, p).unwrap_or((false, false)),
-            JoinTest::Within { .. } => self.holds(a.geom(), b),
-        }
-    }
-
-    fn holds_right(&self, a: &Geom, b: &Prepared) -> (bool, bool) {
-        if !self.sized(a, b.geom()) {
-            return (false, true);
-        }
-        if !same_frame(a, b.geom()) {
-            return self.holds(a, b.geom());
-        }
-        match (&self.test, &self.transposed) {
-            (JoinTest::Relation(r), _) => match r.converse() {
-                Some(c) => b.relation_tracked(a, c).unwrap_or((false, false)),
-                None => self.holds(a, b.geom()),
-            },
-            (JoinTest::Relate(_), Some(tp)) => b.relate_tracked(a, tp).unwrap_or((false, false)),
-            _ => self.holds(a, b.geom()),
-        }
-    }
-
-    fn holds_both(&self, a: &Prepared, b: &Prepared) -> (bool, bool) {
-        if !self.sized(a.geom(), b.geom()) {
-            return (false, true);
-        }
-        match &self.test {
-            JoinTest::Relation(r) => a.relation_prepared_tracked(b, *r).unwrap_or((false, false)),
-            JoinTest::Relate(p) => a.relate_prepared_tracked(b, p).unwrap_or((false, false)),
-            JoinTest::Within { .. } => self.holds(a.geom(), b.geom()),
-        }
-    }
-
-    fn holds_cached(
-        &self,
-        cache: &mut PreparedCache,
-        charge: &Charge<'_>,
-        charged: &mut u64,
-        (id_a, a): (Id, &GeomRef),
-        (id_b, b): (Id, &GeomRef),
-    ) -> (bool, bool) {
-        self.holds_cached_opts(cache, charge, charged, (id_a, a, true), (id_b, b, true))
-    }
-
-    fn holds_cached_opts(
-        &self,
-        cache: &mut PreparedCache,
-        charge: &Charge<'_>,
-        charged: &mut u64,
-        (id_a, a, allow_a): (Id, &GeomRef, bool),
-        (id_b, b, allow_b): (Id, &GeomRef, bool),
-    ) -> (bool, bool) {
-        if !self.sized(a, b) {
-            return (false, true);
-        }
-        if !self.prepares()
-            || (a.vertices < super::join::PREPARE_MIN_VERTICES
-                && b.vertices < super::join::PREPARE_MIN_VERTICES)
-        {
-            return self.holds(a, b);
-        }
-        match cache.get_pair_scoped_opt(
-            charge,
-            charged,
-            allow_a.then_some((id_a, a, false)),
-            allow_b.then_some((id_b, b, false)),
-        ) {
-            (Some(pa), Some(pb)) => self.holds_both(pa, pb),
-            (Some(pa), None) => self.holds_left(pa, b),
-            (None, Some(pb)) => self.holds_right(a, pb),
-            (None, None) => self.holds(a, b),
-        }
-    }
-
-    fn prepares(&self) -> bool {
-        !matches!(self.test, JoinTest::Within { .. })
-    }
-}
+type ExactTest = Exact<JoinTest>;
 
 /// A build-side collection of rows grouped by distinct geometry, with an optional packed
 /// R-tree over its placed items.
@@ -3924,8 +3718,8 @@ impl ProbeSink<'_, '_> {
                 self.prep_cache,
                 charge,
                 self.prep_charged,
-                (id_a, a, allow_a),
-                (id_b, b, allow_b),
+                (id_a, a, false, allow_a),
+                (id_b, b, false, allow_b),
             )
         } else {
             self.exact.holds(a, b)
@@ -4200,7 +3994,7 @@ impl SpatialJoinEngine {
         spec: &SpatialJoinSpec,
         vars: &[VarId],
     ) -> Result<Self> {
-        let exact = ExactTest::new(ctx, &spec.test)?;
+        let exact = ExactTest::new(ctx, spec.test.clone())?;
         let state_name = state(ctx).to_string();
         let l = OwnedIndexSide::of(&spec.left)?;
         let r = OwnedIndexSide::of(&spec.right)?;
@@ -4289,7 +4083,7 @@ impl SpatialJoinEngine {
         vars: &[VarId],
         child_vars: &[VarId],
     ) -> Result<Self> {
-        let exact = ExactTest::new(ctx, &spec.test)?;
+        let exact = ExactTest::new(ctx, spec.test.clone())?;
         let state_name = state(ctx).to_string();
         let (child_idx, geom_var, plan_is_left, ix) = match (&spec.left, &spec.right) {
             (JoinSide::Plan { child, geom_var }, JoinSide::Index { .. }) => {
@@ -4343,7 +4137,7 @@ impl SpatialJoinEngine {
         build_is_left: bool,
         build_table_fn: &mut dyn FnMut(usize, &mut BatchSink<'_>) -> Result<()>,
     ) -> Result<Self> {
-        let exact = ExactTest::new(ctx, &spec.test)?;
+        let exact = ExactTest::new(ctx, spec.test.clone())?;
         let state_name = state(ctx).to_string();
         let (
             JoinSide::Plan {
@@ -6384,7 +6178,7 @@ mod tests {
         let ctx = Arc::new(ctx);
         let mut charge = OwnedCharge::new(&ctx, side_bytes).unwrap();
         let relation = JoinTest::Relation(Relation::SfIntersects);
-        let exact = ExactTest::new(&ctx, &relation).unwrap();
+        let exact = ExactTest::new(&ctx, relation.clone()).unwrap();
         let mut prep_cache = PreparedCache::disabled();
         let mut prep_charge = None;
         let mut prep_charged = 0u64;
@@ -7374,7 +7168,7 @@ mod tests {
         assert_eq!(geom_a.vertices, 21);
         let pt_a = Arc::new(super::super::parse("POINT(0 0)", vocab::WKT_LITERAL).unwrap());
         let pt_b = Arc::new(super::super::parse("POINT(20 0)", vocab::WKT_LITERAL).unwrap());
-        let exact = ExactTest::new(&ctx, &JoinTest::Relation(Relation::SfIntersects)).unwrap();
+        let exact = ExactTest::new(&ctx, JoinTest::Relation(Relation::SfIntersects)).unwrap();
         let mut cache = PreparedCache::new_budget(256 * 1024);
         let prep_charge = ctx.charge(0).unwrap();
         let mut prep_charged = 0u64;
@@ -7382,15 +7176,15 @@ mod tests {
             &mut cache,
             &prep_charge,
             &mut prep_charged,
-            (o_a, &geom_a, !entry_a.has_query_lease()),
-            (Id::new(crate::id::Tag::Vocab, 998), &pt_a, true),
+            (o_a, &geom_a, false, !entry_a.has_query_lease()),
+            (Id::new(crate::id::Tag::Vocab, 998), &pt_a, false, true),
         );
         let (ok_b, _) = exact.holds_cached_opts(
             &mut cache,
             &prep_charge,
             &mut prep_charged,
-            (o_a, &geom_a, !entry_a.has_query_lease()),
-            (Id::new(crate::id::Tag::Vocab, 999), &pt_b, true),
+            (o_a, &geom_a, false, !entry_a.has_query_lease()),
+            (Id::new(crate::id::Tag::Vocab, 999), &pt_b, false, true),
         );
         assert!(ok_a ^ ok_b);
         assert_eq!(

@@ -650,18 +650,7 @@ impl ColumnEntry {
     }
 }
 
-/// The smallest `f32` box that contains the `f64` box `b`.
-pub(crate) fn round_out(b: [f64; 4]) -> [f32; 4] {
-    let down = |x: f64| {
-        let f = x as f32;
-        if f64::from(f) > x { f.next_down() } else { f }
-    };
-    let up = |x: f64| {
-        let f = x as f32;
-        if f64::from(f) < x { f.next_up() } else { f }
-    };
-    [down(b[0]), down(b[1]), up(b[2]), up(b[3])]
-}
+pub(crate) use super::tree::round_out;
 
 /// Why a geometry literal of an indexed predicate is not indexed.
 #[derive(Clone, Debug, PartialEq, Eq)]

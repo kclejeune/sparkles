@@ -670,8 +670,9 @@ pub fn audit_prepared_cache_ops(
 /// The exact test of a pair, `test(a, b)` with `a` from the left input, as the `geof:`
 /// function computes it: over the operation limit, or on an error, it fails, as the
 /// function's error fails a FILTER.
-struct Exact<'a> {
-    test: &'a JoinTest,
+/// Whole execution borrows the plan's predicate. A cursor owns it across pulls.
+pub(super) struct Exact<T> {
+    pub(super) test: T,
     /// the `relate` pattern of the converse, for a prepared right geometry
     transposed: Option<String>,
     model: DistanceModel,
@@ -680,21 +681,22 @@ struct Exact<'a> {
 
 /// Whether `a` and `b` have the same internal coordinates: the same CRS, or both
 /// longitude/latitude (a transform changes nothing).
-fn same_frame(a: &Geom, b: &Geom) -> bool {
+pub(super) fn same_frame(a: &Geom, b: &Geom) -> bool {
     a.crs == b.crs
         || matches!((a.crs.known(), b.crs.known()),
             (Some(x), Some(y)) if x.is_wgs84() && y.is_wgs84())
 }
 
-impl<'a> Exact<'a> {
-    fn new(ctx: &Ctx, test: &'a JoinTest) -> Result<Exact<'a>> {
-        test.check_config(ctx)?;
-        Ok(Exact {
+impl<T: std::borrow::Borrow<JoinTest>> Exact<T> {
+    pub(super) fn new(ctx: &Ctx, test: T) -> Result<Self> {
+        test.borrow().check_config(ctx)?;
+        let transposed = match test.borrow() {
+            JoinTest::Relate(p) => Some(transpose(p)),
+            _ => None,
+        };
+        Ok(Self {
             test,
-            transposed: match test {
-                JoinTest::Relate(p) => Some(transpose(p)),
-                _ => None,
-            },
+            transposed,
             model: config(ctx).distance,
             op_vertices: ctx.geo.op_vertices(),
         })
@@ -705,11 +707,11 @@ impl<'a> Exact<'a> {
     }
 
     /// Returns `(holds, skipped_exact)`.
-    fn holds(&self, a: &Geom, b: &Geom) -> (bool, bool) {
+    pub(super) fn holds(&self, a: &Geom, b: &Geom) -> (bool, bool) {
         if !self.sized(a, b) {
             return (false, true);
         }
-        match self.test {
+        match self.test.borrow() {
             JoinTest::Relation(r) => relate::relation_tracked(a, b, *r).unwrap_or((false, false)),
             JoinTest::Relate(p) => (relate::relate(a, b, p).unwrap_or(false), false),
             JoinTest::Within { metres, inclusive } => (
@@ -725,7 +727,7 @@ impl<'a> Exact<'a> {
         if !self.sized(a.geom(), b) {
             return (false, true);
         }
-        match self.test {
+        match self.test.borrow() {
             JoinTest::Relation(r) => a.relation_tracked(b, *r).unwrap_or((false, false)),
             JoinTest::Relate(p) => a.relate_tracked(b, p).unwrap_or((false, false)),
             JoinTest::Within { .. } => self.holds(a.geom(), b),
@@ -742,7 +744,7 @@ impl<'a> Exact<'a> {
         if !same_frame(a, b.geom()) {
             return self.holds(a, b.geom());
         }
-        match (self.test, &self.transposed) {
+        match (self.test.borrow(), &self.transposed) {
             (JoinTest::Relation(r), _) => match r.converse() {
                 Some(c) => b.relation_tracked(a, c).unwrap_or((false, false)),
                 None => self.holds(a, b.geom()),
@@ -758,7 +760,7 @@ impl<'a> Exact<'a> {
         if !self.sized(a.geom(), b.geom()) {
             return (false, true);
         }
-        match self.test {
+        match self.test.borrow() {
             JoinTest::Relation(r) => a.relation_prepared_tracked(b, *r).unwrap_or((false, false)),
             JoinTest::Relate(p) => a.relate_prepared_tracked(b, p).unwrap_or((false, false)),
             JoinTest::Within { .. } => self.holds(a.geom(), b.geom()),
@@ -766,7 +768,7 @@ impl<'a> Exact<'a> {
     }
 
     /// Evaluate `(a, b)` using the worker's bounded [`PreparedCache`] for both sides.
-    fn holds_cached(
+    pub(super) fn holds_cached(
         &self,
         cache: &mut PreparedCache,
         charge: &Charge<'_>,
@@ -797,7 +799,7 @@ impl<'a> Exact<'a> {
         )
     }
 
-    fn holds_cached_opts(
+    pub(super) fn holds_cached_opts(
         &self,
         cache: &mut PreparedCache,
         charge: &Charge<'_>,
@@ -828,19 +830,19 @@ impl<'a> Exact<'a> {
 
     /// Whether preparing an outer geometry helps its tests.
     fn prepares(&self) -> bool {
-        !matches!(self.test, JoinTest::Within { .. })
+        !matches!(self.test.borrow(), JoinTest::Within { .. })
     }
 }
 
 /// The windows holding every geometry that can pass `test` with one whose box is `b`.
-fn windows(test: &JoinTest, b: [f64; 4]) -> Vec<[f64; 4]> {
+pub(super) fn windows(test: &JoinTest, b: [f64; 4]) -> Vec<[f64; 4]> {
     match test {
         JoinTest::Within { metres, .. } => radius_windows(b, *metres),
         _ => vec![b],
     }
 }
 
-fn placed(b: &[f64; 4]) -> bool {
+pub(super) fn placed(b: &[f64; 4]) -> bool {
     !b[0].is_nan()
 }
 
@@ -935,7 +937,7 @@ fn vec_push_charged_or_drop_prep<T>(
 #[allow(clippy::too_many_arguments)]
 fn dual_tree_pairs(
     ctx: &Ctx,
-    exact: &Exact<'_>,
+    exact: &Exact<&JoinTest>,
     left: &[JoinItem],
     right: &[JoinItem],
     lb: &[usize],
@@ -1528,7 +1530,7 @@ struct Side<'a> {
 }
 
 /// The box a join gives a geometry (`None`: it passes no test, being empty).
-fn item_box(g: &Geom) -> Option<[f64; 4]> {
+pub(super) fn item_box(g: &Geom) -> Option<[f64; 4]> {
     if g.empty {
         return None;
     }
@@ -1797,7 +1799,7 @@ impl<'a> IndexSide<'a> {
 /// `(outer item, inner item)`.
 fn probe<'c>(
     ctx: &'c Ctx,
-    exact: &Exact<'_>,
+    exact: &Exact<&JoinTest>,
     outer: &Side<'_>,
     ix: &IndexSide<'_>,
     outer_is_left: bool,
@@ -2030,7 +2032,7 @@ fn finish_spatial_join(
 /// packing or full-side read).
 fn try_dual_tree_index_index(
     ctx: &Ctx,
-    exact: &Exact<'_>,
+    exact: &Exact<&JoinTest>,
     l: &IndexSide<'_>,
     r: &IndexSide<'_>,
     vars: &[VarId],
@@ -2166,7 +2168,7 @@ impl<'a> SharedLitMemo<'a> {
 #[allow(clippy::too_many_arguments)]
 fn try_dual_tree_index_index_inner(
     ctx: &Ctx,
-    exact: &Exact<'_>,
+    exact: &Exact<&JoinTest>,
     l: &IndexSide<'_>,
     r: &IndexSide<'_>,
     vars: &[VarId],
@@ -2507,7 +2509,7 @@ fn try_dual_tree_index_index_inner(
 /// table read once and joined as a table. Returns the index side's rows and the pairs.
 fn with_index<'c>(
     ctx: &'c Ctx,
-    exact: &Exact<'_>,
+    exact: &Exact<&JoinTest>,
     table: &Side<'_>,
     ix: &IndexSide<'_>,
     table_is_left: bool,
