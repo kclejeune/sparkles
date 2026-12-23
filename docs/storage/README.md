@@ -14,7 +14,24 @@ See [capability status](../CAPABILITIES.md#capability-status) and [Architecture]
 
 ## Storage and indexes
 
-Sparkles stores quads across seven compressed columnar permutations with a front-coded vocabulary and per-generation statistics.
+Sparkles exposes seven logical quad orders with a front-coded vocabulary and per-generation statistics.
+By default the writer stores all seven orders as compressed columns.
+
+The experimental setting `SPARKLES_FORMAT6_DEFAULT_GSPO=1` selects Format 6
+for persistent bulk builds, compaction and archive import. When every base
+quad belongs to the default graph, the writer sets `default-gspo-v1`, leaves
+the GSPO range list empty and requires dataset reader 19. GSPO reads the
+graph column first from the SPO frames. A separate directory of logical
+block boundaries and separate decoded cache entries use memory, while the
+two orders share the physical files.
+
+Opening a dataset or appending a transaction preserves its layout. A virtual
+base keeps the projection through default-only partial compaction. The first
+named graph write remains visible in the delta. Folding a mixed base requires
+one full rebuild to store GSPO physically, even with partial compaction
+requested. The dataset reader requirement remains high enough for retained
+generations. Bulk rebuilds of virtual bases use the locked builder so each
+new member records its final generation number.
 
 Every stored permutation requires a segment directory, even when it has no
 rows. A read with too little memory to retain the sparse vocabulary keys

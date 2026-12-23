@@ -1190,6 +1190,18 @@ fn restore_lock_unlocks_during_an_unrelated_pre_exec_child() {
     drop(lock_database(&target).unwrap());
 }
 
+#[test]
+fn format6_virtual_repository_roundtrip() {
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("format6_repository_roundtrip")
+            .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "1")
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
 #[tokio::test]
 async fn format6_repository_roundtrip() {
     let temp = tempfile::tempdir().unwrap();
@@ -1260,6 +1272,18 @@ async fn format6_repository_roundtrip() {
     repo.restore("format6", &dest, &RestoreOptions::default())
         .await
         .unwrap();
+    if std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        assert!(m.index_features.iter().any(|f| f == "default-gspo-v1"));
+        assert_eq!(
+            sparkles_core::commit::read_dataset_versions(&dest)
+                .unwrap()
+                .unwrap()
+                .minimum_reader,
+            19
+        );
+    }
     assert_eq!(nquads(&root), nquads(&dest));
 }
 

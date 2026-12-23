@@ -1145,50 +1145,7 @@ pub async fn create_capture(
                 return Err(history_superseded_error());
             }
 
-            let files: Vec<CaptureFileEntry> = cap
-                .replication_members()
-                .map(|(path, kind, size)| CaptureFileEntry {
-                    path: path.to_owned(),
-                    kind: kind.as_str().to_owned(),
-                    size,
-                })
-                .collect();
-
-            let manifest = CaptureManifest {
-                format: CAPTURE_MANIFEST_FORMAT,
-                capture_kind: "single".into(),
-                requires: Vec::new(),
-                minimum_reader: sparkles::formats::INDEX.writes,
-                id: id_clone.clone(),
-                expires: rfc3339_ms(expires_ms),
-                dataset: CaptureDatasetInfo {
-                    name: ds_name.clone(),
-                    id: cap.dataset_id,
-                    kind: if cap.in_memory {
-                        "memory".into()
-                    } else {
-                        "persistent".into()
-                    },
-                },
-                commit: CaptureCommitInfo {
-                    seq: cap.commit.seq,
-                    timestamp: rfc3339_ms(cap.commit.timestamp_ms),
-                    kind: cap.commit.kind.name().into(),
-                    inserted: cap.commit.inserted,
-                    deleted: cap.commit.deleted,
-                    quads: cap.commit.quads,
-                    bulk: cap.commit.bulk,
-                    exact: cap.commit.exact,
-                    unvalidated: cap.commit.unvalidated,
-                },
-                generation: cap.generation.clone(),
-                index_format: sparkles::formats::INDEX.writes,
-                index_features: Vec::new(),
-                piece_bytes: DEFAULT_PIECE_BYTES,
-                cut_stream_pos: cap.commit.seq,
-                cut_record_hash: cut_hash,
-                files,
-            };
+            let manifest = capture_manifest(&cap, id_clone.clone(), ds_name.clone(), expires_ms, cut_hash)?;
 
             Ok((
                 Arc::new(ActiveCapture {
@@ -1351,4 +1308,141 @@ pub async fn settings(
         resp.headers_mut().insert(SPARKLES_SETTINGS_TAG, v);
     }
     Ok(resp)
+}
+
+fn capture_manifest(
+    cap: &sparkles::store::BackupCapture,
+    id_clone: String,
+    ds_name: String,
+    expires_ms: i64,
+    cut_hash: Option<String>,
+) -> sparkles::Result<CaptureManifest> {
+    let files: Vec<CaptureFileEntry> = cap
+        .replication_members()
+        .map(|(path, kind, size)| CaptureFileEntry {
+            path: path.to_owned(),
+            kind: kind.as_str().to_owned(),
+            size,
+        })
+        .collect();
+
+    Ok(CaptureManifest {
+        format: CAPTURE_MANIFEST_FORMAT,
+        capture_kind: "single".into(),
+        requires: Vec::new(),
+        minimum_reader: cap.minimum_reader()?,
+        id: id_clone,
+        expires: rfc3339_ms(expires_ms),
+        dataset: CaptureDatasetInfo {
+            name: ds_name,
+            id: cap.dataset_id,
+            kind: if cap.in_memory {
+                "memory".into()
+            } else {
+                "persistent".into()
+            },
+        },
+        commit: CaptureCommitInfo {
+            seq: cap.commit.seq,
+            timestamp: rfc3339_ms(cap.commit.timestamp_ms),
+            kind: cap.commit.kind.name().into(),
+            inserted: cap.commit.inserted,
+            deleted: cap.commit.deleted,
+            quads: cap.commit.quads,
+            bulk: cap.commit.bulk,
+            exact: cap.commit.exact,
+            unvalidated: cap.commit.unvalidated,
+        },
+        generation: cap.generation.clone(),
+        index_format: cap.index_format,
+        index_features: cap.index_features.clone(),
+        piece_bytes: DEFAULT_PIECE_BYTES,
+        cut_stream_pos: cap.commit.seq,
+        cut_record_hash: cut_hash,
+        files,
+    })
+}
+
+#[test]
+fn replication_manifest_tracks_packed_capture() {
+    let Ok(profile) = std::env::var("SPARKLES_CAPTURE_TEST_PROFILE") else {
+        for profile in ["physical", "virtual"] {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("replication_manifest_tracks_packed_capture")
+                    .env("SPARKLES_CAPTURE_TEST_PROFILE", profile)
+                    .env(
+                        "SPARKLES_FORMAT6_DEFAULT_GSPO",
+                        if profile == "virtual" { "1" } else { "0" }
+                    )
+                    .env("SPARKLES_FORMAT6_BP128", "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        return;
+    };
+    let virtual_gspo = profile == "virtual";
+    let root = tempfile::tempdir().unwrap();
+    let store =
+        sparkles::store::Store::open(&root.path().join("primary"), Default::default()).unwrap();
+    let flat = store.streaming_replication_capture("flat").unwrap();
+    let mut legacy = capture_manifest(&flat, "flat".into(), "test".into(), 0, None).unwrap();
+    let path = root.path().join("flat");
+    flat.write_to(&path).unwrap();
+    assert_eq!(legacy.index_format, 5);
+    legacy.validate_staged(&path).unwrap();
+    legacy.index_features.clear();
+    legacy.minimum_reader = 5;
+    legacy.validate_staged(&path).unwrap();
+    drop(flat);
+    sparkles::sparql::update::update(
+        &store,
+        "INSERT DATA { <urn:s> <urn:p> 1 }",
+        &Default::default(),
+    )
+    .unwrap();
+    store
+        .compact_with(&sparkles::store::CompactOptions {
+            format6: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let cap = store.streaming_replication_capture("packed").unwrap();
+    assert_eq!(cap.index_format, 6);
+    assert!(cap.index_features.iter().any(|f| f == "bp128-columns"));
+    let manifest = capture_manifest(&cap, "packed".into(), "test".into(), 0, None).unwrap();
+    assert_eq!(
+        (
+            manifest.index_format,
+            manifest.minimum_reader,
+            &manifest.index_features
+        ),
+        (6, if virtual_gspo { 19 } else { 18 }, &cap.index_features)
+    );
+    manifest.validate().unwrap();
+    let stage = root.path().join("captured");
+    cap.write_to(&stage).unwrap();
+    manifest.validate_staged(&stage).unwrap();
+    let mut legacy = manifest.clone();
+    legacy.index_format = 5;
+    legacy.minimum_reader = 5;
+    legacy.index_features.clear();
+    assert_eq!(legacy.validate_staged(&stage).is_ok(), !virtual_gspo);
+    let mut missing = manifest.clone();
+    missing.files.retain(|f| !f.path.ends_with("/stats.bin"));
+    assert!(missing.validate_staged(&stage).is_err());
+    let mut wrong = manifest.clone();
+    wrong.minimum_reader = 17;
+    assert!(wrong.validate_staged(&stage).is_err());
+    wrong = manifest.clone();
+    wrong.index_features.clear();
+    assert!(wrong.validate_staged(&stage).is_err());
+    let file = stage.join("dataset.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    v["minimumReader"] = (manifest.minimum_reader - 1).into();
+    std::fs::write(&file, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    assert!(legacy.validate_staged(&stage).is_err());
+    assert!(manifest.validate_staged(&stage).is_err());
 }

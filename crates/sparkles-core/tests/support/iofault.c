@@ -4,8 +4,8 @@
 //
 //  * Recording. With $SPARKLES_IO_LOG set it appends every write, truncation and
 //    synchronization to that file, in the order the process issued them, with the bytes
-//    written, and every directory operation that succeeded: the creation of a file, a
-//    rename and an unlink. A synchronization of a directory is recorded like one of a
+//    written, and every directory operation that succeeded: file and directory creation,
+//    rename, hard link and unlink. A synchronization of a directory is recorded like one of a
 //    file. tests/power_loss.rs replays the log to rebuild the files as a power loss at any
 //    point would leave them.
 //  * Faults. $SPARKLES_IO_FAULT is a comma-separated list of OP:SUFFIX:N or OP:SUFFIX:N+
@@ -25,10 +25,10 @@
 //
 // Log record, little endian:
 //   u8 kind (1 write begin, 2 write end, 3 truncate, 4 sync begin, 5 sync end, 6 rename,
-//   7 unlink, 8 create),
+//   7 unlink, 8 create, 9 hard link, 10 mkdir),
 //   u8 flag (write: 1 when the descriptor is O_DSYNC; end records: 1 when the call failed),
 //   u16 path length, path bytes, u64 offset, u64 length, then for a write the bytes and for
-//   a rename the new path (the path is the old one). A write end records the number of
+//   a rename or link the new path (the path is the old one). A write end records the number of
 //   bytes completed, including a positive short write, or zero on error.
 // Only the shim's own bookkeeping is serialized: the real calls run concurrently. A
 // process that exits while another thread appends a record can leave that last record
@@ -59,7 +59,7 @@ enum {
   K_SYNC_END = 5,
   K_RENAME = 6,
   K_UNLINK = 7,
-  K_CREATE = 8
+  K_CREATE = 8, K_LINK = 9, K_MKDIR = 10
 };
 
 static int (*real_fdatasync)(int);
@@ -388,6 +388,9 @@ int ftruncate(int fd, off_t len) { return ftruncate64(fd, len); }
 
 // ------------------------------------------------------------- directory operations
 
+static int (*real_linkat)(int, const char *, int, const char *, int);
+static int (*real_mkdirat)(int, const char *, mode_t);
+static int (*real_rmdir)(const char *);
 static int (*real_rename)(const char *, const char *);
 static int (*real_renameat)(int, const char *, int, const char *);
 static int (*real_unlink)(const char *);
@@ -398,6 +401,9 @@ static int (*real_openat64)(int, const char *, int, ...);
 static pthread_once_t dir_once = PTHREAD_ONCE_INIT;
 
 static void dir_init(void) {
+  real_linkat = dlsym(RTLD_NEXT, "linkat");
+  real_mkdirat = dlsym(RTLD_NEXT, "mkdirat");
+  real_rmdir = dlsym(RTLD_NEXT, "rmdir");
   real_rename = dlsym(RTLD_NEXT, "rename");
   real_renameat = dlsym(RTLD_NEXT, "renameat");
   real_unlink = dlsym(RTLD_NEXT, "unlink");
@@ -433,6 +439,48 @@ static int resolve(int dirfd, const char *path, char *out, size_t cap) {
   snprintf(out, cap, "%s/%s", real, basename(b));
   size_t n = strlen(out);
   return n > root_len && strncmp(out, root, root_len) == 0 && out[root_len] == '/';
+}
+
+int linkat(int oldfd, const char *from, int newfd, const char *to, int flags) {
+  init();
+  pthread_once(&dir_once, dir_init);
+  char a[PATH_MAX], b[PATH_MAX];
+  int in = resolve(oldfd, from, a, sizeof a) && resolve(newfd, to, b, sizeof b);
+  int r = real_linkat(oldfd, from, newfd, to, flags);
+  int saved = errno;
+  if (!r && in) record(K_LINK, 0, a, 0, strlen(b), b);
+  errno = saved;
+  return r;
+}
+
+int link(const char *from, const char *to) {
+  return linkat(AT_FDCWD, from, AT_FDCWD, to, 0);
+}
+
+int mkdirat(int fd, const char *path, mode_t mode) {
+  init();
+  pthread_once(&dir_once, dir_init);
+  char p[PATH_MAX];
+  int in = resolve(fd, path, p, sizeof p);
+  int r = real_mkdirat(fd, path, mode);
+  int saved = errno;
+  if (!r && in) record(K_MKDIR, 0, p, 0, 0, NULL);
+  errno = saved;
+  return r;
+}
+
+int mkdir(const char *path, mode_t mode) { return mkdirat(AT_FDCWD, path, mode); }
+
+int rmdir(const char *path) {
+  init();
+  pthread_once(&dir_once, dir_init);
+  char p[PATH_MAX];
+  int in = resolve(AT_FDCWD, path, p, sizeof p);
+  int r = real_rmdir(path);
+  int saved = errno;
+  if (!r && in) record(K_UNLINK, 0, p, 0, 0, NULL);
+  errno = saved;
+  return r;
 }
 
 static int rename_call(int olddirfd, const char *from, int newdirfd, const char *to, int at) {

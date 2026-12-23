@@ -1616,6 +1616,76 @@ pub struct CaptureFileEntry {
 }
 
 impl CaptureManifest {
+    /// Bind a freshly downloaded, piece-verified capture before writable recovery.
+    pub fn validate_staged(&self, root: &Path) -> Result<()> {
+        self.validate()?;
+        let (generation, meta, reader) = staged_index(root)?;
+        if generation != self.generation
+            || commit::read_dataset_file(root)? != Some(self.dataset.id)
+        {
+            return Err(Error::Corrupt(
+                "capture identity or CURRENT disagrees with manifest".into(),
+            ));
+        }
+        // Only old producers used this exact placeholder triple. Their files
+        // still have to pass every check, including the actual dataset floor.
+        let legacy = self.index_format == 5
+            && self.minimum_reader == 5
+            && self.index_features.is_empty()
+            && matches!(meta.format_version, 5 | 6)
+            && reader <= crate::format6::BP128_READER;
+        if !legacy
+            && (self.index_format != meta.format_version
+                || self.index_features != meta.features
+                || self.minimum_reader != reader)
+        {
+            return Err(Error::Corrupt(
+                "capture index or reader disagrees with manifest".into(),
+            ));
+        }
+        let prefix = format!("{generation}/");
+        let mut names = std::collections::BTreeSet::new();
+        for entry in &self.files {
+            let file = std::fs::symlink_metadata(root.join(&entry.path))?;
+            if !file.is_file() || file.len() != entry.size {
+                return Err(Error::Corrupt(format!(
+                    "capture size mismatch for {}",
+                    entry.path
+                )));
+            }
+            if let Some(name) = entry.path.strip_prefix(&prefix) {
+                names.insert(name);
+            } else if entry.path.starts_with("gen-") {
+                return Err(Error::Corrupt("unexpected generation in capture".into()));
+            }
+        }
+        let dir = root.join(generation);
+        if let Some(d) = &meta.directory {
+            let mut expected: std::collections::BTreeSet<_> =
+                d.files().into_iter().map(|(name, _)| name).collect();
+            expected.insert("meta.json".into());
+            for name in ["commit.json", "delta.vocab", "wal.log"] {
+                if dir.join(name).try_exists()? {
+                    expected.insert(name.into());
+                }
+            }
+            if !expected.iter().map(String::as_str).eq(names) {
+                return Err(Error::Corrupt(
+                    "capture generation inventory mismatch".into(),
+                ));
+            }
+        }
+        crate::formats::check_dataset_dir(root)?;
+        let report = crate::check::check(root, &crate::check::CheckOptions { quick: true })?;
+        if report.status == crate::check::Status::Error {
+            return Err(Error::Corrupt(format!(
+                "invalid staged capture: {}",
+                report.to_text()
+            )));
+        }
+        Ok(())
+    }
+
     /// Total declared bytes across all files in this capture manifest, refusing overflow.
     pub fn total_bytes(&self) -> Result<u64> {
         let mut total = 0u64;
@@ -1665,6 +1735,30 @@ impl CaptureManifest {
                     "capture index feature '{feat}' is not supported by this release"
                 )));
             }
+        }
+        if self
+            .index_features
+            .iter()
+            .any(|f| f == crate::builder::FEATURE_DEFAULT_GSPO)
+            && (self.index_format != crate::format6::VERSION
+                || self.minimum_reader < crate::format6::DEFAULT_GSPO_READER)
+        {
+            return Err(Error::Invalid("capture under-declares virtual GSPO".into()));
+        }
+        let packed = self
+            .index_features
+            .iter()
+            .any(|f| f == crate::builder::FEATURE_BP128);
+        if self.minimum_reader < commit::OLDEST_DATASET_READER
+            || (self.index_format == crate::format6::VERSION
+                && self.minimum_reader < crate::format6::READER)
+            || (packed
+                && (self.index_format != crate::format6::VERSION
+                    || self.minimum_reader < crate::format6::BP128_READER))
+        {
+            return Err(Error::Invalid(
+                "capture under-declares its index requirements".into(),
+            ));
         }
         if self.minimum_reader > commit::DATASET_READER {
             return Err(Error::Unsupported(format!(
@@ -1743,6 +1837,40 @@ impl CaptureManifest {
         }
         Ok(())
     }
+}
+
+/// Shared by follower preflight and direct online adoption. The dataset
+/// barrier is checked independently of any manifest compatibility exception.
+pub(crate) fn staged_index(root: &Path) -> Result<(String, crate::builder::IndexMeta, u32)> {
+    let reader = commit::read_dataset_versions(root)?
+        .ok_or_else(|| Error::Corrupt("missing staged dataset.json".into()))?
+        .minimum_reader;
+    let generation = std::fs::read_to_string(root.join("CURRENT"))?
+        .trim()
+        .to_owned();
+    if !generation
+        .strip_prefix("gen-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(Error::Corrupt("invalid staged CURRENT".into()));
+    }
+    let dir = root.join(&generation);
+    let meta = crate::builder::read_index_meta(&dir, None)?;
+    let mut required = meta.required_reader(dir.join("stats.bin").try_exists()?);
+    if root
+        .join(crate::store::source_manifests::CURRENT)
+        .try_exists()?
+    {
+        required = required.max(crate::store::source_manifests::READER);
+    }
+    if reader < required {
+        return Err(Error::Corrupt(format!(
+            "staged dataset declares reader {reader}, index requires {required}"
+        )));
+    }
+    // Both callers run check::check before recovery or adoption. Its
+    // partitioned scan verifies every descriptor digest even in quick mode.
+    Ok((generation, meta, reader))
 }
 
 /// Validate a capture identifier as a safe single URL path segment.

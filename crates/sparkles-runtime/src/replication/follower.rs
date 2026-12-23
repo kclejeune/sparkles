@@ -422,6 +422,15 @@ pub async fn download_capture_to_dir(
             out_file.sync_all()?;
         }
 
+        // Bind the downloaded closure before writing replica state or letting
+        // writable open perform recovery on the staged store.
+        let verify_dir = staging.path().to_path_buf();
+        let declaration = manifest.clone();
+        blocking_work(move || -> Result<()> {
+            declaration.validate_staged(&verify_dir)?;
+            Ok(())
+        }).await.context("capture preflight task failed")??;
+
         // Write `replication.json` into the staged directory with Role::Replica and cut cursor.
         let role = Role::Replica {
             primary: PrimaryRef {

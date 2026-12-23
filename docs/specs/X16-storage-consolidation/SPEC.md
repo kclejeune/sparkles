@@ -615,6 +615,19 @@ No code from another project is copied.
 
 ## Outcome
 
+Format 6 supports the opt-in `default-gspo-v1` feature at dataset reader
+19. The writer checks the default graph while emitting SPO. It omits GSPO
+ranges and derives the graph count from the deduplicated row count. Readers
+rotate block and segment fences into logical order and resolve column offsets
+in physical order. Full verification checks the graph on every projected row
+and compares all seven orders. A mixed fold rebuilds all seven orders.
+
+The replication manifest carries the captured dataset reader, index format
+and feature list. A follower checks the staged generation before recovery.
+Legacy captures that advertise reader 5, format 5 and no features must still
+satisfy their physical requirements and cannot use reader 19.
+
+
 OpenAPI describes the optional `Sparkles-Write-Source` identifier on direct,
 dataset URL and stored SPARQL updates. The server rejects malformed identifiers
 with `400` before reserving feed capacity. A full feed or overlapping source

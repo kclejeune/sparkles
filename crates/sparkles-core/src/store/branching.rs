@@ -4514,23 +4514,6 @@ impl Store {
             } else {
                 dataset
             };
-            // A linked child must refuse readers that cannot open its base.
-            let dataset = if !build
-                && let Some(base) = start.segments.first()
-                && base.dir(root).join("meta.json").try_exists()?
-                && let Some(d) = crate::builder::read_index_meta(&base.dir(root), None)?.directory
-            {
-                // A configured upstream may evict after the link is installed.
-                let reader = if self.tier_binding.is_some() {
-                    d.reader().max(super::tier::READER)
-                } else {
-                    d.reader()
-                };
-                commit::require_reader(root, reader)?;
-                commit::with_reader(&dataset, reader)?
-            } else {
-                dataset
-            };
             // the first generation is gen-0001, linked or built (0 names in-memory ones)
             let gen_no: u32 = 1;
             let gen_name = format!("gen-{gen_no:04}");
@@ -4540,7 +4523,7 @@ impl Store {
                 generation: gen_no,
                 ..start.commit
             };
-            if build {
+            let (meta, stats_dir) = if build {
                 let snap = start.snapshot.clone().expect("a build has the state");
                 let meta = up.build_from_snapshot(
                     &gdir,
@@ -4552,7 +4535,7 @@ impl Store {
                     |_| Ok(true),
                     || {},
                 )?;
-                let _ = meta;
+                (meta, gdir.clone())
             } else {
                 let link = LinkFile {
                     format: 1,
@@ -4565,22 +4548,20 @@ impl Store {
                     &serde_json::to_vec_pretty(&link).expect("serializes"),
                 )?;
                 write_synced(&gdir.join("delta.vocab"), &[])?;
-            }
-            let stats_dir = if build {
-                gdir.clone()
-            } else {
-                start
+                let base = start
                     .segments
                     .first()
                     .expect("linked branch base")
-                    .dir(root)
+                    .dir(root);
+                (crate::builder::read_index_meta(&base, None)?, base)
             };
-            let dataset = if stats_dir.join("stats.bin").try_exists()? {
-                commit::require_reader(root, crate::builder::binary::READER)?;
-                commit::with_reader(&dataset, crate::builder::binary::READER)?
-            } else {
-                dataset
-            };
+            // A linked child must refuse readers that cannot open its base.
+            let mut reader = meta.required_reader(stats_dir.join("stats.bin").try_exists()?);
+            if !build && meta.directory.is_some() && self.tier_binding.is_some() {
+                reader = reader.max(super::tier::READER);
+            }
+            commit::require_reader(root, reader)?;
+            let dataset = commit::with_reader(&dataset, reader)?;
             write_synced(&tmp.join("dataset.json"), &dataset)?;
             super::wal::create(
                 &gdir.join("wal.log"),

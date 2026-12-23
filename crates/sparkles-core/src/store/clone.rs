@@ -265,17 +265,13 @@ impl Store {
         } else {
             commit::clone_dataset_file_bytes(id, now, forked_from)
         };
-        let dataset_bytes = if built.meta.has_feature(crate::builder::FEATURE_BP128) {
-            commit::with_reader(&dataset_bytes, crate::format6::BP128_READER)?
-        } else if gdir.join("stats.bin").try_exists()? {
-            commit::with_reader(&dataset_bytes, crate::builder::binary::READER)?
-        } else if built.meta.directory.is_some() {
-            commit::with_reader(&dataset_bytes, crate::format6::READER)?
-        } else if cap.sources.is_some() {
-            commit::with_reader(&dataset_bytes, super::source_manifests::READER)?
-        } else {
-            dataset_bytes
-        };
+        let mut reader = built
+            .meta
+            .required_reader(gdir.join("stats.bin").try_exists()?);
+        if cap.sources.is_some() {
+            reader = reader.max(super::source_manifests::READER);
+        }
+        let dataset_bytes = commit::with_reader(&dataset_bytes, reader)?;
         write_atomic(&dir.join("dataset.json"), &dataset_bytes)?;
         let commit_bytes = if let Some(activated) = cap.activated.take() {
             let installed = match activated.managed_state.as_ref() {

@@ -3,7 +3,7 @@
 use super::*;
 use crate::budgeted::Unlimited;
 use crate::format6::{
-    self, Directory, File as Descriptor, Partition, Range, bad, key_hex,
+    Directory, File as Descriptor, Partition, Range, bad, key_hex,
     writer::{Build, binary_stats, sidecar, targets},
 };
 use crate::vocab::VocabRank;
@@ -504,6 +504,17 @@ pub(in crate::store) fn compact(
 ) -> Result<std::result::Result<(IndexMeta, u64, u64), String>> {
     let g = &snap.generation;
     let old = g.meta.directory.as_deref().unwrap();
+    if g.meta.virtual_gspo() {
+        // A first named insert is served from Delta until a full fold builds
+        // the seventh physical order. Never patch GSPO from SPO bytes.
+        let inserts = &snap.delta.ins[Perm::Gspo.index()];
+        let graph = Id::DEFAULT_GRAPH.0;
+        if inserts.count_range([graph, 0, 0, 0]..=[graph, u64::MAX, u64::MAX, u64::MAX])
+            != inserts.len()
+        {
+            return Ok(Err("named graph requires physical GSPO".into()));
+        }
+    }
     if g.dir.is_none() || g.vocab.is_empty() {
         return Ok(Err("no partitioned base vocabulary".into()));
     }
@@ -532,7 +543,7 @@ pub(in crate::store) fn compact(
     let quads = (g.meta.quads + snap.delta.inserts() as u64)
         .checked_sub(snap.delta.deletes() as u64)
         .ok_or_else(|| bad("negative row count"))?;
-    store.require_generation_reader(crate::format6::READER)?;
+
     fs::create_dir_all(dir)?;
     let scratch = tempfile::tempdir_in(dir)?;
     let c = Candidate {
@@ -565,6 +576,9 @@ pub(in crate::store) fn compact(
     let mut copied = 0;
     let mut rewritten = 0;
     for (perm, out) in d.permutations.outputs() {
+        if perm == Perm::Gspo && g.meta.virtual_gspo() {
+            continue;
+        }
         let (ranges, n) = c.permutation(old.permutations.get(perm), snap, perm, blocks)?;
         copied += n;
         rewritten += g.perm(perm).blocks.len() as u64 - n;
@@ -593,9 +607,8 @@ pub(in crate::store) fn compact(
         patterns,
         reifiers,
     );
-    d.attach(&mut meta, || {
-        store.require_generation_reader(format6::BP128_READER)
-    })?;
+    d.attach(&mut meta)?;
+    store.require_generation_reader(meta.required_reader(false))?;
     IndexMeta::sync_generation(dir, meta.encoded()?, || Ok(()))?;
     Ok(Ok((meta, rewritten, copied)))
 }

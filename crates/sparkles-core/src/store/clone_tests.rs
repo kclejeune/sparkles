@@ -727,3 +727,193 @@ fn format5_copies_require_the_mapped_file_at_its_declared_path() {
     std::fs::rename(held, path).unwrap();
     assert!(store.backup_capture("ok").is_ok());
 }
+
+#[test]
+fn format6_default_gspo_closure_and_named_transition() {
+    use crate::index::{BlockCache, Perm};
+    use crate::store::{CompactOptions, PartialMode};
+    if !*crate::format6::WRITE_DEFAULT_GSPO {
+        for packed in ["0", "1"] {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("format6_default_gspo_closure_and_named_transition")
+                    .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "1")
+                    .env("SPARKLES_FORMAT6_BP128", packed)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("primary");
+    let mut opts = StoreOptions::default();
+    if std::env::var("SPARKLES_FORMAT6_BP128").as_deref() == Ok("1") {
+        // Exercise the external merge path as well as the resident build.
+        opts.build.batch_quads = Some(2048);
+        opts.build.sort_mem_quads = Some(4096);
+    }
+    let store = Store::open(&root, opts).unwrap();
+    let options = CompactOptions {
+        format6: true,
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    };
+    store.compact_with(&options).unwrap();
+    assert!(store.snapshot().generation.meta.virtual_gspo());
+    let mut input = String::new();
+    for n in 0..32769 {
+        use std::fmt::Write;
+        writeln!(input, "<urn:s{}> <urn:p{}> {n} .", n % 37, n % 5).unwrap();
+    }
+    load(&store, &input);
+    let snap = store.snapshot();
+    let g = &snap.generation;
+    assert!(g.meta.virtual_gspo());
+    assert_eq!(g.stats.graphs, [(Id::DEFAULT_GRAPH.0, 32769)]);
+    let d = g.meta.directory.as_ref().unwrap();
+    assert!(d.permutations.gspo.is_empty());
+    assert!(!d.files().iter().any(|(n, _)| n.starts_with("gspo-")));
+    let mut bad = g.meta.clone();
+    bad.features
+        .retain(|f| f != crate::builder::FEATURE_DEFAULT_GSPO);
+    assert!(
+        crate::builder::parse_index_meta(&bad.encoded().unwrap(), "missing feature", None).is_err()
+    );
+    let mut bad = g.meta.clone();
+    bad.directory.as_mut().unwrap().permutations.gspo = d.permutations.spo.clone();
+    assert!(
+        crate::builder::parse_index_meta(&bad.encoded().unwrap(), "physical GSPO", None).is_err()
+    );
+    let spo = g.perm(Perm::Spo);
+    let idx = g.perm(Perm::Gspo);
+    let cache = BlockCache::new(8 << 20);
+    let mut keys = Vec::new();
+    for b in 0..spo.blocks.len() {
+        let block = cache.get(spo, b).unwrap();
+        let projected = cache.get(idx, b).unwrap();
+        for row in 0..block.len() {
+            let mut key = block.key(row);
+            key.rotate_right(1);
+            assert_eq!(projected.key(row), key);
+            keys.push(key);
+        }
+        for part in 0..idx.segment_count(b).unwrap() {
+            let (start, end) = idx.segment_rows(b, part);
+            assert_eq!(idx.segment_first(b, part), projected.key(start));
+            for c in 0..4 {
+                let col = idx.decode_segment(b, c, part, false).unwrap();
+                assert_eq!(&col[..], &projected.cols[c][start..end]);
+            }
+        }
+    }
+    assert_eq!(keys.len(), 32769);
+    for (lo, hi) in [
+        (keys[2047], keys[2049]),
+        (keys[32767], keys[32768]),
+        ([0; 4], keys[0]),
+        ([u64::MAX; 4], [u64::MAX; 4]),
+    ] {
+        let want: Vec<_> = keys.iter().filter(|k| lo <= **k && **k <= hi).collect();
+        assert_eq!(
+            idx.count_between(&cache, &lo, &hi).unwrap(),
+            want.len() as u64
+        );
+        for mask in 1..16 {
+            let mut n = 0;
+            idx.for_each_key_range_cols(&BlockCache::new(0), &lo, &hi, mask, |block, a, z| {
+                for i in a..z {
+                    for (c, col) in block.cols.iter().enumerate() {
+                        if mask & (1 << c) != 0 {
+                            assert_eq!(col[i], want[n][c]);
+                        }
+                    }
+                    n += 1;
+                }
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(n, want.len());
+        }
+    }
+    drop(snap);
+    let expected = dump(&store);
+    let copy = tmp.path().join("clone");
+    store.clone_to(&copy, &CloneOptions::default()).unwrap();
+    let backup = tmp.path().join("backup");
+    store
+        .backup_capture("virtual")
+        .unwrap()
+        .write_to(&backup)
+        .unwrap();
+    let archive = tmp.path().join("archive");
+    let mut bytes = Vec::new();
+    store
+        .export_archive(&mut bytes, &Default::default())
+        .unwrap();
+    Store::import_archive(
+        &bytes[..],
+        &archive,
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    for path in [&copy, &backup, &archive] {
+        let value =
+            serde_json::from_slice(&std::fs::read(path.join("dataset.json")).unwrap()).unwrap();
+        assert!(matches!(
+            crate::commit::check_dataset_value_as(&value, 18),
+            Err(crate::Error::Unsupported(_))
+        ));
+        assert_eq!(
+            crate::commit::read_dataset_versions(path)
+                .unwrap()
+                .unwrap()
+                .minimum_reader,
+            19
+        );
+        let reopened = checked(path);
+        assert!(reopened.snapshot().generation.meta.virtual_gspo());
+        assert_eq!(dump(&reopened), expected);
+    }
+    store.create_branch("linked", &Default::default()).unwrap();
+    let linked = store.branch("linked").unwrap();
+    assert_eq!(
+        crate::commit::read_dataset_versions(linked.root().unwrap())
+            .unwrap()
+            .unwrap()
+            .minimum_reader,
+        19
+    );
+    assert_eq!(dump(&linked), expected);
+    upd(
+        &store,
+        "INSERT DATA { GRAPH <urn:named> { <urn:s0> <urn:p0> 0 } }",
+    );
+    assert!(store.snapshot().generation.meta.virtual_gspo());
+    let mixed = dump(&store);
+    assert_eq!(mixed.len(), expected.len() + 1);
+    let report = store.compact_with(&options).unwrap();
+    assert_eq!(report.mode, "full");
+    assert!(report.full_reason.unwrap().contains("physical GSPO"));
+    assert!(!store.snapshot().generation.meta.virtual_gspo());
+    assert!(
+        !store
+            .snapshot()
+            .generation
+            .meta
+            .directory
+            .as_ref()
+            .unwrap()
+            .permutations
+            .gspo
+            .is_empty()
+    );
+    assert_eq!(dump(&linked), expected);
+    drop(linked);
+    drop(store);
+    let store = checked(&root);
+    assert_eq!(dump(&store), mixed);
+    assert_eq!(dump(&store.branch("linked").unwrap()), expected);
+}

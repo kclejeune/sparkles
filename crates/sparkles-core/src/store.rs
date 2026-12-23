@@ -12149,7 +12149,16 @@ impl Store {
                 change_bytes = remaining;
             }
             builder.add_prefixes(self.prefixes());
-            let meta = builder.finish().map_err(SparqlLoadError::Store)?;
+            let meta = if self.root.is_some() && snap.generation.meta.prefer_virtual_gspo() {
+                builder.finish_partitioned(
+                    self.dataset_id(),
+                    commit::generation_number(&name),
+                    true,
+                )
+            } else {
+                builder.finish()
+            }
+            .map_err(SparqlLoadError::Store)?;
             // a write stopped while it was built publishes nothing
             if let Some(i) = &interrupt {
                 i().map_err(SparqlLoadError::Store)?;
@@ -12196,15 +12205,10 @@ impl Store {
         let name = generation.name.as_str();
         // The new generation can be a bulk load, compaction, relink or replica
         // adoption. Protect both a branch and its family before CURRENT moves.
-        let required = if generation.meta.has_feature(crate::builder::FEATURE_BP128) {
-            Some(crate::format6::BP128_READER)
-        } else {
-            generation
-                .stats
-                .has_mapped_sets()
-                .then_some(crate::builder::binary::READER)
-        };
-        if let Some(reader) = required {
+        let reader = generation
+            .meta
+            .required_reader(generation.stats.has_mapped_sets());
+        if reader > commit::OLDEST_DATASET_READER {
             self.require_generation_reader(reader)
                 .map_err(|error| SwitchFailed {
                     error,

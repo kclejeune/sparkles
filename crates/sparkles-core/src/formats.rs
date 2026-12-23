@@ -202,6 +202,7 @@ pub const DATASET: FileKind = FileKind {
         crate::store::tier::READER,
         crate::builder::binary::READER,
         crate::format6::BP128_READER,
+        crate::format6::DEFAULT_GSPO_READER,
     ],
 };
 
@@ -232,7 +233,7 @@ pub const SEGMENT_CACHE: FileKind = FileKind {
 pub const INDEX: FileKind = FileKind {
     id: "index",
     files: "gen-*/meta.json and the index files",
-    marker: "`format_version` of meta.json and its `features`, including bp128-columns for BP01 ranges",
+    marker: "`format_version` of meta.json and its `features`, including bp128-columns and default-gspo-v1",
     class: Class::Primary,
     writes: crate::builder::FORMAT_VERSION,
     reads: READABLE_INDEX_FORMATS,

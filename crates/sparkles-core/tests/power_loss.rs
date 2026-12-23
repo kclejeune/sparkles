@@ -35,10 +35,9 @@
 //! store's own files meet, not every one a file system allows. The shim records a file's
 //! creation after its `open` returns, and decides that a file is new by a check before
 //! the open, so a concurrent first write to the new file can be logged before its
-//! creation. A lost rename is modelled for the exact path it moved, so writes under a
-//! renamed directory are not redirected, and no test renames a directory. Writes to a
-//! file after its unlink are logged under its `(deleted)` path. `mkdir` is not recorded,
-//! so a lost directory creation is not modelled. Pending directory operations survive as
+//! creation. A lost move redirects later writes under the destination back to the
+//! source. Hard links share data and sync coverage. Writes after unlink can
+//! still be logged under a deleted name. Pending directory operations survive as
 //! an in-order prefix, as in the metadata journals of ext4 and XFS.
 //!
 //! `SPARKLES_POWER_LOSS_POINTS` sets the number of crash points per configuration (default
@@ -618,6 +617,13 @@ enum Rec {
         path: String,
         failed: bool,
     },
+    Link {
+        path: String,
+        to: String,
+    },
+    Mkdir {
+        path: String,
+    },
     Rename {
         path: String,
         to: String,
@@ -651,7 +657,7 @@ fn parse_log(buf: &[u8]) -> Vec<Rec> {
         let path = String::from_utf8_lossy(&buf[p + 4..p + 4 + pl]).to_string();
         let off = u64::from_le_bytes(buf[p + 4 + pl..p + 12 + pl].try_into().unwrap());
         let len = u64::from_le_bytes(buf[p + 12 + pl..p + 20 + pl].try_into().unwrap());
-        let body = if matches!(kind, 1 | 6) {
+        let body = if matches!(kind, 1 | 6 | 9) {
             let Ok(body) = usize::try_from(len) else {
                 break;
             };
@@ -686,13 +692,18 @@ fn parse_log(buf: &[u8]) -> Vec<Rec> {
                 path,
                 failed: flag == 1,
             },
-            6 => {
+            6 | 9 => {
                 let to = String::from_utf8_lossy(&buf[p..p + len as usize]).to_string();
                 p += len as usize;
-                Rec::Rename { path, to }
+                if kind == 9 {
+                    Rec::Link { path, to }
+                } else {
+                    Rec::Rename { path, to }
+                }
             }
             7 => Rec::Unlink { path },
             8 => Rec::Create { path },
+            10 => Rec::Mkdir { path },
             k => panic!("unknown record kind {k}"),
         });
     }
@@ -876,6 +887,8 @@ struct FileModel {
 }
 
 enum DirKind {
+    Link(String),
+    Mkdir,
     Create,
     Rename(String),
     Unlink,
@@ -884,27 +897,16 @@ enum DirKind {
 /// A directory operation: durable once a synchronization of its directory that began
 /// after it succeeds.
 struct DirOp {
+    parent: usize,
     kind: DirKind,
     path: String,
     state: State,
 }
 
-impl DirOp {
-    /// The directory whose synchronization makes the operation durable: the new name's
-    /// for a rename.
-    fn dir(&self) -> &str {
-        let p = match &self.kind {
-            DirKind::Rename(to) => to,
-            _ => &self.path,
-        };
-        Path::new(p).parent().and_then(Path::to_str).unwrap_or("")
-    }
-}
-
 /// One step of the replay, in the order the process issued it.
 enum Ev {
     /// the `n`th operation on a file's data
-    Data(String, usize),
+    Data(String, usize, usize),
     /// the `n`th directory operation
     Dir(usize),
 }
@@ -912,7 +914,8 @@ enum Ev {
 /// The files of the store as the writer process left them in the page cache and on the
 /// device, rebuilt record by record.
 struct Model {
-    files: BTreeMap<String, FileModel>,
+    files: Vec<FileModel>,
+    names: BTreeMap<PathBuf, usize>,
     dirs: Vec<DirOp>,
     /// per directory, the directory operations its running synchronization covers
     dir_covered: BTreeMap<String, Vec<usize>>,
@@ -922,22 +925,38 @@ struct Model {
 impl Model {
     fn new() -> Model {
         Model {
-            files: BTreeMap::new(),
+            files: Vec::new(),
+            names: BTreeMap::new(),
             dirs: Vec::new(),
             dir_covered: BTreeMap::new(),
             events: Vec::new(),
         }
     }
 
+    fn inode(&mut self, path: &str) -> usize {
+        *self.names.entry(path.into()).or_insert_with(|| {
+            self.files.push(FileModel::default());
+            self.files.len() - 1
+        })
+    }
+
     fn push_op(&mut self, path: &str, op: Op) {
-        let f = self.files.entry(path.to_string()).or_default();
+        let id = self.inode(path);
+        let f = &mut self.files[id];
         f.ops.push(op);
         self.events
-            .push(Ev::Data(path.to_string(), f.ops.len() - 1));
+            .push(Ev::Data(path.to_string(), id, f.ops.len() - 1));
     }
 
     fn push_dir(&mut self, kind: DirKind, path: &str) {
+        // Sync coverage follows the parent inode across directory moves.
+        let destination = match &kind {
+            DirKind::Rename(to) | DirKind::Link(to) => to.as_str(),
+            _ => path,
+        };
+        let parent = self.inode(Path::new(destination).parent().unwrap().to_str().unwrap());
         self.dirs.push(DirOp {
+            parent,
             kind,
             path: path.to_string(),
             state: State::Pending,
@@ -965,7 +984,8 @@ impl Model {
             Rec::WriteEnd {
                 path, off, written, ..
             } => {
-                let f = self.files.entry(path.clone()).or_default();
+                let id = self.inode(path);
+                let f = &mut self.files[id];
                 if let Some(op) = f
                     .ops
                     .iter_mut()
@@ -998,21 +1018,21 @@ impl Model {
                 },
             ),
             Rec::Sync { path } => {
-                let f = self.files.entry(path.clone()).or_default();
+                let id = self.inode(path);
+                let f = &mut self.files[id];
                 f.covered = (0..f.ops.len())
                     .filter(|i| f.ops[*i].returned && f.ops[*i].state == State::Pending)
                     .collect();
                 let covered = (0..self.dirs.len())
-                    .filter(|i| {
-                        self.dirs[*i].state == State::Pending && self.dirs[*i].dir() == path
-                    })
+                    .filter(|i| self.dirs[*i].state == State::Pending && self.dirs[*i].parent == id)
                     .collect();
                 self.dir_covered.insert(path.clone(), covered);
             }
             Rec::SyncEnd { path, failed } => {
                 let covered = self.dir_covered.remove(path).unwrap_or_default();
                 if !failed {
-                    let f = self.files.entry(path.clone()).or_default();
+                    let id = self.inode(path);
+                    let f = &mut self.files[id];
                     for i in std::mem::take(&mut f.covered) {
                         f.ops[i].state = State::Durable;
                     }
@@ -1021,8 +1041,36 @@ impl Model {
                     }
                 }
             }
-            Rec::Rename { path, to } => self.push_dir(DirKind::Rename(to.clone()), path),
-            Rec::Unlink { path } => self.push_dir(DirKind::Unlink, path),
+            Rec::Mkdir { path } => self.push_dir(DirKind::Mkdir, path),
+            Rec::Link { path, to } => {
+                let id = self.inode(path);
+                self.names.insert(to.into(), id);
+                self.push_dir(DirKind::Link(to.clone()), path);
+            }
+            Rec::Rename { path, to } => {
+                let moved: Vec<_> = self
+                    .names
+                    .keys()
+                    .filter(|p| p.starts_with(path))
+                    .cloned()
+                    .collect();
+                self.names.retain(|p, _| !p.starts_with(to));
+                for p in moved {
+                    let id = self.names.remove(&p).unwrap();
+                    let suffix = p.strip_prefix(path).unwrap();
+                    let dest = if suffix.as_os_str().is_empty() {
+                        PathBuf::from(to)
+                    } else {
+                        Path::new(to).join(suffix)
+                    };
+                    self.names.insert(dest, id);
+                }
+                self.push_dir(DirKind::Rename(to.clone()), path);
+            }
+            Rec::Unlink { path } => {
+                self.names.remove(Path::new(path));
+                self.push_dir(DirKind::Unlink, path);
+            }
             Rec::Create { path } => self.push_dir(DirKind::Create, path),
         }
     }
@@ -1057,45 +1105,33 @@ impl Model {
         let rel = |p: &str| -> Option<PathBuf> {
             Path::new(p).strip_prefix(&db).ok().map(Path::to_path_buf)
         };
-        // the image's files by their path under `out`: `None` once removed
-        let mut ns: BTreeMap<PathBuf, Option<Vec<u8>>> = BTreeMap::new();
-        fn load<'a>(
-            ns: &'a mut BTreeMap<PathBuf, Option<Vec<u8>>>,
-            out: &Path,
-            r: &Path,
-        ) -> &'a mut Option<Vec<u8>> {
-            ns.entry(r.to_path_buf()).or_insert_with(|| {
-                let p = out.join(r);
-                if p.is_file() {
-                    Some(std::fs::read(p).unwrap())
-                } else {
-                    None
+        // Replay into a private copy so the kernel preserves hard-link identity
+        // and moves whole subtrees, including empty directories.
+        fn redirect(path: &Path, aliases: &BTreeMap<PathBuf, PathBuf>) -> PathBuf {
+            for parent in path.ancestors() {
+                if let Some(source) = aliases.get(parent) {
+                    return if parent == path {
+                        source.clone()
+                    } else {
+                        source.join(path.strip_prefix(parent).unwrap())
+                    };
                 }
-            })
-        }
-        // every file under `r` that the base copy holds and the map does not yet
-        fn load_tree(ns: &mut BTreeMap<PathBuf, Option<Vec<u8>>>, out: &Path, r: &Path) {
-            let p = out.join(r);
-            if p.is_dir() {
-                for e in std::fs::read_dir(&p).unwrap() {
-                    let e = e.unwrap();
-                    load_tree(ns, out, &r.join(e.file_name()));
-                }
-            } else if p.is_file() {
-                load(ns, out, r);
             }
+            path.to_owned()
         }
         let mut pending_dirs = 0usize;
         // names whose rename was lost: the data the process wrote under the new name
         // went to the file that is still under the old one
         let mut alias: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-        // names whose creation was lost
-        let mut lost: std::collections::BTreeSet<PathBuf> = Default::default();
+        // An unsynced scratch name can be lost while the inode survives
+        // through a later rename into a synced destination directory. Keep
+        // such inodes outside the image until a surviving name reaches them.
+        let anonymous = tempfile::tempdir_in(root).unwrap();
         for ev in &self.events {
             match ev {
-                Ev::Data(path, i) => {
+                Ev::Data(path, id, i) => {
                     let Some(r) = rel(path) else { continue };
-                    let op = &self.files[path].ops[*i];
+                    let op = &self.files[*id].ops[*i];
                     let pages = match op.state {
                         State::Dropped => continue,
                         State::Durable => None,
@@ -1104,20 +1140,22 @@ impl Model {
                             some => some,
                         },
                     };
-                    let r = alias.get(&r).cloned().unwrap_or(r);
-                    if lost.contains(&r) || out.join(&r).is_dir() {
+                    let r = redirect(&r, &alias);
+                    let file = out.join(&r);
+                    if !file.is_file() {
                         continue;
                     }
-                    let bytes = load(&mut ns, out, &r).get_or_insert_with(Vec::new);
+                    use std::os::unix::fs::FileExt;
+                    let file = std::fs::OpenOptions::new().write(true).open(file).unwrap();
                     match &op.data {
-                        None => bytes.resize(op.off as usize, 0),
+                        None => file.set_len(op.off).unwrap(),
                         Some(d) => {
                             let end = op.off as usize + d.len();
-                            if bytes.len() < end {
-                                bytes.resize(end, 0);
+                            if file.metadata().unwrap().len() < end as u64 {
+                                file.set_len(end as u64).unwrap();
                             }
                             match &pages {
-                                None => bytes[op.off as usize..end].copy_from_slice(d),
+                                None => file.write_all_at(d, op.off).unwrap(),
                                 Some(chosen) => {
                                     // chosen[i]: the i'th 4 KiB page the write touches
                                     let first = op.off as usize / 4096;
@@ -1129,9 +1167,11 @@ impl Model {
                                         }
                                         let lo = ((first + i) * 4096).max(op.off as usize);
                                         let hi = ((first + i + 1) * 4096).min(end);
-                                        bytes[lo..hi].copy_from_slice(
+                                        file.write_all_at(
                                             &d[lo - op.off as usize..hi - op.off as usize],
-                                        );
+                                            lo as u64,
+                                        )
+                                        .unwrap();
                                     }
                                 }
                             }
@@ -1148,76 +1188,49 @@ impl Model {
                             pending_dirs <= dir_prefix
                         }
                     };
+                    let path = out.join(redirect(&r, &alias));
                     match (&d.kind, kept) {
-                        (DirKind::Create, true) => {
-                            lost.remove(&r);
-                            let f = load(&mut ns, out, &r);
-                            if f.is_none() {
-                                *f = Some(Vec::new());
-                            }
-                        }
-                        (DirKind::Create, false) => {
-                            // a file of the same name that existed before stays
-                            if load(&mut ns, out, &r).is_none() {
-                                lost.insert(r);
+                        (DirKind::Mkdir | DirKind::Create, _) => {
+                            alias.remove(&r);
+                            let path = if kept {
+                                out.join(redirect(&r, &alias))
+                            } else {
+                                let hidden = anonymous.path().join(i.to_string());
+                                alias.insert(r, hidden.clone());
+                                hidden
+                            };
+                            if path.parent().unwrap().is_dir() && !path.exists() {
+                                if matches!(d.kind, DirKind::Mkdir) {
+                                    std::fs::create_dir(path).unwrap();
+                                } else {
+                                    std::fs::File::create(path).unwrap();
+                                }
                             }
                         }
                         (DirKind::Unlink, true) => {
-                            load_tree(&mut ns, out, &r);
-                            let under: Vec<PathBuf> =
-                                ns.keys().filter(|k| k.starts_with(&r)).cloned().collect();
-                            for k in under {
-                                ns.insert(k, None);
+                            if path.is_dir() {
+                                std::fs::remove_dir_all(path).unwrap();
+                            } else if path.exists() {
+                                std::fs::remove_file(path).unwrap();
                             }
-                            ns.insert(r, None);
                         }
                         (DirKind::Unlink, false) => {}
-                        (DirKind::Rename(to), true) => {
+                        (DirKind::Rename(to) | DirKind::Link(to), _) => {
                             let Some(to) = rel(to) else { continue };
-                            load_tree(&mut ns, out, &r);
-                            load_tree(&mut ns, out, &to);
-                            // the target is replaced, a directory with its contents
-                            let old: Vec<PathBuf> =
-                                ns.keys().filter(|k| k.starts_with(&to)).cloned().collect();
-                            for k in old {
-                                ns.insert(k, None);
-                            }
-                            let moved: Vec<PathBuf> =
-                                ns.keys().filter(|k| k.starts_with(&r)).cloned().collect();
-                            for k in moved {
-                                let v = ns.insert(k.clone(), None).flatten();
-                                let dest = to.join(k.strip_prefix(&r).unwrap());
-                                ns.insert(dest, v);
-                            }
+                            let src = redirect(&r, &alias);
                             alias.remove(&to);
-                            if lost.remove(&r) {
-                                lost.insert(to);
+                            let dest = out.join(redirect(&to, &alias));
+                            if !kept || !dest.parent().unwrap().is_dir() {
+                                alias.insert(to, src);
+                            } else if out.join(&src).exists() {
+                                if matches!(d.kind, DirKind::Link(_)) {
+                                    std::fs::hard_link(out.join(src), dest).unwrap();
+                                } else {
+                                    std::fs::rename(out.join(src), dest).unwrap();
+                                }
                             }
                         }
-                        (DirKind::Rename(to), false) => {
-                            if let Some(to) = rel(to) {
-                                alias.insert(to, r);
-                            }
-                        }
                     }
-                }
-            }
-        }
-        for (r, v) in ns {
-            let p = out.join(&r);
-            match v {
-                Some(bytes) => {
-                    if let Some(parent) = p.parent() {
-                        std::fs::create_dir_all(parent).unwrap();
-                    }
-                    if p.is_dir() {
-                        std::fs::remove_dir_all(&p).unwrap();
-                    }
-                    std::fs::write(&p, bytes).unwrap();
-                }
-                None if p.is_dir() => std::fs::remove_dir_all(&p).unwrap(),
-                None => {
-                    let _ = std::fs::remove_file(&p);
                 }
             }
         }
@@ -2435,4 +2448,198 @@ fn a_single_writer_annotation_fence_fault_is_poisoning() {
         },
         "fdatasync:annotations.bin:2",
     );
+}
+
+#[test]
+fn virtual_format6_power_loss() {
+    assert!(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "format6_publication_survives_power_loss"])
+            .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "1")
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn format6_publication_survives_power_loss() {
+    use sparkles_core::store::{CompactOptions, PartialMode};
+    const KEY: &str = "SPARKLES_PL_COMPACT";
+    let conversion = std::env::var_os("SPARKLES_PL_CONVERT").is_some();
+    if let Some(db) = std::env::var_os(KEY) {
+        let s = Store::open(Path::new(&db), Default::default()).unwrap();
+        let report = s
+            .compact_with(&CompactOptions {
+                format6: true,
+                partial: Some(PartialMode::Always),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            report.mode,
+            if conversion { "full" } else { "partial" },
+            "{report:?}"
+        );
+        assert_eq!(
+            s.snapshot().generation.meta.has_feature("default-gspo-v1"),
+            std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        );
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("db");
+    let base = root.path().join("base");
+    let image = root.path().join("image");
+    let log = root.path().join("io.log");
+    {
+        let s = Store::open(&base, Default::default()).unwrap();
+        base_commit(&s, 3);
+        if !conversion {
+            s.compact_with(&CompactOptions {
+                format6: true,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let mut w = s.write_as(CommitKind::Update);
+        let ids = w.encode_quad(&quad(0, 1), &mut Default::default()).unwrap();
+        assert!(w.delete(ids).unwrap());
+        w.commit().unwrap();
+    }
+    copy_dir(&base, &db);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "format6_publication_survives_power_loss",
+            "--nocapture",
+        ])
+        .env(KEY, &db)
+        .env("LD_PRELOAD", shim())
+        .env("SPARKLES_IO_ROOT", root.path())
+        .env("SPARKLES_IO_LOG", &log)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let records = parse_log(&std::fs::read(log).unwrap());
+    if !conversion {
+        assert!(records.iter().any(|r| matches!(r, Rec::Link { .. })));
+    }
+    assert!(records.iter().any(|r| matches!(r, Rec::Mkdir { .. })));
+    let mut model = Model::new();
+    let mut published = false;
+    for (step, r) in records.into_iter().enumerate() {
+        model.apply(&r);
+        if matches!(&r,Rec::Rename{to,..} if to.ends_with("/CURRENT")) {
+            published = true;
+        }
+        if !matches!(
+            r,
+            Rec::Mkdir { .. } | Rec::Link { .. } | Rec::Rename { .. } | Rec::SyncEnd { .. }
+        ) {
+            continue;
+        }
+        for keep in [false, true] {
+            model.image(
+                &base,
+                root.path(),
+                &image,
+                if keep { model.pending_dirs() } else { 0 },
+                |_, _| keep.then(Vec::new),
+            );
+            let store = Store::open(&image, Default::default()).unwrap_or_else(|error| {
+                panic!(
+                    "step {step}, keep={keep}, published={published}, inputs at {}: {error}",
+                    root.path().display()
+                )
+            });
+            assert_eq!(store.snapshot().len(), 2);
+            assert!(holds(&store, 0, 0) && !holds(&store, 0, 1) && holds(&store, 0, 2));
+            drop(store);
+            let report = check(&image, &CheckOptions { quick: false }).unwrap();
+            assert_ne!(report.status, Status::Error, "{}", report.to_text());
+        }
+    }
+    assert!(published);
+    model.image(&base, root.path(), &image, 0, |_, _| None);
+    assert_eq!(
+        std::fs::read(image.join("CURRENT")).unwrap(),
+        std::fs::read(db.join("CURRENT")).unwrap()
+    );
+    if conversion {
+        assert_eq!(
+            sparkles_core::commit::read_dataset_versions(&image)
+                .unwrap()
+                .unwrap()
+                .minimum_reader,
+            19
+        );
+    }
+}
+
+#[test]
+fn virtual_format6_conversion_power_loss() {
+    assert!(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "format6_publication_survives_power_loss"])
+            .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "1")
+            .env("SPARKLES_PL_CONVERT", "1")
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn shim_replays_directory_moves_and_linked_writes() {
+    const KEY: &str = "SPARKLES_PL_MOVE";
+    if let Some(db) = std::env::var_os(KEY) {
+        let db = Path::new(&db);
+        std::fs::create_dir(db.join("stage")).unwrap();
+        std::fs::hard_link(db.join("seed"), db.join("stage/member")).unwrap();
+        std::fs::File::open(db.join("stage"))
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        std::fs::File::open(db).unwrap().sync_all().unwrap();
+        std::fs::rename(db.join("stage"), db.join("installed")).unwrap();
+        std::fs::write(db.join("installed/member"), b"new").unwrap();
+        std::fs::File::open(db.join("seed"))
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    let db = root.path().join("db");
+    let image = root.path().join("image");
+    let log = root.path().join("io.log");
+    std::fs::create_dir(&base).unwrap();
+    std::fs::write(base.join("seed"), b"old").unwrap();
+    copy_dir(&base, &db);
+    assert!(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "shim_replays_directory_moves_and_linked_writes"])
+            .env(KEY, &db)
+            .env("LD_PRELOAD", shim())
+            .env("SPARKLES_IO_ROOT", root.path())
+            .env("SPARKLES_IO_LOG", &log)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut model = Model::new();
+    for r in parse_log(&std::fs::read(log).unwrap()) {
+        model.apply(&r);
+    }
+    for (prefix, dir) in [(0, "stage"), (1, "installed")] {
+        model.image(&base, root.path(), &image, prefix, |_, _| None);
+        assert_eq!(std::fs::read(image.join("seed")).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(image.join(dir).join("member")).unwrap(),
+            b"new"
+        );
+    }
 }

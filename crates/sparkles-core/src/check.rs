@@ -1069,6 +1069,29 @@ impl Checker<'_> {
                 &mut crate::budgeted::Unlimited,
             )?;
             let mut digest = (0u64, 0u64);
+            if self.full
+                && perm == Perm::Gspo
+                && self
+                    .meta
+                    .as_ref()
+                    .unwrap()
+                    .has_feature(crate::builder::FEATURE_DEFAULT_GSPO)
+            {
+                let mut previous = None;
+                for b in 0..index.blocks.len() {
+                    let block = index.decode_block(b)?;
+                    for row in 0..index.blocks[b].rows as usize {
+                        let key = block.key(row);
+                        if key[0] != Id::DEFAULT_GRAPH.0 || previous.is_some_and(|k| k >= key) {
+                            return Err(Error::Corrupt("invalid virtual GSPO row".into()));
+                        }
+                        previous = Some(key);
+                        let (a, h) = quad_hash(&perm.to_quad(&key));
+                        digest.0 = digest.0.wrapping_add(a);
+                        digest.1 = digest.1.wrapping_add(h);
+                    }
+                }
+            }
             for r in d.permutations.get(perm) {
                 let stem = r.owner.stem(perm.name());
                 let scan =
@@ -1103,7 +1126,7 @@ impl Checker<'_> {
             self.checks
                 .push(summary.done(format!("{} rows", index.rows)));
         }
-        self.checks.push(totals.done("7 ranged permutations"));
+        self.checks.push(totals.done("7 logical permutations"));
         Ok(())
     }
 

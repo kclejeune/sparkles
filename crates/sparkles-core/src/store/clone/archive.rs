@@ -317,17 +317,22 @@ impl Store {
         }
         encoder.flush()?;
         drop(encoder);
-        let meta = builder.finish()?;
+        let id = uuid::Uuid::new_v4();
+        let meta = if *crate::format6::WRITE_DEFAULT_GSPO {
+            builder.finish_partitioned(id, 1, true)?
+        } else {
+            builder.finish()?
+        };
         if meta.quads != count {
             return Err(Error::invalid("archive contains duplicate quads"));
         }
-        let id = uuid::Uuid::new_v4();
         let now = commit::now_ms().max(h.timestamp_ms);
         let root = root_commit(now, count, 1);
         let mut dataset = commit::clone_dataset_file_bytes(id, now, h.source);
-        if gen_dir.join("stats.bin").try_exists()? {
-            dataset = commit::with_reader(&dataset, crate::builder::binary::READER)?;
-        }
+        dataset = commit::with_reader(
+            &dataset,
+            meta.required_reader(gen_dir.join("stats.bin").try_exists()?),
+        )?;
         write_atomic(&dir.join("dataset.json"), &dataset)?;
         // Keep the fork pointer compatible with other clones. The informational
         // origin also identifies the branch whose sequence number it names.

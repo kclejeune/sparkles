@@ -1426,6 +1426,18 @@ impl CapturedOriginal {
 }
 
 impl BackupCapture {
+    /// Reader barrier of the captured bytes, including any capture-only upgrades.
+    pub fn minimum_reader(&self) -> Result<u32> {
+        let Some(FileSource::Bytes(bytes)) = self.file("dataset.json").map(|f| &f.src) else {
+            return Err(Error::Corrupt("missing captured dataset.json".into()));
+        };
+        Ok(crate::commit::dataset_identity_reader_and_history_with(
+            bytes,
+            &mut crate::budgeted::Unlimited,
+        )?
+        .1)
+    }
+
     /// Enumerate a Format 6 closure only after all immutable members have
     /// been verified. Legacy generations keep their existing file selection.
     #[doc(hidden)]
@@ -1681,17 +1693,20 @@ const OPTIONAL_META: [&str; 18] = [
 
 // A prune can install a checkpoint after the capture read dataset.json.
 // Fence the actual file set, including materialized and memory snapshots.
-fn protect_capture_reader(files: &mut [CapturedFile]) -> Result<()> {
-    let reader = if files.iter().any(|f| f.path.ends_with("/stats.bin")) {
-        crate::builder::binary::READER
-    } else if files
+fn protect_capture_reader(
+    files: &mut [CapturedFile],
+    meta: &crate::builder::IndexMeta,
+) -> Result<()> {
+    let mut reader = meta.required_reader(files.iter().any(|f| f.path.ends_with("/stats.bin")));
+    if files
         .iter()
         .any(|f| f.path == super::source_manifests::CURRENT)
     {
-        super::source_manifests::READER
-    } else {
+        reader = reader.max(super::source_manifests::READER);
+    }
+    if reader == crate::commit::OLDEST_DATASET_READER {
         return Ok(());
-    };
+    }
     let dataset = files
         .iter_mut()
         .find(|f| f.path == "dataset.json")
@@ -2626,7 +2641,7 @@ impl Store {
                 ));
             }
         }
-        protect_capture_reader(&mut files)?;
+        protect_capture_reader(&mut files, &meta)?;
         report(1.0, "built");
         check_preparation()?;
         Ok((
@@ -3170,7 +3185,7 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         }
-        protect_capture_reader(&mut files)?;
+        protect_capture_reader(&mut files, &snap.generation.meta)?;
         control.check()?;
         check_preparation()?;
         if !self.same_managed_state(&managed_state) {

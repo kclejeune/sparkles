@@ -975,7 +975,10 @@ impl Store {
             return Ok(false);
         }
         let head = self.snapshot();
-        if head.is_empty()
+        // Partitioned member origins need the final generation number.
+        // Use the locked bulk builder, which assigns it before encoding.
+        if head.generation.meta.prefer_virtual_gspo()
+            || head.is_empty()
             || head.mask.is_some()
             || head.generation.link.is_some()
             || head.generation.perm(Perm::Spo).blocks.is_empty()

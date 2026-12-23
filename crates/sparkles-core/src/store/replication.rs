@@ -2363,6 +2363,7 @@ impl Store {
 
         // Pre-validate staged directory outside the writer lock (format, features, check).
         commit::check_dataset_compatibility(staged)?;
+        let (staged_current, staged_meta, _) = crate::replication::staged_index(staged)?;
         crate::formats::check_dataset_dir(staged)?;
         let staged_id = commit::read_dataset_file(staged)?
             .ok_or_else(|| Error::Corrupt("staged copy missing dataset.json".into()))?;
@@ -2388,21 +2389,10 @@ impl Store {
             )));
         }
 
-        let staged_current = std::fs::read_to_string(staged.join("CURRENT"))
-            .map_err(|e| Error::Corrupt(format!("staged copy missing CURRENT: {e}")))?
-            .trim()
-            .to_string();
         let staged_gen_dir = staged.join(&staged_current);
-        if !staged_gen_dir.is_dir() {
-            return Err(Error::Corrupt(format!(
-                "staged generation directory {staged_current} missing"
-            )));
-        }
-        let staged_meta = crate::builder::read_index_meta(&staged_gen_dir, None)?;
-        if let Some(d) = &staged_meta.directory {
-            d.verify(&staged_gen_dir, true, || Ok(()))?;
-            self.require_generation_reader(d.reader())?;
-        }
+        self.require_generation_reader(
+            staged_meta.required_reader(staged_gen_dir.join("stats.bin").try_exists()?),
+        )?;
         let staged_catalog = commit::read_catalog(&staged.join("commits.bin"))?
             .ok_or_else(|| Error::Corrupt("staged copy missing valid commits.bin".into()))?;
         if staged_catalog.0 != local_id {
@@ -3529,6 +3519,22 @@ mod tests {
     }
 
     #[test]
+    fn format6_virtual_replica_adoption() {
+        if !*crate::format6::WRITE_DEFAULT_GSPO {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("format6_virtual_replica_adoption")
+                    .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        format6_replica_adoption();
+    }
+
+    #[test]
     fn format6_replica_adoption() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("replica");
@@ -3556,6 +3562,14 @@ mod tests {
         std::fs::write(&path, br#"{"format_version":999}"#).unwrap();
         assert!(replica.adopt_generation(&stage).is_err());
         std::fs::write(path, bytes).unwrap();
+        let dataset = stage.join("dataset.json");
+        let bytes = std::fs::read(&dataset).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["minimumReader"] = 15.into();
+        std::fs::write(&dataset, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(replica.adopt_generation(&stage).is_err());
+        assert!(replica.snapshot().is_empty());
+        std::fs::write(dataset, bytes).unwrap();
         replica.adopt_generation(&stage).unwrap();
         assert_eq!(replica.snapshot().generation.meta.format_version, 6);
         replica.snapshot().generation.stats.verify_sets().unwrap();
@@ -3566,7 +3580,10 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            if primary
+            if *crate::format6::WRITE_DEFAULT_GSPO {
+                assert!(replica.snapshot().generation.meta.virtual_gspo());
+                19
+            } else if primary
                 .snapshot()
                 .generation
                 .meta

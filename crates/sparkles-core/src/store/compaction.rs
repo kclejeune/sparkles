@@ -1588,6 +1588,13 @@ impl Store {
         } else {
             None
         };
+        let partitioned;
+        let o = if !o.format6 && snap0.generation.meta.prefer_virtual_gspo() && relink.is_none() {
+            partitioned = o.clone().with_format6(true);
+            &partitioned
+        } else {
+            o
+        };
         let build = (relink.is_none()).then(|| self.build_options(&snap0.generation));
         if self.root.is_some() {
             self.check_branch_writable()?;
@@ -2059,6 +2066,17 @@ impl Store {
             _ if o.format6 && snap.generation.meta.directory.is_none() => {
                 "conversion to Format 6 requires a full build".into()
             }
+            _ if *crate::format6::WRITE_DEFAULT_GSPO
+                && !snap.generation.meta.virtual_gspo()
+                && snap
+                    .generation
+                    .stats
+                    .graphs
+                    .iter()
+                    .all(|(g, _)| *g == crate::id::Id::DEFAULT_GRAPH.0) =>
+            {
+                "conversion to virtual GSPO requires a full build".into()
+            }
             PartialMode::Off => "partial compaction is off".to_string(),
             _ if o.max_memory_bytes.is_some()
                 || self.private_memory.is_some()
@@ -2151,9 +2169,12 @@ impl Store {
         {
             self.require_tier()?;
         }
-        if let Some(d) = &source.generation.meta.directory {
-            self.require_generation_reader(d.reader())?;
-        }
+        self.require_generation_reader(
+            source
+                .generation
+                .meta
+                .required_reader(source.generation.stats.has_mapped_sets()),
+        )?;
         let changes = main.toggles(
             main.owned_set()?,
             crate::branch::CommitRef {
@@ -2425,13 +2446,14 @@ impl Store {
         write_snapshot(&builder, snap, None, |_| Ok(true), &[])?;
         builder.add_prefixes(self.prefixes());
         let meta = if o.format6 {
-            self.require_generation_reader(crate::format6::READER)?;
             let number =
                 commit::generation_number(dir.file_name().and_then(|n| n.to_str()).unwrap_or(""));
-            let meta = builder.finish_format6(self.dataset_id(), number)?;
-            if meta.has_feature(crate::builder::FEATURE_BP128) {
-                self.require_generation_reader(crate::format6::BP128_READER)?;
-            }
+            let meta = builder.finish_partitioned(
+                self.dataset_id(),
+                number,
+                snap.generation.meta.prefer_virtual_gspo(),
+            )?;
+            self.require_generation_reader(meta.required_reader(false))?;
             meta
         } else {
             builder.finish()?

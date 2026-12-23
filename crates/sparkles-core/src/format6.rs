@@ -20,7 +20,13 @@ pub(crate) mod writer;
 pub const LIMIT: u64 = 64 << 20;
 pub const READER: u32 = 15;
 pub(crate) const BP128_READER: u32 = 18;
+pub(crate) const DEFAULT_GSPO_READER: u32 = 19;
 pub const VERSION: u32 = 6;
+
+// Like BP01, this experimental writer is selected at process startup.
+pub(crate) static WRITE_DEFAULT_GSPO: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref() == Some(std::ffi::OsStr::new("1"))
+});
 
 pub(crate) fn bad(reason: &str) -> Error {
     Error::Corrupt(format!("index directory: {reason}"))
@@ -128,6 +134,9 @@ pub(crate) fn parse<C: BudgetControl>(
             .ok_or_else(|| bad("missing or invalid Format 6 directory"))?;
         directory.validate(meta)?;
     } else {
+        if meta.has_feature(crate::builder::FEATURE_DEFAULT_GSPO) {
+            return Err(bad("default-gspo-v1 requires Format 6"));
+        }
         if meta.has_feature(crate::builder::FEATURE_BP128) {
             return Err(bad("bp128-columns requires Format 6"));
         }
@@ -326,6 +335,8 @@ impl Directory {
     pub(crate) fn reader(&self) -> u32 {
         if self.has_packed_ranges() {
             BP128_READER
+        } else if self.stats_binary.is_some() {
+            crate::builder::binary::READER
         } else {
             READER
         }
@@ -342,6 +353,7 @@ impl Directory {
 
     pub fn validate(&self, m: &IndexMeta) -> Result<()> {
         use crate::builder::{FEATURE_FSST_VOCAB, FEATURE_VOCAB_DIGEST};
+        let virtual_gspo = m.has_feature(crate::builder::FEATURE_DEFAULT_GSPO);
         let packed = m.has_feature(crate::builder::FEATURE_BP128);
         if self.shift > 59
             || m.terms >= 1 << 60
@@ -351,7 +363,9 @@ impl Directory {
             || m.has_feature(FEATURE_FSST_VOCAB)
                 != self.partitions.iter().any(|p| p.codec == VocabCodec::Fsst)
             || m.features.len()
-                != 1 + usize::from(m.has_feature(FEATURE_FSST_VOCAB)) + usize::from(packed)
+                != 1 + usize::from(m.has_feature(FEATURE_FSST_VOCAB))
+                    + usize::from(packed)
+                    + usize::from(virtual_gspo)
         {
             return Err(bad("shift, date or features"));
         }
@@ -408,8 +422,20 @@ impl Directory {
         let mut has_packed_ranges = false;
         for perm in Perm::ALL {
             let ranges = self.permutations.get(perm);
+            if virtual_gspo && perm == Perm::Gspo {
+                if !ranges.is_empty() {
+                    return Err(bad("virtual GSPO has physical ranges"));
+                }
+                continue;
+            }
             let mut rows = 0u64;
             for (i, r) in ranges.iter().enumerate() {
+                if virtual_gspo
+                    && (r.first[3] != crate::id::Id::DEFAULT_GRAPH.0
+                        || r.last[3] != crate::id::Id::DEFAULT_GRAPH.0)
+                {
+                    return Err(bad("non-default range fence with virtual GSPO"));
+                }
                 claim(&r.owner, perm.name())?;
                 match r.codec {
                     Codec::Unsupported => return Err(bad("unsupported range codec version")),

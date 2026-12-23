@@ -13,7 +13,8 @@ pub(super) struct Reuse<'a> {
 
 impl PermIndex {
     pub(crate) fn patchable(&self, b: usize, shift: u8) -> bool {
-        self.shift == shift
+        !self.segs.default_gspo
+            && self.shift == shift
             && self.segs.seg_rows == SEG_ROWS
             && self.segs.packed(b) == (shift != 0 && *bp128::WRITE)
     }

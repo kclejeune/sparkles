@@ -4553,6 +4553,16 @@ fn r5_p31_merges_of_until_respects_no_wait_and_deadline_under_merges_lock() {
 
 #[test]
 fn format6_relink_raises_the_existing_branch_reader_floor() {
+    if !*crate::format6::WRITE_DEFAULT_GSPO {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("format6_relink_raises_the_existing_branch_reader_floor")
+                .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     let (dir, main) = setup();
     // Link to the initial inline generation so the relink must raise the reader.
     main.create_branch("dev", &Default::default()).unwrap();
@@ -4575,13 +4585,16 @@ fn format6_relink_raises_the_existing_branch_reader_floor() {
     apply(&main, "+<urn:extra> <urn:p> <urn:e> .");
     assert_eq!(main.compact_with(&o).unwrap().mode, "partial");
     main.relink_branch("dev", &Default::default()).unwrap();
-    assert!(
-        commit::read_dataset_versions(dev.root().unwrap())
-            .unwrap()
-            .unwrap()
-            .minimum_reader
-            >= crate::builder::binary::READER
-    );
+    let reader = commit::read_dataset_versions(dev.root().unwrap())
+        .unwrap()
+        .unwrap()
+        .minimum_reader;
+    if *crate::format6::WRITE_DEFAULT_GSPO {
+        assert!(dev.snapshot().generation.meta.virtual_gspo());
+        assert_eq!(reader, 19);
+    } else {
+        assert!(reader >= crate::builder::binary::READER);
+    }
     assert_eq!(dump(&dev), expected);
     assert_eq!(dev.compact_with(&o).unwrap().mode, "partial");
     drop(dev);

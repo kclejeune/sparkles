@@ -161,7 +161,24 @@ impl PermIndex {
         d: &Directory,
         control: &mut C,
     ) -> Result<Self> {
-        Self::open_members(dir, perm, d.shift, d.permutations.get(perm), control)
+        // Directory::validate permits a missing nonempty order only for
+        // default-gspo-v1. An empty base has no frames to project.
+        let source = if perm == Perm::Gspo
+            && d.permutations.gspo.is_empty()
+            && !d.permutations.spo.is_empty()
+        {
+            Perm::Spo
+        } else {
+            perm
+        };
+        Self::open_source(
+            dir,
+            perm,
+            source,
+            d.shift,
+            d.permutations.get(source),
+            control,
+        )
     }
 
     pub(crate) fn open_members<C: crate::budgeted::BudgetControl>(
@@ -171,6 +188,26 @@ impl PermIndex {
         ranges: &[Range],
         control: &mut C,
     ) -> Result<Self> {
+        Self::open_source(dir, perm, perm, shift, ranges, control)
+    }
+
+    fn open_source<C: crate::budgeted::BudgetControl>(
+        dir: &Path,
+        perm: Perm,
+        source: Perm,
+        shift: u8,
+        ranges: &[Range],
+        control: &mut C,
+    ) -> Result<Self> {
+        let project = |mut key: Key| -> Result<Key> {
+            if source != perm {
+                if key[3] != Id::DEFAULT_GRAPH.0 {
+                    return Err(bad("non-default SPO fence with virtual GSPO"));
+                }
+                key.rotate_right(1);
+            }
+            Ok(key)
+        };
         let dir = dir.canonicalize()?;
         let mut metadata = crate::format6::mappings::Metadata::default();
         let mut blocks: Vec<BlockMeta> = Vec::new();
@@ -226,7 +263,7 @@ impl PermIndex {
         let mut previous = None;
         for r in ranges {
             control.check(0)?;
-            let stem = dir.join(r.owner.stem(perm.name()));
+            let stem = dir.join(r.owner.stem(source.name()));
             let end = start + r.blocks as usize;
             metadata.reserve(u64::from(r.blocks) * (size_of::<usize>() + 8) as u64)?;
             // Validate every record even when another reader already has
@@ -246,6 +283,8 @@ impl PermIndex {
                 let record = &batch[slot * META_BYTES..(slot + 1) * META_BYTES];
                 control.check(0)?;
                 let mut b = BlockMeta::read(record);
+                b.first = project(b.first)?;
+                b.last = project(b.last)?;
                 if b.rows == 0
                     || b.rows as usize > BLOCK_ROWS
                     || b.first > b.last
@@ -283,14 +322,14 @@ impl PermIndex {
             let current = &shared.as_ref().map_or(&blocks, |d| &*d.blocks)[start..end];
             if local != r.rows
                 || offset != r.dat.bytes
-                || current[0].first != r.first
-                || current.last().unwrap().last != r.last
+                || current[0].first != project(r.first)?
+                || current.last().unwrap().last != project(r.last)?
             {
                 return Err(bad("range endpoints or length"));
             }
             let child = Segments::open_with(
                 &stem.with_extension("seg"),
-                perm,
+                source,
                 current,
                 control,
                 Some(&r.seg),
@@ -310,7 +349,7 @@ impl PermIndex {
                 let mut sums = [0u64; 4];
                 let mut last = None;
                 for s in 0..child.count(b) {
-                    let key = child.first_key(b, s);
+                    let key = project(child.first_key(b, s))?;
                     if (s == 0 && key != m.first) || key > m.last || last.is_some_and(|v| v >= key)
                     {
                         return Err(bad("segment fence"));
@@ -330,7 +369,7 @@ impl PermIndex {
             }
             segments.children.push((start, child));
             rows = rows.checked_add(local).ok_or_else(|| bad("row overflow"))?;
-            let id = (r.owner.build, r.owner.slot, perm);
+            let id = (r.owner.build, r.owner.slot, source);
             let mut table = SHARED.lock();
             let physical = if let Some(old) = table.get(&id).and_then(Weak::upgrade) {
                 if old.descriptor != *r || old.shift != shift {
@@ -351,7 +390,7 @@ impl PermIndex {
             };
             drop(table);
             members.push(Member {
-                slot: crate::store::tier::Slot::open(&stem.with_extension("dat"), perm, r)?,
+                slot: crate::store::tier::Slot::open(&stem.with_extension("dat"), source, r)?,
                 start,
                 path: stem.with_extension("dat"),
                 physical,
@@ -359,6 +398,7 @@ impl PermIndex {
             });
             start = end;
         }
+        segments.default_gspo = source != perm;
         segments.sparse_reads = control.filled(count)?;
         let directory = shared.unwrap_or_else(|| {
             Arc::new(BlockDirectory {
@@ -443,6 +483,10 @@ impl PermIndex {
             .ok_or_else(|| Error::Corrupt("no data".into()))
     }
     pub(super) fn identity(&self, b: usize) -> (u64, usize) {
+        // Never alias projected columns with their physical SPO cache keys.
+        if self.segs.default_gspo {
+            return (self.uid, b);
+        }
         if let Some(r) = &self.ranges {
             let m = r.member(b);
             return (m.physical.uid, b - m.start);

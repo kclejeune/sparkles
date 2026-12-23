@@ -300,6 +300,30 @@ pub struct IndexMeta {
 }
 
 impl IndexMeta {
+    pub(crate) fn virtual_gspo(&self) -> bool {
+        self.has_feature(FEATURE_DEFAULT_GSPO)
+    }
+
+    pub(crate) fn prefer_virtual_gspo(&self) -> bool {
+        self.virtual_gspo() || *crate::format6::WRITE_DEFAULT_GSPO
+    }
+
+    /// Physical generation floor. Additional dataset requirements are monotonic
+    /// and stay in dataset.json when this barrier is installed.
+    pub(crate) fn required_reader(&self, binary_stats: bool) -> u32 {
+        let mut reader = self
+            .directory
+            .as_ref()
+            .map_or(crate::commit::OLDEST_DATASET_READER, |d| d.reader());
+        if self.has_feature(FEATURE_DEFAULT_GSPO) {
+            reader = reader.max(crate::format6::DEFAULT_GSPO_READER);
+        }
+        if binary_stats {
+            reader = reader.max(binary::READER);
+        }
+        reader
+    }
+
     /// Common logical metadata. The Format 6 writer attaches its physical
     /// directory only after the ranges and all sidecar descriptors are complete.
     pub(crate) fn generation(
@@ -403,8 +427,16 @@ pub const FEATURE_VOCAB_DIGEST: &str = "vocab-idx-digest";
 /// A Format 6 generation with at least one BP01 column range.
 pub(crate) const FEATURE_BP128: &str = "bp128-columns";
 
+/// GSPO projects the single default graph from physical SPO ranges.
+pub(crate) const FEATURE_DEFAULT_GSPO: &str = "default-gspo-v1";
+
 /// The features this build reads.
-pub const KNOWN_FEATURES: &[&str] = &[FEATURE_FSST_VOCAB, FEATURE_VOCAB_DIGEST, FEATURE_BP128];
+pub const KNOWN_FEATURES: &[&str] = &[
+    FEATURE_FSST_VOCAB,
+    FEATURE_VOCAB_DIGEST,
+    FEATURE_BP128,
+    FEATURE_DEFAULT_GSPO,
+];
 
 /// How the base vocabulary stores the suffixes of its front-coded keys (spec X11 §4.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1256,19 +1288,32 @@ impl Builder {
 
     /// Run the merge / sort phases and write the generation. Returns index metadata.
     pub fn finish(self) -> Result<IndexMeta> {
-        self.finish_as(None)
+        self.finish_as(None, false)
     }
 
     /// Opt in to a full partitioned generation. The caller supplies its
     /// physical origin and raises any containing dataset's reader floor.
     pub fn finish_format6(self, dataset: uuid::Uuid, generation: u32) -> Result<IndexMeta> {
+        self.finish_partitioned(dataset, generation, *crate::format6::WRITE_DEFAULT_GSPO)
+    }
+
+    pub(crate) fn finish_partitioned(
+        self,
+        dataset: uuid::Uuid,
+        generation: u32,
+        prefer_virtual: bool,
+    ) -> Result<IndexMeta> {
         if dataset.is_nil() {
             return Err(Error::invalid("nil dataset UUID"));
         }
-        self.finish_as(Some((dataset, generation)))
+        self.finish_as(Some((dataset, generation)), prefer_virtual)
     }
 
-    fn finish_as(mut self, origin: Option<(uuid::Uuid, u32)>) -> Result<IndexMeta> {
+    fn finish_as(
+        mut self,
+        origin: Option<(uuid::Uuid, u32)>,
+        prefer_virtual: bool,
+    ) -> Result<IndexMeta> {
         // Keep the builder and its grant on the caller for deferred wake
         // callbacks. Never occupy a compute worker while sending batches
         // or joining permutation writers that need that same pool.
@@ -1393,7 +1438,12 @@ impl Builder {
             .map(|id| id.0);
         let rdf_reifies = vocab.find_id(crate::reifiers::RDF_REIFIES_KEY);
         drop(vocab);
-        let plan = Plan::new(self.named_graphs.load(Ordering::Relaxed));
+        let named = self.named_graphs.load(Ordering::Relaxed);
+        let virtual_gspo = prefer_virtual && !named;
+        if let Some(full) = &mut self.full {
+            full.default_gspo = virtual_gspo;
+        }
+        let plan = Plan::new(named, virtual_gspo);
         let narrow = self.full.is_none() && terms <= 1 << 28 && batches.iter().all(|b| b.narrow);
         let mut resident = None;
         let mut built = if total_in
@@ -1470,6 +1520,12 @@ impl Builder {
             stats.record_permutation(perm, n)?;
         }
         let rows = stats.quads;
+        if virtual_gspo {
+            stats.record_permutation(Perm::Gspo, rows)?;
+            if rows != 0 {
+                stats.graphs.push((crate::id::Id::DEFAULT_GRAPH.0, rows));
+            }
+        }
         stats.predicates.sort_by_key(|p| p.p);
         // the patterns are written before meta.json, which publishes the generation
         let patterns = match patterns {
@@ -2006,7 +2062,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(named_graphs: bool) -> Plan {
+    fn new(named_graphs: bool, virtual_gspo: bool) -> Plan {
         let mut orders = vec![
             (Perm::Spo, vec![Perm::Sop]),
             (Perm::Osp, vec![Perm::Ops]),
@@ -2014,7 +2070,7 @@ impl Plan {
         ];
         if named_graphs {
             orders.push((Perm::Gspo, Vec::new()));
-        } else {
+        } else if !virtual_gspo {
             orders[0].1.push(Perm::Gspo);
         }
         Plan { orders }

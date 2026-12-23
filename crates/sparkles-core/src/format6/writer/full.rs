@@ -14,6 +14,7 @@ pub(crate) struct Full {
     generation: u32,
     build: Uuid,
     pub shift: u8,
+    pub default_gspo: bool,
     rows: u64,
     pub permutations: Permutations,
     partitions: Vec<Partition>,
@@ -36,6 +37,7 @@ impl Full {
             generation,
             build: Uuid::new_v4(),
             shift: 0,
+            default_gspo: false,
             rows: targets(0, input).1.saturating_mul(BLOCK_ROWS as u64),
             partitions: Vec::new(),
             permutations: Permutations::default(),
@@ -111,6 +113,10 @@ impl Full {
     ) -> Result<()> {
         let partitions = std::mem::take(&mut self.partitions);
         let permutations = std::mem::take(&mut self.permutations);
+        if self.default_gspo {
+            meta.features
+                .push(crate::builder::FEATURE_DEFAULT_GSPO.into());
+        }
         self.files(interrupt)
             .publish(meta, self.build, partitions, permutations)
     }
@@ -280,6 +286,12 @@ impl<'a> Output<'a> {
         }
     }
     pub(crate) fn push(&mut self, key: Key) -> Result<()> {
+        if self.full.default_gspo
+            && self.perm == Perm::Spo
+            && key[3] != crate::id::Id::DEFAULT_GRAPH.0
+        {
+            return Err(bad("named graph in default-only build"));
+        }
         if self.writer.is_none() {
             let mut writer = PermWriter::create(&self.full.scratch, self.perm)?;
             writer.shift = self.full.shift;

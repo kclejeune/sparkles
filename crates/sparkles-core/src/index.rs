@@ -1334,6 +1334,8 @@ impl PermWriter {
 
 /// The segment directory of a segmented permutation (`<perm>.seg`, spec X07 §6.5).
 pub(crate) struct Segments {
+    // Only the parent directory projects keys. Children retain physical offsets.
+    default_gspo: bool,
     children: Vec<(usize, Segments)>,
     map: Bytes,
     /// rows of a segment
@@ -1351,6 +1353,7 @@ pub(crate) struct Segments {
 impl Segments {
     fn empty() -> Self {
         Self {
+            default_gspo: false,
             children: Vec::new(),
             map: Bytes::Vec(Vec::new()),
             seg_rows: SEG_ROWS,
@@ -1374,6 +1377,7 @@ impl Segments {
             }
         }
         Self {
+            default_gspo: false,
             children: Vec::new(),
             map: Bytes::Vec(entries),
             seg_rows: BLOCK_ROWS,
@@ -1445,6 +1449,7 @@ impl Segments {
         let hinted = control.filled(local.div_ceil(64))?;
         let sparse_reads = control.filled(local)?;
         Ok(Segments {
+            default_gspo: false,
             children: Vec::new(),
             map: Bytes::Map(map),
             seg_rows,
@@ -1554,7 +1559,12 @@ impl Segments {
     #[inline]
     pub(crate) fn first_key(&self, b: usize, s: usize) -> Key {
         let e = self.entry(b, s);
-        std::array::from_fn(|c| u64::from_le_bytes(e[c * 8..c * 8 + 8].try_into().unwrap()))
+        let mut key: Key =
+            std::array::from_fn(|c| u64::from_le_bytes(e[c * 8..c * 8 + 8].try_into().unwrap()));
+        if self.default_gspo {
+            key.rotate_right(1);
+        }
+        key
     }
 
     /// The frame length of segment `s` of block `b` in column `c`.
@@ -1570,6 +1580,10 @@ impl Segments {
         (from, self.count(b) * SEG_ENTRY)
     }
 }
+
+/// Frame lengths and column prefix sums always use physical file order.
+#[derive(Clone, Copy)]
+struct PhysicalColumn(usize);
 
 /// Read side of one permutation.
 #[derive(Clone)]
@@ -1698,6 +1712,10 @@ impl PermIndex {
     }
 
     pub fn disk_bytes(&self) -> u64 {
+        // The SPO index already accounts for these data, metadata and segment files.
+        if self.segs.default_gspo {
+            return 0;
+        }
         self.range_bytes()
             + self.data.as_ref().map_or(0, |d| d.len() as u64)
             + (self.blocks.len() * META_BYTES) as u64
@@ -1810,8 +1828,17 @@ impl PermIndex {
         }
     }
 
+    #[inline]
+    fn physical_column(&self, logical: usize) -> PhysicalColumn {
+        PhysicalColumn(if self.segs.default_gspo {
+            [3, 0, 1, 2][logical]
+        } else {
+            logical
+        })
+    }
+
     /// The bytes of column `c` of block `b`: `(offset, length)` in the data file.
-    fn column_span(&self, b: usize, c: usize) -> (usize, usize) {
+    fn column_span(&self, b: usize, PhysicalColumn(c): PhysicalColumn) -> (usize, usize) {
         let m = &self.blocks[b];
         let off = m.offset as usize + m.col_len[..c].iter().map(|&l| l as usize).sum::<usize>();
         (off, m.col_len[c] as usize)
@@ -1821,7 +1848,9 @@ impl PermIndex {
     /// `(offset, length)`, checked to lie inside the column.
     fn frames_span(&self, b: usize, c: usize, s0: usize, s1: usize) -> Result<(usize, usize)> {
         let d = &self.segs;
-        let (off, len) = self.column_span(b, c);
+        let physical = self.physical_column(c);
+        let (off, len) = self.column_span(b, physical);
+        let PhysicalColumn(c) = physical;
         let before: usize = (0..s0).map(|s| d.frame_len(b, s, c)).sum();
         let span: usize = (s0..s1).map(|s| d.frame_len(b, s, c)).sum();
         if before + span > len {
@@ -2001,6 +2030,11 @@ impl PermIndex {
         if mask == 0 {
             return None;
         }
+        let mask = if self.segs.default_gspo {
+            (mask >> 1) | ((mask & 1) << 3)
+        } else {
+            mask
+        };
         let first = mask.trailing_zeros() as usize;
         let last = 7 - mask.leading_zeros() as usize;
         let at = |c: usize| {
@@ -2025,7 +2059,8 @@ impl PermIndex {
             mapping = self.mapping(b)?;
             &mapping
         };
-        let off = m.offset as usize + m.col_len[..c].iter().map(|&l| l as usize).sum::<usize>();
+        let physical = self.physical_column(c);
+        let (off, len) = self.column_span(b, physical);
         // this column and the block's later ones, which a scan usually decodes next: one
         // read on a cold file instead of a page fault per page
         if hint {
@@ -2033,10 +2068,13 @@ impl PermIndex {
                 IoFile::of_perm(self.perm),
                 data,
                 off,
-                m.col_len[c..].iter().map(|&l| l as usize).sum::<usize>(),
+                m.col_len[physical.0..]
+                    .iter()
+                    .map(|&l| l as usize)
+                    .sum::<usize>(),
             );
         }
-        let bytes = data.get(off..off + m.col_len[c] as usize).ok_or_else(|| {
+        let bytes = data.get(off..off + len).ok_or_else(|| {
             Error::Corrupt(format!(
                 "{}.dat: block {b} ends past the end of the file",
                 self.perm.name()
@@ -2062,6 +2100,7 @@ impl PermIndex {
     pub(crate) fn decode_block_column(&self, b: usize, c: usize, bytes: &[u8]) -> Result<Col> {
         let m = &self.blocks[b];
         let d = &self.segs;
+        let PhysicalColumn(c) = self.physical_column(c);
         // every frame into one buffer, as the block cache keeps it
         let rows = m.rows as usize;
         let mut col: Box<[u64]> = vec![0u64; rows].into_boxed_slice();
@@ -3163,6 +3202,7 @@ impl PermIndex {
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<&'a [u8]> {
         let metadata = &self.blocks[b];
+        let PhysicalColumn(column) = self.physical_column(column);
         let base = usize::try_from(metadata.offset)
             .ok()
             .and_then(|base| {

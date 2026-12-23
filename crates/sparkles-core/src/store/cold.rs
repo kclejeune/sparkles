@@ -630,6 +630,15 @@ impl super::Generation {
                 "stats.json disagrees with the generation".into(),
             ));
         }
+        if meta.virtual_gspo() {
+            let expected =
+                (meta.quads != 0).then_some((crate::id::Id::DEFAULT_GRAPH.0, meta.quads));
+            if stats.value.graphs != expected.as_slice() {
+                return Err(Error::Corrupt(
+                    "graph statistics disagree with virtual GSPO".into(),
+                ));
+            }
+        }
         let stats = if C::ACCOUNTS {
             retain_stats(stats, control)?
         } else {

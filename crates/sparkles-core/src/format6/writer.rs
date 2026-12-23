@@ -150,25 +150,22 @@ impl Build<'_> {
                 m.reifiers.as_ref().is_some_and(|p| p.bytes > 0),
             )?,
         };
+        let virtual_gspo = m.virtual_gspo();
         m.features = codec.features();
-        d.attach(m, || Ok(()))
+        if virtual_gspo {
+            m.features.push(crate::builder::FEATURE_DEFAULT_GSPO.into());
+        }
+        d.attach(m)
     }
 }
 
 impl Directory {
     /// Negotiate from the completed directory, including inherited BP01
     /// ranges. A standalone build has no live store to upgrade here.
-    pub(crate) fn attach(
-        self,
-        meta: &mut IndexMeta,
-        require_packed: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    pub(crate) fn attach(self, meta: &mut IndexMeta) -> Result<()> {
         meta.format_version = VERSION;
         self.set_codec_feature(meta);
         self.validate(meta)?;
-        if meta.has_feature(crate::builder::FEATURE_BP128) {
-            require_packed()?;
-        }
         meta.directory = Some(Box::new(self));
         Ok(())
     }
