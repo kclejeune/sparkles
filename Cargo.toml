@@ -186,6 +186,20 @@ codegen-units = 1
 [profile.release.package.sparkles-owl]
 codegen-units = 1
 
+# Fast optimized profile for local perf prototyping and scale smoke tests when dev builds are
+# too slow and full release rebuilds (single codegen unit, thin LTO, non-incremental) are too
+# expensive. Never use this profile for published benchmarks, A/B comparisons or release
+# artifacts, which require `--release` for stable codegen and inlining. Because incremental
+# compilation bypasses mbx's shared object cache for the edited crate and creates a separate
+# target/fast-release directory, prefer `--release` for clean cross-worktree builds.
+[profile.fast-release]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 256
+incremental = true
+debug = "line-tables-only"
+
 # Full debug info made each test binary about 1.3 GB, so linking and writing the 130-odd
 # test binaries dominated `cargo test`. Line tables keep file and line numbers in
 # backtraces and panics. For a debugger session that needs variables, build with
