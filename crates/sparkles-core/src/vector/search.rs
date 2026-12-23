@@ -2748,7 +2748,27 @@ impl Ctx<'_> {
                 .saturating_mul(size_of::<(f32, u32)>() as u64)
                 .saturating_add(quant_q_bytes)
                 .saturating_add(retry.bytes());
+            let raw_len = if seg.data.cold() { seg.dim } else { 0 };
+            let found_bytes = found_bytes.saturating_add((raw_len as u64).saturating_mul(4));
             let mut stage_admit = |bytes: u64| admit(found_bytes.saturating_add(bytes));
+            stage_admit(0)?;
+            let mut raw = vec![0.0; raw_len];
+            let mut rerank = |i: usize| -> Result<Option<Hit>> {
+                if raw_len == 0 {
+                    return Ok(self.hit(seg, i));
+                }
+                check()?;
+                let row = seg.data.read_row(i * seg.dim, seg.dim, &mut raw)?;
+                let [s, o, g] = seg.ids[i];
+                Ok(
+                    score(q.metric, q.query, self.qnorm, row, seg.norms[i]).map(|score| Hit {
+                        s,
+                        o,
+                        g,
+                        score,
+                    }),
+                )
+            };
 
             let mut matched_rows = 0u64;
             let mut examined = 0usize;
@@ -2790,7 +2810,7 @@ impl Ctx<'_> {
                         examined += 1;
                         if self.accepted(seg, i) {
                             info.scored += 1;
-                            if let Some(hit) = self.hit(seg, i) {
+                            if let Some(hit) = rerank(i)? {
                                 matched_rows += 1;
                                 hits.push(hit);
                             }
@@ -2838,7 +2858,7 @@ impl Ctx<'_> {
                         examined += 1;
                         if self.accepted(seg, i) {
                             info.scored += 1;
-                            if let Some(hit) = self.hit(seg, i) {
+                            if let Some(hit) = rerank(i)? {
                                 matched_rows += 1;
                                 top.push_charged(hit, &mut stage_admit)?;
                             }

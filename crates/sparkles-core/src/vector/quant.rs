@@ -7,8 +7,7 @@
 //!
 //! Traversal uses SQ8 distances only to choose HNSW candidates; every returned candidate
 //! is reranked with the exact `f32` [`super::score`] kernel, so final scores and ordering
-//! never come from quantized values. The table lives in memory alongside the graph and is
-//! counted in [`super::hnsw::Graph::bytes`], keeping the on-disk `.spkv` format unchanged.
+//! never come from quantized values. Large SQ8 indexes map the table directly from the v3 hot file.
 
 use super::Metric;
 use super::bq::{BqBuild, BqQuery, BqTable};
@@ -24,6 +23,7 @@ pub(crate) const QUANT_TAG_F16: u64 = 1;
 pub(crate) const QUANT_TAG_BQ: u64 = 2;
 /// `.spkv` v2 quantization payload tag for Product Quantization (PQ) tables.
 pub(crate) const QUANT_TAG_PQ: u64 = 3;
+const QUANT_TAG_SQ8: u64 = 4;
 
 /// Minimum vector dimension for building an SQ8 table. Shorter vectors already fit in one
 /// cache line in `f32`, where quantization overhead does not pay off.
@@ -46,12 +46,12 @@ pub(crate) struct Sq8Table {
     dim: usize,
     metric: Metric,
     /// `nodes * dim` quantized codes in `[0, 255]`, packed in node order.
-    codes: Vec<u8>,
+    pub(super) codes: Slice<u8>,
     /// `[min, scale, sum]` per node in `f64`, where `x_hat[i] = min + scale * codes[i]`
     /// and `sum = Σ x_i` (unit-normalized for [`Metric::Cosine`]). Stored in `f64` so
     /// extreme finite `f32` sums (e.g. `[1e38; 16]`) and subnormal spans never overflow
     /// or underflow to zero.
-    params: Vec<[f64; 3]>,
+    pub(super) params: Slice<[f64; 3]>,
     /// Maximum quantized L1 norm `Σ |min + scale * codes[i]|` across all rows in this
     /// table, used to bound reconstructed `Dot` distances against `f32` overflow.
     max_q_l1: f64,
@@ -106,11 +106,56 @@ impl Sq8Table {
     /// Resident heap bytes held by an `Arc<Sq8Table>`, including buffer capacities and
     /// `Arc` control-block overhead.
     pub(crate) fn bytes(&self) -> u64 {
-        (self.codes.capacity() as u64)
-            .saturating_add(
-                (self.params.capacity() as u64).saturating_mul(size_of::<[f64; 3]>() as u64),
-            )
-            .saturating_add(TABLE_OVERHEAD_BYTES)
+        Self::estimated_bytes(self.params.len(), self.dim).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn metadata(&self) -> [u64; 6] {
+        [
+            QUANT_TAG_SQ8,
+            self.dim as u64,
+            self.params.len() as u64,
+            self.max_q_l1.to_bits(),
+            self.max_sum_abs.to_bits(),
+            self.max_abs.to_bits(),
+        ]
+    }
+
+    pub(super) fn from_mapped(
+        dim: usize,
+        nodes: usize,
+        metric: Metric,
+        meta: &[u64],
+        codes: Slice<u8>,
+        params: Slice<[f64; 3]>,
+    ) -> Option<Self> {
+        if dim < MIN_DIM
+            || nodes == 0
+            || meta.len() != 6
+            || meta[..3] != [QUANT_TAG_SQ8, dim as u64, nodes as u64]
+            || codes.len() != nodes.checked_mul(dim)?
+            || params.len() != nodes
+            || params
+                .iter()
+                .any(|p| p[1] < 0.0 || p.iter().any(|n| !n.is_finite()))
+        {
+            return None;
+        }
+        let [max_q_l1, max_sum_abs, max_abs] = [meta[3], meta[4], meta[5]].map(f64::from_bits);
+        if [max_q_l1, max_sum_abs, max_abs]
+            .iter()
+            .any(|x| !x.is_finite() || *x < 0.0)
+        {
+            return None;
+        }
+        Some(Self {
+            dim,
+            metric,
+            codes,
+            params,
+            max_q_l1,
+            max_sum_abs,
+            max_abs,
+        })
     }
 
     /// Quantize the base nodes `node_rows` of `seg` deterministically in parallel,
@@ -245,8 +290,8 @@ impl Sq8Table {
         Sq8Build::Ready(Sq8Table {
             dim,
             metric,
-            codes,
-            params,
+            codes: Slice::Owned(codes),
+            params: Slice::Owned(params),
             max_q_l1,
             max_sum_abs,
             max_abs,
@@ -875,7 +920,13 @@ impl QuantTable {
     /// Separate heap bytes held outside a mapped `.spkv` file.
     pub(crate) fn heap_bytes(&self) -> u64 {
         match self {
-            QuantTable::Sq8(t) => t.bytes(),
+            QuantTable::Sq8(t) => {
+                if t.codes.is_mapped() {
+                    0
+                } else {
+                    t.bytes()
+                }
+            }
             QuantTable::F16(t) => t.heap_bytes(),
             QuantTable::Bq(t) => t.heap_bytes(),
             QuantTable::Pq(t) => t.heap_bytes(),

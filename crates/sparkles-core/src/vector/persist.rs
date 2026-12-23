@@ -1,4 +1,8 @@
-//! The files of a configured vector index: one file per index and generation,
+//! A configured vector index has one publication point per generation,
+//! with an immutable, digest-addressed raw companion for version 3.
+//! Section 3 in v3 holds the SHA-256 digest of the little-endian f32
+//! companion. The hot file is published only after syncing the companion.
+//! Earlier versions keep their raw data in
 //! `gen-NNNN/vectors/<name>.spkv`, holding the packed base vectors and the HNSW graph, so
 //! that opening a store maps them instead of parsing every literal and building the graph
 //! again.
@@ -34,6 +38,7 @@
 //! mapping stays valid whatever later builds or compactions do.
 
 use crate::error::Result;
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,6 +51,7 @@ pub const FOOTER_MAGIC: [u8; 8] = *b"SPKVECF\x01";
 pub const FILE_VERSION_V1: u32 = 1;
 /// v2 format: v1 layout plus optional persisted quantization metadata and payload sections.
 pub const FILE_VERSION_V2: u32 = 2;
+pub(super) const FILE_VERSION_V3: u32 = 3;
 /// Base format version (v1); retained for compatibility with callers and v1 config hashes.
 pub const FILE_VERSION: u32 = FILE_VERSION_V1;
 const HEADER: usize = 64;
@@ -63,6 +69,7 @@ mod sealed {
     impl Sealed for u64 {}
     impl Sealed for f32 {}
     impl Sealed for [u64; 3] {}
+    impl Sealed for [f64; 3] {}
 }
 
 /// Plain values a section can hold.
@@ -73,6 +80,7 @@ impl Pod for u32 {}
 impl Pod for u64 {}
 impl Pod for f32 {}
 impl Pod for [u64; 3] {}
+impl Pod for [f64; 3] {}
 
 /// An immutable view into shared storage. Only `Mapped::slice` can create
 /// file-backed views, after validating bounds, alignment and endianness.
@@ -80,6 +88,7 @@ pub struct MappedSlice<T: Pod>(Backing<T>);
 
 enum Backing<T: Pod> {
     File {
+        raw: Option<Arc<std::fs::File>>,
         map: Arc<memmap2::Mmap>,
         off: usize,
         len: usize,
@@ -116,7 +125,7 @@ impl<T: Pod> std::ops::Deref for Slice<T> {
             // and the mapping lives as long as `map`; relies on the standard `memmap2`
             // assumption that neither external writers nor other writers in this process
             // modify or truncate the backing file while the mapping is live.
-            Slice::Mapped(MappedSlice(Backing::File { map, off, len })) => unsafe {
+            Slice::Mapped(MappedSlice(Backing::File { map, off, len, .. })) => unsafe {
                 std::slice::from_raw_parts(map.as_ptr().add(*off).cast::<T>(), *len)
             },
         }
@@ -245,7 +254,7 @@ pub fn write(path: &Path, ident: &Identity, rows: u64, sections: &[Out<'_>]) -> 
 }
 
 /// Write `path` durably with an explicit format `version` ([`FILE_VERSION_V1`] or
-/// [`FILE_VERSION_V2`]).
+/// [`FILE_VERSION_V2`] or v3).
 pub fn write_version(
     path: &Path,
     version: u32,
@@ -346,8 +355,68 @@ pub(crate) fn write_version_status(
     })
 }
 
+fn raw_path(path: &Path, digest: &[u8]) -> PathBuf {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let key = digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    path.with_file_name(format!("{name}.{key}.spkv.raw"))
+}
+
+pub(super) fn publish_raw(path: &Path, values: &[f32]) -> Result<[u8; 32]> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let bytes = bytes_of(values);
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(raw_path(path, &digest)).map_err(|e| e.error)?;
+    crate::store::sync_dir(dir)?;
+    Ok(digest)
+}
+
+impl Slice<f32> {
+    pub(super) fn cold(&self) -> bool {
+        matches!(
+            self,
+            Self::Mapped(MappedSlice(Backing::File { raw: Some(_), .. }))
+        )
+    }
+
+    pub(super) fn read_row<'a>(
+        &'a self,
+        start: usize,
+        len: usize,
+        buf: &'a mut [f32],
+    ) -> Result<&'a [f32]> {
+        #[cfg(unix)]
+        if let Self::Mapped(MappedSlice(Backing::File {
+            raw: Some(file), ..
+        })) = self
+        {
+            use std::os::unix::fs::FileExt;
+            let row = &mut buf[..len];
+            // SAFETY: all f32 bit patterns are valid. The exclusive byte
+            // view covers exactly this initialized buffer. v3 is little endian.
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    row.as_mut_ptr().cast::<u8>(),
+                    std::mem::size_of_val(row),
+                )
+            };
+            file.read_exact_at(bytes, (start as u64) * 4)?;
+            return Ok(row);
+        }
+        let _ = buf;
+        Ok(&self[start..start + len])
+    }
+}
+
 /// A mapped and checked file.
 pub struct Mapped {
+    pub(super) raw: Option<Slice<f32>>,
     map: Arc<memmap2::Mmap>,
     pub version: u32,
     pub rows: u64,
@@ -385,9 +454,9 @@ impl Mapped {
             return Err(bad("damaged header"));
         }
         let version = u32_at(8);
-        if version != FILE_VERSION_V1 && version != FILE_VERSION_V2 {
+        if !(FILE_VERSION_V1..=FILE_VERSION_V3).contains(&version) {
             return Err(Problem::Unusable(format!(
-                "format version {version} (this build reads {FILE_VERSION_V1}..={FILE_VERSION_V2})"
+                "format version {version} (this build reads {FILE_VERSION_V1}..={FILE_VERSION_V3})"
             )));
         }
         let f0 = n - FOOTER;
@@ -435,7 +504,7 @@ impl Mapped {
         }
         // Always verify v2 payload checksums on open so corrupted quantized payloads (PQ
         // codes/centroids, BQ means/codes/padding bits, F16 codes) are caught immediately.
-        if verify_data || version == FILE_VERSION_V2 {
+        if verify_data || version >= FILE_VERSION_V2 {
             let rest: Vec<&[u8]> = table.iter().skip(2).map(|&(o, l)| &map[o..o + l]).collect();
             if crc32(&rest) != u32_at(f0 + 4) {
                 return Err(bad("data checksum mismatch"));
@@ -449,7 +518,51 @@ impl Mapped {
                 return Err(bad("built for another generation"));
             }
         }
+        let raw = if version == FILE_VERSION_V3 {
+            let &(meta, len) = table.first().ok_or_else(|| bad("missing v3 metadata"))?;
+            let &(offset, 32) = table.get(3).ok_or_else(|| bad("missing raw digest"))? else {
+                return Err(bad("bad raw digest length"));
+            };
+            if len < 8 {
+                return Err(bad("short v3 metadata"));
+            }
+            let bytes = rows
+                .checked_mul(u64_at(meta))
+                .and_then(|n| n.checked_mul(4))
+                .filter(|n| *n != 0)
+                .ok_or_else(|| bad("raw length overflow"))?;
+            let digest = &map[offset..offset + 32];
+            let file = std::fs::File::open(raw_path(path, digest))
+                .map_err(|_| bad("missing raw companion"))?;
+            if file
+                .metadata()
+                .map_err(|_| bad("unreadable raw companion"))?
+                .len()
+                != bytes
+            {
+                return Err(bad("wrong raw companion length"));
+            }
+            // SAFETY: as for the hot file, writers publish by rename and
+            // never mutate or truncate this inode. Exact scans borrow the
+            // mapping and ANN reranks pin the same descriptor for pread.
+            let data = unsafe { memmap2::Mmap::map(&file) }
+                .map_err(|_| bad("cannot map raw companion"))?;
+            if Sha256::digest(&data[..])[..] != *digest {
+                return Err(bad("raw companion checksum mismatch"));
+            }
+            #[cfg(unix)]
+            let _ = data.advise(memmap2::Advice::Random);
+            Some(Slice::Mapped(MappedSlice(Backing::File {
+                raw: Some(Arc::new(file)),
+                len: data.len() / 4,
+                off: 0,
+                map: Arc::new(data),
+            })))
+        } else {
+            None
+        };
         Ok(Mapped {
+            raw,
             map: Arc::new(map),
             version,
             rows,
@@ -476,6 +589,7 @@ impl Mapped {
             return None;
         }
         Some(Slice::Mapped(MappedSlice(Backing::File {
+            raw: None,
             map: self.map.clone(),
             off,
             len: len / size,
@@ -483,11 +597,44 @@ impl Mapped {
     }
 }
 
+// Called under the same generation file lock as publication and removal.
+// Only unlink companions for this exact name after the new hot file is
+// durable. Open readers retain both their mapping and file descriptor.
+pub(super) fn retire_raw(path: &Path, keep: Option<&[u8; 32]>) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_stem().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let keep = keep.map(|digest| raw_path(path, digest));
+    let prefix = format!("{name}.");
+    for e in entries.flatten() {
+        let file = e.file_name();
+        let Some(hex) = file
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|n| n.strip_suffix(".spkv.raw"))
+        else {
+            continue;
+        };
+        if hex.len() == 64
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && keep.as_ref() != Some(&e.path())
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Remove a generation's vector index files (all of them with `name` = `None`).
 pub fn remove(dir: &Path, name: Option<&str>) {
     match name {
         Some(n) => {
-            let _ = std::fs::remove_file(file_of(dir, n));
+            let path = file_of(dir, n);
+            if std::fs::remove_file(&path).is_ok() && crate::store::sync_dir(dir).is_ok() {
+                retire_raw(&path, None);
+            }
         }
         None => {
             let _ = std::fs::remove_dir_all(dir);
@@ -583,7 +730,7 @@ mod tests {
         assert_eq!(&*m2.slice::<u16>(3).unwrap(), &u16_sec);
 
         // Refuse unknown versions, including the largest u32, with a version error.
-        for bad_ver in [0u32, 3, 99, u32::MAX] {
+        for bad_ver in [0u32, 4, 99, u32::MAX] {
             let pb = file_of(d.path(), &format!("bad_{bad_ver}"));
             write_version(&pb, bad_ver, &id, 1, &[Out::of(&meta), Out::of(&ids)]).unwrap();
             let err = Mapped::open(&pb, Some(&id), false).err().unwrap();

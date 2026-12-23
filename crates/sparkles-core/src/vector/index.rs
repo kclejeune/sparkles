@@ -6,7 +6,7 @@ use super::cache::{CacheStats, CachedResult, VectorCacheKey, VectorResultCache};
 use super::config::{Quantization, VectorIndexConfig, VectorSkipped};
 use super::hnsw::{self, Graph};
 use super::persist::{
-    self, FILE_VERSION_V1, FILE_VERSION_V2, Identity, Mapped, Out, Problem, Slice,
+    self, FILE_VERSION_V1, FILE_VERSION_V2, FILE_VERSION_V3, Identity, Mapped, Out, Problem, Slice,
 };
 use super::pq::PqTable;
 use super::quant::{
@@ -265,7 +265,9 @@ impl Built {
             )
     }
 
-    /// Heap and mapped bytes: for mapped `.spkv` files, the full mapped file size plus any
+    /// Heap and hot mapped bytes. Version 3 reads cold raw rows through
+    /// the OS page cache. Their file size is outside this hot index budget.
+    /// For mapped `.spkv` files, count the full hot file size plus any
     /// separately heap-allocated quantization table (such as SQ8 on v1 or a BQ table's SQ8
     /// rescore table on v2) and retained per-graph metadata vectors; for in-memory builds,
     /// the segment, graph, and node-row map; plus the live layer of nodes inserted since
@@ -2321,7 +2323,7 @@ fn drop_separate_heap_quant(b: &mut Built) {
         return;
     };
     let drop_whole = match g.quant.as_deref() {
-        Some(QuantTable::Sq8(_)) => true,
+        Some(QuantTable::Sq8(t)) => !t.codes.is_mapped(),
         Some(QuantTable::F16(t)) => !t.is_mapped(),
         Some(QuantTable::Pq(t)) => !t.is_mapped(),
         Some(QuantTable::Bq(t)) => !t.is_mapped(),
@@ -2463,6 +2465,15 @@ fn write_file(
     ident: &Identity,
     b: &Built,
 ) -> std::result::Result<(), persist::WriteError> {
+    write_layout(path, ident, b, b.segment.data.len() >= (1 << 18))
+}
+
+fn write_layout(
+    path: &std::path::Path,
+    ident: &Identity,
+    b: &Built,
+    allow_split: bool,
+) -> std::result::Result<(), persist::WriteError> {
     let seg = &b.segment;
     let g = b.graph.as_deref();
     let mut meta: Vec<u64> = vec![
@@ -2482,9 +2493,23 @@ fn write_file(
         meta.extend([*gid, *n]);
     }
     let mut quant_meta: Vec<u64> = Vec::new();
+    // Keep small indexes single-file. For larger quantized indexes the graph
+    // and codes stay hot while the raw rows are demand-paged for exact
+    // scans and read with positional I/O during ANN reranking.
+    let split = allow_split && g.is_some_and(|g| g.quant.is_some());
+    let digest = if split {
+        Some(
+            persist::publish_raw(path, &seg.data).map_err(|err| persist::WriteError {
+                err,
+                published: false,
+            })?,
+        )
+    } else {
+        None
+    };
     let persist_quant = g
         .and_then(|g| g.quant.as_deref())
-        .filter(|q| q.persists_in_spkv());
+        .filter(|q| split || q.persists_in_spkv());
     if let Some(q) = persist_quant {
         match q {
             QuantTable::F16(f16) => {
@@ -2508,14 +2533,17 @@ fn write_file(
                     pq.bits() as u64,
                 ]);
             }
-            QuantTable::Sq8(_) => {}
+            QuantTable::Sq8(t) => quant_meta.extend(t.metadata()),
         }
     }
     let mut sections = vec![
         Out::of(&meta),
         Out::of(&seg.ids),
         Out::of(&seg.norms),
-        Out::of(&seg.data),
+        match &digest {
+            Some(hash) => Out::of(hash),
+            None => Out::of(&seg.data),
+        },
     ];
     if let Some(g) = g {
         sections.push(Out::of(&b.node_rows));
@@ -2539,12 +2567,27 @@ fn write_file(
                 sections.push(Out::of(pq.centroids_slice()));
                 sections.push(Out::of(pq.codes_slice()));
             }
-            QuantTable::Sq8(_) => {}
+            QuantTable::Sq8(t) => {
+                sections.push(Out::of(&t.codes));
+                sections.push(Out::of(&t.params));
+            }
         }
-        persist::write_version_status(path, FILE_VERSION_V2, ident, seg.rows() as u64, &sections)
+        persist::write_version_status(
+            path,
+            if split {
+                FILE_VERSION_V3
+            } else {
+                FILE_VERSION_V2
+            },
+            ident,
+            seg.rows() as u64,
+            &sections,
+        )
     } else {
         persist::write_version_status(path, FILE_VERSION_V1, ident, seg.rows() as u64, &sections)
-    }
+    }?;
+    persist::retire_raw(path, digest.as_ref());
+    Ok(())
 }
 
 fn read_file(
@@ -2555,7 +2598,7 @@ fn read_file(
     pred: Option<u64>,
 ) -> std::result::Result<Built, Problem> {
     let bad = |m: &str| Problem::Unusable(m.to_string());
-    let f = Mapped::open(path, Some(ident), false)?;
+    let mut f = Mapped::open(path, Some(ident), false)?;
     let meta: Slice<u64> = f.slice(0).ok_or_else(|| bad("bad meta section"))?;
     if meta.len() < META_WORDS + 1 {
         return Err(bad("short meta section"));
@@ -2587,7 +2630,11 @@ fn read_file(
         dim,
         ids: f.slice(1).ok_or_else(|| bad("bad ids section"))?,
         norms: f.slice(2).ok_or_else(|| bad("bad norms section"))?,
-        data: f.slice(3).ok_or_else(|| bad("bad data section"))?,
+        data: f
+            .raw
+            .take()
+            .or_else(|| f.slice(3))
+            .ok_or_else(|| bad("bad data section"))?,
         graphs,
     };
     if seg.ids.len() != rows || seg.norms.len() != rows || seg.data.len() != expected_data {
@@ -2597,7 +2644,7 @@ fn read_file(
         return Err(bad("bad graph flag"));
     }
     let has_graph = meta[5] == 1;
-    if has_graph != cfg.hnsw.is_some() {
+    if (f.version == FILE_VERSION_V3 && !has_graph) || has_graph != cfg.hnsw.is_some() {
         return Err(bad("built with another graph setting"));
     }
     let (graph, node_rows) = if has_graph {
@@ -2636,7 +2683,27 @@ fn read_file(
                 f.slice(7 + 2 * l).ok_or_else(|| bad("bad graph layer"))?,
             ));
         }
-        let quant = if f.version == FILE_VERSION_V2 && f.sections() > base_sections {
+        if f.version == FILE_VERSION_V3 && f.sections() == base_sections {
+            return Err(bad("missing v3 quantization payload"));
+        }
+        let quant = if f.version == FILE_VERSION_V3 && matches!(cfg.quantization, Quantization::Sq8)
+        {
+            if f.sections() != base_sections + 3 {
+                return Err(bad("bad SQ8 sections"));
+            }
+            let meta = f
+                .slice::<u64>(base_sections)
+                .ok_or_else(|| bad("bad SQ8 metadata"))?;
+            let codes = f
+                .slice(base_sections + 1)
+                .ok_or_else(|| bad("bad SQ8 codes"))?;
+            let params = f
+                .slice(base_sections + 2)
+                .ok_or_else(|| bad("bad SQ8 parameters"))?;
+            let sq8 = Sq8Table::from_mapped(dim, nodes, cfg.metric, &meta, codes, params)
+                .ok_or_else(|| bad("invalid SQ8 quantization payload"))?;
+            Some(Arc::new(QuantTable::Sq8(sq8)))
+        } else if f.version >= FILE_VERSION_V2 && f.sections() > base_sections {
             let qmeta: Slice<u64> = f
                 .slice(base_sections)
                 .ok_or_else(|| bad("bad quantization meta section"))?;
@@ -2965,6 +3032,58 @@ mod tests {
     }
 
     #[test]
+    fn spkv_v3_pins_exact_rows_and_rejects_missing_or_mixed_companions() {
+        let (store, mut cfg) = review_fixture(128, 2048, 0);
+        cfg.quantization = Quantization::Sq8;
+        let Outcome::Ready(built) =
+            build_index(&store.snapshot(), "emb", &cfg, &review_ctl(), &|_| {}).unwrap()
+        else {
+            panic!("owned graph")
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist::file_of(dir.path(), "emb");
+        let ident = Identity {
+            config_hash: cfg.build_hash(),
+            base_seq: 1,
+            quads: 128,
+            terms: 128,
+        };
+        write_file(&path, &ident, &built).unwrap();
+        let mapped = read_file(&path, &ident, "emb", &cfg, built.pred).unwrap();
+        assert_eq!(
+            Mapped::open(&path, Some(&ident), true).unwrap().version,
+            FILE_VERSION_V3
+        );
+        let seg = &mapped.segment;
+        assert!(seg.data.cold());
+        assert!(mapped.file_bytes < 1 << 20);
+        let Some(QuantTable::Sq8(sq)) = mapped.graph.as_ref().unwrap().quant.as_deref() else {
+            panic!("missing SQ8")
+        };
+        assert!(sq.codes.is_mapped() && sq.params.is_mapped());
+        let raw = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|s| s == "raw"))
+            .unwrap();
+        std::fs::remove_file(&raw).unwrap();
+        assert!(read_file(&path, &ident, "emb", &cfg, built.pred).is_err());
+        std::fs::write(&raw, vec![0u8; 1 << 20]).unwrap();
+        assert!(read_file(&path, &ident, "emb", &cfg, built.pred).is_err());
+        assert_eq!(
+            seg.data
+                .read_row(seg.dim, seg.dim, &mut vec![0.0; seg.dim])
+                .unwrap(),
+            built.segment.row(1)
+        );
+        assert_eq!(seg.row(1), built.segment.row(1));
+        persist::remove(dir.path(), Some("emb"));
+        assert!(!raw.exists());
+        assert_eq!(seg.row(1), built.segment.row(1));
+    }
+
+    #[test]
     fn refused_mapping_keeps_sq8_credit_with_owned_graph() {
         let (store, mut cfg) = review_fixture(64, 128, 0);
         cfg.quantization = Quantization::Sq8;
@@ -3136,6 +3255,37 @@ mod tests {
         let path = persist::file_of(dir.path(), "emb");
         write_file(&path, &ident, &b).unwrap_or_else(|_| panic!("write SQ8 fixture"));
         let mapped = read_file(&path, &ident, "emb", &cfg, b.pred).unwrap();
+        // v3 maps the SQ8 payload. Reopening fits with exactly the hot
+        // resident bytes free, and fails with a single byte less.
+        assert!(mapped.segment.data.cold());
+        let hot = mapped.bytes();
+        drop(mapped);
+        let current = BuildCtl {
+            files: Some((dir.path().to_path_buf(), ident)),
+            load: true,
+            ..review_ctl()
+        };
+        let free = cap - pool.domain_stats().retained_reserved;
+        let held = pool.retained_parent().reserve(free - hot).unwrap();
+        let last = pool.retained_parent().reserve(1).unwrap();
+        assert!(matches!(
+            build_index(&snap, "emb", &cfg, &current, &|_| {}).unwrap(),
+            Outcome::OverBudget(_)
+        ));
+        drop(last);
+        let Outcome::Ready(reopened) = build_index(&snap, "emb", &cfg, &current, &|_| {}).unwrap()
+        else {
+            panic!("v3 reopen at the hot budget")
+        };
+        assert_eq!(SQ8_ALLOCATIONS.get(), before + 1);
+        assert_eq!(reopened.bytes(), hot);
+        drop(reopened);
+        drop(held);
+        // v1 needs a separate heap allocation on reopen. Preserve the
+        // original refusal and allocation-counter check on that layout.
+        write_layout(&path, &ident, &b, false).unwrap();
+        let mapped = read_file(&path, &ident, "emb", &cfg, b.pred).unwrap();
+        assert!(!mapped.segment.data.cold());
         let resident = mapped.bytes();
         drop(mapped);
         let available = cap - pool.domain_stats().retained_reserved;
