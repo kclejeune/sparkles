@@ -18,6 +18,11 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(windows)]
+use crate::fsutil::windows::unlink_mapped;
+#[cfg(not(windows))]
+use std::fs::remove_file as unlink_mapped;
+
 mod cache;
 pub use cache::SegmentTier;
 
@@ -594,13 +599,13 @@ impl Target<'_> {
             if record(&local)? != proof {
                 return Err(bad("conflicting tier evidence"));
             }
-            File::open(&local)?.sync_all()?;
+            crate::fsutil::sync_file(&local)?;
             super::sync_dir(&self.dir)?;
         } else {
             install(&local, proof)?;
         }
         super::sync_dir(&self.binding.root)?;
-        fs::remove_file(path)?;
+        unlink_mapped(path)?;
         let _ = s.evidence.set(Evidence {
             tier: self.binding.tier.clone(),
             receipt,

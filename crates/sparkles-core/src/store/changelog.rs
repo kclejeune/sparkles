@@ -2483,6 +2483,12 @@ impl ChangeLog {
             result?;
             inner.file.as_ref().expect("open segment").sync_data()?;
         }
+        // Retained readers open segments by path. Do not keep the writer
+        // handle alive after shutdown on Windows.
+        #[cfg(windows)]
+        {
+            inner.file = None;
+        }
         Ok(())
     }
 

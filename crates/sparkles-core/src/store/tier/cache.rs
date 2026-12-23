@@ -54,8 +54,26 @@ impl SegmentTier {
         }
         fs::create_dir_all(root)?;
         let root = root.canonicalize()?;
-        let lock = File::open(&root)?;
-        lock.try_lock().map_err(|e| Error::Io(e.into()))?;
+        #[cfg(not(windows))]
+        let lock = {
+            let lock = File::open(&root)?;
+            lock.try_lock().map_err(|e| Error::Io(e.into()))?;
+            lock
+        };
+        // Windows cannot byte-lock a directory. Hold write access to the
+        // directory itself without sharing it with another cache opener.
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ,
+            };
+            File::options()
+                .access_mode(FILE_ADD_FILE)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&root)?
+        };
         let marker = root.join("cache.json");
         if fs::read_dir(&root)?.next().is_none() {
             let bytes = serde_json::to_vec(&Marker {
@@ -129,7 +147,7 @@ impl SegmentTier {
             if used <= self.capacity {
                 break;
             }
-            fs::remove_file(path)?;
+            unlink_mapped(&path)?;
             used -= len;
         }
         if used > self.capacity {
@@ -181,7 +199,7 @@ impl SegmentTier {
                 if md.len() == dat.bytes && Descriptor::read(&path, || Ok(()))? == *dat {
                     return use_file(&path);
                 }
-                fs::remove_file(&path)?;
+                unlink_mapped(&path)?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
@@ -335,6 +353,7 @@ mod tests {
         let name = format!("{}-{}.dat", proof.dat.sha256, proof.dat.bytes);
         fs::write(root.path().join(name), vec![0; DATA.len()]).unwrap();
         let cache = open(128).unwrap();
+        assert!(open(128).is_err(), "a live cache owns its directory");
         assert!(!orphan.exists());
         {
             let _local = LocalOnly::enter();

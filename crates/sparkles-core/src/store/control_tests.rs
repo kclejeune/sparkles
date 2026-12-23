@@ -65,18 +65,7 @@ fn seq(s: &Store) -> u64 {
 
 /// Copy the dataset at `root` to `to` as it is on disk now, which is what a process that
 /// stopped at this moment leaves (the page cache survives a process crash).
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        let t = to.join(e.file_name());
-        if e.file_type().unwrap().is_dir() {
-            copy_tree(&e.path(), &t);
-        } else {
-            std::fs::copy(e.path(), &t).unwrap();
-        }
-    }
-}
+use crate::store::compaction_tests::copy_dir as copy_tree;
 
 /// Run `op` with a hook at `at` that copies the dataset as a crash there would leave it,
 /// let `op` finish, and open the copy.

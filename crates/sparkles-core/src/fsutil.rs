@@ -2,6 +2,9 @@
 //! Every crate that replaces a file durably goes through [`write_atomic`] or
 //! [`write_atomic_via`].
 
+#[cfg(windows)]
+pub(crate) mod windows;
+
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -11,6 +14,26 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = File::create(path)?;
     f.write_all(bytes)?;
     f.sync_all()
+}
+
+/// Windows directory enumeration can report a stale file length until
+/// the last writer closes. Query the name without following links.
+#[inline]
+pub(crate) fn entry_metadata(entry: &std::fs::DirEntry) -> io::Result<std::fs::Metadata> {
+    #[cfg(windows)]
+    return entry.path().symlink_metadata();
+    #[cfg(not(windows))]
+    entry.metadata()
+}
+
+/// Flush a regular file after copying it. Windows requires write access
+/// for FlushFileBuffers even when all writes went through another handle.
+pub(crate) fn sync_file(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let file = File::options().write(true).open(path)?;
+    #[cfg(not(windows))]
+    let file = File::open(path)?;
+    file.sync_all()
 }
 
 /// Flush a directory's entries (created, renamed or removed files) to stable storage.

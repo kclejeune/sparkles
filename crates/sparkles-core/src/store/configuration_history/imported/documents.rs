@@ -7,6 +7,8 @@ use std::fs::File;
 
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(windows)]
+mod windows;
 
 pub(super) struct Opened {
     file: File,
@@ -36,7 +38,7 @@ impl Opened {
         Ok(Self { file, _held: held })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub(super) fn root(_: &Path, preparation: &Preparation) -> Result<Self> {
         preparation.check()?;
         Err(Error::Unsupported(
@@ -44,14 +46,23 @@ impl Opened {
         ))
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    pub(super) fn root(path: &Path, preparation: &Preparation) -> Result<Self> {
+        let held = Self::header(preparation)?;
+        let _path = preparation.reserve((path.as_os_str().len() as u64 + 1) * 2)?;
+        Ok(Self {
+            file: windows::root(path)?,
+            _held: held,
+        })
+    }
+
+    #[cfg(any(unix, windows))]
     pub(super) fn child(
         &self,
         name: &str,
         directory: bool,
         preparation: &Preparation,
     ) -> Result<Self> {
-        use std::os::fd::{AsRawFd, FromRawFd};
         if name.is_empty()
             || matches!(name, "." | "..")
             || !name
@@ -63,37 +74,47 @@ impl Opened {
             ));
         }
         let held = Self::header(preparation)?;
-        let _name = preparation.reserve((name.len() as u64).saturating_add(1))?;
-        let name = std::ffi::CString::new(name)
-            .map_err(|_| managed_history::unavailable("invalid metadata component"))?;
-        let flags = libc::O_RDONLY
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | libc::O_CLOEXEC
-            | if directory { libc::O_DIRECTORY } else { 0 };
-        // SAFETY: the borrowed directory FD and NUL-terminated CString remain
-        // live for this syscall. No pointer or borrowed FD escapes the call.
-        let fd = unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: openat returned this new owned FD; File becomes its sole owner
-        // and closes it exactly once on every success/refusal/error path.
-        let file = unsafe { File::from_raw_fd(fd) };
-        let metadata = file.metadata()?;
-        if if directory {
-            !metadata.is_dir()
-        } else {
-            !metadata.is_file()
-        } {
-            return Err(managed_history::unavailable(
-                "original metadata member has the wrong kind",
-            ));
-        }
+        #[cfg(windows)]
+        let file = {
+            let _name = preparation.reserve(name.len() as u64 * 2)?;
+            windows::child(&self.file, name, directory)?
+        };
+        #[cfg(unix)]
+        let file = {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let _name = preparation.reserve((name.len() as u64).saturating_add(1))?;
+            let name = std::ffi::CString::new(name)
+                .map_err(|_| managed_history::unavailable("invalid metadata component"))?;
+            let flags = libc::O_RDONLY
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC
+                | if directory { libc::O_DIRECTORY } else { 0 };
+            // SAFETY: the borrowed directory FD and NUL-terminated CString remain
+            // live for this syscall. No pointer or borrowed FD escapes the call.
+            let fd = unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // SAFETY: openat returned this new owned FD; File becomes its sole owner
+            // and closes it exactly once on every success/refusal/error path.
+            let file = unsafe { File::from_raw_fd(fd) };
+            let metadata = file.metadata()?;
+            if if directory {
+                !metadata.is_dir()
+            } else {
+                !metadata.is_file()
+            } {
+                return Err(managed_history::unavailable(
+                    "original metadata member has the wrong kind",
+                ));
+            }
+            file
+        };
         Ok(Self { file, _held: held })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub(super) fn child(&self, _: &str, _: bool, preparation: &Preparation) -> Result<Self> {
         preparation.check()?;
         Err(Error::Unsupported(

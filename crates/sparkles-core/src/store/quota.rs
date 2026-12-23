@@ -905,7 +905,7 @@ mod tests {
             .map(|e| e.unwrap());
         let allocated: u64 = logs
             .filter(|e| e.path().extension().is_some_and(|ext| ext == "log"))
-            .map(|e| e.metadata().unwrap().len())
+            .map(|e| crate::fsutil::entry_metadata(&e).unwrap().len())
             .sum();
         allocated - s.change_log_status().unwrap().bytes
     }

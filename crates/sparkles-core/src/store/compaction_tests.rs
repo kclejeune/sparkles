@@ -118,6 +118,12 @@ pub(super) fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
         let e = e.unwrap();
+        // The PID belongs to the live process, not the durable image.
+        // A second handle cannot read a locked byte range on Windows.
+        #[cfg(windows)]
+        if e.file_name() == "sparkles.lock" {
+            continue;
+        }
         let t = to.join(e.file_name());
         if e.file_type().unwrap().is_dir() {
             copy_dir(&e.path(), &t);
@@ -2983,4 +2989,44 @@ fn format6_memory_refusal_and_exhausted_range_repopulation() {
         dump(&Store::open(temp.path(), Default::default()).unwrap()),
         expected
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn interrupted_windows_retirement_requires_an_unpublished_matching_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let store = Store::open(root, Default::default()).unwrap();
+    let id = store.dataset_id();
+    let base = store.head_commit();
+    let current = base.generation;
+    drop(store);
+
+    let stage = |no, owner| {
+        let dir = root.join(commit::generation_name(no));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut record = base;
+        record.generation = no;
+        std::fs::write(
+            dir.join("commit.json.deleting"),
+            commit::gen_commit_bytes(owner, "compaction", &record),
+        )
+        .unwrap();
+        dir
+    };
+    let live = stage(current, id);
+    let retired = stage(current + 1, id);
+    let foreign = stage(current + 2, uuid::Uuid::new_v4());
+    let published = stage(current + 3, id);
+    std::fs::copy(
+        published.join("commit.json.deleting"),
+        published.join("commit.json"),
+    )
+    .unwrap();
+    std::fs::write(retired.join("remaining"), b"old bytes").unwrap();
+    crate::fsutil::windows::finish_retirements(root, id, current).unwrap();
+    assert!(!retired.exists());
+    for kept in [live, foreign, published] {
+        assert!(kept.join("commit.json.deleting").is_file());
+    }
 }

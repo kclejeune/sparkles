@@ -2140,6 +2140,11 @@ mod tests {
                 if entry.file_type().unwrap().is_dir() {
                     pending.push(entry.path());
                 } else {
+                    // The live PID lock is outside the durable WAL state.
+                    #[cfg(windows)]
+                    if entry.file_name() == "sparkles.lock" {
+                        continue;
+                    }
                     files.insert(entry.path(), std::fs::read(entry.path()).unwrap());
                 }
             }

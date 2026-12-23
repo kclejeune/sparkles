@@ -5156,6 +5156,9 @@ impl Store {
             let doomed = dir.with_extension("deleting");
             if dir.exists() {
                 crate::index::ranges::pin_before_unlink(&dir)?;
+                #[cfg(windows)]
+                crate::fsutil::windows::retire_branch(&dir, &doomed)?;
+                #[cfg(not(windows))]
                 std::fs::rename(&dir, &doomed)?;
                 sync_dir(&root.join(BRANCHES_DIR))?;
                 self.failpoint("branch-delete-renamed");

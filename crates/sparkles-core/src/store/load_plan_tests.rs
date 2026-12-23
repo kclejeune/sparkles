@@ -15,6 +15,10 @@ use std::sync::Arc;
 use Entry::{InsertBulk, Load, Patch, Replace, SparqlLoad};
 use LoadPlan::{Bulk, FirstLoad, Transactional as Txn};
 
+fn file_url(path: &std::path::Path) -> String {
+    reqwest::Url::from_file_path(path).unwrap().into()
+}
+
 /// The threshold of the table.
 const T: u64 = 1_000;
 
@@ -773,7 +777,6 @@ fn sparql_load_plans_and_semantics() {
         std::fs::write(&p, ntriples(from, n)).unwrap();
         p
     };
-    let file_url = |p: &std::path::Path| format!("file://{}", p.display());
     let ask = |s: &Store, q: &str| {
         query(s.snapshot(), q, &QueryOptions::default())
             .unwrap()
@@ -1100,7 +1103,6 @@ fn sparql_load_silent_provenance_and_write_errors() {
     let large_file = tmp.path().join("large.nt");
     std::fs::write(&small_file, ntriples(100, E)).unwrap();
     std::fs::write(&large_file, ntriples(200, E + 1)).unwrap();
-    let file_url = |p: &std::path::Path| format!("file://{}", p.display());
 
     // 1. A write guard returning Error::Invalid MUST NOT be suppressed by LOAD SILENT on
     // either the transactional or bulk plan.
@@ -1480,7 +1482,6 @@ fn sparql_load_repeat_ground_default_graph_flag_and_protected_preview() {
     };
 
     let tmp = tempfile::tempdir().unwrap();
-    let file_url = |p: &std::path::Path| format!("file://{}", p.display());
     let ask = |s: &Store, q: &str| {
         query(s.snapshot(), q, &QueryOptions::default())
             .unwrap()
@@ -1668,7 +1669,7 @@ fn sparql_load_transactional_refusal_drains_group_commit() {
     let tmp = tempfile::tempdir().unwrap();
     let small_file = tmp.path().join("small.nt");
     std::fs::write(&small_file, ntriples(100, 2)).unwrap();
-    let file_url = format!("file://{}", small_file.display());
+    let file_url = file_url(&small_file);
 
     let db_dir = tempfile::tempdir().unwrap();
     let s = Arc::new(
@@ -1933,7 +1934,7 @@ fn sparql_load_silent_http_limit_preserves_group_poisoned_and_writer_busy() {
     silent_opts.write.no_wait = true;
     let err = update(
         &s2,
-        &format!("LOAD SILENT <file://{}>", bad_nt.display()),
+        &format!("LOAD SILENT <{}>", file_url(&bad_nt)),
         &silent_opts,
     )
     .unwrap_err();
@@ -1965,7 +1966,6 @@ fn sparql_load_bulk_unchanged_protected_quota_and_prefixes() {
     use crate::sparql::{QueryOptions, update::update};
 
     let tmp = tempfile::tempdir().unwrap();
-    let file_url = |p: &std::path::Path| format!("file://{}", p.display());
 
     // Build two distinct above-threshold N-Triples files and a Turtle file restating the
     // first file's ground triples under a fresh prefix.
@@ -2255,7 +2255,6 @@ fn sparql_load_bulk_refusal_and_duplicate_preserve_active_compaction() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let tmp = tempfile::tempdir().unwrap();
-    let file_url = |p: &std::path::Path| format!("file://{}", p.display());
 
     let large_bytes = ntriples(0, E + 2);
     let large_nt = tmp.path().join("large.nt");
@@ -2426,7 +2425,7 @@ fn sparql_load_profile() {
     let tmp = tempfile::tempdir().unwrap();
     let file_path = tmp.path().join("big.nt");
     std::fs::write(&file_path, &data).unwrap();
-    let file_url = format!("file://{}", file_path.display());
+    let file_url = file_url(&file_path);
 
     let vm_hwm_kib = || -> u64 {
         std::fs::read_to_string("/proc/self/status")
@@ -2673,7 +2672,7 @@ fn a_refusal_after_the_commit_intent_retires_it_on_every_path() {
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("load.nt");
     std::fs::write(&source, ntriples(0, E + 1)).unwrap();
-    let load = format!("LOAD <file://{}>", source.display());
+    let load = format!("LOAD <{}>", file_url(&source));
     for (replacement, (name, persistent, threshold, retire_fails, bulk)) in
         [false, true].into_iter().flat_map(|replacement| {
             [

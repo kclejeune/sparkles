@@ -835,6 +835,8 @@ fn read_bytes_synced(path: &Path, preparation: &Preparation, sync: bool) -> Resu
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    options.write(sync);
     let mut file = options.open(path)?;
     let before = file.metadata()?;
     if !before.is_file() || before.len() > MAX_BYTES as u64 {

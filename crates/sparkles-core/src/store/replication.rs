@@ -484,8 +484,7 @@ fn sync_tree_files(dir: &Path) -> Result<()> {
         if ty.is_dir() {
             sync_tree_files(&path)?;
         } else if ty.is_file() {
-            let f = std::fs::File::open(&path)?;
-            f.sync_all()?;
+            crate::fsutil::sync_file(&path)?;
         }
     }
     sync_dir(dir)?;

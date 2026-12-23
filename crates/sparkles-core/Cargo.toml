@@ -63,6 +63,12 @@ same-file = "1.0.6"
 tantivy = { version = "0.26.2", default-features = false, features = ["mmap", "stemmer", "stopwords", "lz4-compression"], optional = true }
 tempfile.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security",
+    "Win32_Storage_FileSystem", "Win32_System_IO",
+] }
+
 # statvfs: the free disk space a store keeps
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

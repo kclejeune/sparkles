@@ -701,7 +701,7 @@ fn copy_contents(from: &Path, to: &Path) -> Result<()> {
             copy_contents(&e.path(), &to.join(&name))?;
         } else if t.is_file() {
             std::fs::copy(e.path(), to.join(&name))?;
-            std::fs::File::open(to.join(&name))?.sync_all()?;
+            crate::fsutil::sync_file(&to.join(&name))?;
         } else {
             return Err(Error::Invalid(format!(
                 "{}: `sparkles migrate` does not copy symlinks or special files; replace it with the files it points to and run again",

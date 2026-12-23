@@ -12609,7 +12609,7 @@ fn dir_size_skipping(p: &Path, skip: &impl Fn(&Path) -> bool) -> u64 {
             return 0;
         };
         rd.flatten()
-            .map(|e| match e.metadata() {
+            .map(|e| match crate::fsutil::entry_metadata(&e) {
                 Ok(m) if m.is_dir() => {
                     let path = e.path();
                     if skip(&path) {
@@ -16039,6 +16039,14 @@ impl Drop for Store {
                     None,
                 );
             }
+            // A retained lease only needs the closed flag. Open descendants
+            // prevent renaming the database directory on Windows.
+            #[cfg(windows)]
+            {
+                w.wal = None;
+                w.control_log = None;
+                w.staged = None;
+            }
             let mut a = self.annotations.lock();
             a.trim();
             let (_, now) = a.take_prealloc();
@@ -16070,6 +16078,8 @@ fn open_history(
     catalog: &Catalog,
 ) -> Result<crate::history::HistoryState> {
     use crate::history;
+    #[cfg(windows)]
+    crate::fsutil::windows::finish_retirements(root, dataset_id, current)?;
     history::remove_deleting(root)?;
     history::settle_newer_generations(root, dataset_id, current, head, modern);
     history::remove_temp_files(root);
