@@ -23,6 +23,7 @@ use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::sparql::charged::{Charged, Rows};
 use crate::sparql::ctx::{Ctx, RetainedCharge, is_memory_refusal};
+use crate::sparql::distinct::{adjacent, ordinal, rows_eq};
 use crate::sparql::table::VarId;
 use crate::spill::{QuerySpill, SpillKind, SpillReader, SpillRun, SpillWriter};
 use rustc_hash::FxBuildHasher;
@@ -85,7 +86,7 @@ pub(super) struct Distinct {
     /// Whether the last column numbers the input rows and is not part of the key.
     numbered: bool,
     /// The number of the next input row.
-    next_number: i64,
+    next_number: usize,
     /// What the plan reports.
     pub(super) spilled: u64,
     pub(super) passes: usize,
@@ -103,7 +104,7 @@ pub(super) fn order_mode(
     value_ordered: bool,
     numbered: bool,
 ) -> (bool, bool) {
-    let adjacent = !keys.is_empty() && keys.iter().all(|v| input_order.contains(v));
+    let adjacent = adjacent(keys, input_order);
     let can_reorder =
         !adjacent && !keys.is_empty() && (numbered || (input_order.is_empty() && !value_ordered));
     (adjacent, can_reorder)
@@ -197,10 +198,11 @@ impl Distinct {
         buffer
             .charge
             .resize(buffer.charge.bytes().saturating_add(len as u64 * 8 + 64))?;
-        self.next_number += len as i64;
-        let column: Vec<Id> = (first..first + len as i64)
-            .map(|n| Id::from_i64(n).ok_or_else(|| Error::invalid("too many DISTINCT rows")))
-            .collect::<Result<_>>()?;
+        let end = first
+            .checked_add(len)
+            .ok_or_else(|| Error::invalid("too many DISTINCT rows"))?;
+        let column: Vec<Id> = (first..end).map(ordinal).collect::<Result<_>>()?;
+        self.next_number = end;
         buffer.table.vars.push(var);
         buffer.table.cols.push(column);
         buffer.reconcile()
@@ -636,8 +638,8 @@ impl Distinct {
             .last
             .as_ref()
             .is_none_or(|last| keys.iter().zip(last).any(|(c, &v)| c[0] != v));
-        for row in 1..len {
-            keep[row] = keys.iter().any(|c| c[row] != c[row - 1]);
+        for (row, retain) in keep.iter_mut().enumerate().skip(1) {
+            *retain = !rows_eq(keys, row, row - 1);
         }
         let last: Vec<Id> = keys.iter().map(|c| c[len - 1]).collect();
         table.filter_rows(&keep);

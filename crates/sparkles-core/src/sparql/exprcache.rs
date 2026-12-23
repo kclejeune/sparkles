@@ -1284,6 +1284,25 @@ fn numeric_filter(ctx: &Ctx, t: &Table, exprs: &[Expr]) -> Result<Option<Vec<boo
 /// algorithm separate from eager distinct admission and its reuse estimator.
 /// The widest range of integers that [`cursor_integer_distinct`] maps directly.
 const DENSE_SPAN: usize = 1 << 16;
+
+/// Accumulate the observed range only while every key is an inline integer.
+#[inline]
+pub(super) fn integer_range((lo, hi): (u64, u64), id: &Id) -> Option<(u64, u64)> {
+    (id.tag() == Tag::Int).then(|| (lo.min(id.payload()), hi.max(id.payload())))
+}
+
+pub(super) fn dense_span(lo: u64, hi: u64, rows: usize) -> Option<usize> {
+    let span = hi.checked_sub(lo)?.checked_add(1)?;
+    (span <= (rows / 2).min(DENSE_SPAN) as u64).then_some(span as usize)
+}
+
+/// A full ID subtraction includes the tag. An outlier or a different
+/// tag cannot hit a slot just because its payload lies in range.
+#[inline]
+pub(super) fn dense_offset(id: Id, base: u64, len: usize) -> Option<usize> {
+    let offset = id.0.wrapping_sub(base);
+    (offset < len as u64).then_some(offset as usize)
+}
 /// The rows above which [`cursor_integer_distinct`] maps in parallel. Mapping takes about
 /// a nanosecond a row, which a cursor's batches of a few tens of thousands of rows do not
 /// amortize on the pool.
@@ -1355,13 +1374,12 @@ fn cursor_integer_distinct_scan(
         }
     }
     let (lo, hi) = (lo.payload(), hi.payload());
-    let span = hi.saturating_sub(lo).saturating_add(1);
-    if span > (t.len() / 2).min(DENSE_SPAN) as u64 {
+    let Some(span) = dense_span(lo, hi, t.len()) else {
         return Ok(IntDistinct::NonDense {
             runs: non_decreasing.then_some(runs),
         });
-    }
-    let mut positions = vec![u32::MAX; span as usize];
+    };
+    let mut positions = vec![u32::MAX; span];
     for chunk in col.chunks(1024) {
         ctx.check()?;
         for &id in chunk {
@@ -1410,20 +1428,14 @@ fn par_integer_distinct(
     ctx.check()?;
     let range = col
         .par_chunks(PIECE)
-        .map(|piece| {
-            piece.iter().try_fold((u64::MAX, 0), |(lo, hi), id| {
-                (id.tag() == Tag::Int).then(|| (lo.min(id.payload()), hi.max(id.payload())))
-            })
-        })
+        .map(|piece| piece.iter().try_fold((u64::MAX, 0), integer_range))
         .try_reduce(|| (u64::MAX, 0), |a, b| Some((a.0.min(b.0), a.1.max(b.1))));
     let Some((lo, hi)) = range else {
         return Ok(None);
     };
-    let span = hi.saturating_sub(lo).saturating_add(1);
-    if span > (t.len() / 2).min(DENSE_SPAN) as u64 {
+    let Some(span) = dense_span(lo, hi, t.len()) else {
         return Ok(None);
-    }
-    let span = span as usize;
+    };
     ctx.check()?;
     let seen = col
         .par_chunks(PIECE)

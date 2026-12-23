@@ -15,6 +15,7 @@ use crate::index::{O, P, Perm, S};
 use crate::sparql::ctx::RetainedCharge;
 use crate::sparql::exec::{self, ColumnEval, OptionalColumn, Split, SplitOutcome};
 use crate::sparql::expr::{Expr, Func};
+use crate::sparql::exprcache;
 use crate::sparql::plan::{Kind, Node};
 use crate::sparql::table::VarId;
 use crate::sparql::{Ctx, Table};
@@ -1103,16 +1104,13 @@ impl Reuse {
             'direct: for chunk in keys.chunks(4096) {
                 ctx.check()?;
                 for key in chunk {
-                    // Subtract full IDs, including their tags. A different tag
-                    // or an outlier misses even if the payload happens to fit.
-                    let offset = key.0.wrapping_sub(*base);
-                    if offset >= values.len() as u64 {
+                    let Some(offset) = exprcache::dense_offset(*key, *base, values.len()) else {
                         // Retry the entire batch through the normal map. No
                         // miss has been evaluated or inserted on this path.
                         output.clear();
                         break 'direct;
-                    }
-                    output.push(values[offset as usize]);
+                    };
+                    output.push(values[offset]);
                 }
             }
             if output.len() == keys.len() {
@@ -1304,9 +1302,10 @@ impl Reuse {
                     && self.max_entries == INTEGER_ENTRIES
                     && self.values.len() == evaluated
                     && let Some(min) = misses.cols[0].iter().min()
-                    && misses.cols[0]
-                        .iter()
-                        .all(|id| id.tag() == Tag::Int && id.0 - min.0 < evaluated as u64)
+                    && misses.cols[0].iter().all(|id| {
+                        id.tag() == Tag::Int
+                            && exprcache::dense_offset(*id, min.0, evaluated).is_some()
+                    })
                 {
                     let mut direct = vec![Id::UNDEF; evaluated];
                     for (id, value) in misses.cols[0].iter().zip(&values) {
@@ -1421,19 +1420,16 @@ fn push_capped<T>(v: &mut Vec<T>, item: T, cap: usize) {
 /// Whether a batch of inline integers spans few enough values for the integer map, or
 /// `None` when the batch holds another kind of term.
 fn dense_integers(ctx: &Ctx, keys: &[Id]) -> Result<Option<bool>> {
-    let (mut lo, mut hi) = (u64::MAX, 0);
+    let mut range = (u64::MAX, 0);
     for chunk in keys.chunks(1024) {
         ctx.check()?;
-        for id in chunk {
-            if id.tag() != Tag::Int {
-                return Ok(None);
-            }
-            lo = lo.min(id.payload());
-            hi = hi.max(id.payload());
-        }
+        let Some(next) = chunk.iter().try_fold(range, exprcache::integer_range) else {
+            return Ok(None);
+        };
+        range = next;
     }
     Ok(Some(
-        hi.saturating_sub(lo) < (keys.len() / 2).min(65536) as u64,
+        exprcache::dense_span(range.0, range.1, keys.len()).is_some(),
     ))
 }
 

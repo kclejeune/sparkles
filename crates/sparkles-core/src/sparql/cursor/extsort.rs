@@ -70,7 +70,7 @@ enum Key {
 
 impl Key {
     fn expression(expr: Expr) -> Self {
-        let exact = cfg!(feature = "geo") && !expr.parallel_order_key();
+        let (_, exact) = exec::key_admission(&expr, false);
         Self::Expr { expr, exact }
     }
 }

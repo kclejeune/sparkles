@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::sparql::ctx::{Ctx, RetainedCharge};
 use crate::sparql::expr::Expr;
-use crate::sparql::join::{gallop, merge as kernel};
+use crate::sparql::join::{gallop, hash, merge as kernel};
 use crate::sparql::plan::{JoinAlgo, Kind, Node};
 use crate::sparql::table::{Table, VarId};
 use crate::spill::{SpillKind, SpillReader, SpillRun, SpillWriter};
@@ -574,7 +574,7 @@ impl SpooledPair {
             let compatible = columns.iter().all(|&(l, r)| match (l, r) {
                 (Some(l), Some(r)) => {
                     let (l, r) = (left[l][li], right[r][ri]);
-                    l == r || l.is_undef() || r.is_undef()
+                    hash::agree(l, r)
                 }
                 _ => true,
             });
@@ -582,11 +582,7 @@ impl SpooledPair {
                 self.matched = true;
                 for (col, &(l, r)) in out.table.cols.iter_mut().zip(columns) {
                     let value = l.map_or(Id::UNDEF, |c| left[c][li]);
-                    col.push(if value.is_undef() {
-                        r.map_or(value, |c| right[c][ri])
-                    } else {
-                        value
-                    });
+                    col.push(hash::coalesce(value, || r.map_or(value, |c| right[c][ri])));
                 }
                 out.table.len += 1;
             }
@@ -1627,7 +1623,7 @@ impl Merge {
                     let compatible = self.columns.iter().all(|&(l, r)| match (l, r) {
                         (Some(l), Some(r)) => {
                             let (l, r) = (left.cols[l][li], right.cols[r][ri]);
-                            l == r || l.is_undef() || r.is_undef()
+                            hash::agree(l, r)
                         }
                         _ => true,
                     });
@@ -1639,11 +1635,9 @@ impl Merge {
                         }
                         for (col, &(l, r)) in out.table.cols.iter_mut().zip(&self.columns) {
                             let value = l.map_or(Id::UNDEF, |c| left.cols[c][li]);
-                            col.push(if value.is_undef() {
+                            col.push(hash::coalesce(value, || {
                                 r.map_or(value, |c| right.cols[c][ri])
-                            } else {
-                                value
-                            });
+                            }));
                         }
                         out.table.len += 1;
                         staged = true;
@@ -1749,7 +1743,7 @@ impl Merge {
                 let compatible = self.columns.iter().all(|&(l, r)| match (l, r) {
                     (Some(l), Some(r)) => {
                         let (l, r) = (left.cols[l][pair.li], right.cols[r][pair.ri]);
-                        l == r || l.is_undef() || r.is_undef()
+                        hash::agree(l, r)
                     }
                     _ => true,
                 });
@@ -1757,11 +1751,9 @@ impl Merge {
                     pair.matched = true;
                     for (col, &(l, r)) in out.table.cols.iter_mut().zip(&self.columns) {
                         let l = l.map_or(Id::UNDEF, |c| left.cols[c][pair.li]);
-                        col.push(if l.is_undef() {
+                        col.push(hash::coalesce(l, || {
                             r.map_or(l, |c| right.cols[c][pair.ri])
-                        } else {
-                            l
-                        });
+                        }));
                     }
                     out.table.len += 1;
                 }

@@ -272,28 +272,31 @@ impl Kept<'_> {
     }
 }
 
-/// The `DISTINCT` node `n` over `t`.
-///
-/// A numbered `DISTINCT` below an `ORDER BY` adds each kept row's 0-based first-occurrence
-/// index in `t` as its final column. When in-memory deduplication hits a memory budget on
-/// a spilling query whose order may change, execution falls back to the spilling cursor
-/// Whether `table`, when projected onto `vars`, is sorted lexicographically in ascending
-/// `Id` order on `vars`. Columns absent from `table` are constantly `Id::UNDEF`, so they
-/// do not constrain `table.sorted`.
+/// Ordinals always name the original input row, even after a spill.
+/// The ordinal column never participates in key comparison or partitioning.
+#[inline]
+pub(super) fn ordinal(index: usize) -> Result<Id> {
+    i64::try_from(index)
+        .ok()
+        .and_then(Id::from_i64)
+        .ok_or_else(|| Error::invalid("too many DISTINCT rows"))
+}
+
+/// All key columns are ordered, so equal keys form a single run.
+pub(super) fn adjacent(keys: &[VarId], order: &[VarId]) -> bool {
+    !keys.is_empty() && keys.iter().all(|v| order.contains(v))
+}
+
+/// Missing columns project to constant UNDEF. The other keys must
+/// form a prefix, with no hidden column interleaved in the order.
+pub(super) fn ordered_projection(input: &[VarId], order: &[VarId], vars: &[VarId]) -> bool {
+    let mut order = order.iter();
+    vars.iter()
+        .all(|v| !input.contains(v) || order.next() == Some(v))
+}
+
 pub(super) fn table_sorted_on_projected(table: &Table, vars: &[VarId]) -> bool {
-    if table.len() <= 1 || vars.is_empty() {
-        return true;
-    }
-    let mut s_idx = 0usize;
-    for &v in vars {
-        if table.col_of(v).is_some() {
-            if table.sorted.get(s_idx) != Some(&v) {
-                return false;
-            }
-            s_idx += 1;
-        }
-    }
-    true
+    table.len() <= 1 || ordered_projection(&table.vars, &table.sorted, vars)
 }
 
 /// Zero-hash k-way sorted merge-dedup over `tables`, projecting each branch onto `vars`
@@ -534,7 +537,7 @@ fn distinct_zero_width(ctx: &Ctx, n: &Node, mut t: Table, numbered: bool) -> Res
     let number = *n.vars.last().expect("a numbered DISTINCT's number");
     ctx.check_output(t.len, 1)?;
     let column = if t.len == 1 {
-        vec![Id::from_i64(0).ok_or_else(|| Error::invalid("too many DISTINCT rows"))?]
+        vec![ordinal(0)?]
     } else {
         Vec::new()
     };
@@ -561,8 +564,7 @@ fn build_number_column_all(ctx: &Ctx, total: usize) -> Result<Vec<Id>> {
         if i.is_multiple_of(CHECK_STRIDE) {
             ctx.check()?;
         }
-        column
-            .push(Id::from_i64(i as i64).ok_or_else(|| Error::invalid("too many DISTINCT rows"))?);
+        column.push(ordinal(i)?);
     }
     ctx.check()?;
     Ok(column)
@@ -574,8 +576,7 @@ fn build_number_column_indices(ctx: &Ctx, idx: &[u32]) -> Result<Vec<Id>> {
         if pos.is_multiple_of(CHECK_STRIDE) {
             ctx.check()?;
         }
-        column
-            .push(Id::from_i64(i as i64).ok_or_else(|| Error::invalid("too many DISTINCT rows"))?);
+        column.push(ordinal(i as usize)?);
     }
     ctx.check()?;
     Ok(column)
@@ -739,7 +740,7 @@ fn distinct_rows_in_memory<'a>(ctx: &'a Ctx, t: &Table) -> Result<Kept<'a>> {
         return Err(Error::invalid("too many DISTINCT rows"));
     }
     // Fast path 1: input is sorted on every column -> equal rows are adjacent.
-    if !t.sorted.is_empty() && t.vars.iter().all(|v| t.sorted.contains(v)) {
+    if adjacent(&t.vars, &t.sorted) {
         return dedup_adjacent(ctx, t);
     }
     // Fast path 2: input is sorted on a leading column present in `t` -> equal rows lie
@@ -760,7 +761,7 @@ fn dedup_adjacent<'a>(ctx: &'a Ctx, t: &Table) -> Result<Kept<'a>> {
         if row.is_multiple_of(CHECK_STRIDE) {
             ctx.check()?;
         }
-        let differs = t.cols.iter().any(|c| c[row] != c[row - 1]);
+        let differs = !rows_eq(&t.cols, row, row - 1);
         if all_kept {
             if !differs {
                 all_kept = false;
@@ -1051,7 +1052,7 @@ fn sample_distinct_count(t: &Table, range: std::ops::Range<usize>, limit: usize)
     let mut row = range.start;
     while row < range.end {
         let h = hash_row(t, row);
-        let found = table.find(h, |&r| rows_eq(t, r, row)).is_some();
+        let found = table.find(h, |&r| rows_eq(&t.cols, r, row)).is_some();
         if !found {
             table.insert_unique(h, row, |&r| hash_row(t, r));
             if table.len() > limit {
@@ -1080,8 +1081,8 @@ fn hash_row(t: &Table, row: usize) -> u64 {
 }
 
 #[inline]
-fn rows_eq(t: &Table, a: usize, b: usize) -> bool {
-    t.cols.iter().all(|c| c[a] == c[b])
+pub(super) fn rows_eq(keys: &[Vec<Id>], a: usize, b: usize) -> bool {
+    keys.iter().all(|c| c[a] == c[b])
 }
 
 /// Parallel deduplication for `range`.
@@ -1186,7 +1187,10 @@ fn dedup_parallel_low_card<'a>(
             seen += 1;
             let r = row as usize;
             let h = hash_row(t, r);
-            if table.find(h, |&e| rows_eq(t, e as usize, r)).is_some() {
+            if table
+                .find(h, |&e| rows_eq(&t.cols, e as usize, r))
+                .is_some()
+            {
                 continue;
             }
             if table.len() == table.capacity() {
@@ -1242,7 +1246,10 @@ fn dedup_chunk_capped<'a>(
             ctx.check()?;
         }
         let h = hash_row(t, row);
-        if table.find(h, |&e| rows_eq(t, e as usize, row)).is_some() {
+        if table
+            .find(h, |&e| rows_eq(&t.cols, e as usize, row))
+            .is_some()
+        {
             continue;
         }
         if table.len() >= LOW_CARD_CHUNK_CAP {

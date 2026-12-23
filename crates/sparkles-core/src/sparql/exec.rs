@@ -5791,7 +5791,7 @@ pub(super) fn layout(l: &Table, r: &Table) -> JoinLayout {
 fn compatible(l: &Table, r: &Table, i: usize, j: usize, shared: &[(usize, usize)]) -> bool {
     shared.iter().all(|&(lc, rc)| {
         let (a, b) = (l.cols[lc][i], r.cols[rc][j]);
-        a.is_undef() || b.is_undef() || a == b
+        hash::agree(a, b)
     })
 }
 
@@ -9914,9 +9914,7 @@ impl<'a> EagerHeapRows<'a> {
 
     fn entry_bytes(keys: &[SortKey]) -> u64 {
         (std::mem::size_of::<Entry<usize>>() as u64)
-            .saturating_add(
-                (keys.len() as u64).saturating_mul(std::mem::size_of::<SortKey>() as u64),
-            )
+            .saturating_add(order_key_slots(keys.len()))
             .saturating_add(keys.iter().map(SortKey::payload_bytes).sum::<u64>())
     }
 }
@@ -10042,7 +10040,7 @@ pub(super) fn offer_rows<P>(
         }
         _ => None,
     };
-    let key_slots = keys.len() as u64 * std::mem::size_of::<SortKey>() as u64;
+    let key_slots = order_key_slots(keys.len());
     for i in 0..t.len() {
         if i.is_multiple_of(4096) {
             ctx.check()?;
@@ -10525,6 +10523,18 @@ fn first_key_candidates(
     Ok((cand.len() < t.len()).then_some(cand))
 }
 
+/// Key slots exclude the variable payload admitted as each value is decoded.
+pub(super) fn order_key_slots(keys: usize) -> u64 {
+    (keys as u64).saturating_mul(size_of::<SortKey>() as u64)
+}
+
+/// Geometry expressions may need all remaining credit to serialize the
+/// next key. In-memory and external sorts must both release spare credit.
+pub(super) fn key_admission(expr: &Expr, may_split: bool) -> (bool, bool) {
+    let parallel = (may_split || cfg!(feature = "geo")) && expr.parallel_order_key();
+    (may_split && parallel, cfg!(feature = "geo") && !parallel)
+}
+
 /// Evaluate a column with one variable map and one set of EXISTS answers, returning
 /// each freshly computed value together with its live expression memory charge so
 /// callers can transfer credit into retained or spill sort accounts without uncovering
@@ -10634,8 +10644,8 @@ fn key_rows_retained(
 ) -> Result<Vec<Option<Value>>> {
     with_key_evaluator(ctx, t, e, dec, |eval| {
         let may_split = t.len() > PAR_THRESHOLD;
-        let parallel_key = (may_split || cfg!(feature = "geo")) && e.parallel_order_key();
-        let step = if cfg!(feature = "geo") && !parallel_key {
+        let (parallel_key, exact) = key_admission(e, may_split);
+        let step = if exact {
             // A later key evaluation may need credit to serialize a geometry.
             // Keep only the payload we already evaluated.
             0
@@ -10662,7 +10672,7 @@ fn key_rows_retained(
         // Resume offsets fit on the stack so the heap piece records can be
         // freed before the serial suffixes need their memory.
         const MAX_PIECES: usize = 64;
-        let piece_rows = if may_split && parallel_key {
+        let piece_rows = if parallel_key {
             t.len()
                 .div_ceil(rayon::current_num_threads().min(MAX_PIECES))
                 .max(PAR_MIN_LEN)

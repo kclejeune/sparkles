@@ -181,7 +181,7 @@ impl TopK {
         slots.rows.reserve_slots(room)?;
         let remaining_entries = (heap.k() - heap.kept()).min(table.len);
         let base_entries = heap.kept() + remaining_entries;
-        let key_slots = self.keys.len() as u64 * std::mem::size_of::<SortKey>() as u64;
+        let key_slots = exec::order_key_slots(self.keys.len());
         self.charge
             .resize(1024 + slots.bytes(base_entries, key_slots))?;
         let mut rows = Offer {

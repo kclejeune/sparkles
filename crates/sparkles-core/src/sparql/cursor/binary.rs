@@ -589,7 +589,6 @@ impl Binary {
     /// least often, as (probe column, build column), unless every row leaves each
     /// shared column unbound.
     pub(super) fn key_column(&self, ctx: &Ctx, table: &Table) -> Result<Option<(usize, usize)>> {
-        let unbound = |column: usize| table.cols[column].iter().filter(|x| x.is_undef()).count();
         let mut best: Option<((usize, usize), usize)> = None;
         for &(p, b) in &self.preferred {
             ctx.check()?;
@@ -598,7 +597,11 @@ impl Binary {
                 .iter()
                 .zip(&self.build_certain)
                 .any(|(&(_, col), &certain)| col == b && certain);
-            let n = if certain { 0 } else { unbound(b) };
+            let n = if certain {
+                0
+            } else {
+                crate::sparql::join::hash::unbound_count(ctx, &table.cols[b])?
+            };
             if n < table.len && best.is_none_or(|(_, m)| n < m) {
                 best = Some(((p, b), n));
             }

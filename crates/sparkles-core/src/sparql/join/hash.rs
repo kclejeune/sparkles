@@ -528,7 +528,7 @@ impl Join<'_> {
         let (probe, build) = (self.probe, self.build);
         let agree = self.shared.iter().all(|&(pc, bc)| {
             let (x, y) = (probe.cols[pc][p], build.cols[bc][b]);
-            x == y || x.is_undef() || y.is_undef()
+            agree(x, y)
         });
         agree
             && (self.mode != Mode::Minus
@@ -926,6 +926,29 @@ pub(crate) fn spills(ctx: &Ctx, error: &Error) -> bool {
     ctx.spill.is_some() && crate::sparql::ctx::is_memory_refusal(error)
 }
 
+/// Natural join compatibility on a shared variable. MINUS additionally
+/// requires a non-scope variable bound on both sides.
+#[inline]
+pub(crate) fn agree(left: Id, right: Id) -> bool {
+    left == right || left.is_undef() || right.is_undef()
+}
+
+/// A bound probe value wins. Read the build lazily since an OPTIONAL
+/// extension has no build row.
+#[inline]
+pub(crate) fn coalesce(left: Id, right: impl FnOnce() -> Id) -> Id {
+    if left.is_undef() { right() } else { left }
+}
+
+pub(crate) fn unbound_count(ctx: &Ctx, column: &[Id]) -> Result<usize> {
+    let mut count = 0;
+    for chunk in column.chunks(4096) {
+        ctx.check()?;
+        count += chunk.iter().filter(|x| x.is_undef()).count();
+    }
+    Ok(count)
+}
+
 /// Append the rows of the pairs `lp` and `rp` to `out`, one column at a time. A probe
 /// value that is unbound takes the build row's value, and [`NO_ROW`] binds none.
 pub(crate) fn gather(
@@ -942,11 +965,13 @@ pub(crate) fn gather(
                 let (pc, bc) = (&probe.cols[p], &build.cols[b]);
                 column.extend(lp.iter().zip(rp).map(|(&l, &r)| {
                     let value = pc[l as usize];
-                    if value.is_undef() && r != NO_ROW {
-                        bc[r as usize]
-                    } else {
-                        value
-                    }
+                    coalesce(value, || {
+                        if r == NO_ROW {
+                            Id::UNDEF
+                        } else {
+                            bc[r as usize]
+                        }
+                    })
                 }));
             }
             (Some(p), None) => {
@@ -996,15 +1021,14 @@ pub(crate) fn key_column(
     build: &Table,
     shared: &[(usize, usize)],
 ) -> Result<Option<(usize, usize)>> {
-    let unbound = |t: &Table, c: usize| t.cols[c].iter().filter(|x| x.is_undef()).count();
     let mut best: Option<((usize, usize), (bool, usize))> = None;
     for &(p, b) in shared {
         ctx.check()?;
-        let n = unbound(build, b);
+        let n = unbound_count(ctx, &build.cols[b])?;
         if n == build.len {
             continue;
         }
-        let rank = (unbound(probe, p) > 0, n);
+        let rank = (unbound_count(ctx, &probe.cols[p])? > 0, n);
         if best.is_none_or(|(_, r)| rank < r) {
             best = Some(((p, b), rank));
         }
