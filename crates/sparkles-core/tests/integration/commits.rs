@@ -730,29 +730,18 @@ fn an_unframed_delta_vocabulary_is_refused_with_dump_and_reload() {
     assert!(!plan.in_window(), "{:?}", plan.refused);
     assert!(plan.steps.is_empty());
     assert_eq!(walkdir(&root), before, "the refusal changed a file");
-    // the framed file opens again, and a dataset that requires a later reader is
-    // refused as newer. Reader 8 is configuration history, which only an activated
-    // dataset records, reader 9 the job ledger, which only a dataset with jobs
-    // enabled records, reader 10 control-only staged prefix recovery v2, and reader
-    // 11 imported configuration history origins. Reader 12 adds durable deliveries
-    // and recurring schedules. Reader 13 protects retained analysis records.
-    // Reader 14 protects source provenance across catalog pruning. Reader 15
-    // permits shared physical ownership and reader 16 admits cold references.
-    // Reader 17 protects generations with binary characteristic sets.
-    // Reader 18 protects Format 6 ranges with BP01 column frames.
+    // The framed file opens again. The plain dataset stays at its original
+    // reader floor even as the newest supported reader advances.
     std::fs::write(&vocab, &framed).unwrap();
     assert_eq!(minimum_reader(&root), 5);
     drop(Store::open(&root, StoreOptions::default()).unwrap());
     let mut ds: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("dataset.json")).unwrap()).unwrap();
-    assert_eq!(sparkles_core::commit::DATASET_READER, 18);
-    assert!(
-        sparkles_core::formats::DATASET
-            .reads
-            .ends_with(&[14, 15, 16, 17, 18])
-    );
-    let newer_reader = sparkles_core::commit::DATASET_READER + 1;
-    assert_eq!(newer_reader, 19);
+    let readers = sparkles_core::formats::DATASET.reads;
+    let oldest = sparkles_core::commit::OLDEST_DATASET_READER;
+    let current = sparkles_core::commit::DATASET_READER;
+    assert!(readers.iter().copied().eq(oldest..=current));
+    let newer_reader = current + 1;
     ds["minimumReader"] = serde_json::json!(newer_reader);
     std::fs::write(root.join("dataset.json"), ds.to_string()).unwrap();
     let e = Store::open(&root, StoreOptions::default()).err().unwrap();

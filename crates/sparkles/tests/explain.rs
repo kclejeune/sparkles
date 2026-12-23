@@ -1691,6 +1691,10 @@ fn public_why_not_consistency_respects_budget_across_long_delta_imports() {
     }))
     .unwrap();
 
+    // Initialize Rayon's process-wide workers outside the caller measurement.
+    // The first derivation otherwise includes pool startup in its live bytes.
+    let _ = rayon::current_num_threads();
+
     // Headroom fits the outer why-not session plus its inner verification session resolving
     // one 64 KiB import name at a time, while excluding holding all three 64 KiB names live.
     let cap = 176 * 1024;

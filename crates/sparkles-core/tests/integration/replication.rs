@@ -216,7 +216,7 @@ fn capture_manifest_validation_refuses_unknown_fields_and_unsafe_paths() {
         format: CAPTURE_MANIFEST_FORMAT,
         capture_kind: "single".into(),
         requires: Vec::new(),
-        minimum_reader: 1,
+        minimum_reader: sparkles_core::commit::OLDEST_DATASET_READER,
         id: "cap-1".into(),
         expires: "2030-01-01T00:00:00Z".into(),
         dataset: CaptureDatasetInfo {
@@ -266,6 +266,11 @@ fn capture_manifest_validation_refuses_unknown_fields_and_unsafe_paths() {
     };
     valid.validate().unwrap();
     assert_eq!(valid.total_bytes().unwrap(), 16 + 128 + 256 + 64);
+
+    // Even a flat index without optional features needs a supported reader.
+    let mut underdeclared = valid.clone();
+    underdeclared.minimum_reader -= 1;
+    assert!(matches!(underdeclared.validate(), Err(Error::Invalid(_))));
 
     // Unknown format version.
     let mut bad_fmt = valid.clone();

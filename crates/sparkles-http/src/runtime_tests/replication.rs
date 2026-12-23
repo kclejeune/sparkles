@@ -274,6 +274,7 @@ async fn wait_for_replica_seq(
     target_seq: u64,
 ) -> J {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut last_error = J::Null;
     loop {
         if let Ok(resp) = client
             .get(format!("{replica_url}/$/replication/{ds}"))
@@ -282,14 +283,17 @@ async fn wait_for_replica_seq(
             && resp.status().is_success()
             && let Ok(bytes) = resp.bytes().await
             && let Ok(v) = serde_json::from_slice::<J>(&bytes)
-            && v.get("applied").and_then(J::as_u64).unwrap_or(0) >= target_seq
-            && v.get("state").and_then(J::as_str) != Some("bootstrapping")
         {
-            return v;
+            if v.get("applied").and_then(J::as_u64).unwrap_or(0) >= target_seq
+                && v.get("state").and_then(J::as_str) != Some("bootstrapping")
+            {
+                return v;
+            }
+            last_error = v["lastError"].clone();
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for replica /{ds} to reach commit {target_seq}"
+            "timed out waiting for replica {replica_url}/{ds} to reach commit {target_seq}, last error {last_error}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

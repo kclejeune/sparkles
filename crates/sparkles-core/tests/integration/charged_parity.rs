@@ -141,7 +141,8 @@ const FIXTURES: &[Fixture] = &[
         spill: true,
         range: (128 * K, 2048 * K, 32 * K),
         before: &[(196608, 2064384)],
-        gained: &[],
+        // ORDER BY compacts spill runs during ingestion, keeping at most 32 live.
+        gained: &[(163840, 163840)],
         answer: (50000, 18443397356448823050),
         ordered: true,
         numbered: true,

@@ -1560,7 +1560,10 @@ impl BackupCapture {
     /// The same exclusions apply to live, materialized and retained generations.
     #[doc(hidden)]
     pub fn include_generation_file(name: &str) -> bool {
-        !name.ends_with(".tmp")
+        // A staged bulk load renames its directory into place. Its cleanup
+        // marker belongs to the stage and is not part of the published index.
+        name != super::staged_load::STAGE_MARKER
+            && !name.ends_with(".tmp")
             && !name.ends_with(".deleting")
             && !name.starts_with("commits.bin.corrupt-")
     }
@@ -6541,7 +6544,12 @@ mod tests {
         std::fs::write(root.join("validation-schema.json"), b"{}").unwrap();
         std::fs::write(root.join("origin.json"), b"{}").unwrap();
         std::fs::write(root.join(".migrate-checked"), b"remove-old").unwrap();
+        let marker = format!("gen-0001/{}", super::super::staged_load::STAGE_MARKER);
+        let bytes = super::super::staged_load::marker_bytes(s.dataset_id());
+        std::fs::write(root.join(&marker), &bytes).unwrap();
         let c = s.backup_capture("b1").unwrap();
+        assert!(c.file(&marker).is_none());
+        assert_eq!(std::fs::read(root.join(&marker)).unwrap(), bytes);
         assert_eq!(c.commit.seq, 3);
         assert_eq!(c.generation, "gen-0001");
         assert_eq!(c.index_format, crate::builder::FORMAT_VERSION);
