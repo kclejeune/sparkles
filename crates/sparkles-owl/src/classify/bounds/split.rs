@@ -4624,23 +4624,43 @@ impl<'a, 'm> Groups<'a, 'm> {
             }
             plain.marks(x, marks);
         }
+        let mut scan = TerminologyScan {
+            limits: s.limits,
+            steps: 0,
+        };
         let mut needs_made = false;
         if plain.made_roles.is_none() && !plain.above[x] {
-            let inherited = node
-                .parents
-                .iter()
-                .any(|&p| has_real_class[p] && !plain.above[p]);
+            if !s.spend(node.parents.len())? {
+                return Ok(false);
+            }
+            let mut inherited = false;
+            for &p in &node.parents {
+                scan.step()?;
+                if has_real_class[p] && !plain.above[p] {
+                    inherited = true;
+                    break;
+                }
+            }
             if !inherited {
                 needs_made = true;
             }
         }
         let mut needs_full_span = false;
         if count > 0 && plain.quiet[x] && !open_anc {
-            let inherited = node.parents.iter().any(|&p| {
-                has_real_class[p]
+            if !s.spend(node.parents.len())? {
+                return Ok(false);
+            }
+            let mut inherited = false;
+            for &p in &node.parents {
+                scan.step()?;
+                if has_real_class[p]
                     && plain.quiet[p]
                     && !root_alt.is_some_and(|ra| ra.open_ancestors[p])
-            });
+                {
+                    inherited = true;
+                    break;
+                }
+            }
             if !inherited {
                 needs_full_span = true;
             }
@@ -4650,10 +4670,6 @@ impl<'a, 'm> Groups<'a, 'm> {
             if !s.spend(count.saturating_mul(node.parents.len().saturating_add(1)))? {
                 return Ok(false);
             }
-            let mut scan = TerminologyScan {
-                limits: s.limits,
-                steps: 0,
-            };
             let mut wants = vec![false; count];
             'zones: for (z, zone) in plain.zones.iter().enumerate() {
                 scan.step()?;
@@ -5525,6 +5541,70 @@ mod leaf_tests {
         assert!(owned.is_empty());
         assert_eq!(meter.mark(), held);
         assert!(groups.emit(child, &mut owned, &s).unwrap());
+        assert!(!owned.is_empty());
+
+        // Quiet child with 96 non-quiet parents must also poll during both
+        // inheritance scans (made-roles and full-span quiet inheritance).
+        plain.quiet[child] = true;
+        for &p in parents {
+            plain.quiet[p] = false;
+            plain.above[p] = true;
+        }
+        plain.above[child] = true;
+        let mut quiet_groups = Groups::new(&plain, None, None, &s).unwrap();
+        let quiet_held = meter.mark();
+        let quiet_polls = Arc::new(AtomicUsize::new(0));
+        let quiet_seen = quiet_polls.clone();
+        let quiet_cancel = Limits {
+            cancelled: Some(Arc::new(move || {
+                quiet_seen.fetch_add(1, Ordering::Relaxed) >= 2
+            })),
+            ..Limits::default()
+        };
+        let quiet_stop = Scratch {
+            meter: &meter,
+            limits: &quiet_cancel,
+            work: Cell::new(0),
+        };
+        owned.clear();
+        assert!(matches!(
+            quiet_groups.emit(child, &mut owned, &quiet_stop),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(quiet_polls.load(Ordering::Relaxed), 3);
+        assert!(owned.is_empty());
+        assert_eq!(meter.mark(), quiet_held);
+        assert!(quiet_groups.emit(child, &mut owned, &s).unwrap());
+        assert!(!owned.is_empty());
+
+        // Non-above child with 96 above parents exercises the made-roles scan.
+        plain.made_roles = None;
+        plain.above[child] = false;
+        plain.zones.clear();
+        let mut made_groups = Groups::new(&plain, None, None, &s).unwrap();
+        let made_held = meter.mark();
+        let made_polls = Arc::new(AtomicUsize::new(0));
+        let made_seen = made_polls.clone();
+        let made_cancel = Limits {
+            cancelled: Some(Arc::new(move || {
+                made_seen.fetch_add(1, Ordering::Relaxed) >= 2
+            })),
+            ..Limits::default()
+        };
+        let made_stop = Scratch {
+            meter: &meter,
+            limits: &made_cancel,
+            work: Cell::new(0),
+        };
+        owned.clear();
+        assert!(matches!(
+            made_groups.emit(child, &mut owned, &made_stop),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(made_polls.load(Ordering::Relaxed), 3);
+        assert!(owned.is_empty());
+        assert_eq!(meter.mark(), made_held);
+        assert!(made_groups.emit(child, &mut owned, &s).unwrap());
         assert!(!owned.is_empty());
     }
 
