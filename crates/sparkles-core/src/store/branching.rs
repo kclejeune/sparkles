@@ -13,7 +13,7 @@
 
 mod capture;
 pub(super) mod readonly;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(in crate::store) use capture::canonical_test_table;
 
 use super::link::{LINK_FILE, LinkFile, Segment};

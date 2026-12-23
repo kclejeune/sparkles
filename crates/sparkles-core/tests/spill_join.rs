@@ -560,6 +560,7 @@ fn encrypted_spilled_joins_match_eager() {
 
 /// The contents of this process's open spill files under `dir`, read through
 /// `/proc/self/fd` while a query holds them, as A14 reads them.
+#[cfg(target_os = "linux")]
 fn open_spill_files(dir: &std::path::Path) -> Vec<Vec<u8>> {
     let dir = dir.canonicalize().unwrap();
     let mut files = Vec::new();

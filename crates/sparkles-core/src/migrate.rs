@@ -714,10 +714,12 @@ fn copy_contents(from: &Path, to: &Path) -> Result<()> {
 
 /// Whether a process with effective uid `euid` may migrate a database owned by `owner`:
 /// the copy must get the owner of every file, which only the owner or root can arrange.
+#[cfg(unix)]
 fn may_migrate(euid: u32, owner: u32) -> bool {
     euid == 0 || euid == owner
 }
 
+#[cfg(unix)]
 fn not_owner(root: &Path, owner: u32) -> Error {
     Error::Invalid(format!(
         "{}: owned by uid {owner}; run `sparkles migrate` as that user or as root",

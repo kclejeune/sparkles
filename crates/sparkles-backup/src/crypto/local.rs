@@ -13,7 +13,8 @@ pub(super) struct Guard {
     root: PathBuf,
     configured: PathBuf,
     directory: std::sync::Arc<File>,
-    file: std::sync::Arc<File>,
+    // Keep the exclusive lock for the lifetime of every clone.
+    _file: std::sync::Arc<File>,
 }
 impl Guard {
     pub async fn acquire(repo: &Repository, ctl: &Ctl) -> Result<Option<Self>> {
@@ -57,7 +58,7 @@ impl Guard {
                         root,
                         configured,
                         directory,
-                        file: std::sync::Arc::new(file),
+                        _file: std::sync::Arc::new(file),
                     };
                     guard.check_identity()?;
                     return Ok(Some(guard));
@@ -87,7 +88,7 @@ impl Guard {
             for (opened, path) in [
                 (self.directory.as_ref(), self.root.clone()),
                 (
-                    self.file.as_ref(),
+                    self._file.as_ref(),
                     self.root.join("sparkles-key-management.lock"),
                 ),
             ] {
@@ -250,7 +251,7 @@ fn pauses() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, Paus
     > = std::sync::OnceLock::new();
     PAUSES.get_or_init(Default::default)
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn pause(
     root: &std::path::Path,
 ) -> (
@@ -277,7 +278,7 @@ fn sync_pauses() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf,
     > = std::sync::OnceLock::new();
     PAUSES.get_or_init(Default::default)
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn pause_sync(
     root: &std::path::Path,
 ) -> (
@@ -286,7 +287,7 @@ pub(crate) fn pause_sync(
 ) {
     pause_sync_inner(root, false)
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn pause_sync_failure(
     root: &std::path::Path,
 ) -> (
@@ -295,7 +296,7 @@ pub(crate) fn pause_sync_failure(
 ) {
     pause_sync_inner(root, true)
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn pause_sync_inner(
     root: &std::path::Path,
     fail: bool,

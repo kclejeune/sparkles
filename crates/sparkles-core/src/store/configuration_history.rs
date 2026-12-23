@@ -33,7 +33,7 @@ pub(super) use imported::{
     MAX_MEMBERS as SOURCE_MEMBER_LIMIT, SourceFile as SourceFilePin, Sources as OriginalSources,
     opening_origin_info, original_branch_table_document, original_history_document,
 };
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) use imported::{encode_native_descriptor, source_member as source_metadata_member};
 
 pub(super) fn load_disk_closure_for_family(

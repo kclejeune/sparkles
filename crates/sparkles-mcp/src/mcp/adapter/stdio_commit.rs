@@ -6,7 +6,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::AsyncWrite;
-use tokio::sync::{Notify, oneshot};
+#[cfg(unix)]
+use tokio::sync::Notify;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 /// Upper bound on queued/active non-blocking stdio protocol-error frames before stdin
@@ -104,6 +106,7 @@ pub(super) const fn is_final_commit_committed(packed: u64) -> bool {
     (packed & FINAL_COMMIT_STATE_MASK) == FINAL_COMMIT_COMMITTED
 }
 
+#[cfg(unix)]
 pub(super) fn begin_final_commit_attempt(state: &AtomicU64) -> u64 {
     let mut next_attempt = 0;
     let _ = state.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
@@ -133,7 +136,9 @@ pub(super) fn mark_final_commit_committed_preserving_attempt(state: &AtomicU64) 
 }
 
 pub(super) struct FinalCommitTracker {
+    #[cfg(unix)]
     pub(super) state: Arc<AtomicU64>,
+    #[cfg(unix)]
     pub(super) commit_notify: Arc<Notify>,
     pub(super) cancel_hook: Option<CancelHook>,
 }

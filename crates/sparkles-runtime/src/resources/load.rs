@@ -536,7 +536,7 @@ fn credential(data: &Path, key: &str, required: bool) -> ApiResult<Option<String
 
 fn partial_dir(data: &Path) -> io::Result<PathBuf> {
     let path = data.join(".source-partials");
-    let mut builder = fs::DirBuilder::new();
+    let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

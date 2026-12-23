@@ -2536,6 +2536,7 @@ async fn notified(st: &AppState, event: &str, n: usize) -> Vec<J> {
 
 /// Make every directory under `root` read-only (`read_only`) or writable again. With
 /// `true` it answers whether writes now fail, which they do not for root.
+#[cfg(unix)]
 fn freeze(root: &std::path::Path, read_only: bool) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let mut dirs = vec![root.to_path_buf()];
@@ -2558,6 +2559,7 @@ fn freeze(root: &std::path::Path, read_only: bool) -> bool {
 
 /// A backup started by hand that fails raises `backup.failed` with `trigger: manual`,
 /// and the next one that succeeds clears it.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_manual_backup_notifies() {
     let (s, repo) = with_local_opts(
@@ -2698,6 +2700,7 @@ async fn a_failed_verification_notifies() {
 
 /// A GC that fails raises `backup.gc.failed` for the repository, and one that succeeds
 /// clears it.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_gc_notifies() {
     let (s, repo) = with_local_opts(
@@ -2746,7 +2749,6 @@ async fn a_failed_gc_notifies() {
 /// deleted (spec C21).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verification_conditions_follow_scope_and_deletion() {
-    use std::os::unix::fs::PermissionsExt;
     let (s, repo) = with_local_opts(
         false,
         Opts {
@@ -2759,34 +2761,39 @@ async fn verification_conditions_follow_scope_and_deletion() {
     update(&s, "ds", "INSERT DATA { <urn:c> <urn:p> 3 }");
     backup_ds(&s, "b2").await;
     let key = "backup.verify.failed/local";
-    let listing = repo.path().join("backups");
-    let set = |mode: u32| {
-        std::fs::set_permissions(&listing, std::fs::Permissions::from_mode(mode)).unwrap();
+    #[cfg(unix)]
+    let listable = {
+        let listing = repo.path().join("backups");
+        let set = |mode: u32| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&listing, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // the backups can be read but not listed
+        set(0o311);
+        let listable = std::fs::read_dir(&listing).is_ok();
+        if !listable {
+            let t = run(
+                &s,
+                "/$/repositories/local/verify",
+                json!({"level": "exists"}),
+            )
+            .await;
+            assert_eq!(t.state, "failed", "{:?}", t.detail);
+            condition(&s.st, key, true).await;
+            let _ = run(
+                &s,
+                "/$/backups/ds/local/b1/verify",
+                json!({"level": "exists"}),
+            )
+            .await;
+            assert!(
+                sparkles_runtime::notify::is_active(&s.st, key),
+                "a selected verification does not clear a failed whole one"
+            );
+        }
+        set(0o755);
+        listable
     };
-    // the backups can be read but not listed
-    set(0o311);
-    let listable = std::fs::read_dir(&listing).is_ok();
-    if !listable {
-        let t = run(
-            &s,
-            "/$/repositories/local/verify",
-            json!({"level": "exists"}),
-        )
-        .await;
-        assert_eq!(t.state, "failed", "{:?}", t.detail);
-        condition(&s.st, key, true).await;
-        let _ = run(
-            &s,
-            "/$/backups/ds/local/b1/verify",
-            json!({"level": "exists"}),
-        )
-        .await;
-        assert!(
-            sparkles_runtime::notify::is_active(&s.st, key),
-            "a selected verification does not clear a failed whole one"
-        );
-    }
-    set(0o755);
     let t = run(
         &s,
         "/$/repositories/local/verify",
@@ -2815,6 +2822,7 @@ async fn verification_conditions_follow_scope_and_deletion() {
     let t = run(&s, "/$/repositories/local/verify", json!({"level": "data"})).await;
     assert_ne!(t.detail.unwrap()["status"], "error");
     condition(&s.st, key, false).await;
+    #[cfg(unix)]
     if listable {
         eprintln!(
             "a directory without read permission is listable here (root?): the scope part was skipped"

@@ -231,7 +231,7 @@ impl Repository {
         } else {
             LockOperation::Verify
         };
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = &mut std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

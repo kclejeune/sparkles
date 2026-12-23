@@ -325,7 +325,7 @@ pub(super) fn merge(
     Ok((
         terms,
         Maps {
-            file: File::open(&path)?,
+            file: Positioned::new(File::open(&path)?),
             path,
             directory: Directory::Linked {
                 ends,

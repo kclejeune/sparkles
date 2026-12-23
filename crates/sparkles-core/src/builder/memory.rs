@@ -3,8 +3,11 @@
 
 use super::BuildOptions;
 use crate::error::{Budget, BudgetKind, Error, Result};
+#[cfg(unix)]
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
 use std::path::{Component, Path, PathBuf};
 
 pub(super) const MIB: usize = 1 << 20;
@@ -161,6 +164,14 @@ pub fn headroom() -> Option<u64> {
     detect(true)
 }
 
+// Non-Unix hosts have neither procfs cgroup paths nor the macOS sysctl.
+// Use the existing fallback plan when capacity is unknown.
+#[cfg(not(unix))]
+fn detect(_: bool) -> Option<u64> {
+    None
+}
+
+#[cfg(unix)]
 fn detect(account_usage: bool) -> Option<u64> {
     #[cfg(target_os = "macos")]
     let physical = {
@@ -192,6 +203,7 @@ fn detect(account_usage: bool) -> Option<u64> {
     detect_with(physical, account_usage, |path| std::fs::read(path).ok())
 }
 
+#[cfg(unix)]
 fn detect_with(
     physical: Option<u64>,
     account_usage: bool,
@@ -214,6 +226,7 @@ fn macos_reports_physical_capacity() {
     assert!(capacity().is_some_and(|bytes| bytes > 0));
 }
 
+#[cfg(unix)]
 fn mount_path(bytes: &[u8]) -> PathBuf {
     let mut path = Vec::with_capacity(bytes.len());
     let mut rest = bytes;
@@ -231,12 +244,14 @@ fn mount_path(bytes: &[u8]) -> PathBuf {
     OsString::from_vec(path).into()
 }
 
+#[cfg(unix)]
 fn has_memory(controllers: &[u8]) -> bool {
     controllers.split(|&b| b == b',').any(|c| c == b"memory")
 }
 
 // Resolve mount roots before walking ancestors. A namespace can expose an
 // ancestor as /.. without exposing the intermediate path to the process.
+#[cfg(unix)]
 fn cgroup_bound(
     cg: &[u8],
     mounts: Option<&[u8]>,
@@ -344,6 +359,7 @@ fn cgroup_bound(
     limit
 }
 
+#[cfg(unix)]
 fn stat(stats: Option<&str>, name: &str) -> Option<u64> {
     stats?.lines().find_map(|line| {
         let mut fields = line.split_ascii_whitespace();
@@ -395,8 +411,8 @@ pub(super) fn refused(e: sparkles_budget::ParentRefused) -> Error {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, unix))]
+mod cgroup_tests {
     use super::*;
 
     fn cgroup_limit(
@@ -585,6 +601,11 @@ mod tests {
             Some(123)
         );
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn phase_limits_scale_and_respect_smaller_options() {

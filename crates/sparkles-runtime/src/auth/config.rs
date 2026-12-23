@@ -897,9 +897,10 @@ impl FileConfig {
             .with_context(|| format!("reading the auth configuration {}", path.display()))?;
         let cfg = FileConfig::parse(&text)
             .with_context(|| format!("invalid auth configuration {}", path.display()))?;
-        let mut warnings = cfg.warnings();
+        let warnings = cfg.warnings();
         #[cfg(unix)]
-        {
+        let warnings = {
+            let mut warnings = warnings;
             use std::os::unix::fs::PermissionsExt;
             if let Ok(m) = std::fs::metadata(path)
                 && m.permissions().mode() & 0o077 != 0
@@ -910,7 +911,8 @@ impl FileConfig {
                     m.permissions().mode() & 0o777
                 ));
             }
-        }
+            warnings
+        };
         Ok((cfg, warnings))
     }
 

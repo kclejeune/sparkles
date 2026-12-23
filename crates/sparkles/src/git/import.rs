@@ -1885,7 +1885,7 @@ struct Waited {
 /// group, so that a transport helper it starts is stopped with it. A child that exits
 /// while a helper still holds its output open is stopped at the deadline too, and on
 /// Unix the output is then closed, so nothing of the run outlives the return.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run_bounded(
     cmd: Command,
     args: &[&str],
@@ -2323,10 +2323,10 @@ struct ProcessGroup {
 }
 
 impl ProcessGroup {
-    fn of(child: &std::process::Child) -> ProcessGroup {
+    fn of(_child: &std::process::Child) -> ProcessGroup {
         ProcessGroup {
             #[cfg(unix)]
-            pid: libc::pid_t::try_from(child.id()).unwrap_or(0),
+            pid: libc::pid_t::try_from(_child.id()).unwrap_or(0),
             reaped: std::cell::Cell::new(false),
         }
     }
@@ -3680,8 +3680,7 @@ mod tests {
         );
     }
 
-    /// Opus P2-2, Sol 3 and Sol 18: a directory inside an enclosing repository, a
-    /// `graphs` symlink at the root, and a stalled command are refused.
+    /// A directory inside an enclosing repository and a stalled command are refused.
     #[test]
     fn r1_repository_shape_and_deadline_refusals() {
         let a = ground("http://example.org/a", "http://example.org/1");
@@ -3711,8 +3710,12 @@ mod tests {
             dst.branch_info(&tracking_branch_name("origin", "refs/heads/main").unwrap())
                 .is_err()
         );
+    }
 
-        // an empty manifest beside a `graphs` symlink
+    #[cfg(unix)]
+    #[test]
+    fn empty_manifest_beside_a_graphs_symlink_is_refused() {
+        let (_d, dst) = open_temp_dataset();
         let (_e, empty) = open_temp_dataset();
         let repo2 = tempfile::tempdir().unwrap();
         export_branch_to_git(&empty, repo2.path(), &GitExportOptions::default()).unwrap();

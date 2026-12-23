@@ -87,6 +87,7 @@ fn prints_writes_and_leaves_formatted_files_alone() {
         .unwrap()
         .set_modified(old)
         .unwrap();
+    #[cfg(unix)]
     let before = std::fs::metadata(dir.join("q.rq")).unwrap();
     expect(dir, &["--write", "q.rq"], None, 0);
     let after = std::fs::metadata(dir.join("q.rq")).unwrap();

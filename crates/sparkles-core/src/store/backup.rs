@@ -452,7 +452,7 @@ pub(super) struct ConfigurationCapture {
     original: CapturedOriginal,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl ConfigurationCapture {
     pub(in crate::store) fn into_data(self) -> BackupCapture {
         self.data
@@ -543,7 +543,7 @@ impl std::fmt::Debug for CheckedPrimaryCapture {
 
 /// Native source metadata only. Its actual checked data lease and encoded
 /// receiving bytes remain owned together; this is not an imported replay token.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 struct PreparedNativeSource {
     primary: CheckedPrimaryCapture,
     descriptor: super::managed_history::Bytes,
@@ -551,7 +551,7 @@ struct PreparedNativeSource {
     _held: crate::access::Reservation,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl CheckedPrimaryCapture {
     fn describe_native(
         self,

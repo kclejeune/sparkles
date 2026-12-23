@@ -2,13 +2,13 @@
 //! arenas. Once a shard fills, put new labels in an anonymous file in the
 //! unpublished generation. Neither table ever renumbers an existing label.
 
+use super::positional::Positioned;
 use super::{KeySet, ParseDisk};
 use crate::error::{Error, Result};
 use parking_lot::Mutex;
 use std::collections::hash_map::RandomState;
 use std::fs::File;
 use std::hash::BuildHasher;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,7 +102,7 @@ const BUCKETS: u64 = 1 << 16;
 const START: u64 = 8 + 8 * BUCKETS;
 struct Spill {
     // Field order closes the anonymous file before releasing its promise.
-    file: Arc<File>,
+    file: Positioned<Arc<File>>,
     space: SpillSpace,
     end: u64,
 }
@@ -158,7 +158,7 @@ impl Spill {
             Some((tmp.to_owned(), crate::disk::Reservation::new(tmp, 0, 0)?))
         };
         let mut spill = Self {
-            file,
+            file: Positioned::new(file),
             space: SpillSpace {
                 disk: disk.clone(),
                 standalone,
@@ -166,9 +166,9 @@ impl Spill {
             },
             end: START,
         };
-        spill.space.reserve(&spill.file, START)?;
+        spill.space.reserve(spill.file.get_ref(), START)?;
         spill.file.write_all_at(HEADER, 0)?;
-        spill.file.set_len(START)?;
+        spill.file.get_ref().set_len(START)?;
         Ok(spill)
     }
 
@@ -207,7 +207,7 @@ impl Spill {
             .checked_add(24)
             .and_then(|n| n.checked_add(label.len() as u64))
             .ok_or_else(|| Error::StorageFull("blank node spill size overflow".into()))?;
-        self.space.reserve(&self.file, end)?;
+        self.space.reserve(self.file.get_ref(), end)?;
         let id = allocate(next)?;
         let record = [head, id, label.len() as u64].map(u64::to_le_bytes);
         self.file.write_all_at(record.as_flattened(), self.end)?;

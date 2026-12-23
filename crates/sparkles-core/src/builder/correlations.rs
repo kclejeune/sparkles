@@ -25,6 +25,7 @@
 //! Releases before these statistics ignore the member.
 
 use super::memory::{self, MIB};
+use super::positional::Positioned;
 use super::{CharSet, MAX_CHARSETS, class_item};
 use crate::error::{Error, Result};
 use crate::id::{self, Id, Tag};
@@ -34,7 +35,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -749,14 +749,14 @@ fn count_pass(
 struct Columns {
     resident: Option<Vec<super::sort::Compact>>,
     index: PermIndex,
-    file: Option<File>,
+    file: Option<Positioned>,
     positional_ranges: bool,
 }
 
 /// One descriptor per active scan, independent of the number of ranges.
 #[derive(Default)]
 struct ColumnBuffer {
-    range: Option<(usize, File)>,
+    range: Option<(usize, Positioned)>,
     bytes: Vec<u8>,
 }
 
@@ -789,7 +789,7 @@ impl Columns {
             .transpose()?;
         Ok(Self {
             index,
-            file,
+            file: file.map(Positioned::new),
             positional_ranges: false,
             resident: None,
         })
@@ -809,7 +809,7 @@ impl Columns {
         let file = if self.positional_ranges {
             let (start, path) = self.index.build_member(b);
             if buf.range.as_ref().is_none_or(|(at, _)| *at != start) {
-                buf.range = Some((start, File::open(path)?));
+                buf.range = Some((start, Positioned::new(File::open(path)?)));
             }
             &buf.range.as_ref().unwrap().1
         } else if let Some(file) = &self.file {

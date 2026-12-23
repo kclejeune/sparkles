@@ -1,6 +1,6 @@
 //! Dedicated cancellation-safe stdio writer task, queue control, and drain guard.
 
-#[cfg(any(test, not(unix)))]
+#[cfg(test)]
 use super::stdio_commit::GenericAsyncWrite;
 use super::stdio_commit::{
     ActiveCancelHook, EnqueueRaw, FINAL_COMMIT_COMMITTED, FINAL_COMMIT_IN_SYSCALL,
@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-#[cfg(any(test, not(unix)))]
+#[cfg(test)]
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, oneshot};
@@ -41,7 +41,7 @@ pub(super) struct StdioWriterHandle {
 }
 
 impl StdioWriterHandle {
-    #[cfg(any(test, not(unix)))]
+    #[cfg(test)]
     pub(super) fn spawn<W>(output: W) -> (Self, tokio::task::JoinHandle<()>)
     where
         W: AsyncWrite + Send + Unpin + 'static,
@@ -425,7 +425,9 @@ impl StdioWriterHandle {
                                                 std::task::Poll::Ready(Ok(())) => {
                                                     output.set_final_commit_tracker(Some(
                                                         FinalCommitTracker {
+                                                            #[cfg(unix)]
                                                             state: final_commit_state.clone(),
+                                                            #[cfg(unix)]
                                                             commit_notify: commit_notify.clone(),
                                                             cancel_hook: on_drop.take_hook(),
                                                         },
@@ -634,7 +636,7 @@ impl StdioWriterHandle {
             .any(|j| j.session_id == session_id && j.request_id.as_ref() == Some(request_id))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn active_final_commit_state(&self) -> Option<u64> {
         let q = self.queue.lock();
         q.active
@@ -653,7 +655,7 @@ impl StdioWriterHandle {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn with_commit_wait_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.commit_wait_timeout = timeout;
         self

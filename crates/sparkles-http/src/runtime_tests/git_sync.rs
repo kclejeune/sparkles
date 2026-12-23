@@ -652,10 +652,13 @@ async fn generic_jobs_routes_refuse_git_import_runs() {
 async fn repository_policy_diagnostics_and_two_definitions() {
     let srv = server();
     let a = Source::new(srv.root.path(), "a", &[quad("http://example.org/a", "a")]);
-    let outside = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(outside.path(), srv.root.path().join("escape")).unwrap();
-    let (s, j) = put_config(&srv.app, json!({ "origin": remote("escape") })).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), srv.root.path().join("escape")).unwrap();
+        let (s, j) = put_config(&srv.app, json!({ "origin": remote("escape") })).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+    }
     let (s, _) = put_config(&srv.app, json!({ "origin": remote("missing") })).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 

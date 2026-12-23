@@ -215,7 +215,7 @@ pub(crate) fn read_ahead_fixture(blocks: usize) -> (tempfile::TempDir, PermIndex
     (dir, idx)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn read_ahead_reference(rows: usize) -> Vec<u64> {
     let mut random = 0x123456789abcdefu64;
     (0..rows)

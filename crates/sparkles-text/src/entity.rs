@@ -1612,6 +1612,7 @@ mod index_impl {
             &self.stage_dir
         }
 
+        #[cfg(not(windows))]
         fn disarm(&mut self) {
             self.active = false;
         }
@@ -1648,6 +1649,7 @@ mod index_impl {
             }
         }
 
+        #[cfg(not(windows))]
         fn arm_owned_files(&mut self) {
             self.files.clear();
             // Track `.entity.init.lock` first so reverse-order drop removes it last

@@ -7,7 +7,9 @@ use super::common::{self, stderr, stdout};
 use serde_json::Value as J;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+#[cfg(any(not(feature = "backup-encryption"), unix))]
+use std::process::{Child, Stdio};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 #[cfg(all(
@@ -1868,6 +1870,7 @@ fn selected_branch_backup_is_standalone_and_restores_with_fresh_identity() {
     assert_eq!(restored.branches().unwrap().len(), 1);
 }
 
+#[cfg(any(not(feature = "backup-encryption"), unix))]
 fn encrypted_policy_config(
     home: &Path,
     source: sparkles::backup::config::KeySource,
@@ -1905,6 +1908,7 @@ fn encrypted_policy_config(
     (config, repo)
 }
 
+#[cfg(any(not(feature = "backup-encryption"), unix))]
 fn policy_args<'a>(config: &'a Path, data: &'a Path) -> Vec<&'a str> {
     vec![
         "backup",
@@ -1919,6 +1923,7 @@ fn policy_args<'a>(config: &'a Path, data: &'a Path) -> Vec<&'a str> {
     ]
 }
 
+#[cfg(any(not(feature = "backup-encryption"), unix))]
 fn finish_policy_child(mut child: Child) -> Output {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -1934,6 +1939,7 @@ fn finish_policy_child(mut child: Child) -> Output {
     }
 }
 
+#[cfg(any(not(feature = "backup-encryption"), unix))]
 fn bounded_policy(home: &Path, config: &Path, data: &Path, code: i32) -> Output {
     let child = sparkles(home)
         .args(policy_args(config, data))

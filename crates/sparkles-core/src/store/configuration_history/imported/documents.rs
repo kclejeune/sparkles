@@ -3,7 +3,7 @@
 //! may use them synchronously only and must drop them before releasing its loan.
 use super::*;
 use crate::access::Reservation;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 
 #[cfg(all(test, unix))]
 mod tests;
@@ -20,6 +20,7 @@ impl Opened {
 
     #[cfg(unix)]
     pub(super) fn root(path: &Path, preparation: &Preparation) -> Result<Self> {
+        use std::fs::OpenOptions;
         use std::os::unix::fs::OpenOptionsExt;
         let held = Self::header(preparation)?;
         let _path = preparation.reserve((path.as_os_str().len() as u64).saturating_add(1))?;

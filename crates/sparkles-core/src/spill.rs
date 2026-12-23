@@ -294,12 +294,9 @@ impl Spill {
         let random: u64 = rand::random();
         let name = format!("{}-{}-{random:016x}", boot_id(), std::process::id());
         let dir = root.join(name);
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = &mut std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
         builder
             .create(&dir)
             .map_err(|e| io(e, "process directory"))?;
@@ -1329,7 +1326,37 @@ impl SpillReader {
     }
 }
 
-#[cfg(test)]
+#[test]
+fn process_directory_names_have_the_pattern() {
+    assert!(process_dir_name(&format!(
+        "{}-123-{}",
+        "0".repeat(32),
+        "f".repeat(16)
+    )));
+    assert!(!process_dir_name("mine"));
+    assert!(!process_dir_name(&format!(
+        "{}-x-{}",
+        "0".repeat(32),
+        "f".repeat(16)
+    )));
+}
+
+#[cfg(all(test, not(unix)))]
+#[test]
+fn spill_refuses_unsupported_file_systems_before_creating_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = SpillOptions {
+        dir: dir.path().to_owned(),
+        max_bytes: 1 << 30,
+        query_bytes: 1 << 30,
+        min_free_bytes: 0,
+        encrypted: false,
+    };
+    assert!(matches!(Spill::open(&options), Err(Error::Unsupported(_))));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1710,21 +1737,6 @@ mod tests {
         let live_dir = live.dir().to_path_buf();
         drop(live);
         assert!(!live_dir.exists());
-    }
-
-    #[test]
-    fn process_directory_names_have_the_pattern() {
-        assert!(process_dir_name(&format!(
-            "{}-123-{}",
-            "0".repeat(32),
-            "f".repeat(16)
-        )));
-        assert!(!process_dir_name("mine"));
-        assert!(!process_dir_name(&format!(
-            "{}-x-{}",
-            "0".repeat(32),
-            "f".repeat(16)
-        )));
     }
 
     #[test]

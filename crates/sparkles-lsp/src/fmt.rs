@@ -861,13 +861,12 @@ fn temp_beside(
 /// permissions, synced first.
 fn replace_with(tmp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
     let target = std::fs::canonicalize(path)?;
-    let dir = target.parent().unwrap_or(Path::new("."));
     tmp.as_file()
         .set_permissions(std::fs::metadata(&target)?.permissions())?;
     tmp.as_file().sync_all()?;
     tmp.persist(&target).map_err(|e| e.error)?;
     #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
+    std::fs::File::open(target.parent().unwrap_or(Path::new(".")))?.sync_all()?;
     Ok(())
 }
 

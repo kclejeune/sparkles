@@ -10,23 +10,28 @@ use std::sync::{Arc, LazyLock, Weak};
 
 #[derive(Clone, Eq, PartialEq, Hash)]
 enum Volume {
+    #[cfg(unix)]
     Device(u64),
+    #[cfg(not(unix))]
+    Unmeasured,
     #[cfg(test)]
     Fake(std::path::PathBuf),
 }
 
-fn volume(path: &Path) -> Result<Volume> {
+fn volume(_path: &Path) -> Result<Volume> {
     #[cfg(test)]
-    if let Some(disk) = super::fake::disk(path) {
+    if let Some(disk) = super::fake::disk(_path) {
         return Ok(Volume::Fake(disk.root));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(Volume::Device(path.metadata()?.dev()))
+        Ok(Volume::Device(_path.metadata()?.dev()))
     }
     #[cfg(not(unix))]
-    Err(Error::StorageFull("cannot determine disk capacity".into()))
+    // free_bytes reports no capacity limit here. Keep one shared ledger
+    // so aliases still share promises and ordinary writes can proceed.
+    Ok(Volume::Unmeasured)
 }
 
 #[derive(Debug, Default)]
@@ -44,9 +49,16 @@ fn spill_occupied(_dir: &Path, file: &std::fs::File) -> u64 {
     if super::fake::disk(_dir).is_some() {
         return 0;
     }
-    use std::os::unix::fs::MetadataExt;
-    file.metadata()
-        .map_or(0, |m| m.len().min(m.blocks().saturating_mul(512)))
+    let Ok(meta) = file.metadata() else {
+        return 0;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.len().min(meta.blocks().saturating_mul(512))
+    }
+    #[cfg(not(unix))]
+    meta.len()
 }
 
 impl Build {

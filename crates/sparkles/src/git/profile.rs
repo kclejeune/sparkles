@@ -28,7 +28,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sparkles_core::jobs::Sha256Stream;
 use sparkles_core::sparql::cdt;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -2274,7 +2274,7 @@ pub(crate) fn open_regular_file_no_symlink(path: &Path, label: &str) -> GitResul
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
+        fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)

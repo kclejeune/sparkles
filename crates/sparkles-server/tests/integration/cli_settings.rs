@@ -74,6 +74,7 @@ impl Server {
         (status, serde_json::from_str(body).unwrap_or(J::Null))
     }
 
+    #[cfg(unix)]
     fn hup(&self) {
         // SAFETY: `self.child.id()` is the PID of this test's spawned server child; SIGHUP triggers reload.
         let rc = unsafe { libc::kill(self.child.id() as i32, libc::SIGHUP) };
@@ -173,9 +174,15 @@ fn settings_file_restart_reload_and_declared_datasets() {
     let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
     assert_eq!(v["effective"]["historyDays"], 7);
     assert_eq!(v["sources"]["historyDays"], "runtime");
+    #[cfg(unix)]
+    check_settings_reload(&s, &f);
+}
+
+#[cfg(unix)]
+fn check_settings_reload(s: &Server, f: &Path) {
     // SIGHUP reads a changed file, and the runtime value stays
     std::fs::write(
-        &f,
+        f,
         json!({"datasets": {"demo": {"assistant": {"historyDays": 40, "explain": true}}}})
             .to_string(),
     )
@@ -196,7 +203,7 @@ fn settings_file_restart_reload_and_declared_datasets() {
     assert_eq!(v["sources"]["historyDays"], "declared");
     // A4: a file that no longer validates is logged and the previous one stays
     std::fs::write(
-        &f,
+        f,
         json!({"datasets": {"demo": {"assistant": {"send": "everything"}}}}).to_string(),
     )
     .unwrap();
@@ -219,7 +226,7 @@ fn settings_file_restart_reload_and_declared_datasets() {
     assert_eq!(v["effective"]["explain"], true);
 
     std::fs::write(
-        &f,
+        f,
         json!({"datasets": {"demo": {"assistant": {"historyDays": 50}}}}).to_string(),
     )
     .unwrap();
@@ -331,7 +338,7 @@ fn cli(s: &Server, home: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]
 /// `$EDIT_RACE` set, it first sets `historyDays` with another command (to the digits of
 /// the file name followed by 1), so that the
 /// edit is sent against a stale ETag.
-#[cfg(feature = "auth")]
+#[cfg(all(unix, feature = "auth"))]
 fn editor(dir: &Path) -> String {
     let p = dir.join("editor.sh");
     std::fs::write(
@@ -347,6 +354,52 @@ fn editor(dir: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     p.to_str().unwrap().to_string()
+}
+
+#[cfg(all(unix, feature = "auth"))]
+fn check_editor(s: &Server, home: &Path, dir: &Path) {
+    // edit: the runtime layer in the editor, sent with If-Match
+    let ed = editor(dir);
+    let edit = |stdin: &str, content: &J, race: Option<&Path>| {
+        let c = content.to_string();
+        let r = race.map(|p| p.to_str().unwrap().to_string());
+        let mut env = vec![
+            ("EDITOR", ed.as_str()),
+            ("SPARKLES_BIN", BIN),
+            ("EDIT_CONTENT", c.as_str()),
+        ];
+        if let Some(r) = &r {
+            env.push(("EDIT_RACE", r.as_str()));
+        }
+        cli(
+            s,
+            home,
+            &["settings", "edit", "demo", "assistant"],
+            stdin,
+            &env,
+        )
+    };
+    let o = edit("", &json!({"historyDays": 9}), None).ok();
+    assert!(o.stdout.contains("2 fields changed"), "{}", o.stdout);
+    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
+    assert_eq!(v["runtime"], json!({"historyDays": 9}));
+    // a change made meanwhile is a 412: declining keeps the server's value
+    let race = dir.join("race1");
+    let o = edit("n\n", &json!({"historyDays": 12}), Some(&race));
+    assert_eq!(o.code, Some(1));
+    assert!(o.stderr.contains("since they were read"), "{}", o.stderr);
+    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
+    assert_eq!(v["effective"]["historyDays"], 11);
+    // accepting opens the editor again on the current settings
+    let race = dir.join("race2");
+    let o = edit("y\n", &json!({"historyDays": 12}), Some(&race)).ok();
+    assert!(o.stderr.contains("since they were read"), "{}", o.stderr);
+    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
+    assert_eq!(v["effective"]["historyDays"], 12);
+    // a locked field in the editor is refused, and the user may decline to edit again
+    let o = edit("n\n", &json!({"historyDays": 12, "send": "rows"}), None);
+    assert_eq!(o.code, Some(1));
+    assert!(o.stderr.contains("locks send"), "{}", o.stderr);
 }
 
 /// `sparkles settings get`, `set`, `edit`, `reset`, `diff` and `apply` against a server
@@ -453,48 +506,14 @@ fn settings_commands() {
     let j = run(&["settings", "diff", "other", "--json"]).ok().json();
     assert_eq!(j["differences"], json!([]));
 
-    // edit: the runtime layer in the editor, sent with If-Match
-    let ed = editor(dir.path());
-    let edit = |stdin: &str, content: &J, race: Option<&Path>| {
-        let c = content.to_string();
-        let r = race.map(|p| p.to_str().unwrap().to_string());
-        let mut env = vec![
-            ("EDITOR", ed.as_str()),
-            ("SPARKLES_BIN", BIN),
-            ("EDIT_CONTENT", c.as_str()),
-        ];
-        if let Some(r) = &r {
-            env.push(("EDIT_RACE", r.as_str()));
-        }
-        cli(
-            &s,
-            &home,
-            &["settings", "edit", "demo", "assistant"],
-            stdin,
-            &env,
-        )
-    };
-    let o = edit("", &json!({"historyDays": 9}), None).ok();
-    assert!(o.stdout.contains("2 fields changed"), "{}", o.stdout);
-    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
-    assert_eq!(v["runtime"], json!({"historyDays": 9}));
-    // a change made meanwhile is a 412: declining keeps the server's value
-    let race = dir.path().join("race1");
-    let o = edit("n\n", &json!({"historyDays": 12}), Some(&race));
-    assert_eq!(o.code, Some(1));
-    assert!(o.stderr.contains("since they were read"), "{}", o.stderr);
-    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
-    assert_eq!(v["effective"]["historyDays"], 11);
-    // accepting opens the editor again on the current settings
-    let race = dir.path().join("race2");
-    let o = edit("y\n", &json!({"historyDays": 12}), Some(&race)).ok();
-    assert!(o.stderr.contains("since they were read"), "{}", o.stderr);
-    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
-    assert_eq!(v["effective"]["historyDays"], 12);
-    // a locked field in the editor is refused, and the user may decline to edit again
-    let o = edit("n\n", &json!({"historyDays": 12, "send": "rows"}), None);
-    assert_eq!(o.code, Some(1));
-    assert!(o.stderr.contains("locks send"), "{}", o.stderr);
+    #[cfg(unix)]
+    check_editor(&s, &home, dir.path());
+    #[cfg(not(unix))]
+    {
+        // Set the same runtime layer without a POSIX shell editor.
+        run(&["settings", "reset", "demo", "assistant.explain"]).ok();
+        run(&["settings", "set", "demo", "assistant.historyDays=12"]).ok();
+    }
 
     // get names the declared value that a runtime value overrides
     let o = run(&["settings", "get", "demo", "assistant"]).ok();
@@ -1048,7 +1067,13 @@ fn index_settings_resolve_per_dataset_and_survive_server_restart() {
         r#"{"defaults":{"index":{"patterns":true},"locked":["index.patterns"]}}"#,
     )
     .unwrap();
+    #[cfg(unix)]
     server.hup();
+    #[cfg(not(unix))]
+    let server = {
+        drop(server);
+        Server::start(&data, &args)
+    };
     eventually(|| server.call("GET", one_index, None).1["sources"]["patterns"] == "locked");
     let (_, first) = server.call("GET", one_index, None);
     assert_eq!(
@@ -1372,14 +1397,17 @@ fn in_memory_index_settings_rebind_after_dataset_rename() {
     );
 
     compact_for_index_test(&server, "renamed");
-    std::fs::write(&settings, "{}").unwrap();
-    server.hup();
-    eventually(|| {
-        server.call("GET", "/$/settings/renamed/index", None).1["sources"]["vocabCodec"]
-            == "default"
-    });
-    let (_, result) = server.call("GET", "/$/settings/renamed/index", None);
-    assert_eq!(result["effective"]["vocabCodec"], "fsst");
+    #[cfg(unix)]
+    {
+        std::fs::write(&settings, "{}").unwrap();
+        server.hup();
+        eventually(|| {
+            server.call("GET", "/$/settings/renamed/index", None).1["sources"]["vocabCodec"]
+                == "default"
+        });
+        let (_, result) = server.call("GET", "/$/settings/renamed/index", None);
+        assert_eq!(result["effective"]["vocabCodec"], "fsst");
+    }
 }
 
 #[test]

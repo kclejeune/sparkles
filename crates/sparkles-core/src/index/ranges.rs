@@ -149,7 +149,7 @@ impl PermIndex {
             .is_some_and(|r| r.members.iter().any(|m| m.slot.cold()))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn shares_maps(&self, other: &Self) -> bool {
         self.segs.children[0].1.map.as_slice().as_ptr()
             == other.segs.children[0].1.map.as_slice().as_ptr()

@@ -107,7 +107,7 @@ fn inspect(bytes: &[u8], table: &TableFile, preparation: &Preparation) -> Result
     preparation.check()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(in crate::store) fn canonical_test_table(value: serde_json::Value) -> Vec<u8> {
     let table: TableFile = serde_json::from_value(value).unwrap();
     serde_json::to_vec_pretty(&table).unwrap()

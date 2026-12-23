@@ -23,7 +23,7 @@ const DECLARED_KEY: &str = "declared-key-c19-11";
 
 /// A server started by the test, stopped when dropped.
 struct Server {
-    child: common::ServerProcess,
+    _child: common::ServerProcess,
     port: u16,
 }
 
@@ -38,7 +38,10 @@ impl Server {
                 .env("RUST_LOG", "trace"),
             log,
         );
-        let s = Server { child, port };
+        let s = Server {
+            _child: child,
+            port,
+        };
         let t0 = Instant::now();
         while s.call("GET", "/$/ready", None).0 != 200 {
             assert!(
@@ -78,13 +81,15 @@ impl Server {
         (status, serde_json::from_str(body).unwrap_or(J::Null))
     }
 
+    #[cfg(unix)]
     fn hup(&self) {
-        // SAFETY: `self.child.id()` is the PID of this test's spawned server child; SIGHUP triggers reload.
-        let rc = unsafe { libc::kill(self.child.id() as i32, libc::SIGHUP) };
+        // SAFETY: `self._child.id()` is the PID of this test's spawned server child; SIGHUP triggers reload.
+        let rc = unsafe { libc::kill(self._child.id() as i32, libc::SIGHUP) };
         assert_eq!(rc, 0);
     }
 }
 
+#[cfg(unix)]
 fn eventually(f: impl Fn() -> bool) {
     let t0 = Instant::now();
     while !f() {
@@ -249,22 +254,25 @@ fn server_settings_restart_reload_and_log() {
     assert_eq!(v["providers"][0]["apiKey"]["source"], "runtime", "{v}");
     test(&s);
     assert_eq!(bearer(), format!("Bearer {KEY}"));
-    // SIGHUP reads a changed --model-config under the runtime layer
-    std::fs::write(&cfg, models(mock_port, true).to_string()).unwrap();
-    s.hup();
-    eventually(|| {
-        let (_, v) = s.call("GET", "/$/models", None);
-        v["providers"]
-            .as_array()
-            .is_some_and(|p| p.iter().any(|p| p["name"] == "second"))
-    });
-    let (_, v) = s.call("GET", "/$/server/settings/models", None);
-    assert_eq!(
-        v["effective"]["roles"]["summarize"][0]["provider"], "gw",
-        "{v}"
-    );
-    assert_eq!(v["sources"]["providers.second.kind"], "declared", "{v}");
-    assert_eq!(v["sources"]["providers.gw.endpoint"], "locked", "{v}");
+    #[cfg(unix)]
+    {
+        // SIGHUP reads a changed --model-config under the runtime layer
+        std::fs::write(&cfg, models(mock_port, true).to_string()).unwrap();
+        s.hup();
+        eventually(|| {
+            let (_, v) = s.call("GET", "/$/models", None);
+            v["providers"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|p| p["name"] == "second"))
+        });
+        let (_, v) = s.call("GET", "/$/server/settings/models", None);
+        assert_eq!(
+            v["effective"]["roles"]["summarize"][0]["provider"], "gw",
+            "{v}"
+        );
+        assert_eq!(v["sources"]["providers.second.kind"], "declared", "{v}");
+        assert_eq!(v["sources"]["providers.gw.endpoint"], "locked", "{v}");
+    }
     // DELETE brings back the declared file
     let (st, _) = s.call("DELETE", "/$/server/secrets/gw", None);
     assert_eq!(st, 204);

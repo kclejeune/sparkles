@@ -50,11 +50,9 @@ fn main() {
         return;
     }
     let preset = |v: &str| std::env::var_os(v).is_some();
-    let (threads_set, mask_set, rayon_set) = (
-        preset("CANDLE_NUM_THREADS"),
-        preset("CANDLE_CPU_MASK"),
-        preset("RAYON_NUM_THREADS"),
-    );
+    let threads_set = preset("CANDLE_NUM_THREADS");
+    #[cfg(target_os = "linux")]
+    let (mask_set, rayon_set) = (preset("CANDLE_CPU_MASK"), preset("RAYON_NUM_THREADS"));
     // SAFETY: early in main, before this process starts any thread
     unsafe { sparkles_embed::confine_candle_threads() };
     if !threads_set {

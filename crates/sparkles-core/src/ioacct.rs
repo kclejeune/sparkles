@@ -17,7 +17,9 @@
 
 use crate::index::Perm;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::BTreeSet;
 use std::sync::atomic::{
     AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
@@ -119,6 +121,7 @@ pub(crate) fn column_decoded(perm: Perm, rows: usize, compressed: usize) {
 
 /// A `WILLNEED` request for `len` bytes of `file` (before it is issued).
 #[inline]
+#[cfg(any(unix, test))]
 pub(crate) fn willneed(file: IoFile, base: *const u8, off: usize, len: usize) {
     let (c, i) = (counters(), file as usize);
     c.willneed_requests[i].fetch_add(1, Relaxed);
@@ -571,14 +574,18 @@ mod profile {
 
     const MAX_EVENTS: usize = 512;
     /// Total distinct pages per shared epoch, also the maximum examined per range
+    #[cfg(unix)]
     const MAX_PAGES: usize = 1 << 16;
 
     struct State {
         began: Instant,
         /// (file, mapping address, page) of every page recorded
+        #[cfg(unix)]
         seen: BTreeSet<(IoFile, usize, usize)>,
+        #[cfg(unix)]
         pages_truncated: bool,
         /// of the pages recorded, how many were in memory when recorded
+        #[cfg(unix)]
         before: BTreeMap<IoFile, u64>,
         events: Vec<(Instant, &'static str, &'static str, u64, u64)>,
     }
@@ -623,8 +630,11 @@ mod profile {
     fn reset(guard: &mut Option<State>) {
         *guard = Some(State {
             began: Instant::now(),
+            #[cfg(unix)]
             seen: BTreeSet::new(),
+            #[cfg(unix)]
             pages_truncated: false,
+            #[cfg(unix)]
             before: BTreeMap::new(),
             events: Vec::new(),
         });

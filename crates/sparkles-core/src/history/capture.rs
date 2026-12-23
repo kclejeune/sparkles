@@ -225,7 +225,7 @@ pub(crate) fn encode_memory(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn canonical_test_history(value: serde_json::Value) -> Vec<u8> {
     let document: super::HistoryFile = serde_json::from_value(value).unwrap();
     serde_json::to_vec_pretty(&document).unwrap()

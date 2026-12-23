@@ -8,7 +8,7 @@ pub(super) struct Part {
 }
 
 impl Vocab {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn shares_maps(&self, other: &Self) -> bool {
         !self.data.as_slice().is_empty()
             && self.data.as_slice().as_ptr() == other.data.as_slice().as_ptr()

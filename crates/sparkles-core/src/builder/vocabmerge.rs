@@ -20,6 +20,7 @@ mod multipass;
 use super::codec::{self, BlockCodec};
 use super::iostat::{Tmp, TmpBytes};
 use super::memory::{self, BuildPlan, MIB};
+use super::positional::Positioned;
 use crate::builder::VocabCodec;
 use crate::error::{Error, Result};
 use crate::format6::writer::full::{Full, Vocabulary};
@@ -30,7 +31,6 @@ use sparkles_budget::{MemoryLease, ParentHandle};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -181,7 +181,7 @@ enum Directory {
 /// to one map file, and the records of each batch are kept in memory in rank order.
 pub(super) struct Maps {
     path: PathBuf,
-    file: File,
+    file: Positioned,
     /// per batch, its records in rank order
     directory: Directory,
     /// The first global id of each range followed by the final term count.
@@ -533,7 +533,7 @@ pub(super) fn merge(
     drop(mw);
     let maps = File::open(&map_path).map(|file| Maps {
         path: map_path.clone(),
-        file,
+        file: Positioned::new(file),
         directory: Directory::Ranges(records),
         starts,
         read_pool: memory::pool(plan.share(192)),
@@ -579,7 +579,7 @@ fn training_sample(parts: &[Partial], check: &dyn Fn() -> Result<()>) -> Result<
             if bytes >= fsst::TRAIN_BYTES {
                 break;
             }
-            let f = File::open(&parts[part].voc)?;
+            let f = Positioned::new(File::open(&parts[part].voc)?);
             let mut len = [0u8; 8];
             f.read_exact_at(&mut len, offset)?;
             let c = u32::from_le_bytes(len[..4].try_into().unwrap()) as usize;
@@ -1269,7 +1269,7 @@ mod tests {
         }
         if multipass {
             let file = File::options().write(true).open(&maps.path).unwrap();
-            file.write_all_at(b"VOC-MP99", 0).unwrap();
+            Positioned::new(file).write_all_at(b"VOC-MP99", 0).unwrap();
             assert!(matches!(
                 maps.read_with_room(0, sets[0].len() as u64, 0, &|| Ok(())),
                 Err(Error::Corrupt(_))
@@ -1292,7 +1292,7 @@ mod tests {
             count: 2,
         };
         let maps = Maps {
-            file: File::open(&path).unwrap(),
+            file: Positioned::new(File::open(&path).unwrap()),
             path,
             starts: vec![0, 5, 10],
             directory: Directory::Ranges(vec![vec![record(0, 0), record(second_range, 2)]]),
@@ -1381,7 +1381,7 @@ mod tests {
         let output = keys.len() * 8;
         let peak = output + MAP_TILE;
         let mut maps = Maps {
-            file: File::open(&path).unwrap(),
+            file: Positioned::new(File::open(&path).unwrap()),
             path,
             starts,
             directory: Directory::Ranges(vec![records]),
