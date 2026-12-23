@@ -11989,6 +11989,9 @@ impl Store {
                     })?;
                 let name = format!("gen-{n:04}");
                 let dir = root.join(&name);
+                #[cfg(any(windows, test))]
+                crate::fsutil::windows::require_unmarked(&dir)
+                    .map_err(|e| SparqlLoadError::Store(e.into()))?;
                 (dir, name, None)
             }
             None => {
@@ -16078,7 +16081,7 @@ fn open_history(
     catalog: &Catalog,
 ) -> Result<crate::history::HistoryState> {
     use crate::history;
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     crate::fsutil::windows::finish_retirements(root, dataset_id, current)?;
     history::remove_deleting(root)?;
     history::settle_newer_generations(root, dataset_id, current, head, modern);

@@ -2412,6 +2412,18 @@ fn unfinished(
     head: u64,
 ) -> std::result::Result<(), String> {
     let blank = |b: &[u8]| b.iter().all(|c| *c == 0 || c.is_ascii_whitespace());
+    // A retirement unpublishes commit.json before draining the tree.
+    // Recovery has already reclaimed verified retirements. Keep any
+    // remaining nonblank record out of the unfinished-build path, even
+    // if the tree also contains a stale compaction marker.
+    #[cfg(any(windows, test))]
+    match crate::fsutil::windows::retirement_record(dir) {
+        Ok(Some(bytes)) if !blank(&bytes) => {
+            return Err("its retirement record could not be attributed to this generation".into());
+        }
+        Err(e) => return Err(format!("its retirement record cannot be read: {e}")),
+        _ => {}
+    }
     match std::fs::read(dir.join("compacting")) {
         Ok(b) if blank(&b) || String::from_utf8_lossy(&b).trim() == dataset_id.to_string() => {
             return Ok(());

@@ -1,14 +1,58 @@
 //! Retirement of trees with open descendants on Windows.
 use std::fs;
 use std::io;
+#[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+fn redirected(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+
+fn require_directory(meta: &fs::Metadata) -> io::Result<()> {
+    if !meta.is_dir() || redirected(meta) {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(())
+}
+
+// Recheck the actual object without following its final component. Deny
+// delete sharing until the last child operation, so the checked directory
+// cannot be renamed out from under the path-based walk.
+fn pin_directory(dir: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        options
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(windows))]
+    require_directory(&dir.symlink_metadata()?)?;
+    let handle = options.open(dir)?;
+    require_directory(&handle.metadata()?)?;
+    Ok(handle)
+}
 
 /// NTFS permits renaming individual delete-shared files but refuses a
 /// directory rename while *any* descendant has an open handle. Only use
 /// this for an already unpublished tree, never for publishing a new one.
-fn drain(dir: &Path, doomed: &Path, last: Option<(&str, &str)>) -> io::Result<()> {
+fn drain(dir: &Path, pin: fs::File, doomed: &Path, last: Option<(&str, &str)>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -19,9 +63,9 @@ fn drain(dir: &Path, doomed: &Path, last: Option<(&str, &str)>) -> io::Result<()
         let to = doomed.join(name);
         // Move links themselves. Never descend through a junction.
         let meta = entry.metadata()?;
-        if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        if meta.is_dir() && !redirected(&meta) {
             fs::create_dir(&to)?;
-            drain(&from, &to, None)?;
+            drain(&from, pin_directory(&from)?, &to, None)?;
         } else {
             fs::rename(from, to)?;
         }
@@ -29,17 +73,20 @@ fn drain(dir: &Path, doomed: &Path, last: Option<(&str, &str)>) -> io::Result<()
     if let Some((last, name)) = last {
         fs::rename(dir.join(last), doomed.join(name))?;
     }
+    drop(pin);
     fs::remove_dir(dir)
 }
 
 /// The branch table has already committed deletion. Leave branch.json
 /// until last so open can recognize an interrupted, unlisted branch.
 pub(crate) fn retire_branch(dir: &Path, doomed: &Path) -> io::Result<()> {
+    require_directory(&dir.symlink_metadata()?)?;
     match fs::rename(dir, doomed) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let pin = pin_directory(dir)?;
             fs::create_dir(doomed)?;
             let member = crate::store::BRANCH_FILE_NAME;
-            drain(dir, doomed, Some((member, member)))
+            drain(dir, pin, doomed, Some((member, member)))
         }
         result => result,
     }
@@ -53,24 +100,81 @@ const RETIRING: &str = "commit.json.deleting";
 /// history must forget the generation even if cleanup later stalls. A
 /// reader must never find a valid commit over a partially drained tree.
 pub(crate) fn retire_generation(dir: &Path, doomed: &Path) -> io::Result<()> {
+    require_directory(&dir.symlink_metadata()?)?;
     match fs::rename(dir, doomed) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let pin = pin_directory(dir)?;
             let marker = dir.join(RETIRING);
-            if marker.try_exists()? {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
+            require_unmarked(dir)?;
             fs::create_dir(doomed)?;
             if let Err(error) = fs::rename(dir.join("commit.json"), marker) {
                 let _ = fs::remove_dir(doomed);
                 return Err(error);
             }
-            if let Err(error) = drain(dir, doomed, Some((RETIRING, "commit.json"))) {
+            if let Err(error) = drain(dir, pin, doomed, Some((RETIRING, "commit.json"))) {
                 tracing::warn!(target: "sparkles::store", "retired {} but could not move all files: {error}", dir.display());
             }
             Ok(())
         }
         result => result,
     }
+}
+
+// An open handle may have prevented settlement from moving an
+// unattributed generation aside. Do not let the next build erase it.
+pub(crate) fn require_unmarked(dir: &Path) -> io::Result<()> {
+    match dir.join(RETIRING).symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "generation has a retirement record",
+        )),
+    }
+}
+
+pub(crate) fn retirement_record(dir: &Path) -> crate::Result<Option<Vec<u8>>> {
+    require_directory(&dir.symlink_metadata()?)?;
+    let marker = dir.join(RETIRING);
+    match marker.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.is_file() || redirected(&meta) => {
+            return Err(crate::Error::Corrupt(
+                "invalid retirement record type".into(),
+            ));
+        }
+        Ok(_) => {}
+    }
+    crate::store::read_real_file_opt(&marker, RETIRING)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INTERRUPT_RETIREMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// An older generation with no commit is otherwise indistinguishable
+/// from unrelated data. Keep the record until all other names are gone.
+fn remove_retired(dir: &Path, pin: fs::File) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == RETIRING {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+        #[cfg(test)]
+        if INTERRUPT_RETIREMENT.replace(false) {
+            return Err(io::Error::other("interrupted retirement"));
+        }
+    }
+    fs::remove_file(dir.join(RETIRING))?;
+    drop(pin);
+    fs::remove_dir(dir)
 }
 
 /// Finish an interrupted split retirement. Never infer ownership from
@@ -91,28 +195,33 @@ pub(crate) fn finish_retirements(
             continue;
         };
         let no = crate::commit::generation_number(name);
-        if no == current
-            || !entry.file_type()?.is_dir()
-            || entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
+        if no == current || !entry.file_type()?.is_dir() || redirected(&entry.metadata()?) {
             continue;
         }
         let dir = entry.path();
         let marker = dir.join(RETIRING);
-        if !marker.try_exists()? || dir.join("commit.json").try_exists()? {
+        if marker.symlink_metadata().is_err() {
             continue;
         }
-        let Some(bytes) = crate::store::read_real_file_opt(&marker, RETIRING)? else {
+        let pin = pin_directory(&dir)?;
+        if !matches!(dir.join("commit.json").symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        let Ok(Some(bytes)) = retirement_record(&dir) else {
             continue;
         };
-        let record = crate::commit::decode_gen_commit_bytes_with(
+        // Interrupted builds can have blank or torn publication records.
+        // Without a valid identity, leave them for normal settlement of
+        // generations above CURRENT. Never guess about an older tree.
+        if let Ok(record) = crate::commit::decode_gen_commit_bytes_with(
             &marker,
             &bytes,
             &mut crate::budgeted::Unlimited,
-        )?
-        .value;
-        if record.dataset_id == dataset && record.commit.generation == no {
-            fs::remove_dir_all(dir)?;
+        ) && record.value.dataset_id == dataset
+            && record.value.commit.generation == no
+        {
+            remove_retired(&dir, pin)?;
         }
     }
     Ok(())
@@ -120,6 +229,7 @@ pub(crate) fn finish_retirements(
 
 /// Release the name immediately even if an existing reader still has a
 /// map. DeleteFileW can leave the name pending until the reader closes.
+#[cfg(windows)]
 pub(crate) fn unlink_mapped(path: &Path) -> io::Result<()> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{

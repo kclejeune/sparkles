@@ -1550,6 +1550,8 @@ impl Store {
                     self.compaction.reserved.store(n, Ordering::Relaxed);
                     let name = format!("gen-{n:04}");
                     let dir = root.join(&name);
+                    #[cfg(any(windows, test))]
+                    crate::fsutil::windows::require_unmarked(&dir)?;
                     if dir.exists() {
                         std::fs::remove_dir_all(&dir)?;
                     }

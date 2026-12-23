@@ -2991,7 +2991,6 @@ fn format6_memory_refusal_and_exhausted_range_repopulation() {
     );
 }
 
-#[cfg(windows)]
 #[test]
 fn interrupted_windows_retirement_requires_an_unpublished_matching_commit() {
     let temp = tempfile::tempdir().unwrap();
@@ -3029,4 +3028,128 @@ fn interrupted_windows_retirement_requires_an_unpublished_matching_commit() {
     for kept in [live, foreign, published] {
         assert!(kept.join("commit.json.deleting").is_file());
     }
+}
+
+#[test]
+fn windows_retirement_reopen_keeps_foreign_data_when_reusing_the_number() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let store = Store::open(root, Default::default()).unwrap();
+    churn(&store, 0);
+    let mut record = store.head_commit();
+    record.generation = commit::generation_number(&current(root)) + 1;
+    let name = record.generation_name();
+    let dir = root.join(&name);
+    std::fs::create_dir(&dir).unwrap();
+    let bytes = commit::gen_commit_bytes(uuid::Uuid::new_v4(), "compaction", &record);
+    std::fs::write(dir.join("commit.json.deleting"), &bytes).unwrap();
+    std::fs::write(dir.join("payload"), b"foreign").unwrap();
+    drop(store);
+
+    let reopened = Store::open(root, Default::default()).unwrap();
+    let aside = set_aside(root);
+    assert_eq!(aside.len(), 1);
+    assert!(aside[0].starts_with(&format!("{name}.set-aside-")));
+    let kept = root.join(&aside[0]);
+    assert_eq!(
+        std::fs::read(kept.join("commit.json.deleting")).unwrap(),
+        bytes
+    );
+    reopened.compact().unwrap();
+    assert_eq!(current(root), name);
+    assert_eq!(std::fs::read(kept.join("payload")).unwrap(), b"foreign");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn windows_retirement_refuses_redirected_branch_and_generation_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    let source = temp.path().join("source");
+    let doomed = temp.path().join("source.deleting");
+    std::fs::create_dir(&target).unwrap();
+    for name in ["commit.json", "branch.json", "payload"] {
+        std::fs::write(target.join(name), b"unrelated").unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &source).unwrap();
+    // A directory junction needs no developer mode or symlink privilege.
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .current_dir(temp.path())
+            .args(["/D", "/C", "mklink", "/J", "source", "target"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for retire in [
+        crate::fsutil::windows::retire_generation,
+        crate::fsutil::windows::retire_branch,
+    ] {
+        assert_eq!(
+            retire(&source, &doomed).unwrap_err().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        assert!(!doomed.exists());
+        assert!(source.is_dir());
+        for name in ["commit.json", "branch.json", "payload"] {
+            assert_eq!(std::fs::read(target.join(name)).unwrap(), b"unrelated");
+        }
+    }
+}
+
+#[test]
+fn windows_retirement_reopen_accepts_blank_zero_and_damaged_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    drop(Store::open(root, Default::default()).unwrap());
+    let no = commit::generation_number(&current(root));
+    for (i, bytes) in [b"".as_slice(), b" \n", &[0; 256], b"{torn"]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = root.join(commit::generation_name(no + 1 + i as u32));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("commit.json.deleting"), bytes).unwrap();
+    }
+    drop(Store::open(root, Default::default()).unwrap());
+    for n in no + 1..=no + 4 {
+        assert!(!root.join(commit::generation_name(n)).exists());
+    }
+    let aside = set_aside(root);
+    assert_eq!(aside.len(), 1);
+    assert_eq!(
+        std::fs::read(root.join(&aside[0]).join("commit.json.deleting")).unwrap(),
+        b"{torn"
+    );
+}
+
+#[test]
+fn windows_retirement_reopen_after_second_interruption_keeps_identity_until_last() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let store = Store::open(root, Default::default()).unwrap();
+    let older = root.join(current(root));
+    let record = std::fs::read(older.join("commit.json")).unwrap();
+    churn(&store, 0);
+    store.compact().unwrap();
+    drop(store);
+    assert!(!older.exists());
+    std::fs::create_dir(&older).unwrap();
+    let marker = older.join("commit.json.deleting");
+    std::fs::write(&marker, &record).unwrap();
+    std::fs::write(older.join("first"), b"old").unwrap();
+    std::fs::create_dir(older.join("nested")).unwrap();
+    std::fs::write(older.join("nested/second"), b"old").unwrap();
+
+    crate::fsutil::windows::INTERRUPT_RETIREMENT.set(true);
+    let result = Store::open(root, Default::default());
+    assert!(
+        matches!(result, Err(crate::Error::Io(ref e)) if e.to_string() == "interrupted retirement")
+    );
+    assert_eq!(std::fs::read(&marker).unwrap(), record);
+    assert_eq!(std::fs::read_dir(&older).unwrap().count(), 2);
+    drop(Store::open(root, Default::default()).unwrap());
+    assert!(!older.exists());
 }
