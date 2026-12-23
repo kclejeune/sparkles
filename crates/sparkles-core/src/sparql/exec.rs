@@ -1539,9 +1539,17 @@ pub(super) fn apply_kernel<'ctx>(
         }
         Kind::Unpack { t, parts } => {
             let input = child(0, infos)?;
-            let (table, credit) = unpack(ctx, input, *t, parts, &n.vars)?.into_fast_parts()?;
-            output_fast = Some(credit);
-            table
+            let output = unpack(ctx, input, *t, parts, &n.vars)?;
+            // A cursor expansion must carry the admitted output beyond this kernel.
+            if owned_input.get() {
+                let output = output.into_lease_owned(ctx)?;
+                output_lease = output.lease;
+                output.table
+            } else {
+                let (table, credit) = output.into_fast_parts()?;
+                output_fast = Some(credit);
+                table
+            }
         }
         Kind::IndexJoin(spec) => {
             let l = child(0, infos)?;
@@ -24102,6 +24110,62 @@ mod map_batch_tests {
             visited <= 1024,
             "expected cancellation within 1,024-entry stride, visited {visited}"
         );
+    }
+
+    #[test]
+    fn rdf12_cursor_unpack_keeps_its_lease_until_batches_drop() {
+        use crate::sparql::{
+            CursorOptions, FallbackPolicy, QueryOptions, pool::QueryPool, select_cursor,
+        };
+        let store = Store::in_memory(StoreOptions::default());
+        // An ordinary predicate requires Unpack instead of the reifier index.
+        let mut data = String::from("INSERT DATA {");
+        let mut expected = Vec::new();
+        for i in 0..7 {
+            data.push_str(&format!(
+                "<urn:r{i}> <urn:claims> <<( <urn:s{i}> <urn:p> <urn:o{i}> )>> . "
+            ));
+            expected.push([
+                format!("<urn:r{i}>"),
+                format!("<urn:s{i}>"),
+                format!("<urn:o{i}>"),
+            ]);
+        }
+        data.push_str("<urn:other> <urn:claims> <urn:plain> }");
+        crate::sparql::update::update(&store, &data, &QueryOptions::default()).unwrap();
+        let pool = QueryPool::new(16 << 20);
+        let mut cursor = select_cursor(
+            store.snapshot(),
+            "SELECT ?r ?s ?o WHERE { ?r <urn:claims> <<( ?s <urn:p> ?o )>> }",
+            &QueryOptions {
+                pool: Some(pool.clone()),
+                no_cache: true,
+                ..Default::default()
+            },
+            &CursorOptions {
+                batch_rows: 2,
+                fallback: FallbackPolicy::RejectMaterialization,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            assert!((1..=2).contains(&batch.len()));
+            batches.push(batch);
+        }
+        drop(cursor);
+        assert!(pool.granted() > 0);
+        let mut rows = Vec::new();
+        for batch in batches {
+            for i in 0..batch.len() {
+                let row = batch.row(i).unwrap();
+                rows.push([0, 1, 2].map(|j| row.values()[j].as_ref().unwrap().to_string()));
+            }
+        }
+        rows.sort();
+        assert_eq!(rows, expected);
+        assert_eq!(pool.granted(), 0);
     }
 
     #[test]
