@@ -21,6 +21,26 @@ pub(crate) fn targets(terms: u64, quads: u64) -> (u64, u64) {
         quads.div_ceil(BLOCK_ROWS as u64).div_ceil(1024).max(256),
     )
 }
+pub(crate) fn sidecar(
+    dir: &Path,
+    interrupt: &dyn Fn() -> Result<()>,
+    name: &str,
+    present: bool,
+) -> Result<Option<File>> {
+    present
+        .then(|| File::read(&dir.join(name), interrupt))
+        .transpose()
+}
+
+pub(crate) fn binary_stats(dir: &Path, interrupt: &dyn Fn() -> Result<()>) -> Result<Option<File>> {
+    sidecar(
+        dir,
+        interrupt,
+        "stats.bin",
+        dir.join("stats.bin").try_exists()?,
+    )
+}
+
 pub(crate) struct Build<'a> {
     pub dir: &'a Path,
     pub scratch: &'a Path,
@@ -29,7 +49,61 @@ pub(crate) struct Build<'a> {
     pub shift: u8,
     pub interrupt: &'a dyn Fn() -> Result<()>,
 }
+/// Full builds retain source block boundaries. New partial ranges pack
+/// consecutive rows into full blocks except for the last one.
+pub(crate) enum RangeShape {
+    SourceBlocks(usize),
+    PackedRows(u64),
+}
+
 impl Build<'_> {
+    pub(crate) fn origin(&self, build: Uuid, slot: usize) -> Result<Origin> {
+        Ok(Origin {
+            dataset: self.dataset,
+            generation: self.generation,
+            build,
+            slot: u32::try_from(slot).map_err(|_| bad("slot overflow"))?,
+        })
+    }
+
+    /// Install only freshly encoded ranges. Relinking preserves the old
+    /// owner, codec and digests and never passes through this writer.
+    pub(crate) fn finish_range(
+        &self,
+        writer: PermWriter,
+        perm: Perm,
+        build: Uuid,
+        slot: usize,
+        bounds: (Key, Key),
+        shape: RangeShape,
+    ) -> Result<Range> {
+        let codec = writer.codec();
+        let rows = writer.finish(self.scratch, perm)?;
+        let owner = self.origin(build, slot)?;
+        let blocks = match shape {
+            RangeShape::SourceBlocks(n) => u32::try_from(n).map_err(|_| bad("range blocks"))?,
+            RangeShape::PackedRows(expected) => {
+                if rows != expected {
+                    return Err(bad("range count"));
+                }
+                u32::try_from(rows.div_ceil(BLOCK_ROWS as u64)).map_err(|_| bad("block count"))?
+            }
+        };
+        let stem = owner.stem(perm.name());
+        let install = |ext| self.install(&self.scratch.join(perm.name()), &stem, ext);
+        Ok(Range {
+            codec,
+            owner,
+            first: bounds.0,
+            last: bounds.1,
+            rows,
+            blocks,
+            dat: install("dat")?,
+            meta: install("meta")?,
+            seg: install("seg")?,
+        })
+    }
+
     pub fn finish(&self, m: &mut IndexMeta) -> Result<()> {
         let (terms, blocks) = targets(m.terms, m.quads);
         self.partition(m, terms, blocks)
@@ -63,14 +137,6 @@ impl Build<'_> {
     }
     pub(crate) fn partition(&self, m: &mut IndexMeta, target: u64, blocks: u64) -> Result<()> {
         let build = Uuid::new_v4();
-        let origin = |slot: usize| -> Result<Origin> {
-            Ok(Origin {
-                dataset: self.dataset,
-                generation: self.generation,
-                build,
-                slot: u32::try_from(slot).map_err(|_| bad("slot overflow"))?,
-            })
-        };
         let codec = if m.terms > 0 && m.has_feature(crate::builder::FEATURE_FSST_VOCAB) {
             VocabCodec::Fsst
         } else {
@@ -125,7 +191,7 @@ impl Build<'_> {
                 w.finish()?;
                 self.scratch.join("vocab")
             };
-            let owner = origin(partitions.len())?;
+            let owner = self.origin(build, partitions.len())?;
             let stem = owner.stem("v");
             let file = |ext| self.install(&source, &stem, ext);
             partitions.push(Partition {
@@ -162,15 +228,7 @@ impl Build<'_> {
             }
         }
         let mut permutations = Permutations::default();
-        for (perm, out) in Perm::ALL.into_iter().zip([
-            &mut permutations.spo,
-            &mut permutations.sop,
-            &mut permutations.pso,
-            &mut permutations.pos,
-            &mut permutations.osp,
-            &mut permutations.ops,
-            &mut permutations.gspo,
-        ]) {
+        for (perm, out) in permutations.outputs() {
             let input = PermIndex::open(self.dir, perm)?;
             let mut b = 0;
             for chunk in input.blocks.chunks(blocks as usize) {
@@ -185,22 +243,14 @@ impl Build<'_> {
                     writer.end_block()?;
                     b += 1;
                 }
-                let codec = writer.codec();
-                let rows = writer.finish(self.scratch, perm)?;
-                let owner = origin(out.len())?;
-                let stem = owner.stem(perm.name());
-                let file = |ext| self.install(&self.scratch.join(perm.name()), &stem, ext);
-                out.push(Range {
-                    codec,
-                    owner,
-                    first: chunk[0].first,
-                    last: chunk.last().unwrap().last,
-                    rows,
-                    blocks: u32::try_from(chunk.len()).map_err(|_| bad("range blocks"))?,
-                    dat: file("dat")?,
-                    meta: file("meta")?,
-                    seg: file("seg")?,
-                });
+                out.push(self.finish_range(
+                    writer,
+                    perm,
+                    build,
+                    out.len(),
+                    (chunk[0].first, chunk.last().unwrap().last),
+                    RangeShape::SourceBlocks(chunk.len()),
+                )?);
             }
             drop(input);
             for ext in ["dat", "meta", "seg"] {
@@ -214,30 +264,40 @@ impl Build<'_> {
             partitions,
             permutations,
             stats: file("stats.json")?,
-            stats_binary: self
-                .dir
-                .join("stats.bin")
-                .try_exists()?
-                .then(|| file("stats.bin"))
-                .transpose()?,
-            patterns_file: m
-                .patterns
-                .as_ref()
-                .is_some_and(|p| p.format != 0)
-                .then(|| file("patterns.bin"))
-                .transpose()?,
-            reifiers_file: m
-                .reifiers
-                .as_ref()
-                .is_some_and(|p| p.bytes > 0)
-                .then(|| file("reifiers.bin"))
-                .transpose()?,
+            stats_binary: binary_stats(self.dir, self.interrupt)?,
+            patterns_file: sidecar(
+                self.dir,
+                self.interrupt,
+                "patterns.bin",
+                m.patterns.as_ref().is_some_and(|p| p.format != 0),
+            )?,
+            reifiers_file: sidecar(
+                self.dir,
+                self.interrupt,
+                "reifiers.bin",
+                m.reifiers.as_ref().is_some_and(|p| p.bytes > 0),
+            )?,
         };
-        m.format_version = VERSION;
         m.features = codec.features();
-        d.set_codec_feature(m);
-        d.validate(m)?;
-        m.directory = Some(Box::new(d));
+        d.attach(m, || Ok(()))
+    }
+}
+
+impl Directory {
+    /// Negotiate from the completed directory, including inherited BP01
+    /// ranges. A standalone build has no live store to upgrade here.
+    pub(crate) fn attach(
+        self,
+        meta: &mut IndexMeta,
+        require_packed: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        meta.format_version = VERSION;
+        self.set_codec_feature(meta);
+        self.validate(meta)?;
+        if meta.has_feature(crate::builder::FEATURE_BP128) {
+            require_packed()?;
+        }
+        meta.directory = Some(Box::new(self));
         Ok(())
     }
 }

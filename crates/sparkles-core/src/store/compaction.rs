@@ -2071,12 +2071,7 @@ impl Store {
                 "the vocabulary codec changes from {codec} to {}",
                 build.vocab_codec.expect("the build has a vocabulary codec")
             ),
-            _ if build.patterns
-                && snap.generation.patterns.file.is_none()
-                && (snap.generation.meta.patterns.is_none()
-                    || snap.generation.patterns.missing.as_deref()
-                        == Some(crate::patterns::DISABLED_FOR_BUILD)) =>
-            {
+            _ if !partial::can_update_patterns(snap, &build) => {
                 "the previous generation has no predicate patterns to update".into()
             }
             _ if o.format6 => {
@@ -2330,14 +2325,9 @@ impl Store {
     ) -> Result<Option<(IndexMeta, &'static str)>> {
         let mode = self.compaction.settings.lock().partial.unwrap_or_default();
         let codec = snap.generation.vocab_codec();
-        let patterns_ok = !(bopts.patterns
-            && snap.generation.patterns.file.is_none()
-            && (snap.generation.meta.patterns.is_none()
-                || snap.generation.patterns.missing.as_deref()
-                    == Some(crate::patterns::DISABLED_FOR_BUILD)));
         if mode != PartialMode::Off
             && bopts.vocab_codec == Some(codec)
-            && patterns_ok
+            && partial::can_update_patterns(snap, bopts)
             && partial::fits(snap, bopts)
             && let Ok(plan) = partial::plan_checked(snap, &**interrupt)?
             && (mode != PartialMode::Auto || plan.auto_refusal().is_none())
@@ -2635,8 +2625,7 @@ mod streaming_full {
         StatsCollector, StatsCredit, admit_vec_grow, round_pow2,
     };
     use crate::builder::{
-        BuildOptions, FORMAT_VERSION, INTERRUPT_EVERY, IndexMeta, InterruptFn, Stats, VocabCodec,
-        has_stats, now_rfc3339,
+        BuildOptions, INTERRUPT_EVERY, IndexMeta, InterruptFn, Stats, VocabCodec, has_stats,
     };
     use crate::index::PermWriter;
     use crate::vocab::{FC_BLOCK, Vocab, VocabWriter, fsst};
@@ -4985,7 +4974,6 @@ mod streaming_full {
             .expect("POS statistics");
         let mut stats = Stats::default();
         let mut stats_guard = AdmitGuard::new(&mem);
-        let mut rows = 0u64;
         let mut patterns = None;
         for (perm, col, n) in built {
             if let Some(col) = col {
@@ -5001,16 +4989,9 @@ mod streaming_full {
                 }
                 drop(fin_guard);
             }
-            if perm == Perm::Spo {
-                rows = n;
-            } else if n != rows {
-                return Err(Error::Corrupt(format!(
-                    "permutation {} has {n} rows, spo {rows}",
-                    perm.name()
-                )));
-            }
+            stats.record_permutation(perm, n)?;
         }
-        stats.quads = rows;
+        let rows = stats.quads;
         stats.predicates.sort_by_key(|p| p.p);
 
         if let Some(c) = stats.correlations.get_mut() {
@@ -5215,31 +5196,24 @@ mod streaming_full {
         drop(new_vocab);
         drop(new_vocab_guard);
 
-        let features = codec.features();
-        let meta = IndexMeta {
-            directory: None,
-            format_version: FORMAT_VERSION,
-            features,
-            quads: rows,
+        let meta = IndexMeta::generation(
+            rows,
             terms,
-            next_bnode: next_bnode.max(g.meta.next_bnode),
-            prefixes: store.prefixes(),
-            created: now_rfc3339(),
-            patterns: Some(patterns),
-            reifiers: Some(reifiers),
-        };
+            next_bnode.max(g.meta.next_bnode),
+            store.prefixes(),
+            codec.features(),
+            patterns,
+            reifiers,
+        );
         let mut stats_buffer = AdmitGuard::new(&mem);
         stats_buffer.try_admit_binding_only(crate::builder::binary::BUFFER as u64)?;
         stats.write_files(dir)?;
         drop(stats_buffer);
         drop(stats_guard);
-        write_synced(
-            &dir.join("meta.json"),
-            &serde_json::to_vec_pretty(&meta).unwrap(),
-        )?;
-        tmp_guard.remove_checked()?;
-        verify_no_root_scratch_files(dir)?;
-        sync_dir(dir)?;
+        meta.sync_flat_compaction(dir, || {
+            tmp_guard.remove_checked()?;
+            verify_no_root_scratch_files(dir)
+        })?;
         interrupt()?;
         if let Some(p) = &o.progress {
             p(STREAMING_FULL_COMPLETE);

@@ -225,7 +225,25 @@ pub fn item_class(item: u64) -> Option<u64> {
 /// of sets found after that are counted as others.
 const MAX_CHARSETS_SEEN: usize = 1 << 20;
 
+pub(crate) fn check_permutation_rows(perm: Perm, n: u64, rows: u64) -> Result<()> {
+    if n != rows {
+        return Err(Error::Corrupt(format!(
+            "permutation {} has {n} rows, spo {rows}",
+            perm.name()
+        )));
+    }
+    Ok(())
+}
+
 impl Stats {
+    // Both full writers finish collectors in Perm::ALL order, starting with SPO.
+    pub(crate) fn record_permutation(&mut self, perm: Perm, rows: u64) -> Result<()> {
+        if perm == Perm::Spo {
+            self.quads = rows;
+        }
+        check_permutation_rows(perm, rows, self.quads)
+    }
+
     /// Bytes the statistics hold beyond their own size.
     pub fn heap_bytes(&self) -> u64 {
         self.predicates.capacity() as u64 * std::mem::size_of::<PredicateStat>() as u64
@@ -269,6 +287,58 @@ pub struct IndexMeta {
 }
 
 impl IndexMeta {
+    /// Common logical metadata. The Format 6 writer attaches its physical
+    /// directory only after the ranges and all sidecar descriptors are complete.
+    pub(crate) fn generation(
+        quads: u64,
+        terms: u64,
+        next_bnode: u64,
+        prefixes: BTreeMap<String, String>,
+        features: Vec<String>,
+        patterns: crate::patterns::PatternInfo,
+        reifiers: crate::reifiers::ReifierInfo,
+    ) -> Self {
+        Self {
+            directory: None,
+            format_version: FORMAT_VERSION,
+            features,
+            quads,
+            terms,
+            next_bnode,
+            prefixes,
+            created: now_rfc3339(),
+            patterns: Some(patterns),
+            reifiers: Some(reifiers),
+        }
+    }
+
+    /// Sync the generation's last file before its directory. Streaming compaction
+    /// must remove and check its scratch files between those two barriers.
+    pub(crate) fn sync_generation(
+        dir: &Path,
+        bytes: Vec<u8>,
+        before_dir_sync: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        crate::store::write_synced(&dir.join("meta.json"), &bytes)?;
+        drop(bytes);
+        before_dir_sync()?;
+        crate::store::sync_dir(dir)
+    }
+
+    // Flat compactions historically use pretty JSON without the directory size cap.
+    pub(crate) fn sync_flat_compaction(
+        &self,
+        dir: &Path,
+        before_dir_sync: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        debug_assert!(self.directory.is_none());
+        Self::sync_generation(
+            dir,
+            serde_json::to_vec_pretty(self).map_err(std::io::Error::from)?,
+            before_dir_sync,
+        )
+    }
+
     /// Bind a derived file's existing configuration fingerprint to the
     /// immutable physical build, even if a generation number is recycled.
     pub(crate) fn derived_hash(&self, config: u64) -> u64 {
@@ -1304,7 +1374,6 @@ impl Builder {
             .find_map(|(_, col, _)| col.as_ref()?.subject_item_bound())
             .expect("POS statistics");
         let mut stats = Stats::default();
-        let mut rows = 0;
         let mut patterns = None;
         let mut stats_credit = Vec::new();
         for (perm, col, n) in built {
@@ -1326,16 +1395,9 @@ impl Builder {
                     patterns = Some(p);
                 }
             }
-            if perm == Perm::Spo {
-                rows = n;
-            } else if n != rows {
-                return Err(Error::Corrupt(format!(
-                    "permutation {} has {n} rows, spo {rows}",
-                    perm.name()
-                )));
-            }
+            stats.record_permutation(perm, n)?;
         }
-        stats.quads = rows;
+        let rows = stats.quads;
         stats.predicates.sort_by_key(|p| p.p);
         // the patterns are written before meta.json, which publishes the generation
         let patterns = match patterns {
@@ -1391,18 +1453,15 @@ impl Builder {
         };
 
         let features = self.opts.vocab_codec.unwrap_or_default().features();
-        let mut meta = IndexMeta {
-            directory: None,
-            format_version: FORMAT_VERSION,
-            features,
-            quads: rows,
+        let mut meta = IndexMeta::generation(
+            rows,
             terms,
-            next_bnode: self.next_bnode.load(Ordering::Relaxed),
-            prefixes: std::mem::take(&mut *self.prefixes.lock()),
-            created: now_rfc3339(),
-            patterns: Some(patterns),
-            reifiers: Some(reifiers),
-        };
+            self.next_bnode.load(Ordering::Relaxed),
+            std::mem::take(&mut *self.prefixes.lock()),
+            features,
+            patterns,
+            reifiers,
+        );
         stats.write_files(&self.dir)?;
         if let Some((dataset, generation)) = origin {
             crate::format6::writer::Build {
@@ -1417,9 +1476,7 @@ impl Builder {
         }
         std::fs::remove_dir_all(self.tmp.path())?;
         self.tmp.disable_cleanup(true);
-        let bytes = meta.encoded()?;
-        crate::store::write_synced(&self.dir.join("meta.json"), &bytes)?;
-        crate::store::sync_dir(&self.dir)?;
+        IndexMeta::sync_generation(&self.dir, meta.encoded()?, || Ok(()))?;
         {
             let mut phases = self.phases.lock();
             phases.0.end("statistics", &self.tmp_bytes);

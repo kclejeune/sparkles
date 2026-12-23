@@ -3,8 +3,8 @@
 use super::*;
 use crate::budgeted::Unlimited;
 use crate::format6::{
-    self, Directory, File as Descriptor, Origin, Partition, Range, bad, key_hex,
-    writer::{Build, targets},
+    self, Directory, File as Descriptor, Partition, Range, bad, key_hex,
+    writer::{Build, RangeShape, binary_stats, sidecar, targets},
 };
 use crate::vocab::VocabRank;
 use std::{
@@ -100,15 +100,6 @@ struct Candidate<'a> {
     store: &'a Store,
 }
 impl Candidate<'_> {
-    fn origin(&self, slot: usize) -> Result<Origin> {
-        Ok(Origin {
-            dataset: self.build.dataset,
-            generation: self.build.generation,
-            build: self.uuid,
-            slot: slot.try_into().map_err(|_| bad("slot overflow"))?,
-        })
-    }
-
     fn link(&self, stem: &str, ext: &str, file: &Descriptor) -> Result<()> {
         if self.store.is_branch() {
             self.store
@@ -237,7 +228,7 @@ impl Candidate<'_> {
                 if rank != stop || writer.finish()? != terms {
                     return Err(bad("partition row count"));
                 }
-                let owner = self.origin(out.len())?;
+                let owner = self.build.origin(self.uuid, out.len())?;
                 let stem = owner.stem("v");
                 let src = b.scratch.join("vocab");
                 let install = |ext| b.install(&src, &stem, ext);
@@ -491,28 +482,14 @@ impl Sink<'_, '_> {
             return Ok(());
         };
         let b = &self.candidate.build;
-        let codec = p.writer.codec();
-        let rows = p.writer.finish(b.scratch, self.perm)?;
-        if rows != p.rows {
-            return Err(bad("range count"));
-        }
-        let owner = self.candidate.origin(self.out.len())?;
-        let stem = owner.stem(self.perm.name());
-        let install = |ext| b.install(&b.scratch.join(self.perm.name()), &stem, ext);
-        self.out.push(Range {
-            codec,
-            owner,
-            first: p.first,
-            last: p.last,
-            rows,
-            blocks: rows
-                .div_ceil(BLOCK_ROWS as u64)
-                .try_into()
-                .map_err(|_| bad("block count"))?,
-            dat: install("dat")?,
-            meta: install("meta")?,
-            seg: install("seg")?,
-        });
+        self.out.push(b.finish_range(
+            p.writer,
+            self.perm,
+            self.candidate.uuid,
+            self.out.len(),
+            (p.first, p.last),
+            RangeShape::PackedRows(p.rows),
+        )?);
         Ok(())
     }
 }
@@ -587,16 +564,7 @@ pub(in crate::store) fn compact(
     let v = Vocab::open_partitioned(dir, &d, &mut Unlimited)?.value;
     let mut copied = 0;
     let mut rewritten = 0;
-    let ps = &mut d.permutations;
-    for (perm, out) in Perm::ALL.into_iter().zip([
-        &mut ps.spo,
-        &mut ps.sop,
-        &mut ps.pso,
-        &mut ps.pos,
-        &mut ps.osp,
-        &mut ps.ops,
-        &mut ps.gspo,
-    ]) {
+    for (perm, out) in d.permutations.outputs() {
         let (ranges, n) = c.permutation(old.permutations.get(perm), snap, perm, blocks)?;
         copied += n;
         rewritten += g.perm(perm).blocks.len() as u64 - n;
@@ -608,50 +576,27 @@ pub(in crate::store) fn compact(
         return Err(bad("partial build counts"));
     }
     stats.write(dir)?;
-    let binary = dir.join("stats.bin");
-    d.stats_binary = binary
-        .try_exists()?
-        .then(|| Descriptor::read(&binary, &**interrupt))
-        .transpose()?;
+    d.stats_binary = binary_stats(dir, &**interrupt)?;
     d.stats = Descriptor::read(&dir.join("stats.json"), &**interrupt)?;
-    let patterns = if bopts.patterns {
-        crate::patterns::rewrite(snap, dir, &|| interrupt())?
-    } else {
-        crate::patterns::PatternInfo::skipped(crate::patterns::DISABLED_FOR_BUILD)
-    };
-    if patterns.format != 0 {
-        d.patterns_file = Some(Descriptor::read(&dir.join("patterns.bin"), &**interrupt)?);
-    }
-    let reifiers = if let Some(id) = v.find_id(crate::reifiers::RDF_REIFIES_KEY) {
-        let pos = PermIndex::open_ranges(dir, Perm::Pos, &d, &mut Unlimited)?;
-        crate::reifiers::build(dir, &v, &pos, Some(id), &|| interrupt())?
-    } else {
-        crate::reifiers::ReifierInfo::empty()
-    };
-    if reifiers.bytes > 0 {
-        d.reifiers_file = Some(Descriptor::read(&dir.join("reifiers.bin"), &**interrupt)?);
-    }
-    let mut meta = IndexMeta {
-        directory: None,
-        format_version: format6::VERSION,
-        features: g.meta.features.clone(),
+    let patterns = rewrite_patterns(snap, dir, bopts.patterns, interrupt)?;
+    d.patterns_file = sidecar(dir, &**interrupt, "patterns.bin", patterns.format != 0)?;
+    let reifiers = rebuild_reifiers(dir, &v, interrupt, || {
+        PermIndex::open_ranges(dir, Perm::Pos, &d, &mut Unlimited)
+    })?;
+    d.reifiers_file = sidecar(dir, &**interrupt, "reifiers.bin", reifiers.bytes > 0)?;
+    let mut meta = IndexMeta::generation(
         quads,
         terms,
-        next_bnode: next_bnode.max(g.meta.next_bnode),
-        prefixes: store.prefixes(),
-        created: crate::builder::now_rfc3339(),
-        patterns: Some(patterns),
-        reifiers: Some(reifiers),
-    };
-    d.set_codec_feature(&mut meta);
-    d.validate(&meta)?;
-    if meta.has_feature(crate::builder::FEATURE_BP128) {
-        store.require_generation_reader(format6::BP128_READER)?;
-    }
-    meta.directory = Some(Box::new(d));
-    let bytes = meta.encoded()?;
-    write_synced(&dir.join("meta.json"), &bytes)?;
-    sync_dir(dir)?;
+        next_bnode.max(g.meta.next_bnode),
+        store.prefixes(),
+        g.meta.features.clone(),
+        patterns,
+        reifiers,
+    );
+    d.attach(&mut meta, || {
+        store.require_generation_reader(format6::BP128_READER)
+    })?;
+    IndexMeta::sync_generation(dir, meta.encoded()?, || Ok(()))?;
     Ok(Ok((meta, rewritten, copied)))
 }
 

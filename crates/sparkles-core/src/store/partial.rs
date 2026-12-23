@@ -269,6 +269,42 @@ fn new_terms(
 
 pub(super) use six::compact as compact_six;
 
+pub(super) fn can_update_patterns(snap: &Snapshot, opts: &crate::builder::BuildOptions) -> bool {
+    let g = &snap.generation;
+    !opts.patterns
+        || g.patterns.file.is_some()
+        || (g.meta.patterns.is_some()
+            && g.patterns.missing.as_deref() != Some(crate::patterns::DISABLED_FOR_BUILD))
+}
+
+fn rebuild_reifiers(
+    dir: &Path,
+    vocabulary: &Vocab,
+    interrupt: &crate::builder::InterruptFn,
+    open_pos: impl FnOnce() -> Result<PermIndex>,
+) -> Result<crate::reifiers::ReifierInfo> {
+    let Some(id) = vocabulary.find_id(crate::reifiers::RDF_REIFIES_KEY) else {
+        return Ok(crate::reifiers::ReifierInfo::empty());
+    };
+    let pos = open_pos()?;
+    crate::reifiers::build(dir, vocabulary, &pos, Some(id), &|| interrupt())
+}
+
+fn rewrite_patterns(
+    snap: &Snapshot,
+    dir: &Path,
+    enabled: bool,
+    interrupt: &crate::builder::InterruptFn,
+) -> Result<crate::patterns::PatternInfo> {
+    if enabled {
+        crate::patterns::rewrite(snap, dir, &|| interrupt())
+    } else {
+        Ok(crate::patterns::PatternInfo::skipped(
+            crate::patterns::DISABLED_FOR_BUILD,
+        ))
+    }
+}
+
 /// Reserve the incremental statistics share, both hub tallies, the private
 /// block cache and seven simultaneous writers before constructing a plan.
 /// Under a binding budget leave vocabulary extensions, range directories
@@ -650,12 +686,7 @@ pub(crate) fn write(
                     r
                 },
                 || {
-                    if !bopts.patterns {
-                        return Ok(crate::patterns::PatternInfo::skipped(
-                            crate::patterns::DISABLED_FOR_BUILD,
-                        ));
-                    }
-                    let r = crate::patterns::rewrite(snap, dir, &|| interrupt());
+                    let r = rewrite_patterns(snap, dir, bopts.patterns, interrupt);
                     tracing::debug!(
                         target: "sparkles::store::partial",
                         "partial compaction: predicate patterns written in {:?}",
@@ -669,11 +700,8 @@ pub(crate) fn write(
     let (stats, patterns) = stats;
     let (rows, stats, patterns) = (rows?, stats?, patterns?);
     let quads = rows[Perm::Spo.index()];
-    if let Some((p, n)) = Perm::ALL.iter().zip(&rows).find(|(_, n)| **n != quads) {
-        return Err(Error::Corrupt(format!(
-            "permutation {} has {n} rows, spo {quads}",
-            p.name()
-        )));
+    for (perm, &n) in Perm::ALL.into_iter().zip(&rows) {
+        crate::builder::check_permutation_rows(perm, n, quads)?;
     }
     interrupt()?;
     if stats.value.quads != quads {
@@ -682,36 +710,25 @@ pub(crate) fn write(
             stats.value.quads
         )));
     }
-    let rdf_reifies = vocabulary.find_id(crate::reifiers::RDF_REIFIES_KEY);
-    let reifiers = if rdf_reifies.is_some() {
-        let pos = crate::index::PermIndex::open(dir, Perm::Pos)?;
-        crate::reifiers::build(dir, vocabulary, &pos, rdf_reifies, &|| interrupt())?
-    } else {
-        crate::reifiers::ReifierInfo::empty()
-    };
+    let reifiers = rebuild_reifiers(dir, vocabulary, interrupt, || {
+        PermIndex::open(dir, Perm::Pos)
+    })?;
     let features = if plan.extension.is_some() {
         g.vocab_codec().features()
     } else {
         g.meta.features.clone()
     };
-    let meta = IndexMeta {
-        directory: None,
-        format_version: crate::builder::FORMAT_VERSION,
-        features,
+    let meta = IndexMeta::generation(
         quads,
-        terms: vocabulary.len(),
-        next_bnode: next_bnode.max(g.meta.next_bnode),
+        vocabulary.len(),
+        next_bnode.max(g.meta.next_bnode),
         prefixes,
-        created: crate::builder::now_rfc3339(),
-        patterns: Some(patterns),
-        reifiers: Some(reifiers),
-    };
+        features,
+        patterns,
+        reifiers,
+    );
     stats.write(dir)?;
-    write_synced(
-        &dir.join("meta.json"),
-        &serde_json::to_vec_pretty(&meta).unwrap(),
-    )?;
-    sync_dir(dir)?;
+    meta.sync_flat_compaction(dir, || Ok(()))?;
     Ok(meta)
 }
 

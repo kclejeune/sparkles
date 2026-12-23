@@ -224,6 +224,18 @@ pub struct Permutations {
     pub gspo: Vec<Range>,
 }
 impl Permutations {
+    pub(crate) fn outputs(&mut self) -> impl Iterator<Item = (Perm, &mut Vec<Range>)> {
+        Perm::ALL.into_iter().zip([
+            &mut self.spo,
+            &mut self.sop,
+            &mut self.pso,
+            &mut self.pos,
+            &mut self.osp,
+            &mut self.ops,
+            &mut self.gspo,
+        ])
+    }
+
     pub fn get(&self, p: Perm) -> &[Range] {
         match p {
             Perm::Spo => &self.spo,
