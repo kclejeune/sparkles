@@ -11,9 +11,9 @@
 //!
 //! ## On-disk format versioning
 //!
-//! Multi-field entity indexes write format version [`ENTITY_FORMAT_VERSION`] (`3`) to a
+//! Multi-field entity indexes write format version [`ENTITY_FORMAT_VERSION`] (`4`) to a
 //! checksummed binary manifest (`entity.meta`, including pinned dictionary fingerprints)
-//! alongside the Tantivy directory and record `{"format":3,...}` in the Tantivy commit
+//! alongside the Tantivy directory and record `{"format":4,...}` in the Tantivy commit
 //! payload. Readers accept only [`ENTITY_FORMAT_VERSION`] and refuse any unknown,
 //! out-of-range, or malformed format version cleanly.
 
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Current multi-field entity document format version.
-pub const ENTITY_FORMAT_VERSION: u32 = 3;
+pub const ENTITY_FORMAT_VERSION: u32 = 4;
 /// Format versions accepted by readers.
 pub const SUPPORTED_FORMAT_VERSIONS: &[u32] = &[ENTITY_FORMAT_VERSION];
 
@@ -1785,7 +1785,52 @@ mod index_impl {
         }
     }
 
+    // The RDF adapter encodes a u64 in eleven ascending base-64 digits.
+    // Only canonical strings use the numeric path. Keep original indexed
+    // keys for filters, updates and arbitrary standalone entity identities.
+    fn numeric_key(value: &str) -> Option<u64> {
+        if value.len() != 11
+            || value.as_bytes()[0] > b'?'
+            || !value.bytes().all(|c| (b'0'..=b'o').contains(&c))
+        {
+            return None;
+        }
+        Some(value.bytes().fold(0, |n, c| (n << 6) | u64::from(c - b'0')))
+    }
+
+    fn compact_key(id: u64) -> String {
+        (0..=60)
+            .rev()
+            .step_by(6)
+            .map(|shift| char::from(b'0' + ((id >> shift) & 63) as u8))
+            .collect()
+    }
+
+    struct IdColumn {
+        bytes: Option<BytesColumn>,
+        numbers: Option<tantivy::columnar::Column<u64>>,
+    }
+
+    impl IdColumn {
+        fn read(&self, doc: u32, buf: &mut Vec<u8>) -> Result<Option<String>> {
+            if let Some(n) = self.numbers.as_ref().and_then(|c| c.first(doc)) {
+                return Ok(Some(compact_key(n)));
+            }
+            let Some(bytes) = self.bytes.as_ref() else {
+                return Ok(None);
+            };
+            let Some(ord) = bytes.term_ords(doc).next() else {
+                return Ok(None);
+            };
+            buf.clear();
+            bytes.ord_to_bytes(ord, buf)?;
+            Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+        }
+    }
+
     struct SchemaFields {
+        subject_id: Field,
+        graph_id: Field,
         doc_kind: Option<Field>,
         entity_key: Option<Field>,
         /// Subject bytes field (`_s`).
@@ -1814,8 +1859,10 @@ mod index_impl {
         }
     }
 
-    fn build_v3_schema(config: &EntityConfig) -> (Schema, SchemaFields) {
+    fn build_v4_schema(config: &EntityConfig) -> (Schema, SchemaFields) {
         let mut b = Schema::builder();
+        let subject_id = b.add_u64_field("_subject_id", tantivy::schema::FAST);
+        let graph_id = b.add_u64_field("_graph_id", tantivy::schema::FAST);
         let doc_kind = b.add_text_field("_doc_kind", STRING);
         let entity_key = b.add_bytes_field(
             "_entity_key",
@@ -1847,6 +1894,8 @@ mod index_impl {
 
         let schema = b.build();
         let fields = SchemaFields {
+            subject_id,
+            graph_id,
             doc_kind: Some(doc_kind),
             entity_key: Some(entity_key),
             subject,
@@ -1858,7 +1907,7 @@ mod index_impl {
         (schema, fields)
     }
 
-    fn resolve_v3_schema(schema: &Schema, config: &EntityConfig) -> Result<SchemaFields> {
+    fn resolve_v4_schema(schema: &Schema, config: &EntityConfig) -> Result<SchemaFields> {
         let get = |name: &str| {
             schema
                 .get_field(name)
@@ -1878,6 +1927,8 @@ mod index_impl {
             text_fields.push((fcfg.clone(), field));
         }
         Ok(SchemaFields {
+            subject_id: get("_subject_id")?,
+            graph_id: get("_graph_id")?,
             doc_kind: Some(doc_kind),
             entity_key: Some(entity_key),
             subject,
@@ -2092,7 +2143,7 @@ mod index_impl {
     }
 
     impl EntityIndex {
-        /// Creates a new in-memory multi-field entity index (format version 3).
+        /// Creates a new in-memory multi-field entity index (format version 4).
         pub fn in_ram(config: EntityConfig) -> Result<Self> {
             Self::in_ram_with_budget(config, EntityMemoryBudget::default())
         }
@@ -2108,14 +2159,14 @@ mod index_impl {
                 fingerprints: dictionaries,
                 tokenizers: dict_tokenizers,
             } = resolve_dictionaries(&config, None)?;
-            let (schema, fields) = build_v3_schema(&config);
+            let (schema, fields) = build_v4_schema(&config);
             let index = Index::create_in_ram(schema);
             register_tokenizers(&index, dict_tokenizers);
             let mut writer = index
                 .writer_with_num_threads(1, budgets.writer_heap_bytes)
                 .map_err(tantivy_err)?;
             let mut prepared = writer.prepare_commit().map_err(tantivy_err)?;
-            prepared.set_payload(&v3_payload(&config));
+            prepared.set_payload(&v4_payload(&config));
             prepared.commit().map_err(tantivy_err)?;
             let reader = index
                 .reader_builder()
@@ -2141,7 +2192,7 @@ mod index_impl {
             })
         }
 
-        /// Creates a new persistent multi-field entity index at `dir` (format version 3).
+        /// Creates a new persistent multi-field entity index at `dir` (format version 4).
         ///
         /// Stages the initial Tantivy metadata and `.entity.meta.staged` inside an isolated
         /// sibling directory, then moves them into `dir` (which must not exist or must be
@@ -2181,7 +2232,7 @@ mod index_impl {
                 .as_deref()
                 == Some(resolved_dir.as_path());
 
-            // Build the initial Tantivy metadata, format-3 commit, and full synced
+            // Build the initial Tantivy metadata, format-4 commit, and full synced
             // `.entity.meta.staged` payload inside an owned sibling staging directory.
             // Any I/O error (including EFBIG/ENOSPC writing `entity.meta`) fails here
             // before touching `resolved_dir`.
@@ -2213,7 +2264,7 @@ mod index_impl {
             };
 
             {
-                let (schema, _) = build_v3_schema(&config);
+                let (schema, _) = build_v4_schema(&config);
                 let stage_index =
                     Index::create_in_dir(stage.path(), schema).map_err(tantivy_err)?;
                 register_tokenizers(&stage_index, dict_tokenizers.clone());
@@ -2221,7 +2272,7 @@ mod index_impl {
                     .writer_with_num_threads(1, budgets.writer_heap_bytes)
                     .map_err(tantivy_err)?;
                 let mut prepared = stage_writer.prepare_commit().map_err(tantivy_err)?;
-                prepared.set_payload(&v3_payload(&config));
+                prepared.set_payload(&v4_payload(&config));
                 prepared.commit().map_err(tantivy_err)?;
                 drop(stage_writer);
                 write_staged_meta(stage.path(), ENTITY_FORMAT_VERSION, &config, &dictionaries)?;
@@ -2403,10 +2454,10 @@ mod index_impl {
             // Open the published Tantivy index using the already-validated tokenizer
             // instances and acquire exclusive writer + reader ownership BEFORE publishing
             // `entity.meta`. Until `entity.meta` exists, any concurrent `EntityIndex::open`
-            // fails closed on the format-3 commit payload check without ever attempting
+            // fails closed on the format-4 commit payload check without ever attempting
             // to lock `.tantivy-writer.lock`.
             let index = Index::open_in_dir(&resolved_dir).map_err(tantivy_err)?;
-            let fields = resolve_v3_schema(&index.schema(), &config)?;
+            let fields = resolve_v4_schema(&index.schema(), &config)?;
             register_tokenizers(&index, dict_tokenizers);
             let writer = index
                 .writer_with_num_threads(1, budgets.writer_heap_bytes)
@@ -2451,7 +2502,7 @@ mod index_impl {
 
         /// Opens an existing persistent index at `dir`.
         ///
-        /// Format version 3 opens writable and verifies pinned dictionary fingerprints and
+        /// Format version 4 opens writable and verifies pinned dictionary fingerprints and
         /// the committed format payload. Unknown, out-of-range, or malformed format versions
         /// are refused.
         pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
@@ -2517,7 +2568,7 @@ mod index_impl {
             let Some((format_version, config, dictionaries)) = decoded_meta else {
                 return match payload_version {
                     Some(ENTITY_FORMAT_VERSION) => Err(EntityError::CorruptMetadata(
-                        "missing entity.meta for format version 3 index".into(),
+                        "missing entity.meta for format version 4 index".into(),
                     )),
                     Some(other) => Err(EntityError::UnsupportedFormatVersion {
                         found: u64::from(other),
@@ -2536,12 +2587,12 @@ mod index_impl {
                 }
                 None => {
                     return Err(EntityError::CorruptMetadata(
-                        "format version 3 index is missing commit payload 'format' marker".into(),
+                        "format version 4 index is missing commit payload 'format' marker".into(),
                     ));
                 }
                 _ => {}
             }
-            let fields = resolve_v3_schema(&index.schema(), &config)?;
+            let fields = resolve_v4_schema(&index.schema(), &config)?;
 
             let resolved_dicts = resolve_dictionaries(&config, Some(&dictionaries))?;
             register_tokenizers(&index, resolved_dicts.tokenizers);
@@ -2580,7 +2631,7 @@ mod index_impl {
             })
         }
 
-        /// On-disk format version (`1`, `2`, or `3`).
+        /// On-disk format version.
         pub fn format_version(&self) -> u32 {
             self.format_version
         }
@@ -3061,7 +3112,7 @@ mod index_impl {
                         .into(),
                 ));
             }
-            let entity_key_field = self.fields.entity_key.expect("v3 entity_key");
+            let entity_key_field = self.fields.entity_key.expect("v4 entity_key");
             let searcher = self.reader.searcher();
             let mut count = 0usize;
             for mut doc in docs {
@@ -3122,7 +3173,7 @@ mod index_impl {
             if self.staging.is_empty() {
                 return Ok(());
             }
-            let entity_key_field = self.fields.entity_key.expect("v3 entity_key");
+            let entity_key_field = self.fields.entity_key.expect("v4 entity_key");
             let searcher = self.reader.searcher();
             // Enforce `max_pending_deletes` BEFORE draining `self.staging` or mutating
             // the writer so rejection preserves staged mutations intact.
@@ -3161,7 +3212,7 @@ mod index_impl {
         pub fn commit(&mut self) -> Result<u64> {
             self.require_writable()?;
             self.flush_staging_to_writer()?;
-            let payload = v3_payload(&self.config);
+            let payload = v4_payload(&self.config);
             let writer = self.writer.as_mut().expect("writable");
             let mut prepared = writer.prepare_commit().map_err(tantivy_err)?;
             prepared.set_payload(&payload);
@@ -3427,12 +3478,7 @@ mod index_impl {
                         let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
                         if heap.len() < k {
                             let id = self.read_entity_id_streaming(
-                                searcher,
-                                addr,
-                                s_col.as_ref(),
-                                g_col.as_ref(),
-                                s_buf,
-                                g_buf,
+                                searcher, addr, &s_col, &g_col, s_buf, g_buf,
                             )?;
                             heap.push(TopKEntry { score, id, addr });
                             return Ok(if heap.len() == k {
@@ -3448,12 +3494,7 @@ mod index_impl {
                             Ordering::Less => Ok(worst.score),
                             Ordering::Greater => {
                                 let id = self.read_entity_id_streaming(
-                                    searcher,
-                                    addr,
-                                    s_col.as_ref(),
-                                    g_col.as_ref(),
-                                    s_buf,
-                                    g_buf,
+                                    searcher, addr, &s_col, &g_col, s_buf, g_buf,
                                 )?;
                                 heap.pop();
                                 heap.push(TopKEntry { score, id, addr });
@@ -3461,12 +3502,7 @@ mod index_impl {
                             }
                             Ordering::Equal => {
                                 let id = self.read_entity_id_streaming(
-                                    searcher,
-                                    addr,
-                                    s_col.as_ref(),
-                                    g_col.as_ref(),
-                                    s_buf,
-                                    g_buf,
+                                    searcher, addr, &s_col, &g_col, s_buf, g_buf,
                                 )?;
                                 if id < worst.id {
                                     heap.pop();
@@ -3513,12 +3549,7 @@ mod index_impl {
                         let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
                         if heap.len() < k {
                             let id = self.read_entity_id_streaming(
-                                searcher,
-                                addr,
-                                s_col.as_ref(),
-                                g_col.as_ref(),
-                                s_buf,
-                                g_buf,
+                                searcher, addr, &s_col, &g_col, s_buf, g_buf,
                             )?;
                             heap.push(TopKEntry { score, id, addr });
                         } else if let Some(worst) = heap.peek() {
@@ -3526,24 +3557,14 @@ mod index_impl {
                                 Ordering::Less => {}
                                 Ordering::Greater => {
                                     let id = self.read_entity_id_streaming(
-                                        searcher,
-                                        addr,
-                                        s_col.as_ref(),
-                                        g_col.as_ref(),
-                                        s_buf,
-                                        g_buf,
+                                        searcher, addr, &s_col, &g_col, s_buf, g_buf,
                                     )?;
                                     heap.pop();
                                     heap.push(TopKEntry { score, id, addr });
                                 }
                                 Ordering::Equal => {
                                     let id = self.read_entity_id_streaming(
-                                        searcher,
-                                        addr,
-                                        s_col.as_ref(),
-                                        g_col.as_ref(),
-                                        s_buf,
-                                        g_buf,
+                                        searcher, addr, &s_col, &g_col, s_buf, g_buf,
                                     )?;
                                     if id < worst.id {
                                         heap.pop();
@@ -3586,12 +3607,7 @@ mod index_impl {
                         let score = scorer.score();
                         let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
                         let id = self.read_entity_id_streaming(
-                            searcher,
-                            addr,
-                            s_col.as_ref(),
-                            g_col.as_ref(),
-                            s_buf,
-                            g_buf,
+                            searcher, addr, &s_col, &g_col, s_buf, g_buf,
                         )?;
                         all.push(TopKEntry { score, id, addr });
                     }
@@ -3696,12 +3712,7 @@ mod index_impl {
                         let score = scorer.score();
                         let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
                         let id = self.read_entity_id_streaming(
-                            &searcher,
-                            addr,
-                            s_col.as_ref(),
-                            g_col.as_ref(),
-                            &mut s_buf,
-                            &mut g_buf,
+                            &searcher, addr, &s_col, &g_col, &mut s_buf, &mut g_buf,
                         )?;
                         let fields = if opts.include_fields {
                             Some(self.load_hit_fields(&searcher, addr, &id)?)
@@ -3758,14 +3769,29 @@ mod index_impl {
         fn open_segment_id_cols(
             &self,
             seg: &tantivy::SegmentReader,
-        ) -> Result<(Option<BytesColumn>, Option<BytesColumn>)> {
+        ) -> Result<(IdColumn, IdColumn)> {
             let sc = seg.fast_fields().bytes("_s").map_err(tantivy_err)?;
             let gc: Option<BytesColumn> = seg
                 .fast_fields()
                 .str("_g")
                 .map_err(tantivy_err)?
                 .map(Into::into);
-            Ok((sc, gc))
+            Ok((
+                IdColumn {
+                    bytes: sc,
+                    numbers: seg
+                        .fast_fields()
+                        .column_opt("_subject_id")
+                        .map_err(tantivy_err)?,
+                },
+                IdColumn {
+                    bytes: gc,
+                    numbers: seg
+                        .fast_fields()
+                        .column_opt("_graph_id")
+                        .map_err(tantivy_err)?,
+                },
+            ))
         }
 
         #[cfg(test)]
@@ -3943,29 +3969,23 @@ mod index_impl {
             &self,
             searcher: &Searcher,
             addr: DocAddress,
-            s_col: Option<&BytesColumn>,
-            g_col: Option<&BytesColumn>,
+            s_col: &IdColumn,
+            g_col: &IdColumn,
             s_buf: &mut Vec<u8>,
             g_buf: &mut Vec<u8>,
         ) -> Result<EntityId> {
-            if let (Some(sc), Some(gc)) = (s_col, g_col) {
-                s_buf.clear();
-                g_buf.clear();
-                if let Some(ord) = sc.term_ords(addr.doc_id).next() {
-                    sc.ord_to_bytes(ord, s_buf)?;
-                }
-                if let Some(ord) = gc.term_ords(addr.doc_id).next() {
-                    gc.ord_to_bytes(ord, g_buf)?;
-                }
-                let subject = self.decode_subject_bytes(s_buf);
-                let graph = if g_buf.is_empty() {
+            if let (Some(subject), Some(graph)) = (
+                s_col.read(addr.doc_id, s_buf)?,
+                g_col.read(addr.doc_id, g_buf)?,
+            ) {
+                let graph = if graph.is_empty() {
                     DEFAULT_GRAPH_IRI.to_owned()
                 } else {
-                    String::from_utf8_lossy(g_buf).into_owned()
+                    graph
                 };
                 return Ok(EntityId { subject, graph });
             }
-            // Fallback for legacy format v1 indexes where `s` and `g` are stored-only.
+            // A missing fast column can still be recovered from stored fields.
             let tdoc: TantivyDocument = searcher.doc(addr).map_err(tantivy_err)?;
             let subject = tdoc
                 .get_first(self.fields.subject)
@@ -3983,7 +4003,7 @@ mod index_impl {
         }
     }
 
-    fn v3_payload(config: &EntityConfig) -> String {
+    fn v4_payload(config: &EntityConfig) -> String {
         format!(
             "{{\"format\":{ENTITY_FORMAT_VERSION},\"kind\":\"entity\",\"fields\":{}}}",
             config.fields.len()
@@ -4002,6 +4022,12 @@ mod index_impl {
         }
         if let Some(ek) = fields.entity_key {
             tdoc.add_bytes(ek, key);
+        }
+        if let Some(n) = numeric_key(&doc.id.subject) {
+            tdoc.add_u64(fields.subject_id, n);
+        }
+        if let Some(n) = numeric_key(&doc.id.graph) {
+            tdoc.add_u64(fields.graph_id, n);
         }
         tdoc.add_bytes(fields.subject, doc.id.subject.as_bytes());
         tdoc.add_text(fields.graph, &doc.id.graph);
@@ -4169,7 +4195,7 @@ mod tests {
         assert_eq!(decoded_dicts, dicts);
 
         // Unknown and retired versions (including 1 and 2) are refused cleanly.
-        for unknown in [0u32, 1, 2, 4, 99, u32::MAX] {
+        for unknown in [0u32, 1, 2, 3, 5, 99, u32::MAX] {
             assert!(matches!(
                 encode_meta(unknown, &cfg),
                 Err(EntityError::UnsupportedFormatVersion { found, .. }) if found == u64::from(unknown)

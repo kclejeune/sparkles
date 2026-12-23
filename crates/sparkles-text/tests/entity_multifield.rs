@@ -1111,7 +1111,7 @@ fn concurrent_create_no_clobber_and_existing_dir_refusal() {
 
 #[test]
 fn persistence_reload_round_trip_and_post_reopen_incremental_update() {
-    let dir = TempDir::new("persist-v3");
+    let dir = TempDir::new("persist-v4");
     let cfg = EntityConfig::new(vec![
         EntityFieldConfig::new("title", ["rdfs:label"])
             .with_analyzer(Analyzer::EnglishLucene)
@@ -1185,7 +1185,7 @@ fn persistence_reload_round_trip_and_post_reopen_incremental_update() {
 }
 
 /// P2 #8 + format versioning: refuses unknown versions, out-of-range JSON integers
-/// (`4294967296`), malformed payloads, missing v3 payloads, and corrupt manifests.
+/// (`4294967296`), malformed payloads, missing v4 payloads, and corrupt manifests.
 #[test]
 fn refuses_unknown_format_versions_and_malformed_commit_payloads() {
     let dir = TempDir::new("unknown-ver");
@@ -1202,8 +1202,8 @@ fn refuses_unknown_format_versions_and_malformed_commit_payloads() {
     let tantivy_meta_path = dir.path().join("meta.json");
     let original_tantivy_meta = std::fs::read_to_string(&tantivy_meta_path).unwrap();
 
-    // 1. Out-of-range JSON integer 4294967296 in Tantivy commit payload on valid v3 index
-    let wide_payload = original_tantivy_meta.replace(r#"\"format\":3"#, r#"\"format\":4294967296"#);
+    // 1. Out-of-range JSON integer 4294967296 in Tantivy commit payload on valid v4 index
+    let wide_payload = original_tantivy_meta.replace(r#"\"format\":4"#, r#"\"format\":4294967296"#);
     assert_ne!(wide_payload, original_tantivy_meta);
     std::fs::write(&tantivy_meta_path, &wide_payload).unwrap();
     assert!(matches!(
@@ -1215,15 +1215,15 @@ fn refuses_unknown_format_versions_and_malformed_commit_payloads() {
     ));
 
     // 2. Malformed non-integer format value in commit payload must NOT fail open
-    let bad_payload = original_tantivy_meta.replace(r#"\"format\":3"#, r#"\"format\":\"3\""#);
+    let bad_payload = original_tantivy_meta.replace(r#"\"format\":4"#, r#"\"format\":\"3\""#);
     std::fs::write(&tantivy_meta_path, &bad_payload).unwrap();
     assert!(matches!(
         EntityIndex::open(dir.path()),
         Err(EntityError::CorruptMetadata(_))
     ));
 
-    // 3. Missing `format` field in commit payload on v3 index must fail closed
-    let missing_fmt = original_tantivy_meta.replace(r#"\"format\":3,"#, "");
+    // 3. Missing `format` field in commit payload on v4 index must fail closed
+    let missing_fmt = original_tantivy_meta.replace(r#"\"format\":4,"#, "");
     std::fs::write(&tantivy_meta_path, &missing_fmt).unwrap();
     assert!(matches!(
         EntityIndex::open(dir.path()),
@@ -1266,7 +1266,41 @@ fn refuses_unknown_format_versions_and_malformed_commit_payloads() {
 
 /// Pre-v1 format versions 1 and 2 are cleanly refused with `UnsupportedFormatVersion`.
 #[test]
-fn refuses_retired_v1_and_v2_format_versions() {
+fn v4_round_trips_numeric_and_string_keys_in_the_same_segment() {
+    let dir = TempDir::new("numeric-keys");
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
+    let mut keys = vec![
+        EntityId::in_graph("?oooooooooo", "00000000000"),
+        EntityId::in_graph("00000000000", "?oooooooooo"),
+        EntityId::new("ex:subject"),
+        EntityId::in_graph("@oooooooooo", "ex:graph"),
+    ];
+    let mut writer = EntityIndex::create_with_budget(dir.path(), cfg, test_budget()).unwrap();
+    writer
+        .index_entities_streaming(
+            keys.iter()
+                .cloned()
+                .map(|id| EntityDocument::new(id).with_field("title", "fox")),
+        )
+        .unwrap();
+    writer.commit().unwrap();
+    drop(writer);
+    let index = EntityIndex::open_read_only(dir.path()).unwrap();
+    let hits = index
+        .search(
+            "fox",
+            &EntitySearchOptions {
+                limit: Some(keys.len()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    keys.sort();
+    assert_eq!(hits.into_iter().map(|h| h.id).collect::<Vec<_>>(), keys);
+}
+
+#[test]
+fn refuses_retired_entity_formats() {
     let dir = TempDir::new("retired-v1-v2");
     let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
     {
@@ -1277,7 +1311,7 @@ fn refuses_retired_v1_and_v2_format_versions() {
     }
     let meta_path = dir.path().join(META_FILE_NAME);
     let original_meta = std::fs::read(&meta_path).unwrap();
-    for retired in [1u32, 2] {
+    for retired in [1u32, 2, 3] {
         let mut m = original_meta.clone();
         m[8..12].copy_from_slice(&retired.to_le_bytes());
         std::fs::write(&meta_path, &m).unwrap();

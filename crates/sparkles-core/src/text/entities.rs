@@ -37,7 +37,7 @@ fn key(id: Id) -> String {
     }
     // Fixed-width big-endian base 64, with an ascending ASCII alphabet.
     // Preserve the numeric tie order of hex keys and keep the default
-    // graph sentinel after every numeric key. This index is RAM-only.
+    // graph sentinel after every numeric key. Entity v4 stores numeric fast fields.
     let mut out = String::with_capacity(11);
     for shift in (0..=60).rev().step_by(6) {
         out.push(char::from(b'0' + ((id.0 >> shift) & 63) as u8));
@@ -69,6 +69,10 @@ const PAGE: usize = 128;
 struct PredicatePage {
     lower: Option<[u64; 4]>,
     rows: std::vec::IntoIter<[u64; 4]>,
+    // A private view masks individual predicate rows before grouping.
+    // Masking only the completed documents would leave hidden terms in
+    // field lengths, document frequencies and stored values.
+    visible: u128,
 }
 
 impl PredicatePage {
@@ -76,48 +80,103 @@ impl PredicatePage {
         Self {
             lower: Some([p.0, 0, 0, 0]),
             rows: Vec::new().into_iter(),
+            visible: 0,
         }
     }
 
     fn next(&mut self, ctx: &Ctx) -> Result<Option<[Id; 4]>> {
-        if let Some(k) = self.rows.next() {
-            return Ok(Some(Perm::Pso.to_quad(&k)));
-        }
-        let Some(lo) = self.lower.take() else {
-            return Ok(None);
-        };
-        let hi = [lo[0], u64::MAX, u64::MAX, u64::MAX];
-        self.rows = Vec::new().into_iter();
-        let mut page = Vec::with_capacity(PAGE);
-        ctx.snap.scan_between_checked(
-            Perm::Pso,
-            lo,
-            hi,
-            || ctx.check(),
-            |chunk| {
-                match chunk {
-                    crate::store::Chunk::Row(k) => page.push(k),
-                    crate::store::Chunk::Block(b, start, end) => {
-                        page.extend((start..end).take(PAGE - page.len()).map(|i| b.key(i)));
+        loop {
+            if self.visible != 0 {
+                let skip = self.visible.trailing_zeros() as usize;
+                self.visible = (self.visible >> skip) >> 1;
+                return Ok(self.rows.nth(skip).map(|k| Perm::Pso.to_quad(&k)));
+            }
+            let Some(lo) = self.lower.take() else {
+                return Ok(None);
+            };
+            let hi = [lo[0], u64::MAX, u64::MAX, u64::MAX];
+            self.rows = Vec::new().into_iter();
+            let mut page = Vec::with_capacity(PAGE);
+            ctx.snap.scan_between_checked(
+                Perm::Pso,
+                lo,
+                hi,
+                || ctx.check(),
+                |chunk| {
+                    match chunk {
+                        crate::store::Chunk::Row(k) => page.push(k),
+                        crate::store::Chunk::Block(b, start, end) => {
+                            page.extend((start..end).take(PAGE - page.len()).map(|i| b.key(i)));
+                        }
+                    }
+                    Ok(page.len() < PAGE)
+                },
+            )?;
+            if page.len() == PAGE {
+                let mut k = page[PAGE - 1];
+                for j in (1..4).rev() {
+                    if k[j] != u64::MAX {
+                        k[j] += 1;
+                        self.lower = Some(k);
+                        break;
+                    }
+                    k[j] = 0;
+                }
+            }
+            if page.is_empty() {
+                return Ok(None);
+            }
+            self.visible = u128::MAX >> (PAGE - page.len());
+            if ctx.graphs.is_some() || ctx.snap.mask.is_some() {
+                for (i, k) in page.iter().enumerate() {
+                    let q = Perm::Pso.to_quad(k);
+                    if ctx
+                        .graphs
+                        .as_ref()
+                        .is_some_and(|a| !a.readable_id(&ctx.snap, q[3]))
+                        || ctx
+                            .snap
+                            .mask
+                            .as_ref()
+                            .is_some_and(|m| m.hides(&q.map(|id| id.0)))
+                    {
+                        self.visible &= !(1u128 << i);
                     }
                 }
-                Ok(page.len() < PAGE)
-            },
-        )?;
-        if page.len() == PAGE {
-            let mut k = page[PAGE - 1];
-            for j in (1..4).rev() {
-                if k[j] != u64::MAX {
-                    k[j] += 1;
-                    self.lower = Some(k);
-                    break;
-                }
-                k[j] = 0;
             }
+            self.rows = page.into_iter();
         }
-        self.rows = page.into_iter();
-        Ok(self.rows.next().map(|k| Perm::Pso.to_quad(&k)))
     }
+}
+
+// A durable entity directory is immutable. Only an exact, unmodified
+// physical generation may publish or reuse it. In particular, equal commit
+// numbers on sibling branches do not imply equal term id domains. WAL and
+// private reads continue to build from their visible predicate ranges.
+fn disk_path(snap: &Snapshot, config: &TextConfig) -> Option<std::path::PathBuf> {
+    if !snap.cacheable
+        || snap.historical
+        || snap.mask.is_some()
+        || snap.derived_layer().is_some()
+        || snap.generation.link.is_some()
+        || !snap.delta.ins[0].is_empty()
+        || !snap.delta.del[0].is_empty()
+    {
+        return None;
+    }
+    let dir = snap.generation.dir.as_ref()?;
+    let (dataset, commit, _) = crate::commit::read_gen_commit(dir).ok()??;
+    if dataset != snap.dataset_id
+        || commit.seq != snap.commit
+        || commit.quads != snap.generation.meta.quads
+    {
+        return None;
+    }
+    let digest = super::imp::config_hash(config);
+    Some(dir.join(format!(
+        "entities-v4-{}-{}-{}-{}-{}",
+        dataset, snap.branch_id, snap.commit, snap.generation.meta.terms, digest
+    )))
 }
 
 impl Index {
@@ -134,20 +193,63 @@ impl Index {
             .ok_or_else(|| Error::invalid("text:entity requires configured entity fields"))?;
         let budget = EntityMemoryBudget::default();
         let bytes = budget.writer_heap_bytes as u64;
-        let lease = if private {
+        let mut lease = if private {
             admit(bytes)?;
             None
         } else {
             snap.cache.retained.reserve(bytes)?
         };
-        let index =
-            EntityIndex::in_ram_with_budget(entities.0.clone(), budget).map_err(text_err)?;
+        let path = if private {
+            None
+        } else {
+            disk_path(snap, config)
+        };
+        let existing = path.as_ref().filter(|p| p.exists());
+        // Stage under the generation so the final rename is atomic. A
+        // read-only store can still build the ordinary in-memory cache.
+        let stage = path.as_ref().filter(|_| existing.is_none()).and_then(|p| {
+            tempfile::Builder::new()
+                .prefix(".entity-build-")
+                .tempdir_in(p.parent()?)
+                .ok()
+        });
+        let index = if let Some(dir) = existing {
+            EntityIndex::open_read_only(dir)
+        } else if let Some(temp) = &stage {
+            EntityIndex::create_with_budget(temp.path().join("index"), entities.0.clone(), budget)
+        } else {
+            EntityIndex::in_ram_with_budget(entities.0.clone(), budget)
+        }
+        .map_err(text_err)?;
+        if index.config() != &entities.0 {
+            return Err(text_err(
+                "entity configuration does not match this generation",
+            ));
+        }
         for (name, fingerprint) in index.dictionaries() {
             if config.dictionaries.get(name) != Some(fingerprint) {
                 return Err(text_err(format!(
                     "dictionary {name} changed, rebuild the text index"
                 )));
             }
+        }
+        if let Some(dir) = existing {
+            let mut marker = [0u8; 8];
+            std::io::Read::read_exact(
+                &mut std::fs::File::open(dir.join("retained.v4"))?,
+                &mut marker,
+            )?;
+            let bytes = u64::from_le_bytes(marker).max(bytes);
+            snap.cache.retained.resize(&mut lease, bytes)?;
+            return Ok(Self {
+                generation: snap.generation.uid,
+                seq: snap.commit,
+                config: config.clone(),
+                index,
+                bytes,
+                rebuild_at: bytes,
+                lease,
+            });
         }
         let mut state = Self {
             generation: snap.generation.uid,
@@ -214,14 +316,6 @@ impl Index {
                 scratch.resize(0)?;
                 current = Some(s);
             }
-            if ctx.graphs.as_ref().is_some_and(|a| !a.readable_id(snap, g))
-                || snap
-                    .mask
-                    .as_ref()
-                    .is_some_and(|m| m.hides(&q.map(|id| id.0)))
-            {
-                continue;
-            }
             let mut doc = docs.remove(&g);
             let new = doc.is_none();
             state.append(snap, &q, predicates[i].1, &mut doc, private, admit)?;
@@ -237,6 +331,19 @@ impl Index {
         }
         ctx.check()?;
         state.index.commit().map_err(text_err)?;
+        if let (Some(temp), Some(path)) = (stage, path) {
+            let dir = temp.path().join("index");
+            drop(state.index);
+            let mut marker = std::fs::File::create_new(dir.join("retained.v4"))?;
+            std::io::Write::write_all(&mut marker, &state.bytes.to_le_bytes())?;
+            marker.sync_all()?;
+            drop(marker);
+            crate::store::sync_dir(&dir)?;
+            ctx.check()?;
+            std::fs::rename(&dir, &path)?;
+            crate::store::sync_dir(path.parent().expect("generation directory"))?;
+            state.index = EntityIndex::open_read_only(path).map_err(text_err)?;
+        }
         // A replacement leaves the old segment charged until the next build.
         // Bound this overestimate even when the same subject changes repeatedly.
         state.rebuild_at = state.bytes.saturating_mul(2);
@@ -294,7 +401,7 @@ impl Index {
 
     fn update(&mut self, snap: &Snapshot, touched: &[([Id; 4], bool)]) -> Result<()> {
         // Large bulk changes are cheaper to handle as a fresh predicate scan.
-        if touched.len() > 16_384 {
+        if self.index.is_read_only() || touched.len() > 16_384 {
             return Err(text_err("rebuild entity index after bulk change"));
         }
         let mut changed = FxHashSet::default();
@@ -557,6 +664,52 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entity_generation_reopens_and_refuses_an_unknown_version() {
+        use crate::store::{Store, StoreOptions};
+        use sparkles_text::entity::{EntityConfig, EntityFieldConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        crate::sparql::update::update(
+            &store,
+            r#"INSERT DATA { <urn:s> <urn:p> "fox" }"#,
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        let cfg = TextConfig {
+            entities: Some(
+                EntityConfig::new(vec![EntityFieldConfig::new("label", ["urn:p"])])
+                    .try_into()
+                    .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let ctx = Ctx::new(store.snapshot());
+        let path = disk_path(&ctx.snap, &cfg)
+            .expect("clean generation")
+            .join("entity.meta");
+        let build = || Index::build(&ctx, &cfg, false, &mut |_| Ok(()));
+        for _ in 0..2 {
+            let state = build().unwrap();
+            assert!(state.index.is_read_only());
+            let hits = state
+                .index
+                .search("fox", &EntitySearchOptions::default())
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                decode(&hits[0].id.subject).unwrap(),
+                ctx.snap.lookup_iri("urn:s").unwrap()
+            );
+        }
+        let mut meta = std::fs::read(&path).unwrap();
+        assert_eq!(&meta[8..12], &4u32.to_le_bytes());
+        meta[8..12].copy_from_slice(&99u32.to_le_bytes());
+        std::fs::write(path, meta).unwrap();
+        assert!(build().is_err());
+    }
 
     #[test]
     fn compact_keys_round_trip_in_numeric_order() {
