@@ -77,3 +77,23 @@ fn format_and_lint_wire_contract() {
         assert_eq!(body, case["body"], "{input}");
     }
 }
+
+#[wasm_bindgen_test]
+fn sparse_lint_offsets_survive_a_wider_stride() {
+    // Exceed 4096 checkpoints at the initial 64-byte stride. The next
+    // checkpoint falls inside the emoji, before a combining mark and CRLF.
+    let text = format!(
+        "#{}😀e\u{301}\r\n<urn:s> <urn:p> \"é\"@EN .\n",
+        "a".repeat((1 << 18) - 2)
+    );
+    let from = text[..text.find("@EN").unwrap()].encode_utf16().count();
+    let answer = lint_json(json!({"text": text, "language": "ntriples"}));
+    let finding = &answer["diagnostics"][0];
+    assert_eq!(finding["rule"], "language-tag-case", "{answer}");
+    let edit = &finding["fix"]["edits"][0];
+    for range in [finding, edit] {
+        assert_eq!(range["from"], from);
+        assert_eq!(range["to"], from + 3);
+    }
+    assert_eq!(edit["insert"], "@en");
+}

@@ -121,33 +121,67 @@ fn run_pattern(request: &str) -> Result<J, J> {
     }
 }
 
-/// Byte offsets to UTF-16 offsets, through a table built once per text (the identity for
-/// ASCII text).
-struct Units {
-    table: Option<Vec<u32>>,
+/// The byte stride doubles for large documents or when reservation fails.
+/// On wasm32 the index occupies at most 16 KiB, regardless of document size.
+const MAX_CHECKPOINTS: usize = 4096;
+const INITIAL_STRIDE: usize = 64;
+
+fn checkpoint_count(bytes: usize, stride: usize) -> Option<usize> {
+    let count = bytes.checked_div(stride)?.checked_add(1)?;
+    (count <= MAX_CHECKPOINTS).then_some(count)
 }
 
-impl Units {
-    fn new(text: &str) -> Units {
+/// Each checkpoint counts UTF-16 units up to the character boundary at or
+/// immediately before its byte position. ASCII offsets need no conversion.
+struct Units<'a> {
+    text: &'a str,
+    stride: usize,
+    table: Option<Vec<usize>>,
+}
+
+impl<'a> Units<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut stride = INITIAL_STRIDE;
         if text.is_ascii() {
-            return Units { table: None };
+            return Self {
+                text,
+                stride,
+                table: None,
+            };
         }
-        let mut table = vec![0u32; text.len() + 1];
-        let mut at = 0u32;
-        for (i, c) in text.char_indices() {
-            // inside a character: its start
-            table[i..i + c.len_utf8()].fill(at);
-            at += c.len_utf16() as u32;
+        let mut table = Vec::new();
+        while stride <= text.len() {
+            if let Some(count) = checkpoint_count(text.len(), stride)
+                && table.try_reserve_exact(count).is_ok()
+            {
+                let (mut previous, mut units) = (0, 0);
+                for i in 0..count {
+                    let end = text.floor_char_boundary(i * stride);
+                    units += text[previous..end].encode_utf16().count();
+                    table.push(units);
+                    previous = end;
+                }
+                break;
+            }
+            // A str fits in isize::MAX bytes, so this doubling fits in usize.
+            stride *= 2;
         }
-        table[text.len()] = at;
-        Units { table: Some(table) }
+        Self {
+            text,
+            stride,
+            table: Some(table),
+        }
     }
 
     fn at(&self, byte: usize) -> usize {
-        match &self.table {
-            None => byte,
-            Some(t) => t[byte.min(t.len() - 1)] as usize,
-        }
+        let Some(table) = &self.table else {
+            return byte;
+        };
+        let end = self.text.floor_char_boundary(byte);
+        // Short inputs and failed reservations have only the implicit origin.
+        let i = end / self.stride;
+        let start = self.text.floor_char_boundary(i * self.stride);
+        table.get(i).copied().unwrap_or(0) + self.text[start..end].encode_utf16().count()
     }
 
     fn range(&self, r: &Range<usize>) -> J {
@@ -280,6 +314,34 @@ fn var_refs_json(u: &Units, refs: &[sparkles_fmt::pattern::VarRef]) -> J {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_offset_index_is_bounded() {
+        let boundary = INITIAL_STRIDE * MAX_CHECKPOINTS;
+        assert_eq!(
+            checkpoint_count(boundary - 1, INITIAL_STRIDE),
+            Some(MAX_CHECKPOINTS)
+        );
+        assert_eq!(checkpoint_count(boundary, INITIAL_STRIDE), None);
+        assert_eq!(checkpoint_count(usize::MAX, 1), None);
+
+        // The old dense table's sentinel alone pushes this over wasm32's
+        // isize::MAX allocation limit. Check sizing without a huge allocation.
+        let wasm_boundary = i32::MAX as usize / size_of::<u32>();
+        assert_eq!(checkpoint_count(wasm_boundary, INITIAL_STRIDE), None);
+        assert_eq!(
+            checkpoint_count(wasm_boundary, 1 << 17),
+            Some(MAX_CHECKPOINTS)
+        );
+        assert_eq!(checkpoint_count(wasm_boundary + 1, 1 << 17), None);
+        let text = format!("{}😀e\u{301}", "a".repeat(boundary - 1));
+        let units = Units::new(&text);
+        assert_eq!(units.stride, INITIAL_STRIDE * 2);
+        assert!(units.table.as_ref().unwrap().len() <= MAX_CHECKPOINTS);
+        for byte in boundary - 2..=text.len() + 1 {
+            assert_eq!(units.at(byte), sparkles_fmt::byte_to_utf16(&text, byte));
+        }
+    }
 
     fn call(req: J) -> J {
         serde_json::from_str(&format(&req.to_string())).unwrap()
