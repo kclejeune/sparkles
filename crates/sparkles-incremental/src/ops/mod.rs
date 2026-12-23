@@ -671,13 +671,29 @@ impl ArrangementPool {
 /// owns its current table and existing keys. A new key clones the row
 /// and may require a complete replacement table while the old one lives.
 pub(crate) fn annotation_growth(state: &AnnMap, row: &[Id], change: &prov::Ann) -> u64 {
-    let payload = change.bytes() + change.lineage_spare();
-    if let prov::Ann::Lineage(delta) = change
-        && let Some(prov::Ann::Lineage(old)) = state.get(row)
-    {
-        return payload.max(old.growth(delta));
-    }
-    if change.is_zero() || state.contains_key(row) {
+    annotation_growth_for(state, row, change, false, usize::MAX)
+}
+
+pub(super) fn annotation_growth_for(
+    state: &AnnMap,
+    row: &[Id],
+    change: &prov::Ann,
+    compact: bool,
+    max: usize,
+) -> u64 {
+    let old = state.get(row);
+    let payload = match change {
+        prov::Ann::Why(delta) => change.bytes() + delta.support_growth(old, compact, max),
+        prov::Ann::Lineage(delta) => {
+            let bytes = change.bytes().max(delta.fresh_bytes());
+            if let Some(prov::Ann::Lineage(old)) = old {
+                return bytes.max(old.growth(delta, compact));
+            }
+            bytes
+        }
+        prov::Ann::Count(_) => change.bytes(),
+    };
+    if change.is_zero() || old.is_some() {
         return payload;
     }
     let table = if state.len() == state.capacity() {

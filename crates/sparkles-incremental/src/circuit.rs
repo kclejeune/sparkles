@@ -1819,7 +1819,18 @@ impl Circuit {
             if d.is_zero() {
                 continue;
             }
-            let extra = super::ops::annotation_growth(&self.ann, &r, &d);
+            // On the first logged write, the working copy has only enough
+            // room for its live entries. Later updates use its actual capacity.
+            let first = undo
+                .as_ref()
+                .is_some_and(|log| !log.entries.contains_key(&r));
+            let extra = super::ops::annotation_growth_for(
+                &self.ann,
+                &r,
+                &d,
+                first,
+                self.prov.max_witnesses(),
+            );
             let target = self.ann.result_bytes(width).saturating_add(extra);
             let needed = target.saturating_sub(base);
             if needed > pass_reserved {
@@ -1827,7 +1838,7 @@ impl Circuit {
                 pass_reserved = needed;
             }
             if let Some(log) = &mut undo {
-                self.ann.absorb_logged(r, d, self.prov, log)?;
+                self.ann.absorb_logged(r, d, self.prov, log, first)?;
             } else {
                 prov::absorb_row_state(&mut self.ann, &r, d, self.prov);
             }

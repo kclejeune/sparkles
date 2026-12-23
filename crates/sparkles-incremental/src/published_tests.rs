@@ -1769,10 +1769,16 @@ fn recovery_sparse_lineage_admits_one_original_per_projected_row() {
     let prov::Ann::Lineage(lineage) = &mut sparse else {
         unreachable!()
     };
-    lineage.atoms.retain(|k, _| *k == atom(0));
+    // The physical allocation survives deletion even when tombstones
+    // reduce the reported insertion capacity.
     let capacity = lineage.atoms.capacity();
+    lineage.atoms.retain(|k, _| *k == atom(0));
     assert!(capacity > 1024);
     c.ann.insert(row.clone(), sparse);
+    let prov::Ann::Lineage(admitted) = &c.ann[&row] else {
+        unreachable!()
+    };
+    assert_eq!(admitted.atoms.capacity(), capacity);
     let base = c.accounted_bytes();
     c.budget.try_set_state(base).unwrap();
     let changes = || {
@@ -1882,4 +1888,209 @@ fn recovery_cancelled_rebuild_preserves_why_and_resolves_old_facts() {
             .1
             .is_none()
     );
+}
+
+fn lineage_fixture() -> (Circuit, Row) {
+    let query = parse_query("SELECT ?s WHERE { ?s <urn:p> ?o }", None, &[]).unwrap();
+    let mut c = Circuit::new(crate::compile(&query, None).unwrap(), None);
+    c.set_provenance(Provenance::Lineage).unwrap();
+    (c, Box::new([Id(1)]))
+}
+
+fn lineage_atom(i: u128) -> prov::Atom {
+    prov::Atom::Fact(FactKey(prov::Key128::from_u128(i)))
+}
+
+#[test]
+fn retained_compacted_lineage_growth_requires_the_overlapping_tables() {
+    use sparkles_budget::sizes::table_bytes_for;
+    let (mut c, row) = lineage_fixture();
+    let mode = Provenance::Lineage;
+    let mut original = prov::Ann::derivation(mode, (0..896).map(lineage_atom).collect());
+    let prov::Ann::Lineage(l) = &mut original else {
+        unreachable!()
+    };
+    assert_eq!(l.atoms.capacity(), 896);
+    l.atoms.reserve(1);
+    assert_eq!(l.atoms.capacity(), 1792);
+    let backing = table_bytes_for::<(prov::Atom, i64)>(1792) as u64;
+    c.ann.insert(row.clone(), original);
+    let base = c.accounted_bytes();
+    c.budget.try_set_state(base).unwrap();
+    // This covers the journal and the compact copy but not its replacement.
+    let limit = base + backing + 2048;
+    c.set_local_limit(Some(limit));
+    let mut log = prov::ResultUndo::new(c.scratch_lease());
+    let delta = || {
+        vec![(
+            row.clone(),
+            1,
+            prov::Ann::derivation(mode, vec![lineage_atom(896)]),
+        )]
+    };
+    let input = delta();
+    let peak = crate::test_alloc::record_peak(|| {
+        assert!(matches!(
+            c.absorb_budgeted(Some(input), Some(&mut log)),
+            Err(Error::BudgetExceeded(_))
+        ));
+    });
+    assert!(peak <= limit - base);
+    log.cover_rollback(&c.budget_handle());
+    c.ann.finish_logged(log, false);
+    c.budget.abort_pass(c.accounted_bytes());
+    assert_eq!(c.accounted_bytes(), base);
+    assert_eq!(c.budget_handle().remaining_local(), Some(limit - base));
+    c.set_local_limit(Some(limit + backing));
+    let mut log = prov::ResultUndo::new(c.scratch_lease());
+    c.absorb_budgeted(Some(delta()), Some(&mut log)).unwrap();
+    c.ann.finish_logged(log, true);
+    c.budget.commit_pass(c.accounted_bytes()).unwrap();
+    let prov::Ann::Lineage(after) = &c.ann[&row] else {
+        unreachable!()
+    };
+    assert_eq!(after.atoms.len(), 897);
+    assert_eq!(after.atoms.capacity(), 1792);
+    assert_eq!(c.accounted_bytes(), base);
+}
+
+#[test]
+fn retained_tombstones_do_not_release_lineage_backing() {
+    use sparkles_budget::sizes::table_bytes_for;
+    let (mut c, row) = lineage_fixture();
+    let mode = Provenance::Lineage;
+    let mut original = prov::Ann::derivation(mode, (0..1792).map(lineage_atom).collect());
+    let prov::Ann::Lineage(l) = &mut original else {
+        unreachable!()
+    };
+    let cap = l.atoms.capacity();
+    l.atoms.retain(|k, _| *k == lineage_atom(0));
+    assert!(
+        l.atoms.capacity() <= cap / 2,
+        "capacity after removals {}",
+        l.atoms.capacity()
+    );
+    let backing = table_bytes_for::<(prov::Atom, i64)>(cap) as u64;
+    c.ann.insert(row.clone(), original);
+    let expected = c.ann.allocation_size() as u64 + 8 + size_of::<prov::Lineage>() as u64 + backing;
+    assert_eq!(c.ann.result_bytes(1), expected);
+    let base = c.accounted_bytes();
+    c.budget.try_set_state(base).unwrap();
+    c.set_local_limit(Some(base + backing - 1));
+    let mut log = prov::ResultUndo::new(c.scratch_lease());
+    let input = vec![(
+        row.clone(),
+        1,
+        prov::Ann::derivation(mode, vec![lineage_atom(1)]),
+    )];
+    assert!(matches!(
+        c.absorb_budgeted(Some(input), Some(&mut log)),
+        Err(Error::BudgetExceeded(_))
+    ));
+    c.ann.finish_logged(log, false);
+    c.budget.abort_pass(c.accounted_bytes());
+    assert_eq!(c.budget_handle().remaining_local(), Some(backing - 1));
+}
+
+#[test]
+fn retained_why_spare_slots_follow_the_held_version() {
+    let store = store_with(1);
+    let query = parse_query("SELECT ?s WHERE { ?s <urn:p> ?o }", None, &[]).unwrap();
+    let mut c = Circuit::new(crate::compile(&query, None).unwrap(), None);
+    let pool = QueryPool::new(16 << 20);
+    c.set_pool(Some(pool.clone()), Some(pool.work_parent()));
+    c.set_provenance(Provenance::why()).unwrap();
+    c.build(store.snapshot(), &Control::none()).unwrap();
+    let row = c.ann.keys().next().unwrap().clone();
+    let mut a = c.ann.remove(&row).unwrap();
+    let prov::Ann::Why(w) = &mut a else {
+        unreachable!()
+    };
+    w.supports.reserve_exact(255);
+    let spare = a.bytes_with_spare_supports() - a.bytes();
+    assert!(spare > 4096);
+    c.ann.insert(row, a);
+    let cloned = c.ann.clone();
+    assert_eq!(cloned.result_bytes(1), prov::map_bytes(&cloned, 1));
+    drop(cloned);
+    c.budget.try_set_state(c.accounted_bytes()).unwrap();
+    let held = version(&c).retained_bytes() + prov::map_bytes(&c.ann, 1) + spare;
+    let mut d = DeltaSet::read(&store, c.applied, &Control::none());
+    d.complete = false;
+    let limit = held + 1024;
+    c.set_local_limit(Some(limit));
+    let handle = c.budget_handle();
+    let seen = Rc::new(Cell::new(None));
+    let observed = seen.clone();
+    let guard = set_hook(move |phase| {
+        if phase == CircuitTestPhase::AfterBuildSample {
+            observed.set(handle.remaining_local());
+        }
+    });
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    assert!(matches!(
+        c.advance(&d, &Control::with_cancel(cancel)),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(seen.take(), Some(limit - held));
+    assert_eq!(c.accounted_bytes(), held);
+    assert_eq!(c.budget_handle().remaining_local(), Some(limit - held));
+    c.set_local_limit(Some(held + 16384));
+    assert!(matches!(
+        c.advance(&d, &Control::none()).unwrap(),
+        Advance::Reset(_)
+    ));
+    drop(guard);
+    assert_eq!(seen.get(), Some(16384));
+    assert!(!c.rebuild_pending);
+    assert_eq!(
+        c.budget_handle().remaining_local(),
+        Some(held + 16384 - c.accounted_bytes())
+    );
+    assert!(c.accounted_bytes() < held);
+    drop(c);
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn retained_lineage_deletions_keep_the_physical_charge_until_replacement() {
+    use sparkles_budget::sizes::table_bytes_for;
+    let (mut c, row) = lineage_fixture();
+    let mode = Provenance::Lineage;
+    let original = prov::Ann::derivation(mode, (0..1792).map(lineage_atom).collect());
+    c.ann.insert(row.clone(), original);
+    let base = c.accounted_bytes();
+    c.budget.try_set_state(base).unwrap();
+    c.set_local_limit(Some(base + (1 << 20)));
+    let mut log = prov::ResultUndo::new(c.scratch_lease());
+    let mut changes = Vec::new();
+    // Split the removals across many changes to exercise accumulation
+    // of tombstones even when each delta fits the current size class.
+    for i in 1..1792 {
+        let mut d = prov::Ann::derivation(mode, vec![lineage_atom(i)]).scaled(-1);
+        let prov::Ann::Lineage(l) = &mut d else {
+            unreachable!()
+        };
+        l.n = 0;
+        changes.push((row.clone(), 0, d));
+    }
+    c.absorb_budgeted(Some(changes), Some(&mut log)).unwrap();
+    let prov::Ann::Lineage(l) = &c.ann[&row] else {
+        unreachable!()
+    };
+    assert_eq!(l.atoms.len(), 1);
+    // Draining a clone reveals its physical capacity independently of
+    // the remaining insertion headroom.
+    let mut actual = l.atoms.clone();
+    drop(actual.drain());
+    let backing = table_bytes_for::<(prov::Atom, i64)>(actual.capacity()) as u64;
+    assert_eq!(
+        c.ann.result_bytes(1),
+        c.ann.allocation_size() as u64 + 8 + size_of::<prov::Lineage>() as u64 + backing
+    );
+    log.cover_rollback(&c.budget_handle());
+    c.ann.finish_logged(log, false);
+    c.budget.abort_pass(c.accounted_bytes());
+    assert_eq!(c.accounted_bytes(), base);
+    assert_eq!(c.budget_handle().remaining_local(), Some(1 << 20));
 }
