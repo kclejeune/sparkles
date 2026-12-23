@@ -149,11 +149,19 @@ fn encode_add(txn: &mut WriteTxn<'_>, labels: &mut Labels, q: &Quad) -> Result<[
         ObjectClass::Blank(label) => Ok(labels.get_or_new(txn, label)),
         ObjectClass::Inline(id) => Ok(id),
         ObjectClass::Nested(t) => {
-            // Patches assign labels in subject-first order. Resolve while
-            // walking the term so adds and deletes traverse it identically.
-            let t =
+            let before = labels.local.len();
+            let resolved =
                 relabel(t, &mut |b| Some(labels.get_or_new(txn, b))).expect("allocating resolver");
-            txn.intern(&t)
+            // With an own-dataset prev, a later allocation in this term can
+            // make an earlier b<hex> label refer to a stored node. Resolve
+            // against the completed scope, as a subsequent delete will.
+            if labels.stored && labels.local.len() != before {
+                drop(resolved);
+                let stored = relabel(t, &mut |b| labels.get(txn, b)).expect("labels allocated");
+                txn.intern(&stored)
+            } else {
+                txn.intern(&resolved)
+            }
         }
         ObjectClass::Iri(iri) => txn.intern_key(&id::iri_key(iri)),
         ObjectClass::Literal(l) => txn.intern_key(&literal_key(l)),

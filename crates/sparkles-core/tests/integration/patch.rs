@@ -522,3 +522,15 @@ fn patch_resolves_nested_cdt_and_triple_labels_in_one_scope() {
     assert_eq!((result.inserted, result.deleted), (1, 1));
     assert!(s.snapshot().is_empty());
 }
+
+#[test]
+fn own_patch_resolves_stored_labels_after_allocating_the_nested_term() {
+    let s = mem();
+    let prev = commit_iri(s.dataset_id(), 0);
+    // The first fresh label gets b0. Allocating the second makes b1 a
+    // stored label before the triple is encoded, just as for the delete.
+    let row = "<urn:r> <urn:p> <<( _:b1 <urn:q> _:fresh )>> .";
+    let result = apply(&s, &format!("H prev <{prev}> .\nA {row}\nD {row}\n")).unwrap();
+    assert_eq!((result.inserted, result.deleted), (1, 1));
+    assert!(s.snapshot().is_empty());
+}
