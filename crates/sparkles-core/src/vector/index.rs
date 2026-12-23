@@ -754,19 +754,47 @@ impl GenerationVectors {
         if let Some(existing) = c.0.get(&o) {
             return existing.clone();
         }
-        let add = v.as_ref().map_or(8, |v| v.len() as u64 * 4 + 32);
-        if c.1 + add > OVERLAY_CACHE_BYTES {
-            c.0.clear();
-            c.1 = 0;
-            c.2 = None;
+        // Charge the padded Arc independently of any live graph retaining
+        // it. Table replacement needs both sets of buckets until insertion.
+        use sparkles_budget::sizes::{table_bytes_for, table_grown};
+        let table = table_bytes_for::<(u64, Option<Arc<[f32]>>)>;
+        let add = v
+            .as_ref()
+            .map_or(0, |v| super::live::shared_bytes(v.len()) as u64);
+        let target = |c: &OverlayCache| {
+            let cap = c.0.capacity();
+            let next = table_grown(cap, c.0.len(), 1);
+            let old = table(cap) as u64;
+            (
+                c.1 - old + table(next) as u64 + add,
+                if next != cap { old } else { 0 },
+            )
+        };
+        let (mut bytes, mut overlap) = target(&c);
+        if bytes > OVERLAY_CACHE_BYTES {
+            *c = OverlayCache::default();
+            (bytes, overlap) = target(&c);
         }
-        let target = c.1 + add;
-        if snap.cache.retained.resize(&mut c.2, target).is_err() {
+        if bytes > OVERLAY_CACHE_BYTES
+            || snap
+                .cache
+                .retained
+                .resize(&mut c.2, bytes + overlap)
+                .is_err()
+        {
             return v;
         }
-        c.1 += add;
         c.0.insert(o, v.clone());
+        c.1 = bytes;
+        if overlap != 0 {
+            let _ = snap.cache.retained.resize(&mut c.2, bytes);
+        }
         v
+    }
+
+    #[cfg(test)]
+    pub(super) fn evict_overlay(&self) {
+        *self.overlay.lock() = OverlayCache::default();
     }
 
     /// The base vectors of predicate `p` in `snap`'s generation, built on first use

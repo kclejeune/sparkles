@@ -700,14 +700,19 @@ fn rectangular_contains(region: &Geom, point: &Geom) -> Option<bool> {
     let (Geometry::Polygon(poly), Geometry::Point(q)) = (&region.g, &point.g) else {
         return None;
     };
+    // A nonzero difference of two accepted ordinates is at least
+    // 1e-117. Products of differences in the scalar orientation test
+    // then stay normal and finite even for adjacent floats. Outside this
+    // range let the geometry engine decide, including underflow cases.
+    let safe = |x: f64| x == 0.0 || (1e-100..=1e100).contains(&x.abs());
     let ring = &poly.exterior().0;
     if !(5..=129).contains(&ring.len())
         || !poly.interiors().is_empty()
         || region.empty
         || point.empty
         || !same_frame(region, point)
-        || !q.x().is_finite()
-        || !q.y().is_finite()
+        || !safe(q.x())
+        || !safe(q.y())
         || ring.first() != ring.last()
     {
         return None;
@@ -718,7 +723,7 @@ fn rectangular_contains(region: &Geom, point: &Geom) -> Option<bool> {
     let mut previous = None;
     for edge in ring.windows(2) {
         let (a, b) = (edge[0], edge[1]);
-        if !a.x.is_finite() || !a.y.is_finite() {
+        if !safe(a.x) || !safe(a.y) {
             return None;
         }
         let direction = match (a.x == b.x, a.y == b.y) {
@@ -2720,6 +2725,37 @@ mod tests {
             }
         }
         items
+    }
+
+    #[test]
+    fn review_r2_rectangle_extremes_match_scalar_and_prepared() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let charge = ctx.charge(0).unwrap();
+        let mut charged = 0;
+        let mut cache = PreparedCache::for_worker(&ctx, 1);
+        let parse = |s: &str| Arc::new(crate::geo::parse(s, WKT_LITERAL).unwrap());
+        for (end, mid) in [
+            ("1e-200", "5e-201"),
+            ("1e200", "5e199"),
+            ("1e-310", "5e-311"),
+        ] {
+            let poly = parse(&format!("POLYGON((0 0,{end} 0,{end} {end},0 {end},0 0))"));
+            let point = parse(&format!("POINT({mid} {mid})"));
+            for (r, a, b) in [
+                (Relation::SfContains, &poly, &point),
+                (Relation::SfWithin, &point, &poly),
+            ] {
+                let scalar = relate::relation(a, b, r).unwrap_or(false);
+                let prepared = Prepared::new(a.clone()).relation(b, r).unwrap_or(false);
+                assert_eq!(prepared, scalar, "{end} {r:?}");
+                let test = Exact::new(&ctx, JoinTest::Relation(r)).unwrap();
+                let joined =
+                    test.holds_cached(&mut cache, &charge, &mut charged, (Id(1), a), (Id(2), b));
+                assert_eq!(joined.0, scalar, "{end} {r:?}");
+            }
+            assert_eq!(rectangular_contains(&poly, &point), None);
+        }
     }
 
     #[test]

@@ -40,6 +40,7 @@ use crate::store::Snapshot;
 use crate::store::keyset::KeySet;
 use parking_lot::{RwLock, RwLockReadGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
+use sparkles_budget::sizes::{table_bytes_for, table_grown};
 use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -108,7 +109,7 @@ enum Blocked {
 
 /// A pinned topology is immutable until the last search using it exits.
 /// The watermark is separate so metadata updates never copy vectors.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct LiveGraph {
     /// (subject, object) per live node
     keys: Vec<(u64, u64)>,
@@ -129,18 +130,78 @@ struct LiveGraph {
     entry: Option<(u32, usize)>,
     /// bytes of links in `links` and `side`
     link_bytes: u64,
-    retired: std::sync::OnceLock<Arc<super::index::RetiredGraph>>,
+    retired: std::sync::OnceLock<super::index::RetiredGraph>,
+}
+
+// The two append-only tables never remove a key. Record their sizes
+// without holding the live lock across the generation budget lock.
+#[derive(Clone, Copy)]
+struct Tables {
+    keys: (usize, usize),
+    side: (usize, usize),
+}
+
+impl Tables {
+    fn grown(self, keys: usize, side: usize) -> Self {
+        let grow = |(len, cap), add| (len + add, table_grown(cap, len, add));
+        Self {
+            keys: grow(self.keys, keys),
+            side: grow(self.side, side),
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        table_bytes_for::<((u64, u64), u32)>(self.keys.1) as u64
+            + table_bytes_for::<LinkUpdate>(self.side.1) as u64
+    }
 }
 
 impl LiveGraph {
+    fn tables(&self) -> Tables {
+        Tables {
+            keys: (self.by_key.len(), self.by_key.capacity()),
+            side: (self.side.len(), self.side.capacity()),
+        }
+    }
+
+    fn array_bytes(&self) -> u64 {
+        (self.data.capacity() * size_of::<f32>()
+            + self.shared.capacity() * HANDLE_BYTES
+            + self.norms.capacity() * size_of::<f32>()
+            + self.keys.capacity() * size_of::<(u64, u64)>()
+            + self.levels.capacity()
+            + self.links.capacity() * size_of::<Vec<Vec<u32>>>()) as u64
+    }
+
+    // The growth lease covers final minus current bytes. Keep the old
+    // backing allocations covered as well until replacements are installed.
+    fn overlap(&self, rows: usize, keys: usize, sides: usize) -> u64 {
+        let mut bytes = if rows > 0 { self.array_bytes() } else { 0 };
+        let old = self.tables();
+        let new = old.grown(keys, sides);
+        if old.keys.1 != new.keys.1 {
+            bytes += table_bytes_for::<((u64, u64), u32)>(old.keys.1) as u64;
+        }
+        if old.side.1 != new.side.1 {
+            bytes += table_bytes_for::<LinkUpdate>(old.side.1) as u64;
+        }
+        bytes
+    }
+
     /// Allocate each replacement array once at its final capacity. Cloning
     /// a full Vec and then appending could double its retained payload.
-    fn copy_for_append(&self, rows: usize, floats: usize) -> Self {
+    fn copy_for_append(&self, rows: usize, floats: usize, keys: usize, sides: usize) -> Self {
         fn copy<T: Clone>(src: &[T], additional: usize) -> Vec<T> {
             let mut out = Vec::with_capacity(src.len() + additional);
             out.extend_from_slice(src);
             out
         }
+        let mut by_key = FxHashMap::default();
+        by_key.reserve(self.by_key.len() + keys);
+        by_key.extend(&self.by_key);
+        let mut side = FxHashMap::default();
+        side.reserve(self.side.len() + sides);
+        side.extend(self.side.iter().map(|(&k, v)| (k, v.clone())));
         Self {
             keys: copy(&self.keys, rows),
             data: copy(&self.data, floats),
@@ -148,8 +209,8 @@ impl LiveGraph {
             norms: copy(&self.norms, rows),
             levels: copy(&self.levels, rows),
             links: copy(&self.links, rows),
-            by_key: self.by_key.clone(),
-            side: self.side.clone(),
+            by_key,
+            side,
             entry: self.entry,
             link_bytes: self.link_bytes,
             retired: Default::default(),
@@ -190,9 +251,11 @@ struct PreparedInsert {
     chosen: Vec<Vec<Vec<u32>>>,
     updates: Vec<LinkUpdate>,
     exact_bytes: u64,
+    new_sides: usize,
 }
 
-// Bound the extra per-row metadata to 1/16 of the payload or less.
+// Share rows once the payload covers at least 16 times the handle and header.
+// Odd dimensions can additionally need tail padding for the Arc allocation.
 // Each revision conservatively pays for the full slice even when another
 // pin or the overlay also owns it. Either owner can disappear first.
 const HANDLE_BYTES: usize = size_of::<Arc<[f32]>>();
@@ -201,16 +264,26 @@ fn share_rows(dim: usize) -> bool {
     dim >= (HANDLE_BYTES + HEADER_BYTES) * 4
 }
 
-fn row_bytes(dim: usize) -> u64 {
-    let metadata = if share_rows(dim) {
-        HANDLE_BYTES + HEADER_BYTES
-    } else {
-        0
-    };
-    (dim as u64)
-        .saturating_mul(4)
-        .saturating_add(metadata as u64)
+// ArcInner<[f32]> starts with two atomic counters and rounds the end
+// of the slice up to the allocation alignment.
+pub(super) fn shared_bytes(dim: usize) -> usize {
+    (HEADER_BYTES + dim * size_of::<f32>()).next_multiple_of(align_of::<usize>())
 }
+
+fn row_bytes(dim: usize) -> u64 {
+    if share_rows(dim) {
+        (HANDLE_BYTES + shared_bytes(dim)) as u64
+    } else {
+        (dim * size_of::<f32>()) as u64
+    }
+}
+
+const ROW_ARRAYS: u64 =
+    (size_of::<f32>() + size_of::<(u64, u64)>() + size_of::<u8>() + size_of::<Vec<Vec<u32>>>())
+        as u64;
+// The build owns one graph. Each additional pinned version has its own
+// Arc allocation including the inline retirement reservation.
+const PIN_BYTES: u64 = (HEADER_BYTES + size_of::<LiveGraph>()) as u64;
 
 /// Exact net increase in [`LiveState::bytes`] caused by applying `(valid, skipped, chosen,
 /// updates)` to `st`, assuming `valid` and `skipped` contain distinct pairs absent from
@@ -223,21 +296,22 @@ fn exact_insert_bytes(
     skipped_len: usize,
     chosen: &[Vec<Vec<u32>>],
     updates: &[LinkUpdate],
-) -> u64 {
-    let mut delta: i64 = 0;
-    delta += (valid_len as i64) * (row_bytes(dim) as i64 + 4 + 16 + 1 + SKIPPED_ROW_BYTES as i64);
-    delta += (skipped_len as i64) * (SKIPPED_ROW_BYTES as i64);
+) -> (u64, usize) {
+    let mut delta = (valid_len as i64) * (row_bytes(dim) + ROW_ARRAYS) as i64;
+    let mut new_sides = 0;
     for layers in chosen {
         for links in layers {
-            delta += (links.len() as i64) * 4 + 24;
+            delta += (links.len() as i64) * 4 + size_of::<Vec<u32>>() as i64;
         }
     }
     let base = st.base;
     for ((l, e), list) in updates {
         if *e < base {
-            delta += (list.len() as i64) * 4 + 32;
+            delta += (list.len() as i64) * 4;
             if let Some(old) = st.graph.side.get(&(*l, *e)) {
-                delta -= (old.len() as i64) * 4 + 32;
+                delta -= (old.len() as i64) * 4;
+            } else {
+                new_sides += 1;
             }
         } else if *e < first {
             let i = (*e - base) as usize;
@@ -249,7 +323,9 @@ fn exact_insert_bytes(
             delta += (list.len() as i64 - old_len) * 4;
         }
     }
-    delta.max(0) as u64
+    let tables = st.graph.tables();
+    let extra = tables.grown(valid_len + skipped_len, new_sides).bytes() - tables.bytes();
+    (delta.max(0) as u64 + extra, new_sides)
 }
 
 impl Live {
@@ -343,7 +419,7 @@ impl Live {
         if cancel() {
             return None;
         }
-        let exact_bytes = exact_insert_bytes(
+        let (exact_bytes, new_sides) = exact_insert_bytes(
             &st,
             first,
             dim,
@@ -362,6 +438,7 @@ impl Live {
             chosen,
             updates,
             exact_bytes,
+            new_sides,
         })
     }
 
@@ -383,7 +460,9 @@ impl Live {
         let before = state.bytes();
         let exact = prep.exact_bytes;
         let nb = prep.valid.len();
-        let changed = nb != 0 || !prep.skipped.is_empty();
+        let keys = nb + prep.skipped.len();
+        let sides = prep.new_sides;
+        let changed = keys != 0;
         let shared = share_rows(state.dim);
         let floats = if shared { 0 } else { nb * state.dim };
         let apply = |w: &mut LiveGraph| {
@@ -402,13 +481,18 @@ impl Live {
             w.keys.reserve_exact(nb);
             w.levels.reserve_exact(nb);
             w.links.reserve_exact(nb);
+            w.by_key.reserve(keys);
+            w.side.reserve(sides);
             w.norms.extend_from_slice(&prep.bnorms);
             for (j, (key, links)) in prep.valid.into_iter().zip(prep.chosen).enumerate() {
                 let id = prep.first + j as u32;
                 let l = prep.levels[j] as usize;
                 w.keys.push(key);
                 w.levels.push(prep.levels[j]);
-                w.link_bytes += links.iter().map(|x| x.len() as u64 * 4 + 24).sum::<u64>();
+                w.link_bytes += links
+                    .iter()
+                    .map(|x| x.len() as u64 * 4 + size_of::<Vec<u32>>() as u64)
+                    .sum::<u64>();
                 w.links.push(links);
                 w.by_key.insert(key, id);
                 if top.is_none_or(|t| l > t) && best.is_none_or(|b| l > b.1) {
@@ -422,9 +506,12 @@ impl Live {
 
             for ((l, e), list) in prep.updates {
                 if e < base {
-                    w.link_bytes += list.len() as u64 * 4 + 32;
-                    if let Some(old) = w.side.insert((l, e), list) {
-                        w.link_bytes -= old.len() as u64 * 4 + 32;
+                    w.link_bytes += list.len() as u64 * 4;
+                    if let Some(old) = w.side.get_mut(&(l, e)) {
+                        w.link_bytes -= old.len() as u64 * 4;
+                        *old = list;
+                    } else {
+                        w.side.insert((l, e), list);
                     }
                 } else {
                     let i = (e - base) as usize;
@@ -438,13 +525,7 @@ impl Live {
             }
         };
         if let Some(unique) = Arc::get_mut(&mut state.graph) {
-            // The growth reservation covers the net difference. Hold the
-            // previous row array through reserve_exact's replacement.
-            let overlap = if nb == 0 {
-                0
-            } else {
-                unique.shared.capacity() * HANDLE_BYTES + unique.data.capacity() * 4
-            } as u64;
+            let overlap = unique.overlap(nb, keys, sides);
             let Ok(_overlap) = snap.cache.retained.reserve(overlap) else {
                 state.budget_blocked_bytes =
                     Some(Blocked::Retained(transient.saturating_add(overlap)));
@@ -454,33 +535,34 @@ impl Live {
         } else {
             let old = state.graph.clone();
             drop(state);
+            let pinned = before.saturating_add(PIN_BYTES);
             let reservation = snap
                 .generation
                 .vectors
                 .reserve_live_growth(
                     budget,
-                    before,
+                    pinned,
                     |room| {
-                        if room >= before { before } else { 0 }
+                        if room >= pinned { pinned } else { 0 }
                     },
                 );
             let blocked = || {
                 self.state.write().budget_blocked_bytes = Some(Blocked::Pinned {
-                    growth: before.saturating_add(exact),
-                    retained: before.saturating_add(transient),
+                    growth: pinned.saturating_add(exact),
+                    retained: pinned.saturating_add(transient),
                 });
                 None
             };
-            if reservation.bytes != before {
+            if reservation.bytes != pinned {
                 return blocked();
             }
-            let Ok(lease) = snap.cache.retained.reserve(before) else {
+            let Ok(lease) = snap.cache.retained.reserve(pinned) else {
                 return blocked();
             };
-            let mut next = old.copy_for_append(nb, floats);
+            let mut next = old.copy_for_append(nb, floats, keys, sides);
             apply(&mut next);
             let next = Arc::new(next);
-            let retired = Arc::new(reservation.retire(lease));
+            let retired = reservation.retire(lease);
             state = self.state.write();
             debug_assert!(Arc::ptr_eq(&old, &state.graph));
             assert!(old.retired.set(retired).is_ok());
@@ -657,14 +739,15 @@ impl LiveState {
 
     /// Heap bytes of the layer.
     pub fn bytes(&self) -> u64 {
-        (self.graph.data.capacity() * 4
-            + self.graph.shared.capacity() * HANDLE_BYTES
-            + self.graph.shared.len() * (self.dim * 4 + HEADER_BYTES)
-            + self.graph.norms.capacity() * 4
-            + self.graph.keys.capacity() * 16
-            + self.graph.levels.capacity()) as u64
+        self.graph.array_bytes()
+            + (self.graph.shared.len() * shared_bytes(self.dim)) as u64
             + self.graph.link_bytes
-            + self.graph.by_key.len() as u64 * 24
+            + self.graph.tables().bytes()
+            + if self.graph.retired.get().is_some() {
+                PIN_BYTES
+            } else {
+                0
+            }
     }
 }
 
@@ -828,7 +911,11 @@ fn choose(
             candidates.extend(mates.iter().filter(|m| m.1 >= l).map(|m| m.0));
             candidates.sort_unstable();
             candidates.truncate(efc);
-            per.push(hnsw::select(vecs, &candidates, p.cap(l)));
+            // Published lists are charged by length and cloned at that
+            // exact length when a reader pins the previous topology.
+            let mut selected = hnsw::select(vecs, &candidates, p.cap(l));
+            selected.shrink_to_fit();
+            per.push(selected);
         }
         per.reverse();
         Some(())
@@ -882,6 +969,7 @@ fn reverse(
             c.sort_unstable();
             cur = hnsw::select(vecs, &c, cap);
         }
+        cur.shrink_to_fit();
         *new = cur;
         Some(())
     })
@@ -918,10 +1006,6 @@ fn record_caught_graph(graphs: &mut Option<Vec<u64>>, gid: u64) {
     }
 }
 
-/// Fixed `by_key` entry byte cost retained for each skipped `(subject, object)` pair
-/// (non-vector literal, wrong dimension, or cosine zero-norm vector).
-const SKIPPED_ROW_BYTES: u64 = 24;
-
 fn is_scorable_vector(v: Option<&Arc<[f32]>>, dim: usize, metric: Metric) -> bool {
     v.is_some_and(|v| v.len() == dim && !(metric == Metric::Cosine && norm(v) == 0.0))
 }
@@ -934,31 +1018,44 @@ fn frozen_on_layer(g: &Graph, layer: usize) -> usize {
     }
 }
 
-/// Lower bound on bytes added by one valid node at `level` (even with zero links).
+/// The payload and array elements alone, before table growth and links.
 fn node_min_bytes(dim: usize, level: usize) -> u64 {
-    row_bytes(dim)
-        .saturating_add(4 + 16 + 1 + SKIPPED_ROW_BYTES)
-        .saturating_add(((level as u64) + 1).saturating_mul(24))
+    row_bytes(dim) + ROW_ARRAYS + ((level as u64) + 1) * size_of::<Vec<u32>>() as u64
 }
 
-/// Exact worst-case bytes added to `b`'s live layer by one valid node inserted at HNSW
-/// `level`, accounting for its vector, norm, key, level byte, `by_key` entry, full
-/// outgoing link lists on layers `0..=level`, and worst-case reverse-link updates
-/// (including new replacement lists in `side` for frozen target nodes).
-fn node_max_bytes(g: &Graph, dim: usize, p: &Params, level: usize) -> u64 {
-    let mut bytes = row_bytes(dim).saturating_add(4 + 16 + 1 + SKIPPED_ROW_BYTES);
-    for layer in 0..=level {
-        let cap = p.cap(layer);
-        let outgoing = (cap as u64).saturating_mul(4).saturating_add(24);
-        let rev_frozen = cap.min(frozen_on_layer(g, layer)) as u64;
-        let rev_live = (cap as u64).saturating_sub(rev_frozen);
-        let side_entry = (cap as u64).saturating_mul(4).saturating_add(32);
-        let reverse = rev_frozen
-            .saturating_mul(side_entry)
-            .saturating_add(rev_live.saturating_mul(4));
-        bytes = bytes.saturating_add(outgoing).saturating_add(reverse);
+/// Track the worst-case new table keys across a whole prefix. A single
+/// insert can replace a large table, while many inserts may cost no new
+/// buckets. Each selected edge can add one frozen list or one live link.
+#[derive(Clone, Copy, Default)]
+struct Growth {
+    keys: usize,
+    sides: usize,
+    rows: u32,
+    bytes: u64,
+}
+
+impl Growth {
+    fn add(&mut self, g: &Graph, dim: usize, p: &Params, first: u32, valid: bool) {
+        self.keys += 1;
+        if !valid {
+            return;
+        }
+        let level = hnsw::level_of(first + self.rows, p);
+        self.rows += 1;
+        self.bytes = self.bytes.saturating_add(node_min_bytes(dim, level));
+        for layer in 0..=level {
+            let cap = p.cap(layer);
+            let frozen = cap.min(frozen_on_layer(g, layer));
+            self.sides = self.sides.saturating_add(frozen);
+            let slots = cap + frozen * cap + (cap - frozen);
+            self.bytes = self.bytes.saturating_add(slots as u64 * 4);
+        }
     }
-    bytes
+
+    fn total(self, tables: Tables) -> u64 {
+        self.bytes
+            .saturating_add(tables.grown(self.keys, self.sides).bytes() - tables.bytes())
+    }
 }
 
 // The insert mutex pins the graph searched by choose. Batch mates are
@@ -1071,21 +1168,21 @@ fn insert_batch_budgeted(
         if cancel() {
             return (total_added, true);
         }
-        let first = {
+        let (first, tables) = {
             let st = b.live.read();
-            st.base + st.graph.keys.len() as u32
+            (st.base + st.graph.keys.len() as u32, st.graph.tables())
         };
-        let mut need = 0u64;
-        let mut valid_idx = 0u32;
+        let mut bound = Growth::default();
         for (_, v) in &remaining {
-            if is_scorable_vector(v.as_ref(), dim, metric) {
-                let level = hnsw::level_of(first + valid_idx, p);
-                need = need.saturating_add(node_max_bytes(g, dim, p, level));
-                valid_idx += 1;
-            } else {
-                need = need.saturating_add(SKIPPED_ROW_BYTES);
-            }
+            bound.add(
+                g,
+                dim,
+                p,
+                first,
+                is_scorable_vector(v.as_ref(), dim, metric),
+            );
         }
+        let need = bound.total(tables);
 
         let mut items: Vec<Item> = Vec::with_capacity(remaining.len());
         let mut deferred: Vec<Item> = Vec::new();
@@ -1093,33 +1190,26 @@ fn insert_batch_budgeted(
         let mut last_room = 0u64;
         let reservation = gv.reserve_live_growth(budget, need, |room| {
             last_room = room;
-            let mut used_room = 0u64;
-            let mut taken_valid = 0u32;
-            let mut stopped = false;
-            for (key, v) in batch {
-                if stopped {
+            let mut used = Growth::default();
+            let mut iter = batch.into_iter();
+            while let Some((key, v)) = iter.next() {
+                let mut next = used;
+                next.add(
+                    g,
+                    dim,
+                    p,
+                    first,
+                    is_scorable_vector(v.as_ref(), dim, metric),
+                );
+                if next.total(tables) > room {
                     deferred.push((key, v));
-                    continue;
+                    deferred.extend(iter);
+                    break;
                 }
-                let scorable = is_scorable_vector(v.as_ref(), dim, metric);
-                let cost = if scorable {
-                    let level = hnsw::level_of(first + taken_valid, p);
-                    node_max_bytes(g, dim, p, level)
-                } else {
-                    SKIPPED_ROW_BYTES
-                };
-                if used_room.saturating_add(cost) > room {
-                    stopped = true;
-                    deferred.push((key, v));
-                    continue;
-                }
-                if scorable {
-                    taken_valid += 1;
-                }
-                used_room = used_room.saturating_add(cost);
+                used = next;
                 items.push((key, v));
             }
-            used_room
+            used.total(tables)
         });
 
         // insert_mu serializes this build's catch-up. Reserve the worst
@@ -1162,16 +1252,17 @@ fn insert_batch_budgeted(
         }
 
         // Tight budget boundary: the next item did not fit under its worst-case upper
-        // bound. For a skipped pair, `SKIPPED_ROW_BYTES` is already exact; for a valid
+        // bound. For a skipped pair, table growth is already exact. For a valid
         // vector, compute its exact link + frozen-`side` byte cost before mutating
         // `LiveState` and admit it iff that exact cost fits under `budget_mu`.
         let next_item = deferred.remove(0);
+        let key_growth = tables.grown(1, 0).bytes() - tables.bytes();
         if !is_scorable_vector(next_item.1.as_ref(), dim, metric) {
-            b.live.state.write().budget_blocked_bytes = Some(Blocked::Growth(SKIPPED_ROW_BYTES));
+            b.live.state.write().budget_blocked_bytes = Some(Blocked::Growth(key_growth));
             return (total_added, true);
         }
         let next_level = hnsw::level_of(first, p);
-        let min_cost = node_min_bytes(dim, next_level);
+        let min_cost = node_min_bytes(dim, next_level) + key_growth;
         if last_room < min_cost {
             b.live.state.write().budget_blocked_bytes = Some(Blocked::Growth(min_cost));
             return (total_added, true);
@@ -1614,10 +1705,14 @@ mod tests {
     use oxrdfio::RdfFormat;
 
     fn review_live_store() -> Store {
+        review_live_store_dim(128)
+    }
+
+    fn review_live_store_dim(dim: usize) -> Store {
         let store = Store::in_memory(StoreOptions::default());
         store.pause_vector_catch_up(true);
         store.sequential_vector_builds(true);
-        review_add(&store, 0, 1);
+        review_add_dim(&store, 0, 1, dim);
         store.compact().unwrap();
         let cfg = VectorIndexConfig {
             hnsw: Some(HnswConfig {
@@ -1625,7 +1720,7 @@ mod tests {
                 ef_construction: 16,
                 ef_search: 16,
             }),
-            ..VectorIndexConfig::new("urn:emb", 128)
+            ..VectorIndexConfig::new("urn:emb", dim)
         };
         store.create_vector_index("emb", cfg).unwrap();
         assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
@@ -1633,8 +1728,12 @@ mod tests {
     }
 
     fn review_add(store: &Store, start: usize, n: usize) {
+        review_add_dim(store, start, n, 128);
+    }
+
+    fn review_add_dim(store: &Store, start: usize, n: usize, dim: usize) {
         let mut data = String::new();
-        let v = crate::vector::canonical(&[1.; 128]);
+        let v = crate::vector::canonical(&vec![1.; dim]);
         for i in start..start + n {
             data.push_str(&format!(
                 "<urn:d:{i}> <urn:emb> \"{v}\"^^<urn:x-sparkles:vector> .\n"
@@ -1842,28 +1941,176 @@ mod tests {
     }
 
     #[test]
-    fn review_pinned_live_append_accounts_for_capacity() {
+    fn review_r2_skipped_table_charges_allocated_buckets() {
         let store = review_live_store();
-        review_add(&store, 1, 16);
         let snap = store.snapshot();
-        let gv = &snap.generation.vectors;
-        let b = gv.built("emb").unwrap();
-        assert_eq!(catch_up(&snap, &b, &|| false), 16);
-        let pin = b.live.read().clone();
-        review_add(&store, 17, 1);
-        assert_eq!(catch_up(&store.snapshot(), &b, &|| false), 1);
-        let after = b.live.read().clone();
-        assert_eq!(after.graph.data.capacity(), 0);
-        assert_eq!(after.graph.shared.capacity(), 17);
-        for (i, row) in pin.graph.shared.iter().enumerate() {
-            assert!(Arc::ptr_eq(row, &after.graph.shared[i]));
-            let x = pin.base + i as u32;
-            assert_eq!(pin.vector(x), after.vector(x));
+        let b = snap.generation.vectors.built("emb").unwrap();
+        let p = params_of(&b).unwrap();
+        let first = b.live.read().base;
+        let workers = insert_workers(&snap.cache.retained, first, 0, &p).unwrap();
+        let prep = b
+            .live
+            .prepare_insert(&b, vec![((1, 1), None)], &p, &workers, &|| false)
+            .unwrap();
+        let exact = prep.exact_bytes;
+        let (added, stats) = crate::test_alloc::record_alloc_stats(|| {
+            b.live.apply_insert(&snap, &b, prep, u64::MAX, exact)
+        });
+        assert_eq!(added, Some(0));
+        assert_eq!(stats.total_alloc as u64, exact);
+    }
+
+    #[test]
+    fn review_r2_shared_row_layout() {
+        for dim in [128, 129, 131] {
+            let data = vec![1.0f32; dim];
+            let (row, stats) = crate::test_alloc::record_alloc_stats(|| Arc::<[f32]>::from(&*data));
+            assert_eq!(row.len(), dim);
+            assert_eq!(
+                row_bytes(dim),
+                (stats.total_alloc + HANDLE_BYTES) as u64,
+                "dim={dim}"
+            );
         }
-        assert_eq!(after.graph.norms.capacity(), 17);
-        assert_eq!(gv.index_used_bytes(), b.bytes() + pin.bytes());
-        drop(pin);
-        assert_eq!(gv.index_used_bytes(), b.bytes());
+    }
+
+    #[test]
+    fn review_pinned_live_append_accounts_for_capacity() {
+        for dim in [128, 129, 131] {
+            let store = review_live_store_dim(dim);
+            review_add_dim(&store, 1, 16, dim);
+            let snap = store.snapshot();
+            let gv = &snap.generation.vectors;
+            let b = gv.built("emb").unwrap();
+            let cap = 8 << 20;
+            let pool = crate::sparql::pool::QueryPool::with_retained_capacity(cap, cap).unwrap();
+            store.bind_bulk_pool(&pool);
+            assert_eq!(catch_up(&snap, &b, &|| false), 16);
+            let pin = b.live.read().clone();
+            gv.evict_overlay();
+            assert_eq!(pin.vector(pin.base).0, vec![1.; dim]);
+            review_add_dim(&store, 17, 1, dim);
+            assert_eq!(catch_up(&store.snapshot(), &b, &|| false), 1);
+            gv.evict_overlay();
+            let after = b.live.read().clone();
+            assert_eq!(after.graph.data.capacity(), 0);
+            assert_eq!(after.graph.shared.capacity(), 17);
+            for (i, row) in pin.graph.shared.iter().enumerate() {
+                assert!(Arc::ptr_eq(row, &after.graph.shared[i]));
+                let x = pin.base + i as u32;
+                assert_eq!(pin.vector(x), after.vector(x));
+            }
+            assert_eq!(after.graph.norms.capacity(), 17);
+            assert_eq!(gv.index_used_bytes(), b.bytes() + pin.bytes());
+            let reserved = pool.domain_stats().retained_reserved;
+            let retired = pin.bytes();
+            drop(pin);
+            assert_eq!(pool.domain_stats().retained_reserved + retired, reserved);
+            assert_eq!(gv.index_used_bytes(), b.bytes());
+            assert_eq!(after.vector(after.base).0, vec![1.; dim]);
+        }
+    }
+
+    #[test]
+    fn review_r2_publication_overlap_refusal_and_retry() {
+        // Supply prepared lists directly to isolate publication allocations
+        // from search scratch and from the allocations moved into the graph.
+        for pinned in [false, true] {
+            for skipped in [false, true] {
+                let store = review_live_store();
+                let snap = store.snapshot();
+                let b = snap.generation.vectors.built("emb").unwrap();
+                let cap = 1 << 20;
+                let pool =
+                    crate::sparql::pool::QueryPool::with_retained_capacity(cap, cap).unwrap();
+                store.bind_bulk_pool(&pool);
+                let prepare = |i: u32| {
+                    let st = b.live.read();
+                    let first = st.base + st.nodes() as u32;
+                    let key = (i as u64, 1);
+                    let mut prep = PreparedInsert {
+                        first,
+                        valid: vec![],
+                        bdata: vec![],
+                        bnorms: vec![],
+                        levels: vec![],
+                        skipped: vec![],
+                        chosen: vec![],
+                        updates: vec![],
+                        exact_bytes: 0,
+                        new_sides: 0,
+                    };
+                    if skipped {
+                        prep.skipped.push(key);
+                    } else {
+                        prep.valid.push(key);
+                        prep.bdata.push(Arc::from([1.; 128]));
+                        prep.bnorms.push(1.);
+                        prep.levels.push(0);
+                        prep.chosen.push(vec![vec![0]]);
+                        prep.updates.push(((i as u8, 0), vec![first]));
+                    }
+                    (prep.exact_bytes, prep.new_sides) = exact_insert_bytes(
+                        &st,
+                        first,
+                        128,
+                        prep.valid.len(),
+                        prep.skipped.len(),
+                        &prep.chosen,
+                        &prep.updates,
+                    );
+                    prep
+                };
+                // Grow to a full table and force the next insert to rehash.
+                for i in 0..7 {
+                    let prep = prepare(i);
+                    let _credit = snap.cache.retained.reserve(prep.exact_bytes).unwrap();
+                    assert!(b.live.apply_insert(&snap, &b, prep, u64::MAX, 0).is_some());
+                }
+                let pin = pinned.then(|| b.live.read().clone());
+                let prep = prepare(7);
+                let exact = prep.exact_bytes;
+                let (before, revision, overlap) = {
+                    let st = b.live.read();
+                    assert_eq!(st.graph.by_key.capacity(), 7);
+                    if !skipped {
+                        assert_eq!(st.graph.side.capacity(), 7);
+                    }
+                    let extra = if pinned {
+                        st.bytes() + PIN_BYTES
+                    } else {
+                        st.graph.overlap(prep.valid.len(), 1, prep.new_sides)
+                    };
+                    (st.bytes(), st.revision(), extra)
+                };
+                let retained = &snap.cache.retained;
+                let _old = retained.reserve(before).unwrap();
+                let _growth = retained.reserve(exact).unwrap();
+                let held = retained
+                    .reserve(cap - before - exact - overlap + 1)
+                    .unwrap();
+                let baseline = pool.domain_stats().retained_reserved;
+                assert_eq!(b.live.apply_insert(&snap, &b, prep, u64::MAX, exact), None);
+                assert_eq!(b.live.read().revision(), revision);
+                assert_eq!(b.live.read().bytes(), before);
+                assert_eq!(b.live.read().graph.by_key.capacity(), 7);
+                assert_eq!(pool.domain_stats().retained_reserved, baseline);
+                drop(held);
+                let prep = prepare(7);
+                let (added, stats) = crate::test_alloc::record_alloc_stats(|| {
+                    b.live.apply_insert(&snap, &b, prep, u64::MAX, exact)
+                });
+                assert_eq!(added, Some(usize::from(!skipped)));
+                assert!(
+                    stats.total_alloc as u64 <= exact + overlap,
+                    "{stats:?} {exact} {overlap}"
+                );
+                assert_eq!(b.live.read().bytes(), before + exact);
+                assert_eq!(b.live.read().graph.by_key.capacity(), 14);
+                drop(pin);
+                assert_eq!(pool.domain_stats().retained_reserved, before + exact);
+            }
+        }
     }
 
     #[test]
@@ -1877,9 +2124,11 @@ mod tests {
         store.bind_bulk_pool(&pool);
         let g = b.graph.as_ref().unwrap();
         let p = params_of(&b).unwrap();
-        let growth: u64 = (0..8)
-            .map(|i| node_max_bytes(g, 128, &p, hnsw::level_of(g.nodes as u32 + i, &p)))
-            .sum();
+        let mut bound = Growth::default();
+        for _ in 0..8 {
+            bound.add(g, 128, &p, g.nodes as u32, true);
+        }
+        let growth = bound.total(b.live.read().graph.tables());
         let batch = 8 * (128 * 4 + 384);
         let held = pool
             .retained_parent()
@@ -2343,23 +2592,17 @@ mod tests {
         );
         assert!(built_skip.live.read().caught.is_none());
 
-        // 23 bytes headroom (< 24-byte SKIPPED entry): still refused.
-        catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used + 23);
-        assert_eq!(snap_skip.generation.vectors.used_bytes(), base_used);
-
-        // Exactly 24 bytes headroom: admits 1 skipped pair and leaves the 2nd pending.
-        catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used + 24);
-        assert_eq!(snap_skip.generation.vectors.used_bytes(), base_used + 24);
-        assert!(built_skip.live.read().caught.is_none());
-
-        // 48 bytes headroom: admits the 2nd skipped pair and marks caught up.
-        catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used + 48);
-        assert_eq!(snap_skip.generation.vectors.used_bytes(), base_used + 48);
+        // The initial table holds three entries. One byte short cannot
+        // install either key. At capacity both fit with no second allocation.
+        let table = table_bytes_for::<((u64, u64), u32)>(3) as u64;
+        catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used + table - 1);
+        assert_eq!(gv_skip.used_bytes(), base_used);
+        catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used + table);
+        assert_eq!(gv_skip.used_bytes(), base_used + table);
         assert!(built_skip.live.read().caught.is_some());
 
-        // A pinned graph costs another 48 bytes while the writer publishes.
-        // With only the new key's 24 bytes available the watermark must
-        // remain unchanged and a later retry must fit without the pin.
+        // The third key fits without growth but copying a pinned table
+        // needs independent credit. Retry in place after releasing the pin.
         let pin = built_skip.live.read().clone();
         store_skip
             .load(&[Source::from_bytes(
@@ -2369,18 +2612,16 @@ mod tests {
             )])
             .unwrap();
         let latest = store_skip.snapshot();
-        catch_up_with_budget(&latest, &built_skip, &|| false, base_used + 72);
-        assert_eq!(gv_skip.used_bytes(), base_used + 48);
+        catch_up_with_budget(&latest, &built_skip, &|| false, base_used + table);
+        assert_eq!(gv_skip.used_bytes(), base_used + table);
         assert_eq!(built_skip.live.read().revision(), pin.revision());
         drop(pin);
-        catch_up_with_budget(&latest, &built_skip, &|| false, base_used + 72);
-        assert_eq!(gv_skip.used_bytes(), base_used + 72);
+        catch_up_with_budget(&latest, &built_skip, &|| false, base_used + table);
+        assert_eq!(gv_skip.used_bytes(), base_used + table);
         assert!(built_skip.live.read().is_caught_up(&latest, 3));
 
         // Case B: Valid vector linking to the frozen node (`m = 2`) with an empty cache.
-        // Its actual growth includes both the outgoing list (28 B) and the frozen node's
-        // `side` replacement list (36 B), totaling 117 B. Tight budgets below `node_max_bytes`
-        // must never overshoot.
+        // Include both complete hash tables as well as both link lists.
         let store_valid = make_single_frozen_store();
         let snap_v0 = store_valid.snapshot();
         assert_eq!(snap_v0.generation.vectors.result_cache().used_bytes(), 0);
@@ -2403,12 +2644,10 @@ mod tests {
         let g = built_v.graph.as_deref().unwrap();
         let level = hnsw::level_of(g.nodes as u32, &p);
         let shared_layers = level.min(g.top) + 1;
-        let upper_empty = level.saturating_sub(g.top);
-        // Exact cost of 1 live node (2D) linking to 1 frozen node (`m = 2`):
-        // base (8+4+16+1+24 = 53) + per shared layer (outgoing 28 + frozen side 36)
-        // + per higher empty layer (24).
-        let exact_cost = 53 + (shared_layers as u64) * (28 + 36) + (upper_empty as u64) * 24;
-        assert!(exact_cost >= 117);
+        let side =
+            table_bytes_for::<LinkUpdate>(sparkles_budget::sizes::table_capacity(shared_layers))
+                as u64;
+        let exact_cost = node_min_bytes(2, level) + table + side + shared_layers as u64 * 8;
 
         for headroom in [0u64, 73, 100, exact_cost - 1] {
             let cap = base_v + headroom;
