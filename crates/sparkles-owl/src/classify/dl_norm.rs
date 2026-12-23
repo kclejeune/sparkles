@@ -1554,8 +1554,10 @@ fn role_in(
     ) {
         return Err("the top and bottom object properties");
     }
-    let r = it.role(RoleName::Object(named.clone()));
-    let i = it.role(RoleName::Inverse(named.clone()));
+    let r = it.object_role(named);
+    let i = it
+        .inverse_role_id(named)
+        .unwrap_or_else(|| it.role(RoleName::Inverse(named.clone())));
     Ok(match p {
         ObjectPropertyExpression::Property(_) => r,
         ObjectPropertyExpression::InverseOf(_) => {
@@ -4575,17 +4577,18 @@ fn normalize_core(
     // the per-holder witnesses of item 1555 have no order between the number restrictions,
     // whose names and blockers stand for witness classes disjoint everywhere
     let order = allowed.order && counting && !rooted && !per_holder;
-    // every object property has its inverse
-    let mut named: Vec<ObjectProperty> = Vec::new();
-    for n in &it.roles {
+    // Inverses append to the interner. Only the original prefix needs
+    // visiting, and an existing pair needs no IRI copies.
+    for i in 0..it.roles.len() {
         poll_step(&mut work, stop)?;
-        if let RoleName::Object(p) = n {
-            named.push(p.clone());
+        if let RoleName::Object(p) = &it.roles[i]
+            && it.inverse_role_id(p).is_none()
+        {
+            if budget.is_bounded() {
+                budget.check(it, it.missing_role_growth(p).unwrap_or(usize::MAX))?;
+            }
+            it.role(RoleName::Inverse(p.clone()));
         }
-    }
-    for p in named {
-        poll_step(&mut work, stop)?;
-        it.role(RoleName::Inverse(p));
     }
     let mut all = Out::default();
     let mut irreflexive = Vec::new();

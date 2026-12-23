@@ -38,12 +38,13 @@
 use crate::budget::{Budget, BudgetFailure, Held, table_bytes, table_capacity, table_grown};
 use crate::builtins::{BuiltinKind, same_value};
 use crate::engine::{Atom, CHead, CRule, Slot, incremental_blocker, reads_lists};
-use crate::facts::Memo;
+use crate::facts::{BaseRange, Memo};
 use crate::graph::{Graph, Triple};
 use crate::terms::{Kind, Terms};
 use oxrdf::Term;
 use oxrdf::vocab::rdf;
 use rustc_hash::{FxHashMap, FxHashSet};
+use sparkles_core::index::BLOCK_ROWS;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1188,14 +1189,12 @@ impl Closures {
                 None => None,
             };
             // the predicates and their charge, kept while they are read
-            let (mut preds, _preds_held) = op.predicates(g, now, budget, &mut poll)?;
+            let requested = seeds
+                .as_ref()
+                .filter(|_| op.seeded.as_ref().is_some_and(|s| s.p_at.is_some()));
+            let (preds, _preds_held) = op.predicates(g, now, requested, budget, &mut poll)?;
             let prep_ms = t_op.elapsed().as_secs_f64() * 1e3;
             let npreds = preds.len();
-            if let (Some(s), Some(f)) = (&op.seeded, &seeds)
-                && s.p_at.is_some()
-            {
-                preds.retain(|q| !f.of(*q, true).is_empty());
-            }
             // the marks the operator keeps and the base's cached count of each predicate
             let kept = op.kept.get_or_insert_with(|| Held::new(budget));
             let want = table_bytes(
@@ -1567,7 +1566,9 @@ impl Seeded {
     ) -> anyhow::Result<Seeds> {
         let mut held = Held::new(budget);
         let mut rows: Vec<(u64, u32, u64)> = Vec::new();
-        let c = g.cands(None, Some(self.m), None, g.offset(), now);
+        let bound = |pos| self.fixed.iter().find(|&&(i, _)| i == pos).map(|&(_, v)| v);
+        let (c, spill) =
+            g.try_cands_charged(bound(0), Some(self.m), bound(2), g.offset(), now, &mut held)?;
         for r in c.iter() {
             poll.tick(1)?;
             if !g.alive(r) {
@@ -1581,7 +1582,11 @@ impl Seeded {
             let q = self.p_at.map_or(0, |pos| t[pos]);
             push_moved(&mut rows, (q, r, end), &mut held)?;
         }
-        rows.sort_unstable();
+        drop(c);
+        held.shrink(spill);
+        if !rows.is_sorted() {
+            rows.sort_unstable();
+        }
         Ok(Seeds { rows, _held: held })
     }
 }
@@ -1592,6 +1597,7 @@ impl Op {
         &self,
         g: &Graph,
         now: u32,
+        requested: Option<&Seeds>,
         budget: &Arc<Budget>,
         poll: &mut Poll,
     ) -> anyhow::Result<(Vec<u64>, Held)> {
@@ -1604,18 +1610,44 @@ impl Op {
                 // charged as it grows, and returned with the vector
                 let mut held = Held::new(budget);
                 let mut out: Vec<u64> = Vec::new();
+                // For a single bound predicate, probe the guard in each
+                // tier directly. Keep the visibility and watermark of the
+                // ordinary scan, even if equality owns the guard predicate.
+                if let Some(seeds) = requested
+                    && let Some(&(q, _, _)) = seeds.rows.first()
+                    && seeds.rows.last().is_some_and(|r| r.0 == q)
+                {
+                    poll.tick(1)?;
+                    let t = [q, gp, go];
+                    let derived = g.position(&t).is_some_and(|r| r < now && g.alive(r));
+                    let asserted = if !derived
+                        && g.reads_base(0, now)
+                        && g.base_triple_visible(&t)
+                        && let Some(base) = g.base()
+                    {
+                        base.contains(&t)?
+                    } else {
+                        false
+                    };
+                    if derived || asserted {
+                        push_moved(&mut out, q, &mut held)?;
+                    }
+                    return Ok((out, held));
+                }
+                let wanted = |q| requested.is_none_or(|f| !f.of(q, true).is_empty());
                 if let Some(b) = g.base()
                     && g.reads_base(0, now)
                 {
                     let mut err: Option<anyhow::Error> = None;
                     b.for_each(None, Some(gp), Some(go), |t| {
-                        if !g.base_triple_visible(&t) {
+                        if let Err(e) = poll.tick(1) {
+                            err = Some(e);
+                            return false;
+                        }
+                        if !g.base_triple_visible(&t) || !wanted(t[0]) {
                             return true;
                         }
-                        match push_moved(&mut out, t[0], &mut held)
-                            .map_err(anyhow::Error::from)
-                            .and_then(|()| poll.tick(1))
-                        {
+                        match push_moved(&mut out, t[0], &mut held).map_err(anyhow::Error::from) {
                             Ok(()) => true,
                             Err(e) => {
                                 err = Some(e);
@@ -1632,7 +1664,7 @@ impl Op {
                     poll.tick(1)?;
                     if g.alive(r) {
                         let t = g.triple(r);
-                        if t[1] == gp && t[2] == go {
+                        if t[1] == gp && t[2] == go && wanted(t[0]) {
                             push_moved(&mut out, t[0], &mut held)?;
                         }
                     }
@@ -1747,10 +1779,14 @@ impl Op {
                 let all = fresh(mark);
                 let mut held = Held::new(budget);
                 let mut sources: Vec<u64> = Vec::new();
-                for r in mine {
-                    if all || r.1 >= mm {
-                        push_moved(&mut sources, r.2, &mut held)?;
-                    }
+                // Within a predicate, magic rows are ordered by row id.
+                let first = if all {
+                    0
+                } else {
+                    mine.partition_point(|r| r.1 < mm)
+                };
+                for r in &mine[first..] {
+                    push_moved(&mut sources, r.2, &mut held)?;
                 }
                 if sources.is_empty() {
                     return Ok(None);
@@ -2086,7 +2122,7 @@ impl Local {
             && g.reads_base(0, now)
         {
             let mut err: Option<anyhow::Error> = None;
-            base.for_each(None, Some(q), None, |t| {
+            let mut visit = |t: Triple| {
                 if !g.base_triple_visible(&t) {
                     return true;
                 }
@@ -2101,7 +2137,33 @@ impl Local {
                         false
                     }
                 }
-            })?;
+            };
+            let blocks = base.blocks(None, Some(q), None);
+            if blocks > 1 && base.passes() == 1 {
+                // A warm packed column still expands into a private reader.
+                // Drop the memo at each block boundary rather than pinning
+                // several expanded blocks alongside the growing adjacency.
+                // A single graph needs no cross-block triple grouping.
+                // ranges() builds at most one cut per block. Include Vec
+                // growth, intermediate key pairs and final shares together.
+                let per_block =
+                    4 * size_of::<[u64; 4]>() + size_of::<[[u64; 4]; 2]>() + size_of::<BaseRange>();
+                let scratch = blocks
+                    .saturating_mul(per_block)
+                    .saturating_add(BLOCK_ROWS * size_of::<[u64; 4]>())
+                    .saturating_add(4096);
+                let _scratch = Held::try_new(budget, scratch)?;
+                for range in base.ranges(None, Some(q), None, usize::MAX)? {
+                    let mut memo = Memo::default();
+                    let done = base.for_range(&mut memo, &range, None, Some(q), None, &mut visit);
+                    base.add_scans(memo.scans);
+                    if !done? {
+                        break;
+                    }
+                }
+            } else {
+                base.for_each(None, Some(q), None, visit)?;
+            }
             if let Some(e) = err {
                 return Err(e);
             }
@@ -2686,8 +2748,8 @@ impl Local {
     ) -> anyhow::Result<bool> {
         let n = self.ids.len();
         let mut poll = Poll::new(cancel);
-        // parent, roots, moff, members and fill
-        let work = Held::try_new(sink.budget(), (n * 5 + 1) * size_of::<u32>())?;
+        // Flatten parent in place and reuse the end offsets as cursors.
+        let mut work = Held::try_new(sink.budget(), (n * 3 + 1) * size_of::<u32>())?;
         let mut parent: Vec<u32> = (0..n as u32).collect();
         fn find(parent: &mut [u32], mut x: u32) -> u32 {
             while parent[x as usize] != x {
@@ -2707,22 +2769,28 @@ impl Local {
                 }
             }
         }
-        // the members of each class, by root
-        let roots: Vec<u32> = (0..n as u32).map(|x| find(&mut parent, x)).collect();
         let mut moff = vec![0u32; n + 1];
-        for &r in &roots {
-            moff[r as usize + 1] += 1;
+        for x in 0..n {
+            poll.tick(1)?;
+            let root = find(&mut parent, x as u32);
+            parent[x] = root;
+            moff[root as usize] += 1;
         }
         for i in 0..n {
+            poll.tick(1)?;
             moff[i + 1] += moff[i];
         }
         let mut members = vec![0u32; n];
-        let mut fill = moff.clone();
-        for (x, &r) in roots.iter().enumerate() {
-            members[fill[r as usize] as usize] = x as u32;
-            fill[r as usize] += 1;
+        // Fill backwards to leave each class in ascending local order
+        // and the sentinel at n, including when the last root is empty.
+        for (x, &root) in parent.iter().enumerate().rev() {
+            poll.tick(1)?;
+            let end = &mut moff[root as usize];
+            *end -= 1;
+            members[*end as usize] = x as u32;
         }
-        drop(fill);
+        drop(parent);
+        work.shrink(n * size_of::<u32>());
         let classes = (0..n).filter_map(|r| {
             let class = &members[moff[r] as usize..moff[r + 1] as usize];
             (class.len() >= 2 && class.iter().any(|&x| self.emits(x))).then_some(class)
@@ -2731,16 +2799,20 @@ impl Local {
         // the rules' `notEqual` treats differently leaves nothing of the predicate merged
         for class in classes.clone() {
             poll.tick(1)?;
-            let mut literals: Vec<u64> = Vec::new();
+            let mut literals = [0u64; 64];
+            let mut count = 0;
             for &x in class {
+                poll.tick(1)?;
                 let id = self.ids[x as usize];
                 if terms.kind(id) == Kind::Literal {
-                    if literals.len() == 64 {
+                    if count == literals.len() {
                         return Ok(false);
                     }
-                    literals.push(id);
+                    literals[count] = id;
+                    count += 1;
                 }
             }
+            let literals = &literals[..count];
             for (i, &a) in literals.iter().enumerate() {
                 if literals[i + 1..].iter().any(|&b| same_value(terms, a, b)) {
                     return Ok(false);
@@ -2754,6 +2826,7 @@ impl Local {
         for class in classes.clone() {
             let want = class.len() - usize::from(irreflexive);
             for &x in class {
+                poll.tick(1)?;
                 if !self.emits(x) {
                     continue;
                 }
@@ -2774,6 +2847,9 @@ impl Local {
             .is_none_or(|total| total > sink.room)
         {
             return Err(Overflow.into());
+        }
+        if missing_pairs == 0 {
+            return Ok(true);
         }
         let pending_missing = sink.out.len().checked_add(missing_pairs).ok_or(Overflow)?;
         let remaining_rows = (u32::MAX - sink.g.len()) as usize;
@@ -2796,6 +2872,16 @@ impl Local {
             .map_err(|e| e.with_context(" (closing a symmetric transitive relation)".into()))?;
         for class in classes {
             poll.tick(1)?;
+            // A single full equivalence class has the same sorted gaps
+            // as a transitive SCC. The directed emitter reverses some
+            // demand programs, whereas equivalence always emits forward.
+            if class.len() == n
+                && !self.reversed
+                && !irreflexive
+                && self.parallel_gaps(q, class, missing_pairs, sink, cancel)?
+            {
+                continue;
+            }
             // members are in ascending local order, as the adjacency is
             for &x in class {
                 if !self.emits(x) {
@@ -3013,7 +3099,7 @@ struct BaseReach {
     reverse: Option<bool>,
     /// Only completed, reversible components are safe to reuse for other
     /// sources. A cutoff, directed path or literal guard never populates it.
-    components: parking_lot::Mutex<(FxHashMap<u64, u64>, Held)>,
+    components: parking_lot::RwLock<(FxHashMap<u64, u64>, Held)>,
 }
 
 impl BaseReach {
@@ -3039,7 +3125,20 @@ impl BaseReach {
         }
         // Parallel proofs share one deletion bound. Avoid charging the
         // same component once per worker before any of them can publish it.
-        let components = self.reverse.map(|_| self.components.lock());
+        let components = if self.reverse.is_some() {
+            {
+                let cache = self.components.read();
+                if let Some(root) = cache.0.get(&x) {
+                    meter(0)?;
+                    return Ok(cache.0.get(&z) == Some(root));
+                }
+            }
+            // Recheck under the writer lock in case another proof just
+            // finished this component while we waited.
+            Some(self.components.write())
+        } else {
+            None
+        };
         if let Some(cache) = &components {
             meter(0)?;
             if let Some(root) = cache.0.get(&x) {
@@ -3100,6 +3199,11 @@ impl BaseReach {
                         return Ok(found.get());
                     }
                 }
+                // No derived id can be explicit before the first flag
+                // allocation. In particular, skip the entire inferred clique.
+                if g.tier().flags.is_empty() {
+                    continue;
+                }
                 let mut pending = 0;
                 let (candidates, bytes) = g.try_cands_charged(
                     subject,
@@ -3132,7 +3236,7 @@ impl BaseReach {
             }
         }
         if reversible
-            && scratch.seen.len() > 1
+            && (scratch.seen.len() > 1 || (x == z && found.get()))
             && let Some(mut cache) = components
         {
             let (roots, held) = &mut *cache;
@@ -3263,6 +3367,19 @@ impl DeletionOps {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             anyhow::bail!("reasoning cancelled");
         }
+        // Predicate scans commonly repeat a subject for a whole fanout.
+        // Cache only a completed negative test. Every row is still metered.
+        let mut nonliteral = None;
+        let mut literal = |id| {
+            if nonliteral == Some(id) {
+                return false;
+            }
+            if terms.kind(id) == Kind::Literal {
+                return true;
+            }
+            nonliteral = Some(id);
+            false
+        };
         if let Some(base) = g.base() {
             let mut found = false;
             let mut base_meter = |n: u64| -> anyhow::Result<()> {
@@ -3273,7 +3390,7 @@ impl DeletionOps {
                 Ok(())
             };
             base.for_each_metered(None, Some(q), None, &mut base_meter, |t| {
-                if terms.kind(t[0]) == Kind::Literal {
+                if literal(t[0]) {
                     found = true;
                     return false;
                 }
@@ -3297,7 +3414,7 @@ impl DeletionOps {
             poll.tick(1)?;
             if g.alive(r) {
                 let t = g.triple(r);
-                if t[1] == q && terms.kind(t[0]) == Kind::Literal {
+                if t[1] == q && literal(t[0]) {
                     if pending > 0 {
                         visit(pending)?;
                     }
@@ -3323,7 +3440,13 @@ impl DeletionOps {
         }
         let mut lits = [0u64; 64];
         let mut n_lits = 0usize;
-        let mut see = |id: u64| -> bool {
+        // Retain one previous endpoint per position on the stack.
+        // A repeated literal has already passed the distinct-value check.
+        let mut previous = [None; 2];
+        let mut see = |pos: usize, id: u64| -> bool {
+            if previous[pos].replace(id) == Some(id) {
+                return false;
+            }
             if terms.kind(id) != Kind::Literal {
                 return false;
             }
@@ -3348,7 +3471,7 @@ impl DeletionOps {
                 Ok(())
             };
             base.for_each_metered(None, Some(q), None, &mut base_meter, |t| {
-                if see(t[0]) || see(t[2]) {
+                if see(0, t[0]) || see(1, t[2]) {
                     bad = true;
                     return false;
                 }
@@ -3372,7 +3495,7 @@ impl DeletionOps {
             poll.tick(1)?;
             if g.alive(r) {
                 let t = g.triple(r);
-                if t[1] == q && (see(t[0]) || see(t[2])) {
+                if t[1] == q && (see(0, t[0]) || see(1, t[2])) {
                     if pending > 0 {
                         visit(pending)?;
                     }
@@ -3560,7 +3683,7 @@ impl DeletionOps {
                     BaseReach {
                         irreflexive,
                         reverse,
-                        components: parking_lot::Mutex::new((
+                        components: parking_lot::RwLock::new((
                             FxHashMap::default(),
                             Held::new(budget),
                         )),

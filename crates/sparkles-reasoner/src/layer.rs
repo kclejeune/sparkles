@@ -139,7 +139,15 @@ pub(crate) fn collect(
                     return false;
                 }
                 f.asserted.push(t);
-                f.rows.push(eq.canonical(t));
+                // Keep every asserted exclusion, but avoid staging another
+                // copy of a class diagonal or an adjacent identical product.
+                // The layer builder treats canonical rows as a set.
+                let row = eq.canonical(t);
+                if !(row[1] == same && row[0] == row[2] && eq.is_plural(row[0]))
+                    && f.rows.last() != Some(&row)
+                {
+                    f.rows.push(row);
+                }
                 true
             })?;
             if let Some(e) = failure {

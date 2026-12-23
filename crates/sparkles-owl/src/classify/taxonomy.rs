@@ -933,13 +933,13 @@ pub(super) fn build_with_retained(
     // the named subsumers of each class as positions, sorted, owl:Thing left out, and
     // whether the class is unsatisfiable
     let mut subs: Vec<(bool, Vec<u32>)> = vec![(false, Vec::new()); n];
-    let mut work: Vec<(usize, &mut (bool, Vec<u32>))> = subs.iter_mut().enumerate().collect();
-    super::par_chunks(&mut work, threads, super::MIN_CLASSES, |chunk| {
-        for (j, (i, slot)) in chunk.iter_mut().enumerate() {
+    super::par_chunks_at(&mut subs, threads, super::MIN_CLASSES, |at, chunk| {
+        for (j, slot) in chunk.iter_mut().enumerate() {
+            let i = at + j;
             if halt(j) {
                 return;
             }
-            let e = classes[*i].1;
+            let e = classes[i].1;
             let (b, s) = k.named_subsumers(e).unwrap_or((false, vec![e]));
             let mut v: Vec<u32> = s
                 .into_iter()
@@ -947,10 +947,9 @@ pub(super) fn build_with_retained(
                 .filter(|&x| x != NONE)
                 .collect();
             v.sort_unstable();
-            **slot = (b, v);
+            *slot = (b, v);
         }
     });
-    drop(work);
     if stopped.load(Ordering::Relaxed) {
         return Err(Halt::Stopped);
     }
@@ -1032,20 +1031,20 @@ pub(super) fn build_with_retained(
     // each satisfiable class picks its equivalence class's first class in IRI order;
     // unsatisfiable classes get NONE.
     let mut key: Vec<u32> = vec![NONE; n];
-    let mut work: Vec<(usize, &mut u32)> = key.iter_mut().enumerate().collect();
-    super::par_chunks(&mut work, threads, super::MIN_CLASSES, |chunk| {
-        for (j, (i, slot)) in chunk.iter_mut().enumerate() {
+    super::par_chunks_at(&mut key, threads, super::MIN_CLASSES, |at, chunk| {
+        for (j, slot) in chunk.iter_mut().enumerate() {
+            let i = at + j;
             if halt(j) {
                 return;
             }
-            let i32 = *i as u32;
-            if at_bottom[*i] {
+            let i32 = i as u32;
+            if at_bottom[i] {
                 continue;
             }
-            let s = &subs[*i].1;
+            let s = &subs[i].1;
             // the subsumers are sorted, so the first one equivalent to the class is its
             // equivalence class's first class
-            **slot = s
+            *slot = s
                 .iter()
                 .copied()
                 .find(|&b| has(b, i32))
@@ -1053,7 +1052,6 @@ pub(super) fn build_with_retained(
                 .min(i32);
         }
     });
-    drop(work);
     if stopped.load(Ordering::Relaxed) {
         return Err(Halt::Stopped);
     }
@@ -1131,45 +1129,44 @@ pub(super) fn build_with_retained(
     for (i, &(node, slot)) in at.iter().enumerate() {
         members[start[node as usize] + slot as usize] = i as u32;
     }
-    let ids: Vec<usize> = (0..size.len()).collect();
-    let nodes = super::par_map(&ids, threads, super::MIN_CLASSES, |_, chunk| {
-        chunk
-            .iter()
-            .map(|&j| Node {
-                classes: members[start[j]..start[j + 1]]
-                    .iter()
-                    .map(|&i| match i {
-                        THING => Class::thing(),
-                        NOTHING => Class::nothing(),
-                        i => classes[i as usize].0.clone(),
-                    })
-                    .collect(),
-                parents: Vec::new(),
-                children: Vec::new(),
-            })
-            .collect::<Vec<_>>()
-    });
-    let mut nodes: Vec<Node> = joined(nodes);
-    drop(members);
-    // the direct superclasses of each node: the minimal nodes among its subsumers
-    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); reps.len()];
-    let mut work: Vec<(u32, &mut Vec<usize>)> =
-        reps.iter().copied().zip(parents.iter_mut()).collect();
-    super::par_chunks(&mut work, threads, super::MIN_CLASSES, |chunk| {
-        for (j, (r, slot)) in chunk.iter_mut().enumerate() {
-            if halt(j) {
+    let mut nodes = empty_nodes(size.len());
+    super::par_chunks_at(&mut nodes, threads, super::MIN_CLASSES, |offset, chunk| {
+        for (local, node) in chunk.iter_mut().enumerate() {
+            if halt(local) {
                 return;
             }
-            **slot = direct_parents(*r, &subs, &key, &node_of, &has);
+            let j = offset + local;
+            node.classes = members[start[j]..start[j + 1]]
+                .iter()
+                .map(|&i| match i {
+                    THING => Class::thing(),
+                    NOTHING => Class::nothing(),
+                    i => classes[i as usize].0.clone(),
+                })
+                .collect();
         }
     });
-    drop(work);
+    drop(members);
+    // Write each parent list directly to its final node.
+    super::par_chunks_at(
+        &mut nodes[2..],
+        threads,
+        super::MIN_CLASSES,
+        |offset, chunk| {
+            for (j, node) in chunk.iter_mut().enumerate() {
+                if halt(j) {
+                    return;
+                }
+                node.parents = direct_parents(reps[offset + j], &subs, &key, &node_of, &has);
+            }
+        },
+    );
     if stopped.load(Ordering::Relaxed) {
         return Err(Halt::Stopped);
     }
     // the links, each held as a parent and as a child, plus the Arc<TaxonomyData> wrapper,
     // join the estimate before the children are built
-    let links: usize = parents.iter().map(|ps| ps.len()).sum();
+    let links: usize = nodes.iter().map(|n| n.parents.len()).sum();
     let bytes = bytes
         .saturating_add(2 * links * std::mem::size_of::<usize>())
         .saturating_add(TAXONOMY_ARC_OVERHEAD);
@@ -1177,19 +1174,21 @@ pub(super) fn build_with_retained(
         return Err(Halt::Memory(bytes));
     }
     let mut fan_in = vec![0usize; nodes.len()];
-    for ps in &parents {
-        for &p in ps {
+    for node in &nodes {
+        for &p in &node.parents {
             fan_in[p] += 1;
         }
     }
-    for (node, k) in nodes.iter_mut().zip(fan_in) {
-        node.children.reserve_exact(k);
-    }
-    for (j, ps) in parents.into_iter().enumerate() {
-        for &p in &ps {
-            nodes[p].children.push(j + 2);
+    super::par_chunks_at(&mut nodes, threads, super::MIN_CLASSES, |offset, chunk| {
+        for (node, &k) in chunk.iter_mut().zip(&fan_in[offset..]) {
+            node.children.reserve_exact(k);
         }
-        nodes[j + 2].parents = ps;
+    });
+    for j in 2..nodes.len() {
+        for i in 0..nodes[j].parents.len() {
+            let p = nodes[j].parents[i];
+            nodes[p].children.push(j);
+        }
     }
     debug_assert!(children_ascend(&nodes));
     drop(subs);
@@ -2261,6 +2260,16 @@ pub(super) fn taxonomy_owned_bytes(t: &Taxonomy) -> usize {
     bytes
 }
 
+fn empty_nodes(n: usize) -> Vec<Node> {
+    let mut nodes = Vec::with_capacity(n);
+    nodes.resize_with(n, || Node {
+        classes: Vec::new(),
+        parents: Vec::new(),
+        children: Vec::new(),
+    });
+    nodes
+}
+
 /// Builds a consistent [`Taxonomy`] from sorted original classes and closed subsumer rows
 /// (`subs[0..n]`, `top`), pre-admitting every working buffer, hash table growth, parent
 /// vector, and child link against `budget` before allocation.
@@ -2441,25 +2450,25 @@ pub(super) fn build_from_rows(
         .and_then(|b| b.checked_add(vocab::OWL_THING.len() + vocab::OWL_NOTHING.len()))
         .ok_or(Halt::Memory(usize::MAX))?;
     tax_debit.add(nodes_bytes)?;
-    let mut nodes: Vec<Node> = Vec::with_capacity(node_count);
-    for j in 0..node_count {
-        if halt(j) {
-            return Err(Halt::Stopped);
+    let mut nodes = empty_nodes(node_count);
+    super::par_chunks_at(&mut nodes, threads, super::MIN_CLASSES, |offset, chunk| {
+        for (local, node) in chunk.iter_mut().enumerate() {
+            if halt(local) {
+                return;
+            }
+            let j = offset + local;
+            node.classes = members[start[j]..start[j + 1]]
+                .iter()
+                .map(|&i| match i {
+                    THING => Class::thing(),
+                    NOTHING => Class::nothing(),
+                    i => classes[i as usize].clone(),
+                })
+                .collect();
         }
-        let slice = &members[start[j]..start[j + 1]];
-        let mut cls = Vec::with_capacity(slice.len());
-        for &i in slice {
-            cls.push(match i {
-                THING => Class::thing(),
-                NOTHING => Class::nothing(),
-                i => classes[i as usize].clone(),
-            });
-        }
-        nodes.push(Node {
-            classes: cls,
-            parents: Vec::new(),
-            children: Vec::new(),
-        });
+    });
+    if stopped.load(Ordering::Relaxed) {
+        return Err(Halt::Stopped);
     }
     drop((members, start, size, at_top, at_bottom));
     // Credit back released layout arrays (`at_top`, `at_bottom`, `size`, `start`, `members`).

@@ -90,9 +90,28 @@ use std::sync::Arc;
 pub(super) const WORK: usize = 1 << 26;
 /// The most nodes of one completion tree.
 const NODES: usize = 1 << 16;
-const LABEL_UNDO: u32 = 1 << 31;
-const NEW_LABEL_BIT: u32 = 1 << 30;
-const _: () = assert!(NODES <= NEW_LABEL_BIT as usize);
+const _: () = assert!(NODES <= u16::MAX as usize + 1);
+
+/// The node limit leaves room for the field tag in the old eight-byte slot.
+enum Edit {
+    Snapshot,
+    Label { clear_bit: bool },
+    Up,
+    Link,
+    SelfRole,
+    Child,
+    Distinct,
+    Disjoint,
+    Guard,
+    SomeGuard,
+}
+
+struct NodeUndo {
+    node: u16,
+    edit: Edit,
+    value: u32,
+}
+const _: () = assert!(size_of::<NodeUndo>() == 8);
 /// The most members of a property disjointness that is read as its pairs.
 const PAIRS: usize = 64;
 /// Class disjointness above this width uses linear-space disjoint groups instead of pairs.
@@ -5378,10 +5397,8 @@ struct Search<'k, 's, 'a> {
     cur_epoch: u32,
     /// per-node last saved epoch (parallel to `st.nodes`)
     node_stamp: Vec<u32>,
-    /// A label insertion records the node, whether its filter bit was
-    /// clear, and the insertion slot. A full mutation records the node
-    /// and old stamp and pushes its snapshot onto the parallel stack.
-    node_trail: Vec<(u32, u32)>,
+    /// Each edit records an insertion position or the stamp of a saved node.
+    node_trail: Vec<NodeUndo>,
     snapshots: Vec<Rc<Node>>,
     or_trail: Vec<VecUndo<(u32, u32)>>,
     dirty_trail: Vec<VecUndo<u32>>,
@@ -5758,7 +5775,7 @@ impl<'m> Search<'_, '_, 'm> {
 
     fn reserve_undo(&mut self) -> Result<(), Stop> {
         let (len, capacity) = (self.node_trail.len(), self.node_trail.capacity());
-        let grown = self.queue(len, capacity, size_of::<(u32, u32)>())?;
+        let grown = self.queue(len, capacity, size_of::<NodeUndo>())?;
         self.node_trail.reserve_exact(grown - len);
         Ok(())
     }
@@ -5766,8 +5783,8 @@ impl<'m> Search<'_, '_, 'm> {
     /// Inserting into spare capacity on a private node cannot modify
     /// another reader or strand a larger allocation after rollback.
     /// Leave the stamp alone. A later structural mutation still needs a
-    /// full snapshot, which is undone before this label in reverse order.
-    fn label_change(&mut self, x: u32, at: usize, c: u32) -> Result<&mut Node, Stop> {
+    /// full snapshot, which is undone before this insertion in reverse order.
+    fn insertion(&mut self, x: u32, at: usize, edit: Edit) -> Result<&mut Node, Stop> {
         let i = x as usize;
         let n = &self.st.nodes[i];
         if self.cur_epoch == 0
@@ -5775,20 +5792,33 @@ impl<'m> Search<'_, '_, 'm> {
             || n.is_nominal
             || self.kb.counted.active
             || Rc::strong_count(n) != 1
-            || n.label.len() == n.label.capacity()
             || at > u32::MAX as usize
         {
             return self.change(x, ENTRY);
         }
-        let bit = if n.label_bits & (1 << (c % 64)) == 0 {
-            NEW_LABEL_BIT
-        } else {
-            0
+        let full = match edit {
+            Edit::Snapshot => unreachable!(),
+            Edit::Label { .. } => n.label.len() == n.label.capacity(),
+            Edit::Up => n.up.len() == n.up.capacity(),
+            Edit::Link => n.links.len() == n.links.capacity(),
+            Edit::SelfRole => n.self_roles.len() == n.self_roles.capacity(),
+            Edit::Child => n.children.len() == n.children.capacity(),
+            Edit::Distinct => n.distinct.len() == n.distinct.capacity(),
+            Edit::Disjoint => n.disj_hit.len() == n.disj_hit.capacity(),
+            Edit::Guard => n.guards.len() == n.guards.capacity(),
+            Edit::SomeGuard => n.some_guards.len() == n.some_guards.capacity(),
         };
+        if full {
+            return self.change(x, ENTRY);
+        }
         self.reserve_undo()?;
         self.mem.room(ENTRY, self.s)?;
-        self.node_trail.push((x | LABEL_UNDO | bit, at as u32));
-        let node = Rc::get_mut(&mut self.st.nodes[i]).expect("private label");
+        self.node_trail.push(NodeUndo {
+            node: x as u16,
+            edit,
+            value: at as u32,
+        });
+        let node = Rc::get_mut(&mut self.st.nodes[i]).expect("private node");
         node.bytes += ENTRY;
         node.live.set(node.live.get() + ENTRY);
         Ok(node)
@@ -5805,7 +5835,11 @@ impl<'m> Search<'_, '_, 'm> {
             self.snapshots.reserve_exact(grown - len);
             let old_stamp = self.node_stamp[x as usize];
             self.snapshots.push(Rc::clone(&self.st.nodes[x as usize]));
-            self.node_trail.push((x, old_stamp));
+            self.node_trail.push(NodeUndo {
+                node: x as u16,
+                edit: Edit::Snapshot,
+                value: old_stamp,
+            });
             self.node_stamp[x as usize] = self.cur_epoch;
         }
         let node = &self.st.nodes[x as usize];
@@ -6060,7 +6094,8 @@ impl<'m> Search<'_, '_, 'm> {
             Con::Atom(a) if (a as usize) < self.kb.atoms.len() => Some(a),
             _ => None,
         };
-        let node = self.label_change(x, at, c)?;
+        let clear_bit = self.st.nodes[x as usize].label_bits & (1 << (c % 64)) == 0;
+        let node = self.insertion(x, at, Edit::Label { clear_bit })?;
         node.label.insert(at, (c, dep));
         node.label_bits |= 1 << (c % 64);
         node.sig = node.sig.wrapping_add(mix(c));
@@ -6077,7 +6112,9 @@ impl<'m> Search<'_, '_, 'm> {
                         .disj_hit
                         .binary_search_by_key(&g, |e| e.0)
                     {
-                        self.change(x, ENTRY)?.disj_hit.insert(pos, (g, a, dep));
+                        self.insertion(x, pos, Edit::Disjoint)?
+                            .disj_hit
+                            .insert(pos, (g, a, dep));
                     }
                 }
             }
@@ -6157,7 +6194,9 @@ impl<'m> Search<'_, '_, 'm> {
                     .self_roles
                     .binary_search_by_key(&t, |e| e.0)
                 {
-                    self.change(x, ENTRY)?.self_roles.insert(pos, (t, dep));
+                    self.insertion(x, pos, Edit::SelfRole)?
+                        .self_roles
+                        .insert(pos, (t, dep));
                     new.push(t);
                 }
             }
@@ -6436,7 +6475,9 @@ impl<'m> Search<'_, '_, 'm> {
                     .guards
                     .binary_search_by_key(&(a, rest), |e| (e.0, e.1))
                 {
-                    self.change(x, ENTRY)?.guards.insert(pos, (a, rest, dep));
+                    self.insertion(x, pos, Edit::Guard)?
+                        .guards
+                        .insert(pos, (a, rest, dep));
                 }
             }
             Con::IfSome(r, target, rest) => {
@@ -6457,7 +6498,7 @@ impl<'m> Search<'_, '_, 'm> {
                     .some_guards
                     .binary_search_by_key(&(r, target, rest), |e| (e.0, e.1, e.2))
                 {
-                    self.change(x, ENTRY)?
+                    self.insertion(x, pos, Edit::SomeGuard)?
                         .some_guards
                         .insert(pos, (r, target, rest, dep));
                 }
@@ -6657,8 +6698,10 @@ impl<'m> Search<'_, '_, 'm> {
             if start == end {
                 return Ok(());
             }
-            let cands: Vec<(u32, u32)> = sg[start..end].iter().map(|e| (e.2, e.3)).collect();
-            for (rest, dg) in cands {
+            // add queues expansion. It cannot insert guards or change edges here.
+            for at in start..end {
+                search.s.scan_step()?;
+                let (_, _, rest, dg) = search.st.nodes[target as usize].some_guards[at];
                 let d = search.union(dg, edge_dep)?;
                 let d = search.union(d, dt)?;
                 search.add(target, rest, d)?;
@@ -6667,13 +6710,12 @@ impl<'m> Search<'_, '_, 'm> {
         };
         // Self-loops (explicit or reflexive)
         if !self.st.nodes[y as usize].some_guards.is_empty() {
-            let self_cands: Vec<(u32, u32, u32)> = self.st.nodes[y as usize]
-                .some_guards
-                .iter()
-                .filter(|e| e.1 == target_con)
-                .map(|e| (e.0, e.2, e.3))
-                .collect();
-            for (r, rest, dg) in self_cands {
+            for at in 0..self.st.nodes[y as usize].some_guards.len() {
+                self.s.scan_step()?;
+                let (r, target, rest, dg) = self.st.nodes[y as usize].some_guards[at];
+                if target != target_con {
+                    continue;
+                }
                 if let Some(es) = self.self_dep(y, r) {
                     let d = self.union(dg, es)?;
                     let d = self.union(d, dt)?;
@@ -6684,25 +6726,29 @@ impl<'m> Search<'_, '_, 'm> {
         // Parent: edge `(parent -> y, r)` is in `y.up`
         let parent = self.st.nodes[y as usize].parent;
         if parent != u32::MAX && !self.st.nodes[parent as usize].some_guards.is_empty() {
-            let up = self.st.nodes[y as usize].up.clone();
-            for (r, e) in up {
+            for at in 0..self.st.nodes[y as usize].up.len() {
+                self.s.scan_step()?;
+                let (r, e) = self.st.nodes[y as usize].up[at];
                 fire_on(self, parent, r, e)?;
             }
         }
         // Children: edge `(y -> ch, r)` is in `ch.up`, so `ch` has `inv(r)`-neighbour `y`
-        let children = self.st.nodes[y as usize].children.clone();
-        for ch in children {
+        for at in 0..self.st.nodes[y as usize].children.len() {
+            self.s.scan_step()?;
+            let ch = self.st.nodes[y as usize].children[at];
             if !self.st.nodes[ch as usize].some_guards.is_empty() {
-                let up = self.st.nodes[ch as usize].up.clone();
-                for (r, e) in up {
+                for at in 0..self.st.nodes[ch as usize].up.len() {
+                    self.s.scan_step()?;
+                    let (r, e) = self.st.nodes[ch as usize].up[at];
                     fire_on(self, ch, inv(r), e)?;
                 }
             }
         }
         // Graph links: `(u, r, e)` in `y.links` means `(y -> u, r)`, so `u` has `inv(r)`-neighbour `y`
         if !self.st.nodes[y as usize].links.is_empty() {
-            let links = self.st.nodes[y as usize].links.clone();
-            for (u, r, e) in links {
+            for at in 0..self.st.nodes[y as usize].links.len() {
+                self.s.scan_step()?;
+                let (u, r, e) = self.st.nodes[y as usize].links[at];
                 if !self.st.nodes[u as usize].pruned
                     && !self.st.nodes[u as usize].some_guards.is_empty()
                 {
@@ -6722,20 +6768,30 @@ impl<'m> Search<'_, '_, 'm> {
         dep: u32,
     ) -> Result<(), Stop> {
         let over = |t: u32| if flip { inv(t) } else { t };
+        let mut mask = 0u64;
         for &t in new {
+            mask |= 1 << (t % 64);
             self.fire_some_guards_for_edge(from, to, over(t), dep)?;
         }
-        let label = self.st.nodes[from as usize].label.clone();
-        for (c, d) in label {
+        // Include every new superrole. Check hits exactly in the edge direction.
+        let added = |r| {
+            let t = over(r);
+            mask & (1 << (t % 64)) != 0 && new.contains(&t)
+        };
+        // Self-edges use add_self. Only the target label changes in this loop.
+        debug_assert_ne!(from, to);
+        for at in 0..self.st.nodes[from as usize].label.len() {
+            self.s.scan_step()?;
+            let (c, d) = self.st.nodes[from as usize].label[at];
             match self.kb.cons[c as usize] {
                 Con::All(r2, f) if self.kb.nfa_start[r2 as usize] == u32::MAX => {
-                    if new.contains(&over(r2)) {
+                    if added(r2) {
                         let d = self.union(d, dep)?;
                         self.add(to, f, d)?;
                     }
                     for at in 0..self.kb.trans_sub[r2 as usize].len() {
                         let t = self.kb.trans_sub[r2 as usize][at];
-                        if new.contains(&over(t)) {
+                        if added(t) {
                             let next = self.kb.all(t, f, self.s)?;
                             let d = self.union(d, dep)?;
                             self.add(to, next, d)?;
@@ -6746,7 +6802,7 @@ impl<'m> Search<'_, '_, 'm> {
                     let count = self.kb.nfa_trans[q as usize].len();
                     for at in 0..count {
                         let (s, q2) = self.kb.nfa_trans[q as usize][at];
-                        if new.contains(&over(s)) {
+                        if added(s) {
                             let next = self.kb.all_nfa(q2, f, self.s)?;
                             let d = self.union(d, dep)?;
                             self.add(to, next, d)?;
@@ -6769,7 +6825,7 @@ impl<'m> Search<'_, '_, 'm> {
                 .up
                 .binary_search_by_key(&t, |e| e.0)
             {
-                self.change(y, ENTRY)?.up.insert(pos, (t, dep));
+                self.insertion(y, pos, Edit::Up)?.up.insert(pos, (t, dep));
                 new.push(t);
             }
         }
@@ -6837,14 +6893,14 @@ impl<'m> Search<'_, '_, 'm> {
                 .links
                 .binary_search_by_key(&(y, t), |e| (e.0, e.1))
             {
-                let nx = self.change(x, ENTRY)?;
+                let nx = self.insertion(x, pos, Edit::Link)?;
                 nx.links.insert(pos, (y, t, dep));
                 nx.links_sig = nx.links_sig.wrapping_add(mix_pair(y, t));
                 if let Err(pos2) = self.st.nodes[y as usize]
                     .links
                     .binary_search_by_key(&(x, inv(t)), |e| (e.0, e.1))
                 {
-                    let ny = self.change(y, ENTRY)?;
+                    let ny = self.insertion(y, pos2, Edit::Link)?;
                     ny.links.insert(pos2, (x, inv(t), dep));
                     ny.links_sig = ny.links_sig.wrapping_add(mix_pair(x, inv(t)));
                 }
@@ -6977,7 +7033,13 @@ impl<'m> Search<'_, '_, 'm> {
         }));
         self.node_stamp.push(self.cur_epoch);
         if parent != u32::MAX {
-            self.change(parent, ENTRY)?.children.push(y);
+            self.insertion(
+                parent,
+                self.st.nodes[parent as usize].children.len(),
+                Edit::Child,
+            )?
+            .children
+            .push(y);
         }
         Ok(y)
     }
@@ -7019,8 +7081,12 @@ impl<'m> Search<'_, '_, 'm> {
         if self.st.nodes[a as usize].distinct.iter().any(|e| e.0 == b) {
             return Ok(());
         }
-        self.change(a, ENTRY)?.distinct.push((b, dep));
-        self.change(b, ENTRY)?.distinct.push((a, dep));
+        self.insertion(a, self.st.nodes[a as usize].distinct.len(), Edit::Distinct)?
+            .distinct
+            .push((b, dep));
+        self.insertion(b, self.st.nodes[b as usize].distinct.len(), Edit::Distinct)?
+            .distinct
+            .push((a, dep));
         Ok(())
     }
 
@@ -7497,26 +7563,57 @@ impl<'m> Search<'_, '_, 'm> {
         self.st.data_dirty.clear();
         self.st.dirty_det.clear();
         while self.node_trail.len() > choice.saved_node_trail {
-            let (tag, value) = self.node_trail.pop().unwrap();
-            let x = (tag & !(LABEL_UNDO | NEW_LABEL_BIT)) as usize;
-            if tag & LABEL_UNDO == 0 {
+            let NodeUndo { node, edit, value } = self.node_trail.pop().unwrap();
+            let x = node as usize;
+            if matches!(edit, Edit::Snapshot) {
                 self.st.nodes[x] = self.snapshots.pop().unwrap();
                 self.node_stamp[x] = value;
-            } else {
-                let node = Rc::get_mut(&mut self.st.nodes[x]).expect("private label restored");
-                let (c, _) = node.label.remove(value as usize);
-                node.sig = node.sig.wrapping_sub(mix(c));
-                if tag & NEW_LABEL_BIT != 0 {
-                    node.label_bits &= !(1 << (c % 64));
-                }
-                if let Con::Atom(a) = self.kb.cons[c as usize]
-                    && (a as usize) < self.kb.atoms.len()
-                {
-                    node.atoms_sig = node.atoms_sig.wrapping_sub(mix(a));
-                }
-                node.bytes -= ENTRY;
-                node.live.set(node.live.get() - ENTRY);
+                continue;
             }
+            let node = Rc::get_mut(&mut self.st.nodes[x]).expect("private node restored");
+            let at = value as usize;
+            match edit {
+                Edit::Snapshot => unreachable!(),
+                Edit::Label { clear_bit } => {
+                    let (c, _) = node.label.remove(at);
+                    node.sig = node.sig.wrapping_sub(mix(c));
+                    if clear_bit {
+                        node.label_bits &= !(1 << (c % 64));
+                    }
+                    if let Con::Atom(a) = self.kb.cons[c as usize]
+                        && (a as usize) < self.kb.atoms.len()
+                    {
+                        node.atoms_sig = node.atoms_sig.wrapping_sub(mix(a));
+                    }
+                }
+                Edit::Link => {
+                    let (y, r, _) = node.links.remove(at);
+                    node.links_sig = node.links_sig.wrapping_sub(mix_pair(y, r));
+                }
+                Edit::Up => {
+                    node.up.remove(at);
+                }
+                Edit::SelfRole => {
+                    node.self_roles.remove(at);
+                }
+                Edit::Child => {
+                    node.children.remove(at);
+                }
+                Edit::Distinct => {
+                    node.distinct.remove(at);
+                }
+                Edit::Disjoint => {
+                    node.disj_hit.remove(at);
+                }
+                Edit::Guard => {
+                    node.guards.remove(at);
+                }
+                Edit::SomeGuard => {
+                    node.some_guards.remove(at);
+                }
+            }
+            node.bytes -= ENTRY;
+            node.live.set(node.live.get() - ENTRY);
         }
         self.st.nodes.truncate(choice.saved_nodes_len);
         self.node_stamp.truncate(choice.saved_nodes_len);
@@ -14088,12 +14185,52 @@ fn rows_of_shard(
             // An upper bound left this class satisfiable, and every possible superclass
             // outside `low_rows` lies in `extras`. Emit any subsumption already inherited
             // from an ancestor before running plain satisfiability tests.
-            for (d, &dn) in node_of.iter().enumerate() {
+            // A sparse upper row names lower taxonomy nodes. Visit every
+            // equivalent class in each, intersecting with this module's atom
+            // dictionary. Reuse the empty proof buffer and restore atom order
+            // before emitting inherited proofs or testing the remainder.
+            proved.clear();
+            let sparse = extras.len() <= node_of.len() / 8;
+            if sparse {
+                for (i, &dn) in extras.iter().enumerate() {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    if i > 0 && extras[i - 1] == dn {
+                        continue;
+                    }
+                    let Some(node) = low.nodes().get(dn as usize) else {
+                        continue;
+                    };
+                    if rows.has(mine, dn) {
+                        continue;
+                    }
+                    for class in &node.classes {
+                        if !s.spend_with_poll_interval(1, 32)? {
+                            return Ok(None);
+                        }
+                        if let Some(&d) = kb.atom_of.get(class)
+                            && node_of[d as usize] == dn
+                        {
+                            held.push_vec(&mut proved, d, s)?;
+                        }
+                    }
+                }
+                let mut scan = TerminologyScan {
+                    limits: s.limits,
+                    steps: 0,
+                };
+                dl_rules::sort_polled_by(&mut proved, |a, b| a < b, &mut |_| scan.step())?;
+            }
+            let dense_end = if sparse { 0 } else { node_of.len() as u32 };
+            for d in proved.iter().copied().chain(0..dense_end) {
                 if !s.spend_with_poll_interval(1, 32)? {
                     return Ok(None);
                 }
-                let d = d as u32;
-                if Some(d) != me && dn != u32::MAX && !known(d) && extras.binary_search(&dn).is_ok()
+                let dn = node_of[d as usize];
+                if Some(d) != me
+                    && dn != u32::MAX
+                    && (sparse || (!known(d) && extras.binary_search(&dn).is_ok()))
                 {
                     let Some(inherited) = inherited_sup(dn, &local_sub)? else {
                         return Ok(None);

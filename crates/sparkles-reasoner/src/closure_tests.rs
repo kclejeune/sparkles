@@ -767,7 +767,7 @@ fn demanded_reachability_keeps_cutoffs_and_cycles_distinct() {
     let mode = |reverse| BaseReach {
         irreflexive: false,
         reverse,
-        components: parking_lot::Mutex::new((FxHashMap::default(), Held::new(&budget))),
+        components: parking_lot::RwLock::new((FxHashMap::default(), Held::new(&budget))),
     };
     let mut scratch = ReachScratch::new(&budget);
     let mut proves = |reach: &BaseReach, x, z| {
@@ -782,10 +782,86 @@ fn demanded_reachability_keeps_cutoffs_and_cycles_distinct() {
     assert!(proves(&directed, n + 1, n + 1));
     let symmetric = mode(Some(false));
     assert!(!proves(&symmetric, 1, n));
-    assert!(symmetric.components.lock().0.is_empty());
+    assert!(symmetric.components.read().0.is_empty());
     assert!(proves(&symmetric, n, n - 1));
-    assert!(symmetric.components.lock().0.is_empty());
+    assert!(symmetric.components.read().0.is_empty());
     assert!(proves(&symmetric, n + 1, n + 2));
-    assert_eq!(symmetric.components.lock().0.len(), 2);
+    assert_eq!(symmetric.components.read().0.len(), 2);
     assert!(!proves(&symmetric, n + 2, n));
+}
+
+#[test]
+fn guarded_demand_checks_only_matching_seeds_before_the_watermark() {
+    let budget = Budget::unlimited();
+    let mut g = Graph::default();
+    g.try_add_batch(vec![
+        [3, 7, 42],
+        [1, 7, 42],
+        [3, 7, 43],
+        [2, 7, 99],
+        [5, 8, 9],
+        [3, 8, 9],
+        [1, 8, 9],
+    ])
+    .unwrap();
+    let mut seed = Seeded {
+        m: 7,
+        fixed: vec![(2, 42)],
+        end: None,
+        p_at: Some(0),
+        mm: None,
+    };
+    let op = Op {
+        rules: vec![0],
+        over: Over::Guarded(8, 9),
+        shape: Shape::Transitive,
+        irreflexive: false,
+        marks: FxHashMap::default(),
+        off: false,
+        kept: None,
+        seeded: None,
+        conds: vec![],
+        lists: None,
+        guarded_sym: None,
+    };
+    let select = |s: &Seeded, hi| {
+        let mut poll = Poll::new(None);
+        let f = s.facts(&g, hi, &budget, &mut poll).unwrap();
+        op.predicates(&g, hi, Some(&f), &budget, &mut poll)
+            .unwrap()
+            .0
+    };
+    assert_eq!(select(&seed, 7), [1, 3]);
+    seed.fixed = vec![(0, 3)];
+    assert!(select(&seed, 5).is_empty());
+    assert_eq!(select(&seed, 6), [3]);
+    seed.fixed.push((2, 99));
+    assert!(select(&seed, 7).is_empty());
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn unflagged_clique_never_proves_its_own_edges() {
+    let budget = Budget::unlimited();
+    let store = sparkles_core::store::Store::in_memory(Default::default());
+    let terms = Terms::new(store.snapshot());
+    let mut g = Graph::default();
+    g.try_add_batch((1..5000).map(|i| [0, 7, i])).unwrap();
+    let mode = BaseReach {
+        irreflexive: false,
+        reverse: Some(false),
+        components: parking_lot::RwLock::new((FxHashMap::default(), Held::new(&budget))),
+    };
+    let mut visits = 0;
+    let mut scratch = ReachScratch::new(&budget);
+    assert!(
+        !mode
+            .proves([0, 7, 1], &g, &terms, &mut scratch, None, &mut |n| {
+                visits += n;
+                Ok(())
+            })
+            .unwrap()
+    );
+    assert_eq!(visits, 1);
+    assert!(mode.components.read().0.is_empty());
 }

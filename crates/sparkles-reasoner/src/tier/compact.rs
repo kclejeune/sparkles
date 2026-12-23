@@ -171,6 +171,11 @@ fn digit_sorted(e: Vec<Entry>) -> Vec<Entry> {
 fn sorted_entries(ids: &[u32], key: &(impl Fn(u32) -> u64 + Sync)) -> Vec<Entry> {
     debug_assert!(ids.is_sorted(), "a batch's ids ascend");
     let mut e = keyed(ids, key);
+    // Ordered closure batches and constant type columns already have
+    // ascending ids within each key. Stop at the first inversion.
+    if e.is_sorted() {
+        return e;
+    }
     if by_digits(e.len()) {
         e = digit_sorted(e);
     } else if e.len() >= 4 * RADIX_MIN {

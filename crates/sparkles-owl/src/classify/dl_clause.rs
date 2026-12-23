@@ -1818,6 +1818,8 @@ pub struct Stored {
     pub sent: Option<u32>,
     /// its maximal literal once processed, when it has one
     pub max: Option<Lit>,
+    /// The whole head is maximal and supplies its own posting.
+    whole_head: bool,
     /// in a context other than the root of a rooted run, the processed clause has a
     /// ground literal in its body and is fully selected ([`super::dl_rules::selection_flags`]):
     /// controls non-local mixed Eq/Factor and (without [`super::dl_rules::sel_partners_x`])
@@ -1982,6 +1984,56 @@ pub(crate) mod anchor_probe {
     }
 }
 
+/// Only partial multi-literal selections need a second copy of the literals.
+/// Offsets remain valid across growth and retirement. Neither the clause ID
+/// nor the width of a head limits the total number of selected literals.
+#[derive(Clone, Default)]
+struct Maxima {
+    ranges: FxHashMap<u32, std::ops::Range<usize>>,
+    lits: Vec<Lit>,
+}
+
+impl Maxima {
+    const ENTRY: usize = size_of::<(u32, std::ops::Range<usize>)>();
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + hash_table_bytes(self.ranges.capacity(), Self::ENTRY)
+            + self.lits.capacity() * size_of::<Lit>()
+    }
+
+    fn growth(current: Option<&Self>, n: usize) -> Option<usize> {
+        let empty = Self::default();
+        let m = current.unwrap_or(&empty);
+        let table = hash_table_grow_bound(m.ranges.len(), m.ranges.capacity(), 1, Self::ENTRY)?;
+        let end = m.lits.len().checked_add(n)?;
+        let payload = if end > m.lits.capacity() {
+            let cap = end.max(m.lits.capacity().checked_mul(2)?);
+            std::alloc::Layout::array::<Lit>(cap).ok()?.size()
+        } else {
+            0
+        };
+        table
+            .checked_add(payload)?
+            .checked_add(if current.is_none() {
+                size_of::<Self>()
+            } else {
+                0
+            })
+    }
+
+    fn append(&mut self, id: u32, max: &[Lit]) {
+        let start = self.lits.len();
+        let end = start + max.len();
+        if end > self.lits.capacity() {
+            self.lits
+                .reserve_exact(end.max(self.lits.capacity() * 2) - start);
+        }
+        self.lits.extend_from_slice(max);
+        self.ranges.insert(id, start..end);
+    }
+}
+
 /// A context's clause store, with the indexes the rules read.
 #[derive(Default)]
 pub struct Store {
@@ -2014,7 +2066,7 @@ pub struct Store {
     pub preds: Vec<u32>,
     /// in a rooted run, the maximal literals of each processed clause that has more than
     /// one, whose first is [`Stored::max`]
-    multi: FxHashMap<u32, Box<[Lit]>>,
+    multi: Option<Box<Maxima>>,
     /// in a rooted run, the processed clauses by each of their maximal interned literals
     pub by_xl: FxHashMap<Lit, Vec<u32>>,
     /// in a rooted run, the processed clauses by the terms of their maximal literals
@@ -2155,15 +2207,7 @@ impl Store {
             + self.hot.as_deref().map_or(0, HotPosting::bytes)
             + map_vec_bytes(&self.by_last)
             + map_vec_bytes(&self.by_anchor)
-            + hash_table_bytes(
-                self.multi.capacity(),
-                std::mem::size_of::<(u32, Box<[Lit]>)>(),
-            )
-            + self
-                .multi
-                .values()
-                .map(|m| m.len() * std::mem::size_of::<Lit>())
-                .sum::<usize>()
+            + self.multi.as_deref().map_or(0, Maxima::bytes)
             + map_vec_bytes(&self.by_xl)
             + self.terms.as_deref().map_or(0, ByTerm::scan_bytes)
             + map_vec_bytes(&self.by_ground)
@@ -3037,6 +3081,7 @@ impl Store {
                 done: false,
                 sent: None,
                 max: None,
+                whole_head: false,
                 sel: false,
                 gbody: false,
                 fact,
@@ -3421,14 +3466,8 @@ impl Store {
         if listed {
             bound = bound.checked_add(vec_grow_bound(&self.preds)?)?;
         }
-        if max.len() > 1 {
-            bound = bound.checked_add(max.len().checked_mul(std::mem::size_of::<Lit>())?)?;
-            bound = bound.checked_add(hash_table_grow_bound(
-                self.multi.len(),
-                self.multi.capacity(),
-                1,
-                std::mem::size_of::<(u32, Box<[Lit]>)>(),
-            )?)?;
+        if max.len() > 1 && max != self.clauses[id as usize].c.head() {
+            bound = bound.checked_add(Maxima::growth(self.multi.as_deref(), max.len())?)?;
         }
         let new_vec =
             next_vec_cap(0, std::mem::size_of::<u32>())?.checked_mul(std::mem::size_of::<u32>())?;
@@ -3606,11 +3645,15 @@ impl Store {
             delta += vec_push_delta(&mut self.preds, id);
         }
         if max.len() > 1 {
-            let entry = std::mem::size_of::<(u32, Box<[Lit]>)>();
-            let before = hash_table_bytes(self.multi.capacity(), entry);
-            self.multi.insert(id, max.into());
-            delta += std::mem::size_of_val(max)
-                + hash_table_bytes(self.multi.capacity(), entry).saturating_sub(before);
+            let stored = &mut self.clauses[id as usize];
+            if max == stored.c.head() {
+                stored.whole_head = true;
+            } else {
+                let before = self.multi.as_deref().map_or(0, Maxima::bytes);
+                let m = self.multi.get_or_insert_with(Box::default);
+                m.append(id, max);
+                delta += m.bytes() - before;
+            }
         }
         for &l in max {
             match l.kind() {
@@ -4084,31 +4127,30 @@ impl Store {
         self.grown += delta;
     }
 
-    /// The maximal literals of a processed clause.
-    pub fn maxima(&self, i: u32) -> &[Lit] {
-        match self.multi.get(&i) {
-            Some(m) => m,
-            None => self.clauses[i as usize].max.as_slice(),
+    fn multiple(&self, i: u32) -> Option<&[Lit]> {
+        let stored = &self.clauses[i as usize];
+        if stored.whole_head {
+            return Some(stored.c.head());
         }
+        let m = self.multi.as_deref()?;
+        Some(&m.lits[m.ranges.get(&i)?.clone()])
     }
 
-    /// The first maximal literal of a processed clause that `p` takes. Without a rooted
-    /// order a clause has one maximal literal, which [`Stored::max`] holds.
-    #[inline]
-    /// Every maximal literal of the processed clause `i`.
+    /// The maximal literals of a processed clause.
+    pub fn maxima(&self, i: u32) -> &[Lit] {
+        self.multiple(i)
+            .unwrap_or_else(|| self.clauses[i as usize].max.as_slice())
+    }
+
+    /// Every maximal literal of the processed clause in selection order.
     pub fn maxes(&self, i: u32) -> impl Iterator<Item = Lit> + '_ {
-        let multi = self.multi.get(&i);
-        let first = self.clauses[i as usize].max.filter(|_| multi.is_none());
-        first
-            .into_iter()
-            .chain(multi.into_iter().flat_map(|m| m.iter().copied()))
+        self.maxima(i).iter().copied()
     }
 
     pub fn max_of(&self, i: u32, p: impl Fn(Lit) -> bool) -> Option<Lit> {
         match self.clauses[i as usize].max {
             Some(l) if p(l) => Some(l),
-            _ if self.multi.is_empty() => None,
-            _ => self.multi.get(&i)?.iter().copied().find(|&l| p(l)),
+            _ => self.multiple(i)?.iter().copied().find(|&l| p(l)),
         }
     }
 
@@ -4123,9 +4165,8 @@ impl Store {
     ) -> Option<Option<Lit>> {
         match self.clauses[i as usize].max {
             Some(l) if p(l) => Some(Some(l)),
-            _ if self.multi.is_empty() => Some(None),
             _ => {
-                let Some(ms) = self.multi.get(&i) else {
+                let Some(ms) = self.multiple(i) else {
                     return Some(None);
                 };
                 for &l in ms.iter() {
@@ -4472,6 +4513,26 @@ fn priority(c: &Clause, weight_heads: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_maxima_keep_stable_ranges_across_admitted_growth() {
+        let mut slab: Option<Box<Maxima>> = None;
+        for id in 0..128 {
+            let values = [Lit::x(id), Lit::y(id), Lit::ry(id)];
+            let peak = Maxima::growth(slab.as_deref(), values.len()).unwrap();
+            let old = slab.as_deref().map_or(0, Maxima::bytes);
+            let m = slab.get_or_insert_with(Box::default);
+            m.append(id, &values);
+            assert!(m.bytes() - old <= peak);
+            for j in 0..=id {
+                assert_eq!(
+                    m.lits[m.ranges[&j].clone()],
+                    [Lit::x(j), Lit::y(j), Lit::ry(j)]
+                );
+            }
+        }
+        assert!(Maxima::growth(slab.as_deref(), usize::MAX).is_none());
+    }
 
     #[test]
     fn short_clauses_live_in_the_store_slot() {

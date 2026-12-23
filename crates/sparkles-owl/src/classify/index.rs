@@ -1553,6 +1553,19 @@ impl Interner {
         id
     }
 
+    /// New buffers live beside the old ones while a missing role is interned.
+    pub(super) fn missing_role_growth(&self, p: &ObjectProperty) -> Option<usize> {
+        use super::dl_clause::{next_hash_table_bytes, vec_grow_bound};
+        let table = if self.role_ids.len() == self.role_ids.capacity() {
+            next_hash_table_bytes(self.role_ids.capacity(), size_of::<Role>())?
+        } else {
+            0
+        };
+        vec_grow_bound(&self.roles)?
+            .checked_add(table)?
+            .checked_add(p.as_str().len())
+    }
+
     pub(super) fn inverse_role_id(&self, p: &ObjectProperty) -> Option<Role> {
         self.role_ids
             .find(
@@ -4091,26 +4104,49 @@ pub struct Axioms {
 }
 
 impl Axioms {
-    /// Appends a chunk's normalized axioms to these, with the chunk's ids of
-    /// expressions and roles mapped to the merged interner's. The disjointness sets are
-    /// sorted by id, as the normalization sorts them.
-    pub fn append_mapped(&mut self, chunk: Axioms, nodes: &[Ex], roles: &[Role]) {
-        let n = |e: Ex| nodes[e as usize];
-        let r = |x: Role| roles[x as usize];
+    /// Translate private chunks in place. No output buffer or hash table
+    /// grows while the other workers still hold their local ID maps.
+    pub fn remap(&mut self, nodes: &[Ex], roles: &[Role]) {
+        let n = |e: &mut Ex| *e = nodes[*e as usize];
+        let r = |x: &mut Role| *x = roles[*x as usize];
         debug_assert!(
-            chunk.data_ranges.is_empty()
-                && chunk.dt_ranges.is_empty()
-                && chunk.dt_disjoint.is_empty()
+            self.data_ranges.is_empty() && self.dt_ranges.is_empty() && self.dt_disjoint.is_empty()
         );
-        self.subs
-            .extend(chunk.subs.into_iter().map(|(a, b)| (n(a), n(b))));
-        for mut d in chunk.disjoint {
-            for e in &mut d {
-                *e = n(*e);
-            }
+        for (a, b) in &mut self.subs {
+            n(a);
+            n(b);
+        }
+        for d in &mut self.disjoint {
+            d.iter_mut().for_each(n);
             d.sort_unstable();
-            // two operands that the chunk kept apart and that are one expression here
-            // make it unsatisfiable, as the normalization on one thread finds
+        }
+        for (a, b) in &mut self.role_subs {
+            r(a);
+            r(b);
+        }
+        for (rs, sup) in &mut self.chains {
+            rs.iter_mut().for_each(r);
+            r(sup);
+        }
+        self.reflexive.iter_mut().for_each(r);
+        self.functional.iter_mut().for_each(r);
+        for (x, c) in &mut self.ranges {
+            r(x);
+            n(c);
+        }
+        for k in &mut self.keys {
+            n(&mut k.class);
+            k.objects.iter_mut().for_each(r);
+            k.data.iter_mut().for_each(r);
+        }
+        self.individuals.iter_mut().for_each(n);
+        self.classes.iter_mut().for_each(n);
+    }
+
+    pub fn append_mapped(&mut self, chunk: Axioms) {
+        self.subs.extend(chunk.subs);
+        for mut d in chunk.disjoint {
+            // Operands that coalesced during merging imply bottom.
             for w in d.windows(2) {
                 if w[0] == w[1] {
                     self.subs.push((w[0], BOTTOM));
@@ -4121,26 +4157,14 @@ impl Axioms {
                 self.disjoint.push(d);
             }
         }
-        self.role_subs
-            .extend(chunk.role_subs.into_iter().map(|(a, b)| (r(a), r(b))));
-        self.chains.extend(
-            chunk
-                .chains
-                .into_iter()
-                .map(|(rs, s)| (rs.into_iter().map(r).collect(), r(s))),
-        );
-        self.reflexive.extend(chunk.reflexive.into_iter().map(r));
-        self.functional.extend(chunk.functional.into_iter().map(r));
-        self.ranges
-            .extend(chunk.ranges.into_iter().map(|(x, c)| (r(x), n(c))));
-        self.keys.extend(chunk.keys.into_iter().map(|k| Key {
-            class: n(k.class),
-            objects: k.objects.into_iter().map(r).collect(),
-            data: k.data.into_iter().map(r).collect(),
-        }));
-        self.individuals
-            .extend(chunk.individuals.into_iter().map(n));
-        self.classes.extend(chunk.classes.into_iter().map(n));
+        self.role_subs.extend(chunk.role_subs);
+        self.chains.extend(chunk.chains);
+        self.reflexive.extend(chunk.reflexive);
+        self.functional.extend(chunk.functional);
+        self.ranges.extend(chunk.ranges);
+        self.keys.extend(chunk.keys);
+        self.individuals.extend(chunk.individuals);
+        self.classes.extend(chunk.classes);
     }
 
     /// The bytes the normalized axioms take, roughly, from the lengths of the lists

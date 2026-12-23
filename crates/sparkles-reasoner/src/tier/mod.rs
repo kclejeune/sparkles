@@ -1049,23 +1049,29 @@ impl Tier {
         // the grouped ids, the two counting arrays and the tasks' results
         let scratch = n * size_of::<u32>()
             + 2 * (nrels + 1) * size_of::<usize>()
-            + nrels * size_of::<Result<usize, BudgetFailure>>();
+            + nrels * size_of::<Result<(usize, usize), BudgetFailure>>();
         m.add(scratch)?;
         let mut counts = vec![0usize; nrels + 1];
-        for i in start..self.rows.len() {
-            let r = self.rows.get(i);
-            counts[r.ri as usize + 1] += 1;
-        }
-        for i in 0..nrels {
-            counts[i + 1] += counts[i];
-        }
-        let mut at = counts.clone();
-        let mut grouped = vec![0u32; n];
-        for j in 0..n {
-            let r = self.rows.get(start + j);
-            grouped[at[r.ri as usize]] = first + j as u32;
-            at[r.ri as usize] += 1;
-        }
+        let grouped = if nrels == 1 {
+            counts[1] = n;
+            (first..first + n as u32).collect::<Vec<_>>()
+        } else {
+            for i in start..self.rows.len() {
+                let r = self.rows.get(i);
+                counts[r.ri as usize + 1] += 1;
+            }
+            for i in 0..nrels {
+                counts[i + 1] += counts[i];
+            }
+            let mut at = counts.clone();
+            let mut grouped = vec![0u32; n];
+            for j in 0..n {
+                let r = self.rows.get(start + j);
+                grouped[at[r.ri as usize]] = first + j as u32;
+                at[r.ri as usize] += 1;
+            }
+            grouped
+        };
         let Tier {
             rows,
             rels,
@@ -1150,7 +1156,11 @@ impl Tier {
         // the orders over the whole tier take the new facts as one run each; the new
         // ids in order take the place of the grouped ones
         drop(grouped);
-        let all: Vec<u32> = (first..off + (start + n) as u32).collect();
+        let all: Vec<u32> = if by_s.is_some() || by_o.is_some() {
+            (first..off + (start + n) as u32).collect()
+        } else {
+            Vec::new()
+        };
         for (order, subjects) in [(by_s, true), (by_o, false)] {
             let Some(order) = order else { continue };
             if floor > 0 {

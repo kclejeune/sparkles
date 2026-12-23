@@ -2367,6 +2367,9 @@ impl Derivation {
             anyhow::bail!("a derivation without a base tier");
         };
         if graph.equiv().is_some_and(|e| !e.is_empty()) || graph.has_active_components() {
+            // This branch replaces the whole graph. Both counting and
+            // streaming need only live rows, the base and equality probes.
+            graph.prepare_terminal_export()?;
             let counts = equiv::exact_derived_counts(&graph, &terms, cancel)?;
             if let Some(limit) = max_inferred
                 && counts.raw > limit as u128
@@ -2405,8 +2408,11 @@ impl Derivation {
             budget
                 .check_fit_after(0, expanded_bytes.expect("checked above"))
                 .map_err(|e| e.with_context(" (expanding compressed closure)".into()))?;
-            let mut expanded: Vec<[u64; 3]> = Vec::new();
-            let mut exp_held = Held::new(&budget);
+            // The exact preflight already checked the row address space
+            // and allocation layout. Avoid doubling a large expansion while
+            // the compact graph is still live.
+            let exp_held = Held::try_new_exact(&budget, expanded_bytes.expect("checked above"))?;
+            let mut expanded: Vec<[u64; 3]> = Vec::with_capacity(counts.raw as usize);
             let mut over_cache = false;
             equiv::stream_derived_ids(&graph, cancel, |t| {
                 let next_len = expanded.len() + 1;
@@ -2425,13 +2431,10 @@ impl Derivation {
                     over_cache = true;
                     return Ok(false);
                 }
-                if expanded.len() == expanded.capacity() {
-                    let old = expanded.capacity();
-                    let next = (old * 2).max(64);
-                    exp_held.try_grow(next * size_of::<[u64; 3]>())?;
-                    expanded.reserve_exact(next - expanded.len());
-                    exp_held.shrink(old * size_of::<[u64; 3]>());
-                }
+                anyhow::ensure!(
+                    next_len <= counts.raw as usize,
+                    "compressed closure exceeded its exact count"
+                );
                 expanded.push(t);
                 Ok(true)
             })?;
@@ -2441,6 +2444,10 @@ impl Derivation {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                 anyhow::bail!("reasoning cancelled");
             }
+            anyhow::ensure!(
+                expanded.len() == counts.raw as usize,
+                "compressed closure fell short of its exact count"
+            );
             let relations = graph.is_hidden(ir::lower::key(ir::RelId(0)));
             drop(graph);
             let expanded_len = expanded.len();
@@ -5456,7 +5463,13 @@ impl ExportRow {
     fn prepare(t: [u64; 3], terms: &Terms) -> Self {
         if !terms.valid(&t) {
             Self::Generalized(t)
-        } else if t.iter().any(|&x| Id(x).tag() == Tag::Local) {
+        } else {
+            Self::valid(t)
+        }
+    }
+
+    fn valid(t: [u64; 3]) -> Self {
+        if t.iter().any(|&x| Id(x).tag() == Tag::Local) {
             Self::Local(t)
         } else {
             Self::Stored(t.map(Id))
@@ -5472,11 +5485,26 @@ fn export_rows(
 ) -> anyhow::Result<()> {
     let graph = &d.graph;
     let terms = &d.terms;
+    if let Some(components) = graph.components().filter(|c| !c.is_empty()) {
+        equiv::stream_non_component_derived_ids(graph, cancel, |t| {
+            emit(ExportRow::prepare(t, terms))?;
+            Ok(true)
+        })?;
+        // Admission checked the predicate and both endpoints on ingress.
+        // Every pair is valid RDF, including local terms that still need
+        // interning in the transaction's original stream order.
+        let (preds, _held) = components.try_admitted_predicates(graph.budget())?;
+        for p in preds {
+            let component = components.get(p).expect("admitted predicate");
+            component.stream_derived_ids(graph.base(), graph.budget(), cancel, &mut |t| {
+                emit(ExportRow::valid(t))?;
+                Ok(true)
+            })?;
+        }
+        return Ok(());
+    }
     let Some(exec) = exec.filter(|_| {
-        d.threads > 1
-            && graph.derived_len() >= 65536
-            && graph.equiv().is_none_or(|e| e.is_empty())
-            && graph.components().is_none_or(|c| c.is_empty())
+        d.threads > 1 && graph.derived_len() >= 65536 && graph.equiv().is_none_or(|e| e.is_empty())
     }) else {
         d.stream_derived(cancel, |t| {
             emit(ExportRow::prepare(t, terms))?;

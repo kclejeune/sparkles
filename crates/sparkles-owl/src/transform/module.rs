@@ -411,7 +411,8 @@ impl<'a> LocalityIndex<'a> {
         let mut queue: Vec<u32> = Vec::new();
         // Local mini-adjacency when `active` is a small subset, avoiding scans of
         // high-degree global posting lists for top-level classes.
-        let mut local_adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut local_adj: FxHashMap<u32, (usize, usize)> = FxHashMap::default();
+        let mut postings = Vec::new();
         let mut local_adj_bytes = 0usize;
         let use_local_adj = active.is_some_and(|cur| cur.len() <= 16_384);
 
@@ -510,34 +511,6 @@ impl<'a> LocalityIndex<'a> {
             };
 
             if let Some(cur) = active {
-                if use_local_adj {
-                    for &j in cur {
-                        if !work.step() {
-                            return Ok(false);
-                        }
-                        for &e in &self.ix.sigs[j as usize] {
-                            if !work.poll_step() {
-                                return Ok(false);
-                            }
-                            let before = work.meter.mark();
-                            let entry = work.hash_map_entry(&mut local_adj, e);
-                            let after_map = work.meter.mark();
-                            local_adj_bytes =
-                                local_adj_bytes.saturating_add(after_map.saturating_sub(before));
-                            let Some(entry) = entry else {
-                                return Ok(false);
-                            };
-                            let before_vec = work.meter.mark();
-                            let pushed = work.push(entry, j);
-                            let after_vec = work.meter.mark();
-                            local_adj_bytes = local_adj_bytes
-                                .saturating_add(after_vec.saturating_sub(before_vec));
-                            if !pushed {
-                                return Ok(false);
-                            }
-                        }
-                    }
-                }
                 for &j in cur {
                     if !check_and_take(
                         j,
@@ -551,12 +524,73 @@ impl<'a> LocalityIndex<'a> {
                         return Ok(false);
                     }
                 }
+                // Only axioms still outside the module can fire again.
+                // Count their postings, then fill one admitted array in the
+                // same per-entity order as the active list.
+                if use_local_adj && out_axioms.len() != cur.len() && !queue.is_empty() {
+                    let mark = work.meter.mark();
+                    let built = (|| {
+                        for &j in cur {
+                            if !work.step() {
+                                return false;
+                            }
+                            if self.mod_stamp[j as usize] == st {
+                                continue;
+                            }
+                            for &e in &self.ix.sigs[j as usize] {
+                                if !work.poll_step() {
+                                    return false;
+                                }
+                                let Some(range) = work.hash_map_entry(&mut local_adj, e) else {
+                                    return false;
+                                };
+                                range.1 += 1;
+                            }
+                        }
+                        let mut total = 0usize;
+                        for range in local_adj.values_mut() {
+                            if !work.poll_step() {
+                                return false;
+                            }
+                            let count = range.1;
+                            *range = (total, total);
+                            let Some(end) = total.checked_add(count) else {
+                                return work.metered(false);
+                            };
+                            total = end;
+                        }
+                        if !work.metered(work.meter.resize_vec(&mut postings, total, 0u32)) {
+                            return false;
+                        }
+                        for &j in cur {
+                            if !work.poll_step() {
+                                return false;
+                            }
+                            if self.mod_stamp[j as usize] == st {
+                                continue;
+                            }
+                            for e in &self.ix.sigs[j as usize] {
+                                if !work.poll_step() {
+                                    return false;
+                                }
+                                let range = local_adj.get_mut(e).expect("counted entity");
+                                postings[range.1] = j;
+                                range.1 += 1;
+                            }
+                        }
+                        true
+                    })();
+                    local_adj_bytes = work.meter.mark().saturating_sub(mark);
+                    if !built {
+                        return Ok(false);
+                    }
+                }
             }
 
             while let Some(e) = queue.pop() {
                 if use_local_adj {
-                    if let Some(list) = local_adj.get(&e) {
-                        for &j in list {
+                    if let Some(&(start, end)) = local_adj.get(&e) {
+                        for &j in &postings[start..end] {
                             if !check_and_take(
                                 j,
                                 &self.ix,
@@ -598,7 +632,7 @@ impl<'a> LocalityIndex<'a> {
             }
             Ok(true)
         })();
-        drop(local_adj);
+        drop((local_adj, postings));
         work.meter.free(local_adj_bytes);
         work.meter
             .free(queue.capacity().saturating_mul(size_of::<u32>()));
@@ -1945,8 +1979,9 @@ impl<'a> Index<'a> {
                         id
                     }
                 };
-                // an IRI that two kinds of entity share counts once
-                if !sig.contains(&id) {
+                // A punned IRI contributes once. The posting tail already
+                // records membership, including for very wide signatures.
+                if ix.by_entity[id as usize].last() != Some(&j) {
                     sig.push(id);
                     refused(push(meter, &mut ix.by_entity[id as usize], j))?;
                 }

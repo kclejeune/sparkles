@@ -312,7 +312,11 @@ fn build_nfas_respects_memory_and_work_limits() {
 
 // Every upper candidate lies outside the module. No satisfiability test is
 // needed, so only the row traversal can observe the stop or the work bound.
-fn outside_module_scan(limits: &Limits, start: usize) -> (Result<Option<usize>, Error>, usize) {
+fn outside_module_scan(
+    limits: &Limits,
+    start: usize,
+    width: usize,
+) -> (Result<Option<usize>, Error>, usize) {
     let names: Vec<_> = (0..128).map(|i| class(&format!("X{i}"))).collect();
     let seed: Vec<_> = names.iter().collect();
     let mut decls: Vec<_> = names
@@ -320,16 +324,26 @@ fn outside_module_scan(limits: &Limits, start: usize) -> (Result<Option<usize>, 
         .cloned()
         .map(|c| K::Declaration(Entity::Class(c)))
         .collect();
-    decls.push(K::Declaration(Entity::Class(class("Outside"))));
+    let outsiders: Vec<_> = (0..width).map(|i| class(&format!("Outside{i}"))).collect();
+    decls.extend(
+        outsiders
+            .iter()
+            .cloned()
+            .map(|c| K::Declaration(Entity::Class(c))),
+    );
     let refs: Vec<_> = decls.iter().collect();
     let low = Saturation::new()
         .classify(&refs, None, &Limits::default())
         .unwrap()
         .taxonomy;
-    let outside = low.node_of(&class("Outside")).unwrap() as u32;
+    let mut outside: Vec<_> = outsiders
+        .iter()
+        .map(|c| low.node_of(c).unwrap() as u32)
+        .collect();
+    outside.sort_unstable();
     let mut candidates = vec![Some(Vec::new()); low.nodes().len()];
     for c in &names {
-        candidates[low.node_of(c).unwrap()] = Some(vec![outside]);
+        candidates[low.node_of(c).unwrap()] = Some(outside.clone());
     }
     scratch(|setup| {
         let rows = closure(&low, false, setup).unwrap().unwrap();
@@ -356,27 +370,41 @@ fn outside_module_scan(limits: &Limits, start: usize) -> (Result<Option<usize>, 
 #[test]
 fn wide_candidate_scan_charges_work_even_without_search() {
     let limits = Limits::default();
-    let (answer, spent) = outside_module_scan(&limits, 0);
+    let (answer, spent) = outside_module_scan(&limits, 0, 32);
     assert_eq!(answer.unwrap(), Some(0));
     assert!(spent >= 128 + 128 * 128);
-    let (answer, end) = outside_module_scan(&limits, ROW_WORK - 1024);
+    let (answer, end) = outside_module_scan(&limits, ROW_WORK - 1024, 32);
+    assert!(answer.unwrap().is_none());
+    assert!(end >= ROW_WORK);
+}
+
+#[test]
+fn sparse_candidate_scan_charges_visits_without_scanning_the_module_per_row() {
+    let limits = Limits::default();
+    let (answer, spent) = outside_module_scan(&limits, 0, 1);
+    assert_eq!(answer.unwrap(), Some(0));
+    // Atom mapping, subjects, candidate nodes and their class names.
+    assert!((4 * 128..1024).contains(&spent));
+    let (answer, end) = outside_module_scan(&limits, ROW_WORK - 256, 1);
     assert!(answer.unwrap().is_none());
     assert!(end >= ROW_WORK);
 }
 
 #[test]
 fn wide_candidate_scan_observes_cancellation_without_search() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let polls = Arc::new(AtomicUsize::new(0));
-    let seen = polls.clone();
-    let limits = Limits {
-        cancelled: Some(Arc::new(move || seen.fetch_add(1, Ordering::Relaxed) == 8)),
-        ..Limits::default()
-    };
-    let (answer, spent) = outside_module_scan(&limits, 0);
-    assert!(matches!(answer, Err(Error::Cancelled)));
-    assert_eq!(polls.load(Ordering::Relaxed), 9);
-    assert!((128..=9 * 32).contains(&spent));
+    for width in [1, 32] {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let polls = Arc::new(AtomicUsize::new(0));
+        let seen = polls.clone();
+        let limits = Limits {
+            cancelled: Some(Arc::new(move || seen.fetch_add(1, Ordering::Relaxed) == 8)),
+            ..Limits::default()
+        };
+        let (answer, spent) = outside_module_scan(&limits, 0, width);
+        assert!(matches!(answer, Err(Error::Cancelled)));
+        assert_eq!(polls.load(Ordering::Relaxed), 9);
+        assert!((128..=9 * 32).contains(&spent));
+    }
 }
 
 #[test]
@@ -3880,5 +3908,92 @@ fn private_label_undo_interleaves_with_whole_node_snapshots() {
         );
         assert!(!after.pruned);
         assert!(search.snapshots.is_empty());
+    });
+}
+
+#[test]
+fn structural_trail_restores_links_and_children_across_a_snapshot() {
+    let axioms = ontology("Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C))");
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        let [a, b, c] =
+            ["A", "B", "C"].map(|name| kb.intern(Con::Atom(kb.atom_of[&class(name)]), s).unwrap());
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, s, &mut work);
+        let root = search.node(u32::MAX).unwrap();
+        search.add(root, b, 0).unwrap();
+        let child = search.node(root).unwrap();
+        let old = search.change(root, ENTRY).unwrap();
+        old.links.push((child, 7, 0));
+        old.links_sig = mix_pair(child, 7);
+        let bytes = old.bytes;
+        search
+            .choose(vec![Alt::Add(root, a), Alt::Add(root, c)], 0)
+            .unwrap();
+        search.node(root).unwrap();
+        let n = search.insertion(root, 0, Edit::Link).unwrap();
+        n.links.insert(0, (child, 3, 0));
+        n.links_sig = n.links_sig.wrapping_add(mix_pair(child, 3));
+        assert!(search.snapshots.is_empty());
+        search.remove_link_entry(root, child, 7).unwrap();
+        assert_eq!(search.snapshots.len(), 1);
+        let choice = search.stack.pop().unwrap();
+        search.undo_to(&choice);
+        let node = &search.st.nodes[root as usize];
+        assert_eq!(node.links, [(child, 7, 0)]);
+        assert_eq!(node.links_sig, mix_pair(child, 7));
+        assert_eq!(node.children, [child]);
+        assert_eq!(node.label, [(b, 0)]);
+        assert_eq!(node.bytes, bytes);
+        assert_eq!(search.st.nodes.len(), 2);
+    });
+}
+
+#[test]
+fn sparse_upper_rows_include_each_equivalent_module_atom_once() {
+    let body = (0..24)
+        .map(|i| format!("Declaration(Class(:C{i})) "))
+        .collect::<String>();
+    let low_axioms = ontology(&format!("{body} EquivalentClasses(:C2 :C1 :Outside)"));
+    let low_module: Vec<_> = low_axioms.iter().map(|a| &a.kind).collect();
+    let low = Saturation::new()
+        .classify(&low_module, None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    let mine = low.node_of(&class("C0")).unwrap() as u32;
+    let sup = low.node_of(&class("C1")).unwrap() as u32;
+    assert_eq!(low.node_of(&class("C2")), Some(sup as usize));
+    let mut extra = vec![None; low.nodes().len()];
+    extra[mine as usize] = Some(vec![sup, sup]);
+    let axioms = ontology(&body);
+    let module: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let rows = closure(&low, false, s).unwrap().unwrap();
+        let mut kb = Kb::read(&module, s).unwrap().unwrap();
+        let prior = [(mine, sup)].into_iter().collect();
+        let (out, tests, _) = rows_of_shard(
+            &mut kb,
+            &[&class("C0")],
+            false,
+            None,
+            &low,
+            &rows,
+            Some(&extra),
+            &[],
+            false,
+            &FxHashSet::default(),
+            &prior,
+            &mut 0,
+            false,
+            s,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tests, 0);
+        assert_eq!(out.len(), 2);
+        for name in ["C1", "C2"] {
+            assert!(out.contains(&K::SubClassOf(C::Class(class("C0")), C::Class(class(name)))));
+        }
     });
 }

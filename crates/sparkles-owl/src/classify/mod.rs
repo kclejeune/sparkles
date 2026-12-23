@@ -5913,22 +5913,23 @@ const MIN_AXIOMS: usize = if cfg!(test) { 1024 } else { 4096 };
 
 /// Runs `f` on chunks of `items` of at least `min` items, on up to `threads` scoped
 /// threads.
-pub(crate) fn par_chunks<T: Send>(
+/// Each worker receives its starting position without an auxiliary index array.
+fn par_chunks_at<T: Send>(
     items: &mut [T],
     threads: usize,
     min: usize,
-    f: impl Fn(&mut [T]) + Sync,
+    f: impl Fn(usize, &mut [T]) + Sync,
 ) {
     let threads = threads.clamp(1, items.len().div_ceil(min).max(1));
     if threads == 1 {
-        f(items);
+        f(0, items);
         return;
     }
     let size = items.len().div_ceil(threads);
     std::thread::scope(|s| {
-        for chunk in items.chunks_mut(size) {
+        for (i, chunk) in items.chunks_mut(size).enumerate() {
             let f = &f;
-            s.spawn(move || f(chunk));
+            s.spawn(move || f(i * size, chunk));
         }
     });
 }
@@ -13354,11 +13355,21 @@ impl Saturation {
                     }
                     Ok(())
                 };
-                let (its, outs): (Vec<Interner>, Vec<Normalized>) =
+                let (its, mut outs): (Vec<Interner>, Vec<Normalized>) =
                     parts.into_iter().map(|(_, it, out)| (it, out)).unzip();
                 let maps = self.interner.merge(its, &mut check)?;
-                for ((nodes, roles), out) in maps.into_iter().zip(outs) {
-                    ax.append_mapped(out.ax, &nodes, &roles);
+                // Remap the workers' own buffers once the global numbering is
+                // fixed. Keep the merge and duplicate-disjoint consequences in
+                // source order, including when several operands became equal.
+                par_chunks_at(&mut outs, threads, 1, |at, chunk| {
+                    for (out, (nodes, roles)) in chunk.iter_mut().zip(&maps[at..]) {
+                        out.ax.remap(nodes, roles);
+                    }
+                });
+                drop(maps);
+                for out in outs {
+                    poll(limits)?;
+                    ax.append_mapped(out.ax);
                     partial.extend(out.partial);
                     chains.extend(out.chains);
                 }

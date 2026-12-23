@@ -354,13 +354,13 @@ pub(crate) struct PredicateComponent {
     /// Circular linked list of dense node indices within each component (`O(1)` merge,
     /// `O(|C|)` zero-alloc member enumeration).
     next: Vec<u32>,
-    /// `1` iff root `r`'s component is active (size >= 2 or received a self-loop).
+    /// Zero for inactive nodes, one for clean roots, two for roots already queued.
     active: Vec<u8>,
     /// Exact count of distinct asserted `(s, p, o)` triples in `base`.
     asserted_count: u64,
     /// Exact `Σ |C|^2` over all active components, maintained incrementally in checked `u128`.
     active_pair_sum: u128,
-    /// Number of active components (roots with `active[r] == 1`).
+    /// Number of active components (roots with `active[r] != 0`).
     active_component_count: usize,
     /// Number of active nodes across all active components.
     active_member_count: usize,
@@ -370,8 +370,7 @@ pub(crate) struct PredicateComponent {
     newly_active_nodes: Vec<u32>,
     /// Dense indices of component roots that merged or became active since the last pass.
     dirty_roots: Vec<u32>,
-    /// Whether this predicate has not yet scanned initial schema axioms (`domain`, `range`,
-    /// `onProperty` restrictions).
+    /// Initial scan or new domain, range or onProperty rows for this predicate.
     schema_unscanned: bool,
     /// Domain and range classes already propagated to all previously-active members.
     known_dom_rng: FxHashSet<u64>,
@@ -514,7 +513,7 @@ impl PredicateComponent {
                 .active_pair_sum
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("compact component cardinality overflow"))?;
-            self.active[r as usize] = 1;
+            self.active[r as usize] = 2;
             self.active_component_count += 1;
             self.active_member_count += 1;
             push_charged(&mut self.newly_active_nodes, r, &mut self.held)?;
@@ -527,7 +526,7 @@ impl PredicateComponent {
         let rv = self.find_mut(iv);
         if ru == rv {
             // Two distinct terms in the same component => size >= 2 => already active.
-            debug_assert_eq!(self.active[ru as usize], 1);
+            debug_assert_ne!(self.active[ru as usize], 0);
             return Ok(false);
         }
         let (kept, merged) = if self.size[ru as usize] >= self.size[rv as usize] {
@@ -571,13 +570,18 @@ impl PredicateComponent {
         if !am {
             push_charged(&mut self.newly_active_nodes, merged, &mut self.held)?;
         }
-        push_charged(&mut self.dirty_roots, kept, &mut self.held)?;
+        // A root can absorb many endpoints before the next rule pass.
+        // Keep one entry for the survivor. Entries for absorbed roots
+        // are ignored when draining the queue.
+        if self.active[kept as usize] != 2 {
+            push_charged(&mut self.dirty_roots, kept, &mut self.held)?;
+        }
 
         // Splice circular member lists in O(1).
         self.next.swap(kept as usize, merged as usize);
         self.parent[merged as usize] = kept;
         self.size[kept as usize] = new_size;
-        self.active[kept as usize] = 1;
+        self.active[kept as usize] = 2;
         self.active[merged as usize] = 0;
         self.active_pair_sum = updated_sum;
         match (ak, am) {
@@ -1228,7 +1232,7 @@ pub(crate) struct PredicateComponents {
     last_validated_row: u32,
     /// Derived-tier watermark already scanned for `rdf:type` deltas in component rules.
     last_rules_row: u32,
-    /// Set whenever a schema triple relevant to component rules arrives.
+    /// Restrictions whose predicate is unknown require a global schema scan.
     schema_dirty: bool,
     /// Heap charge for maps/sets owned directly by `PredicateComponents`.
     held: Held,
@@ -2086,13 +2090,13 @@ impl PredicateComponents {
                     push_charged(&mut new_max_card_restrs, s, &mut new_mc_held)?;
                 }
             } else if p == v.owl_on_property {
-                if self.by_pred.contains_key(&o) {
-                    self.schema_dirty = true;
+                if let Some(comp) = self.by_pred.get_mut(&o) {
+                    comp.schema_unscanned = true;
                     push_charged(&mut new_on_prop_pairs, (s, o), &mut new_op_held)?;
                 }
             } else if p == v.rdfs_domain || p == v.rdfs_range {
-                if self.by_pred.contains_key(&s) {
-                    self.schema_dirty = true;
+                if let Some(comp) = self.by_pred.get_mut(&s) {
+                    comp.schema_unscanned = true;
                 }
             } else if (p == v.owl_some_values_from
                 || p == v.owl_all_values_from
@@ -2247,12 +2251,17 @@ impl PredicateComponents {
         let mut out: Vec<Triple> = Vec::new();
         let mut out_held = Held::new(budget);
         let mut memo = Memo::default();
-        let emit = |t: Triple,
-                    g: &Graph,
-                    memo: &mut Memo,
-                    out: &mut Vec<Triple>,
-                    out_held: &mut Held|
+        let mut emitted = 0usize;
+        let mut emit = |t: Triple,
+                        g: &Graph,
+                        memo: &mut Memo,
+                        out: &mut Vec<Triple>,
+                        out_held: &mut Held|
          -> anyhow::Result<()> {
+            emitted += 1;
+            if emitted & POLL_MASK == 0 && is_cancelled(cancel) {
+                anyhow::bail!("reasoning cancelled");
+            }
             let ct = g.equiv_canonical(t);
             if !g.try_holds_before(memo, &ct, now)? {
                 push_charged(out, ct, out_held)?;
@@ -2341,42 +2350,36 @@ impl PredicateComponents {
                 comp.rdf1_emitted = true;
             }
 
-            // Record newly discovered dom/rng and svf2 and emit for all currently active members.
+            // The schema scans exclude known classes. New rules see all
+            // members, and only old rules need a separate activation pass.
             new_dom_rng.sort_unstable();
             new_dom_rng.dedup();
-            for c in new_dom_rng {
-                if set_insert_charged(&mut comp.known_dom_rng, c, &mut comp.held)? {
-                    comp.visit_all_active(|m| {
-                        emit([m, v.rdf_type, c], g, &mut memo, &mut out, &mut out_held)?;
-                        Ok(true)
-                    })?;
-                }
-            }
             new_svf2.sort_unstable();
             new_svf2.dedup();
-            for r in new_svf2 {
-                if set_insert_charged(&mut comp.known_svf2, r, &mut comp.held)? {
-                    comp.visit_all_active(|m| {
-                        emit([m, v.rdf_type, r], g, &mut memo, &mut out, &mut out_held)?;
-                        Ok(true)
-                    })?;
-                }
+            for &c in new_dom_rng.iter().chain(&new_svf2) {
+                comp.visit_all_active(|m| {
+                    emit([m, v.rdf_type, c], g, &mut memo, &mut out, &mut out_held)?;
+                    Ok(true)
+                })?;
             }
-
-            // Propagate existing dom/rng and svf2 to newly active nodes.
             if !comp.newly_active_nodes.is_empty() {
                 let cap = comp.newly_active_nodes.capacity();
-                let newly = std::mem::take(&mut comp.newly_active_nodes);
                 let _newly_held = comp.held.split(cap * size_of::<u32>());
-                for idx in newly {
-                    let m = comp.nodes[idx as usize];
-                    for &c in &comp.known_dom_rng {
-                        emit([m, v.rdf_type, c], g, &mut memo, &mut out, &mut out_held)?;
-                    }
-                    for &r in &comp.known_svf2 {
-                        emit([m, v.rdf_type, r], g, &mut memo, &mut out, &mut out_held)?;
+                let newly = std::mem::take(&mut comp.newly_active_nodes);
+                if !comp.known_dom_rng.is_empty() || !comp.known_svf2.is_empty() {
+                    for idx in newly {
+                        let m = comp.nodes[idx as usize];
+                        for &c in comp.known_dom_rng.iter().chain(&comp.known_svf2) {
+                            emit([m, v.rdf_type, c], g, &mut memo, &mut out, &mut out_held)?;
+                        }
                     }
                 }
+            }
+            for c in new_dom_rng {
+                set_insert_charged(&mut comp.known_dom_rng, c, &mut comp.held)?;
+            }
+            for r in new_svf2 {
+                set_insert_charged(&mut comp.known_svf2, r, &mut comp.held)?;
             }
         }
 
@@ -2494,15 +2497,20 @@ impl PredicateComponents {
                 let [node, _, cls] = t;
                 for &p in &preds {
                     let comp = &self.by_pred[&p];
+                    let restrictions = comp.svf1_by_filler.get(&cls);
+                    let values = comp.avf_by_restr.get(&cls);
+                    if restrictions.is_none() && values.is_none() {
+                        continue;
+                    }
                     let Some(root) = comp.root_of_active(node) else {
                         continue;
                     };
-                    if let Some(restrs) = comp.svf1_by_filler.get(&cls) {
+                    if let Some(restrs) = restrictions {
                         for &restr in restrs {
                             set_insert_charged(&mut triggered, (p, root, restr), &mut trig_held)?;
                         }
                     }
-                    if let Some(fillers) = comp.avf_by_restr.get(&cls) {
+                    if let Some(fillers) = values {
                         for &filler in fillers {
                             set_insert_charged(&mut triggered, (p, root, filler), &mut trig_held)?;
                         }
@@ -2535,13 +2543,17 @@ impl PredicateComponents {
                 continue;
             }
             let cap = comp.dirty_roots.capacity();
-            let mut dirty = std::mem::take(&mut comp.dirty_roots);
             let _dirty_held = comp.held.split(cap * size_of::<u32>());
-            for r in &mut dirty {
-                *r = comp.find_mut(*r);
-            }
-            dirty.sort_unstable();
-            dirty.dedup();
+            let mut dirty = std::mem::take(&mut comp.dirty_roots);
+            dirty.retain(|&r| {
+                let state = &mut comp.active[r as usize];
+                if *state == 0 {
+                    return false;
+                }
+                debug_assert_eq!(*state, 2);
+                *state = 1;
+                true
+            });
             let comp = &self.by_pred[&p];
             let has_checks = !comp.known_hv2.is_empty()
                 || !comp.known_svf1.is_empty()
@@ -2549,10 +2561,8 @@ impl PredicateComponents {
             if !has_checks {
                 continue;
             }
+            dirty.sort_unstable();
             for root in dirty {
-                if comp.active[root as usize] == 0 {
-                    continue;
-                }
                 // cls-hv2
                 for &(r, y) in &comp.known_hv2 {
                     if comp.root_of_active(y) == Some(root) {
@@ -2919,4 +2929,22 @@ pub(crate) fn checked_set_layout_bytes(count: u128, elem_bytes: usize) -> Option
     } else {
         Some(bytes)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_large_component_queues_each_surviving_root_once() {
+    let budget = Budget::unlimited();
+    let mut component = PredicateComponent::new(17, &budget);
+    for i in 1..1024 {
+        assert!(component.add_edge(0, i).unwrap());
+        assert!(!component.add_edge(i, 0).unwrap());
+    }
+    assert_eq!(component.dirty_roots.len(), 1);
+    assert!(component.add_edge(2000, 2000).unwrap());
+    assert!(component.add_edge(2000, 1).unwrap());
+    assert_eq!(component.dirty_roots.len(), 2);
+    assert_eq!(component.exact_logical_pairs().unwrap(), 1025u128.pow(2));
+    drop(component);
+    assert_eq!(budget.used(), 0);
 }
