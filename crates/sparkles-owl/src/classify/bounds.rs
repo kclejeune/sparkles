@@ -2397,14 +2397,17 @@ fn types(
     plain: bool,
     s: &Scratch<'_>,
 ) -> Result<Option<Vec<u64>>, Error> {
-    if !sat.dirty
-        && sat.split_answer.is_none()
-        && sat.consistent
-        && sat.worlds.is_empty()
-        && sat.index.is_some()
-        && names.len() < u32::MAX as usize
-        && tax.nodes().len() < (u32::MAX - 1) as usize
+    if sat.dirty
+        || !sat.consistent
+        || names.len() >= u32::MAX as usize
+        || tax.nodes().len() >= (u32::MAX - 1) as usize
     {
+        return Ok(None);
+    }
+    if sat.split_answer.is_none() {
+        if sat.index.is_none() {
+            return Ok(None);
+        }
         return types_fast(sat, tax, names, plain, s);
     }
     let mut pairs = Vec::new();
@@ -2460,6 +2463,113 @@ fn types(
     Ok(Some(pairs))
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WalkPhase {
+    Isolation,
+    SubLeaves,
+    SupLeaves,
+    ReverseWorld,
+    Bottom,
+    Top,
+    Ownership,
+    Commit,
+}
+
+#[cfg(test)]
+thread_local! {
+    static WALK_PHASE: Cell<Option<WalkPhase>> = const { Cell::new(None) };
+}
+
+/// The transient query closure for a component belongs to the classification
+/// budget. Never fall through to an unmetered query when its cache is disabled.
+/// As in query_closure, propagate bottom only across mutual named subsumptions
+/// and follow top through hidden names, stopping at unsatisfiable rows.
+fn type_closure(
+    sat: &Saturation,
+    s: &Scratch<'_>,
+    retained: &mut Held<'_>,
+) -> Result<(FxHashSet<Ex>, Vec<Ex>), ScanStop> {
+    use super::index::{Node, TOP};
+    #[cfg(test)]
+    WALK_PHASE.set(Some(WalkPhase::Bottom));
+    let mut scratch = Held::new(s.meter);
+    let mut stack = Vec::new();
+    let mut row = Vec::new();
+    let mut bottom = FxHashSet::default();
+    for (i, &met) in sat.interner.met.iter().enumerate() {
+        s.scan_step()?;
+        if met
+            && let Some(e) = sat.interner.get(&Node::Class(i as u32))
+            && sat.is_bottom(e)
+            && retained.insert_set(&mut bottom, e, s)?
+        {
+            scratch.push_vec(&mut stack, e, s)?;
+        }
+    }
+    while let Some(e) = stack.pop() {
+        s.scan_step()?;
+        // Test the reverse edge only after releasing the source context lock.
+        row.clear();
+        sat.visit_all_named_subsumers(
+            e,
+            || s.scan_step(),
+            |x| {
+                scratch.push_vec(&mut row, x, s)?;
+                Ok(())
+            },
+        )?;
+        for &x in &row {
+            s.scan_step()?;
+            #[cfg(test)]
+            if sat.worlds.contains_key(&x) {
+                WALK_PHASE.set(Some(WalkPhase::ReverseWorld));
+            }
+            if sat.is_visible_class(x)
+                && !bottom.contains(&x)
+                && sat.raw_has_subsumer_poll(x, e, || s.scan_step())?
+                && retained.insert_set(&mut bottom, x, s)?
+            {
+                scratch.push_vec(&mut stack, x, s)?;
+            }
+            #[cfg(test)]
+            WALK_PHASE.set(Some(WalkPhase::Bottom));
+        }
+    }
+    #[cfg(test)]
+    WALK_PHASE.set(Some(WalkPhase::Top));
+    let mut top = Vec::new();
+    let mut seen = FxHashSet::default();
+    scratch.insert_set(&mut seen, TOP, s)?;
+    scratch.push_vec(&mut stack, TOP, s)?;
+    let closed = sat.top_row_closed();
+    while let Some(e) = stack.pop() {
+        s.scan_step()?;
+        if e != TOP && closed {
+            if !sat.is_bottom(e) {
+                retained.push_vec(&mut top, e, s)?;
+            }
+            continue;
+        }
+        let status = sat.visit_satisfiable_named_subsumers(
+            e,
+            || s.scan_step(),
+            |x| {
+                if !bottom.contains(&x) && scratch.insert_set(&mut seen, x, s)? {
+                    scratch.push_vec(&mut stack, x, s)?;
+                }
+                Ok(())
+            },
+        )?;
+        if e == TOP || status != Some(true) {
+            retained.push_vec(&mut top, e, s)?;
+        }
+    }
+    #[cfg(test)]
+    WALK_PHASE.set(None);
+    Ok((bottom, top))
+}
+
 fn types_fast(
     sat: &Saturation,
     tax: &Taxonomy,
@@ -2490,27 +2600,17 @@ fn types_fast_inner(
     let listed = |i: &NamedIndividual| !super::index::is_anonymous(i) && keep_name(i.as_str());
 
     if names.is_empty() {
-        let mut steps = 0usize;
-        let mut failed: Option<Error> = None;
-        let mut has_listed = false;
-        sat.visit_met_individuals(&mut |_, ind| {
-            steps += 1;
-            if steps.is_multiple_of(32)
-                && let Err(e) = poll(s.limits)
-            {
-                failed = Some(e);
-                return false;
-            }
-            if listed(ind) {
-                has_listed = true;
-                return false;
-            }
-            true
-        });
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        return Ok((!has_listed).then(Vec::new));
+        let visited = sat.try_visit_met_individuals(
+            || s.scan_step(),
+            |_, ind| {
+                if listed(ind) {
+                    Err(ScanStop::Over)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        return ScanStop::finish(visited.map(|()| Vec::new()));
     }
 
     s.grow(crate::classify::hash_table_size(
@@ -2530,41 +2630,25 @@ fn types_fast_inner(
     let mut ind_ex: Vec<Ex> = vec![u32::MAX; names.len()];
     let mut extra_ind_ex: Vec<(u32, Ex)> = Vec::new();
     let mut met_count = 0usize;
-    let mut steps = 0usize;
-    let mut declined = false;
-    let mut failed: Option<Error> = None;
-    sat.visit_met_individuals(&mut |ex, ind| {
-        steps += 1;
-        if steps.is_multiple_of(32)
-            && let Err(e) = poll(s.limits)
-        {
-            failed = Some(e);
-            return false;
-        }
-        if !listed(ind) {
-            return true;
-        }
-        let Some(&idx) = name_to_idx.get(ind.as_str()) else {
-            declined = true;
-            return false;
-        };
-        met_count += 1;
-        let slot = &mut ind_ex[idx as usize];
-        if *slot == u32::MAX {
-            *slot = ex;
-        } else if *slot != ex
-            && let Err(e) = s.push(&mut extra_ind_ex, (idx, ex))
-        {
-            failed = Some(e);
-            return false;
-        }
-        true
-    });
+    let visited = sat.try_visit_met_individuals(
+        || s.scan_step(),
+        |ex, ind| {
+            if !listed(ind) {
+                return Ok(());
+            }
+            let &idx = name_to_idx.get(ind.as_str()).ok_or(ScanStop::Over)?;
+            met_count += 1;
+            let slot = &mut ind_ex[idx as usize];
+            if *slot == u32::MAX {
+                *slot = ex;
+            } else if *slot != ex {
+                s.push(&mut extra_ind_ex, (idx, ex))?;
+            }
+            Ok(())
+        },
+    );
     drop(name_to_idx);
-    if let Some(e) = failed {
-        return Err(e);
-    }
-    if declined {
+    if ScanStop::finish(visited)?.is_none() {
         return Ok(None);
     }
     if met_count == 0 {
@@ -2576,9 +2660,10 @@ fn types_fast_inner(
     };
     scan.sort_unique(&mut extra_ind_ex)?;
 
-    let closure = sat.query_closure();
-    let bottom = &closure.bottom;
-    let top = &closure.top;
+    let mut closure = Held::new(s.meter);
+    let Some((bottom, top)) = ScanStop::finish(type_closure(sat, s, &mut closure))? else {
+        return Ok(None);
+    };
     let unsatisfiable = |e: Ex| e == BOTTOM || bottom.contains(&e) || sat.is_bottom(e);
 
     const SKIP: u32 = u32::MAX;
@@ -2635,7 +2720,7 @@ fn types_fast_inner(
     }
     s.push(&mut top_nodes, thing_node)?;
     scan.sort_unique(&mut top_nodes)?;
-    drop(closure);
+    drop((bottom, top, closure));
 
     let mut pairs: Vec<u64> = Vec::new();
     let mut local: Vec<u32> = Vec::new();
@@ -2669,28 +2754,26 @@ fn types_fast_inner(
                           local: &mut Vec<u32>,
                           raw_types: &mut usize|
          -> Result<bool, Error> {
-            if let Some(c) = sat.ctx.get(ex as usize).and_then(|slot| slot.get()) {
-                let st = c.st.lock();
-                if !st.bottom {
-                    for &sub in &st.subs {
-                        scan.step()?;
-
-                        if (sub as usize) >= n_static {
-                            continue;
+            let mut complete = true;
+            // The same visitor handles ordinary contexts and world rows.
+            sat.visit_satisfiable_named_subsumers(
+                ex,
+                || scan.step(),
+                |sub| {
+                    if let Some(&m) = ex_to_node.get(sub as usize) {
+                        match m {
+                            SKIP => {}
+                            DECLINE => complete = false,
+                            _ => {
+                                *raw_types += 1;
+                                s.push(local, m)?;
+                            }
                         }
-                        let m = ex_to_node[sub as usize];
-                        if m == SKIP {
-                            continue;
-                        }
-                        if m == DECLINE {
-                            return Ok(false);
-                        }
-                        *raw_types += 1;
-                        s.push(local, m)?;
                     }
-                }
-            }
-            Ok(true)
+                    Ok(())
+                },
+            )?;
+            Ok(complete)
         };
         if !collect_ex(&mut scan, first_ex, &mut local, &mut raw_types)? {
             return Ok(None);
@@ -3437,7 +3520,9 @@ impl Cap {
             )?;
             for &e in &candidates {
                 s.scan_step()?;
-                if up.raw_has_subsumer(e, u) && s.hash_set_insert(&mut bottom, e)? {
+                if up.raw_has_subsumer_poll(e, u, || s.scan_step())?
+                    && s.hash_set_insert(&mut bottom, e)?
+                {
                     s.push(&mut queue, e)?;
                 }
             }
@@ -3644,7 +3729,8 @@ impl Cap {
                         s.scan_step()?;
                         let l = cur[i];
                         let theirs = class_ex_of[l as usize];
-                        if (theirs != u32::MAX && up.raw_has_subsumer(ans_ex, theirs))
+                        if (theirs != u32::MAX
+                            && up.raw_has_subsumer_poll(ans_ex, theirs, || s.scan_step())?)
                             || top_low.binary_search(&l).is_ok()
                         {
                             cur[kept] = l;
@@ -5107,8 +5193,17 @@ pub(super) fn probe_batch(
         ..Effort::default()
     };
     let retained = sat.pre_plan_live_bytes_poll(session.held, session.limits)?;
-    let Some((ok, tax, mut stats)) =
-        classify_inner(sat, rows, session, retained, true, &mut effort, false, core)?
+    let Some((ok, tax, mut stats)) = classify_inner(
+        sat,
+        rows,
+        session,
+        retained,
+        true,
+        &mut effort,
+        false,
+        core,
+        None,
+    )?
     else {
         return Ok(None);
     };
@@ -5199,6 +5294,7 @@ pub(super) fn classify(
         effort,
         try_assigned,
         None,
+        None,
     );
     if try_assigned && matches!(result, Ok(None) | Err(Error::Memory { .. })) {
         result = classify_inner(
@@ -5209,6 +5305,7 @@ pub(super) fn classify(
             fallback_consistent,
             effort,
             false,
+            None,
             None,
         );
     }
@@ -5603,6 +5700,7 @@ fn classify_inner(
     effort: &mut Effort,
     assigned_only: bool,
     core: Option<&Taxonomy>,
+    trial: Option<&private_abox::Trial>,
 ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
     let limits = session.limits;
     let start = Instant::now();
@@ -5630,6 +5728,15 @@ fn classify_inner(
     if assigned_only && tests::EXHAUST_ASSIGNED.replace(false) {
         s.work.set(ROW_WORK);
     }
+
+    let private = if let Some(trial) = trial {
+        let Some(plan) = ScanStop::finish(private_abox::Plan::build(rows, trial, &s))? else {
+            return Ok(None);
+        };
+        Some(plan)
+    } else {
+        None
+    };
 
     // Soundly eliminate fresh, singly-defined, unused datatypes before splitting into
     // Horn base and non-Horn triggers: every model of the remaining ontology extends to
@@ -5669,7 +5776,10 @@ fn classify_inner(
     let mut scan = TerminologyScan { limits, steps: 0 };
     for (i, &ax) in rows.iter().enumerate() {
         scan.step()?;
-        if !logical(ax) || eliminated_datatypes.contains(&i) {
+        if !logical(ax)
+            || eliminated_datatypes.contains(&i)
+            || private.as_ref().is_some_and(|p| p.removes(ax))
+        {
             continue;
         }
         object_assertions += usize::from(matches!(ax, K::ObjectPropertyAssertion(..)));
@@ -5759,11 +5869,20 @@ fn classify_inner(
             s.push(&mut triggers, ax)?;
         }
     }
-    if triggers.is_empty() && eliminated_datatypes.is_empty() {
+    if let Some(plan) = &private {
+        for k in &plan.declarations {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            s.push(&mut base, k)?;
+        }
+    }
+    if private.is_none() && triggers.is_empty() && eliminated_datatypes.is_empty() {
         return Ok(None);
     }
     let mut names: Vec<K> = Vec::new();
-    if !triggers.is_empty()
+    if private.is_none()
+        && !triggers.is_empty()
         && triggers.len() <= 64
         && rows.len() > FULL_TABLEAU_CAP
         && inactive::exact(&base, &triggers, &s)?
@@ -6008,6 +6127,10 @@ fn classify_inner(
                   mut stats: Stats,
                   with: usize|
      -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
+        // Only original-signature settlement can publish a private plan.
+        if private.is_some() {
+            return Ok(None);
+        }
         // the meter holds the answer's saturation, and its taxonomy is live beside it
         let live_bytes = beside(&meter).saturating_add(tax.estimated_bytes());
         let mut outside = session.outside(rows, live_bytes)?;
@@ -6039,7 +6162,7 @@ fn classify_inner(
 
     // After datatype elimination or a checked projection, one Horn
     // run may already answer all named hierarchy and type queries.
-    if triggers.is_empty() {
+    if private.is_none() && triggers.is_empty() {
         let Some((answer, consistent, tax, stats, with)) = run(&[], &[], true, &mut effort.runs)?
         else {
             return Ok(None);
@@ -6147,7 +6270,8 @@ fn classify_inner(
         match run_on_outcome(&base, &lower, &[], true, &mut effort.runs)? {
             RunOutcome::Done(answer) => answer,
             RunOutcome::Declined(excluded)
-                if !excluded.is_empty()
+                if private.is_none()
+                    && !excluded.is_empty()
                     && allow_tableau
                     && fallback_consistent
                     && rows.len() <= FULL_TABLEAU_CAP =>
@@ -6294,8 +6418,9 @@ fn classify_inner(
         && limits.dl_attempt_width.is_none()
         && limits.max_memory.is_none_or(|m| m >= 256 << 20);
     let capture = |low: &Live<'_>| {
-        if direct && low.sat.index.is_some() {
-            publish::capture(&low.sat, &s)
+        if (direct || private.is_some()) && low.sat.index.is_some() && !low.sat.dirty {
+            let extra = private.as_ref().map_or(&[][..], |p| p.roles.as_slice());
+            publish::capture(&low.sat, extra, &s)
         } else {
             Ok(None)
         }
@@ -6318,7 +6443,7 @@ fn classify_inner(
     };
 
     let first_closure_bytes = meter.mark() - before_closure;
-    if subset.is_none()
+    if private.is_none() && subset.is_none()
         && !refined_unions
         // Both Horn directions must have survived variant's filtering.
         && lower.len() == triggers.len().saturating_mul(2)
@@ -6353,7 +6478,8 @@ fn classify_inner(
     // pairs are bounded, try settling directly via the SROIQ(D) tableau (with CompleteAbox,
     // pseudo-model merging, model caching, and multi-threading) under a bounded work cap before
     // spending dozens of Horn upper-bound runs. Any decline falls straight through below.
-    if allow_tableau
+    if private.is_none()
+        && allow_tableau
         && (subset.is_some()
             || (triggers.len() > 4
                 && (rows.len() >= EARLY_TABLEAU_MIN_AXIOMS || triggers.len() >= 16)))
@@ -6523,7 +6649,8 @@ fn classify_inner(
         && role_choices >= 64
         && role_choices >= triggers.len().div_ceil(2);
     let mut picks = usize::from(
-        !skip_plain_uppers
+        private.is_none()
+            && !skip_plain_uppers
             && !prefer_profiles
             && !ScanStop::finish(enumeration_refutes_plain(rows, &triggers, &s))?.unwrap_or(false),
     );
@@ -6919,7 +7046,8 @@ fn classify_inner(
             let Some(slots) = split::slots(&triggers, &s)? else {
                 return Ok(None);
             };
-            if slots.is_empty()
+            if private.is_none()
+                && slots.is_empty()
                 && (neg_univ_heavy
                     // With many individuals and no consistent global choice,
                     // reserve the remaining work for profile-specific picks.
@@ -6948,22 +7076,64 @@ fn classify_inner(
             else {
                 return Ok(None);
             };
-            if slots.is_empty() && heads.is_empty() {
+            if private.is_none() && slots.is_empty() && heads.is_empty() {
                 return Ok(None);
             }
 
             // The bound holds the last lower bound, as a guarded bound does, so that a
             // class that the lower bound proves below the head of a guarded inclusion
             // is below it in every model of the bound.
-            s.grow((base.len() + lower.len()) * size_of::<&K>())?;
-            let mut held: Vec<&K> = Vec::with_capacity(base.len() + lower.len());
-            held.extend(base.iter().copied());
-            held.extend(lower.iter());
+            // W includes every witness *before* computing the marks, even
+            // on a cache rebuild. Anonymous witnesses receive all marks
+            // and are projected away by fold_sat's named traversal.
+            let witnesses;
+            let mut anonymous = Vec::new();
+            let nameless = if let Some(plan) = &private {
+                let Some(made) = ScanStop::finish(plan.witnesses(&s))? else {
+                    return Ok(None);
+                };
+                witnesses = made;
+                s.reserve(&mut anonymous, plan.groups)?;
+                for k in &witnesses {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    if let K::ClassAssertion(C::Class(_), w) = k {
+                        anonymous.push(w);
+                    }
+                }
+                &anonymous
+            } else {
+                witnesses = Vec::new();
+                &nameless
+            };
+            let mut held = Vec::new();
+            let Some(total) = base
+                .len()
+                .checked_add(witnesses.len())
+                .and_then(|n| n.checked_add(lower.len()))
+            else {
+                return Ok(None);
+            };
+            if private.is_some() {
+                s.reserve(&mut held, total)?;
+                for k in base.iter().copied().chain(&witnesses).chain(&lower) {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    held.push(k);
+                }
+            } else {
+                s.grow(total * size_of::<&K>())?;
+                held = Vec::with_capacity(total);
+                held.extend(base.iter().copied());
+                held.extend(lower.iter());
+            }
             let Some(mut plain) = split::plain(
                 &slots,
                 &heads,
                 &held,
-                base.len(),
+                total - lower.len(),
                 triggers,
                 &low_tax,
                 &low_rows,
@@ -7020,7 +7190,7 @@ fn classify_inner(
                     None,
                     &individuals,
                     &low_types,
-                    &nameless,
+                    nameless,
                     &s,
                 ) {
                     Ok(Some(bm)) => Some(bm),
@@ -7326,7 +7496,7 @@ fn classify_inner(
                                     None,
                                     &individuals,
                                     &low_types,
-                                    &nameless,
+                                    nameless,
                                     &s,
                                 )?
                                 else {
@@ -7375,7 +7545,7 @@ fn classify_inner(
                         root_alt_cfg.as_ref(),
                         &individuals,
                         &low_types,
-                        &nameless,
+                        nameless,
                         &s,
                     )?
                     else {
@@ -7418,6 +7588,12 @@ fn classify_inner(
                 }
                 let up = match outcome {
                     RunSatOutcome::Done(up, true) => up,
+                    RunSatOutcome::Done(_, false) if trial.is_some() && cap.count == 0 => {
+                        if let (Some(t), Some(plan)) = (trial, &private) {
+                            t.clash.set(plan.can_retry());
+                        }
+                        return Ok(SplitRun::Stop);
+                    }
                     RunSatOutcome::Done(_, false) | RunSatOutcome::Declined => {
                         return Ok(SplitRun::Ran {
                             width,
@@ -7430,12 +7606,23 @@ fn classify_inner(
                         return Ok(SplitRun::Stop);
                     }
                 };
+                if private.is_some()
+                    && cap.count == 0
+                    && (classes_only
+                        || !split_top_ready(&up.sat, limits)?
+                        || up.sat.is_bottom(index::TOP))
+                {
+                    return Ok(SplitRun::Stop);
+                }
                 // the bound proves the ontology consistent from a model with an element
                 // of a probe, which an ontology without an individual needs
                 if up
                     .sat
                     .met_class_ex(&guarded::probe(crate::vocab::OWL_THING))
-                    .is_some_and(|e| up.sat.is_bottom(e))
+                    .is_some_and(|e| {
+                        up.sat.is_bottom(e)
+                            || (private.is_some() && cap.count == 0 && !started(&up.sat, e))
+                    })
                 {
                     return Ok(SplitRun::Ran {
                         width,
@@ -7558,7 +7745,14 @@ fn classify_inner(
                     (None, None)
                 };
                 let variant = if retry { best_pick } else { pick };
-                match run_split(cur_pick, variant, None, None, global, root, cap, runs)? {
+                let result = run_split(cur_pick, variant, None, None, global, root, cap, runs)?;
+                // A second pick cannot repair a missing first upper or
+                // an unknown type row on a detached plan.
+                if private.is_some() && (cap.count == 0 || cap.apart() || cap.broken) {
+                    cap.broken = true;
+                    return Ok(None);
+                }
+                match result {
                     SplitRun::Stop => {
                         stalled_split = true;
                         break;
@@ -11026,6 +11220,76 @@ fn classify_inner(
         })
     };
 
+    if let Some(plan) = &private {
+        if !guardable || roles.is_none() {
+            return Ok(None);
+        }
+        drop(saved_low.take());
+        split_round(&mut cap, &mut effort.runs)?;
+        if cap.broken || cap.count == 0 || cap.apart() {
+            return Ok(None);
+        }
+        // Both settlement routes read the original rows, including D.
+        // A small terminology module can settle a class question even
+        // when the batch would need to index the entire original ABox.
+        let proofs = if cap.has_open() {
+            let mut proved = None;
+            let (unsat, open_classes, _, _) = cap.open_work();
+            if plain_roles
+                && unsat.saturating_add(open_classes) <= SMALL_OPEN
+                && prefer_early_terminology(
+                    rows.len(),
+                    individuals.len(),
+                    individual_free_terminology,
+                )
+            {
+                let open = cap.open(&low_tax, &low_rows, &s)?;
+                proved = settle(
+                    &open,
+                    &cap,
+                    false,
+                    &mut effort.runs,
+                    &mut effort.settled,
+                    &mut effort.tableau,
+                )?;
+                meter.free(vec_bytes(&open));
+            }
+            if let Some(rows) = proved {
+                rows
+            } else {
+                effort.settled = 0;
+                effort.tableau = 0;
+                let Some(rows) = settle_batched(
+                    &cap,
+                    &mut effort.runs,
+                    &mut effort.settled,
+                    &mut effort.tableau,
+                )?
+                else {
+                    return Ok(None);
+                };
+                rows
+            }
+        } else {
+            Rows::default()
+        };
+        let Some(names) = publish::restore(&individuals, &plan.subjects, &mut low_types, &s)?
+        else {
+            return Ok(None);
+        };
+        let answer = publish::Settlement {
+            low: &low_tax,
+            names: &names,
+            types: &low_types,
+            proved: &proofs.axioms,
+        }
+        .publish(sat, roles.take(), rows, session, retained, start, &s)?;
+        if answer.is_some() {
+            effort.split = cap.split;
+        }
+        return Ok(answer);
+    }
+
     // Prefer guarding all existentials, then just functional ones, then
     // keep every restriction intact while still choosing by profile.
     let assigned_guard = |cap: &mut Cap, runs: &mut usize| -> Result<bool, Error> {
@@ -11580,6 +11844,7 @@ mod bottom;
 pub(super) mod finite;
 mod guarded;
 mod inactive;
+pub(super) mod private_abox;
 mod publish;
 mod settlement;
 mod split;

@@ -2,6 +2,19 @@
 use super::*;
 use std::cell::Cell;
 
+/// The private bounds share one ceiling across planning, all component
+/// runs, settlement and publication, even on the large-input route.
+pub(super) fn private_limits(limits: &Limits) -> Limits {
+    let cap = HORN_MEMORY_CEILING
+        .min(limits.horn_memory.unwrap_or(usize::MAX))
+        .min(limits.max_memory.unwrap_or(usize::MAX));
+    Limits {
+        horn_memory: Some(cap),
+        max_memory: Some(cap),
+        ..limits.clone()
+    }
+}
+
 pub(super) struct Session<'l> {
     pub(super) limits: &'l Limits,
     pub(super) admitted: &'l std::sync::Arc<AtomicUsize>,

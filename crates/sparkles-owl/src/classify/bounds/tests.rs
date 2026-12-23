@@ -23,7 +23,7 @@ pub(super) fn classify(rows: &[&K], limits: &Limits) -> (Classification, Saturat
 }
 
 /// The taxonomy as the equivalent classes of each node and its direct superclasses.
-fn lines(t: &Taxonomy) -> BTreeSet<String> {
+pub(super) fn lines(t: &Taxonomy) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for n in t.nodes() {
         let Some(first) = n.classes.first() else {
@@ -7502,6 +7502,7 @@ fn universal_union_choices_try_the_assigned_guard_before_global_picks() {
         &mut effort,
         false,
         None,
+        None,
     )
     .unwrap()
     .expect("complete bounds");
@@ -7600,9 +7601,19 @@ fn full_lower_refines_a_seed_missing_bottom_local_disjointness() {
     };
     let mut effort = Effort::default();
     let mut sat = Saturation::new();
-    let (ok, tax, _) = classify_inner(&mut sat, &rows, &session, 0, true, &mut effort, false, None)
-        .unwrap()
-        .unwrap();
+    let (ok, tax, _) = classify_inner(
+        &mut sat,
+        &rows,
+        &session,
+        0,
+        true,
+        &mut effort,
+        false,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert!(ok && tax.is_subclass(&class("Root"), &class("Right")));
     assert!(!tax.is_subclass(&class("Choice"), &class("Right")));
     assert_eq!(effort.tableau, 0);

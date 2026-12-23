@@ -319,6 +319,7 @@ pub(super) fn classify(
         effort,
         assigned,
         None,
+        None,
     )?
     else {
         return Ok(None);

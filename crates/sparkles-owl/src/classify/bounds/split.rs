@@ -239,12 +239,16 @@ fn and(cs: impl IntoIterator<Item = C>) -> C {
 }
 
 /// The class of a filler that a slot takes: a named class, with `owl:Thing` for none.
-fn named(f: &Option<Box<C>>) -> Option<Class> {
+fn filler_iri(f: &Option<Box<C>>) -> Option<&str> {
     match f.as_deref() {
-        None => Some(Class::thing()),
-        Some(C::Class(k)) if k.as_str() != crate::vocab::OWL_NOTHING => Some(k.clone()),
+        None => Some(crate::vocab::OWL_THING),
+        Some(C::Class(k)) if k.as_str() != crate::vocab::OWL_NOTHING => Some(k.as_str()),
         _ => None,
     }
+}
+
+fn named(f: &Option<Box<C>>) -> Option<Class> {
+    filler_iri(f).map(Class::new)
 }
 
 struct Slot {
@@ -263,7 +267,8 @@ struct Slot {
 #[derive(Default)]
 pub(super) struct Slots {
     list: Vec<Slot>,
-    index: BTreeMap<(ObjectPropertyExpression, Class), u32>,
+    // Sorted slot numbers permit borrowed lookups without copying either IRI.
+    index: Vec<usize>,
 }
 
 impl Slots {
@@ -271,10 +276,19 @@ impl Slots {
         self.list.is_empty()
     }
 
+    fn position(&self, p: &ObjectPropertyExpression, name: &str) -> Result<usize, usize> {
+        self.index.binary_search_by(|&a| {
+            let slot = &self.list[a];
+            slot.property
+                .cmp(p)
+                .then_with(|| slot.filler.as_str().cmp(name))
+        })
+    }
+
     fn of(&self, p: &ObjectPropertyExpression, f: &Option<Box<C>>) -> Option<(usize, u32)> {
-        let class = named(f)?;
-        let &a = self.index.get(&(p.clone(), class))?;
-        Some((a as usize, self.list[a as usize].parts))
+        // Lookup is also used by the allocation-free marking preflight.
+        let a = self.index[self.position(p, filler_iri(f)?).ok()?];
+        Some((a, self.list[a].parts))
     }
 
     fn filler(&self, a: usize) -> C {
@@ -714,7 +728,7 @@ pub(super) struct Plain<'a> {
     /// non-slot counting), `Some(r_slot_in)` holds the sub-property closure of the slot
     /// properties so `made()` is attached only to `r_slot_in` existential/assertion sites
     /// instead of every class, existential, and individual in the ontology.
-    made_roles: Option<BTreeSet<ObjectPropertyExpression>>,
+    made_roles: Option<FxHashSet<ObjectPropertyExpression>>,
     /// the names of the lower bound's classes, when the taxonomy is long enough for the
     /// marks of every axiom to pay for a table and the meter admits one
     names: Option<NameIndex>,
@@ -852,9 +866,8 @@ impl Plain<'_> {
 
 /// A walk of the class expressions of an axiom with their polarities.
 struct Walk<'a> {
-    /// Extra expressions in a counted split stay charged until the rewritten
-    /// axiom transfers to the output. A marking walk never expands parts.
-    admit_parts: Option<&'a mut dyn FnMut(usize) -> Option<()>>,
+    /// Holds expansions beyond the input copy through transfer to the output.
+    admit_extra: &'a mut dyn FnMut(usize) -> Option<()>,
     slots: &'a Slots,
     plain: Option<&'a Plain<'a>>,
     root_alt: Option<&'a RootAlt>,
@@ -908,7 +921,7 @@ impl Walk<'_> {
             .saturating_add(filler)
             .saturating_add(dl_reduce::btree_set_bytes::<C>(count))
             .saturating_add(dl_reduce::btree_set_bytes::<C>(count + 1));
-        (self.admit_parts.as_mut()?)(bytes)?;
+        (self.admit_extra)(bytes)?;
         self.changed = true;
         let f = self.slots.filler(a);
         Some(and((1..=n).map(|k| {
@@ -1221,6 +1234,48 @@ impl Walk<'_> {
         }
     }
 
+    /// Besides the input copy, a creation site can build a probe from the
+    /// filler IRI, or combine the filler with at most one guard per zone.
+    /// Allow both intersection trees while flattening, the guard selection
+    /// and operand vectors, and one role-scoped mark.
+    fn admit_marks(&mut self, filler: Option<&C>) -> Option<()> {
+        let (arity, guards, name) = match filler {
+            Some(C::ObjectIntersectionOf(cs)) => (cs.len(), self.plain?.zones.len(), 0),
+            Some(C::Class(k)) => (1, 1, k.as_str().len()),
+            _ => (1, 1, 0),
+        };
+        let n = guards.checked_add(2)?;
+        let count = arity.checked_add(n)?;
+        let bytes = dl_reduce::btree_set_bytes::<C>(count)
+            .checked_mul(2)?
+            .checked_add(count.checked_mul(4 * size_of::<C>())?)?
+            .checked_add(n.checked_mul(MARK_BYTES)?)?
+            .checked_add(name.checked_mul(4)?)?;
+        (self.admit_extra)(bytes)
+    }
+
+    fn admit_witnesses(
+        &mut self,
+        p: &ObjectPropertyExpression,
+        filler: &Class,
+        count: usize,
+    ) -> Option<()> {
+        let n = self.plain?.zones.len().checked_add(3)?;
+        let per = p
+            .named()
+            .as_str()
+            .len()
+            .checked_add(filler.as_str().len())?
+            .checked_add(size_of::<C>())?
+            .checked_add(dl_reduce::btree_set_bytes::<C>(n))?
+            .checked_add(n.checked_mul(MARK_BYTES + 4 * size_of::<C>())?)?;
+        (self.admit_extra)(
+            count
+                .checked_mul(per)?
+                .checked_add(dl_reduce::btree_set_bytes::<C>(count))?,
+        )
+    }
+
     /// The expression with every restriction that makes an element marked. `None` for
     /// an expression that the bound does not take, one with a universal or an at-most
     /// restriction in a negative position, and past the bound on nodes.
@@ -1254,13 +1309,19 @@ impl Walk<'_> {
                         .and_then(|map| map.get(&(h, fn_id)))
                 {
                     self.changed = true;
+                    self.admit_witnesses(p, fc, 1)?;
                     return Some(self.witness_filler(a, k, p, fc));
                 }
                 self.holder = None;
                 let f = self.mark(f, pos);
                 self.holder = saved_holder;
                 let f = f?;
-                let f = if pos { self.made_for(p, f) } else { f };
+                let f = if pos {
+                    self.admit_marks(Some(&f))?;
+                    self.made_for(p, f)
+                } else {
+                    f
+                };
                 C::ObjectSomeValuesFrom(p.clone(), Box::new(f))
             }
             C::ObjectAllValuesFrom(p, f) => {
@@ -1275,10 +1336,12 @@ impl Walk<'_> {
             C::ObjectMinCardinality(n, p, f) if pos && *n >= 1 => match self.slots.of(p, f) {
                 Some((a, parts)) if (2..=parts).contains(n) => {
                     self.changed = true;
+                    self.admit_witnesses(p, &self.slots.list[a].filler, *n as usize)?;
                     and((1..=*n).map(|k| self.witness(a, k, p)))
                 }
                 _ => {
                     self.holder = None;
+                    self.admit_marks(f.as_deref())?;
                     let f = match f {
                         Some(f) => self.mark(f, pos),
                         None => Some(thing()),
@@ -1307,47 +1370,21 @@ impl Walk<'_> {
                     return None;
                 }
                 self.holder = None;
-                let least = self.mark(&C::ObjectMinCardinality(*n, p.clone(), f.clone()), true);
+                // One result, one temporary restriction, and the second
+                // result may overlap. The input grant covers the first.
+                (self.admit_extra)(
+                    dl_reduce::ce_retained_bytes(e)
+                        .checked_mul(2)?
+                        .checked_add(dl_reduce::btree_set_bytes::<C>(PARTS as usize + 1))?,
+                )?;
+                let least = self.mark(&C::ObjectMinCardinality(*n, p.clone(), f.clone()), true)?;
                 let most = self.mark(&C::ObjectMaxCardinality(*n, p.clone(), f.clone()), true);
                 self.holder = saved_holder;
                 self.changed = true;
-                and([least?, most?])
+                and([least, most?])
             }
             other => other.clone(),
         })
-    }
-
-    /// Notes each at-most restriction of two or more over a named filler in a positive
-    /// position.
-    fn collect(
-        e: &C,
-        pos: bool,
-        left: &mut usize,
-        found: &mut Vec<(ObjectPropertyExpression, Class, u32)>,
-    ) -> Option<()> {
-        *left = left.checked_sub(1)?;
-        match e {
-            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
-                for c in cs {
-                    Self::collect(c, pos, left, found)?;
-                }
-            }
-            C::ObjectComplementOf(c) => Self::collect(c, !pos, left, found)?,
-            C::ObjectSomeValuesFrom(_, f) | C::ObjectAllValuesFrom(_, f) => {
-                Self::collect(f, pos, left, found)?
-            }
-            C::ObjectMinCardinality(_, _, Some(f)) => Self::collect(f, pos, left, found)?,
-            C::ObjectMaxCardinality(n, p, f) | C::ObjectExactCardinality(n, p, f)
-                if pos && (2..=PARTS).contains(n) && named(f).is_some() =>
-            {
-                if let Some(class) = named(f) {
-                    found.push((p.clone(), class, *n));
-                }
-            }
-            C::ObjectMaxCardinality(_, _, Some(f)) => Self::collect(f, !pos, left, found)?,
-            _ => {}
-        }
-        Some(())
     }
 }
 
@@ -1547,104 +1584,194 @@ pub(super) fn has_counted_pair(triggers: &[&K]) -> bool {
     max_props.iter().any(|p| min_props.contains(p))
 }
 
+/// Borrow the property, filler and holder together. A rejected axiom
+/// contributes no slots and needs no owned copy of any IRI.
+struct Candidate<'a> {
+    property: &'a ObjectPropertyExpression,
+    filler: &'a str,
+    holder: Option<&'a Class>,
+    parts: u32,
+}
+
+struct SlotScan<'a, 'm> {
+    found: Vec<Candidate<'a>>,
+    temporary: Held<'m>,
+    left: usize,
+}
+
+impl<'a> SlotScan<'a, '_> {
+    fn collect(
+        &mut self,
+        e: &'a C,
+        pos: bool,
+        holder: Option<&'a Class>,
+        s: &Scratch<'_>,
+    ) -> Result<bool, ScanStop> {
+        s.scan_step()?;
+        if self.left == 0 {
+            return Ok(false);
+        }
+        self.left -= 1;
+        match e {
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                for c in cs {
+                    if !self.collect(c, pos, holder, s)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            C::ObjectComplementOf(c) => return self.collect(c, !pos, holder, s),
+            C::ObjectSomeValuesFrom(_, f)
+            | C::ObjectAllValuesFrom(_, f)
+            | C::ObjectMinCardinality(_, _, Some(f)) => return self.collect(f, pos, holder, s),
+            C::ObjectMaxCardinality(n, p, f) | C::ObjectExactCardinality(n, p, f) => {
+                if pos
+                    && (2..=PARTS).contains(n)
+                    && let Some(filler) = filler_iri(f)
+                {
+                    self.temporary.push_vec(
+                        &mut self.found,
+                        Candidate {
+                            property: p,
+                            filler,
+                            holder,
+                            parts: *n,
+                        },
+                        s,
+                    )?;
+                } else if let C::ObjectMaxCardinality(_, _, Some(f)) = e {
+                    return self.collect(f, !pos, holder, s);
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    // Visit the same polarities as rewritten without materializing its
+    // throwaway axioms, in particular the union of a disjoint union.
+    fn read(&mut self, ax: &'a K, s: &Scratch<'_>) -> Result<bool, ScanStop> {
+        self.found.clear();
+        self.left = EXPR_NODES;
+        if let Some(read) = inclusions(ax) {
+            for (l, r) in read {
+                let holder = match l {
+                    C::Class(k) => Some(k),
+                    _ => None,
+                };
+                if !self.collect(r, true, holder, s)? || !self.collect(l, false, None, s)? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            match ax {
+                K::DisjointUnion(_, cs) | K::DisjointClasses(cs) => {
+                    if matches!(ax, K::DisjointUnion(..)) {
+                        self.left -= 1;
+                        let mut prev = None;
+                        for c in cs {
+                            s.scan_step()?;
+                            if prev != Some(c) && !self.collect(c, true, None, s)? {
+                                return Ok(false);
+                            }
+                            prev = Some(c);
+                        }
+                        for c in cs {
+                            if !self.collect(c, false, None, s)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    for c in cs {
+                        if !self.collect(c, false, None, s)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                K::ObjectPropertyDomain(_, c)
+                | K::ObjectPropertyRange(_, c)
+                | K::DataPropertyDomain(_, c)
+                | K::ClassAssertion(c, _) => {
+                    return self.collect(c, true, None, s);
+                }
+                K::HasKey(c, ..) => return self.collect(c, false, None, s),
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// The slots of the axioms that are not Horn, each with the named classes that an axiom
 /// places below one of its restrictions. `None` past the call's bounds.
 pub(super) fn slots(triggers: &[&K], s: &Scratch<'_>) -> Result<Option<Slots>, Error> {
+    let mark = s.meter.mark();
+    let result = ScanStop::finish(collect_slots(triggers, s));
+    if !matches!(result, Ok(Some(_))) {
+        s.meter.settle(mark, 0, 0);
+    }
+    result
+}
+
+fn collect_slots(triggers: &[&K], s: &Scratch<'_>) -> Result<Slots, ScanStop> {
     let mut out = Slots::default();
-    // each restriction found with the class that holds it, when the axiom names one
-    let mut found: Vec<(ObjectPropertyExpression, Class, u32)> = Vec::new();
-    let mut held: Vec<(usize, Option<&Class>)> = Vec::new();
-    let mut none: Vec<K> = Vec::new();
+    let mut scan = SlotScan {
+        found: Vec::new(),
+        temporary: Held::new(s.meter),
+        left: 0,
+    };
     for &ax in triggers {
-        found.clear();
-        held.clear();
-        let mut left = EXPR_NODES;
-        let read = match inclusions(ax) {
-            Some(read) => {
-                let mut all = Some(());
-                for (l, r) in read {
-                    let before = found.len();
-                    let holder = match l {
-                        C::Class(k) => Some(k),
-                        _ => None,
-                    };
-                    if Walk::collect(r, true, &mut left, &mut found).is_none() {
-                        all = None;
-                    }
-                    held.push((found.len() - before, holder));
-                    let before = found.len();
-                    if Walk::collect(l, false, &mut left, &mut found).is_none() {
-                        all = None;
-                    }
-                    held.push((found.len() - before, None));
-                }
-                all
-            }
-            None => {
-                let read = rewritten(
-                    ax,
-                    &mut |e, pos| {
-                        Walk::collect(e, pos, &mut left, &mut found)?;
-                        Some(thing())
-                    },
-                    &mut none,
-                );
-                none.clear();
-                held.push((found.len(), None));
-                read
-            }
-        };
-        if !s.spend(1 + EXPR_NODES - left)? {
-            return Ok(None);
-        }
-        if read.is_none() {
+        s.scan_step()?;
+        if !scan.read(ax, s)? {
             continue;
         }
-        let mut holders = held
-            .iter()
-            .flat_map(|&(n, holder)| std::iter::repeat_n(holder, n));
-        for (property, filler, n) in found.drain(..) {
-            let holder = holders.next().flatten();
-            let key = (property, filler);
-            let a = match out.index.get(&key) {
-                Some(&a) => a as usize,
-                None => {
+        for Candidate {
+            property,
+            filler,
+            holder,
+            parts,
+        } in scan.found.drain(..)
+        {
+            s.scan_step()?;
+            let a = match out.position(property, filler) {
+                Ok(i) => out.index[i],
+                Err(i) => {
                     if out.list.len() >= SLOTS {
-                        return Ok(None);
+                        return Err(ScanStop::Over);
                     }
-                    // the slot is held twice, by the list and by the index
                     s.grow(
-                        2 * (key.1.as_str().len()
-                            + key.0.named().as_str().len()
-                            + size_of::<Slot>()),
+                        filler
+                            .len()
+                            .checked_add(property.named().as_str().len())
+                            .ok_or(ScanStop::Over)?,
                     )?;
                     let a = out.list.len();
-                    s.push(
-                        &mut out.list,
-                        Slot {
-                            property: key.0.clone(),
-                            filler: key.1.clone(),
-                            parts: n,
-                            holders: Vec::new(),
-                            open: false,
-                        },
-                    )?;
-                    out.index.insert(key, a as u32);
+                    s.reserve(&mut out.index, 1)?;
+                    s.reserve(&mut out.list, 1)?;
+                    out.index.insert(i, a);
+                    out.list.push(Slot {
+                        property: property.clone(),
+                        filler: Class::new(filler),
+                        parts,
+                        holders: Vec::new(),
+                        open: false,
+                    });
                     a
                 }
             };
             let slot = &mut out.list[a];
-            slot.parts = slot.parts.min(n);
+            slot.parts = slot.parts.min(parts);
             match holder {
                 Some(holder) => {
                     s.grow(holder.as_str().len())?;
-                    s.push(&mut slot.holders, holder.clone())?;
+                    s.reserve(&mut slot.holders, 1)?;
+                    slot.holders.push(holder.clone());
                 }
                 None => slot.open = true,
             }
         }
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 /// Whether a guarded inclusion is one in a union.
@@ -2684,7 +2811,7 @@ pub(super) fn parted(
             }
         };
         let mut walk = Walk {
-            admit_parts: Some(&mut admit_parts),
+            admit_extra: &mut admit_parts,
             slots,
             plain: None,
             root_alt: None,
@@ -3058,6 +3185,9 @@ fn slot_ranges(
         }
     }
     while let Some((p, direction)) = stack.pop() {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
         if let Some(next) = edges.get(p) {
             for &(name, flip) in next {
                 let q = (name, direction ^ flip);
@@ -3078,11 +3208,101 @@ fn slot_ranges(
     Ok(true)
 }
 
+/// Share the work and polling cadence across rows, even for declarations
+/// and short witness assertions. The per-expression limit only decides
+/// whether to abandon the isolation optimization.
+fn count_isolation<'a>(
+    input: impl Iterator<Item = &'a K>,
+    counts: &mut BTreeMap<&Class, usize>,
+    s: &Scratch<'_>,
+) -> Result<(), ScanStop> {
+    let count = |root: &C, counts: &mut BTreeMap<&Class, usize>| {
+        let mut steps = 0;
+        if s.expr_any(root, |e| {
+            steps += 1;
+            if let C::Class(c) = e
+                && let Some(n) = counts.get_mut(c)
+            {
+                *n += 1;
+            }
+            Ok(steps > EXPR_NODES)
+        })? {
+            // No class is eligible when the scan is incomplete.
+            counts.clear();
+        }
+        Ok::<(), ScanStop>(())
+    };
+    for ax in input {
+        s.scan_step()?;
+        match ax {
+            K::SubClassOf(a, b) => {
+                count(a, counts)?;
+                count(b, counts)?;
+            }
+            K::EquivalentClasses(cs) => {
+                for c in cs {
+                    count(c, counts)?;
+                }
+            }
+            K::DisjointUnion(_, cs) | K::DisjointClasses(cs) => {
+                if let K::DisjointUnion(c, _) = ax {
+                    counts.remove(c);
+                }
+                for c in cs {
+                    count(c, counts)?;
+                }
+            }
+            K::ClassAssertion(c, _)
+            | K::ObjectPropertyDomain(_, c)
+            | K::ObjectPropertyRange(_, c)
+            | K::DataPropertyDomain(_, c)
+            | K::HasKey(c, ..) => count(c, counts)?,
+            _ => {}
+        }
+        if counts.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Reads from the lower bound's taxonomy and rows which classes take the marks of the
 /// slots and of the guarded inclusions `heads` from an axiom. `None` past the call's
 /// bound on rows.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plain<'a>(
+    slots: &'a Slots,
+    heads: &[Head],
+    held: &[&K],
+    base_len: usize,
+    triggers: &[&K],
+    tax: &'a Taxonomy,
+    rows: &Closure,
+    individuals: &[&NamedIndividual],
+    types: &[u64],
+    s: &Scratch<'_>,
+) -> Result<Option<Plain<'a>>, Error> {
+    let mark = s.meter.mark();
+    let result = plain_inner(
+        slots,
+        heads,
+        held,
+        base_len,
+        triggers,
+        tax,
+        rows,
+        individuals,
+        types,
+        s,
+    );
+    if !matches!(result, Ok(Some(_))) {
+        s.meter.settle(mark, 0, 0);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plain_inner<'a>(
     slots: &'a Slots,
     heads: &[Head],
     held: &[&K],
@@ -3684,68 +3904,14 @@ pub(super) fn plain<'a>(
         }
     }
     if !iso_counts.is_empty() {
-        let count_expr = |root: &C, iso_counts: &mut BTreeMap<&Class, usize>| {
-            let mut st = vec![root];
-            let mut steps = 0usize;
-            while let Some(e) = st.pop() {
-                steps += 1;
-                if steps > EXPR_NODES {
-                    // Conservatively disqualify all candidates on deeply nested expressions.
-                    for v in iso_counts.values_mut() {
-                        *v += 2;
-                    }
-                    return;
-                }
-                match e {
-                    C::Class(c) => {
-                        if let Some(v) = iso_counts.get_mut(c) {
-                            *v += 1;
-                        }
-                    }
-                    C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => st.extend(cs.iter()),
-                    C::ObjectComplementOf(c)
-                    | C::ObjectSomeValuesFrom(_, c)
-                    | C::ObjectAllValuesFrom(_, c) => st.push(c),
-                    C::ObjectMinCardinality(_, _, Some(c))
-                    | C::ObjectMaxCardinality(_, _, Some(c))
-                    | C::ObjectExactCardinality(_, _, Some(c)) => st.push(c),
-                    _ => {}
-                }
-            }
-        };
-        for &ax in held[..base_len].iter().chain(triggers.iter()) {
-            match ax {
-                K::Declaration(_) => {}
-                K::SubClassOf(a, b) => {
-                    count_expr(a, &mut iso_counts);
-                    count_expr(b, &mut iso_counts);
-                }
-                K::EquivalentClasses(cs) => {
-                    for c in cs {
-                        count_expr(c, &mut iso_counts);
-                    }
-                }
-                K::DisjointClasses(cs) => {
-                    for c in cs {
-                        count_expr(c, &mut iso_counts);
-                    }
-                }
-                K::DisjointUnion(c, cs) => {
-                    if let Some(v) = iso_counts.get_mut(c) {
-                        *v += 2;
-                    }
-                    for e in cs {
-                        count_expr(e, &mut iso_counts);
-                    }
-                }
-                K::ClassAssertion(c, _)
-                | K::ObjectPropertyDomain(_, c)
-                | K::ObjectPropertyRange(_, c)
-                | K::DataPropertyDomain(_, c) => count_expr(c, &mut iso_counts),
-                K::HasKey(c, ..) => count_expr(c, &mut iso_counts),
-                _ => {}
-            }
+        #[cfg(test)]
+        WALK_PHASE.set(Some(WalkPhase::Isolation));
+        let input = held[..base_len].iter().chain(triggers).copied();
+        if ScanStop::finish(count_isolation(input, &mut iso_counts, s))?.is_none() {
+            return Ok(None);
         }
+        #[cfg(test)]
+        WALK_PHASE.set(None);
         // Because `held[base_len..]` (`lower`) is derived solely from `held[..base_len]`
         // and `triggers`, a candidate with `iso_counts[X] == 1` appears in no ontology
         // axiom outside its own single pure-union trigger `X ⊑ D1 ⊔ … ⊔ Dk` (or
@@ -4029,32 +4195,39 @@ pub(super) fn plain<'a>(
 /// inverses, symmetry, reflexivity, role chains into the slot, nominals, keys, or shared
 /// non-slot counting). When so, returns the sub-property closure `r_slot_in` so `made()`
 /// need only be attached at `r_slot_in` existential/min-cardinality/assertion sites.
-fn forward_only_made_roles(
-    slots: &Slots,
-    held: &[&K],
-    triggers: &[&K],
+fn forward_only_made_roles<'a>(
+    slots: &'a Slots,
+    held: &[&'a K],
+    triggers: &[&'a K],
     s: &Scratch<'_>,
-) -> Result<Option<BTreeSet<ObjectPropertyExpression>>, Error> {
+) -> Result<Option<FxHashSet<ObjectPropertyExpression>>, Error> {
     if slots.list.is_empty() {
         return Ok(None);
     }
-    let top_prop = ObjectPropertyExpression::Property(ObjectProperty::top());
-    let top_prop_inv = top_prop.inverse();
-    let mut sub_edges: BTreeMap<ObjectPropertyExpression, Vec<ObjectPropertyExpression>> =
-        BTreeMap::new();
-    let mut sup_edges: BTreeMap<ObjectPropertyExpression, Vec<ObjectPropertyExpression>> =
-        BTreeMap::new();
-    // Every role inclusion `u ⊑ v` also implies its inverse mirror `u⁻ ⊑ v⁻`.
-    let mut add_edge = |sub: &ObjectPropertyExpression, sup: &ObjectPropertyExpression| {
-        sub_edges.entry(sup.clone()).or_default().push(sub.clone());
-        sup_edges.entry(sub.clone()).or_default().push(sup.clone());
-        let sub_inv = sub.inverse();
-        let sup_inv = sup.inverse();
-        sub_edges
-            .entry(sup_inv.clone())
-            .or_default()
-            .push(sub_inv.clone());
-        sup_edges.entry(sub_inv).or_default().push(sup_inv);
+    // An edge and its inverse mirror have the same direction change.
+    // Borrow names throughout both searches. Only the final forward set
+    // outlives the graph and needs its own property strings.
+    type Role<'a> = (&'a ObjectProperty, bool);
+    fn role(p: &ObjectPropertyExpression) -> Role<'_> {
+        (
+            p.named(),
+            matches!(p, ObjectPropertyExpression::InverseOf(_)),
+        )
+    }
+    fn inverse(p: &ObjectPropertyExpression) -> Role<'_> {
+        (p.named(), !role(p).1)
+    }
+    fn forward((p, inv): Role<'_>) -> bool {
+        !inv && p.as_str() != crate::vocab::OWL_TOP_OBJECT_PROPERTY
+    }
+    let mut tmp = Held::new(s.meter);
+    let mut sub_edges: FxHashMap<&ObjectProperty, Vec<Role<'_>>> = FxHashMap::default();
+    let mut sup_edges: FxHashMap<&ObjectProperty, Vec<Role<'_>>> = FxHashMap::default();
+    let mut add_edge = |(sub, a): Role<'a>, (sup, b): Role<'a>| -> Result<(), Error> {
+        let subs = tmp.map_entry(&mut sub_edges, sup, s)?;
+        tmp.push_vec(subs, (sub, a ^ b), s)?;
+        let sups = tmp.map_entry(&mut sup_edges, sub, s)?;
+        tmp.push_vec(sups, (sup, a ^ b), s)
     };
     for &ax in held.iter().chain(triggers.iter()) {
         if !s.spend(1)? {
@@ -4062,85 +4235,93 @@ fn forward_only_made_roles(
         }
         match ax {
             K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(a), b) => {
-                add_edge(a, b);
+                add_edge(role(a), role(b))?;
             }
             K::EquivalentObjectProperties(ps) => {
-                if !s.spend(ps.len())? {
-                    return Ok(None);
-                }
-                let list: Vec<&ObjectPropertyExpression> = ps.iter().collect();
-                for w in list.windows(2) {
-                    add_edge(w[0], w[1]);
-                    add_edge(w[1], w[0]);
-                }
-                if list.len() > 2 {
-                    add_edge(list[list.len() - 1], list[0]);
-                    add_edge(list[0], list[list.len() - 1]);
+                let mut members = ps.iter();
+                let Some(first) = members.next() else {
+                    continue;
+                };
+                for other in members {
+                    if !s.spend(2)? {
+                        return Ok(None);
+                    }
+                    add_edge(role(first), role(other))?;
+                    add_edge(role(other), role(first))?;
                 }
             }
             K::InverseObjectProperties(a, b) => {
-                let b_inv = b.inverse();
-                add_edge(a, &b_inv);
-                add_edge(&b_inv, a);
+                add_edge(role(a), inverse(b))?;
+                add_edge(inverse(b), role(a))?;
             }
-            K::SymmetricObjectProperty(p) => {
-                let p_inv = p.inverse();
-                add_edge(p, &p_inv);
-            }
+            K::SymmetricObjectProperty(p) => add_edge(role(p), inverse(p))?,
             K::HasKey(..) | K::InverseFunctionalObjectProperty(_) => return Ok(None),
             _ => {}
         }
     }
-    let mut r_slot_in: BTreeSet<ObjectPropertyExpression> = BTreeSet::new();
-    let mut stack: Vec<ObjectPropertyExpression> = Vec::new();
+    let mut r_slot_in = FxHashSet::default();
+    let mut stack = Vec::new();
     for slot in &slots.list {
+        let p = role(&slot.property);
+        if !s.spend(1)? || !forward(p) {
+            return Ok(None);
+        }
+        if tmp.insert_set(&mut r_slot_in, p, s)? {
+            tmp.push_vec(&mut stack, p, s)?;
+        }
+    }
+    while let Some((p, inv)) = stack.pop() {
+        #[cfg(test)]
+        WALK_PHASE.set((!sub_edges.contains_key(p)).then_some(WalkPhase::SubLeaves));
+        if !s.spend_with_poll_interval(1, 32)? {
+            return Ok(None);
+        }
+        if let Some(subs) = sub_edges.get(p) {
+            for &(name, flip) in subs {
+                let q = (name, inv ^ flip);
+                if !s.spend(1)? || !forward(q) {
+                    return Ok(None);
+                }
+                if tmp.insert_set(&mut r_slot_in, q, s)? {
+                    tmp.push_vec(&mut stack, q, s)?;
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    WALK_PHASE.set(None);
+    let mut r_slot_sup = FxHashSet::default();
+    for &p in &r_slot_in {
         if !s.spend(1)? {
             return Ok(None);
         }
-        if matches!(slot.property, ObjectPropertyExpression::InverseOf(_))
-            || slot.property == top_prop
-            || slot.property == top_prop_inv
-        {
+        tmp.insert_set(&mut r_slot_sup, p, s)?;
+        tmp.push_vec(&mut stack, p, s)?;
+    }
+    while let Some((p, inv)) = stack.pop() {
+        #[cfg(test)]
+        WALK_PHASE.set((!sup_edges.contains_key(p)).then_some(WalkPhase::SupLeaves));
+        if !s.spend_with_poll_interval(1, 32)? {
             return Ok(None);
         }
-        if r_slot_in.insert(slot.property.clone()) {
-            stack.push(slot.property.clone());
-        }
-    }
-    while let Some(p) = stack.pop() {
-        if let Some(subs) = sub_edges.get(&p) {
-            if !s.spend(1 + subs.len())? {
-                return Ok(None);
-            }
-            for sub in subs {
-                if matches!(sub, ObjectPropertyExpression::InverseOf(_))
-                    || *sub == top_prop
-                    || *sub == top_prop_inv
-                {
+        if let Some(sups) = sup_edges.get(p) {
+            for &(name, flip) in sups {
+                let q = (name, inv ^ flip);
+                if !s.spend(1)? {
                     return Ok(None);
                 }
-                if r_slot_in.insert(sub.clone()) {
-                    stack.push(sub.clone());
+                if tmp.insert_set(&mut r_slot_sup, q, s)? {
+                    tmp.push_vec(&mut stack, q, s)?;
                 }
             }
         }
     }
-    let mut r_slot_sup: BTreeSet<ObjectPropertyExpression> = r_slot_in.clone();
-    let mut sstack: Vec<ObjectPropertyExpression> = r_slot_in.iter().cloned().collect();
-    while let Some(p) = sstack.pop() {
-        if let Some(sups) = sup_edges.get(&p) {
-            if !s.spend(1 + sups.len())? {
-                return Ok(None);
-            }
-            for q in sups {
-                if r_slot_sup.insert(q.clone()) {
-                    sstack.push(q.clone());
-                }
-            }
-        }
-    }
+    #[cfg(test)]
+    WALK_PHASE.set(None);
     let check_expr = |root: &C, init_pos: bool| -> Result<bool, Error> {
-        let mut st = vec![(root, init_pos)];
+        let mut hold = Held::new(s.meter);
+        let mut st = Vec::new();
+        hold.push_vec(&mut st, (root, init_pos), s)?;
         let mut steps = 0usize;
         while let Some((e, pos)) = st.pop() {
             steps += 1;
@@ -4150,58 +4331,61 @@ fn forward_only_made_roles(
             match e {
                 C::ObjectOneOf(_) | C::ObjectHasValue(..) => return Ok(false),
                 C::ObjectHasSelf(p) => {
-                    if r_slot_in.contains(p) || r_slot_in.contains(&p.inverse()) {
+                    if r_slot_in.contains(&role(p)) || r_slot_in.contains(&inverse(p)) {
                         return Ok(false);
                     }
                 }
                 C::ObjectSomeValuesFrom(p, f) => {
-                    if pos && r_slot_sup.contains(&p.inverse()) {
+                    if pos && r_slot_sup.contains(&inverse(p)) {
                         return Ok(false);
                     }
-                    st.push((f, pos));
+                    hold.push_vec(&mut st, (f, pos), s)?;
                 }
                 C::ObjectAllValuesFrom(_, f) => {
-                    st.push((f, pos));
+                    hold.push_vec(&mut st, (f, pos), s)?;
                 }
                 C::ObjectMinCardinality(_, p, f) => {
-                    if pos && r_slot_sup.contains(&p.inverse()) {
+                    if pos && r_slot_sup.contains(&inverse(p)) {
                         return Ok(false);
                     }
                     if let Some(f) = f {
-                        st.push((f, pos));
+                        hold.push_vec(&mut st, (f, pos), s)?;
                     }
                 }
                 C::ObjectMaxCardinality(_, p, f) => {
                     if pos {
-                        if r_slot_sup.contains(&p.inverse()) {
+                        if r_slot_sup.contains(&inverse(p)) {
                             return Ok(false);
                         }
-                        if r_slot_sup.contains(p) && slots.of(p, f).is_none() {
+                        if r_slot_sup.contains(&role(p)) && slots.of(p, f).is_none() {
                             return Ok(false);
                         }
                     }
                     if let Some(f) = f {
-                        st.push((f, !pos));
+                        hold.push_vec(&mut st, (f, !pos), s)?;
                     }
                 }
                 C::ObjectExactCardinality(_, p, f) => {
-                    if r_slot_sup.contains(&p.inverse()) {
+                    if r_slot_sup.contains(&inverse(p)) {
                         return Ok(false);
                     }
-                    if r_slot_sup.contains(p) && slots.of(p, f).is_none() {
+                    if r_slot_sup.contains(&role(p)) && slots.of(p, f).is_none() {
                         return Ok(false);
                     }
                     if let Some(f) = f {
-                        st.push((f, true));
-                        st.push((f, false));
+                        hold.push_vec(&mut st, (f, true), s)?;
+                        hold.push_vec(&mut st, (f, false), s)?;
                     }
                 }
                 C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
                     for c in cs {
-                        st.push((c, pos));
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        hold.push_vec(&mut st, (c, pos), s)?;
                     }
                 }
-                C::ObjectComplementOf(c) => st.push((c, !pos)),
+                C::ObjectComplementOf(c) => hold.push_vec(&mut st, (c, !pos), s)?,
                 _ => {}
             }
         }
@@ -4213,26 +4397,26 @@ fn forward_only_made_roles(
         }
         match ax {
             K::InverseObjectProperties(a, b) => {
-                if r_slot_sup.contains(a)
-                    || r_slot_sup.contains(b)
-                    || r_slot_sup.contains(&a.inverse())
-                    || r_slot_sup.contains(&b.inverse())
+                if r_slot_sup.contains(&role(a))
+                    || r_slot_sup.contains(&role(b))
+                    || r_slot_sup.contains(&inverse(a))
+                    || r_slot_sup.contains(&inverse(b))
                 {
                     return Ok(None);
                 }
             }
             K::SymmetricObjectProperty(p) | K::FunctionalObjectProperty(p) => {
-                if r_slot_sup.contains(p) || r_slot_sup.contains(&p.inverse()) {
+                if r_slot_sup.contains(&role(p)) || r_slot_sup.contains(&inverse(p)) {
                     return Ok(None);
                 }
             }
             K::ReflexiveObjectProperty(p) | K::TransitiveObjectProperty(p) => {
-                if r_slot_in.contains(p) || r_slot_in.contains(&p.inverse()) {
+                if r_slot_in.contains(&role(p)) || r_slot_in.contains(&inverse(p)) {
                     return Ok(None);
                 }
             }
             K::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(_), t) => {
-                if r_slot_in.contains(t) || r_slot_in.contains(&t.inverse()) {
+                if r_slot_in.contains(&role(t)) || r_slot_in.contains(&inverse(t)) {
                     return Ok(None);
                 }
             }
@@ -4271,8 +4455,8 @@ fn forward_only_made_roles(
                 }
             }
             K::ObjectPropertyAssertion(p, _, _) => {
-                let p_inv = p.inverse();
-                if r_slot_in.contains(p)
+                let p_inv = inverse(p);
+                if r_slot_in.contains(&role(p))
                     || r_slot_in.contains(&p_inv)
                     || r_slot_sup.contains(&p_inv)
                 {
@@ -4282,7 +4466,17 @@ fn forward_only_made_roles(
             _ => {}
         }
     }
-    Ok(Some(r_slot_in))
+    let mut roles = FxHashSet::default();
+    let mut output = Held::new(s.meter);
+    for (p, _) in r_slot_in {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        output.grow(p.as_str().len(), s)?;
+        output.insert_set(&mut roles, ObjectPropertyExpression::Property(p.clone()), s)?;
+    }
+    output.bytes = 0;
+    Ok(Some(roles))
 }
 
 /// The axioms of a split bound.
@@ -4302,13 +4496,28 @@ pub(super) fn marked_inputs<'a>(
     root_alt: Option<&RootAlt>,
     s: &Scratch<'_>,
 ) -> Result<Option<Marked<'a>>, Error> {
+    let mark = s.meter.mark();
+    let result = marked_inputs_inner(base, picked, slots, plain, root_alt, s);
+    if !matches!(result, Ok(Some(_))) {
+        s.meter.settle(mark, 0, 0);
+    }
+    result
+}
+
+fn marked_inputs_inner<'a>(
+    base: &[&'a K],
+    picked: &'a [K],
+    slots: &Slots,
+    plain: &Plain<'_>,
+    root_alt: Option<&RootAlt>,
+    s: &Scratch<'_>,
+) -> Result<Option<Marked<'a>>, Error> {
     let mut scan = super::TerminologyScan {
         limits: s.limits,
         steps: 0,
     };
     let mut kept: Vec<&'a K> = Vec::new();
     let mut owned: Vec<K> = Vec::new();
-    let mut done = Vec::new();
     let ax_needs_mark = |ax: &K, left: &mut usize| -> Option<bool> {
         match ax {
             K::Declaration(_)
@@ -4394,8 +4603,35 @@ pub(super) fn marked_inputs<'a>(
             }
             Some(true) => {}
         }
+        // Input operands may live in both the temporary rewrite and its
+        // collection buffers. A cycle visits each operand twice, a disjoint
+        // union also builds the union and repeats its left name.
+        let mut tmp = Held::new(s.meter);
+        let mut done = Vec::new();
+        let input = dl_reduce::axiom_retained_heap_bytes_poll(ax, &mut |_| scan.step())?;
+        let (capacity, bytes) = match ax {
+            K::EquivalentClasses(cs) => (cs.len(), input.saturating_mul(4)),
+            K::DisjointUnion(k, cs) => (
+                cs.len().saturating_add(2),
+                input
+                    .saturating_mul(6)
+                    .saturating_add(k.as_str().len().saturating_mul(cs.len()))
+                    .saturating_add(dl_reduce::btree_set_bytes::<C>(cs.len()).saturating_mul(2)),
+            ),
+            _ => (1, input.saturating_mul(2)),
+        };
+        tmp.grow(bytes, s)?;
+        tmp.reserve_vec(&mut done, capacity, s)?;
+        let mut stopped = None;
+        let mut admit_extra = |bytes| match tmp.grow(bytes, s) {
+            Ok(()) => Some(()),
+            Err(e) => {
+                stopped = Some(e);
+                None
+            }
+        };
         let mut walk = Walk {
-            admit_parts: None,
+            admit_extra: &mut admit_extra,
             slots,
             plain: Some(plain),
             root_alt,
@@ -4403,7 +4639,6 @@ pub(super) fn marked_inputs<'a>(
             left: EXPR_NODES,
             changed: false,
         };
-        done.clear();
         let read = match ax {
             K::SubClassOf(..) | K::EquivalentClasses(_) => {
                 let mut all = Some(());
@@ -4433,14 +4668,18 @@ pub(super) fn marked_inputs<'a>(
             }
             _ => rewritten(ax, &mut |e, pos| walk.mark(e, pos), &mut done),
         };
-        if !s.spend(1 + EXPR_NODES - walk.left)? || read.is_none() {
+        let (left, changed) = (walk.left, walk.changed);
+        if let Some(e) = stopped {
+            return Err(e);
+        }
+        if !s.spend(1 + EXPR_NODES - left)? || read.is_none() {
             return Ok(None);
         }
-        if !walk.changed {
+        if !changed {
             s.push(&mut kept, ax)?;
             continue;
         }
-        for k in done.drain(..) {
+        for k in done {
             if !dl::is_horn_polled(&k, &mut || poll(s.limits))? {
                 return Ok(None);
             }
@@ -4453,6 +4692,11 @@ pub(super) fn marked_inputs<'a>(
             if let K::ObjectPropertyAssertion(p, _, obj) = ax
                 && mr.contains(p)
             {
+                let mut tmp = Held::new(s.meter);
+                tmp.grow(
+                    MARK_BYTES.saturating_add(dl_reduce::ind_retained_bytes(obj)),
+                    s,
+                )?;
                 keep(&mut owned, K::ClassAssertion(made(), obj.clone()), s)?;
             }
         }
@@ -4942,6 +5186,38 @@ fn marked_part<'a>(
     part_nodes: Option<bool>,
     s: &Scratch<'_>,
 ) -> Result<Option<Marked<'a>>, Error> {
+    let mark = s.meter.mark();
+    let result = marked_part_inner(
+        base,
+        picked,
+        slots,
+        plain,
+        root_alt,
+        individuals,
+        types,
+        nameless,
+        part_nodes,
+        s,
+    );
+    if !matches!(result, Ok(Some(_))) {
+        s.meter.settle(mark, 0, 0);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn marked_part_inner<'a>(
+    base: &[&'a K],
+    picked: &'a [K],
+    slots: &Slots,
+    plain: &Plain<'_>,
+    root_alt: Option<&RootAlt>,
+    individuals: &[&NamedIndividual],
+    types: &[u64],
+    nameless: &[&Individual],
+    part_nodes: Option<bool>,
+    s: &Scratch<'_>,
+) -> Result<Option<Marked<'a>>, Error> {
     let root_alt = root_alt.filter(|ra| ra.alt_zones.iter().any(|&b| b));
     let Some(Marked { kept, mut owned }) = marked_inputs(base, picked, slots, plain, root_alt, s)?
     else {
@@ -4951,10 +5227,15 @@ fn marked_part<'a>(
     if part_nodes != Some(true) {
         let n = slots.list.len();
         for (a, slot) in slots.list.iter().enumerate() {
-            let filler = slots.filler(a);
-            below(&mut owned, and([filler.clone(), made()]), part(a, 1), s)?;
+            // Build one inclusion at a time. Hold its cloned filler,
+            // intersection and both generated names until keep charges
+            // the resulting axiom. No second filler is needed.
+            let mut tmp = Held::new(s.meter);
+            tmp.grow(slot.filler.as_str().len(), s)?;
+            tmp.grow(dl_reduce::btree_set_bytes::<C>(2) + 2 * MARK_BYTES, s)?;
+            below(&mut owned, and([slots.filler(a), made()]), part(a, 1), s)?;
             if n > 1 {
-                below(&mut owned, and([filler.clone(), first(a)]), part(a, 1), s)?;
+                below(&mut owned, and([slots.filler(a), first(a)]), part(a, 1), s)?;
             }
             // a later witness of another slot takes the part of its number in this slot
             // when the two are aligned, and the first part otherwise
@@ -4969,7 +5250,7 @@ fn marked_part<'a>(
                     for k in 2..=other.parts {
                         below(
                             &mut owned,
-                            and([filler.clone(), part(b, k)]),
+                            and([slots.filler(a), part(b, k)]),
                             part(a, k.min(slot.parts)),
                             s,
                         )?;
@@ -4978,6 +5259,7 @@ fn marked_part<'a>(
                     below(&mut owned, rest(b), first(a), s)?;
                 }
             }
+            tmp.grow((slot.parts as usize) * (MARK_BYTES + size_of::<C>()), s)?;
             let mut parts: Vec<C> = (1..=slot.parts).map(|k| part(a, k)).collect();
             parts.sort();
             keep(
@@ -4987,6 +5269,8 @@ fn marked_part<'a>(
             )?;
         }
         if count > 0 && plain.made_roles.is_none() {
+            let mut tmp = Held::new(s.meter);
+            tmp.grow(2 * MARK_BYTES, s)?;
             below(&mut owned, all_marks(), made(), s)?;
             below(&mut owned, all_marks(), span(0, count), s)?;
         }
@@ -5032,7 +5316,7 @@ fn marked_part<'a>(
         let mut zone_held = Held::new(s.meter);
         let mut below_zones: Vec<Vec<u32>> = Vec::new();
         let mut few_zones: Vec<Vec<u32>> = Vec::new();
-        let mut enum_ind_zones: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        let mut enum_ind_zones: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
         let mut ind_below: Vec<u32> = Vec::new();
         let mut ind_few: Vec<u32> = Vec::new();
         let mut wants: Vec<bool> = Vec::new();
@@ -5061,16 +5345,7 @@ fn marked_part<'a>(
                     }
                 }
                 for &ind in &zone.below_inds {
-                    let entry = match enum_ind_zones.entry(ind) {
-                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(e) => {
-                            zone_held.grow(
-                                (size_of::<usize>() + size_of::<Vec<u32>>()).saturating_mul(2),
-                                s,
-                            )?;
-                            e.insert(Vec::new())
-                        }
-                    };
+                    let entry = zone_held.map_entry(&mut enum_ind_zones, ind, s)?;
                     zone_held.push_vec(entry, c, s)?;
                 }
             }
@@ -5135,11 +5410,20 @@ fn marked_part<'a>(
             if !s.spend(1 + (next - from) + special_work + if any_special { count } else { 0 })? {
                 return Ok(None);
             }
+            if count == 0 && has_made {
+                continue;
+            }
+            let mut tmp = Held::new(s.meter);
+            tmp.grow(
+                name.as_str()
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(MARK_BYTES),
+                s,
+            )?;
             let name = Individual::Named(name.clone());
             if count == 0 {
-                if !has_made {
-                    keep(&mut owned, K::ClassAssertion(made(), name), s)?;
-                }
+                keep(&mut owned, K::ClassAssertion(made(), name), s)?;
                 continue;
             }
             if !any_special {
@@ -5194,6 +5478,11 @@ fn marked_part<'a>(
         if !s.spend(1)? {
             return Ok(None);
         }
+        let mut tmp = Held::new(s.meter);
+        tmp.grow(
+            dl_reduce::ind_retained_bytes(i).saturating_add(MARK_BYTES + size_of::<C>()),
+            s,
+        )?;
         for mark in plain.all() {
             keep(&mut owned, K::ClassAssertion(mark, i.clone()), s)?;
         }

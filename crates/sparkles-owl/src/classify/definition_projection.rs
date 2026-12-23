@@ -444,7 +444,7 @@ impl RoleHierarchySnapshot {
         if let Some(e) = err {
             return Err(e);
         }
-        raw.sort_by(|a, b| a.0.cmp(&b.0));
+        sort(&mut raw, limits)?;
         raw.dedup_by(|a, b| a.0 == b.0);
 
         // Preserve any property from the original ontology's non-declaration signature that
@@ -490,12 +490,15 @@ impl RoleHierarchySnapshot {
                     }
                     Err(_) => None,
                 };
+            // Appends can break the sorted order of raw. Search only
+            // the captured prefix until the final sort and deduplication.
+            let captured = raw.len();
             let mut added = false;
             for (i, &iri) in extra_iris.iter().enumerate() {
                 if i.is_multiple_of(POLL_STEP) {
                     poll(limits)?;
                 }
-                if raw
+                if raw[..captured]
                     .binary_search_by(|(name, _, _)| name.as_str().cmp(iri))
                     .is_ok()
                 {
@@ -520,7 +523,7 @@ impl RoleHierarchySnapshot {
             drop(top_entry);
             drop(top_guard);
             if added {
-                raw.sort_by(|a, b| a.0.cmp(&b.0));
+                sort(&mut raw, limits)?;
                 raw.dedup_by(|a, b| a.0 == b.0);
             }
         }
@@ -528,6 +531,9 @@ impl RoleHierarchySnapshot {
         let (mut idx, _idx_bytes): (FxHashMap<&str, usize>, usize) =
             hash_map_with_cap_admitted(meter, raw.len(), limits)?;
         for (i, (name, _, _)) in raw.iter().enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
             idx.insert(name.as_str(), i);
         }
         let mut out: Vec<(String, bool, Vec<usize>)> =
@@ -567,7 +573,10 @@ impl RoleHierarchySnapshot {
     ) -> Result<Self, Error> {
         let obj_iris: Vec<&str> = {
             let mut v = vec_with_cap_admitted(meter, extra_object.len(), limits)?;
-            for p in extra_object {
+            for (i, p) in extra_object.iter().enumerate() {
+                if i.is_multiple_of(POLL_STEP) {
+                    poll(limits)?;
+                }
                 v.push(p.as_str());
             }
             v
@@ -611,18 +620,27 @@ impl RoleHierarchySnapshot {
     }
 
     pub(super) fn owned_bytes(&self) -> usize {
-        let measure = |rows: &Vec<(String, bool, Vec<usize>)>| -> usize {
+        self.owned_bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    pub(super) fn owned_bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let mut measure = |rows: &Vec<(String, bool, Vec<usize>)>| -> Result<usize, E> {
             let mut bytes =
                 rows.capacity()
                     .saturating_mul(std::mem::size_of::<(String, bool, Vec<usize>)>());
             for (name, _, sups) in rows {
+                tick(1)?;
                 bytes = bytes
                     .saturating_add(name.capacity())
                     .saturating_add(sups.capacity().saturating_mul(std::mem::size_of::<usize>()));
             }
-            bytes
+            Ok(bytes)
         };
-        measure(&self.object).saturating_add(measure(&self.data))
+        Ok(measure(&self.object)?.saturating_add(measure(&self.data)?))
     }
 
     pub(super) fn visit(

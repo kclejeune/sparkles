@@ -3279,8 +3279,19 @@ pub(super) struct SplitAnswer {
 
 impl SplitAnswer {
     pub(super) fn owned_bytes(&self) -> usize {
+        self.owned_bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+            .0
+    }
+
+    // Also return the taxonomy portion so a shared hierarchy is counted once.
+    fn owned_bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(usize, usize), E> {
+        let tax = taxonomy::taxonomy_owned_bytes_poll(&self.taxonomy, tick)?;
         let mut bytes = std::mem::size_of::<SplitAnswer>()
-            .saturating_add(taxonomy::taxonomy_owned_bytes(&self.taxonomy))
+            .saturating_add(tax)
             .saturating_add(
                 self.individuals
                     .capacity()
@@ -3292,16 +3303,18 @@ impl SplitAnswer {
                     .saturating_mul(std::mem::size_of::<Vec<u32>>()),
             );
         for ind in &self.individuals {
+            tick(1)?;
             bytes = bytes.saturating_add(ind.as_str().len());
         }
         for insts in &self.node_insts {
+            tick(1)?;
             bytes =
                 bytes.saturating_add(insts.capacity().saturating_mul(std::mem::size_of::<u32>()));
         }
         if let Some(roles) = &self.role_hierarchy {
-            bytes = bytes.saturating_add(roles.owned_bytes());
+            bytes = bytes.saturating_add(roles.owned_bytes_poll(tick)?);
         }
-        bytes
+        Ok((bytes, tax))
     }
 
     pub(super) fn describe(&self, c: &Class) -> Option<Description> {
@@ -5445,6 +5458,8 @@ const PRE_DL_BOUNDS_NON_HORN: usize = 8;
 
 #[derive(Default, Clone, Copy)]
 struct RouteShapes {
+    // A projected answer discards the effective delta, but the call is still an edit.
+    incremental: bool,
     palette: bool,
     counted: bool,
     covers: bool,
@@ -5453,6 +5468,7 @@ struct RouteShapes {
     individual_choice: bool,
     has_swrl: bool,
     def_projection_candidates: usize,
+    private_assertions: usize,
     pure_complements: usize,
     non_horn_weight: usize,
     same_individuals: usize,
@@ -5532,6 +5548,7 @@ fn interchangeable_scan<'a>(
             continue;
         }
         shapes.has_swrl |= matches!(k, AxiomKind::DlSafeRule(_));
+        shapes.private_assertions += usize::from(bounds::private_abox::trigger(k));
         shapes.def_projection_candidates += usize::from(definition_projection::trigger(k));
         shapes.pure_complements += usize::from(bounds::complement::is_pure_complement_def(k));
         if !limits.partial
@@ -6854,7 +6871,10 @@ impl Saturation {
         // the class assertions that another one stands for add nothing (roadmap item
         // 1281), and the run reads the other axioms, whose list it holds beside the
         // caller's
-        let mut shapes = RouteShapes::default();
+        let mut shapes = RouteShapes {
+            incremental: self.incremental_intent || original_changes.is_some(),
+            ..RouteShapes::default()
+        };
         let (kept, scratch) = match interchangeable_scan(
             axioms,
             held_bytes.saturating_add(
@@ -10493,6 +10513,54 @@ impl Saturation {
                 }
             }
         }
+        let mut bounds_effort = bounds::Effort::default();
+        if !shapes.incremental
+            && bounds::private_abox::enabled(shapes.private_assertions)
+            && !shapes.has_swrl
+            && !self.no_projection
+            && with_taxonomy
+            && self.index.is_none()
+            && self.kept.is_none()
+            && changes.is_none()
+            && self.source_len.is_none()
+            && !limits.el_only
+            && !limits.partial
+            && limits.rooted()
+            && limits.counting()
+            && bounds::enabled(limits)
+            && definition_projection::enabled(limits)
+            && limits.dl_work.is_none()
+            && limits.dl_attempt_work.is_none()
+            && limits.dl_attempt_width.is_none()
+        {
+            let bounded = certified::private_limits(limits);
+            let session = certified::Session {
+                limits: &bounded,
+                admitted: &admitted,
+                held: held_bytes,
+                peak: std::cell::Cell::new(call_peak),
+                defer: std::cell::Cell::new(false),
+            };
+            let answer = bounds::private_abox::classify(self, axioms, &session, &mut bounds_effort);
+            call_peak = session.peak.get();
+            match answer {
+                Ok(Some((true, tax, mut stats))) => {
+                    stats.bounds_certified = true;
+                    stats.bounds_runs = bounds_effort.runs;
+                    stats.bounds_settled = bounds_effort.settled;
+                    stats.bounds_split = bounds_effort.split;
+                    stats.bounds_tableau = bounds_effort.tableau;
+                    stats.horn_deferred |= session.defer.get();
+                    stats.peak_memory = stats.peak_memory.max(call_peak);
+                    return Ok((true, Some(tax), stats));
+                }
+                Ok(_) | Err(Error::Memory { .. }) => {}
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
         if !shapes.has_swrl
             && definition_projection::should_attempt(shapes.def_projection_candidates, limits)
             && !self.no_projection
@@ -10930,7 +10998,6 @@ impl Saturation {
                 }
             }
         }
-        let mut bounds_effort = bounds::Effort::default();
         let mut pre_bounds_mem_pressure = false;
         if tried_pre_bounds {
             let now = Instant::now();
@@ -23199,6 +23266,14 @@ impl Saturation {
     }
 
     fn residual_outer_bytes(&self) -> usize {
+        self.residual_outer_bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    fn residual_outer_bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<usize, E> {
         #[cfg(test)]
         let leaf_bytes = self
             .leaf_individuals
@@ -23206,22 +23281,23 @@ impl Saturation {
             .saturating_mul(std::mem::size_of::<Ex>());
         #[cfg(not(test))]
         let leaf_bytes = 0;
-        self.ctx
+        let mut lists = 0usize;
+        for row in &self.disjoint {
+            tick(1)?;
+            lists = lists.saturating_add(row.capacity().saturating_mul(4));
+        }
+        Ok(self
+            .ctx
             .capacity()
             .saturating_mul(std::mem::size_of::<OnceLock<Box<saturate::Ctx>>>())
             .saturating_add(self.disjoint.capacity().saturating_mul(24))
-            .saturating_add(
-                self.disjoint
-                    .iter()
-                    .map(|d| d.capacity().saturating_mul(4))
-                    .sum::<usize>(),
-            )
-            .saturating_add(self.worlds_bytes())
-            .saturating_add(self.el_deps.bytes())
-            .saturating_add(excluded_copy_bytes(&self.excluded))
+            .saturating_add(lists)
+            .saturating_add(self.worlds_bytes_poll(tick)?)
+            .saturating_add(self.el_deps.bytes_poll(tick)?)
+            .saturating_add(excluded_copy_bytes_poll(&self.excluded, tick)?)
             .saturating_add(self.chain_ranged_bytes())
             .saturating_add(leaf_bytes)
-            .saturating_add(self.interner.bytes())
+            .saturating_add(self.interner.bytes_poll(tick)?))
     }
 
     /// Live saturated leaf footprint on `self` excluding `canon_live_bytes()` and
@@ -24990,16 +25066,35 @@ impl Saturation {
     /// Whether `b` is explicitly recorded in `a`'s saturated subsumer row, without
     /// treating `bottom` as implying every class.
     fn raw_has_subsumer(&self, a: Ex, b: Ex) -> bool {
+        self.raw_has_subsumer_poll(a, b, || Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    /// Context lists are bounded before promotion to a hash set. World
+    /// rows are arbitrary vectors, so charge every tested entry there.
+    fn raw_has_subsumer_poll<E>(
+        &self,
+        a: Ex,
+        b: Ex,
+        mut tick: impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
         if a == b {
-            return true;
+            return Ok(true);
         }
         if let Some((_, subs)) = self.worlds.get(&a) {
-            return subs.contains(&b);
+            for &sub in subs {
+                tick()?;
+                if sub == b {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         }
-        self.ctx
+        Ok(self
+            .ctx
             .get(a as usize)
             .and_then(|c| c.get())
-            .is_some_and(|c| c.st.lock().subs.contains(&b))
+            .is_some_and(|c| c.st.lock().subs.contains(&b)))
     }
 
     /// Whether `e` is a visible class of the run's signature (`met` is set).

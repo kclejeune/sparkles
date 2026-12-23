@@ -16,9 +16,13 @@ pub(super) struct Roles<'m> {
     held: Held<'m>,
 }
 
-pub(super) fn capture<'m>(low: &Saturation, s: &Scratch<'m>) -> Result<Option<Roles<'m>>, Error> {
+pub(super) fn capture<'m>(
+    low: &Saturation,
+    extra: &[ObjectProperty],
+    s: &Scratch<'m>,
+) -> Result<Option<Roles<'m>>, Error> {
     let mark = s.meter.mark();
-    let result = RoleHierarchySnapshot::capture(low, &[], &[], s.meter, s.limits);
+    let result = RoleHierarchySnapshot::capture(low, extra, &[], s.meter, s.limits);
     match result {
         Ok(value) => Ok(Some(Roles {
             value,
@@ -142,6 +146,61 @@ fn hierarchy(
     drop((classes, rep, subs, top));
     s.meter.settle(mark, 0, bytes);
     Ok(Some(tax))
+}
+
+/// Merge disjoint, sorted signatures. Only retained names have explicit
+/// seeds. SplitAnswer supplies the entire final top node to every name.
+pub(super) fn restore<'a>(
+    retained: &[&'a NamedIndividual],
+    detached: &[&'a NamedIndividual],
+    types: &mut [u64],
+    s: &Scratch<'_>,
+) -> Result<Option<Vec<&'a NamedIndividual>>, Error> {
+    let Some(count) = retained
+        .len()
+        .checked_add(detached.len())
+        .filter(|&n| n < u32::MAX as usize)
+    else {
+        return Ok(None);
+    };
+    let mut names = Vec::new();
+    s.reserve(&mut names, count)?;
+    let mut next = 0;
+    let mut pairs = types.iter_mut().peekable();
+    for (i, &name) in retained.iter().enumerate() {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        while next < detached.len() && detached[next] < name {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            names.push(detached[next]);
+            next += 1;
+        }
+        if detached.get(next) == Some(&name) {
+            return Ok(None);
+        }
+        let hi = (names.len() as u64) << 32;
+        names.push(name);
+        while pairs.peek().is_some_and(|p| **p >> 32 == i as u64) {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            let p = pairs.next().unwrap();
+            *p = hi | (*p & u32::MAX as u64);
+        }
+    }
+    if pairs.next().is_some() {
+        return Ok(None);
+    }
+    for &name in &detached[next..] {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        names.push(name);
+    }
+    Ok(Some(names))
 }
 
 fn instances(
@@ -284,17 +343,38 @@ impl Settlement<'_> {
                 node_insts,
                 role_hierarchy: Some(value),
             });
-            let owned = answer.owned_bytes();
+            #[cfg(test)]
+            WALK_PHASE.set(Some(WalkPhase::Ownership));
+            let mut scan = TerminologyScan {
+                limits: s.limits,
+                steps: 0,
+            };
+            let (owned, taxonomy_bytes) = answer.owned_bytes_poll(&mut |_| scan.step())?;
+            let mut steps = 0usize;
+            let residual = sat.residual_outer_bytes_poll(&mut |n| {
+                steps = steps.saturating_add(n);
+                if steps >= RANGE_POLL_STEP {
+                    poll(s.limits)?;
+                    steps = 0;
+                }
+                Ok::<(), Error>(())
+            })?;
             let need = session
                 .held
                 .saturating_add(owned)
-                .saturating_add(sat.residual_outer_bytes())
+                .saturating_add(residual)
                 .saturating_add(Interner::EMPTY_INIT_BYTES);
-            if !session.accept(need) {
+            #[cfg(test)]
+            WALK_PHASE.set(Some(WalkPhase::Commit));
+            poll(s.limits)?;
+            let admitted = session.accept(need);
+            // The caller's charge callback can itself trigger a stop.
+            poll(s.limits)?;
+            if !admitted {
                 return Ok(None);
             }
             kept = if shared_taxonomy {
-                owned.saturating_sub(taxonomy::taxonomy_owned_bytes(&tax))
+                owned.saturating_sub(taxonomy_bytes)
             } else {
                 owned
             };
@@ -311,7 +391,10 @@ impl Settlement<'_> {
                 added: rows.len(),
                 index: start.elapsed(),
                 taxonomy_memory: tax.estimated_bytes(),
-                memory: sat.retained_bytes(session.held, 0, 0),
+                memory: session
+                    .held
+                    .saturating_add(owned)
+                    .saturating_add(sat.residual_outer_bytes()),
                 peak_memory: session.peak.get(),
                 ..Stats::default()
             };
@@ -382,7 +465,7 @@ mod tests {
         let (_, tax, _) = settlement
             .publish(
                 &mut result,
-                capture(&low, &s).unwrap(),
+                capture(&low, &[], &s).unwrap(),
                 &full,
                 &session,
                 0,
@@ -427,7 +510,7 @@ mod tests {
             }
             .publish(
                 &mut declined,
-                capture(&low, &s).unwrap(),
+                capture(&low, &[], &s).unwrap(),
                 &rows,
                 &session,
                 0,
@@ -452,7 +535,7 @@ mod tests {
         assert!(matches!(
             settlement.publish(
                 &mut declined,
-                capture(&low, &s).unwrap(),
+                capture(&low, &[], &s).unwrap(),
                 &full,
                 &session,
                 0,
@@ -470,7 +553,7 @@ mod tests {
             limits: &limits,
             work: Cell::new(0),
         };
-        assert!(capture(&low, &scratch).unwrap().is_none());
+        assert!(capture(&low, &[], &scratch).unwrap().is_none());
         assert_eq!(tight.mark(), 0);
     }
 }

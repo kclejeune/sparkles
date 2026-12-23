@@ -2246,18 +2246,28 @@ pub(super) fn build_inconsistent(
 
 /// Exact retained heap bytes of a built [`Taxonomy`].
 pub(super) fn taxonomy_owned_bytes(t: &Taxonomy) -> usize {
+    taxonomy_owned_bytes_poll(t, &mut |_| Ok::<(), std::convert::Infallible>(()))
+        .unwrap_or_else(|e| match e {})
+}
+
+pub(super) fn taxonomy_owned_bytes_poll<E>(
+    t: &Taxonomy,
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<usize, E> {
     let mut bytes = t.inner.nodes.capacity() * std::mem::size_of::<Node>()
         + t.inner.at.capacity() * std::mem::size_of::<(u32, u32)>();
     for n in &t.inner.nodes {
+        tick(1)?;
         bytes = bytes
             .saturating_add(n.classes.capacity() * std::mem::size_of::<Class>())
             .saturating_add(n.parents.capacity() * std::mem::size_of::<usize>())
             .saturating_add(n.children.capacity() * std::mem::size_of::<usize>());
         for c in &n.classes {
+            tick(1)?;
             bytes = bytes.saturating_add(c.as_str().len());
         }
     }
-    bytes
+    Ok(bytes)
 }
 
 fn empty_nodes(n: usize) -> Vec<Node> {
