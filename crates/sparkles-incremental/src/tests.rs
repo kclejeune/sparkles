@@ -2729,3 +2729,40 @@ fn o4_merged_graph_charges_long_iri_probe() {
         step(&s, &mut c);
     }
 }
+
+#[test]
+fn o4_r2_union_retry_after_right_probe_refusal_matches_fresh() {
+    let s = store();
+    let q = format!(
+        "SELECT ?s WHERE {{ {{ SELECT DISTINCT ?s WHERE {{ ?s :age ?v }} }}
+         UNION {{ ?s <urn:{}> ?v }} }}",
+        "x".repeat(128 << 10),
+    );
+    let mut c = circuit(&s, &q);
+    assert!(!c.root.has_recompute());
+    let before = result(&c);
+    let applied = c.applied;
+    let published = c.version.clone().unwrap();
+    upd(&s, &format!("{PREFIX}INSERT DATA {{ :new :age 42 }}")).unwrap();
+    let delta = DeltaSet::read(&s, applied, &Control::none());
+    assert!(delta.complete);
+    // DISTINCT can apply the insertion before the right probe needs 128 KiB.
+    c.set_local_limit(Some(c.bytes() + (32 << 10)));
+    assert!(matches!(
+        c.advance(&delta, &Control::none()),
+        Err(sparkles_core::Error::BudgetExceeded(b)) if b.kind == sparkles_core::BudgetKind::Memory
+    ));
+    assert_eq!(c.applied, applied);
+    assert!(Arc::ptr_eq(&published, c.version.as_ref().unwrap()));
+    assert_eq!(result(&c), before);
+
+    c.set_local_limit(None);
+    let retry = c.advance(&delta, &Control::none()).unwrap();
+    assert_eq!(result(&c), result(&circuit(&s, &q)));
+    assert!(matches!(retry, Advance::Reset(diff) if diff.len() == 1 && diff[0].1 == 1));
+    assert_eq!(c.applied, s.snapshot().commit);
+    // The retried left branch must also have exactly one copy to retract.
+    upd(&s, &format!("{PREFIX}DELETE DATA {{ :new :age 42 }}")).unwrap();
+    step(&s, &mut c);
+    assert_eq!(result(&c), before);
+}

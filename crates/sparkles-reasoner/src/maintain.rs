@@ -58,8 +58,15 @@ impl CacheSlot {
 
     fn install(&mut self, slot: &Arc<ProofSlot>, k: Kept) -> Option<Kept> {
         if let Some(registration) = &k.registration {
+            // Restored witnesses can accelerate maintenance, but the sidecar
+            // does not establish derivations. Withhold the entire provider,
+            // including reviewed proofs, until a fresh build replaces them.
+            let trusted = k
+                .witnesses
+                .as_ref()
+                .is_none_or(Witnesses::can_authorize_visibility);
             let provider: Arc<dyn Supports> = slot.clone();
-            registration.set_provider(Some(&provider));
+            registration.set_provider(trusted.then_some(&provider));
         }
         self.kept.replace(k)
     }

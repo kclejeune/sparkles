@@ -591,9 +591,16 @@ fn exists_indexed_rollback_and_budget_refusals() {
         );
     }
 
-    // Now relax the limit and re-apply the exact same delta: must succeed and match oracle!
+    // ExistsOp rolled back locally, but the circuit cannot assume that
+    // every other operator did. Retry the same complete delta from the
+    // last publication, then resume incremental maintenance below.
     c.max_memory_bytes = None;
-    advance(&store, &mut c);
+    assert!(d_fail.complete && c.rebuild_pending);
+    assert!(matches!(
+        c.advance(&d_fail, &Control::none()).unwrap(),
+        Advance::Reset(_)
+    ));
+    assert!(!c.rebuild_pending);
     assert_matches_oracle(&store, &c, q, "after retry following rollback");
 
     // 2. Direct mid-`affected` temporary union buffer budget refusal:

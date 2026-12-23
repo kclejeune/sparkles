@@ -320,7 +320,8 @@ pub struct Witnesses {
     nodes: Vec<Node>,
     proofs: Option<Arc<Proofs>>,
     packed_words: usize,
-    /// Avoid rewriting a verified checkpoint on a no-op reopen.
+    /// Origin of a restored arena, retained through updates and rollback
+    /// copies. Only a fresh build grounds every support in the program.
     loaded_commit: Option<u64>,
     index: Table<Triple, u32>,
     free: Vec<u32>,
@@ -1571,12 +1572,22 @@ impl Witnesses {
         self.node(t).is_some_and(|i| self.nodes[i as usize].trunc)
     }
 
+    /// Checking the input keys cannot prove which head a support derives.
+    /// Even a later update can reuse an untouched or partially restored proof.
+    pub(crate) fn can_authorize_visibility(&self) -> bool {
+        self.loaded_commit.is_none()
+    }
+
     pub(crate) fn supported(
         &self,
         t: &Triple,
         denied: &FxHashSet<FactKey>,
         affected: &FxHashSet<u32>,
     ) -> bool {
+        // A reader may have obtained the slot before a new installation.
+        if !self.can_authorize_visibility() {
+            return false;
+        }
         let Some(i) = self.node(t) else { return false };
         let node = &self.nodes[i as usize];
         if !node.live || (node.w.is_empty() && node.span[2] == 0) {

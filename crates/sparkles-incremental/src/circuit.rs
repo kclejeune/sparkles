@@ -2380,9 +2380,7 @@ impl Circuit {
     ) {
         self.applied = applied;
         self.version = published;
-        self.slots = None;
-        self.version_stale = true;
-        self.rebuild_pending = true;
+        self.require_rebuild();
         self.publication_installed();
         // the version's charge returns to the state with it
         let bytes = held_lease.bytes();
@@ -2450,6 +2448,14 @@ impl Circuit {
         result
     }
 
+    /// Keep the last publication for comparison. The next pass must replace
+    /// the entire operator tree and result before publishing again.
+    fn require_rebuild(&mut self) {
+        self.slots = None;
+        self.version_stale = true;
+        self.rebuild_pending = true;
+    }
+
     /// Apply the output of a delta pass to persistent result and annotation state while
     /// pre-admitting growth and keeping `out_lease` attached to the returned `Changes`.
     #[allow(clippy::type_complexity)]
@@ -2467,16 +2473,15 @@ impl Circuit {
         let (out, out_lease, ann) = match res {
             Ok(v) => v,
             Err(e) => {
+                // A sibling may already have applied its delta, for example
+                // DISTINCT on the left of a UNION whose right probe failed.
+                self.require_rebuild();
                 self.budget.abort_pass(self.accounted_bytes());
                 return Err(e);
             }
         };
         if let Err(e) = self.apply_result_budgeted(&out) {
-            // the operators and possibly part of the result hold the pass's changes, so
-            // the next pass evaluates the query again
-            self.slots = None;
-            self.version_stale = true;
-            self.rebuild_pending = true;
+            self.require_rebuild();
             drop(ann);
             drop(out);
             drop(out_lease);
@@ -2487,9 +2492,7 @@ impl Circuit {
             let res = self.absorb_budgeted(Some(a));
             drop(a_lease);
             if let Err(e) = res {
-                self.slots = None;
-                self.version_stale = true;
-                self.rebuild_pending = true;
+                self.require_rebuild();
                 drop(out);
                 drop(out_lease);
                 self.budget.abort_pass(self.accounted_bytes());
@@ -2521,9 +2524,7 @@ impl Circuit {
             // pass's changes away or repeat them, so applying them to the state that
             // already holds this pass would diverge. The next pass evaluates the query
             // again at its own snapshot, and its version is made from every row.
-            self.slots = None;
-            self.version_stale = true;
-            self.rebuild_pending = true;
+            self.require_rebuild();
             drop(out);
             drop(out_lease);
             self.budget.abort_pass(self.accounted_bytes());

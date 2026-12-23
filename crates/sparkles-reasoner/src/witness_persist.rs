@@ -530,3 +530,119 @@ fn o4_checkpoint_uses_registered_format() {
     kind.check(FILE, kind.writes, None).unwrap();
     assert!(kind.check(FILE, kind.writes + 1, None).is_err());
 }
+
+#[cfg(test)]
+#[test]
+fn o4_r2_swapped_supports_cannot_authorize_a_hidden_conclusion() {
+    use crate::{
+        Cache, Extras, Incremental, Inputs, Profile, ReasonOptions, materialize_incremental,
+    };
+    use sparkles_core::access::{GraphAccess, Graphs};
+    use sparkles_core::sparql::update::update;
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(dir.path(), Default::default()).unwrap();
+    let store = open();
+    update(
+        &store,
+        "INSERT DATA {
+        <urn:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> .
+        <urn:public> a <urn:A> .
+        GRAPH <urn:hidden> { <urn:secret> a <urn:A> }
+    }",
+        &Default::default(),
+    )
+    .unwrap();
+    let run = |store: &Store, cache: &Cache, since| {
+        let r = materialize_incremental(
+            store,
+            &Profile::RdfsSimple,
+            &Extras::default(),
+            Incremental {
+                since,
+                cache: Some(cache),
+            },
+            &ReasonOptions {
+                witnesses: Some(8),
+                inputs: Inputs {
+                    data_graphs: vec![GraphRef::Default, GraphRef::Named("urn:hidden".into())],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (r.receipt.unwrap().commit.seq, r.witnesses.unwrap().built)
+    };
+    let policy = GraphAccess::graphs(
+        Graphs::All.without_iri("urn:hidden").supported(),
+        Graphs::none(),
+    );
+    let cache = Cache::default();
+    let (since, built) = run(&store, &cache, None);
+    assert!(built);
+    let snap = store.snapshot();
+    let id = |s| snap.lookup_iri(s).unwrap();
+    let conclusion = |s| {
+        [
+            id(s),
+            id(oxrdf::vocab::rdf::TYPE.as_str()),
+            id("urn:B"),
+            id(crate::INFERRED_GRAPH),
+        ]
+    };
+    let public = conclusion("urn:public");
+    let secret = conclusion("urn:secret");
+    let visible = |snap: &Snapshot| [public, secret].map(|q| snap.contains(&q).unwrap());
+    assert_eq!(visible(&policy.masked(&snap).unwrap()), [true, false]);
+    drop((cache, snap, store));
+
+    // Both heads have one two-leaf support. Exchange the lists while
+    // leaving the dictionary, assertion keys and record lengths intact.
+    let path = dir.path().join(FILE);
+    let mut bytes = fs::read(&path).unwrap();
+    let support = |[s, p, o, _]: [Id; 4]| {
+        let head = [s, p, o].map(|id| id.0.to_le_bytes()).concat();
+        let pos = bytes.windows(24).position(|t| t == head).unwrap();
+        assert_eq!(bytes[pos + 24] & 4, 0);
+        let mut record = &bytes[pos + 25..];
+        assert_eq!(number(&mut record).unwrap(), 1);
+        assert_eq!(number(&mut record).unwrap(), 2);
+        pos + RECORD + 4
+    };
+    let (a, b) = (support(public), support(secret));
+    assert_ne!(bytes[a..a + 8], bytes[b..b + 8]);
+    for i in 0..8 {
+        bytes.swap(a + i, b + i);
+    }
+    let end = bytes.len() - TRAILER;
+    let mut hash = Sha256Stream::new();
+    hash.update(&bytes[..end]);
+    bytes[end..].copy_from_slice(hash.finalize_hex().as_bytes());
+    fs::write(&path, bytes).unwrap();
+
+    let store = open();
+    let cache = Cache::default();
+    let (since, built) = run(&store, &cache, Some(since));
+    assert!(!built, "unrestricted maintenance can reuse the checkpoint");
+    let check = || {
+        let snap = store.snapshot();
+        assert_eq!(visible(&snap), [true, true]);
+        assert!(!policy.masked(&snap).unwrap().contains(&secret).unwrap());
+    };
+    check();
+    // An incremental update can carry forward the same untouched supports.
+    update(
+        &store,
+        "INSERT DATA { <urn:another> a <urn:A> }",
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(!run(&store, &cache, Some(since)).1);
+    check();
+    // Freshly grounded proofs may authorize the public conclusion again.
+    assert!(run(&store, &cache, None).1);
+    assert_eq!(
+        visible(&policy.masked(&store.snapshot()).unwrap()),
+        [true, false]
+    );
+}
