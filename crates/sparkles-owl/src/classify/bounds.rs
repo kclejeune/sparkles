@@ -2466,6 +2466,7 @@ fn types(
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WalkPhase {
+    MixedUnion,
     Isolation,
     SubLeaves,
     SupLeaves,

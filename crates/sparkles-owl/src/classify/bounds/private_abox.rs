@@ -1121,20 +1121,9 @@ mod tests {
         let mut base: Vec<_> = witnesses.iter().cycle().take(8192).collect();
         base.extend_from_slice(&holders);
 
-        // Cancellation and deadline must stop inside the mixed-union scan over held witnesses.
-        let polls = Arc::new(AtomicUsize::new(0));
-        let seen = polls.clone();
-        let cancel = Limits {
-            cancelled: Some(Arc::new(move || seen.fetch_add(1, Ordering::Relaxed) >= 4)),
-            ..Limits::default()
-        };
-        let meter = Meter::new(None);
-        let cancel_s = Scratch {
-            meter: &meter,
-            limits: &cancel,
-            work: Cell::new(0),
-        };
-        assert!(matches!(
+        // Cancellation and deadline must stop specifically inside the mixed-union
+        // held-row scan over private witnesses.
+        assert_walk_stops(WalkPhase::MixedUnion, |s| {
             split::plain(
                 &slots,
                 &heads,
@@ -1145,42 +1134,23 @@ mod tests {
                 &closed,
                 &[],
                 &[],
-                &cancel_s,
-            ),
-            Err(Error::Cancelled)
-        ));
-        assert!(polls.load(Ordering::Relaxed) >= 5);
-        assert_eq!(meter.mark(), 0);
+                s,
+            )
+            .map(drop)
+        });
 
-        let expired = Limits {
-            deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
-            ..Limits::default()
+        // Memory refusal specifically inside the mixed-union held-row scan must
+        // refuse after entering the phase and release all scratch credit.
+        WALK_PHASE.set(None);
+        let mixed_grants = Arc::new(AtomicUsize::new(0));
+        let seen_grants = mixed_grants.clone();
+        let gate = move |_: usize| {
+            if WALK_PHASE.get() == Some(WalkPhase::MixedUnion) {
+                seen_grants.fetch_add(1, Ordering::Relaxed) < 1
+            } else {
+                true
+            }
         };
-        let dead_s = Scratch {
-            meter: &meter,
-            limits: &expired,
-            work: Cell::new(0),
-        };
-        assert!(matches!(
-            split::plain(
-                &slots,
-                &heads,
-                &base,
-                base.len(),
-                &triggers,
-                &tax,
-                &closed,
-                &[],
-                &[],
-                &dead_s,
-            ),
-            Err(Error::Timeout)
-        ));
-        assert_eq!(meter.mark(), 0);
-
-        // Tight memory refusal during mixed-union target/holder collection must refuse cleanly
-        // and release all scratch credit.
-        let gate = |bytes: usize| bytes <= 1024;
         let tight = Meter::new(Some(&gate));
         let tight_s = Scratch {
             meter: &tight,
@@ -1202,6 +1172,8 @@ mod tests {
             ),
             Err(Error::Memory { .. })
         ));
-        assert_eq!(tight.mark(), 0);
+        assert_eq!(mixed_grants.load(Ordering::Relaxed), 2);
+        assert_eq!(tight.live(), 0);
+        WALK_PHASE.set(None);
     }
 }

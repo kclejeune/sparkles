@@ -3845,6 +3845,8 @@ fn plain_inner<'a>(
     if !exist_disj_targets.is_empty() {
         exist_held.reserve_vec(&mut head_exist_holders, heads.len(), s)?;
         head_exist_holders.resize_with(heads.len(), Vec::new);
+        #[cfg(test)]
+        WALK_PHASE.set(Some(WalkPhase::MixedUnion));
         for &ax in held {
             exist_scan.step()?;
             let mut scan_rhs =
@@ -3902,6 +3904,8 @@ fn plain_inner<'a>(
                 _ => {}
             }
         }
+        #[cfg(test)]
+        WALK_PHASE.set(None);
     } else {
         exist_held.reserve_vec(&mut head_exist_holders, heads.len(), s)?;
         head_exist_holders.resize_with(heads.len(), Vec::new);
