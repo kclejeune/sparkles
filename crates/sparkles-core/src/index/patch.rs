@@ -70,15 +70,31 @@ impl PermWriter {
                 if self.last.is_some_and(|key| key >= first) {
                     return Err(Error::Corrupt("overlapping patch frames".into()));
                 }
-                // Only the first key and the block endpoint feed the new
-                // directory. The encoder substitutes the original bytes.
+                // Decode into the writer's existing buffers before copying any
+                // compressed frame. A fresh range digest must never bless a
+                // damaged group or a key outside its original fences.
                 for (c, col) in self.buf.iter_mut().enumerate() {
-                    col.resize(to, first[c]);
-                    if last {
-                        col[to - 1] = m.last[c];
+                    let frame = src.bounded_frame(&reuse.data, b, c, s, check)?;
+                    col.resize(to, 0);
+                    let out = &mut col[from..to];
+                    if src.segs.packed(b) {
+                        bp128::decode(frame, out)?;
+                    } else {
+                        decode_frame_with_scratch(frame, out, &mut self.scratch)?;
                     }
+                    ranges::restore(out, self.shift);
                 }
-                self.last = Some(if last { m.last } else { first });
+                for row in from..to {
+                    let key = std::array::from_fn(|c| self.buf[c][row]);
+                    if (row == from && key != first)
+                        || self.last.is_some_and(|last| last >= key)
+                        || next.is_some_and(|fence| key >= fence)
+                        || (last && row + 1 == to && key != m.last)
+                    {
+                        return Err(Error::Corrupt("invalid reused segment keys".into()));
+                    }
+                    self.last = Some(key);
+                }
                 reuse.mask |= 1 << s;
                 continue;
             }

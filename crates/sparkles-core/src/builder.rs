@@ -317,8 +317,11 @@ pub const FEATURE_FSST_VOCAB: &str = "fsst-vocab";
 /// The generation writes a version 2 sparse vocabulary index.
 pub const FEATURE_VOCAB_DIGEST: &str = "vocab-idx-digest";
 
+/// A Format 6 generation with at least one BP01 column range.
+pub(crate) const FEATURE_BP128: &str = "bp128-columns";
+
 /// The features this build reads.
-pub const KNOWN_FEATURES: &[&str] = &[FEATURE_FSST_VOCAB, FEATURE_VOCAB_DIGEST];
+pub const KNOWN_FEATURES: &[&str] = &[FEATURE_FSST_VOCAB, FEATURE_VOCAB_DIGEST, FEATURE_BP128];
 
 /// How the base vocabulary stores the suffixes of its front-coded keys (spec X11 §4.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -19,6 +19,7 @@ pub(crate) mod mappings;
 pub(crate) mod writer;
 pub const LIMIT: u64 = 64 << 20;
 pub const READER: u32 = 15;
+pub(crate) const BP128_READER: u32 = 18;
 pub const VERSION: u32 = 6;
 
 pub(crate) fn bad(reason: &str) -> Error {
@@ -127,6 +128,9 @@ pub(crate) fn parse<C: BudgetControl>(
             .ok_or_else(|| bad("missing or invalid Format 6 directory"))?;
         directory.validate(meta)?;
     } else {
+        if meta.has_feature(crate::builder::FEATURE_BP128) {
+            return Err(bad("bp128-columns requires Format 6"));
+        }
         meta.directory = None;
     }
     Ok(loaded)
@@ -197,6 +201,9 @@ pub struct Partition {
 #[serde(deny_unknown_fields)]
 pub struct Range {
     pub owner: Origin,
+    // Omitted in legacy directories. Each range keeps its codec when linked.
+    #[serde(default, skip_serializing_if = "Codec::legacy")]
+    pub codec: Codec,
     pub first: Key,
     pub last: Key,
     pub rows: u64,
@@ -275,9 +282,55 @@ pub fn key_hex(bytes: &[u8]) -> String {
     }
     s
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Codec {
+    #[default]
+    #[serde(skip)]
+    Lz4,
+    #[serde(rename = "BP01")]
+    Bp01,
+    // Keep unknown names visible to validation even though IndexMeta
+    // flattens an optional directory and can discard a serde error.
+    #[serde(other)]
+    Unsupported,
+}
+
+impl Codec {
+    fn legacy(&self) -> bool {
+        *self == Self::Lz4
+    }
+}
+
 impl Directory {
+    fn has_packed_ranges(&self) -> bool {
+        Perm::ALL.into_iter().any(|p| {
+            self.permutations
+                .get(p)
+                .iter()
+                .any(|r| r.codec == Codec::Bp01)
+        })
+    }
+
+    pub(crate) fn reader(&self) -> u32 {
+        if self.has_packed_ranges() {
+            BP128_READER
+        } else {
+            READER
+        }
+    }
+
+    // A partial build can inherit packed ranges even with the writer disabled.
+    pub(crate) fn set_codec_feature(&self, m: &mut IndexMeta) {
+        use crate::builder::FEATURE_BP128;
+        m.features.retain(|f| f != FEATURE_BP128);
+        if self.has_packed_ranges() {
+            m.features.push(FEATURE_BP128.into());
+        }
+    }
+
     pub fn validate(&self, m: &IndexMeta) -> Result<()> {
         use crate::builder::{FEATURE_FSST_VOCAB, FEATURE_VOCAB_DIGEST};
+        let packed = m.has_feature(crate::builder::FEATURE_BP128);
         if self.shift > 59
             || m.terms >= 1 << 60
             || (m.terms == 0 && self.shift != 0)
@@ -285,7 +338,8 @@ impl Directory {
             || !m.has_feature(FEATURE_VOCAB_DIGEST)
             || m.has_feature(FEATURE_FSST_VOCAB)
                 != self.partitions.iter().any(|p| p.codec == VocabCodec::Fsst)
-            || m.features.len() != 1 + usize::from(m.has_feature(FEATURE_FSST_VOCAB))
+            || m.features.len()
+                != 1 + usize::from(m.has_feature(FEATURE_FSST_VOCAB)) + usize::from(packed)
         {
             return Err(bad("shift, date or features"));
         }
@@ -339,11 +393,17 @@ impl Directory {
         if terms != m.terms || grid > (1 << 60) >> self.shift {
             return Err(bad("grid or vocabulary size"));
         }
+        let mut has_packed_ranges = false;
         for perm in Perm::ALL {
             let ranges = self.permutations.get(perm);
             let mut rows = 0u64;
             for (i, r) in ranges.iter().enumerate() {
                 claim(&r.owner, perm.name())?;
+                match r.codec {
+                    Codec::Unsupported => return Err(bad("unsupported range codec version")),
+                    Codec::Bp01 => has_packed_ranges = true,
+                    Codec::Lz4 => {}
+                }
                 if r.rows == 0
                     || r.blocks == 0
                     || r.rows > u64::from(r.blocks) * crate::index::BLOCK_ROWS as u64
@@ -360,6 +420,11 @@ impl Directory {
             if rows != m.quads {
                 return Err(bad("permutation row count"));
             }
+        }
+        if packed != has_packed_ranges || (packed && self.shift == 0) {
+            return Err(bad(
+                "range codec disagrees with shift or bp128-columns feature",
+            ));
         }
         for (_, f) in self.files() {
             if f.bytes == 0 || f.sha256.len() != 64 || !hex(&f.sha256) {

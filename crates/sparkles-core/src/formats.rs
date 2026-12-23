@@ -201,6 +201,7 @@ pub const DATASET: FileKind = FileKind {
         crate::format6::READER,
         crate::store::tier::READER,
         crate::builder::binary::READER,
+        crate::format6::BP128_READER,
     ],
 };
 
@@ -231,10 +232,20 @@ pub const SEGMENT_CACHE: FileKind = FileKind {
 pub const INDEX: FileKind = FileKind {
     id: "index",
     files: "gen-*/meta.json and the index files",
-    marker: "`format_version` of meta.json and its `features`, each of which the reader must know",
+    marker: "`format_version` of meta.json and its `features`, including bp128-columns for BP01 ranges",
     class: Class::Primary,
     writes: crate::builder::FORMAT_VERSION,
     reads: READABLE_INDEX_FORMATS,
+};
+
+/// A zero codec word means legacy LZ4. BP01 requires the bp128-columns feature.
+pub const SEGMENT_CODEC: FileKind = FileKind {
+    id: "segment-codec",
+    files: "gen-*/*.seg and corresponding .dat frames",
+    marker: "SPKSEG01 bytes 12..16, zero for LZ4 or BP01 for packed columns",
+    class: Class::Primary,
+    writes: 1,
+    reads: &[0, 1],
 };
 
 /// The sparse vocabulary index of a generation, which index format 5 requires: a
@@ -861,6 +872,7 @@ pub fn secret_version(stored: &[u8]) -> Result<u32> {
 pub const KINDS: &[&FileKind] = &[
     &DATASET,
     &INDEX,
+    &SEGMENT_CODEC,
     &VOCAB_INDEX,
     &VOCAB_IDS,
     &TIER_RECEIPT,

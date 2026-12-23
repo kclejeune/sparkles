@@ -4518,16 +4518,15 @@ impl Store {
             let dataset = if !build
                 && let Some(base) = start.segments.first()
                 && base.dir(root).join("meta.json").try_exists()?
-                && crate::builder::read_index_meta(&base.dir(root), None)?
-                    .directory
-                    .is_some()
+                && let Some(d) = crate::builder::read_index_meta(&base.dir(root), None)?.directory
             {
                 // A configured upstream may evict after the link is installed.
                 let reader = if self.tier_binding.is_some() {
-                    super::tier::READER
+                    d.reader().max(super::tier::READER)
                 } else {
-                    crate::format6::READER
+                    d.reader()
                 };
+                commit::require_reader(root, reader)?;
                 commit::with_reader(&dataset, reader)?
             } else {
                 dataset

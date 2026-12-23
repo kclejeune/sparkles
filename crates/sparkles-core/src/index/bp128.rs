@@ -5,8 +5,8 @@
 use super::{Error, Result};
 
 pub(super) const VERSION: [u8; 4] = *b"BP01";
-// Default output stays readable by deployed Format 6 binaries until the
-// manifest, backup preflight and reader-floor rollout is coordinated.
+// Opt-in writing keeps the default readable by older Format 6 binaries.
+// Reading is always selected by the range and segment descriptors.
 pub(super) static WRITE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     std::env::var_os("SPARKLES_FORMAT6_BP128").as_deref() == Some(std::ffi::OsStr::new("1"))
 });

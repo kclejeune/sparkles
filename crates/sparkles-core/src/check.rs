@@ -29,8 +29,8 @@ use crate::commit::{self, CommitInfo};
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::{
-    BLOCK_ROWS, BlockMeta, Key, META_BYTES, Perm, SEG_ENTRY, decode_column, decode_frame_into,
-    read_varint_checked, supported_segment_rows,
+    BLOCK_ROWS, BlockMeta, Key, META_BYTES, Perm, SEG_ENTRY, check_frame_codec, decode_column,
+    decode_frame_into, parse_segment_header, read_varint_checked,
 };
 use crate::store::{
     WAL_COMMIT, WAL_CONFIGURATION, WAL_CONTROL, WAL_DELETE, WAL_HEADER, WAL_INSERT, WAL_REC,
@@ -2782,6 +2782,50 @@ struct BlockScan {
     hash: (u64, u64),
 }
 
+#[test]
+fn format6_offline_scan_checks_both_codec_mismatches_and_format5_versions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut writer = crate::index::PermWriter::create(dir, Perm::Spo).unwrap();
+    writer.push([1, 2, 3, 4]).unwrap();
+    writer.finish(dir, Perm::Spo).unwrap();
+    let seg = dir.join("spo.seg");
+    let dat = dir.join("spo.dat");
+    let mut header = std::fs::read(&seg).unwrap();
+    let scan = |range| {
+        scan_perm(dir, "gen", Perm::Spo, Some(1), None, true, range)
+            .check
+            .issues
+    };
+    let check_message = |issues: Vec<Issue>, expected: &str| {
+        assert!(
+            issues.iter().any(|i| i.message.contains(expected)),
+            "{issues:?}"
+        );
+    };
+    for version in [b"BP02", b"BP01"] {
+        header[12..16].copy_from_slice(version);
+        std::fs::write(&seg, &header).unwrap();
+        check_message(scan(None), "unsupported segment codec version");
+        assert!(crate::index::PermIndex::open(dir, Perm::Spo).is_err());
+    }
+    let range = Some(("spo", 40, dat.as_path()));
+    check_message(scan(range), "mismatched segment frame version");
+    header[12..16].fill(0);
+    std::fs::write(&seg, header).unwrap();
+    let mut bytes = std::fs::read(&dat).unwrap();
+    bytes[..4].copy_from_slice(b"BP1\xff");
+    std::fs::write(&dat, bytes).unwrap();
+    check_message(scan(range), "mismatched segment frame version");
+    check_message(scan(None), "mismatched segment frame version");
+    assert!(
+        crate::index::PermIndex::open(dir, Perm::Spo)
+            .unwrap()
+            .decode_block(0)
+            .is_err()
+    );
+}
+
 fn scan_perm(
     dir: &Path,
     gen_name: &str,
@@ -2924,17 +2968,12 @@ fn scan_perm(
             None
         }
     };
-    // (segment size, the index of each block's first entry)
-    let mut directory: Option<(usize, Vec<usize>)> = None;
+    // Segment size, each block's first entry, and the header's codec.
+    let mut directory = None;
     if let Some(bytes) = &seg_bytes {
-        let seg_rows = (bytes.len() >= 16 && &bytes[..8] == b"SPKSEG01")
-            .then(|| u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize);
-        match seg_rows {
-            None => run.add(Issue::error("not a segment directory").file(&seg_file)),
-            Some(n) if !supported_segment_rows(n) => {
-                run.add(Issue::error(format!("segment size {n} is not supported")).file(&seg_file))
-            }
-            Some(n) => {
+        match parse_segment_header(bytes, range.is_some()) {
+            Err(e) => run.add(Issue::error(e.to_string()).file(&seg_file)),
+            Ok((n, packed)) => {
                 let mut start = Vec::with_capacity(blocks.len() + 1);
                 let mut total = 0usize;
                 for m in &blocks {
@@ -2952,7 +2991,7 @@ fn scan_perm(
                         .file(&seg_file),
                     );
                 } else {
-                    directory = Some((n, start));
+                    directory = Some((n, start, packed));
                 }
             }
         }
@@ -2983,9 +3022,10 @@ fn scan_perm(
             in_file[b].then(|| {
                 // the block's directory entries, or none when the directory is unreadable
                 let segs = match (&directory, &seg_bytes) {
-                    (Some((n, start)), Some(bytes)) => Some((
+                    (Some((n, start, packed)), Some(bytes)) => Some((
                         *n,
                         &bytes[16 + start[b] * SEG_ENTRY..16 + start[b + 1] * SEG_ENTRY],
+                        *packed,
                     )),
                     _ => None,
                 };
@@ -3055,6 +3095,7 @@ fn decode_segmented(
     entries: &[u8],
     c: usize,
     shift: u8,
+    packed: bool,
 ) -> crate::error::Result<crate::index::Col> {
     let bad = |m: String| crate::error::Error::Corrupt(m);
     let mut col = vec![0u64; rows];
@@ -3064,6 +3105,7 @@ fn decode_segmented(
         let frame = bytes
             .get(at..at + len)
             .ok_or_else(|| bad("its frames end past the column".into()))?;
+        check_frame_codec(packed, frame)?;
         decode_frame_into(frame, out)?;
         crate::index::ranges::restore(out, shift);
         at += len;
@@ -3085,7 +3127,7 @@ fn scan_block(
     m: &BlockMeta,
     labels: Option<&crate::vocab::VocabIds>,
     file: &str,
-    segs: Option<(usize, &[u8])>,
+    segs: Option<(usize, &[u8], bool)>,
     shift: u8,
 ) -> BlockScan {
     let mut out = BlockScan {
@@ -3101,9 +3143,15 @@ fn scan_block(
         let len = m.col_len[c] as usize;
         let decoded = match segs {
             None => decode_column(&data[off..off + len], n),
-            Some((seg_rows, entries)) => {
-                decode_segmented(&data[off..off + len], n, seg_rows, entries, c, shift)
-            }
+            Some((seg_rows, entries, packed)) => decode_segmented(
+                &data[off..off + len],
+                n,
+                seg_rows,
+                entries,
+                c,
+                shift,
+                packed,
+            ),
         };
         match decoded {
             Ok(v) => cols.push(v),
@@ -3120,7 +3168,7 @@ fn scan_block(
         return out;
     }
     let key = |i: usize| -> Key { [cols[0][i], cols[1][i], cols[2][i], cols[3][i]] };
-    if let Some((seg_rows, entries)) = segs {
+    if let Some((seg_rows, entries, _)) = segs {
         // each directory entry's first key is the first row of its segment
         for (s, e) in entries.chunks(SEG_ENTRY).enumerate() {
             let first: Key = std::array::from_fn(|c| {

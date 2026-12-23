@@ -185,11 +185,13 @@ impl Build<'_> {
                     writer.end_block()?;
                     b += 1;
                 }
+                let codec = writer.codec();
                 let rows = writer.finish(self.scratch, perm)?;
                 let owner = origin(out.len())?;
                 let stem = owner.stem(perm.name());
                 let file = |ext| self.install(&self.scratch.join(perm.name()), &stem, ext);
                 out.push(Range {
+                    codec,
                     owner,
                     first: chunk[0].first,
                     last: chunk.last().unwrap().last,
@@ -233,6 +235,7 @@ impl Build<'_> {
         };
         m.format_version = VERSION;
         m.features = codec.features();
+        d.set_codec_feature(m);
         d.validate(m)?;
         m.directory = Some(Box::new(d));
         Ok(())
@@ -287,6 +290,7 @@ mod tests {
         .unwrap();
         fs::write(dir.join("meta.json"), serde_json::to_vec(&m).unwrap()).unwrap();
         assert!(m.directory.as_ref().unwrap().partitions.len() > 1);
+        check_codec_negotiation(&m);
         let vocab = Vocab::open(dir).unwrap();
         let ranks = (0..n).collect::<Vec<_>>();
         let mut decoded = Vec::new();
@@ -331,6 +335,48 @@ mod tests {
             }
         }
     }
+    fn check_codec_negotiation(original: &IndexMeta) {
+        use crate::builder::{FEATURE_BP128, parse_index_meta};
+        let parse = |m: &IndexMeta| parse_index_meta(&m.encoded().unwrap(), "test", None);
+        // Start from an old directory with no per-range codec fields.
+        let mut wire = serde_json::to_value(original).unwrap();
+        for ranges in wire["permutations"].as_object_mut().unwrap().values_mut() {
+            for r in ranges.as_array_mut().unwrap() {
+                r.as_object_mut().unwrap().remove("codec");
+            }
+        }
+        let mut legacy: IndexMeta = serde_json::from_value(wire).unwrap();
+        legacy.features.retain(|f| f != FEATURE_BP128);
+        assert_eq!(parse(&legacy).unwrap().directory.unwrap().reader(), READER);
+        legacy.features.push(FEATURE_BP128.into());
+        assert!(parse(&legacy).is_err());
+        legacy.directory.as_mut().unwrap().permutations.spo[0].codec = Codec::Bp01;
+        // A partial build can inherit one BP01 range and write all others as LZ4.
+        legacy.features.retain(|f| f != FEATURE_BP128);
+        assert!(parse(&legacy).is_err());
+        let mut d = legacy.directory.take().unwrap();
+        d.set_codec_feature(&mut legacy);
+        legacy.directory = Some(d.clone());
+        assert_eq!(
+            parse(&legacy).unwrap().directory.unwrap().reader(),
+            BP128_READER
+        );
+        let mut unknown = serde_json::to_value(&legacy).unwrap();
+        unknown["permutations"]["spo"][0]["codec"] = "BP02".into();
+        let error =
+            parse_index_meta(&serde_json::to_vec(&unknown).unwrap(), "test", None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported range codec version"),
+            "{error}"
+        );
+        d.permutations.spo[0].codec = Codec::Lz4;
+        d.set_codec_feature(&mut legacy);
+        legacy.directory = Some(d);
+        assert!(!parse(&legacy).unwrap().has_feature(FEATURE_BP128));
+    }
+
     #[test]
     fn format6_shift_and_rotation() {
         assert_eq!(shift(0).unwrap(), 0);

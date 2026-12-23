@@ -486,6 +486,7 @@ impl Sink<'_, '_> {
             return Ok(());
         };
         let b = &self.candidate.build;
+        let codec = p.writer.codec();
         let rows = p.writer.finish(b.scratch, self.perm)?;
         if rows != p.rows {
             return Err(bad("range count"));
@@ -494,6 +495,7 @@ impl Sink<'_, '_> {
         let stem = owner.stem(self.perm.name());
         let install = |ext| b.install(&b.scratch.join(self.perm.name()), &stem, ext);
         self.out.push(Range {
+            codec,
             owner,
             first: p.first,
             last: p.last,
@@ -636,7 +638,11 @@ pub(in crate::store) fn compact(
         patterns: Some(patterns),
         reifiers: Some(reifiers),
     };
+    d.set_codec_feature(&mut meta);
     d.validate(&meta)?;
+    if meta.has_feature(crate::builder::FEATURE_BP128) {
+        store.require_generation_reader(format6::BP128_READER)?;
+    }
     meta.directory = Some(Box::new(d));
     let bytes = meta.encoded()?;
     write_synced(&dir.join("meta.json"), &bytes)?;

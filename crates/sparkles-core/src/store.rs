@@ -12196,8 +12196,16 @@ impl Store {
         let name = generation.name.as_str();
         // The new generation can be a bulk load, compaction, relink or replica
         // adoption. Protect both a branch and its family before CURRENT moves.
-        if generation.stats.has_mapped_sets() {
-            self.require_generation_reader(crate::builder::binary::READER)
+        let required = if generation.meta.has_feature(crate::builder::FEATURE_BP128) {
+            Some(crate::format6::BP128_READER)
+        } else {
+            generation
+                .stats
+                .has_mapped_sets()
+                .then_some(crate::builder::binary::READER)
+        };
+        if let Some(reader) = required {
+            self.require_generation_reader(reader)
                 .map_err(|error| SwitchFailed {
                     error,
                     maybe_switched: false,

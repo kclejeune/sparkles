@@ -2401,7 +2401,7 @@ impl Store {
         let staged_meta = crate::builder::read_index_meta(&staged_gen_dir, None)?;
         if let Some(d) = &staged_meta.directory {
             d.verify(&staged_gen_dir, true, || Ok(()))?;
-            self.require_generation_reader(crate::format6::READER)?;
+            self.require_generation_reader(d.reader())?;
         }
         let staged_catalog = commit::read_catalog(&staged.join("commits.bin"))?
             .ok_or_else(|| Error::Corrupt("staged copy missing valid commits.bin".into()))?;
@@ -3566,7 +3566,16 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            crate::builder::binary::READER
+            if primary
+                .snapshot()
+                .generation
+                .meta
+                .has_feature(crate::builder::FEATURE_BP128)
+            {
+                crate::format6::BP128_READER
+            } else {
+                crate::builder::binary::READER
+            }
         );
     }
 

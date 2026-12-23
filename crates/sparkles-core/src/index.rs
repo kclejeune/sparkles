@@ -46,6 +46,35 @@ const SEG_MAGIC: &[u8; 8] = b"SPKSEG01";
 /// The segment header holds the magic, the segment size and the codec version.
 /// Zero denotes legacy LZ4. Only Format 6 permits the BP01 extension.
 const SEG_HEADER: usize = 16;
+
+pub(crate) fn parse_segment_header(bytes: &[u8], range: bool) -> Result<(usize, bool)> {
+    if bytes.len() < SEG_HEADER || &bytes[..8] != SEG_MAGIC {
+        return Err(Error::Corrupt("not a segment directory".into()));
+    }
+    let version = &bytes[12..16];
+    if version != [0; 4] && (!range || version != bp128::VERSION) {
+        return Err(Error::Corrupt(format!(
+            "unsupported segment codec version {version:?}"
+        )));
+    }
+    let rows = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if !supported_segment_rows(rows) {
+        return Err(Error::Corrupt(format!(
+            "segment size {rows} is not supported"
+        )));
+    }
+    Ok((rows, version == bp128::VERSION))
+}
+
+pub(crate) fn check_frame_codec(packed: bool, frame: &[u8]) -> Result<()> {
+    if packed != bp128::tagged(frame) {
+        return Err(Error::Corrupt(
+            "unsupported or mismatched segment frame version".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Bytes of one segment's directory entry: its first key and its frame length in each
 /// column.
 pub(crate) const SEG_ENTRY: usize = 32 + 16;
@@ -1043,6 +1072,14 @@ pub struct PermWriter {
 }
 
 impl PermWriter {
+    pub(crate) fn codec(&self) -> crate::format6::Codec {
+        if self.shift != 0 && self.packed {
+            crate::format6::Codec::Bp01
+        } else {
+            crate::format6::Codec::Lz4
+        }
+    }
+
     /// A writer of a segmented permutation, the format this build writes.
     pub fn create(dir: &Path, perm: Perm) -> Result<PermWriter> {
         Self::create_format(dir, perm, true)
@@ -1231,7 +1268,24 @@ impl PermWriter {
             }
             return self.flush_block();
         }
+        // An unchanged Format 5 block has no range digest. Check every
+        // frame with the same bounded scratch as a patched block.
         let bytes = src.raw_block(b)?;
+        let data = src.mapping(b)?;
+        for c in 0..4 {
+            let mut covered = 0;
+            for s in 0..src.segs.count(b) {
+                let frame = src.bounded_frame(&data, b, c, s, || Ok(()))?;
+                let (start, end) = src.segment_rows(b, s);
+                self.buf[c].resize(end - start, 0);
+                decode_frame_with_scratch(frame, &mut self.buf[c], &mut self.scratch)?;
+                covered += frame.len();
+            }
+            self.buf[c].clear();
+            if covered != m.col_len[c] as usize {
+                return Err(Error::Corrupt("copied frames do not cover column".into()));
+            }
+        }
         debug_assert_eq!(
             bytes.len() as u64,
             m.col_len.iter().map(|&l| l as u64).sum::<u64>()
@@ -1257,7 +1311,7 @@ impl PermWriter {
         self.data.flush()?;
         self.data.get_ref().get_ref().sync_all()?;
         if let Some(mut seg) = self.seg.take() {
-            if self.shift != 0 && self.packed {
+            if self.codec() == crate::format6::Codec::Bp01 {
                 // Legacy Format 6 readers require zero here and refuse the
                 // range before any query or compaction can use its frames.
                 use std::io::{Seek, SeekFrom};
@@ -1341,19 +1395,8 @@ impl Segments {
         } else {
             Arc::new(map_random(&File::open(path)?)?)
         };
-        if map.len() < SEG_HEADER || &map[..8] != SEG_MAGIC {
-            return Err(bad("not a segment directory".into()));
-        }
-        let version = &map[12..16];
-        if version != [0; 4] && (descriptor.is_none() || version != bp128::VERSION) {
-            return Err(bad(format!(
-                "unsupported segment codec version {version:?}"
-            )));
-        }
-        let seg_rows = u32::from_le_bytes(map[8..12].try_into().unwrap()) as usize;
-        if !supported_segment_rows(seg_rows) {
-            return Err(bad(format!("segment size {seg_rows} is not supported")));
-        }
+        let (seg_rows, _) =
+            parse_segment_header(&map, descriptor.is_some()).map_err(|e| bad(e.to_string()))?;
         let count = blocks
             .len()
             .checked_add(1)
@@ -1476,12 +1519,7 @@ impl Segments {
     }
 
     fn check_codec(&self, b: usize, frame: &[u8]) -> Result<()> {
-        if self.packed(b) != bp128::tagged(frame) {
-            return Err(Error::Corrupt(
-                "unsupported or mismatched segment frame version".into(),
-            ));
-        }
-        Ok(())
+        check_frame_codec(self.packed(b), frame)
     }
 
     /// The directory entries of block `b`.
@@ -1532,11 +1570,13 @@ impl Segments {
 /// Read side of one permutation.
 #[derive(Clone)]
 pub struct PermIndex {
-    ranges: Option<Arc<ranges::Ranges>>,
     shift: u8,
     pub perm: Perm,
     data: Option<Arc<Mmap>>,
     pub blocks: Arc<Vec<BlockMeta>>,
+    // Drop our block reference before the directory that owns its process charge.
+    // Internal users retaining the blocks must clone the whole PermIndex.
+    ranges: Option<Arc<ranges::Ranges>>,
     pub rows: u64,
     /// unique id of this permutation instance, used for cache keys
     pub uid: u64,
@@ -4493,6 +4533,23 @@ mod tests {
         for &b in &blocks {
             assert!(!cache.holds_whole(&i3, b, ALL_COLS));
         }
+    }
+
+    #[test]
+    fn partial_compaction_refuses_corrupt_whole_format5_block() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let mut writer = PermWriter::create(old.path(), Perm::Spo).unwrap();
+        writer.push([1, 2, 3, 4]).unwrap();
+        writer.finish(old.path(), Perm::Spo).unwrap();
+        let path = old.path().join("spo.dat");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[..4].fill(255);
+        std::fs::write(path, bytes).unwrap();
+        let src = PermIndex::open(old.path(), Perm::Spo).unwrap();
+        let mut writer = PermWriter::create(new.path(), Perm::Spo).unwrap();
+        let error = writer.push_block(&src, 0).unwrap_err();
+        assert!(error.to_string().contains("decompressed size"), "{error}");
     }
 
     #[test]

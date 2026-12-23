@@ -524,11 +524,11 @@ pub const DATASET_FORMAT: u32 = 2;
 /// origins, see [`crate::store::configuration_history`], and 12: the C26 outbox and recurring
 /// jobs, 13: private analysis records, and 14: source checkpoints, see
 /// [`crate::store::source_manifests`], 15: shared Format 6 ownership, 16: cold segment
-/// references, and 17: binary characteristic sets). Readers 1 to 4 named the pre-release
+/// references, 17: binary characteristic sets, and 18: BP01 column frames). Readers 1 to 4 named the pre-release
 /// forms, a dataset without branches, relinked generations, framed delta vocabularies or
 /// log headers, and [`OLDEST_DATASET_READER`] is the first one this build reads.
 /// [`crate::formats::DATASET`] lists them.
-pub const DATASET_READER: u32 = crate::builder::binary::READER;
+pub const DATASET_READER: u32 = crate::format6::BP128_READER;
 
 /// The reader an imported destination (clones and new-identity restores of stores with
 /// activated configuration history) requires: reader 11, so releases before format 2

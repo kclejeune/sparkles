@@ -2156,8 +2156,9 @@ impl Store {
             .any(PermIndex::has_cold_ranges)
         {
             self.require_tier()?;
-        } else if source.generation.meta.directory.is_some() {
-            self.require_generation_reader(crate::format6::READER)?;
+        }
+        if let Some(d) = &source.generation.meta.directory {
+            self.require_generation_reader(d.reader())?;
         }
         let changes = main.toggles(
             main.owned_set()?,
@@ -2441,7 +2442,11 @@ impl Store {
             self.require_generation_reader(crate::format6::READER)?;
             let number =
                 commit::generation_number(dir.file_name().and_then(|n| n.to_str()).unwrap_or(""));
-            builder.finish_format6(self.dataset_id(), number)?
+            let meta = builder.finish_format6(self.dataset_id(), number)?;
+            if meta.has_feature(crate::builder::FEATURE_BP128) {
+                self.require_generation_reader(crate::format6::BP128_READER)?;
+            }
+            meta
         } else {
             builder.finish()?
         };

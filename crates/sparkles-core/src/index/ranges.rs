@@ -284,6 +284,9 @@ impl PermIndex {
                 control,
                 Some(&r.seg),
             )?;
+            if child.packed(0) != (r.codec == crate::format6::Codec::Bp01) {
+                return Err(bad("range codec disagrees with segment header"));
+            }
             if start == 0 {
                 segments.seg_rows = child.seg_rows;
             }
@@ -439,6 +442,7 @@ mod tests {
             for i in 0..4100 {
                 writer.push(key(i)).unwrap();
             }
+            let codec = writer.codec();
             writer.finish(dir, Perm::Spo).unwrap();
             let install = |ext| {
                 let path = stem.with_extension(ext);
@@ -446,6 +450,7 @@ mod tests {
                 Descriptor::read(&path, || Ok(())).unwrap()
             };
             permutations.spo.push(Range {
+                codec,
                 owner,
                 first: key(0),
                 last: key(4099),
@@ -483,8 +488,21 @@ mod tests {
                     );
                 }
             }
+            // The last cloned reader must still own the process reservation.
+            let directory = Arc::downgrade(&idx.ranges.as_ref().unwrap().directory);
+            let retained = again.clone();
+            drop(idx);
+            drop(again);
+            assert!(directory.upgrade().is_some());
+            drop(retained);
+            assert!(directory.upgrade().is_none());
         }
+        assert_eq!(d.reader(), crate::format6::BP128_READER);
+        d.permutations.spo[1].codec = crate::format6::Codec::Lz4;
+        assert_eq!(d.reader(), crate::format6::READER);
+        assert!(open(&d).err().unwrap().to_string().contains("range codec"));
         let r = &mut d.permutations.spo[1];
+        r.codec = crate::format6::Codec::Bp01;
         let path = dir.join(r.owner.stem("spo")).with_extension("seg");
         let mut bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[12..16], &bp128::VERSION);

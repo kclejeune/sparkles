@@ -2640,6 +2640,64 @@ fn controlled_compaction_only_reports_completion_after_publication() {
 }
 
 #[test]
+fn format6_corrupt_reused_frame_preserves_current_and_wal() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let opts = CompactOptions {
+        format6: true,
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    };
+    let s = Store::open(root, Default::default()).unwrap();
+    s.load_base(&[nt(1000, 0)]).unwrap();
+    assert_eq!(s.compact_with(&opts).unwrap().mode, "full");
+    // The delete changes the second SPO segment. The first can be copied.
+    upd(&s, "DELETE DATA { <urn:s999> <urn:q> 99 }");
+    let snap = s.snapshot();
+    assert_eq!(snap.delta.deletes(), 1);
+    let dir = snap.generation.dir.clone().unwrap();
+    let meta = crate::builder::read_index_meta(&dir, None).unwrap();
+    let d = meta.directory.as_ref().unwrap();
+    let range = &d.permutations.spo[0];
+    assert!(range.rows > crate::index::SEG_ROWS as u64);
+    let path = dir.join(range.owner.stem("spo")).with_extension("dat");
+    let packed = range.codec == crate::format6::Codec::Bp01;
+    assert_eq!(
+        packed,
+        std::env::var_os("SPARKLES_FORMAT6_BP128").as_deref() == Some(std::ffi::OsStr::new("1"))
+    );
+    assert_eq!(meta.has_feature(crate::builder::FEATURE_BP128), packed);
+    let reader = commit::read_dataset_versions(root)
+        .unwrap()
+        .unwrap()
+        .minimum_reader;
+    assert_eq!(reader >= crate::format6::BP128_READER, packed);
+    drop(snap);
+    drop(s);
+    let current = root.join("CURRENT");
+    let wal = dir.join("wal.log");
+    let before = (fs::read(&current).unwrap(), fs::read(&wal).unwrap());
+    let mut bytes = fs::read(&path).unwrap();
+    let expected = if packed {
+        assert!(bytes.starts_with(b"BP1\xff"));
+        bytes[4] = 255;
+        "unknown group mode"
+    } else {
+        bytes[..4].fill(255);
+        "decompressed size"
+    };
+    fs::write(path, bytes).unwrap();
+    let s = Store::open(root, Default::default()).unwrap();
+    let e = s
+        .compact_with(&opts)
+        .expect_err("damaged input must not publish");
+    assert!(e.to_string().contains(expected), "{e}");
+    drop(s);
+    assert_eq!(before, (fs::read(current).unwrap(), fs::read(wal).unwrap()));
+}
+
+#[test]
 fn format6_partial_preserves_grid_and_switches_modes() {
     let root = tempfile::tempdir().unwrap();
     let s = Store::open(root.path(), Default::default()).unwrap();
@@ -2727,7 +2785,7 @@ fn format6_branch_links_and_retained_snapshot_survive_deletion() {
             .unwrap()
             .unwrap()
             .minimum_reader
-            >= 15
+            >= old.reader()
     );
     let report = dev.compact_with(&o).unwrap();
     assert_eq!(report.mode, "partial", "{report:?}");
