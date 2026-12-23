@@ -1190,6 +1190,101 @@ fn restore_lock_unlocks_during_an_unrelated_pre_exec_child() {
     drop(lock_database(&target).unwrap());
 }
 
+#[tokio::test]
+async fn format6_lowered_backup_reader() {
+    if std::env::var("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref() != Ok("1") {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("format6_lowered_backup_reader")
+                .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("db");
+    let db = Store::open(&root, Default::default()).unwrap();
+    fixture::upd(&db, "INSERT DATA { <urn:s> <urn:p> 1 }");
+    let opts = sparkles_core::store::CompactOptions {
+        format6: true,
+        ..Default::default()
+    };
+    db.compact_with(&opts).unwrap();
+    let virtual_name = db.snapshot().generation.name.clone();
+    db.create_snapshot(
+        "early",
+        &sparkles_core::history::At::Commit(db.head_commit().seq),
+        None,
+    )
+    .unwrap();
+    let repo = fixture::memory_repo().await;
+    let mut rejected = Vec::new();
+    for name in ["current", "retained"] {
+        let mut src = if name == "current" {
+            crate::Source::from(db.backup_capture(name).unwrap())
+        } else {
+            fixture::upd(&db, "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 2 } }");
+            db.compact_with(&opts).unwrap();
+            assert!(!db.snapshot().generation.meta.has_feature("default-gspo-v1"));
+            crate::Source::with_history(&db, name, &Default::default()).unwrap()
+        };
+        assert!(
+            src.files
+                .iter()
+                .any(|f| f.path == format!("{virtual_name}/meta.json"))
+        );
+        let file = src
+            .files
+            .iter_mut()
+            .find(|f| f.path == "dataset.json")
+            .unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&crate::Source::read_file(file).unwrap()).unwrap();
+        assert_eq!(value["minimumReader"], 19);
+        value["minimumReader"] = 18.into();
+        let bytes = serde_json::to_vec_pretty(&value).unwrap();
+        file.len = bytes.len() as u64;
+        file.src = sparkles_core::store::FileSource::Bytes(bytes.into());
+        repo.create(
+            src,
+            &crate::CreateOptions {
+                name: name.into(),
+                dataset_name: "ds".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let result = repo
+            .verify(
+                &[name.into()],
+                &crate::VerifyOptions {
+                    level: VerifyLevel::Data,
+                    ..Default::default()
+                },
+            )
+            .await;
+        rejected.push(result.is_err_and(|e| e.message().contains("reader")));
+        for check in [CheckLevel::None, CheckLevel::Full] {
+            let dest = temp.path().join(format!("{name}-{check:?}"));
+            let result = repo
+                .restore(
+                    name,
+                    &dest,
+                    &RestoreOptions {
+                        check,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            rejected.push(result.is_err_and(|e| e.message().contains("reader")) && !dest.exists());
+        }
+    }
+    assert_eq!(rejected, vec![true; 6]);
+}
+
 #[test]
 fn format6_virtual_repository_roundtrip() {
     assert!(

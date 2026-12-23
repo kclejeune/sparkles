@@ -1446,3 +1446,102 @@ fn replication_manifest_tracks_packed_capture() {
     assert!(legacy.validate_staged(&stage).is_err());
     assert!(manifest.validate_staged(&stage).is_err());
 }
+
+#[test]
+fn replication_preflight_managed_floor() {
+    use sparkles::managed::{OwnerEntry, OwnerKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let store = sparkles::store::Store::open(&tmp.path().join("db"), Default::default()).unwrap();
+    let settings = br#"{"format":1,"profile":1}"#;
+    store
+        .enable_managed(
+            OwnerKind::Evidence,
+            OwnerEntry::for_settings(1, vec!["urn:managed".into()], settings),
+            settings,
+        )
+        .unwrap();
+    let cap = store.streaming_replication_capture("managed").unwrap();
+    let mut m = capture_manifest(&cap, "managed".into(), "test".into(), 0, None).unwrap();
+    let stage = tmp.path().join("stage");
+    cap.write_to(&stage).unwrap();
+    assert!(stage.join("managed.json").is_file());
+    m.validate_staged(&stage).unwrap();
+    let copy = tmp.path().join("replica");
+    cap.write_to(&copy).unwrap();
+    let replica = sparkles::store::Store::open(&copy, Default::default()).unwrap();
+    replica
+        .set_role(Role::Replica {
+            primary: sparkles::replication::PrimaryRef {
+                url: "http://127.0.0.1:3030".into(),
+                dataset: "test".into(),
+            },
+        })
+        .unwrap();
+    let dataset = stage.join("dataset.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&dataset).unwrap()).unwrap();
+    value["minimumReader"] = 5.into();
+    let bytes = serde_json::to_vec_pretty(&value).unwrap();
+    std::fs::write(&dataset, &bytes).unwrap();
+    m.files
+        .iter_mut()
+        .find(|f| f.path == "dataset.json")
+        .unwrap()
+        .size = bytes.len() as u64;
+    m.minimum_reader = 5;
+    let modern = m.validate_staged(&stage).is_err();
+    m.index_features.clear();
+    let legacy = m.validate_staged(&stage).is_err();
+    assert_eq!((modern, legacy), (true, true));
+    assert!(
+        matches!(replica.adopt_generation(&stage),Err(Error::Corrupt(msg)) if msg.contains("requires 6"))
+    );
+    assert_eq!(std::fs::read(dataset).unwrap(), bytes);
+}
+
+#[test]
+fn replication_preflight_flat_inventory_and_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = sparkles::store::Store::open(&tmp.path().join("db"), Default::default()).unwrap();
+    let cap = store.streaming_replication_capture("flat").unwrap();
+    let m = capture_manifest(&cap, "flat".into(), "test".into(), 0, None).unwrap();
+    let stage = tmp.path().join("stage");
+    cap.write_to(&stage).unwrap();
+    m.validate_staged(&stage).unwrap();
+    let mut bad = m.clone();
+    bad.commit.seq += 1;
+    bad.cut_stream_pos = bad.commit.seq;
+    let mut rejected = vec![bad.validate_staged(&stage).is_err()];
+    bad = m.clone();
+    bad.commit.quads += 1;
+    rejected.push(bad.validate_staged(&stage).is_err());
+    for path in [
+        format!("{}/unexpected.dat", m.generation),
+        "unexpected.json".to_string(),
+    ] {
+        let file = stage.join(&path);
+        std::fs::write(&file, b"extra").unwrap();
+        rejected.push(m.validate_staged(&stage).is_err());
+        let mut declared = m.clone();
+        declared.files.push(CaptureFileEntry {
+            path,
+            kind: "immutable".into(),
+            size: 5,
+        });
+        rejected.push(declared.validate_staged(&stage).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"extra");
+        std::fs::remove_file(file).unwrap();
+    }
+    assert_eq!(rejected, vec![true; 6]);
+    assert!(!stage.join("replication.json").exists());
+    for f in &cap.files {
+        let mut bytes = vec![0; f.len as usize];
+        let mut read = 0;
+        while read < bytes.len() {
+            let n = f.read_at(read as u64, &mut bytes[read..]).unwrap();
+            assert_ne!(n, 0);
+            read += n;
+        }
+        assert_eq!(std::fs::read(stage.join(&f.path)).unwrap(), bytes);
+    }
+}

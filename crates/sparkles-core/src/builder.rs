@@ -310,7 +310,8 @@ impl IndexMeta {
 
     /// Physical generation floor. Additional dataset requirements are monotonic
     /// and stay in dataset.json when this barrier is installed.
-    pub(crate) fn required_reader(&self, binary_stats: bool) -> u32 {
+    #[doc(hidden)]
+    pub fn required_reader(&self, binary_stats: bool) -> u32 {
         let mut reader = self
             .directory
             .as_ref()

@@ -27,7 +27,7 @@
 //   u8 kind (1 write begin, 2 write end, 3 truncate, 4 sync begin, 5 sync end, 6 rename,
 //   7 unlink, 8 create, 9 hard link, 10 mkdir),
 //   u8 flag (write: 1 when the descriptor is O_DSYNC; end records: 1 when the call failed),
-//   u16 path length, path bytes, u64 offset, u64 length, then for a write the bytes and for
+//   u16 path length, path bytes, u64 offset (sync operation ID for kinds 4 and 5), u64 length, then for a write the bytes and for
 //   a rename or link the new path (the path is the old one). A write end records the number of
 //   bytes completed, including a positive short write, or zero on error.
 // Only the shim's own bookkeeping is serialized: the real calls run concurrently. A
@@ -247,7 +247,10 @@ static int sync_call(const char *op, int fd) {
   int (*real)(int) = strcmp(op, "fdatasync") == 0 ? real_fdatasync : real_fsync;
   char path[PATH_MAX];
   if (!path_of(fd, path, sizeof path)) return real(fd);
-  record(K_SYNC, 0, path, 0, 0, NULL);
+  // A path or even an fd can have several overlapping calls.
+  static uint64_t next_sync;
+  uint64_t id = __atomic_add_fetch(&next_sync, 1, __ATOMIC_RELAXED);
+  record(K_SYNC, 0, path, id, 0, NULL);
   int r;
   if (should_fail(op, path)) {
     errno = EIO;
@@ -258,7 +261,7 @@ static int sync_call(const char *op, int fd) {
     if (r == 0 && gate_text_sync(path) != 0) r = -1;
   }
   int saved = errno;
-  record(K_SYNC_END, r != 0, path, 0, 0, NULL);
+  record(K_SYNC_END, r != 0, path, id, 0, NULL);
   errno = saved;
   return r;
 }

@@ -769,7 +769,17 @@ pub(crate) fn check_index(m: &Manifest, generation: &str, bytes: &[u8]) -> Resul
     let files = generation_files(m, &ctl)?
         .remove(generation)
         .unwrap_or_default();
-    check_generation(m, generation, bytes, files, &ctl)
+    check_generation(m, generation, bytes, files, &ctl).map(|_| ())
+}
+
+pub(crate) fn check_reader(generation: &str, recorded: u32, required: u32) -> Result<()> {
+    if recorded < required {
+        return Err(BackupError::invalid_backup(
+            "dataset.json",
+            format!("dataset declares reader {recorded}, {generation} requires reader {required}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Bind F05's flat file list to the authenticated generation metadata before
@@ -780,7 +790,7 @@ pub(crate) fn check_generation(
     bytes: &[u8],
     mut files: GenerationFiles<'_>,
     ctl: &crate::Ctl,
-) -> Result<()> {
+) -> Result<u32> {
     ctl.check()?;
     let bad = |why: &str| BackupError::invalid_backup("files", format!("{generation}: {why}"));
     let meta = sparkles_core::builder::parse_index_meta(bytes, generation, Some(&m.server.version))
@@ -798,8 +808,9 @@ pub(crate) fn check_generation(
     {
         return Err(bad("index metadata differs from manifest"));
     }
+    let required = meta.required_reader(files.contains_key("stats.bin"));
     let Some(d) = meta.directory else {
-        return Ok(());
+        return Ok(required);
     };
     if files
         .remove("meta.json")
@@ -822,7 +833,7 @@ pub(crate) fn check_generation(
     {
         return Err(bad("undeclared index file"));
     }
-    Ok(())
+    Ok(required)
 }
 pub(crate) fn index_generations(m: &Manifest) -> impl Iterator<Item = &str> {
     std::iter::once(m.generation.as_str()).chain(

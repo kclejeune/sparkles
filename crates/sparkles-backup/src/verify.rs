@@ -288,35 +288,27 @@ impl Repository {
                 .filter(|id| corrupt.contains(**id))
                 .map(|s| s.to_string())
                 .collect();
-            if o.level != VerifyLevel::Exists
-                && miss.is_empty()
-                && bad.is_empty()
-                && !m.is_run()
-                && (m.index_format == 6 || !m.retained.is_empty())
-            {
+            if o.level != VerifyLevel::Exists && miss.is_empty() && bad.is_empty() && !m.is_run() {
+                let dataset = m
+                    .files
+                    .iter()
+                    .find(|f| f.path == "dataset.json")
+                    .ok_or_else(|| BackupError::invalid_backup("files", "missing dataset.json"))?;
+                let bytes = self
+                    .metadata_bytes(dataset, ctl, &security, &mut req)
+                    .await?;
+                let recorded = sparkles_core::commit::captured_dataset_reader(&bytes)?;
                 let mut inventory = crate::manifest::generation_files(m, ctl)?;
                 for generation in crate::manifest::index_generations(m) {
                     ctl.check()?;
                     let entries = inventory.remove(generation).unwrap_or_default();
-                    let path = format!("{generation}/meta.json");
-                    let f = entries
-                        .get("meta.json")
-                        .filter(|f| f.size <= 64 << 20)
-                        .ok_or_else(|| BackupError::invalid_backup("files", &path))?;
-                    let mut bytes = Vec::new();
-                    for b in &f.blobs {
-                        ctl.check()?;
-                        if b.size > f.size.saturating_sub(bytes.len() as u64) {
-                            return Err(BackupError::invalid_backup("files", &path));
-                        }
-                        bytes.extend(
-                            self.fetch_blob(&b.id, b.size, &path, ctl, &security)
-                                .await
-                                .map_err(BackupError::from)?,
-                        );
-                        req.get += 1;
-                    }
-                    crate::manifest::check_generation(m, generation, &bytes, entries, ctl)?;
+                    let f = entries.get("meta.json").ok_or_else(|| {
+                        BackupError::invalid_backup("files", format!("{generation}/meta.json"))
+                    })?;
+                    let bytes = self.metadata_bytes(f, ctl, &security, &mut req).await?;
+                    let required =
+                        crate::manifest::check_generation(m, generation, &bytes, entries, ctl)?;
+                    crate::manifest::check_reader(generation, recorded, required)?;
                 }
             }
             let v = BackupVerify {
@@ -356,6 +348,37 @@ impl Repository {
             requests: req,
             millis: started.elapsed().as_millis() as u64,
         })
+    }
+
+    // Bind the assembled metadata file as well as its individual blobs.
+    async fn metadata_bytes(
+        &self,
+        file: &crate::FileEntry,
+        ctl: &crate::Ctl,
+        security: &crate::security::Security,
+        req: &mut VerifyRequests,
+    ) -> Result<Vec<u8>> {
+        let bad = || BackupError::invalid_backup("files", &file.path);
+        if file.size > 64 << 20 {
+            return Err(bad());
+        }
+        let mut bytes = Vec::new();
+        for b in &file.blobs {
+            ctl.check()?;
+            if b.size > file.size.saturating_sub(bytes.len() as u64) {
+                return Err(bad());
+            }
+            bytes.extend(
+                self.fetch_blob(&b.id, b.size, &file.path, ctl, security)
+                    .await
+                    .map_err(BackupError::from)?,
+            );
+            req.get += 1;
+        }
+        if bytes.len() as u64 != file.size || crate::blob::blob_id(&bytes) != file.sha256 {
+            return Err(bad());
+        }
+        Ok(bytes)
     }
 
     /// Download blob `id` and check it decodes to `size` bytes with that hash.

@@ -1426,16 +1426,85 @@ impl CapturedOriginal {
 }
 
 impl BackupCapture {
+    /// Payload families emitted by a single-dataset replication capture.
+    pub(crate) fn replication_payload(path: &str) -> bool {
+        matches!(
+            path,
+            "CURRENT"
+                | "dataset.json"
+                | "commits.bin"
+                | "prefixes.json"
+                | "reasoning-imports.json"
+                | super::INDEX_SETTINGS_FILE
+                | crate::managed::FILE
+                | crate::control::CHECKPOINT_FILE
+        ) || OPTIONAL_META.contains(&path)
+            || crate::managed::OwnerKind::ALL
+                .iter()
+                .any(|o| path == o.settings_file())
+            || path.split_once('/').is_some_and(|(dir, file)| {
+                (dir == super::source_manifests::DIRECTORY
+                    && super::source_manifests::file_seq(file).is_some())
+                    || dir == "evidence-history"
+            })
+    }
+
+    /// Requirements outside the physical generation. Captures include a
+    /// materialized checkpoint, never remote range receipts. The read-only
+    /// recovery check also validates the reader of the recovered control records.
+    pub(crate) fn staged_reader(root: &Path) -> Result<u32> {
+        use crate::{commit, jobs, managed};
+        crate::formats::check_configuration_versions(root)?;
+        let mut reader = commit::OLDEST_DATASET_READER;
+        for (file, floor) in [
+            (managed::FILE, managed::READER),
+            (crate::holds::FILE, crate::holds::READER),
+            ("evidence-history", super::managed_history::READER),
+            (
+                "evidence-history/origin.json",
+                commit::IMPORTED_DESTINATION_READER,
+            ),
+            (crate::control::CHECKPOINT_FILE, jobs::READER),
+            (crate::control::LOG_FILE, jobs::READER),
+            (
+                super::source_manifests::CURRENT,
+                super::source_manifests::READER,
+            ),
+        ] {
+            if root.join(file).try_exists()? {
+                reader = reader.max(floor);
+            }
+        }
+        for owner in managed::OwnerKind::ALL {
+            if root.join(owner.settings_file()).try_exists()? {
+                reader = reader.max(managed::READER);
+            }
+        }
+        if root.join(jobs::FILE).try_exists()? {
+            let settings = crate::formats::read_bounded(
+                &root.join(jobs::FILE),
+                jobs::MAX_SETTINGS_BYTES as u64,
+            )?
+            .ok_or_else(|| Error::Corrupt("oversized staged jobs settings".into()))?;
+            reader = reader.max(jobs::settings_reader(&settings));
+        }
+        if super::parse_staged_prefixes_file(root)?.is_some_and(|p| p.control_seq.is_some()) {
+            reader = reader.max(super::STAGED_PREFIXES_V2_READER);
+        }
+        let state = super::managed::load_dir(root);
+        if let Some(managed::ManagedState::Unavailable { reason, .. }) = &state {
+            return Err(Error::Corrupt(reason.clone()));
+        }
+        super::managed_history::check_activated_registry(root, state.as_ref())?;
+        Ok(reader)
+    }
+
     /// Reader barrier of the captured bytes, including any capture-only upgrades.
     pub fn minimum_reader(&self) -> Result<u32> {
         let Some(FileSource::Bytes(bytes)) = self.file("dataset.json").map(|f| &f.src) else {
             return Err(Error::Corrupt("missing captured dataset.json".into()));
         };
-        Ok(crate::commit::dataset_identity_reader_and_history_with(
-            bytes,
-            &mut crate::budgeted::Unlimited,
-        )?
-        .1)
+        crate::commit::captured_dataset_reader(bytes)
     }
 
     /// Enumerate a Format 6 closure only after all immutable members have

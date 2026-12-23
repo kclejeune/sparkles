@@ -706,6 +706,12 @@ pub struct DatasetVersions {
     pub written_by: Option<String>,
 }
 
+/// Read the version barrier from authenticated backup bytes before restore.
+#[doc(hidden)]
+pub fn captured_dataset_reader(bytes: &[u8]) -> Result<u32> {
+    Ok(dataset_identity_reader_and_history_with(bytes, &mut crate::budgeted::Unlimited)?.1)
+}
+
 /// The versions of `<root>/dataset.json` (`None` without one).
 pub fn read_dataset_versions(root: &Path) -> Result<Option<DatasetVersions>> {
     Ok(read_dataset(root)?.map(|f| DatasetVersions {

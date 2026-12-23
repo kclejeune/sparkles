@@ -611,10 +611,11 @@ enum Rec {
         len: u64,
     },
     Sync {
+        call: u64,
         path: String,
     },
     SyncEnd {
-        path: String,
+        call: u64,
         failed: bool,
     },
     Link {
@@ -687,9 +688,9 @@ fn parse_log(buf: &[u8]) -> Vec<Rec> {
                 failed: flag == 1,
             },
             3 => Rec::Trunc { path, len },
-            4 => Rec::Sync { path },
+            4 => Rec::Sync { path, call: off },
             5 => Rec::SyncEnd {
-                path,
+                call: off,
                 failed: flag == 1,
             },
             6 | 9 => {
@@ -882,8 +883,13 @@ struct Op {
 #[derive(Default)]
 struct FileModel {
     ops: Vec<Op>,
-    /// the ops that had returned when the running synchronization began
-    covered: Vec<usize>,
+}
+
+/// Snapshot taken at sync entry, independent of concurrent calls and renames.
+struct SyncCoverage {
+    inode: usize,
+    writes: Vec<usize>,
+    dirs: Vec<usize>,
 }
 
 enum DirKind {
@@ -917,8 +923,7 @@ struct Model {
     files: Vec<FileModel>,
     names: BTreeMap<PathBuf, usize>,
     dirs: Vec<DirOp>,
-    /// per directory, the directory operations its running synchronization covers
-    dir_covered: BTreeMap<String, Vec<usize>>,
+    syncing: BTreeMap<u64, SyncCoverage>,
     events: Vec<Ev>,
 }
 
@@ -928,7 +933,7 @@ impl Model {
             files: Vec::new(),
             names: BTreeMap::new(),
             dirs: Vec::new(),
-            dir_covered: BTreeMap::new(),
+            syncing: BTreeMap::new(),
             events: Vec::new(),
         }
     }
@@ -1017,26 +1022,37 @@ impl Model {
                     returned: true,
                 },
             ),
-            Rec::Sync { path } => {
-                let id = self.inode(path);
-                let f = &mut self.files[id];
-                f.covered = (0..f.ops.len())
+            Rec::Sync { path, call } => {
+                let inode = self.inode(path);
+                let f = &self.files[inode];
+                let writes = (0..f.ops.len())
                     .filter(|i| f.ops[*i].returned && f.ops[*i].state == State::Pending)
                     .collect();
-                let covered = (0..self.dirs.len())
-                    .filter(|i| self.dirs[*i].state == State::Pending && self.dirs[*i].parent == id)
+                let dirs = (0..self.dirs.len())
+                    .filter(|i| {
+                        self.dirs[*i].state == State::Pending && self.dirs[*i].parent == inode
+                    })
                     .collect();
-                self.dir_covered.insert(path.clone(), covered);
+                assert!(
+                    self.syncing
+                        .insert(
+                            *call,
+                            SyncCoverage {
+                                inode,
+                                writes,
+                                dirs
+                            }
+                        )
+                        .is_none()
+                );
             }
-            Rec::SyncEnd { path, failed } => {
-                let covered = self.dir_covered.remove(path).unwrap_or_default();
+            Rec::SyncEnd { call, failed } => {
+                let covered = self.syncing.remove(call).expect("sync began");
                 if !failed {
-                    let id = self.inode(path);
-                    let f = &mut self.files[id];
-                    for i in std::mem::take(&mut f.covered) {
-                        f.ops[i].state = State::Durable;
+                    for i in covered.writes {
+                        self.files[covered.inode].ops[i].state = State::Durable;
                     }
-                    for i in covered {
+                    for i in covered.dirs {
                         self.dirs[i].state = State::Durable;
                     }
                 }
@@ -1397,19 +1413,19 @@ fn check_image(
 /// interval. Repeated paths reset their admitted pairs conservatively.
 fn background_publications(log: &[Rec]) -> usize {
     type Transactions = std::collections::BTreeSet<(u32, u32)>;
-    let mut syncing = BTreeMap::<String, (Transactions, Transactions)>::new();
+    let mut syncing = BTreeMap::<u64, (Transactions, Transactions)>::new();
     let mut published = Transactions::new();
     for rec in log {
         match rec {
-            Rec::Sync { path }
+            Rec::Sync { path, call }
                 if Path::new(path)
                     .parent()
                     .is_some_and(|parent| parent.ends_with("text")) =>
             {
-                syncing.insert(path.clone(), Default::default());
+                syncing.insert(*call, Default::default());
             }
-            Rec::SyncEnd { path, failed } => {
-                if let Some((_, acknowledged)) = syncing.remove(path)
+            Rec::SyncEnd { call, failed } => {
+                if let Some((_, acknowledged)) = syncing.remove(call)
                     && !failed
                 {
                     published.extend(acknowledged);
@@ -1444,12 +1460,10 @@ fn background_publications(log: &[Rec]) -> usize {
 #[test]
 fn background_oracle_requires_a_fresh_transaction_in_one_successful_sync() {
     let sync = || Rec::Sync {
+        call: 1,
         path: "/db/text/a.seg".into(),
     };
-    let end = |failed| Rec::SyncEnd {
-        path: "/db/text/a.seg".into(),
-        failed,
-    };
+    let end = |failed| Rec::SyncEnd { call: 1, failed };
     let begin = |t: u32, k: u32| {
         let mut data = t.to_le_bytes().to_vec();
         data.extend_from_slice(&k.to_le_bytes());
@@ -1636,7 +1650,7 @@ fn crash_images(name: &str, cfg: Config, text: bool, background: bool) {
             .count();
         let ann_syncs = log
             .iter()
-            .filter(|r| matches!(r, Rec::Sync { path } if path.ends_with("/annotations.bin")))
+            .filter(|r| matches!(r, Rec::Sync { path, .. } if path.ends_with("/annotations.bin")))
             .count();
         println!(
             "{name}: {ann_dsync} write-through annotation writes, {ann_syncs} synchronizations of annotations.bin"
@@ -2642,4 +2656,52 @@ fn shim_replays_directory_moves_and_linked_writes() {
             b"new"
         );
     }
+}
+
+#[test]
+fn overlapping_alias_syncs_cover_only_their_own_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    let image = root.path().join("image");
+    std::fs::create_dir(&base).unwrap();
+    std::fs::write(base.join("a"), b"old").unwrap();
+    let a = root.path().join("db/a").to_str().unwrap().to_owned();
+    let b = root.path().join("db/b").to_str().unwrap().to_owned();
+    let mut model = Model::new();
+    model.apply(&Rec::Link {
+        path: a.clone(),
+        to: b.clone(),
+    });
+    model.apply(&Rec::Sync {
+        call: 1,
+        path: a.clone(),
+    });
+    model.apply(&Rec::Write {
+        path: b.clone(),
+        off: 0,
+        data: b"new".to_vec(),
+        dsync: false,
+    });
+    model.apply(&Rec::WriteEnd {
+        path: b.clone(),
+        off: 0,
+        written: 3,
+        failed: false,
+    });
+    model.apply(&Rec::Sync {
+        call: 2,
+        path: b.clone(),
+    });
+    model.apply(&Rec::SyncEnd {
+        call: 1,
+        failed: false,
+    });
+    model.image(&base, root.path(), &image, 0, |_, _| None);
+    assert_eq!(std::fs::read(image.join("a")).unwrap(), b"old");
+    model.apply(&Rec::SyncEnd {
+        call: 2,
+        failed: false,
+    });
+    model.image(&base, root.path(), &image, 0, |_, _| None);
+    assert_eq!(std::fs::read(image.join("a")).unwrap(), b"new");
 }

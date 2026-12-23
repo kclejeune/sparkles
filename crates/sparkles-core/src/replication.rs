@@ -1643,38 +1643,7 @@ impl CaptureManifest {
                 "capture index or reader disagrees with manifest".into(),
             ));
         }
-        let prefix = format!("{generation}/");
-        let mut names = std::collections::BTreeSet::new();
-        for entry in &self.files {
-            let file = std::fs::symlink_metadata(root.join(&entry.path))?;
-            if !file.is_file() || file.len() != entry.size {
-                return Err(Error::Corrupt(format!(
-                    "capture size mismatch for {}",
-                    entry.path
-                )));
-            }
-            if let Some(name) = entry.path.strip_prefix(&prefix) {
-                names.insert(name);
-            } else if entry.path.starts_with("gen-") {
-                return Err(Error::Corrupt("unexpected generation in capture".into()));
-            }
-        }
-        let dir = root.join(generation);
-        if let Some(d) = &meta.directory {
-            let mut expected: std::collections::BTreeSet<_> =
-                d.files().into_iter().map(|(name, _)| name).collect();
-            expected.insert("meta.json".into());
-            for name in ["commit.json", "delta.vocab", "wal.log"] {
-                if dir.join(name).try_exists()? {
-                    expected.insert(name.into());
-                }
-            }
-            if !expected.iter().map(String::as_str).eq(names) {
-                return Err(Error::Corrupt(
-                    "capture generation inventory mismatch".into(),
-                ));
-            }
-        }
+        self.validate_inventory(root, &meta)?;
         crate::formats::check_dataset_dir(root)?;
         let report = crate::check::check(root, &crate::check::CheckOptions { quick: true })?;
         if report.status == crate::check::Status::Error {
@@ -1682,6 +1651,108 @@ impl CaptureManifest {
                 "invalid staged capture: {}",
                 report.to_text()
             )));
+        }
+        // The checker derives the recoverable sequence from the base and
+        // WAL. The last catalog record holds the quad count including deltas.
+        let path = root.join("commits.bin");
+        let head =
+            commit::walk_catalog_with(&path, &mut crate::budgeted::Unlimited, |_, _| Ok(()))?;
+        let size = std::fs::metadata(path)?.len();
+        if report.head != Some(self.commit.seq)
+            || !matches!(head, Some((id, first, Some(h))) if id == self.dataset.id
+                && h.seq == self.commit.seq && h.quads == self.commit.quads
+                && (h.seq - first + 2).checked_mul(commit::REC as u64) == Some(size))
+        {
+            return Err(Error::Corrupt(
+                "staged capture head disagrees with manifest".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_inventory(&self, root: &Path, meta: &crate::builder::IndexMeta) -> Result<()> {
+        use std::collections::BTreeSet;
+        let prefix = format!("{}/", self.generation);
+        let mut members = BTreeSet::new();
+        let mut files = BTreeSet::new();
+        let mut dirs = BTreeSet::new();
+        for entry in &self.files {
+            let path = entry.path.as_str();
+            if let Some(name) = path.strip_prefix(&prefix) {
+                members.insert(name);
+            } else if !crate::store::BackupCapture::replication_payload(path) {
+                return Err(Error::Corrupt(format!("unexpected capture payload {path}")));
+            }
+            files.insert(path);
+            for (i, _) in path.match_indices('/') {
+                dirs.insert(&path[..i]);
+            }
+        }
+        // Walk only declared directories. Reject links and surplus entries
+        // even if the corresponding manifest was itself complete.
+        let mut pending = vec![String::new()];
+        while let Some(prefix) = pending.pop() {
+            for entry in std::fs::read_dir(root.join(&prefix))? {
+                let entry = entry?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| Error::Corrupt("non-UTF-8 capture member".into()))?;
+                let path = format!("{prefix}{name}");
+                let kind = entry.file_type()?;
+                if kind.is_dir() && dirs.remove(path.as_str()) {
+                    pending.push(format!("{path}/"));
+                } else if !kind.is_file() || !files.remove(path.as_str()) {
+                    return Err(Error::Corrupt(format!("unexpected staged member {path}")));
+                }
+            }
+        }
+        if !files.is_empty() || !dirs.is_empty() {
+            return Err(Error::Corrupt("incomplete staged capture".into()));
+        }
+        for entry in &self.files {
+            if std::fs::metadata(root.join(&entry.path))?.len() != entry.size {
+                return Err(Error::Corrupt(format!(
+                    "capture size mismatch for {}",
+                    entry.path
+                )));
+            }
+        }
+
+        let mut expected = BTreeSet::<String>::new();
+        if let Some(d) = &meta.directory {
+            expected.extend(d.files().into_iter().map(|(name, _)| name));
+        } else {
+            for perm in crate::index::Perm::ALL {
+                for ext in ["dat", "meta", "seg"] {
+                    expected.insert(format!("{}.{ext}", perm.name()));
+                }
+            }
+            expected
+                .extend(["stats.json", "vocab.dat", "vocab.off", "vocab.idx"].map(String::from));
+            if meta.has_feature(crate::builder::FEATURE_FSST_VOCAB) {
+                expected.insert("vocab.fsst".into());
+            }
+            if meta.patterns.as_ref().is_some_and(|p| p.format != 0) {
+                expected.insert("patterns.bin".into());
+            }
+            if meta.reifiers.as_ref().is_some_and(|r| r.bytes != 0) {
+                expected.insert("reifiers.bin".into());
+            }
+            for name in ["stats.bin", "vocab.num"] {
+                if members.contains(name) {
+                    expected.insert(name.into());
+                }
+            }
+        }
+        expected.extend(["meta.json", "commit.json", "wal.log"].map(String::from));
+        if members.contains("delta.vocab") {
+            expected.insert("delta.vocab".into());
+        }
+        if !expected.iter().map(String::as_str).eq(members) {
+            return Err(Error::Corrupt(
+                "capture generation inventory mismatch".into(),
+            ));
         }
         Ok(())
     }
@@ -1856,16 +1927,12 @@ pub(crate) fn staged_index(root: &Path) -> Result<(String, crate::builder::Index
     }
     let dir = root.join(&generation);
     let meta = crate::builder::read_index_meta(&dir, None)?;
-    let mut required = meta.required_reader(dir.join("stats.bin").try_exists()?);
-    if root
-        .join(crate::store::source_manifests::CURRENT)
-        .try_exists()?
-    {
-        required = required.max(crate::store::source_manifests::READER);
-    }
+    let required = meta
+        .required_reader(dir.join("stats.bin").try_exists()?)
+        .max(crate::store::BackupCapture::staged_reader(root)?);
     if reader < required {
         return Err(Error::Corrupt(format!(
-            "staged dataset declares reader {reader}, index requires {required}"
+            "staged dataset declares reader {reader}, capture requires {required}"
         )));
     }
     // Both callers run check::check before recovery or adoption. Its

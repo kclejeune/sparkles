@@ -374,6 +374,11 @@ impl Repository {
         )?;
         o.ctl.report(0.02, "downloading");
         self.download(&m, tmp, &o.ctl, reader, lock, space).await?;
+        // Check the original barrier before changing identity, including when
+        // the caller skips the optional post-restore integrity check.
+        let recorded = sparkles_core::commit::read_dataset_versions(tmp)?
+            .ok_or_else(|| BackupError::invalid_backup("dataset.json", "missing reader barrier"))?
+            .minimum_reader;
         let mut inventory = manifest::generation_files(&m, &o.ctl)?;
         for generation in manifest::index_generations(&m) {
             o.ctl.check()?;
@@ -381,13 +386,14 @@ impl Repository {
             if std::fs::metadata(&path)?.len() > 64 << 20 {
                 return Err(BackupError::invalid_backup("files", "oversized meta.json").into());
             }
-            manifest::check_generation(
+            let required = manifest::check_generation(
                 &m,
                 generation,
                 &std::fs::read(path)?,
                 inventory.remove(generation).unwrap_or_default(),
                 &o.ctl,
             )?;
+            manifest::check_reader(generation, recorded, required)?;
         }
         drop(inventory);
         o.ctl.check()?;
@@ -447,9 +453,6 @@ impl Repository {
             let opts = o.store_opts.clone();
             let cancel = o.ctl.cancel.clone();
             blocking(move || {
-                // Refuse a newer dataset before reidentification or publication,
-                // including restores that request no integrity check.
-                sparkles_core::commit::check_dataset_compatibility(&dir)?;
                 if configuration_v2 {
                     sparkles_core::check::imported_configuration_history(&dir, &control)?;
                 } else {

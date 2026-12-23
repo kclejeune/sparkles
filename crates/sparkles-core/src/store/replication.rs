@@ -2390,9 +2390,6 @@ impl Store {
         }
 
         let staged_gen_dir = staged.join(&staged_current);
-        self.require_generation_reader(
-            staged_meta.required_reader(staged_gen_dir.join("stats.bin").try_exists()?),
-        )?;
         let staged_catalog = commit::read_catalog(&staged.join("commits.bin"))?
             .ok_or_else(|| Error::Corrupt("staged copy missing valid commits.bin".into()))?;
         if staged_catalog.0 != local_id {
@@ -2472,6 +2469,12 @@ impl Store {
         // switching so forced deletion/retirement linearizes atomically with the switch
         // (and drop it before `self.history.lock()` and `collect_history` below).
         let publish_fence = self.lock_branch_publish_fence()?;
+
+        // Freshness is stable under the writer lock. Only now may the incoming
+        // generation raise the live family's irreversible reader barrier.
+        self.require_generation_reader(
+            staged_meta.required_reader(staged_gen_dir.join("stats.bin").try_exists()?),
+        )?;
 
         // Move staged generation directory into `<root>/gen-NNNN` and remap `commit.json`
         // to the local generation name (spec F10 §4.1, §4.3).
@@ -3516,6 +3519,55 @@ mod tests {
         ];
         tx.insert(ids).unwrap();
         tx.commit().unwrap();
+    }
+
+    #[test]
+    fn format6_stale_virtual_capture_leaves_replica_unchanged() {
+        if !*crate::format6::WRITE_DEFAULT_GSPO {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("format6_stale_virtual_capture_leaves_replica_unchanged")
+                    .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("replica");
+        let primary = Store::open(&tmp.path().join("primary"), Default::default()).unwrap();
+        insert_test_quad(&primary, &make_quad("first", "p", "v"), None);
+        materialize_test_capture(&primary, &root);
+        let replica = Store::open(&root, Default::default()).unwrap();
+        insert_test_quad(&replica, &make_quad("second", "p", "v"), None);
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+        commit::require_reader(&root, 18).unwrap();
+        let stage = tmp.path().join("stage");
+        primary
+            .compact_with(&crate::store::CompactOptions {
+                format6: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(primary.snapshot().generation.meta.virtual_gspo());
+        materialize_test_capture(&primary, &stage);
+        let state = || {
+            (
+                std::fs::read_to_string(root.join("dataset.json")).unwrap(),
+                std::fs::read_to_string(root.join("CURRENT")).unwrap(),
+                replica.head_commit().seq,
+            )
+        };
+        let before = state();
+        assert!(
+            matches!(replica.adopt_generation(&stage),Err(Error::Conflict(msg)) if msg.contains("behind"))
+        );
+        assert_eq!(state(), before);
     }
 
     #[test]
