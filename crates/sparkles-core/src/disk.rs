@@ -33,8 +33,61 @@ pub fn free_bytes(dir: &Path) -> std::io::Result<u64> {
     Ok((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
 }
 
+// A restore or build can reserve space before creating its output directory.
+// Resolve junctions and long paths, and only walk past genuinely missing names.
+#[cfg(any(windows, test))]
+fn existing_directory(dir: &Path) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind;
+    let mut path = std::path::absolute(dir)?;
+    loop {
+        match path.symlink_metadata() {
+            // Resolving an existing but dangling link must fail. Its target
+            // could be on another volume.
+            Ok(meta) if meta.is_dir() || meta.is_symlink() => return path.canonicalize(),
+            Ok(_) => return Err(ErrorKind::NotADirectory.into()),
+            Err(e) if e.kind() == ErrorKind::NotFound && path.pop() => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Free space available to the calling user, including Windows disk quotas.
+#[cfg(windows)]
+pub fn free_bytes(dir: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+
+    #[cfg(test)]
+    if let Some(free) = fake::free(dir) {
+        return Ok(free);
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let dir = existing_directory(dir)?;
+    let mut path: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    // UNC names require a trailing backslash.
+    if path.last() != Some(&u16::from(b'\\')) {
+        path.push(u16::from(b'\\'));
+    }
+    path.push(0);
+    let mut available = 0;
+    // SAFETY: canonicalization rejects interior NULs. The terminated UTF-16
+    // buffer and writable 64-bit result live through this synchronous call.
+    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
 /// Free space is not measured on this platform: never short.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn free_bytes(_dir: &Path) -> std::io::Result<u64> {
     #[cfg(test)]
     if let Some(free) = fake::free(_dir) {
@@ -377,6 +430,27 @@ impl std::io::Write for WritebackFile {
 mod free_space_tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn capacity_probe_resolves_only_missing_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("données-資料");
+        std::fs::create_dir(&root).unwrap();
+        let missing = root.join("new").join("generation");
+        assert_eq!(
+            existing_directory(&missing).unwrap(),
+            root.canonicalize().unwrap()
+        );
+        assert!(!missing.exists());
+        assert!(existing_directory(&root.join("bad\0name")).is_err());
+        std::fs::write(root.join("file"), b"").unwrap();
+        assert!(existing_directory(&root.join("file")).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&missing, root.join("dangling")).unwrap();
+            assert!(existing_directory(&root.join("dangling/child")).is_err());
+        }
+    }
 
     #[test]
     fn invalidation_prevents_an_in_flight_sample_from_being_cached() {

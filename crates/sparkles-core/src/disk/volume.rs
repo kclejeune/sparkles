@@ -10,9 +10,9 @@ use std::sync::{Arc, LazyLock, Weak};
 
 #[derive(Clone, Eq, PartialEq, Hash)]
 enum Volume {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Device(u64),
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     Unmeasured,
     #[cfg(test)]
     Fake(std::path::PathBuf),
@@ -28,10 +28,58 @@ fn volume(_path: &Path) -> Result<Volume> {
         use std::os::unix::fs::MetadataExt;
         Ok(Volume::Device(_path.metadata()?.dev()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_volume(_path)
+    }
+    #[cfg(not(any(unix, windows)))]
     // free_bytes reports no capacity limit here. Keep one shared ledger
     // so aliases still share promises and ordinary writes can proceed.
     Ok(Volume::Unmeasured)
+}
+
+// A drive letter alone would separate aliases and conflate mounted volumes.
+// Use the volume serial of the directory that will receive the writes.
+#[cfg(windows)]
+fn windows_volume(path: &Path) -> Result<Volume> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileIdInfo {
+        volume: u64,
+        file_id: [u8; 16],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: *mut std::ffi::c_void,
+            class: i32,
+            info: *mut FileIdInfo,
+            size: u32,
+        ) -> i32;
+    }
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ID_INFO: i32 = 18;
+    let dir = std::fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(super::existing_directory(path)?)?;
+    let mut info = FileIdInfo::default();
+    // SAFETY: the directory handle stays open and class FileIdInfo requests
+    // exactly the writable FILE_ID_INFO structure passed here.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            dir.as_raw_handle(),
+            FILE_ID_INFO,
+            &mut info,
+            size_of::<FileIdInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(Volume::Device(info.volume))
 }
 
 #[derive(Debug, Default)]
@@ -317,6 +365,25 @@ impl DiskWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_output_uses_its_parents_volume_and_real_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("données-資料");
+        std::fs::create_dir(&parent).unwrap();
+        let output = parent.join("new").join("generation");
+        let existing = Reservation::new(dir.path(), 0, 0).unwrap();
+        let planned = Reservation::new(&output, 0, 0).unwrap();
+        assert!(Arc::ptr_eq(&existing.ledger, &planned.ledger));
+        assert!(free_bytes(&output).unwrap() < u64::MAX / 2);
+        assert!(matches!(
+            Reservation::new(&output, u64::MAX / 2, 0),
+            Err(Error::StorageFull(_))
+        ));
+        assert!(free_bytes(&parent.join("bad\0name")).is_err());
+        assert!(!output.exists());
+    }
 
     #[test]
     fn buffered_window_flushes_before_admitting_the_next_window() {

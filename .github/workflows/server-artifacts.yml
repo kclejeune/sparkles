@@ -251,7 +251,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           mbx check --locked --workspace
-          mbx test --locked -p sparkles-core --lib store::
+          mbx test --locked -p sparkles-core --lib -- store:: disk::
           mbx test --locked -p sparkles --lib catalog::
           mbx test --locked -p sparkles-backup --lib
       - name: Package and exercise the installed native archive
