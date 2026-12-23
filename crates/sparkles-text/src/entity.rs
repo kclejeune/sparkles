@@ -4204,6 +4204,12 @@ mod tests {
             fake.extend_from_slice(META_MAGIC);
             fake.extend_from_slice(&unknown.to_le_bytes());
             fake.extend_from_slice(&[0u8; 8]);
+            // A future writer may use another checksum or payload layout.
+            // The dictionary-aware reader must refuse before interpreting either.
+            assert!(matches!(
+                decode_meta_with_dictionaries(&fake),
+                Err(EntityError::UnsupportedFormatVersion { found, .. }) if found == u64::from(unknown)
+            ));
             let sum = crc32(&fake);
             fake.extend_from_slice(&sum.to_le_bytes());
             assert!(matches!(

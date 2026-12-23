@@ -787,7 +787,15 @@ mod tests {
         for bad_ver in [0u32, 4, 99, u32::MAX] {
             let pb = file_of(d.path(), &format!("bad_{bad_ver}"));
             write_version(&pb, bad_ver, &id, 1, &[Out::of(&meta), Out::of(&ids)]).unwrap();
+            // Only the store decides to rebuild. Both reader modes must
+            // leave an unsupported sidecar untouched.
+            let before = std::fs::read(&pb).unwrap();
             let err = Mapped::open(&pb, Some(&id), false).err().unwrap();
+            assert_eq!(
+                Mapped::open(&pb, Some(&id), true).err().as_ref(),
+                Some(&err)
+            );
+            assert_eq!(std::fs::read(&pb).unwrap(), before);
             assert!(
                 matches!(err, Problem::Unusable(ref s) if s.contains(&format!("format version {bad_ver}"))),
                 "unexpected error for version {bad_ver}: {err:?}"

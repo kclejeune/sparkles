@@ -1063,7 +1063,10 @@ mod tests {
             h.version = bad_version;
             b[..HEADER_BYTES].copy_from_slice(&h.encode());
             std::fs::write(&p2, &b).unwrap();
-            let err = open(&p2, &ident).unwrap_err();
+            // Skipping a full data checksum never relaxes header compatibility.
+            let err = Mapped::open(&p2, FileKind::Column, Some(&ident), false).unwrap_err();
+            assert_eq!(open(&p2, &ident).unwrap_err(), err);
+            assert_eq!(std::fs::read(&p2).unwrap(), b);
             assert!(
                 matches!(err, Problem::Unusable(ref m) if m.contains("format version") && m.contains(&bad_version.to_string())),
                 "version {bad_version}: {err:?}"

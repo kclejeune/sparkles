@@ -3089,6 +3089,69 @@ mod tests {
     }
 
     #[test]
+    fn split_escapes_and_decoded_limits_agree_across_source_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("limit.nt");
+        let document = b"<urn:s> <urn:p> \"a\\u0062c\" .\r\n";
+        std::fs::write(&path, document).unwrap();
+        let expected = vec!["<urn:s> <urn:p> \"abc\""];
+        // Input limits count decoded bytes, including CRLF. A reader may
+        // split an escape anywhere and a mapped file can reject before parsing.
+        for mode in [ParseMode::Streaming, ParseMode::Buffered, ParseMode::Auto] {
+            for kind in ["bytes", "reader", "gzip", "file"] {
+                for fits in [true, false] {
+                    let mut src = match kind {
+                        "file" => Source::from_path(&path, None).unwrap(),
+                        "reader" => {
+                            let mut stream = trickle(document.to_vec());
+                            stream.piece = 1;
+                            Source::from_reader(stream, RdfFormat::NTriples, None)
+                        }
+                        "gzip" => Source::from_reader(
+                            Cursor::new(gzip(document)),
+                            RdfFormat::NTriples,
+                            None,
+                        ),
+                        _ => Source::from_bytes(document.to_vec(), RdfFormat::NTriples, None),
+                    };
+                    src.parse_mode = mode;
+                    src.max_decompressed = Some(document.len() as u64 - u64::from(!fits));
+                    let got = collect_reader(&src, 3);
+                    if fits {
+                        assert_eq!(got.unwrap().0, expected, "{mode:?} {kind}");
+                    } else {
+                        assert!(
+                            matches!(got, Err(Error::DecompressedBytesExceeded { .. })),
+                            "{mode:?} {kind}: {got:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let json = br#"{"urn:s":{"urn:p":[{"type":"literal","value":"abc"}]}}"#;
+        for threads in [1, 3] {
+            let src = Source::from_bytes(json.to_vec(), JenaFormat::RdfJson, None);
+            assert_eq!(collect_reader(&src, threads).unwrap().0, expected);
+        }
+    }
+
+    #[test]
+    fn reader_and_slice_report_the_same_excess_triple_depth() {
+        let depth = crate::nesting::MAX_TRIPLE_TERMS + 1;
+        let data = format!(
+            "<urn:s> <urn:p> {}<urn:o>{} .",
+            "<<( <urn:s> <urn:p> ".repeat(depth),
+            " )>>".repeat(depth)
+        );
+        let mut stream = trickle(data.as_bytes().to_vec());
+        stream.piece = 1;
+        let format = RdfFormat::NTriples;
+        let expected = crate::nesting::check(format, data.as_bytes(), "depth.nt").unwrap_err();
+        let err = parse_rdf_reader(stream, format, None, "depth.nt", |_| Ok(())).unwrap_err();
+        assert_eq!(err.to_string(), expected.to_string());
+    }
+
+    #[test]
     fn auto_buffers_large_trig_and_lenient_turtle_tokens_below_cutoff() {
         for format in [RdfFormat::TriG, RdfFormat::Turtle] {
             let mut data = b"<urn:s> <urn:p> \"".to_vec();
