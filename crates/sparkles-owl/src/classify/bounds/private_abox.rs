@@ -1085,4 +1085,123 @@ mod tests {
         assert_eq!(lines(&out.taxonomy), lines(&reference.taxonomy));
         assert_eq!(sat.realization(), full.realization());
     }
+
+    #[test]
+    fn mixed_union_existential_scan_admits_and_polls_across_private_witnesses() {
+        let ax = repeated();
+        let rows: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+        let limits = Limits::default();
+        let setup = Scratch {
+            meter: &Meter::new(None),
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let plan = Plan::build(&rows, &Trial::default(), &setup).unwrap();
+        let witnesses = plan.witnesses(&setup).unwrap();
+        let mut extra = String::new();
+        for i in 0..64 {
+            extra.push_str(&format!(
+                " SubClassOf(:Hub{i} ObjectUnionOf(:L ObjectSomeValuesFrom(:r :G)))"
+            ));
+        }
+        for i in 0..128 {
+            extra.push_str(&format!(" SubClassOf(:H{i} ObjectSomeValuesFrom(:r :G))"));
+        }
+        let mixed = ontology(&extra);
+        let triggers: Vec<_> = mixed[..64].iter().map(|a| &a.kind).collect();
+        let holders: Vec<_> = mixed[64..].iter().map(|a| &a.kind).collect();
+        let mut tax_rows = triggers.clone();
+        tax_rows.extend_from_slice(&holders);
+        let tax = cold(&tax_rows, &limits).0.taxonomy;
+        let closed = closure(&tax, false, &setup).unwrap().unwrap();
+        let heads = split::heads(&triggers, true, true, &setup)
+            .unwrap()
+            .unwrap();
+        let slots = split::Slots::default();
+        let mut base: Vec<_> = witnesses.iter().cycle().take(8192).collect();
+        base.extend_from_slice(&holders);
+
+        // Cancellation and deadline must stop inside the mixed-union scan over held witnesses.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let seen = polls.clone();
+        let cancel = Limits {
+            cancelled: Some(Arc::new(move || seen.fetch_add(1, Ordering::Relaxed) >= 4)),
+            ..Limits::default()
+        };
+        let meter = Meter::new(None);
+        let cancel_s = Scratch {
+            meter: &meter,
+            limits: &cancel,
+            work: Cell::new(0),
+        };
+        assert!(matches!(
+            split::plain(
+                &slots,
+                &heads,
+                &base,
+                base.len(),
+                &triggers,
+                &tax,
+                &closed,
+                &[],
+                &[],
+                &cancel_s,
+            ),
+            Err(Error::Cancelled)
+        ));
+        assert!(polls.load(Ordering::Relaxed) >= 5);
+        assert_eq!(meter.mark(), 0);
+
+        let expired = Limits {
+            deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+            ..Limits::default()
+        };
+        let dead_s = Scratch {
+            meter: &meter,
+            limits: &expired,
+            work: Cell::new(0),
+        };
+        assert!(matches!(
+            split::plain(
+                &slots,
+                &heads,
+                &base,
+                base.len(),
+                &triggers,
+                &tax,
+                &closed,
+                &[],
+                &[],
+                &dead_s,
+            ),
+            Err(Error::Timeout)
+        ));
+        assert_eq!(meter.mark(), 0);
+
+        // Tight memory refusal during mixed-union target/holder collection must refuse cleanly
+        // and release all scratch credit.
+        let gate = |bytes: usize| bytes <= 1024;
+        let tight = Meter::new(Some(&gate));
+        let tight_s = Scratch {
+            meter: &tight,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        assert!(matches!(
+            split::plain(
+                &slots,
+                &heads,
+                &base,
+                base.len(),
+                &triggers,
+                &tax,
+                &closed,
+                &[],
+                &[],
+                &tight_s,
+            ),
+            Err(Error::Memory { .. })
+        ));
+        assert_eq!(tight.mark(), 0);
+    }
 }

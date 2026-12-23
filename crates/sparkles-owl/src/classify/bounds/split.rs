@@ -3823,56 +3823,78 @@ fn plain_inner<'a>(
     // For mixed guarded unions containing existential disjuncts `∃q.F`, collect named
     // classes `H` that `held` places below `∃q.F'` with `F' ⊑ F` in the lower bound so
     // those classes also sit in `below` and take no guard.
+    let mut exist_held = Held::new(s.meter);
     let mut exist_disj_targets: Vec<(&ObjectPropertyExpression, usize, usize)> = Vec::new();
+    let mut exist_scan = TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
     for (hi, head) in heads.iter().enumerate() {
+        exist_scan.step()?;
         for expr in &head.exprs {
+            exist_scan.step()?;
             if let C::ObjectSomeValuesFrom(q, f) = expr
                 && let C::Class(fk) = f.as_ref()
                 && let Some(fn_id) = node(fk)
             {
-                exist_disj_targets.push((q, fn_id, hi));
+                exist_held.push_vec(&mut exist_disj_targets, (q, fn_id, hi), s)?;
             }
         }
     }
-    let mut head_exist_holders: Vec<Vec<usize>> = vec![Vec::new(); heads.len()];
+    let mut head_exist_holders: Vec<Vec<usize>> = Vec::new();
     if !exist_disj_targets.is_empty() {
-        let mut scan_rhs = |h: usize, r: &C| {
-            let mut stack = vec![r];
-            let mut steps = 0usize;
-            while let Some(e) = stack.pop() {
-                steps += 1;
-                if steps > CONJUNCTS {
-                    break;
-                }
-                match e {
-                    C::ObjectIntersectionOf(cs) => stack.extend(cs.iter()),
-                    C::ObjectSomeValuesFrom(p, f) => {
-                        let C::Class(fk) = f.as_ref() else { continue };
-                        let Some(fn_id) = node(fk) else { continue };
-                        for &(q, target_f, hi) in &exist_disj_targets {
-                            if p == q && rows.has(fn_id as u32, target_f as u32) {
-                                head_exist_holders[hi].push(h);
+        exist_held.reserve_vec(&mut head_exist_holders, heads.len(), s)?;
+        head_exist_holders.resize_with(heads.len(), Vec::new);
+        for &ax in held {
+            exist_scan.step()?;
+            let mut scan_rhs =
+                |h: usize, r: &C, exist_scan: &mut TerminologyScan<'_>| -> Result<(), Error> {
+                    let mut stack_held = Held::new(s.meter);
+                    let mut stack: Vec<&C> = Vec::new();
+                    stack_held.push_vec(&mut stack, r, s)?;
+                    let mut steps = 0usize;
+                    while let Some(e) = stack.pop() {
+                        exist_scan.step()?;
+                        steps += 1;
+                        if steps > CONJUNCTS {
+                            break;
+                        }
+                        match e {
+                            C::ObjectIntersectionOf(cs) => {
+                                for c in cs {
+                                    exist_scan.step()?;
+                                    stack_held.push_vec(&mut stack, c, s)?;
+                                }
                             }
+                            C::ObjectSomeValuesFrom(p, f) => {
+                                let C::Class(fk) = f.as_ref() else { continue };
+                                let Some(fn_id) = node(fk) else { continue };
+                                for &(q, target_f, hi) in &exist_disj_targets {
+                                    exist_scan.step()?;
+                                    if p == q && rows.has(fn_id as u32, target_f as u32) {
+                                        exist_held.push_vec(&mut head_exist_holders[hi], h, s)?;
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    _ => {}
-                }
-            }
-        };
-        for &ax in held {
+                    Ok(())
+                };
             match ax {
                 K::SubClassOf(C::Class(hc), r) => {
                     if let Some(h) = node(hc) {
-                        scan_rhs(h, r);
+                        scan_rhs(h, r, &mut exist_scan)?;
                     }
                 }
                 K::EquivalentClasses(_) => {
                     if let Some(read) = inclusions(ax) {
                         for (l, r) in read {
+                            exist_scan.step()?;
                             if let C::Class(hc) = l
                                 && let Some(h) = node(hc)
                             {
-                                scan_rhs(h, r);
+                                scan_rhs(h, r, &mut exist_scan)?;
                             }
                         }
                     }
@@ -3880,6 +3902,9 @@ fn plain_inner<'a>(
                 _ => {}
             }
         }
+    } else {
+        exist_held.reserve_vec(&mut head_exist_holders, heads.len(), s)?;
+        head_exist_holders.resize_with(heads.len(), Vec::new);
     }
     // Count occurrences of candidate pure-union LHS classes across all base and trigger
     // axioms (excluding declarations) so isolated union definitions `X ≡ D1 ⊔ … ⊔ Dk` whose
