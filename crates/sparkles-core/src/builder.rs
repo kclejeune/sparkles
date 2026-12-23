@@ -2186,6 +2186,84 @@ pub struct Encoder<'b> {
     tap_keys: FxHashMap<u64, Arc<[u8]>>,
 }
 
+/// Classify a borrowed RDF object before allocating a key or copying a term.
+/// Blank labels need a document or patch scope, even inside triples and CDT.
+pub(crate) enum ObjectClass<'a> {
+    Blank(&'a str),
+    Nested(&'a Term),
+    Iri(&'a str),
+    Inline(Id),
+    Literal(&'a oxrdf::Literal),
+}
+
+pub(crate) fn object_class(t: &Term) -> ObjectClass<'_> {
+    match t {
+        Term::BlankNode(b) => ObjectClass::Blank(b.as_str()),
+        Term::Triple(_) => ObjectClass::Nested(t),
+        Term::NamedNode(n) => ObjectClass::Iri(n.as_str()),
+        Term::Literal(l) if cdt::may_name_bnodes(l) => ObjectClass::Nested(t),
+        Term::Literal(l) => match id::inline_id(t) {
+            Some(id) => ObjectClass::Inline(id),
+            None => ObjectClass::Literal(l),
+        },
+    }
+}
+
+/// Apply a storage policy in RDF slot order. Classification stays lazy so
+/// subject allocation and errors precede object traversal and graph checks.
+/// The bulk builder instead prepares all four slots before assigning local IDs.
+pub(crate) fn encode_quad_slots(
+    q: &Quad,
+    mut encode: impl FnMut(usize, ObjectClass<'_>) -> Result<Id>,
+) -> Result<[Id; 4]> {
+    let subject = match &q.subject {
+        NamedOrBlankNode::NamedNode(n) => ObjectClass::Iri(n.as_str()),
+        NamedOrBlankNode::BlankNode(b) => ObjectClass::Blank(b.as_str()),
+    };
+    let s = encode(0, subject)?;
+    let p = encode(1, ObjectClass::Iri(q.predicate.as_str()))?;
+    let o = encode(2, object_class(&q.object))?;
+    let g = match &q.graph_name {
+        GraphName::DefaultGraph => Id::DEFAULT_GRAPH,
+        GraphName::NamedNode(n) => encode(3, ObjectClass::Iri(n.as_str()))?,
+        GraphName::BlankNode(b) => encode(3, ObjectClass::Blank(b.as_str()))?,
+    };
+    Ok([s, p, o, g])
+}
+
+pub(crate) fn literal_key(l: &oxrdf::Literal) -> Vec<u8> {
+    let mut key = Vec::new();
+    id::write_literal_key(l, &mut key);
+    key
+}
+
+/// Bulk and staged loads resolve CDT labels before triple components. Both
+/// serializers take infallible callbacks, so never intern a key after a failed
+/// resolution. The caller checks the rewritten size or nesting before encoding.
+pub(crate) fn write_scoped_key(
+    t: &Term,
+    key: &mut Vec<u8>,
+    mut resolve: impl FnMut(&str) -> Result<u64>,
+    prepare: impl FnOnce(Option<&Term>, &mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let mut error = None;
+    let mut lookup = |label: &str| {
+        if error.is_some() {
+            return 0;
+        }
+        resolve(label).unwrap_or_else(|e| {
+            error = Some(e);
+            0
+        })
+    };
+    let relabeled = cdt::relabel_term(t, &mut |b| id::bnode_label(lookup(b)));
+    prepare(relabeled.as_ref(), key)?;
+    id::write_term_key_with(relabeled.as_ref().unwrap_or(t), key, &mut |b| {
+        lookup(b.as_str())
+    });
+    error.map_or(Ok(()), Err)
+}
+
 impl Encoder<'_> {
     fn local(&mut self, key: &[u8]) -> u64 {
         Id::local(self.keys.id(key) as u64).0
@@ -2207,48 +2285,29 @@ impl Encoder<'_> {
             }
             Ok(len)
         };
-        match t {
-            Term::BlankNode(b) => return Ok(Some(Id::bnode(scope.get(b.as_str(), next)?).0)),
-            Term::NamedNode(n) => {
+        match object_class(t) {
+            ObjectClass::Blank(label) => return Ok(Some(Id::bnode(scope.get(label, next)?).0)),
+            ObjectClass::Iri(iri) => {
                 self.keybuf.reserve_exact(checked_len(t)?);
                 self.keybuf.push(b'<');
-                self.keybuf.extend_from_slice(n.as_str().as_bytes());
+                self.keybuf.extend_from_slice(iri.as_bytes());
             }
-            Term::Literal(l) if !cdt::may_name_bnodes(l) => {
-                if let Some(id) = id::inline_literal(l.value(), l.datatype().as_str()) {
-                    return Ok(Some(id.0));
-                }
+            ObjectClass::Inline(id) => return Ok(Some(id.0)),
+            ObjectClass::Literal(l) => {
                 self.keybuf.reserve_exact(checked_len(t)?);
                 id::write_literal_key(l, &mut self.keybuf);
             }
-            Term::Literal(_) | Term::Triple(_) => {
-                // Reject oversized input before relabeling. A rewritten blank
-                // node label can also make the serialized term longer.
+            ObjectClass::Nested(t) => {
                 let len = checked_len(t)?;
-                let mut error = None;
-                let mut lookup = |label: &str| {
-                    if error.is_some() {
-                        return 0;
-                    }
-                    scope.get(label, next).unwrap_or_else(|e| {
-                        error = Some(e);
-                        0
-                    })
-                };
-                let relabeled = cdt::relabel_term(t, &mut |b| id::bnode_label(lookup(b)));
-                let len = match &relabeled {
-                    Some(term) => checked_len(term)?,
-                    None => len,
-                };
-                self.keybuf.reserve_exact(len);
-                id::write_term_key_with(
-                    relabeled.as_ref().unwrap_or(t),
+                write_scoped_key(
+                    t,
                     &mut self.keybuf,
-                    &mut |b| lookup(b.as_str()),
-                );
-                if let Some(e) = error {
-                    return Err(e);
-                }
+                    |label| scope.get(label, next),
+                    |rewritten, key| {
+                        key.reserve_exact(rewritten.map(checked_len).transpose()?.unwrap_or(len));
+                        Ok(())
+                    },
+                )?;
             }
         }
         Ok(None)

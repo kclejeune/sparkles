@@ -451,3 +451,74 @@ fn patch_commits_survive_restarts_and_torn_tails() {
     assert_eq!(s.head_commit().seq, 3);
     assert_eq!(s.commit(3).unwrap().kind, CommitKind::Patch);
 }
+
+#[test]
+fn patch_and_load_paths_agree_on_scoped_terms_and_literal_spelling() {
+    use sparkles_core::io::{RdfFormat, Source};
+    let seed = "<urn:seed> <urn:p> <urn:o> .\n";
+    let data = r#"_:a <urn:p> "1"^^<http://www.w3.org/2001/XMLSchema#integer> .
+_:a <urn:p> "01"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:r> <urn:p> <<( _:a <urn:q> _:a )>> <urn:g> .
+_:a <urn:q> _:a _:a .
+"#;
+    let source = |s: &str| Source::from_bytes(s.as_bytes().to_vec(), RdfFormat::NQuads, None);
+    let patch = mem();
+    let adds = seed
+        .lines()
+        .chain(data.lines())
+        .map(|line| format!("A {line}\n"))
+        .collect::<String>();
+    assert_eq!(apply(&patch, &adds).unwrap().inserted, 5);
+    let expected = canonical(&patch);
+    assert_eq!(expected.len(), 5);
+    // Zero requests the builder on an empty store. A second input against
+    // that base is eligible for bulk staging. The high threshold uses a transaction.
+    for (threshold, split) in [(0, false), (0, true), (u64::MAX, true)] {
+        let s = Store::in_memory(StoreOptions::default().with_bulk_threshold(threshold));
+        if split {
+            s.load(&[source(seed)]).unwrap();
+            s.load(&[source(data)]).unwrap();
+        } else {
+            s.load(&[source(seed), source(data)]).unwrap();
+        }
+        assert_eq!(s.head_commit().bulk, threshold == 0);
+        assert_eq!(canonical(&s), expected);
+    }
+}
+
+#[test]
+fn deleting_an_unknown_nested_label_never_allocates_it() {
+    let control = mem();
+    let store = mem();
+    let add = "A _:known <urn:p> <urn:o> .";
+    apply(&control, add).unwrap();
+    let result = apply(
+        &store,
+        &format!("D <urn:r> <urn:p> <<( _:unknown <urn:q> _:unknown )>> .\n{add}"),
+    )
+    .unwrap();
+    assert_eq!((result.inserted, result.deleted), (1, 0));
+    // Compare the actual stored label. Isomorphism would hide a consumed ID.
+    let dump = |s: &Store| {
+        let mut bytes = Vec::new();
+        s.dump_nquads(&mut bytes).unwrap();
+        bytes
+    };
+    assert_eq!(dump(&store), dump(&control));
+    assert!(
+        store
+            .snapshot()
+            .lookup_term(&oxrdf::NamedNode::new("urn:r").unwrap().into())
+            .is_none()
+    );
+}
+
+#[test]
+fn patch_resolves_nested_cdt_and_triple_labels_in_one_scope() {
+    let row = r#"<urn:r> <urn:p> <<( _:a <urn:q> "[_:a, [_:b]]"^^<http://w3id.org/awslabs/neptune/SPARQL-CDTs/List> )>> _:b ."#;
+    let s = mem();
+    let missing = row.replace("[_:b]", "[_:unknown]");
+    let result = apply(&s, &format!("A {row}\nD {missing}\nD {row}\n")).unwrap();
+    assert_eq!((result.inserted, result.deleted), (1, 1));
+    assert!(s.snapshot().is_empty());
+}

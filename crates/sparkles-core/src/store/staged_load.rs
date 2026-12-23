@@ -479,72 +479,49 @@ impl StageEncoder {
         self.generation.intern_key(key)
     }
 
-    fn intern(&mut self, t: &Term) -> Result<Id> {
-        crate::nesting::check_triple_term(t)?;
-        if let Some(id) = id::inline_id(t) {
-            return Ok(id);
-        }
-        let mut foreign = None;
-        let mut key = Vec::new();
-        id::write_term_key_with(t, &mut key, &mut |b| match parse_bnode_label(b.as_str()) {
-            Some(id) => id.payload(),
-            None => {
-                foreign.get_or_insert_with(|| b.as_str().to_string());
-                0
-            }
-        });
-        if let Some(label) = foreign {
-            return Err(Error::invalid(format!(
-                "the blank node _:{label} is not a stored blank node and cannot be written as one"
-            )));
-        }
-        if let Term::BlankNode(b) = t {
-            return Ok(parse_bnode_label(b.as_str()).expect("checked above"));
-        }
-        self.intern_key(&key)
-    }
-
-    fn intern_scoped(
+    fn blank(
         &mut self,
-        t: &Term,
+        label: &str,
         labels: &mut std::collections::HashMap<String, Id>,
     ) -> Result<Id> {
-        // Match the reference builder's stored-id range, including labels
-        // nested in triple terms and CDT literals. Both serializers use
-        // infallible callbacks. Reject their output before interning on error.
-        let mut overflow = false;
-        let mut lookup = |label: &str| {
-            if let Some(id) = labels.get(label) {
-                return id.payload();
-            }
-            let n = self.next_bnode;
-            let Some(next) = crate::branch::advance_bnode(n) else {
-                overflow = true;
-                return 0;
-            };
-            self.next_bnode = next;
-            labels.insert(label.to_owned(), Id::bnode(n));
-            n
-        };
-        let relabeled = crate::sparql::cdt::relabel_term(t, &mut |b| id::bnode_label(lookup(b)));
-        let t = relabeled.as_ref().unwrap_or(t);
-        let mut key = Vec::new();
-        let blank = match t {
-            Term::BlankNode(b) => Some(Id::bnode(lookup(b.as_str()))),
-            Term::Triple(_) => {
-                crate::nesting::check_triple_term(t)?;
-                id::write_term_key_with(t, &mut key, &mut |b| lookup(b.as_str()));
-                None
-            }
-            _ => None,
-        };
-        if overflow {
-            return Err(Error::invalid("bulk blank node id overflow"));
+        if let Some(&id) = labels.get(label) {
+            return Ok(id);
         }
-        match blank {
-            Some(id) => Ok(id),
-            None if matches!(t, Term::Triple(_)) => self.intern_key(&key),
-            None => self.intern(t),
+        let n = self.next_bnode;
+        self.next_bnode = crate::branch::advance_bnode(n)
+            .ok_or_else(|| Error::invalid("bulk blank node id overflow"))?;
+        let id = Id::bnode(n);
+        labels.insert(label.to_owned(), id);
+        Ok(id)
+    }
+
+    // Rebase uses the same classification, but has no fixed IRI slot.
+    fn encode_term(
+        &mut self,
+        term: crate::builder::ObjectClass<'_>,
+        labels: &mut std::collections::HashMap<String, Id>,
+        slot: Option<usize>,
+    ) -> Result<Id> {
+        use crate::builder::{ObjectClass, literal_key, write_scoped_key};
+        match term {
+            ObjectClass::Blank(label) => self.blank(label, labels),
+            ObjectClass::Inline(id) => Ok(id),
+            ObjectClass::Iri(iri) => match slot {
+                Some(3) if crate::managed::builtin(iri) => Err(crate::managed::protected(iri)),
+                Some(i) => self.iri(i, iri),
+                None => self.intern_key(&id::iri_key(iri)),
+            },
+            ObjectClass::Literal(l) => self.intern_key(&literal_key(l)),
+            ObjectClass::Nested(t) => {
+                let mut key = Vec::new();
+                write_scoped_key(
+                    t,
+                    &mut key,
+                    |label| self.blank(label, labels).map(Id::payload),
+                    |rewritten, _| crate::nesting::check_triple_term(rewritten.unwrap_or(t)),
+                )?;
+                self.intern_key(&key)
+            }
         }
     }
 
@@ -553,30 +530,9 @@ impl StageEncoder {
         q: &Quad,
         labels: &mut std::collections::HashMap<String, Id>,
     ) -> Result<[Id; 4]> {
-        let s = match &q.subject {
-            NamedOrBlankNode::NamedNode(n) => self.iri(0, n.as_str())?,
-            NamedOrBlankNode::BlankNode(b) => {
-                self.intern_scoped(&Term::BlankNode(b.clone()), labels)?
-            }
-        };
-        let p = self.iri(1, q.predicate.as_str())?;
-        let o = match &q.object {
-            Term::NamedNode(n) => self.iri(2, n.as_str())?,
-            t @ (Term::BlankNode(_) | Term::Triple(_)) => self.intern_scoped(t, labels)?,
-            Term::Literal(l) if crate::sparql::cdt::may_name_bnodes(l) => {
-                self.intern_scoped(&q.object, labels)?
-            }
-            t => self.intern(t)?,
-        };
-        let g = match &q.graph_name {
-            GraphName::DefaultGraph => Id::DEFAULT_GRAPH,
-            GraphName::NamedNode(n) if crate::managed::builtin(n.as_str()) => {
-                return Err(crate::managed::protected(n.as_str()));
-            }
-            GraphName::NamedNode(n) => self.iri(3, n.as_str())?,
-            GraphName::BlankNode(b) => self.intern_scoped(&Term::BlankNode(b.clone()), labels)?,
-        };
-        Ok([s, p, o, g])
+        crate::builder::encode_quad_slots(q, |slot, term| {
+            self.encode_term(term, labels, Some(slot))
+        })
     }
 }
 
@@ -885,16 +841,7 @@ impl Stage {
                     id
                 } else {
                     let t = term(id)?;
-                    match &t {
-                        Term::BlankNode(_) | Term::Triple(_) => {
-                            enc.intern_scoped(&t, &mut labels)?
-                        }
-                        Term::Literal(l) if crate::sparql::cdt::may_name_bnodes(l) => {
-                            enc.intern_scoped(&t, &mut labels)?
-                        }
-                        Term::NamedNode(n) => enc.intern_key(&id::iri_key(n.as_str()))?,
-                        t => enc.intern(t)?,
-                    }
+                    enc.encode_term(crate::builder::object_class(&t), &mut labels, None)?
                 };
                 ids.insert(id, new);
                 *slot = new;

@@ -13,6 +13,7 @@
 //! blank node counter.
 
 use super::{Generation, Store, WriteTxn};
+use crate::builder::{ObjectClass, object_class};
 use crate::error::Result;
 use crate::id::{self, Id};
 use oxrdf::{GraphNameRef, NamedNode, NamedOrBlankNode, Quad, Term};
@@ -42,7 +43,7 @@ fn term_bytes(t: &StagedTerm) -> usize {
     match t {
         StagedTerm::Id(_) => 0,
         StagedTerm::Key { key, .. } => key.capacity(),
-        StagedTerm::Scoped(t) | StagedTerm::Plain(t) => term_size(t),
+        StagedTerm::Scoped(t) => term_size(t),
     }
 }
 
@@ -71,44 +72,18 @@ pub(crate) fn quad_bytes(q: &[StagedTerm; 4]) -> usize {
     std::mem::size_of::<[StagedTerm; 4]>() + q.iter().map(term_bytes).sum::<usize>()
 }
 
-/// How staging keeps an object term, decided from the borrowed term
-/// alone. Sizing and preparation share it, so a quad is sized as it will be prepared.
-enum ObjectClass {
-    /// interned under the lock with the write's blank node labels
-    Scoped,
-    /// an inline value
-    Inline(Id),
-    /// a vocabulary key: an IRI or a literal that is not inline
-    Key,
-    /// interned under the lock without labels
-    Plain,
-}
-
-fn object_class(t: &Term) -> ObjectClass {
-    match t {
-        Term::BlankNode(_) | Term::Triple(_) => ObjectClass::Scoped,
-        Term::Literal(l) if crate::sparql::cdt::may_name_bnodes(l) => ObjectClass::Scoped,
-        t => match id::inline_id(t) {
-            Some(id) => ObjectClass::Inline(id),
-            // `intern` keys these as `term_key` does: no blank node can occur
-            None if matches!(t, Term::NamedNode(_) | Term::Literal(_)) => ObjectClass::Key,
-            None => ObjectClass::Plain,
-        },
-    }
-}
-
 /// The length of the vocabulary key of an IRI: `<` and the IRI.
 fn iri_key_len(iri: &str) -> usize {
     iri.len() + 1
 }
 
 /// The bytes the prepared object of class `class` holds, from the borrowed term.
-fn object_bytes(t: &Term, class: &ObjectClass) -> usize {
-    match (class, t) {
-        (ObjectClass::Inline(_), _) => 0,
-        (ObjectClass::Key, Term::NamedNode(n)) => iri_key_len(n.as_str()),
-        (ObjectClass::Key, Term::Literal(l)) => id::literal_key_len(l.as_ref()),
-        _ => term_size(t),
+fn object_bytes(t: &Term, class: &ObjectClass<'_>) -> usize {
+    match class {
+        ObjectClass::Inline(_) => 0,
+        ObjectClass::Iri(iri) => iri_key_len(iri),
+        ObjectClass::Literal(l) => id::literal_key_len(l.as_ref()),
+        ObjectClass::Blank(_) | ObjectClass::Nested(_) => term_size(t),
     }
 }
 
@@ -142,7 +117,7 @@ pub(crate) fn quad_bytes_at_least(q: &Quad) -> usize {
     quad_bytes_classified(&q.into(), &object_class(&q.object))
 }
 
-fn quad_bytes_classified(q: &QuadParts<'_>, object: &ObjectClass) -> usize {
+fn quad_bytes_classified(q: &QuadParts<'_>, object: &ObjectClass<'_>) -> usize {
     let s = match q.subject {
         NamedOrBlankNode::NamedNode(n) => iri_key_len(n.as_str()),
         NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
@@ -167,8 +142,6 @@ pub(crate) enum StagedTerm {
     Key { key: Vec<u8>, base: Option<Id> },
     /// A term interned under the lock with the write's blank node labels.
     Scoped(Term),
-    /// A term interned under the lock without labels ([`WriteTxn::intern`]).
-    Plain(Term),
 }
 
 /// Quads prepared against one generation.
@@ -260,7 +233,7 @@ impl StagedQuads {
         Some(self.prepare_classified(q, class)).filter(|p| self.bytes + quad_bytes(p) <= cap)
     }
 
-    fn prepare_classified(&self, q: &QuadParts<'_>, object: ObjectClass) -> [StagedTerm; 4] {
+    fn prepare_classified(&self, q: &QuadParts<'_>, object: ObjectClass<'_>) -> [StagedTerm; 4] {
         #[cfg(test)]
         let _ = PREPARED_FOR_TEST.try_with(|c| c.set(c.get() + 1));
         let s = match q.subject {
@@ -269,10 +242,9 @@ impl StagedQuads {
         };
         let p = self.key(id::iri_key(q.predicate.as_str()));
         let o = match object {
-            ObjectClass::Scoped => StagedTerm::Scoped(q.object.clone()),
+            ObjectClass::Blank(_) | ObjectClass::Nested(_) => StagedTerm::Scoped(q.object.clone()),
             ObjectClass::Inline(id) => StagedTerm::Id(id),
-            ObjectClass::Key => self.key(id::term_key(q.object)),
-            ObjectClass::Plain => StagedTerm::Plain(q.object.clone()),
+            ObjectClass::Iri(_) | ObjectClass::Literal(_) => self.key(id::term_key(q.object)),
         };
         let g = match q.graph_name {
             GraphNameRef::DefaultGraph => StagedTerm::Id(Id::DEFAULT_GRAPH),
@@ -319,7 +291,6 @@ impl WriteTxn<'_> {
                     _ => self.intern_key(key)?,
                 },
                 StagedTerm::Scoped(t) => self.intern_scoped(t, labels)?,
-                StagedTerm::Plain(t) => self.intern(t)?,
             };
         }
         Ok(out)

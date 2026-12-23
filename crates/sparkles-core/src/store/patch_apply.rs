@@ -19,13 +19,14 @@
 
 use super::{MAX_PREFIX_IRI_BYTES, MAX_PREFIX_NAME_BYTES};
 use super::{Store, WriteTxn, bnode_for, parse_bnode_label, valid_prefix_name};
+use crate::builder::{ObjectClass, encode_quad_slots, literal_key};
 use crate::commit::{CommitKind, Receipt};
 use crate::error::{Error, Result};
 use crate::guard::{Precondition, WriteOptions};
 use crate::id::{self, Id};
 use crate::patch::{PatchError, PatchErrorKind, PatchReader, PatchRow};
 use crate::sparql::cdt;
-use oxrdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term, Triple};
+use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term, Triple};
 use std::collections::HashMap;
 use std::io::Read;
 
@@ -102,12 +103,14 @@ impl Labels {
 
 /// `t` with each blank node replaced by the stored label of the node `f` gives it, or
 /// `None` when `f` gives none.
-fn relabel(t: &Term, f: &mut impl FnMut(&BlankNode) -> Option<Id>) -> Option<Term> {
+fn relabel(t: &Term, f: &mut impl FnMut(&str) -> Option<Id>) -> Option<Term> {
     Some(match t {
-        Term::BlankNode(b) => Term::BlankNode(bnode_for(f(b)?)),
+        Term::BlankNode(b) => Term::BlankNode(bnode_for(f(b.as_str())?)),
         Term::Triple(tr) => {
             let s = match &tr.subject {
-                NamedOrBlankNode::BlankNode(b) => NamedOrBlankNode::BlankNode(bnode_for(f(b)?)),
+                NamedOrBlankNode::BlankNode(b) => {
+                    NamedOrBlankNode::BlankNode(bnode_for(f(b.as_str())?))
+                }
                 s => s.clone(),
             };
             let o = relabel(&tr.object, f)?;
@@ -115,7 +118,7 @@ fn relabel(t: &Term, f: &mut impl FnMut(&BlankNode) -> Option<Id>) -> Option<Ter
         }
         Term::Literal(l) if cdt::may_name_bnodes(l) => {
             let mut ok = true;
-            let l = cdt::relabel_literal(l, &mut |b| match f(&BlankNode::new_unchecked(b)) {
+            let l = cdt::relabel_literal(l, &mut |b| match f(b) {
                 Some(id) => id::bnode_label(id.payload()),
                 None => {
                     ok = false;
@@ -132,13 +135,6 @@ fn relabel(t: &Term, f: &mut impl FnMut(&BlankNode) -> Option<Id>) -> Option<Ter
     })
 }
 
-fn subject_term(s: &NamedOrBlankNode) -> Term {
-    match s {
-        NamedOrBlankNode::NamedNode(n) => Term::NamedNode(n.clone()),
-        NamedOrBlankNode::BlankNode(b) => Term::BlankNode(b.clone()),
-    }
-}
-
 fn graph_term(g: &GraphName) -> Option<Term> {
     match g {
         GraphName::DefaultGraph => None,
@@ -149,61 +145,35 @@ fn graph_term(g: &GraphName) -> Option<Term> {
 
 /// The ids of an `A` row's quad, making new blank nodes for new labels.
 fn encode_add(txn: &mut WriteTxn<'_>, labels: &mut Labels, q: &Quad) -> Result<[Id; 4]> {
-    let mut one = |txn: &mut WriteTxn<'_>, t: &Term| -> Result<Id> {
-        if let Term::BlankNode(b) = t {
-            return Ok(labels.get_or_new(txn, b.as_str()));
+    encode_quad_slots(q, |_, term| match term {
+        ObjectClass::Blank(label) => Ok(labels.get_or_new(txn, label)),
+        ObjectClass::Inline(id) => Ok(id),
+        ObjectClass::Nested(t) => {
+            // Patches assign labels in subject-first order. Resolve while
+            // walking the term so adds and deletes traverse it identically.
+            let t =
+                relabel(t, &mut |b| Some(labels.get_or_new(txn, b))).expect("allocating resolver");
+            txn.intern(&t)
         }
-        // give every label of a triple term or a composite literal its node first,
-        // then relabel
-        if matches!(t, Term::Triple(_)) || matches!(t, Term::Literal(l) if cdt::may_name_bnodes(l))
-        {
-            let mut names = Vec::new();
-            collect_labels(t, &mut names);
-            for l in &names {
-                labels.get_or_new(txn, l);
-            }
-            let t = relabel(t, &mut |b| labels.get(txn, b.as_str())).expect("labels given");
-            return txn.intern(&t);
-        }
-        txn.intern(t)
-    };
-    let s = one(txn, &subject_term(&q.subject))?;
-    let p = one(txn, &Term::NamedNode(q.predicate.clone()))?;
-    let o = one(txn, &q.object)?;
-    let g = match graph_term(&q.graph_name) {
-        None => Id::DEFAULT_GRAPH,
-        Some(g) => one(txn, &g)?,
-    };
-    Ok([s, p, o, g])
+        ObjectClass::Iri(iri) => txn.intern_key(&id::iri_key(iri)),
+        ObjectClass::Literal(l) => txn.intern_key(&literal_key(l)),
+    })
 }
 
-fn collect_labels(t: &Term, out: &mut Vec<String>) {
-    match t {
-        Term::BlankNode(b) => out.push(b.as_str().to_string()),
-        Term::Triple(tr) => {
-            if let NamedOrBlankNode::BlankNode(b) = &tr.subject {
-                out.push(b.as_str().to_string());
-            }
-            collect_labels(&tr.object, out);
-        }
-        Term::Literal(l) => {
-            cdt::relabel_literal(l, &mut |b| {
-                out.push(b.to_string());
-                b.to_string()
-            });
-        }
-        _ => {}
-    }
-}
-
-/// The id of a term of a `D` row that the store has, or `Id::UNDEF`.
-fn lookup(txn: &WriteTxn<'_>, labels: &Labels, t: &Term) -> Id {
-    let found = match t {
-        Term::BlankNode(b) => labels.get(txn, b.as_str()),
-        t => relabel(t, &mut |b| labels.get(txn, b.as_str()))
-            .and_then(|t| id::inline_id(&t).or_else(|| txn.lookup_key(&id::term_key(&t)))),
-    };
-    found.unwrap_or(Id::UNDEF)
+/// Deletes only look up existing labels and keys. A missing component
+/// invalidates the whole triple or CDT value without consuming a blank ID.
+fn encode_delete(txn: &WriteTxn<'_>, labels: &Labels, q: &Quad) -> Result<[Id; 4]> {
+    encode_quad_slots(q, |_, term| {
+        let found = match term {
+            ObjectClass::Blank(label) => labels.get(txn, label),
+            ObjectClass::Inline(id) => Some(id),
+            ObjectClass::Nested(t) => relabel(t, &mut |b| labels.get(txn, b))
+                .and_then(|t| txn.lookup_key(&id::term_key(&t))),
+            ObjectClass::Iri(iri) => txn.lookup_key(&id::iri_key(iri)),
+            ObjectClass::Literal(l) => txn.lookup_key(&literal_key(l)),
+        };
+        Ok(found.unwrap_or(Id::UNDEF))
+    })
 }
 
 /// A term error of row `row`: an engine error raised while a row's terms were stored.
@@ -325,15 +295,7 @@ impl Store {
                             inserted += txn.insert(ids)? as u64;
                         }
                     }
-                    let ids = [
-                        lookup(&txn, &labels, &subject_term(&q.subject)),
-                        lookup(&txn, &labels, &Term::NamedNode(q.predicate.clone())),
-                        lookup(&txn, &labels, &q.object),
-                        match graph_term(&q.graph_name) {
-                            None => Id::DEFAULT_GRAPH,
-                            Some(g) => lookup(&txn, &labels, &g),
-                        },
-                    ];
+                    let ids = encode_delete(&txn, &labels, &q)?;
                     if ids.contains(&Id::UNDEF) {
                         // a quad of terms the store lacks deletes nothing, but protections
                         // are checked all the same, as for DELETE DATA
