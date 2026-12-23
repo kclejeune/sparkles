@@ -117,7 +117,10 @@ pub struct Built {
     pub built_ms: f64,
     /// read from a file written before
     pub opened: bool,
+    /// Total bytes on disk, including the cold v3 companion.
     pub file_bytes: u64,
+    /// The mapped graph and codes charged to the hot index budget.
+    hot_bytes: u64,
     /// the segment is usable and the graph is still being built
     pub hnsw_pending: bool,
     /// the nodes inserted into the graph since the build ([`super::live`])
@@ -279,7 +282,7 @@ impl Built {
                 .as_ref()
                 .and_then(|g| g.quant.as_deref())
                 .map_or(0, QuantTable::heap_bytes);
-            self.file_bytes
+            self.hot_bytes
                 .saturating_add(extra_quant)
                 .saturating_add(self.graph_meta_bytes())
         } else {
@@ -1768,9 +1771,44 @@ pub(crate) fn build_index(
     let pred = snap.lookup_iri(&cfg.predicate).map(|i| i.0);
     let gv = &snap.generation.vectors;
     let cancelled = || (ctl.cancel)();
+    let mut publish = ctl.write;
     if let (Some((dir, ident)), true) = (&ctl.files, ctl.load) {
         let path = persist::file_of(dir, name);
-        match read_file(&path, ident, name, cfg, pred) {
+        // Pin the exact inode we inspect. A concurrent publication may
+        // retire its companion while the hot file is being validated.
+        let mut loaded = Mapped::file(&path).and_then(|file| {
+            let result = read_open_file(&path, &file, ident, name, cfg, pred);
+            if result.is_err() && publish {
+                publish = gv
+                    .with_files(|| {
+                        if cancelled() {
+                            return false;
+                        }
+                        let (Ok(old), Ok(now)) = (
+                            same_file::Handle::from_file(file),
+                            same_file::Handle::from_path(&path),
+                        ) else {
+                            return false;
+                        };
+                        if old != now {
+                            return false;
+                        }
+                        persist::remove(dir, Some(name));
+                        true
+                    })
+                    .unwrap_or(false);
+            }
+            result
+        });
+        if ctl.write && !publish {
+            if cancelled() {
+                return Ok(Outcome::Cancelled);
+            }
+            // A still-current request can reuse the winner. If it is
+            // incompatible, build in memory without replacing its files.
+            loaded = read_file(&path, ident, name, cfg, pred);
+        }
+        match loaded {
             Ok(mut b) => {
                 let used = gv.used_bytes_without(name, pred);
                 let resident = b.bytes();
@@ -1825,9 +1863,6 @@ pub(crate) fn build_index(
                     "vector index file {}: {p}; it is built again",
                     path.display()
                 );
-                if ctl.write {
-                    gv.with_files(|| persist::remove(dir, Some(name)));
-                }
             }
         }
     }
@@ -1990,6 +2025,7 @@ pub(crate) fn build_index(
         built_ms: 0.0,
         opened: false,
         file_bytes: 0,
+        hot_bytes: 0,
         hnsw_pending: cfg.hnsw.is_some(),
         live: Default::default(),
         carried: false,
@@ -2145,7 +2181,7 @@ pub(crate) fn build_index(
         return Ok(Outcome::Cancelled);
     }
     built.built_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    if let (Some((dir, ident)), true) = (&ctl.files, ctl.write) {
+    if let (Some((dir, ident)), true) = (&ctl.files, publish) {
         let path = persist::file_of(dir, name);
         enum WriteStep {
             Written(Box<Built>),
@@ -2436,6 +2472,7 @@ fn clone_meta(b: &Built) -> Built {
         built_ms: b.built_ms,
         opened: b.opened,
         file_bytes: b.file_bytes,
+        hot_bytes: b.hot_bytes,
         hnsw_pending: b.hnsw_pending,
         live: b.live.clone(),
         carried: b.carried,
@@ -2553,7 +2590,7 @@ fn write_layout(
             sections.push(Out::of(ls));
         }
     }
-    if let Some(q) = persist_quant {
+    let result = if let Some(q) = persist_quant {
         sections.push(Out::of(&quant_meta));
         match q {
             QuantTable::F16(f16) => {
@@ -2585,7 +2622,15 @@ fn write_layout(
         )
     } else {
         persist::write_version_status(path, FILE_VERSION_V1, ident, seg.rows() as u64, &sections)
-    }?;
+    };
+    if let Err(e) = result {
+        if !e.published
+            && let Some(hash) = &digest
+        {
+            persist::discard_unpublished_raw(path, hash);
+        }
+        return Err(e);
+    }
     persist::retire_raw(path, digest.as_ref());
     Ok(())
 }
@@ -2597,8 +2642,19 @@ fn read_file(
     cfg: &VectorIndexConfig,
     pred: Option<u64>,
 ) -> std::result::Result<Built, Problem> {
+    read_open_file(path, &Mapped::file(path)?, ident, name, cfg, pred)
+}
+
+fn read_open_file(
+    path: &std::path::Path,
+    file: &std::fs::File,
+    ident: &Identity,
+    name: &str,
+    cfg: &VectorIndexConfig,
+    pred: Option<u64>,
+) -> std::result::Result<Built, Problem> {
     let bad = |m: &str| Problem::Unusable(m.to_string());
-    let mut f = Mapped::open(path, Some(ident), false)?;
+    let mut f = Mapped::open_file(path, file, Some(ident), false)?;
     let meta: Slice<u64> = f.slice(0).ok_or_else(|| bad("bad meta section"))?;
     if meta.len() < META_WORDS + 1 {
         return Err(bad("short meta section"));
@@ -2837,6 +2893,12 @@ fn read_file(
         graph.as_ref().map_or(0, |g| g.nodes),
         dim,
     ));
+    let file_bytes = if seg.data.cold() {
+        f.file_len()
+            .saturating_add(std::mem::size_of_val(&*seg.data) as u64)
+    } else {
+        f.file_len()
+    };
     Ok(Built {
         lease: Default::default(),
         build_id: next_build_id(),
@@ -2854,7 +2916,8 @@ fn read_file(
         },
         built_ms: 0.0,
         opened: true,
-        file_bytes: f.file_len(),
+        file_bytes,
+        hot_bytes: f.file_len(),
         hnsw_pending: false,
         live,
         carried: false,
@@ -3031,8 +3094,7 @@ mod tests {
         assert_eq!(b.lease.lock().as_ref().unwrap().bytes(), b.bytes());
     }
 
-    #[test]
-    fn spkv_v3_pins_exact_rows_and_rejects_missing_or_mixed_companions() {
+    fn split_fixture() -> (crate::store::Store, VectorIndexConfig, Arc<Built>, Identity) {
         let (store, mut cfg) = review_fixture(128, 2048, 0);
         cfg.quantization = Quantization::Sq8;
         let Outcome::Ready(built) =
@@ -3040,14 +3102,95 @@ mod tests {
         else {
             panic!("owned graph")
         };
-        let dir = tempfile::tempdir().unwrap();
-        let path = persist::file_of(dir.path(), "emb");
         let ident = Identity {
             config_hash: cfg.build_hash(),
             base_seq: 1,
             quads: 128,
             terms: 128,
         };
+        (store, cfg, built, ident)
+    }
+
+    #[test]
+    fn superseded_loader_does_not_unlink_the_new_publication() {
+        let (store, cfg, built, ident) = split_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist::file_of(dir.path(), "emb");
+        let snap = store.snapshot();
+        for cancel in [false, true] {
+            write_file(&path, &ident, &built).unwrap();
+            // Replace the hot file and retire its raw rows exactly between
+            // the loader's two opens. Exercise both identity and cancellation.
+            let replacement = path.clone();
+            let writer = snap.clone();
+            let graph = built.clone();
+            let superseded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let signal = superseded.clone();
+            persist::BEFORE_RAW_OPEN.set(Some(Box::new(move || {
+                writer
+                    .generation
+                    .vectors
+                    .with_files(|| {
+                        write_layout(&replacement, &ident, &graph, false).unwrap();
+                        signal.store(cancel, std::sync::atomic::Ordering::Release);
+                    })
+                    .unwrap();
+            })));
+            let load = BuildCtl {
+                cancel: &|| superseded.load(std::sync::atomic::Ordering::Acquire),
+                files: Some((dir.path().to_owned(), ident)),
+                load: true,
+                write: true,
+                ..review_ctl()
+            };
+            let result = build_index(&snap, "emb", &cfg, &load, &|_| {}).unwrap();
+            if cancel {
+                assert!(matches!(result, Outcome::Cancelled));
+            } else {
+                assert!(matches!(result, Outcome::Ready(b) if b.opened && !b.segment.data.cold()));
+            }
+            let winner = read_file(&path, &ident, "emb", &cfg, built.pred).unwrap();
+            assert!(!winner.segment.data.cold());
+        }
+    }
+
+    #[test]
+    fn failed_hot_publish_discards_only_unreferenced_companions() {
+        let (_store, cfg, built, ident) = split_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist::file_of(dir.path(), "emb");
+        let tmp = path.with_extension("spkv.tmp");
+        let count = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "raw"))
+                .count()
+        };
+        // Block creation of the hot temporary file after publishing raw.
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(!write_file(&path, &ident, &built).unwrap_err().published);
+        assert_eq!(count(), 0);
+        std::fs::remove_dir(&tmp).unwrap();
+        write_file(&path, &ident, &built).unwrap();
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(!write_file(&path, &ident, &built).unwrap_err().published);
+        assert_eq!(count(), 1);
+        read_file(&path, &ident, "emb", &cfg, built.pred).unwrap();
+        let extra = persist::publish_raw(&path, &[1.0, 2.0]).unwrap();
+        persist::discard_unpublished_raw(&path, &extra);
+        assert_eq!(count(), 1);
+        read_file(&path, &ident, "emb", &cfg, built.pred).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        persist::remove(dir.path(), Some("emb"));
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn spkv_v3_pins_exact_rows_and_rejects_missing_or_mixed_companions() {
+        let (_store, cfg, built, ident) = split_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist::file_of(dir.path(), "emb");
         write_file(&path, &ident, &built).unwrap();
         let mapped = read_file(&path, &ident, "emb", &cfg, built.pred).unwrap();
         assert_eq!(
@@ -3056,7 +3199,9 @@ mod tests {
         );
         let seg = &mapped.segment;
         assert!(seg.data.cold());
-        assert!(mapped.file_bytes < 1 << 20);
+        assert_eq!(mapped.hot_bytes, path.metadata().unwrap().len());
+        assert!(mapped.hot_bytes < 1 << 20);
+        assert!(mapped.bytes() < 1 << 20);
         let Some(QuantTable::Sq8(sq)) = mapped.graph.as_ref().unwrap().quant.as_deref() else {
             panic!("missing SQ8")
         };
@@ -3067,6 +3212,10 @@ mod tests {
             .map(|e| e.path())
             .find(|p| p.extension().is_some_and(|s| s == "raw"))
             .unwrap();
+        assert_eq!(
+            mapped.file_bytes,
+            mapped.hot_bytes + raw.metadata().unwrap().len()
+        );
         std::fs::remove_file(&raw).unwrap();
         assert!(read_file(&path, &ident, "emb", &cfg, built.pred).is_err());
         std::fs::write(&raw, vec![0u8; 1 << 20]).unwrap();

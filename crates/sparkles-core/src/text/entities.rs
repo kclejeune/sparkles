@@ -179,6 +179,11 @@ fn disk_path(snap: &Snapshot, config: &TextConfig) -> Option<std::path::PathBuf>
     )))
 }
 
+#[cfg(test)]
+thread_local! {
+    static STAGING_BARRIER: std::cell::RefCell<Option<std::sync::Arc<std::sync::Barrier>>> = const { std::cell::RefCell::new(None) };
+}
+
 impl Index {
     fn build(
         ctx: &Ctx,
@@ -193,7 +198,7 @@ impl Index {
             .ok_or_else(|| Error::invalid("text:entity requires configured entity fields"))?;
         let budget = EntityMemoryBudget::default();
         let bytes = budget.writer_heap_bytes as u64;
-        let mut lease = if private {
+        let lease = if private {
             admit(bytes)?;
             None
         } else {
@@ -204,44 +209,35 @@ impl Index {
         } else {
             disk_path(snap, config)
         };
-        let existing = path.as_ref().filter(|p| p.exists());
-        // Stage under the generation so the final rename is atomic. A
-        // read-only store can still build the ordinary in-memory cache.
-        let stage = path.as_ref().filter(|_| existing.is_none()).and_then(|p| {
-            tempfile::Builder::new()
-                .prefix(".entity-build-")
-                .tempdir_in(p.parent()?)
-                .ok()
-        });
-        let index = if let Some(dir) = existing {
-            EntityIndex::open_read_only(dir)
-        } else if let Some(temp) = &stage {
-            EntityIndex::create_with_budget(temp.path().join("index"), entities.0.clone(), budget)
-        } else {
-            EntityIndex::in_ram_with_budget(entities.0.clone(), budget)
-        }
-        .map_err(text_err)?;
-        if index.config() != &entities.0 {
-            return Err(text_err(
-                "entity configuration does not match this generation",
-            ));
-        }
-        for (name, fingerprint) in index.dictionaries() {
-            if config.dictionaries.get(name) != Some(fingerprint) {
-                return Err(text_err(format!(
-                    "dictionary {name} changed, rebuild the text index"
-                )));
+        let validate = |index: &EntityIndex| -> Result<()> {
+            if index.config() != &entities.0 {
+                return Err(text_err(
+                    "entity configuration does not match this generation",
+                ));
             }
-        }
-        if let Some(dir) = existing {
+            for (name, fingerprint) in index.dictionaries() {
+                if config.dictionaries.get(name) != Some(fingerprint) {
+                    return Err(text_err(format!(
+                        "dictionary {name} changed, rebuild the text index"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        let open = |dir: &std::path::Path, mut lease| -> Result<Self> {
+            // Opening Tantivy also opens its segments and dictionaries.
+            // Admit their retained charge before any of that work.
+            let mut file = std::fs::File::open(dir.join("retained.v4"))?;
+            if file.metadata()?.len() != 8 {
+                return Err(text_err("invalid entity retained size marker"));
+            }
             let mut marker = [0u8; 8];
-            std::io::Read::read_exact(
-                &mut std::fs::File::open(dir.join("retained.v4"))?,
-                &mut marker,
-            )?;
+            std::io::Read::read_exact(&mut file, &mut marker)?;
             let bytes = u64::from_le_bytes(marker).max(bytes);
             snap.cache.retained.resize(&mut lease, bytes)?;
-            return Ok(Self {
+            let index = EntityIndex::open_read_only(dir).map_err(text_err)?;
+            validate(&index)?;
+            Ok(Self {
                 generation: snap.generation.uid,
                 seq: snap.commit,
                 config: config.clone(),
@@ -249,8 +245,30 @@ impl Index {
                 bytes,
                 rebuild_at: bytes,
                 lease,
-            });
+            })
+        };
+        if let Some(dir) = path.as_ref().filter(|p| p.exists()) {
+            return open(dir, lease);
         }
+        #[cfg(test)]
+        if let Some(barrier) = STAGING_BARRIER.take() {
+            barrier.wait();
+        }
+        // Stage under the generation so the final rename is atomic. A
+        // read-only store can still build the ordinary in-memory cache.
+        let stage = path.as_ref().and_then(|p| {
+            tempfile::Builder::new()
+                .prefix(".entity-build-")
+                .tempdir_in(p.parent()?)
+                .ok()
+        });
+        let index = if let Some(temp) = &stage {
+            EntityIndex::create_with_budget(temp.path().join("index"), entities.0.clone(), budget)
+        } else {
+            EntityIndex::in_ram_with_budget(entities.0.clone(), budget)
+        }
+        .map_err(text_err)?;
+        validate(&index)?;
         let mut state = Self {
             generation: snap.generation.uid,
             seq: snap.commit,
@@ -340,9 +358,14 @@ impl Index {
             drop(marker);
             crate::store::sync_dir(&dir)?;
             ctx.check()?;
-            std::fs::rename(&dir, &path)?;
-            crate::store::sync_dir(path.parent().expect("generation directory"))?;
-            state.index = EntityIndex::open_read_only(path).map_err(text_err)?;
+            match std::fs::rename(&dir, &path) {
+                Ok(()) => crate::store::sync_dir(path.parent().expect("generation directory"))?,
+                // Another snapshot can finish the same immutable generation
+                // while we stage it. Admit and validate the winner as on reopen.
+                Err(_) if path.is_dir() => {}
+                Err(e) => return Err(e.into()),
+            }
+            return open(&path, state.lease);
         }
         // A replacement leaves the old segment charged until the next build.
         // Bound this overestimate even when the same subject changes repeatedly.
@@ -665,8 +688,7 @@ impl Reader {
 mod tests {
     use super::*;
 
-    #[test]
-    fn entity_generation_reopens_and_refuses_an_unknown_version() {
+    fn disk_fixture() -> (tempfile::TempDir, crate::store::Store, TextConfig) {
         use crate::store::{Store, StoreOptions};
         use sparkles_text::entity::{EntityConfig, EntityFieldConfig};
         let dir = tempfile::tempdir().unwrap();
@@ -686,6 +708,53 @@ mod tests {
             ),
             ..Default::default()
         };
+        (dir, store, cfg)
+    }
+
+    #[test]
+    fn entity_reopen_admits_marker_before_reading_metadata() {
+        let (_dir, store, cfg) = disk_fixture();
+        let ctx = Ctx::new(store.snapshot());
+        let dir = disk_path(&ctx.snap, &cfg).unwrap();
+        drop(Index::build(&ctx, &cfg, false, &mut |_| Ok(())).unwrap());
+        let limit = EntityMemoryBudget::default().writer_heap_bytes as u64 + 4096;
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, limit).unwrap();
+        store.bind_bulk_pool(&pool);
+        std::fs::write(dir.join("retained.v4"), (limit + 1).to_le_bytes()).unwrap();
+        std::fs::write(dir.join("entity.meta"), b"invalid").unwrap();
+        assert!(matches!(Index::build(&ctx, &cfg, false, &mut |_| Ok(())),
+            Err(Error::BudgetExceeded(crate::Budget { kind: crate::BudgetKind::ServerMemory, requested, .. })) if requested > limit));
+    }
+
+    #[test]
+    fn concurrent_entity_builds_reuse_the_published_generation() {
+        let (_dir, store, cfg) = disk_fixture();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let run = || {
+            let ctx = Ctx::new(store.snapshot());
+            STAGING_BARRIER.set(Some(barrier.clone()));
+            let state = Index::build(&ctx, &cfg, false, &mut |_| Ok(())).unwrap();
+            assert!(state.index.is_read_only());
+            let hits = state
+                .index
+                .search("fox", &EntitySearchOptions::default())
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                decode(&hits[0].id.subject).unwrap(),
+                ctx.snap.lookup_iri("urn:s").unwrap()
+            );
+            state.bytes
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(run);
+            assert_eq!(run(), other.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn entity_generation_reopens_and_refuses_an_unknown_version() {
+        let (_dir, store, cfg) = disk_fixture();
         let ctx = Ctx::new(store.snapshot());
         let path = disk_path(&ctx.snap, &cfg)
             .expect("clean generation")

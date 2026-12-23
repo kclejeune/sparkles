@@ -373,7 +373,10 @@ pub(super) fn publish_raw(path: &Path, values: &[f32]) -> Result<[u8; 32]> {
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(raw_path(path, &digest)).map_err(|e| e.error)?;
-    crate::store::sync_dir(dir)?;
+    if let Err(e) = crate::store::sync_dir(dir) {
+        discard_unpublished_raw(path, &digest);
+        return Err(e);
+    }
     Ok(digest)
 }
 
@@ -423,6 +426,27 @@ pub struct Mapped {
     table: Vec<(usize, usize)>,
 }
 
+/// Called under the publication lock. A failed rebuild may have restored
+/// the very same companion that the existing hot file still references.
+/// Leave it alone if we cannot establish what the old publication owns.
+pub(super) fn discard_unpublished_raw(path: &Path, digest: &[u8; 32]) {
+    match Mapped::file(path).and_then(|f| Mapped::open_hot(&f, None, false)) {
+        Err(Problem::Missing) => {}
+        Ok(hot) if hot.version != FILE_VERSION_V3 => {}
+        Ok(hot)
+            if hot
+                .slice::<u8>(3)
+                .is_some_and(|d| d.len() == 32 && &*d != digest) => {}
+        _ => return,
+    }
+    let _ = std::fs::remove_file(raw_path(path, digest));
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_RAW_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 impl Mapped {
     /// Map and check `path`; with `ident`, it must belong to that generation and
     /// configuration; with `verify_data`, every section's checksum is verified.
@@ -431,18 +455,28 @@ impl Mapped {
         ident: Option<&Identity>,
         verify_data: bool,
     ) -> std::result::Result<Mapped, Problem> {
+        Self::open_file(path, &Self::file(path)?, ident, verify_data)
+    }
+
+    pub(super) fn file(path: &Path) -> std::result::Result<std::fs::File, Problem> {
+        std::fs::File::open(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Problem::Missing,
+            _ => Problem::Unusable(format!("cannot be read: {e}")),
+        })
+    }
+
+    fn open_hot(
+        f: &std::fs::File,
+        ident: Option<&Identity>,
+        verify_data: bool,
+    ) -> std::result::Result<Mapped, Problem> {
         let bad = |m: &str| Problem::Unusable(m.to_string());
-        let f = match std::fs::File::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Problem::Missing),
-            Err(e) => return Err(Problem::Unusable(format!("cannot be read: {e}"))),
-        };
         // SAFETY: read-only mapping relying on the standard `memmap2` assumption that
         // neither external writers nor other writers in this process modify or truncate
         // the backing file while the mapping is live (`Mapped::open` does not prevent
         // concurrent modification; Sparkles-managed vector files satisfy its side by
         // staging to a temporary path and renaming once without in-place mutation).
-        let map = unsafe { memmap2::Mmap::map(&f) }
+        let map = unsafe { memmap2::Mmap::map(f) }
             .map_err(|e| Problem::Unusable(format!("cannot be mapped: {e}")))?;
         let n = map.len();
         if n < HEADER + FOOTER || !SUPPORTED {
@@ -518,7 +552,26 @@ impl Mapped {
                 return Err(bad("built for another generation"));
             }
         }
-        let raw = if version == FILE_VERSION_V3 {
+        Ok(Mapped {
+            raw: None,
+            map: Arc::new(map),
+            version,
+            rows,
+            table,
+        })
+    }
+
+    pub(super) fn open_file(
+        path: &Path,
+        file: &std::fs::File,
+        ident: Option<&Identity>,
+        verify_data: bool,
+    ) -> std::result::Result<Mapped, Problem> {
+        let mut hot = Self::open_hot(file, ident, verify_data)?;
+        if hot.version == FILE_VERSION_V3 {
+            let bad = |m: &str| Problem::Unusable(m.to_string());
+            let table = &hot.table;
+            let map = &hot.map;
             let &(meta, len) = table.first().ok_or_else(|| bad("missing v3 metadata"))?;
             let &(offset, 32) = table.get(3).ok_or_else(|| bad("missing raw digest"))? else {
                 return Err(bad("bad raw digest length"));
@@ -526,12 +579,17 @@ impl Mapped {
             if len < 8 {
                 return Err(bad("short v3 metadata"));
             }
-            let bytes = rows
-                .checked_mul(u64_at(meta))
+            let bytes = hot
+                .rows
+                .checked_mul(u64::from_le_bytes(map[meta..meta + 8].try_into().unwrap()))
                 .and_then(|n| n.checked_mul(4))
                 .filter(|n| *n != 0)
                 .ok_or_else(|| bad("raw length overflow"))?;
             let digest = &map[offset..offset + 32];
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_RAW_OPEN.take() {
+                hook();
+            }
             let file = std::fs::File::open(raw_path(path, digest))
                 .map_err(|_| bad("missing raw companion"))?;
             if file
@@ -552,22 +610,14 @@ impl Mapped {
             }
             #[cfg(unix)]
             let _ = data.advise(memmap2::Advice::Random);
-            Some(Slice::Mapped(MappedSlice(Backing::File {
+            hot.raw = Some(Slice::Mapped(MappedSlice(Backing::File {
                 raw: Some(Arc::new(file)),
                 len: data.len() / 4,
                 off: 0,
                 map: Arc::new(data),
-            })))
-        } else {
-            None
-        };
-        Ok(Mapped {
-            raw,
-            map: Arc::new(map),
-            version,
-            rows,
-            table,
-        })
+            })));
+        }
+        Ok(hot)
     }
 
     pub fn sections(&self) -> usize {
@@ -632,7 +682,11 @@ pub fn remove(dir: &Path, name: Option<&str>) {
     match name {
         Some(n) => {
             let path = file_of(dir, n);
-            if std::fs::remove_file(&path).is_ok() && crate::store::sync_dir(dir).is_ok() {
+            let absent = match std::fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+            if absent && crate::store::sync_dir(dir).is_ok() {
                 retire_raw(&path, None);
             }
         }

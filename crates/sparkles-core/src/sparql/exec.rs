@@ -1539,7 +1539,9 @@ pub(super) fn apply_kernel<'ctx>(
         }
         Kind::Unpack { t, parts } => {
             let input = child(0, infos)?;
-            unpack(ctx, input, *t, parts, &n.vars)?
+            let (table, credit) = unpack(ctx, input, *t, parts, &n.vars)?.into_fast_parts()?;
+            output_fast = Some(credit);
+            table
         }
         Kind::IndexJoin(spec) => {
             let l = child(0, infos)?;
@@ -2268,7 +2270,7 @@ pub(super) fn apply_kernel<'ctx>(
     }
     ctx.check()?;
     // the inputs are gone (or became the output): only the output is alive now
-    if output_lease.is_none() && owned_input.get() {
+    if output_lease.is_none() && output_fast.is_none() && owned_input.get() {
         output_lease = Some(held.output_lease(super::algosvc::table_capacity(&table)?)?);
     }
     let paid_fast = output_fast.is_some() || preserve_fast_input;
@@ -3894,7 +3896,7 @@ fn apply_unary_noted(
             t
         }
         Kind::Project(vars) => t.project(vars),
-        Kind::Unpack { t: tv, parts } => unpack(ctx, t, *tv, parts, &n.vars)?,
+        Kind::Unpack { t: tv, parts } => unpack(ctx, t, *tv, parts, &n.vars)?.table,
         Kind::Distinct => super::distinct::distinct_of(ctx, n, t, note)?,
         Kind::IndexJoin(spec) => {
             let (t, stats) = super::indexjoin::run(ctx, spec, &t, &n.vars)?;
@@ -6756,15 +6758,18 @@ fn iri_page(ctx: &Ctx, ids: &[Id], out: &mut [Option<[Id; 3]>]) -> Result<()> {
 
 /// Decompose RDF 1.2 triple terms: rows whose `t` is not a triple term, or whose
 /// components do not match the constants / already bound variables, are dropped.
-fn unpack(
-    ctx: &Ctx,
+fn unpack<'ctx>(
+    ctx: &'ctx Ctx,
     input: Table,
     t: VarId,
     parts: &[PathEnd; 3],
     vars: &[VarId],
-) -> Result<Table> {
+) -> Result<Materialized<'ctx>> {
     let tc = input.col_of(t);
-    let mut out = Table::new(vars.to_vec());
+    let mut out = Materialized::empty_fast(ctx, vars, &[])?;
+    let _scratch_credit = ctx.charge(crate::algo::memory::bytes::<(Id, Option<usize>)>(
+        vars.len(),
+    )?)?;
     let map: Vec<Option<usize>> = vars.iter().map(|v| input.col_of(*v)).collect();
     let mut row = vec![Id::UNDEF; vars.len()];
     let key_credit = ctx.charge(0)?;
@@ -6838,7 +6843,10 @@ fn unpack(
             }
         }
         if ok {
-            out.push_row(&row);
+            let next = out.table.len + 1;
+            ctx.check_output_rows(next)?;
+            out.reserve_rows(ctx, next)?;
+            out.table.push_row(&row);
         }
     }
     ctx.check()?;
@@ -24094,6 +24102,42 @@ mod map_batch_tests {
             visited <= 1024,
             "expected cancellation within 1,024-entry stride, visited {visited}"
         );
+    }
+
+    #[test]
+    fn reifier_unpack_admits_wider_output_while_input_is_live() {
+        use oxrdf::{NamedNode, Term, Triple};
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        let id = ctx.intern_term(&Term::Triple(Box::new(Triple::new(
+            NamedNode::new_unchecked("urn:s"),
+            NamedNode::new_unchecked("urn:p"),
+            NamedNode::new_unchecked("urn:o"),
+        ))));
+        let parts = [PathEnd::Var(1), PathEnd::Var(2), PathEnd::Var(3)];
+        let mut input = Table::new(vec![0]);
+        for _ in 0..4096 {
+            input.push_row(&[id]);
+        }
+        let vars = [0, 1, 2, 3];
+        let output = unpack(&ctx, input.clone(), 0, &parts, &vars).unwrap();
+        assert_eq!(output.table.len, input.len);
+        let output_bytes = super::super::algosvc::table_capacity(&output.table).unwrap();
+        drop(output);
+        let live = ctx.live_bytes();
+        ctx.mem_limit = live + output_bytes;
+        let held = ctx
+            .charge(super::super::algosvc::table_capacity(&input).unwrap())
+            .unwrap();
+        assert!(matches!(
+            unpack(&ctx, input, 0, &parts, &vars),
+            Err(Error::BudgetExceeded(crate::Budget {
+                kind: crate::BudgetKind::Memory,
+                ..
+            }))
+        ));
+        drop(held);
+        assert_eq!(ctx.live_bytes(), live);
     }
 
     #[test]

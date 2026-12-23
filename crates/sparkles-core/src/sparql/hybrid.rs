@@ -571,6 +571,51 @@ fn record_method(counters: &mut Counters, method: &serde_json::Value) {
     }
 }
 
+#[cfg(feature = "text")]
+#[test]
+fn hybrid_text_error_precedes_external_embedding_request() {
+    use crate::sparql::{QueryOptions, query};
+    use crate::store::{Store, StoreOptions};
+    use crate::vector::VectorIndexConfig;
+    use crate::vector::embed::{EmbeddingConfig, Environment, mock::MockProvider};
+    let mock = MockProvider::start(2);
+    let store = Store::in_memory(StoreOptions::default());
+    let mut env = Environment::default();
+    env.outbound.allow_private = true;
+    store.set_embedding_environment(Some(env));
+    let mut cfg = VectorIndexConfig::new("urn:emb", 2);
+    cfg.embedding =
+        Some(EmbeddingConfig::new(&mock.url(), "mock").from_predicates(&["urn:description"]));
+    store.create_vector_index("docs", cfg).unwrap();
+    crate::sparql::update::update(
+        &store,
+        r#"PREFIX spk: <urn:x-sparkles:>
+        INSERT DATA { <urn:s> <urn:emb> "[1,0]"^^spk:vector ;
+            <http://www.w3.org/2000/01/rdf-schema#label> "fox" }"#,
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    store.enable_text(Default::default()).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let run = |lucene: &str| {
+        pool.install(|| {
+            let q = format!(
+                r#"PREFIX spk: <urn:x-sparkles:>
+            SELECT ?s {{ (?s ?score) spk:hybridSearch
+            ((<http://www.w3.org/2000/01/rdf-schema#label> "{lucene}") (<urn:emb> "query") 1) }}"#
+            );
+            query(store.snapshot(), &q, &QueryOptions::default()).map(|_| ())
+        })
+    };
+    assert!(run("(fox").unwrap_err().to_string().contains("text:query"));
+    assert_eq!(mock.state().requests, 0);
+    run("fox").unwrap();
+    assert_eq!(mock.state().requests, 1);
+}
+
 #[test]
 fn mixed_vector_methods_do_not_report_only_the_last_search() {
     let mut counters = Counters::default();
@@ -599,8 +644,14 @@ pub(super) fn search(ctx: &Ctx, spec: &HybridSpec, vars: &[VarId]) -> Result<(Ta
         Some(v) => vector_ranks(ctx, spec, v, None, &mut vector_counts),
         None => Ok(Ranks::default()),
     };
+    // Embedding text is an external side effect. Only dispatch local
+    // vector queries before the fixed text query has succeeded.
+    let local = spec
+        .vector
+        .as_ref()
+        .is_some_and(|v| matches!(v.query, VectorQuery::Vector(_) | VectorQuery::Entity(_)));
     let (text, vector) = if spec.text.is_some()
-        && spec.vector.is_some()
+        && local
         && ctx.mem_limit == u64::MAX
         && ctx.grant().is_none()
         && rayon::current_num_threads() > 1
