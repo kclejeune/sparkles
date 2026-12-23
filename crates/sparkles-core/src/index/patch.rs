@@ -52,6 +52,18 @@ impl PermWriter {
             data: src.mapping(b)?,
         };
         let segments = src.segs.count(b);
+        // Format 6 checks coverage when opening its range directory. Format 5
+        // also needs to reject unclaimed trailing bytes before a patch.
+        if src.ranges.is_none() {
+            for (c, len) in m.col_len.iter().enumerate() {
+                let covered: u64 = (0..segments)
+                    .map(|s| src.segs.frame_len(b, s, c) as u64)
+                    .sum();
+                if covered != u64::from(*len) {
+                    return Err(Error::Corrupt("patch frames do not cover column".into()));
+                }
+            }
+        }
         for s in 0..segments {
             check()?;
             let last = s + 1 == segments;
@@ -140,6 +152,40 @@ impl PermWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format5_patch_rejects_unclaimed_column_bytes() {
+        let old = tempfile::tempdir().unwrap();
+        let mut writer = PermWriter::create(old.path(), Perm::Spo).unwrap();
+        writer.push([1, 2, 3, 4]).unwrap();
+        writer.finish(old.path(), Perm::Spo).unwrap();
+        // Keep the frame valid and the file length consistent with the block,
+        // but give its final column one byte outside the segment directory.
+        let path = old.path().join("spo.meta");
+        let mut meta = BlockMeta::read(&std::fs::read(&path).unwrap());
+        meta.col_len[3] += 1;
+        let mut record = Vec::new();
+        meta.write(&mut record);
+        std::fs::write(path, record).unwrap();
+        let path = old.path().join("spo.dat");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.push(0);
+        std::fs::write(path, bytes).unwrap();
+        let src = PermIndex::open(old.path(), Perm::Spo).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let mut writer = PermWriter::create(dest.path(), Perm::Spo).unwrap();
+        let error = writer
+            .patch_block(
+                &src,
+                0,
+                1,
+                &mut std::iter::empty().peekable(),
+                &mut std::iter::empty().peekable(),
+                &|| Ok(()),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("do not cover column"), "{error}");
+    }
 
     #[test]
     fn aligned_replacement_and_shifted_suffix_match_full_rebuild() {

@@ -93,7 +93,7 @@ fn assert_clean(db: &Path) {
 }
 
 #[test]
-fn publishing_binary_sets_requires_reader_17_in_both_index_formats() {
+fn publication_requires_the_reader_for_binary_sets_and_packed_ranges() {
     for format6 in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -115,7 +115,9 @@ fn publishing_binary_sets_requires_reader_17_in_both_index_formats() {
         let versions = sparkles_core::commit::read_dataset_versions(root)
             .unwrap()
             .unwrap();
-        assert_eq!(versions.minimum_reader, 17);
+        let packed = format6 && packed_writer();
+        assert_eq!(packed_generation(&store), packed);
+        assert_eq!(versions.minimum_reader, if packed { 18 } else { 17 });
         drop(store);
         assert_eq!(
             Store::open(root, StoreOptions::default())
@@ -125,6 +127,81 @@ fn publishing_binary_sets_requires_reader_17_in_both_index_formats() {
             1
         );
     }
+}
+
+fn packed_generation(store: &Store) -> bool {
+    store
+        .snapshot()
+        .generation
+        .meta
+        .has_feature("bp128-columns")
+}
+
+fn packed_writer() -> bool {
+    std::env::var_os("SPARKLES_FORMAT6_BP128").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+#[test]
+fn format6_codec_transition_across_partial_compaction() {
+    use sparkles_core::store::{CompactOptions, PartialMode};
+    const CHILD_ROOT: &str = "SPARKLES_TEST_FORMAT6_TRANSITION_ROOT";
+    let options = CompactOptions {
+        format6: true,
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    };
+    // The writer choice is process-wide. Reopen in a fresh process without
+    // changing the environment of other tests in this harness.
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let store = Store::open(Path::new(&root), StoreOptions::default()).unwrap();
+        assert_eq!(store.snapshot().len(), 1);
+        assert_ne!(packed_generation(&store), packed_writer());
+        update(
+            &store,
+            "INSERT DATA { <urn:s> <urn:p> 2 }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(store.compact_with(&options).unwrap().mode, "partial");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let store = Store::open(root, StoreOptions::default()).unwrap();
+    update(
+        &store,
+        "INSERT DATA { <urn:s> <urn:p> 1 }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    store.compact_with(&options).unwrap();
+    assert_eq!(packed_generation(&store), packed_writer());
+    drop(store);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "formats::format6_codec_transition_across_partial_compaction",
+        ])
+        .env(CHILD_ROOT, root)
+        .env(
+            "SPARKLES_FORMAT6_BP128",
+            if packed_writer() { "0" } else { "1" },
+        )
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_clean(root);
+    let store = Store::open(root, StoreOptions::default()).unwrap();
+    assert_eq!(store.snapshot().len(), 2);
+    assert_ne!(packed_generation(&store), packed_writer());
+    // The dataset still protects any retained generation in the older history.
+    assert_eq!(
+        sparkles_core::commit::read_dataset_versions(root)
+            .unwrap()
+            .unwrap()
+            .minimum_reader,
+        18
+    );
 }
 
 #[test]

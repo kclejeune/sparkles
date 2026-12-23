@@ -342,6 +342,11 @@ impl Candidate<'_> {
                 copied += u64::from(r.blocks);
                 out.push(r.clone());
             } else {
+                // A bit flip can still decode into ordered keys. Verify the
+                // source before assigning any new digests, including on repack.
+                let _verified = range
+                    .map(|_| idx.verified_range(lo, b.interrupt))
+                    .transpose()?;
                 let count = range.map_or(0, |r| r.rows) + ins.count_range((lower, upper)) as u64;
                 let count = count
                     .checked_sub(del.count_range((lower, upper)) as u64)

@@ -380,6 +380,43 @@ impl PermIndex {
             ranges: Some(ranges),
         })
     }
+    /// Check each touched range once, before its first output block. Keep the
+    /// verified data mapping pinned so every decode and patch sees that inode,
+    /// including when the tier cache evicts the file during the rewrite.
+    pub(crate) fn verified_range(
+        &self,
+        b: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Arc<Mmap>> {
+        use crate::format6::{File as Descriptor, key_hex};
+        use sha2::{Digest, Sha256};
+
+        let ranges = self
+            .ranges
+            .as_ref()
+            .ok_or_else(|| bad("missing range directory"))?;
+        let member = ranges.member(b);
+        let r = &member.physical.descriptor;
+        if Descriptor::read(&member.path.with_extension("meta"), check)? != r.meta {
+            return Err(bad("source range metadata digest mismatch"));
+        }
+        let data = ranges.acquire(b, false)?;
+        let segments = self.segs.child(b).1.map.as_slice();
+        for (bytes, descriptor) in [(segments, &r.seg), (&data[..], &r.dat)] {
+            let mut sha = Sha256::new();
+            for chunk in bytes.chunks(64 * 1024) {
+                check()?;
+                sha.update(chunk);
+            }
+            if bytes.len() as u64 != descriptor.bytes
+                || key_hex(&sha.finalize()) != descriptor.sha256
+            {
+                return Err(bad("source range digest mismatch"));
+            }
+        }
+        Ok(data)
+    }
+
     pub(super) fn mapping(&self, b: usize) -> Result<Arc<Mmap>> {
         if let Some(r) = &self.ranges {
             return r.acquire(b, false);

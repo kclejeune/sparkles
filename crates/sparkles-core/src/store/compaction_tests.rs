@@ -2675,9 +2675,6 @@ fn format6_corrupt_reused_frame_preserves_current_and_wal() {
     assert_eq!(reader >= crate::format6::BP128_READER, packed);
     drop(snap);
     drop(s);
-    let current = root.join("CURRENT");
-    let wal = dir.join("wal.log");
-    let before = (fs::read(&current).unwrap(), fs::read(&wal).unwrap());
     let mut bytes = fs::read(&path).unwrap();
     let expected = if packed {
         assert!(bytes.starts_with(b"BP1\xff"));
@@ -2688,11 +2685,103 @@ fn format6_corrupt_reused_frame_preserves_current_and_wal() {
         "decompressed size"
     };
     fs::write(path, bytes).unwrap();
+    assert_range_rewrite_refused(root, &dir, &opts, |idx| {
+        let e = idx.decode_segment(0, 0, 0, false).unwrap_err();
+        assert!(e.to_string().contains(expected), "{e}");
+    });
+}
+
+#[test]
+fn format6_decodable_graph_corruption_preserves_current_and_wal() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let opts = CompactOptions {
+        format6: true,
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    };
+    let store = Store::open(root, Default::default()).unwrap();
+    let mut quads = String::new();
+    for i in 0..3000 {
+        // Both alternatives for the interior group are several labels away
+        // from the outer graph, so LZ4 encodes the two transitions alike.
+        let graph = if (128..256).contains(&i) {
+            "s0001"
+        } else {
+            "a"
+        };
+        quads.push_str(&format!("<urn:s{i:04}> <urn:p> <urn:o> <urn:{graph}> .\n"));
+    }
+    store
+        .load_base(&[Source::from_bytes(
+            quads.into_bytes(),
+            RdfFormat::NQuads,
+            None,
+        )])
+        .unwrap();
+    store.compact_with(&opts).unwrap();
+    upd(
+        &store,
+        "DELETE DATA { GRAPH <urn:a> { <urn:s2999> <urn:p> <urn:o> } }",
+    );
+    let snap = store.snapshot();
+    assert_eq!(snap.delta.deletes(), 1);
+    let g = &snap.generation;
+    let dir = g.dir.clone().unwrap();
+    let d = g.meta.directory.as_ref().unwrap();
+    let stem = dir.join(d.permutations.spo[0].owner.stem("spo"));
+    // Replace one interior 128-row graph group with another valid IRI. Use
+    // the real writer so both codecs produce syntactically valid frames.
+    let other = g.vocab.find_id(b"<urn:s0002").unwrap().0;
+    let scratch = tempfile::tempdir().unwrap();
+    let mut writer = crate::index::PermWriter::create(scratch.path(), Perm::Spo).unwrap();
+    writer.shift = d.shift;
+    let block = g.perm(Perm::Spo).decode_block(0).unwrap();
+    for i in 0..block.len() {
+        let mut key = block.key(i);
+        if (128..256).contains(&i) {
+            assert_ne!(key[3], other);
+            key[3] = other;
+        }
+        writer.push(key).unwrap();
+    }
+    writer.finish(scratch.path(), Perm::Spo).unwrap();
+    for ext in ["seg", "meta"] {
+        assert_eq!(
+            fs::read(stem.with_extension(ext)).unwrap(),
+            fs::read(scratch.path().join("spo").with_extension(ext)).unwrap()
+        );
+    }
+    drop(snap);
+    drop(store);
+    fs::copy(scratch.path().join("spo.dat"), stem.with_extension("dat")).unwrap();
+    assert_range_rewrite_refused(root, &dir, &opts, |idx| {
+        let decoded = idx.decode_block(0).unwrap();
+        assert_eq!(decoded.key(128)[3], other);
+        assert!((1..decoded.len()).all(|i| decoded.key(i - 1) < decoded.key(i)));
+    });
+}
+
+fn assert_range_rewrite_refused(
+    root: &Path,
+    dir: &Path,
+    opts: &CompactOptions,
+    check: impl FnOnce(&PermIndex),
+) {
+    use std::fs;
+    let current = root.join("CURRENT");
+    let wal = dir.join("wal.log");
+    let before = (fs::read(&current).unwrap(), fs::read(&wal).unwrap());
     let s = Store::open(root, Default::default()).unwrap();
+    check(s.snapshot().generation.perm(Perm::Spo));
     let e = s
-        .compact_with(&opts)
+        .compact_with(opts)
         .expect_err("damaged input must not publish");
-    assert!(e.to_string().contains(expected), "{e}");
+    assert!(
+        e.to_string().contains("source range digest mismatch"),
+        "{e}"
+    );
     drop(s);
     assert_eq!(before, (fs::read(current).unwrap(), fs::read(wal).unwrap()));
 }
