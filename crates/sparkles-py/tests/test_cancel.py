@@ -197,3 +197,11 @@ def test_an_exhausted_iterator_stays_exhausted_after_cancellation() -> None:
     assert len(list(rows)) == 3
     token.cancel()
     assert next(rows, None) is None
+
+
+def test_ctrl_c_interrupts_a_prepared_cursor_pull(big: Dataset) -> None:
+    query = big.prepare(ENDLESS.replace("(COUNT(*) AS ?n)", "?a"))
+    with query.select_cursor(batch_rows=1) as rows:
+        with ctrl_c_after(0.2), pytest.raises(KeyboardInterrupt):
+            next(rows)
+    assert big.ask("ASK { ?s ?p ?o }")

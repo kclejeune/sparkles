@@ -420,6 +420,23 @@ impl PyDataset {
     }
 }
 
+/// Resolve the same selector with this attempt's cancellation and deadline
+/// for both text and prepared reads.
+pub(crate) fn query_snapshot(
+    ds: &sparkles::Dataset,
+    at: Option<&At>,
+    opts: &QueryOptions,
+) -> sparkles::Result<Arc<sparkles::store::Snapshot>> {
+    let Some(at) = at else {
+        return Ok(ds.snapshot());
+    };
+    let history = HistoryOptions {
+        cancel: opts.cancel.clone(),
+        deadline: opts.deadline,
+    };
+    Ok(ds.store().snapshot_at(at, &history)?.0)
+}
+
 /// Run a query on the last commit, or on the state `at` names.
 fn query_at(
     ds: &sparkles::Dataset,
@@ -429,14 +446,7 @@ fn query_at(
 ) -> sparkles::Result<QueryResult> {
     match at {
         None => ds.query_with(query, opts),
-        Some(at) => {
-            let ho = HistoryOptions {
-                cancel: opts.cancel.clone(),
-                deadline: opts.deadline,
-            };
-            let (snap, _) = ds.store().snapshot_at(at, &ho)?;
-            sparkles::sparql::query(snap, query, opts)
-        }
+        Some(_) => sparkles::sparql::query(query_snapshot(ds, at, opts)?, query, opts),
     }
 }
 
@@ -888,26 +898,13 @@ impl PyDataset {
         let cancel = opts.cancel.clone().unwrap_or_default();
         opts.cancel = Some(cancel.clone());
         let query = query.to_string();
-        let cursor_opts = sparkles::sparql::CursorOptions {
+        let cursor_opts = sparkles_binding_support::prepared::cursor_options(
             batch_rows,
             batch_bytes,
-            fallback: if allow_materialization {
-                sparkles::sparql::FallbackPolicy::AllowMaterialization
-            } else {
-                sparkles::sparql::FallbackPolicy::RejectMaterialization
-            },
-        };
+            allow_materialization,
+        );
         let cursor = interrupt::run(py, &cancel, move || {
-            let snapshot = match at {
-                None => ds.snapshot(),
-                Some(at) => {
-                    let history = HistoryOptions {
-                        cancel: opts.cancel.clone(),
-                        deadline: opts.deadline,
-                    };
-                    ds.store().snapshot_at(&at, &history)?.0
-                }
-            };
+            let snapshot = query_snapshot(&ds, at.as_ref(), &opts)?;
             sparkles::sparql::select_cursor(snapshot, &query, &opts, &cursor_opts)
         })?;
         crate::query_cursor::PyQueryCursor::new(cursor, cancel, batch_bytes).py(py)
@@ -964,26 +961,13 @@ impl PyDataset {
         let cancel = opts.cancel.clone().unwrap_or_default();
         opts.cancel = Some(cancel.clone());
         let query = query.to_string();
-        let cursor_opts = sparkles::sparql::CursorOptions {
+        let cursor_opts = sparkles_binding_support::prepared::cursor_options(
             batch_rows,
             batch_bytes,
-            fallback: if allow_materialization {
-                sparkles::sparql::FallbackPolicy::AllowMaterialization
-            } else {
-                sparkles::sparql::FallbackPolicy::RejectMaterialization
-            },
-        };
+            allow_materialization,
+        );
         let cursor = interrupt::run(py, &cancel, move || {
-            let snapshot = match at {
-                None => ds.snapshot(),
-                Some(at) => {
-                    let history = HistoryOptions {
-                        cancel: opts.cancel.clone(),
-                        deadline: opts.deadline,
-                    };
-                    ds.store().snapshot_at(&at, &history)?.0
-                }
-            };
+            let snapshot = query_snapshot(&ds, at.as_ref(), &opts)?;
             sparkles::sparql::graph_cursor(snapshot, &query, &opts, &cursor_opts)
         })?;
         crate::query_cursor::PyGraphCursor::new(cursor, cancel, batch_bytes).py(py)

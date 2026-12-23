@@ -212,3 +212,58 @@ def test_serialize_triples(people: Dataset) -> None:
     again.load(ttl, "turtle")
     assert len(again) == 3
     assert NamedNode("http://ex.org/alice") in {q.subject for q in again}
+
+
+@pytest.mark.parametrize("fmt", ["json", "xml", "csv", "tsv"])
+@pytest.mark.parametrize("fetch", ["ahead", "pending", "exhausted"])
+def test_select_suffix_joins_one_document(fmt: str, fetch: str) -> None:
+    with Dataset() as ds:
+        # Both native read-ahead and the async worker stop within this batch.
+        values = " ".join(str(i) for i in range(1600))
+        query = f'SELECT ?x ?absent ("é<&" AS ?label) WHERE {{ VALUES ?x {{ {values} }} }}'
+        with ds.select_cursor(query, batch_rows=1200) as rows:
+            pending = []
+            if fetch == "pending":
+                page = rows._next_batch()
+                assert len(page) == 1024
+                pending = page[1:]
+            elif fetch == "ahead":
+                next(rows)
+                assert rows._rows_ahead() > 0
+            else:
+                assert len(list(rows)) == 1600
+            skip = 1600 if fetch == "exhausted" else 1
+            with ds.select_cursor(f"{query} OFFSET {skip}") as reference:
+                expected = reference.serialize(format=fmt)
+            if fetch == "pending":
+                out = io.BytesIO()
+                assert rows._serialize_remaining(pending, out, fmt) is None
+                data = out.getvalue()
+            else:
+                data = rows._serialize_remaining(pending, None, fmt)
+            assert data == expected
+            assert rows.stats()["emittedRows"] == 1600
+            assert rows.status == "complete"
+
+
+def test_suffix_writer_reentry_and_failure_are_terminal() -> None:
+    with Dataset() as ds:
+        rows = ds.select_cursor("SELECT ?x { VALUES ?x { 1 2 3 } }")
+        next(rows)
+
+        class FailingSink:
+            def write(self, data: bytes) -> int:
+                with pytest.raises(InvalidInputError):
+                    rows.close()
+                with pytest.raises(InvalidInputError):
+                    next(rows)
+                raise OSError("failed suffix write")
+
+        with pytest.raises(OSError, match="failed suffix write"):
+            rows._serialize_remaining([], FailingSink(), "json")
+        assert rows.status == "failed"
+        assert rows.stats()["emittedRows"] == 1
+        with pytest.raises(InvalidInputError):
+            next(rows)
+        rows.close()
+        assert ds.ask("ASK {}")

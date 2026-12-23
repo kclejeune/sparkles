@@ -272,6 +272,7 @@ use rowout::{MARK_BYTES, OUTPUT_BUFFER};
 pub use rowout::{RowCount, RowLedger};
 pub(in crate::sparql) use rowout::{RowOut, write_buffered};
 pub use session::{CursorWriteOptions, CursorWriter, OwnedNativeJsonMetadata, WriteStep};
+pub use writers::write_cursor_solutions_with_prefix;
 pub use writers::{Format, Source, WriteOptions, write, write_with_completion};
 
 /// The reservation for the cells of a streamed row that the batch's term cache does not
@@ -2459,3 +2460,168 @@ mod cache_tests;
 
 #[cfg(test)]
 mod direct_wire_tests;
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+    use crate::sparql::{CursorOptions, QueryCursor, QueryOptions, select_cursor};
+    use crate::store::Store;
+
+    fn open(text: &str, options: &QueryOptions) -> QueryCursor {
+        let store = Store::in_memory(Default::default());
+        select_cursor(
+            store.snapshot(),
+            text,
+            options,
+            &CursorOptions {
+                batch_rows: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[derive(Default)]
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        flushes: usize,
+        fail_after: Option<usize>,
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let left = self.fail_after.unwrap_or(usize::MAX) - self.bytes.len();
+            if left == 0 {
+                return Err(std::io::Error::other("suffix sink failed"));
+            }
+            let n = left.min(bytes.len()).min(3);
+            self.bytes.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    const QUERY: &str = r#"SELECT ?x ?unbound { VALUES ?x { 1 2 "é<&"@fr 4 <urn:q> 6 7 8 9 } }"#;
+
+    #[test]
+    fn one_document_across_decoded_batch_and_wire_rows() {
+        for fmt in [
+            SolutionsFormat::Json,
+            SolutionsFormat::Xml,
+            SolutionsFormat::Tsv,
+            SolutionsFormat::Csv,
+        ] {
+            let mut cursor = open(QUERY, &Default::default());
+            let batch = cursor.next_batch().unwrap().unwrap();
+            assert_eq!(batch.len(), 4);
+            let second = batch.row(1).unwrap();
+            let third = batch.row(2).unwrap();
+            let mut out = ShortWriter::default();
+            let stats = write_cursor_solutions_with_prefix(
+                &mut cursor,
+                fmt,
+                &mut out,
+                1,
+                |_| Ok(second.values()),
+                std::iter::once(third),
+                Some((batch, 3)),
+            )
+            .unwrap();
+            assert_eq!(stats.emitted_rows, 9);
+            assert_eq!(out.flushes, 1);
+            let mut expected = Vec::new();
+            let mut reference = open(&format!("{QUERY} OFFSET 1"), &Default::default());
+            write_cursor_solutions(&mut reference, fmt, &mut expected, None).unwrap();
+            assert_eq!(out.bytes, expected, "{fmt:?}");
+        }
+    }
+
+    #[test]
+    fn suffix_failure_stops_before_the_next_pull() {
+        for limit in [0, 13] {
+            let mut cursor = open(QUERY, &Default::default());
+            let batch = cursor.next_batch().unwrap().unwrap();
+            let mut out = ShortWriter {
+                fail_after: Some(limit),
+                ..Default::default()
+            };
+            let err = write_cursor_solutions_with_prefix(
+                &mut cursor,
+                SolutionsFormat::Json,
+                &mut out,
+                0,
+                |_| unreachable!(),
+                std::iter::empty(),
+                Some((batch, 1)),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("suffix sink failed"));
+            assert_eq!(out.bytes.len(), limit);
+            assert_eq!(cursor.stats().emitted_rows, 4);
+            assert_eq!(cursor.status(), crate::sparql::CursorStatus::Failed);
+        }
+    }
+
+    #[test]
+    fn prefix_writer_respects_exhausted_query_credit() {
+        let mut cursor = open(
+            QUERY,
+            &QueryOptions {
+                max_memory_bytes: Some(4 << 20),
+                ..Default::default()
+            },
+        );
+        let batch = cursor.next_batch().unwrap().unwrap();
+        let context = cursor.output_ctx();
+        let held = cursor.charge(context.memory_room()).unwrap();
+        assert_eq!(context.memory_room(), 0);
+        let mut out = Vec::new();
+        assert!(matches!(
+            write_cursor_solutions_with_prefix(
+                &mut cursor,
+                SolutionsFormat::Json,
+                &mut out,
+                0,
+                |_| unreachable!(),
+                std::iter::empty(),
+                Some((batch, 1)),
+            ),
+            Err(Error::BudgetExceeded(_))
+        ));
+        assert!(out.is_empty());
+        drop(held);
+        assert!(context.memory_room() > 0);
+    }
+
+    #[test]
+    fn cancelled_prefix_is_refused_before_output() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut cursor = open(
+            QUERY,
+            &QueryOptions {
+                cancel: Some(flag.clone()),
+                ..Default::default()
+            },
+        );
+        let batch = cursor.next_batch().unwrap().unwrap();
+        flag.store(true, Ordering::Relaxed);
+        let mut out = Vec::new();
+        assert!(matches!(
+            write_cursor_solutions_with_prefix(
+                &mut cursor,
+                SolutionsFormat::Tsv,
+                &mut out,
+                0,
+                |_| unreachable!(),
+                std::iter::empty(),
+                Some((batch, 1)),
+            ),
+            Err(Error::Cancelled)
+        ));
+        assert!(out.is_empty());
+    }
+}

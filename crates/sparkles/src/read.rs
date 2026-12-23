@@ -96,6 +96,8 @@ struct Prepared {
     parsed: ParsedQuery,
     metadata: QueryMetadata,
     order: Option<String>,
+    #[cfg(test)]
+    parses: std::sync::atomic::AtomicUsize,
 }
 
 impl PreparedQuery {
@@ -127,6 +129,8 @@ impl PreparedQuery {
             parsed,
             metadata,
             order,
+            #[cfg(test)]
+            parses: std::sync::atomic::AtomicUsize::new(1),
         })))
     }
 
@@ -147,8 +151,27 @@ impl PreparedQuery {
         mode: ExecutionMode,
     ) -> Result<QueryExecution> {
         let started = Instant::now();
+        self.execute_resolved(
+            snapshot.snap.clone(),
+            snapshot.ds.with_query_defaults(request.options()),
+            cursor,
+            mode,
+            started,
+        )
+    }
+
+    /// Internal binding bridge. The caller supplies the actual read or transaction
+    /// snapshot and options with defaults already sampled for that read.
+    #[doc(hidden)]
+    pub fn execute_resolved(
+        &self,
+        snapshot: Arc<crate::store::Snapshot>,
+        mut opts: std::borrow::Cow<'_, sparql::QueryOptions>,
+        cursor: &CursorOptions,
+        mode: ExecutionMode,
+        started: Instant,
+    ) -> Result<QueryExecution> {
         let prepared = &self.0;
-        let mut opts = snapshot.ds.with_query_defaults(request.options());
         for name in opts
             .initial_bindings
             .iter()
@@ -170,6 +193,10 @@ impl PreparedQuery {
         let (parsed, parse_ms) = if opts.list_bindings.is_empty() {
             (&prepared.parsed, 0.0)
         } else {
+            #[cfg(test)]
+            prepared
+                .parses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             listed = prepared.parsed.reparse_listed(
                 &prepared.text,
                 prepared.base.as_deref(),
@@ -180,7 +207,7 @@ impl PreparedQuery {
             (&listed, started.elapsed().as_secs_f64() * 1000.0)
         };
         sparql::query_execution_parsed(
-            snapshot.snap.clone(),
+            snapshot,
             parsed,
             prepared.order.as_deref().unwrap_or(&prepared.text),
             &opts,
@@ -208,4 +235,43 @@ impl PreparedQuery {
         };
         Ok(answer.into_result())
     }
+}
+
+#[test]
+fn only_values_insertion_reparses_a_prepared_read() -> Result<()> {
+    use oxrdf::{NamedNode, Variable};
+    use std::sync::atomic::Ordering;
+    let ds = Dataset::memory();
+    let snapshot = ds.read_snapshot();
+    let name = Variable::new_unchecked("s");
+    let iri = NamedNode::new_unchecked("urn:s");
+    let scalar = QueryRequest::default().bind(name.clone(), iri.clone());
+    let list = QueryRequest::default().bind_list(name, vec![iri.into()]);
+    for (text, promote) in [
+        ("SELECT * { ?s ?p ?o }", false),
+        ("ASK { ?s ?p ?o }", false),
+        ("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }", true),
+        ("DESCRIBE ?s WHERE { ?s ?p ?o }", true),
+    ] {
+        let query = ds.prepare(text)?;
+        let mut count = 1;
+        for mode in [
+            ExecutionMode::Eager,
+            ExecutionMode::Streaming,
+            ExecutionMode::Auto,
+        ] {
+            for (request, listed) in [
+                (&scalar, promote),
+                (&list, true),
+                (&QueryRequest::default(), false),
+            ] {
+                let mut execution =
+                    query.execute(&snapshot, request, &CursorOptions::default(), mode)?;
+                count += usize::from(listed);
+                assert_eq!(query.0.parses.load(Ordering::Relaxed), count, "{text}");
+                execution.close();
+            }
+        }
+    }
+    Ok(())
 }

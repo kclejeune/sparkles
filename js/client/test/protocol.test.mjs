@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import {
   SparklesClient,
@@ -1238,4 +1239,22 @@ test('split JSON strings retain escape and UTF-8 state across refills', async ()
     const result = await ds.select('SELECT * WHERE {}');
     assert.equal((await result.toArray())[0].get('s').value, value);
   }
+});
+
+test('split SELECT and graph responses agree on triple terms', async () => {
+  const cases = JSON.parse(
+    readFileSync(new URL('../../../testsuite/consolidation/results.json', import.meta.url), 'utf8'),
+  );
+  const read = (text, type) =>
+    dataset(async () => new Response(stream(text).body, { headers: { 'content-type': type } }));
+  const select = (text) => read(text, jsonHeaders['content-type']).select('SELECT * WHERE {}');
+  const graph = (text) => read(text, 'application/n-quads').construct('CONSTRUCT {} WHERE {}');
+  const rows = await (await select(JSON.stringify(cases.solutions))).toArray();
+  const quads = await (await graph(cases.quads)).toArray();
+  assert.equal(rows.length, 2);
+  assert.equal(quads.length, 2);
+  assert.equal(rows[0].get('s').value, 'café');
+  assert(rows[1].get('s').equals(quads[1].object));
+  await assert.rejects(async () => (await select(cases.badSolutions)).toArray());
+  await assert.rejects(async () => (await graph(cases.badQuads)).toArray());
 });

@@ -204,14 +204,20 @@ fn write_output(
             solutions(&mut source, writer, rows, |s, out, _| thrift(s, out, send))
         }
         (Source::Select(cursor), Format::ResultsThrift) => {
-            let mut source = CursorSolutions { cursor };
+            let mut source = CursorSolutions {
+                cursor,
+                prefix: None,
+            };
             solutions(&mut source, writer, rows, |s, out, _| thrift(s, out, send))
         }
         (_, Format::ResultsThrift) => Err(Error::invalid(
             "SPARQL Results Thrift holds SELECT results only",
         )),
         (Source::Select(cursor), Format::Solutions(fmt)) => {
-            let mut source = CursorSolutions { cursor };
+            let mut source = CursorSolutions {
+                cursor,
+                prefix: None,
+            };
             if fmt == SolutionsFormat::Sparkles {
                 solutions(&mut source, writer, rows, |s, out, _| {
                     native(s, out, send, metadata)
@@ -247,6 +253,38 @@ fn write_output(
             "a graph cursor is written in an RDF syntax or the native document",
         )),
     }
+}
+
+/// Write already decoded rows, the unused part of the last pulled batch,
+/// and the remaining SELECT cursor as one standard SPARQL result. The getter
+/// borrows each row by index so a memory retry never advances the consumer.
+#[doc(hidden)]
+pub fn write_cursor_solutions_with_prefix<'a>(
+    cursor: &mut QueryCursor,
+    fmt: SolutionsFormat,
+    writer: &mut dyn Write,
+    pending: usize,
+    get: impl Fn(usize) -> Result<&'a [Option<oxrdf::Term>]>,
+    mut ahead: impl ExactSizeIterator<Item = crate::sparql::output::OwnedRow>,
+    batch: Option<(crate::sparql::QueryBatch, usize)>,
+) -> Result<CursorStats> {
+    if fmt == SolutionsFormat::Sparkles {
+        return Err(Error::invalid("expected json, xml, csv or tsv"));
+    }
+    let prefix = super::source::Prefix {
+        pending,
+        get: &get,
+        ahead: &mut ahead,
+        batch,
+    };
+    let mut source = CursorSolutions {
+        cursor,
+        prefix: Some(prefix),
+    };
+    solutions(&mut source, writer, &RowCount::new(), |s, out, _| {
+        select(s, fmt, out, None)
+    })
+    .map(|s| s.expect("cursor statistics"))
 }
 
 /// Run `write` on `source` into the writers' buffer, failing the source with its error.
@@ -1165,7 +1203,10 @@ pub(super) fn write_select_with_limits(
             })?;
         }
         Source::Select(cursor) => {
-            let mut src = CursorSolutions { cursor };
+            let mut src = CursorSolutions {
+                cursor,
+                prefix: None,
+            };
             let ctx = src.ctx();
             write_buffered(writer, &rows, Some(ctx), &mut |out, _| {
                 result_info = Some(run(&mut src, fmt, limits, probe_ids, out)?);

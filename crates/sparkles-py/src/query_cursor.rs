@@ -8,7 +8,9 @@ use crate::terms::PyVariable;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 use sparkles::sparql::output::{OutputBudget, OwnedBytes, OwnedRow};
-use sparkles::sparql::results::{SolutionsFormat, write_cursor_solutions};
+use sparkles::sparql::results::{
+    SolutionsFormat, write_cursor_solutions, write_cursor_solutions_with_prefix,
+};
 use sparkles::sparql::{
     CursorStats, CursorStatus, GraphBatch, GraphCursor, QueryBatch, QueryCursor,
 };
@@ -231,7 +233,11 @@ impl Slot for State {
     type Cursor = QueryCursor;
     fn finish_serialize(&mut self, stats: CursorStats, plan: Option<String>) {
         self.serializing = false;
-        self.emitted = stats.emitted_rows;
+        // A failed suffix has no successful handoff. Keep the rows returned
+        // before serialization, even when the engine already pulled a full batch.
+        if self.emitted == 0 || stats.status != CursorStatus::Failed {
+            self.emitted = stats.emitted_rows;
+        }
         self.stats = stats;
         if let Some(plan) = plan {
             self.plan = plan;
@@ -553,61 +559,41 @@ impl PyQueryCursor {
         output: Option<&Bound<'py, PyAny>>,
         format: &str,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        use sparesults::{QueryResultsFormat, QueryResultsSerializer};
-        let fmt = match SolutionsFormat::from_name(format) {
-            Some(SolutionsFormat::Json) => QueryResultsFormat::Json,
-            Some(SolutionsFormat::Xml) => QueryResultsFormat::Xml,
-            Some(SolutionsFormat::Csv) => QueryResultsFormat::Csv,
-            Some(SolutionsFormat::Tsv) => QueryResultsFormat::Tsv,
-            _ => return Err(invalid(py, "expected json, xml, csv or tsv")),
-        };
+        let fmt = SolutionsFormat::from_name(format)
+            .filter(|fmt| *fmt != SolutionsFormat::Sparkles)
+            .ok_or_else(|| invalid(py, "expected json, xml, csv or tsv"))?;
         let out = output_from_py(output)?;
-        let vars = self.vars.clone();
-        let state = self.state.clone();
-        let ctl = sparkles::task::Control::with_cancel(self.cancel.clone());
-        let buf = py
+        let (job, ahead, batch) = py
             .detach(|| {
-                let mut state = state
+                let mut state = self
+                    .state
                     .try_lock()
                     .map_err(|_| sparkles::Error::invalid("cursor busy"))?;
-                let budget = state
+                let cursor = state
                     .cursor
-                    .as_ref()
-                    .ok_or_else(|| sparkles::Error::invalid("closed cursor"))?
-                    .output_budget();
-                let names: Vec<_> = vars
-                    .names()
-                    .iter()
-                    .map(oxrdf::Variable::new_unchecked)
-                    .collect();
-                write_query(out, &budget, &|| ctl.check(), |w| {
-                    let mut writer = QueryResultsSerializer::from_format(fmt)
-                        .serialize_solutions_to_writer(w, names.clone())?;
-                    let mut write = |row: &[Option<oxrdf::Term>]| -> sparkles::Result<()> {
-                        ctl.check()?;
-                        writer.serialize(
-                            names
-                                .iter()
-                                .zip(row)
-                                .filter_map(|(v, t)| t.as_ref().map(|t| (v, t))),
-                        )?;
-                        Ok(())
-                    };
-                    for row in &pending {
-                        write(row.get().cursor_terms()?)?;
-                    }
-                    while let Some(row) = state.ahead.pop_front() {
-                        write(row.values())?;
-                        state.emitted += 1;
-                    }
-                    while let Some(row) = state.next_row()? {
-                        write(row.values())?;
-                    }
-                    writer.finish()?;
-                    Ok(0)
-                })
+                    .take()
+                    .ok_or_else(|| sparkles::Error::invalid("closed cursor"))?;
+                state.serializing = true;
+                let ahead = std::mem::take(&mut state.ahead);
+                let batch = state.batch.take().map(|batch| (batch, state.row));
+                sparkles::Result::Ok((Serializing::new(self.state.clone(), cursor), ahead, batch))
             })
             .py(py)?;
+        let flag = self.cancel.clone();
+        let buf = interrupt::run(py, &self.cancel, move || {
+            job.run(out, flag, |cursor, writer| {
+                write_cursor_solutions_with_prefix(
+                    cursor,
+                    fmt,
+                    writer,
+                    pending.len(),
+                    |i| pending[i].get().cursor_terms(),
+                    ahead.into_iter(),
+                    batch,
+                )
+                .map(|_| 0)
+            })
+        })?;
         Ok(buf.map(|buf| PyBytes::new(py, buf.as_ref())))
     }
 

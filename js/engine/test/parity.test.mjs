@@ -51,6 +51,11 @@ test('prepared queries parse once, validate bindings, and execute across forms a
     assert.equal(rows2.length, 1);
     assert.equal(rows2[0].get('name')?.value, 'Bob');
 
+    for (const name of ['?person', '$person']) {
+      const result = await sel.select({ [name]: ex('bob') }, { execution: 'streaming' });
+      assert.deepEqual((await result.toArray()).map((row) => row.get('name').value), ['Bob']);
+    }
+
     // Unknown variable binding is rejected
     await assert.rejects(() => sel.select({ nonexistent: ex('alice') }), InvalidInputError);
 
@@ -90,9 +95,9 @@ test('prepared queries parse once, validate bindings, and execute across forms a
     });
     const prefRows = await (await prefPq.select({ s: ex('bob') })).toArray();
     assert.equal(prefRows[0].get('name')?.value, 'Bob');
-    const prefStreamRows = await (
-      await prefPq.select({ s: ex('bob') }, { execution: 'streaming' })
-    ).toArray();
+    const prefStream = await prefPq.select({ s: ex('bob') }, { execution: 'streaming' });
+    assert.equal(prefStream.timing.parseMs, 0);
+    const prefStreamRows = await prefStream.toArray();
     assert.equal(prefStreamRows[0].get('name')?.value, 'Bob');
     await assert.rejects(
       () => prefPq.select({ s: ex('bob') }, { prefixes: { ex: 'http://other.org/' } }),
@@ -217,6 +222,7 @@ test('prepared queries preserve Auto streaming and strict allowMaterialization p
     const scanPq = await ds.prepare('SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }');
     const ordinary = await ds.select('SELECT ?s ?o WHERE { ?s <http://ex.org/p> ?o }');
     const prepared = await scanPq.select();
+    assert.equal(prepared.timing.parseMs, 0);
     assert.equal(prepared.size, ordinary.size);
     assert.equal(prepared.size, undefined);
     assert.equal((await prepared.toArray()).length, 5000);

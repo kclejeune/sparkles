@@ -2,64 +2,19 @@
 //!
 //! `NativeDataset::prepare` parses and validates the query once off the JavaScript thread,
 //! derives query form, outer projection variables, and parameter variables from the parsed
-//! algebra (SSE), and retains the parsed AST so eager executions skip SPARQL parsing
+//! algebra (SSE), and retains the parsed AST so scalar SELECT executions skip SPARQL parsing
 //! (`parseMs === 0`) while planning per execution against the target snapshot.
 
 use super::*;
-use sparkles::prepared::{inspect_sse, promote_graph_bindings};
-use sparkles::store::Snapshot;
-use std::collections::HashSet;
-
-type ParsedExecutor =
-    Arc<dyn Fn(Arc<Snapshot>, &QueryOptions) -> sparkles::Result<QueryResult> + Send + Sync>;
-
-fn execute_prepared_on(
-    snap: Arc<Snapshot>,
-    text: &str,
-    kind: &str,
-    executor: &ParsedExecutor,
-    mut applied: QueryOptions,
-) -> sparkles::Result<QueryResult> {
-    if matches!(kind, "construct" | "describe") && !applied.initial_bindings.is_empty() {
-        promote_graph_bindings(&mut applied);
-        return sparkles::sparql::query(snap, text, &applied);
-    }
-    let mut result = executor(snap, &applied)?;
-    if result.kind == QueryKind::Select {
-        sparkles::sparql::select_star_order(text, &mut result)?;
-    }
-    Ok(result)
-}
-
-fn open_prepared_cursor(
-    deadline: Option<Instant>,
-    ds: &Dataset,
-    text: &str,
-    kind: &str,
-    v: &Value,
-    flag: Arc<AtomicBool>,
-    mode: sparkles::sparql::ExecutionMode,
-) -> sparkles::Result<OpenCursor> {
-    let mut opts = read_options(ds, v, flag, false, deadline)?;
-    if matches!(kind, "construct" | "describe") && !opts.initial_bindings.is_empty() {
-        promote_graph_bindings(&mut opts);
-    }
-    open_cursor_with(ds, text, v, opts, mode)
-}
+use sparkles::PreparedQuery;
+use sparkles_binding_support::prepared;
 
 #[napi]
 pub struct NativePreparedQuery {
     /// Weak reference so an unclosed prepared handle never keeps a closed persistent store
     /// or its directory lock alive.
     shared: Mutex<Option<Weak<Shared>>>,
-    text: String,
-    base_iri: Option<String>,
-    prefixes: Vec<(String, String)>,
-    kind: &'static str,
-    variables: Vec<String>,
-    parameters: Vec<String>,
-    parameter_set: HashSet<String>,
-    executor: ParsedExecutor,
+    query: PreparedQuery,
 }
 
 #[napi]
@@ -67,10 +22,10 @@ impl NativePreparedQuery {
     #[napi]
     pub fn info(&self) -> String {
         json!({
-            "kind": self.kind,
-            "variables": self.variables,
-            "parameters": self.parameters,
-            "text": self.text,
+            "kind": self.query.metadata().kind_name(),
+            "variables": self.query.metadata().variables,
+            "parameters": self.query.metadata().parameters,
+            "text": self.query.text(),
         })
         .to_string()
     }
@@ -93,7 +48,7 @@ impl NativePreparedQuery {
             .ok_or_else(|| invalid("prepared query is closed"))?
             .upgrade()
             .ok_or_else(|| invalid("the dataset is closed"))?;
-        let mut v = parse(&options)?;
+        let v = parse(&options)?;
         let deadline = operation_deadline(&v).map_err(err)?;
         // Parse-affecting options are fixed at prepare() time so every execution mode
         // evaluates identical resolved IRIs.
@@ -113,67 +68,39 @@ impl NativePreparedQuery {
             has_bindings = !bindings.is_empty();
             for k in bindings.keys() {
                 let name = k.trim_start_matches(['?', '$']);
-                if !self.parameter_set.contains(name) {
-                    return Err(invalid(format!(
-                        "binding variable '?{name}' is not mentioned in the prepared query"
-                    )));
-                }
+                prepared::validate_parameter(&self.query, name).map_err(invalid)?;
             }
-        }
-        // Apply preparation-time baseIri and prefixes uniformly across all modes.
-        if let Some(base) = &self.base_iri {
-            v["baseIri"] = Value::String(base.clone());
-        }
-        if !self.prefixes.is_empty() {
-            let mut map = serde_json::Map::new();
-            for (k, uri) in &self.prefixes {
-                map.insert(k.clone(), Value::String(uri.clone()));
-            }
-            v["prefixes"] = Value::Object(map);
         }
 
         let flag = cancel.flag.clone();
         let mode = execution(&v, false)?;
         let strict = v["allowMaterialization"].as_bool() == Some(false);
-        let text = self.text.clone();
-        let kind = self.kind;
-        let executor = self.executor.clone();
-
-        // Preserve ordinary automatic streaming and strict materialization refusal:
-        // - Explicit Streaming always opens a cursor.
-        // - Auto with `allowMaterialization: false` routes through strict cursor admission.
-        // - Auto without bindings routes through `query_execution`, which streams it.
-        // - Eager, and Auto with bindings when materialization is allowed, as the server's
-        //   policy runs them, executes the retained parsed AST directly (`parseMs == 0`).
+        let query = self.query.clone();
+        // Bound Auto reads retain the addon’s eager delivery unless strict
+        // admission was requested. Unbound Auto reads stream.
         let use_policy_cursor = mode == sparkles::sparql::ExecutionMode::Streaming
             || (mode == sparkles::sparql::ExecutionMode::Auto && (strict || !has_bindings));
 
-        if use_policy_cursor {
-            let permit = query_permit(&v, &flag, deadline).await?;
-            let first = first_batch_option(&v);
-            let cancellation = flag.clone();
-            let result = blocking(move || {
-                match open_prepared_cursor(deadline, &shared.ds, &text, kind, &v, flag, mode)? {
-                    sparkles::sparql::QueryExecution::Eager(result) => {
-                        NativeResult::query(result.into_result()).with_first(first)
-                    }
-                    cursor => NativeResult::streaming(cursor, cancellation),
-                }
-            })
-            .await?;
-            drop(permit);
-            Ok(result)
-        } else {
-            let _permit = query_permit(&v, &flag, deadline).await?;
-            let first = first_batch_option(&v);
-            blocking(move || {
-                let mut applied = read_options(&shared.ds, &v, flag, false, deadline)?;
-                let snap = query_snapshot(&shared.ds, &v, &mut applied)?;
-                let result = execute_prepared_on(snap, &text, kind, &executor, applied)?;
-                NativeResult::query(result).with_first(first)
-            })
-            .await
-        }
+        let _permit = query_permit(&v, &flag, deadline).await?;
+        let first = first_batch_option(&v);
+        blocking(move || {
+            let mut opts = read_options(&shared.ds, &v, flag.clone(), false, deadline)?;
+            // The engine accepts sigils on scalar names. VALUES insertion and
+            // the prepared metadata both use the bare variable name.
+            for (name, _) in &mut opts.initial_bindings {
+                let bare = name.trim_start_matches(['?', '$']);
+                name.drain(..name.len() - bare.len());
+            }
+            let cursor = use_policy_cursor.then(|| cursor_options(&v)).transpose()?;
+            let snap = query_snapshot(&shared.ds, &v, &mut opts)?;
+            if let Some(cursor) = cursor {
+                let execution = prepared::execute(&query, snap, &opts, &cursor, mode)?;
+                NativeResult::streaming(execution, flag)
+            } else {
+                NativeResult::query(prepared::eager(&query, snap, &opts)?).with_first(first)
+            }
+        })
+        .await
     }
 }
 
@@ -201,24 +128,9 @@ impl NativeDataset {
             }
         }
         blocking(move || {
-            let parsed = sparkles::sparql::parse_query(&text, base_iri.as_deref(), &prefixes)?;
-            let sse = parsed.to_sse();
-            let meta = inspect_sse(&sse, &text);
-            let kind = meta.kind_name();
-            let parameter_set: HashSet<String> = meta.parameters.iter().cloned().collect();
-            let executor: ParsedExecutor = Arc::new(move |snap, opts| {
-                sparkles::sparql::execute_query(snap, &parsed, opts, 0.0)
-            });
             Ok(NativePreparedQuery {
                 shared: Mutex::new(Some(weak_shared)),
-                text,
-                base_iri,
-                prefixes,
-                kind,
-                variables: meta.variables,
-                parameters: meta.parameters,
-                parameter_set,
-                executor,
+                query: PreparedQuery::parse(&text, base_iri.as_deref(), &prefixes)?,
             })
         })
         .await
@@ -240,9 +152,8 @@ mod tests {
             ),
             ("DESCRIBE ?s WHERE { ?s <urn:p> ?o }", "describe"),
         ] {
-            let parsed = sparkles::sparql::parse_query(q, None, &[]).unwrap();
-            let meta = inspect_sse(&parsed.to_sse(), q);
-            assert_eq!(meta.kind_name(), want);
+            let parsed = PreparedQuery::parse(q, None, &[]).unwrap();
+            assert_eq!(parsed.metadata().kind_name(), want);
         }
     }
 }

@@ -1,0 +1,23 @@
+{
+  "solutions": {
+    "head": { "vars": ["s", "absent"] },
+    "results": {
+      "bindings": [
+        { "s": { "type": "literal", "value": "café", "xml:lang": "fr" } },
+        {
+          "s": {
+            "type": "triple",
+            "value": {
+              "subject": { "type": "uri", "value": "urn:s" },
+              "predicate": { "type": "uri", "value": "urn:p" },
+              "object": { "type": "literal", "value": "é" }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "quads": "<urn:s> <urn:p> \"café\"@fr <urn:g> .\n<urn:s> <urn:p> <<( <urn:s> <urn:p> \"é\" )>> <urn:g> .\n",
+  "badSolutions": "{\"head\":{\"vars\":[\"s\"]},\"results\":{\"bindings\":[{},",
+  "badQuads": "<urn:s> <urn:p> <urn:o> .\n<urn:s> <urn:p> \"unfinished"
+}

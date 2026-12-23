@@ -7,40 +7,25 @@
 //! preparation time so eager and cursor modes evaluate the same resolved IRIs.
 
 use crate::dataset::{
-    PyDataset, QueryArgs, apply_defaults, query_args, query_options, result_to_py,
+    PyDataset, QueryArgs, apply_defaults, query_args, query_options, query_snapshot, result_to_py,
 };
 use crate::errors::{EngineResult, invalid};
 use crate::interrupt;
 use crate::terms::PyVariable;
 use pyo3::prelude::*;
-use sparkles::history::HistoryOptions;
-use sparkles::prepared::{inspect_sse, promote_graph_bindings};
-use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
-use sparkles::store::Snapshot;
-use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
-
-type ParsedExecutor =
-    Arc<dyn Fn(Arc<Snapshot>, &QueryOptions) -> sparkles::Result<QueryResult> + Send + Sync>;
+use sparkles::PreparedQuery;
+use sparkles::sparql::{QueryKind, QueryOptions};
+use sparkles_binding_support::prepared;
+use std::collections::BTreeMap;
 
 /// A SPARQL query parsed and validated once for repeated parameterized execution.
 ///
-/// Eager `SELECT`, `ASK`, and unbound `CONSTRUCT`/`DESCRIBE` executions without list
-/// bindings reuse the retained parsed AST (skipping re-parsing while planning per
-/// execution against the target snapshot). List bindings, scalar-bound `CONSTRUCT`/
-/// `DESCRIBE` queries, and streaming cursors re-parse from the prepared text with the
-/// fixed `base_iri` and `prefixes`.
+/// Eager and streaming executions reuse the same algebra. Only bindings
+/// that insert VALUES require a fresh parse with the original base and prefixes.
 #[pyclass(frozen, module = "sparkles", name = "PreparedQuery")]
 pub struct PyPreparedQuery {
     owner: Py<PyDataset>,
-    text: String,
-    base_iri: Option<String>,
-    prefixes: BTreeMap<String, String>,
-    kind: &'static str,
-    variables: Vec<String>,
-    parameters: Vec<String>,
-    parameter_set: HashSet<String>,
-    executor: ParsedExecutor,
+    query: PreparedQuery,
 }
 
 impl PyPreparedQuery {
@@ -52,60 +37,22 @@ impl PyPreparedQuery {
         prefixes: Option<BTreeMap<String, String>>,
     ) -> PyResult<Self> {
         let _ = owner.borrow(py).ds(py)?;
-        let prefix_map = prefixes.unwrap_or_default();
-        let prefix_vec: Vec<(String, String)> = prefix_map
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let text = query.clone();
-        let base_clone = base_iri.clone();
-        let (sse, executor) = py
-            .detach(move || {
-                let parsed =
-                    sparkles::sparql::parse_query(&text, base_clone.as_deref(), &prefix_vec)?;
-                let sse = parsed.to_sse();
-                let executor: ParsedExecutor = Arc::new(move |snap, opts| {
-                    sparkles::sparql::execute_query(snap, &parsed, opts, 0.0)
-                });
-                sparkles::Result::Ok((sse, executor))
-            })
+        let prefixes: Vec<_> = prefixes.unwrap_or_default().into_iter().collect();
+        let query = py
+            .detach(move || PreparedQuery::parse(&query, base_iri.as_deref(), &prefixes))
             .py(py)?;
-        let meta = inspect_sse(&sse, &query);
-        let kind = meta.kind_name();
-        let parameter_set: HashSet<String> = meta.parameters.iter().cloned().collect();
-        Ok(Self {
-            owner,
-            text: query,
-            base_iri,
-            prefixes: prefix_map,
-            kind,
-            variables: meta.variables,
-            parameters: meta.parameters,
-            parameter_set,
-            executor,
-        })
-    }
-
-    fn fixed_prefixes(&self) -> Option<BTreeMap<String, String>> {
-        (!self.prefixes.is_empty()).then(|| self.prefixes.clone())
+        Ok(Self { owner, query })
     }
 
     fn validate_bindings(&self, py: Python<'_>, opts: &QueryOptions) -> PyResult<()> {
-        for (name, _) in &opts.initial_bindings {
-            if !self.parameter_set.contains(name) {
-                return Err(invalid(
-                    py,
-                    format!("binding variable '?{name}' is not mentioned in the prepared query"),
-                ));
-            }
-        }
-        for (name, _) in &opts.list_bindings {
-            if !self.parameter_set.contains(name) {
-                return Err(invalid(
-                    py,
-                    format!("binding variable '?{name}' is not mentioned in the prepared query"),
-                ));
-            }
+        for name in opts
+            .initial_bindings
+            .iter()
+            .map(|(k, _)| k)
+            .chain(opts.list_bindings.iter().map(|(k, _)| k))
+        {
+            prepared::validate_parameter(&self.query, name)
+                .map_err(|message| invalid(py, message))?;
         }
         Ok(())
     }
@@ -125,34 +72,12 @@ impl PyPreparedQuery {
             .as_ref()
             .is_some_and(|t| !t.is_none())
             .then(|| opts.cancel.clone().unwrap_or_default());
-        let text = self.text.clone();
-        let kind = self.kind;
-        let executor = self.executor.clone();
+        let query = self.query.clone();
         let r = interrupt::run_again(py, token, move |flag| {
             let mut opts = opts.clone();
             opts.cancel = Some(flag);
-            let snap = match at.as_ref() {
-                None => ds.snapshot(),
-                Some(at) => {
-                    let ho = HistoryOptions {
-                        cancel: opts.cancel.clone(),
-                        deadline: opts.deadline,
-                    };
-                    ds.store().snapshot_at(at, &ho)?.0
-                }
-            };
-            if matches!(kind, "construct" | "describe") && !opts.initial_bindings.is_empty() {
-                promote_graph_bindings(&mut opts);
-            }
-            if opts.list_bindings.is_empty() {
-                let mut res = executor(snap, &opts)?;
-                if res.kind == QueryKind::Select {
-                    sparkles::sparql::select_star_order(&text, &mut res)?;
-                }
-                Ok(res)
-            } else {
-                sparkles::sparql::query(snap, &text, &opts)
-            }
+            let snap = query_snapshot(&ds, at.as_ref(), &opts)?;
+            prepared::eager(&query, snap, &opts)
         })?;
         result_to_py(py, r, want)
     }
@@ -162,17 +87,19 @@ impl PyPreparedQuery {
 impl PyPreparedQuery {
     #[getter]
     fn kind(&self) -> &'static str {
-        self.kind
+        self.query.metadata().kind_name()
     }
 
     #[getter]
     fn text(&self) -> &str {
-        &self.text
+        self.query.text()
     }
 
     #[getter]
     fn variables(&self) -> Vec<PyVariable> {
-        self.variables
+        self.query
+            .metadata()
+            .variables
             .iter()
             .map(|name| PyVariable { name: name.clone() })
             .collect()
@@ -180,7 +107,9 @@ impl PyPreparedQuery {
 
     #[getter]
     fn parameters(&self) -> Vec<PyVariable> {
-        self.parameters
+        self.query
+            .metadata()
+            .parameters
             .iter()
             .map(|name| PyVariable { name: name.clone() })
             .collect()
@@ -207,8 +136,8 @@ impl PyPreparedQuery {
         no_cache: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
-            self.base_iri.clone(),
-            self.fixed_prefixes(),
+            None,
+            None,
             bindings,
             default_graph,
             named_graphs,
@@ -248,8 +177,8 @@ impl PyPreparedQuery {
         no_cache: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
-            self.base_iri.clone(),
-            self.fixed_prefixes(),
+            None,
+            None,
             bindings,
             default_graph,
             named_graphs,
@@ -289,8 +218,8 @@ impl PyPreparedQuery {
         no_cache: bool,
     ) -> PyResult<bool> {
         let args = query_args(
-            self.base_iri.clone(),
-            self.fixed_prefixes(),
+            None,
+            None,
             bindings,
             default_graph,
             named_graphs,
@@ -331,8 +260,8 @@ impl PyPreparedQuery {
         no_cache: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
-            self.base_iri.clone(),
-            self.fixed_prefixes(),
+            None,
+            None,
             bindings,
             default_graph,
             named_graphs,
@@ -375,8 +304,8 @@ impl PyPreparedQuery {
         allow_materialization: bool,
     ) -> PyResult<crate::query_cursor::PyQueryCursor> {
         let args = query_args(
-            self.base_iri.clone(),
-            self.fixed_prefixes(),
+            None,
+            None,
             bindings,
             default_graph,
             named_graphs,
@@ -398,28 +327,11 @@ impl PyPreparedQuery {
         apply_defaults(py, &ds, &mut opts, &args)?;
         let cancel = opts.cancel.clone().unwrap_or_default();
         opts.cancel = Some(cancel.clone());
-        let query = self.text.clone();
-        let cursor_opts = sparkles::sparql::CursorOptions {
-            batch_rows,
-            batch_bytes,
-            fallback: if allow_materialization {
-                sparkles::sparql::FallbackPolicy::AllowMaterialization
-            } else {
-                sparkles::sparql::FallbackPolicy::RejectMaterialization
-            },
-        };
+        let query = self.query.clone();
+        let cursor_opts = prepared::cursor_options(batch_rows, batch_bytes, allow_materialization);
         let cursor = interrupt::run(py, &cancel, move || {
-            let snapshot = match at {
-                None => ds.snapshot(),
-                Some(at) => {
-                    let history = HistoryOptions {
-                        cancel: opts.cancel.clone(),
-                        deadline: opts.deadline,
-                    };
-                    ds.store().snapshot_at(&at, &history)?.0
-                }
-            };
-            sparkles::sparql::select_cursor(snapshot, &query, &opts, &cursor_opts)
+            let snapshot = query_snapshot(&ds, at.as_ref(), &opts)?;
+            prepared::select_cursor(&query, snapshot, &opts, &cursor_opts)
         })?;
         crate::query_cursor::PyQueryCursor::new(cursor, cancel, batch_bytes).py(py)
     }
@@ -448,8 +360,8 @@ impl PyPreparedQuery {
         allow_materialization: bool,
     ) -> PyResult<crate::query_cursor::PyGraphCursor> {
         let args = query_args(
-            self.base_iri.clone(),
-            self.fixed_prefixes(),
+            None,
+            None,
             bindings,
             default_graph,
             named_graphs,
@@ -469,33 +381,13 @@ impl PyPreparedQuery {
         let (mut opts, at) = query_options(&args)?;
         self.validate_bindings(py, &opts)?;
         apply_defaults(py, &ds, &mut opts, &args)?;
-        if !opts.initial_bindings.is_empty() {
-            promote_graph_bindings(&mut opts);
-        }
         let cancel = opts.cancel.clone().unwrap_or_default();
         opts.cancel = Some(cancel.clone());
-        let query = self.text.clone();
-        let cursor_opts = sparkles::sparql::CursorOptions {
-            batch_rows,
-            batch_bytes,
-            fallback: if allow_materialization {
-                sparkles::sparql::FallbackPolicy::AllowMaterialization
-            } else {
-                sparkles::sparql::FallbackPolicy::RejectMaterialization
-            },
-        };
+        let query = self.query.clone();
+        let cursor_opts = prepared::cursor_options(batch_rows, batch_bytes, allow_materialization);
         let cursor = interrupt::run(py, &cancel, move || {
-            let snapshot = match at {
-                None => ds.snapshot(),
-                Some(at) => {
-                    let history = HistoryOptions {
-                        cancel: opts.cancel.clone(),
-                        deadline: opts.deadline,
-                    };
-                    ds.store().snapshot_at(&at, &history)?.0
-                }
-            };
-            sparkles::sparql::graph_cursor(snapshot, &query, &opts, &cursor_opts)
+            let snapshot = query_snapshot(&ds, at.as_ref(), &opts)?;
+            prepared::graph_cursor(&query, snapshot, &opts, &cursor_opts)
         })?;
         crate::query_cursor::PyGraphCursor::new(cursor, cancel, batch_bytes).py(py)
     }
@@ -523,7 +415,7 @@ impl PyPreparedQuery {
         batch_bytes: usize,
         allow_materialization: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        match self.kind {
+        match self.query.metadata().kind_name() {
             "select" => Ok(self
                 .select_cursor(
                     py,
@@ -575,7 +467,10 @@ impl PyPreparedQuery {
     }
 
     fn __repr__(&self) -> String {
-        format!("<PreparedQuery kind={:?}>", self.kind)
+        format!(
+            "<PreparedQuery kind={:?}>",
+            self.query.metadata().kind_name()
+        )
     }
 }
 

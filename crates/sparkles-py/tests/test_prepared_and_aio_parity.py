@@ -71,6 +71,7 @@ def test_sync_prepared_query_all_forms_and_validation() -> None:
 
     # Streaming cursors work on prepared queries
     with sel.select_cursor({"person": ex("alice")}) as cur:
+        assert cur.stats()["timing"]["parseMs"] == 0
         rows = list(cur)
     assert [r["name"].value for r in rows] == ["Alice"]
 
@@ -113,6 +114,16 @@ def test_sync_prepared_query_all_forms_and_validation() -> None:
     assert [r["name"].value for r in sel.select({"person": ex("carol")})] == ["Carol"]
     assert list(sel.select({"person": ex("carol")}, at="snapshot:before_carol")) == []
 
+    with pref_q.select_cursor(
+        {"s": [ex("bob"), ex("bob"), ex("carol")]},
+        at="snapshot:before_carol",
+        batch_rows=1,
+    ) as cur:
+        assert [r["name"].value for r in cur] == ["Bob", "Bob"]
+    with pref_q.select_cursor({"s": ex("carol")}) as cur:
+        assert cur.stats()["timing"]["parseMs"] == 0
+        assert [r["name"].value for r in cur] == ["Carol"]
+
     # Rejects execution after owning dataset closes
     ds.close()
     with pytest.raises(InvalidInputError):
@@ -139,6 +150,7 @@ def test_async_prepared_query_and_cursors() -> None:
             assert [r["name"].value for r in rows] == ["Alice"]
 
             async with (await pq.cursor({"s": ex("bob")})) as cur:
+                assert (await cur.stats())["timing"]["parseMs"] == 0
                 seen = [r["name"].value async for r in cur]
             assert seen == ["Bob"]
 

@@ -7,9 +7,10 @@ use crate::labels::Labels;
 use crate::read::Batch;
 use oxrdf::GraphNameRef;
 use parking_lot::Mutex;
-use sparkles::prepared::{inspect_sse, promote_graph_bindings};
+use sparkles::PreparedQuery;
 use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
 use sparkles::store::Snapshot;
+use sparkles_binding_support::prepared;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -35,9 +36,6 @@ impl Drop for NanosGuard<'_> {
         self.target.fetch_add(elapsed, Ordering::Relaxed);
     }
 }
-
-type ParsedExecutor =
-    Arc<dyn Fn(Arc<Snapshot>, &QueryOptions) -> sparkles::Result<QueryResult> + Send + Sync>;
 
 pub use sparkles::reasoning::INFERRED_GRAPH;
 
@@ -237,7 +235,7 @@ struct State {
 #[derive(uniffi::Object)]
 pub struct FfiQuery {
     snap: Arc<Snapshot>,
-    text: String,
+    query: QuerySource,
     opts: QueryOptions,
     cancel: Arc<AtomicBool>,
     labels: Labels,
@@ -245,9 +243,12 @@ pub struct FfiQuery {
     state: Mutex<Option<State>>,
     executed: AtomicBool,
     cursor_allowed: bool,
-    executor: Option<ParsedExecutor>,
-    parsed_kind: Option<FfiQueryKind>,
     native_nanos: AtomicU64,
+}
+
+enum QuerySource {
+    Text(String),
+    Prepared(PreparedQuery),
 }
 
 impl FfiQuery {
@@ -271,7 +272,7 @@ impl FfiQuery {
         let opts = applied;
         Ok(FfiQuery {
             snap,
-            text,
+            query: QuerySource::Text(text),
             opts,
             cancel,
             labels,
@@ -279,38 +280,8 @@ impl FfiQuery {
             state: Mutex::new(None),
             executed: AtomicBool::new(false),
             cursor_allowed: !in_write,
-            executor: None,
-            parsed_kind: None,
             native_nanos: AtomicU64::new(0),
         })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn from_plan(
-        snap: Arc<Snapshot>,
-        text: String,
-        opts: QueryOptions,
-        cancel: Arc<AtomicBool>,
-        labels: Labels,
-        term_cache: Arc<encode::TermBudget>,
-        cursor_allowed: bool,
-        executor: ParsedExecutor,
-        parsed_kind: FfiQueryKind,
-    ) -> FfiQuery {
-        FfiQuery {
-            snap,
-            text,
-            opts,
-            cancel,
-            labels,
-            term_cache,
-            state: Mutex::new(None),
-            executed: AtomicBool::new(false),
-            cursor_allowed,
-            executor: Some(executor),
-            parsed_kind: Some(parsed_kind),
-            native_nanos: AtomicU64::new(0),
-        }
     }
 
     /// Whether the rows still to come are read from a cursor.
@@ -501,19 +472,21 @@ impl FfiQuery {
                 "the query has been executed already",
             ));
         }
-        let options = sparkles::sparql::CursorOptions {
-            batch_rows: batch_rows as usize,
-            batch_bytes: batch_bytes
+        let options = prepared::cursor_options(
+            batch_rows as usize,
+            batch_bytes
                 .try_into()
                 .map_err(|_| FfiError::new(ErrorKind::Invalid, "batch_bytes is too large"))?,
-            fallback: if allow_materialization {
-                sparkles::sparql::FallbackPolicy::AllowMaterialization
-            } else {
-                sparkles::sparql::FallbackPolicy::RejectMaterialization
-            },
+            allow_materialization,
+        );
+        let cursor = match &self.query {
+            QuerySource::Text(text) => {
+                sparkles::sparql::select_cursor(self.snap.clone(), text, &self.opts, &options)?
+            }
+            QuerySource::Prepared(query) => {
+                prepared::select_cursor(query, self.snap.clone(), &self.opts, &options)?
+            }
         };
-        let cursor =
-            sparkles::sparql::select_cursor(self.snap.clone(), &self.text, &self.opts, &options)?;
         Ok(Arc::new(crate::FfiSelectCursor::new(
             cursor,
             self.labels.clone(),
@@ -536,24 +509,11 @@ impl FfiQuery {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(sparkles::Error::Cancelled.into());
         }
-        let r = if let Some(executor) = &self.executor {
-            if matches!(
-                self.parsed_kind,
-                Some(FfiQueryKind::Construct | FfiQueryKind::Describe)
-            ) && !self.opts.initial_bindings.is_empty()
-            {
-                let mut promoted = self.opts.clone();
-                promote_graph_bindings(&mut promoted);
-                sparkles::sparql::query(self.snap.clone(), &self.text, &promoted)?
-            } else {
-                let mut res = executor(self.snap.clone(), &self.opts)?;
-                if res.kind == QueryKind::Select {
-                    sparkles::sparql::select_star_order(&self.text, &mut res)?;
-                }
-                res
+        let r = match &self.query {
+            QuerySource::Text(text) => {
+                sparkles::sparql::query(self.snap.clone(), text, &self.opts)?
             }
-        } else {
-            sparkles::sparql::query(self.snap.clone(), &self.text, &self.opts)?
+            QuerySource::Prepared(query) => prepared::eager(query, self.snap.clone(), &self.opts)?,
         };
         self.finish(r, first_rows)
     }
@@ -605,31 +565,19 @@ impl FfiQuery {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(sparkles::Error::Cancelled.into());
         }
-        let options = sparkles::sparql::CursorOptions {
-            batch_rows: CURSOR_ROWS,
-            batch_bytes: MAX_BATCH_BYTES,
-            fallback: sparkles::sparql::FallbackPolicy::AllowMaterialization,
+        let options = prepared::cursor_options(CURSOR_ROWS, MAX_BATCH_BYTES, true);
+        let execution = match &self.query {
+            QuerySource::Text(text) => sparkles::sparql::query_execution(
+                self.snap.clone(),
+                text,
+                &self.opts,
+                &options,
+                mode,
+            )?,
+            QuerySource::Prepared(query) => {
+                prepared::execute(query, self.snap.clone(), &self.opts, &options, mode)?
+            }
         };
-        let promoted;
-        let query_opts = if matches!(
-            self.parsed_kind,
-            Some(FfiQueryKind::Construct | FfiQueryKind::Describe)
-        ) && !self.opts.initial_bindings.is_empty()
-        {
-            let mut o = self.opts.clone();
-            promote_graph_bindings(&mut o);
-            promoted = o;
-            &promoted
-        } else {
-            &self.opts
-        };
-        let execution = sparkles::sparql::query_execution(
-            self.snap.clone(),
-            &self.text,
-            query_opts,
-            &options,
-            mode,
-        )?;
         match execution {
             sparkles::sparql::QueryExecution::Select(cursor) => {
                 let cursor =
@@ -763,23 +711,15 @@ impl FfiQuery {
 
 /// A reusable pre-parsed SPARQL query handle (P04 item 32).
 ///
-/// Parses and validates the query once and retains the parsed AST. Eager `SELECT`, `ASK`,
-/// and unbound `CONSTRUCT`/`DESCRIBE` executions via [`FfiQuery::execute`] skip re-parsing
-/// and plan against the target snapshot; scalar-bound `CONSTRUCT`/`DESCRIBE` executions,
-/// streaming cursors (`open_cursor`), and automatic execution (`execute_with`) re-parse
-/// from the stored text.
+/// Eager and cursor executions reuse the same parsed query. Graph bindings
+/// that insert VALUES are reparsed with the preparation-time base and prefixes.
 #[derive(uniffi::Object)]
 pub struct FfiPlan {
     ds: Weak<crate::Inner>,
-    text: String,
+    query: PreparedQuery,
     base_opts: QueryOptions,
     include_inferred: Option<bool>,
     inference: crate::inference::Overrides,
-    kind: FfiQueryKind,
-    variables: Vec<String>,
-    parameters: Vec<String>,
-    parameter_set: HashSet<String>,
-    executor: ParsedExecutor,
 }
 
 impl FfiPlan {
@@ -792,27 +732,14 @@ impl FfiPlan {
         base_opts.initial_bindings.clear();
         base_opts.list_bindings.clear();
 
-        let parsed = sparkles::sparql::parse_query(
-            &text,
-            base_opts.base_iri.as_deref(),
-            &base_opts.prefixes,
-        )?;
-        let sse = parsed.to_sse();
-        let meta = inspect_sse(&sse, &text);
-        let parameter_set: HashSet<String> = meta.parameters.iter().cloned().collect();
-        let executor: ParsedExecutor =
-            Arc::new(move |snap, opts| sparkles::sparql::execute_query(snap, &parsed, opts, 0.0));
+        let query =
+            PreparedQuery::parse(&text, base_opts.base_iri.as_deref(), &base_opts.prefixes)?;
         Ok(Self {
             ds: Arc::downgrade(&ds),
-            text,
+            query,
             base_opts,
             include_inferred,
             inference,
-            kind: meta.kind.into(),
-            variables: meta.variables,
-            parameters: meta.parameters,
-            parameter_set,
-            executor,
         })
     }
 
@@ -863,14 +790,8 @@ impl FfiPlan {
                             format!("duplicate binding for '?{name}'"),
                         ));
                     }
-                    if !self.parameter_set.contains(name) {
-                        return Err(FfiError::new(
-                            ErrorKind::Invalid,
-                            format!(
-                                "binding variable '?{name}' is not mentioned in the prepared query"
-                            ),
-                        ));
-                    }
+                    prepared::validate_parameter(&self.query, name)
+                        .map_err(|message| FfiError::new(ErrorKind::Invalid, message))?;
                     match r.item()? {
                         Item::Term(t) => opts.initial_bindings.push((name.to_owned(), t)),
                         Item::None => (),
@@ -888,36 +809,37 @@ impl FfiPlan {
                 Ok(())
             })?;
         }
-        Ok(Arc::new(FfiQuery::from_plan(
+        Ok(Arc::new(FfiQuery {
             snap,
-            self.text.clone(),
+            query: QuerySource::Prepared(self.query.clone()),
             opts,
             cancel,
             labels,
-            ds.term_cache(),
+            term_cache: ds.term_cache(),
+            state: Mutex::new(None),
+            executed: AtomicBool::new(false),
             cursor_allowed,
-            self.executor.clone(),
-            self.kind,
-        )))
+            native_nanos: AtomicU64::new(0),
+        }))
     }
 }
 
 #[uniffi::export]
 impl FfiPlan {
     pub fn kind(&self) -> FfiQueryKind {
-        self.kind
+        self.query.metadata().kind.into()
     }
 
     pub fn text(&self) -> String {
-        self.text.clone()
+        self.query.text().to_owned()
     }
 
     pub fn variables(&self) -> Vec<String> {
-        self.variables.clone()
+        self.query.metadata().variables.clone()
     }
 
     pub fn parameters(&self) -> Vec<String> {
-        self.parameters.clone()
+        self.query.metadata().parameters.clone()
     }
 
     /// Bind parameters and prepare execution against the dataset's current head snapshot.
@@ -997,4 +919,39 @@ impl FfiPlan {
             max_rows,
         )
     }
+}
+
+#[test]
+fn prepared_cursor_and_auto_keep_the_parse_and_bound_snapshot() {
+    let ds = crate::FfiDataset::memory(crate::DatasetOptions {
+        blank_node_labels: crate::BlankNodeMode::Dataset,
+        read_only: false,
+        term_cache_size: 2,
+    });
+    ds.inner
+        .ds
+        .update("INSERT DATA { <urn:s> <urn:p> 1 }")
+        .unwrap();
+    let plan = FfiPlan {
+        ds: Arc::downgrade(&ds.inner),
+        query: ds.inner.ds.prepare("SELECT * { ?z <urn:p> ?a }").unwrap(),
+        base_opts: Default::default(),
+        include_inferred: None,
+        inference: Default::default(),
+    };
+    let bind = || plan.bind(vec![], vec![], None, None).unwrap();
+    let explicit = bind();
+    let auto = bind();
+    ds.inner.ds.update("DELETE WHERE { ?s ?p ?o }").unwrap();
+    let cursor = explicit.open_cursor(1, 4096, true).unwrap();
+    assert_eq!(cursor.timing().parse_ms, 0.0);
+    assert_eq!(cursor.variables(), ["z", "a"]);
+    cursor.next_batch(1).unwrap();
+    let stats: serde_json::Value = serde_json::from_str(&cursor.stats_json().unwrap()).unwrap();
+    assert_eq!(stats["encodedRows"], 1);
+    cursor.release();
+    let first = auto.execute_with(1, true).unwrap();
+    assert_eq!(first.timing.parse_ms, 0.0);
+    assert_eq!(first.variables, cursor.variables());
+    assert_ne!(first.batch, bind().execute_with(1, true).unwrap().batch);
 }

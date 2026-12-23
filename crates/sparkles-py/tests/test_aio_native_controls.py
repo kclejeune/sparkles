@@ -287,3 +287,37 @@ def test_published_serialization_wins_task_cancel(tmp_path, partial):
                 assert (await rows.stats())["emittedRows"] == 2
 
     asyncio.run(run())
+
+
+def test_cancel_during_partial_write_releases_worker() -> None:
+    async def run() -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockedWriter:
+            def write(self, data):
+                entered.set()
+                assert release.wait(5)
+                return len(data)
+
+        async with aio.Dataset() as ds:
+            values = " ".join(map(str, range(2000)))
+            query = await ds.prepare(f"SELECT ?x {{ VALUES ?x {{ {values} }} }}")
+            async with await query.select_cursor(batch_rows=32) as rows:
+                await anext(rows)
+                task = asyncio.create_task(rows.serialize(BlockedWriter(), "json", partial=True))
+                try:
+                    await phase(entered)
+                    task.cancel()
+                    await asyncio.sleep(0)
+                finally:
+                    release.set()
+                    await asyncio.gather(task, return_exceptions=True)
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert rows.status == "failed"
+                assert (await rows.stats())["emittedRows"] == 1
+            assert await ds.ask("ASK {}")
+        assert_no_async_workers()
+
+    asyncio.run(run())

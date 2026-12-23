@@ -473,23 +473,7 @@ fn open_cursor_with(
     mut opts: QueryOptions,
     mode: sparkles::sparql::ExecutionMode,
 ) -> sparkles::Result<OpenCursor> {
-    let cursor_opts = sparkles::sparql::CursorOptions {
-        batch_rows: v["batchSize"]
-            .as_u64()
-            .unwrap_or(4096)
-            .try_into()
-            .map_err(|_| EngineError::invalid("batchSize is too large"))?,
-        batch_bytes: v["batchBytes"]
-            .as_u64()
-            .unwrap_or(1 << 20)
-            .try_into()
-            .map_err(|_| EngineError::invalid("batchBytes is too large"))?,
-        fallback: if v["allowMaterialization"].as_bool() == Some(false) {
-            sparkles::sparql::FallbackPolicy::RejectMaterialization
-        } else {
-            sparkles::sparql::FallbackPolicy::AllowMaterialization
-        },
-    };
+    let cursor_opts = cursor_options(v)?;
     sparkles::sparql::query_execution(
         query_snapshot(ds, v, &mut opts)?,
         text,
@@ -498,6 +482,23 @@ fn open_cursor_with(
         mode,
     )
 }
+
+fn cursor_options(v: &Value) -> sparkles::Result<sparkles::sparql::CursorOptions> {
+    Ok(sparkles_binding_support::prepared::cursor_options(
+        v["batchSize"]
+            .as_u64()
+            .unwrap_or(4096)
+            .try_into()
+            .map_err(|_| EngineError::invalid("batchSize is too large"))?,
+        v["batchBytes"]
+            .as_u64()
+            .unwrap_or(1 << 20)
+            .try_into()
+            .map_err(|_| EngineError::invalid("batchBytes is too large"))?,
+        v["allowMaterialization"].as_bool() != Some(false),
+    ))
+}
+
 fn normalize_store_options(mut v: Value) -> Value {
     let defaults = sparkles::store::StoreOptions::default();
     if v["unionDefaultGraph"].is_null() {

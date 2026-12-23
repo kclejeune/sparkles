@@ -118,3 +118,65 @@ async fn a_cut_off_select_answer_is_an_error() {
     assert!(seen.lock().unwrap()[0].contains("execution=auto"));
     assert!(seen.lock().unwrap()[0].contains("aggregate-errors=spec"));
 }
+
+/// Split even the UTF-8 code points between HTTP chunks. The transport itself
+/// finishes normally, so a truncated term must fail in the parser.
+async fn chunked_response(media: &'static str, data: String) -> Client {
+    use axum::{Router, body::Body, routing::any};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(any(move || {
+        let bytes = data.clone().into_bytes();
+        async move {
+            let chunks = bytes.into_iter().map(|b| Ok::<_, std::io::Error>(vec![b]));
+            (
+                [("content-type", media)],
+                Body::from_stream(futures_util::stream::iter(chunks)),
+            )
+        }
+    }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Client::new(&base).unwrap()
+}
+
+#[tokio::test]
+async fn split_solutions_and_quads_match_the_file_reader() {
+    use sparkles_client::oxrdf::Term;
+    let cases: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../testsuite/consolidation/results.json"
+    ))
+    .unwrap();
+    let select = "SELECT * WHERE {}";
+    let json = "application/sparql-results+json";
+    let nq = "application/n-quads";
+    let client = chunked_response(json, cases["solutions"].to_string()).await;
+    let rows = client
+        .dataset("ds")
+        .select(select)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].get("absent").is_none());
+    assert!(matches!(rows[0].get("s"), Some(Term::Literal(l)) if l.value() == "café"));
+    let client = chunked_response(nq, cases["quads"].as_str().unwrap().into()).await;
+    let quads = client
+        .dataset("ds")
+        .get_dataset()
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(quads.len(), 2);
+    assert!(matches!(quads[1].object, Term::Triple(_)));
+    assert_eq!(rows[1].get("s"), Some(&quads[1].object));
+    let client = chunked_response(json, cases["badSolutions"].as_str().unwrap().into()).await;
+    let rows = client.dataset("ds").select(select).await.unwrap();
+    assert!(rows.collect().await.is_err());
+    let client = chunked_response(nq, cases["badQuads"].as_str().unwrap().into()).await;
+    let quads = client.dataset("ds").get_dataset().await.unwrap();
+    assert!(quads.collect().await.is_err());
+}

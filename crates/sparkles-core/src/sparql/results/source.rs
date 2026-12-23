@@ -17,6 +17,7 @@ use super::{
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
 use crate::sparql::ctx::Ctx;
+use crate::sparql::output::OwnedRow;
 use crate::sparql::{CursorStats, QueryKind, QueryResult};
 use oxrdf::Term;
 use serde::Serialize;
@@ -627,8 +628,64 @@ fn eager_native_trailer(
 /// A SELECT cursor. Its batches come from [`crate::sparql::QueryCursor::for_each_decoded`],
 /// with the batch's base-vocabulary terms decoded once and the other cells decoded for
 /// the row under the writer's [`RowCharge`].
-pub(super) struct CursorSolutions<'c> {
+pub(super) struct CursorSolutions<'c, 'row> {
     pub(super) cursor: &'c mut crate::sparql::QueryCursor,
+    pub(super) prefix: Option<Prefix<'c, 'row>>,
+}
+
+/// The consumer has already pulled these rows. They count toward the output
+/// ledger, but the cursor has already counted their batch in its statistics.
+pub(super) struct Prefix<'a, 'row> {
+    pub(super) pending: usize,
+    pub(super) ahead: &'a mut dyn ExactSizeIterator<Item = OwnedRow>,
+    pub(super) get: &'a dyn Fn(usize) -> Result<&'row [Option<Term>]>,
+    pub(super) batch: Option<(crate::sparql::QueryBatch, usize)>,
+}
+
+struct PrefixRows<'a, 'p, 'row> {
+    prefix: Prefix<'p, 'row>,
+    cursor: &'a crate::sparql::QueryCursor,
+    len: usize,
+    batch_from: usize,
+    current: Option<(usize, OwnedRow)>,
+}
+
+impl RowBatch for PrefixRows<'_, '_, '_> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn row(&mut self, i: usize) -> Result<RowView<'_>> {
+        self.cursor.check()?;
+        let values = if i < self.prefix.pending {
+            (self.prefix.get)(i)?
+        } else {
+            // The encoder retries the same row on memory pressure. Release
+            // its charge only when moving to the next row.
+            if self.current.as_ref().is_none_or(|(index, _)| *index != i) {
+                self.current = None;
+                let row = if i < self.batch_from {
+                    self.prefix
+                        .ahead
+                        .next()
+                        .ok_or_else(|| Error::invalid("missing read-ahead row"))?
+                } else {
+                    let (batch, start) = self.prefix.batch.as_ref().expect("remaining batch");
+                    batch.row(start + (i - self.batch_from))?
+                };
+                self.current = Some((i, row));
+            }
+            self.current.as_ref().unwrap().1.values()
+        };
+        if values.len() != self.cursor.variables().len() {
+            return Err(Error::invalid("cursor row has the wrong width"));
+        }
+        Ok(RowView::Dense(values))
+    }
+
+    fn row_cached(&mut self, i: usize, _: &FormatCache<'_>) -> Result<RowView<'_>> {
+        self.row(i)
+    }
 }
 
 pub(super) struct CursorRows<'b> {
@@ -900,7 +957,7 @@ impl RowBatch for CursorRows<'_> {
     }
 }
 
-impl SolutionSource for CursorSolutions<'_> {
+impl SolutionSource for CursorSolutions<'_, '_> {
     const FLUSH_FIRST: bool = true;
 
     fn variables(&self) -> &[String] {
@@ -924,6 +981,30 @@ impl SolutionSource for CursorSolutions<'_> {
     }
 
     fn drive<V: BatchVisitor>(&mut self, send: Option<usize>, visitor: &mut V) -> Result<()> {
+        if let Some(prefix) = self.prefix.take() {
+            debug_assert!(send.is_none());
+            let batch_from = prefix
+                .pending
+                .checked_add(prefix.ahead.len())
+                .ok_or_else(|| Error::invalid("too many pending cursor rows"))?;
+            let mut len = batch_from;
+            if let Some((batch, start)) = &prefix.batch {
+                len = batch
+                    .len()
+                    .checked_sub(*start)
+                    .and_then(|remaining| len.checked_add(remaining))
+                    .ok_or_else(|| Error::invalid("invalid cursor suffix range"))?;
+            }
+            if len != 0 {
+                visitor.batch(&mut PrefixRows {
+                    prefix,
+                    cursor: self.cursor,
+                    len,
+                    batch_from,
+                    current: None,
+                })?;
+            }
+        }
         let mut left = send.unwrap_or(usize::MAX);
         let mut row_charge = RowCharge::default();
         let remaining = if let Some(fmt) = visitor.wire_format() {
