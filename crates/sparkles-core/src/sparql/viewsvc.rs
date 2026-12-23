@@ -15,7 +15,7 @@
 
 use super::ctx::Ctx;
 use super::plan::{Kind, Node, Planner};
-use super::table::{Table, VarId};
+use super::table::{Materialized, Table, VarId};
 use crate::access::GraphAccess;
 use crate::error::{Error, Result};
 use crate::id::Id;
@@ -1268,8 +1268,41 @@ pub(super) fn fill_row_from_terms(
     }
 }
 
-/// Read the view's rows into a table of `vars`.
-pub(super) fn run(ctx: &Ctx, spec: &ViewSpec, vars: &[VarId]) -> Result<Table> {
+/// A provider read counts once in addition to the executor node. A
+/// rebuild already counted its work in the child query.
+pub(super) fn record_read(ctx: &Ctx, rows: usize, rebuilt: bool) -> Result<()> {
+    if !rebuilt {
+        ctx.produced(rows)?;
+    }
+    Ok(())
+}
+
+/// Expand only the copies admitted by the caller, polling even when a
+/// provider represents the entire answer with one weighted row.
+pub(super) fn repeat_row(
+    ctx: &Ctx,
+    table: &mut Table,
+    ids: &[Id],
+    mut copies: usize,
+) -> Result<()> {
+    while copies != 0 {
+        ctx.check()?;
+        let n = copies.min(256);
+        for _ in 0..n {
+            table.push_row(ids);
+        }
+        copies -= n;
+    }
+    Ok(())
+}
+
+/// Read the view's rows into a paid table of `vars`.
+pub(super) fn run<'a>(
+    ctx: &'a Ctx,
+    spec: &ViewSpec,
+    vars: &[VarId],
+    sorted: &[VarId],
+) -> Result<Materialized<'a>> {
     if ctx
         .read_source
         .as_ref()
@@ -1305,15 +1338,22 @@ pub(super) fn run(ctx: &Ctx, spec: &ViewSpec, vars: &[VarId]) -> Result<Table> {
     }
     let cols = validate_and_map_columns(spec, vars, &rows.columns)?;
     let commit = commit_id(rows.commit);
-    let mut t = Table::new(vars.to_vec());
+    let mut t = Materialized::empty_fast(ctx, vars, sorted)?;
     let mut ids = vec![Id::UNDEF; vars.len()];
     for (row, n) in &rows.rows {
         ctx.check()?;
         fill_row_from_terms(ctx, vars, &cols, spec.commit, commit, row, &mut ids);
-        for _ in 0..(*n).max(0) {
-            t.push_row(&ids);
-        }
+        let copies = usize::try_from((*n).max(0))
+            .map_err(|_| Error::invalid("view multiplicity overflow"))?;
+        let total = t
+            .table
+            .len
+            .checked_add(copies)
+            .ok_or_else(|| Error::invalid("view row count overflow"))?;
+        ctx.check_rows(total)?;
+        t.reserve_rows(ctx, total)?;
+        repeat_row(ctx, &mut t.table, &ids, copies)?;
     }
-    ctx.produced(t.len())?;
+    record_read(ctx, t.table.len, false)?;
     Ok(t)
 }

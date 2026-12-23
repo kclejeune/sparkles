@@ -487,15 +487,7 @@ impl View {
     }
 
     fn push_pending(&mut self, ctx: &Arc<Ctx>, b: &mut Buffer, cap: usize) -> Result<()> {
-        while self.pending_rem > 0 && b.table.len < cap {
-            ctx.check()?;
-            let chunk = self.pending_rem.min((cap - b.table.len) as u64).min(256);
-            for _ in 0..chunk {
-                b.table.push_row(&self.pending);
-            }
-            self.pending_rem -= chunk;
-        }
-        Ok(())
+        self.emit_row_copies(ctx, b, cap, self.pending_rem)
     }
 
     fn emit_row_copies(
@@ -507,15 +499,7 @@ impl View {
     ) -> Result<()> {
         let room = (cap - b.table.len) as u64;
         let emit = weight.min(room);
-        let mut left = emit;
-        while left > 0 {
-            ctx.check()?;
-            let chunk = left.min(256);
-            for _ in 0..chunk {
-                b.table.push_row(&self.pending);
-            }
-            left -= chunk;
-        }
+        viewsvc::repeat_row(ctx, &mut b.table, &self.pending, emit as usize)?;
         self.pending_rem = weight - emit;
         Ok(())
     }
@@ -609,12 +593,7 @@ impl View {
             }
             b.reconcile()?;
             if b.table.len > 0 {
-                // Eager `viewsvc::run` counts its rows once itself and once more as the
-                // executor's node, which the cursor counts above; count once here so
-                // `work` matches eager execution.
-                if !self.rebuilt {
-                    ctx.produced(b.table.len)?;
-                }
+                viewsvc::record_read(ctx, b.table.len, self.rebuilt)?;
                 return Ok(Some(b));
             }
             if self.done() {

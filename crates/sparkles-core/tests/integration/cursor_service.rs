@@ -913,7 +913,7 @@ fn an_exists_over_a_streamed_service_sends_eagers_requests() {
 
 /// A legacy `ViewSource` implementing only eager `read_view` (refused by strict cursors).
 #[derive(Debug)]
-struct LegacyViews;
+struct LegacyViews(i64);
 
 impl sparkles_core::sparql::viewsvc::ViewSource for LegacyViews {
     fn read_view(
@@ -922,7 +922,7 @@ impl sparkles_core::sparql::viewsvc::ViewSource for LegacyViews {
     ) -> Result<sparkles_core::sparql::viewsvc::ViewRows> {
         Ok(sparkles_core::sparql::viewsvc::ViewRows {
             columns: vec!["x".into()],
-            rows: vec![(vec![Some(Term::Literal(oxrdf::Literal::from(1)))], 1)],
+            rows: vec![(vec![Some(Term::Literal(oxrdf::Literal::from(1)))], self.0)],
             commit: 0,
             evaluated_under: None,
             lease: None,
@@ -960,7 +960,7 @@ impl LocalEndpoints for Local {
                 snap: self.0.clone(),
                 options: QueryOptions {
                     no_cache: true,
-                    views: Some(Arc::new(LegacyViews)),
+                    views: Some(Arc::new(LegacyViews(1))),
                     ..Default::default()
                 },
                 hold: Some(Box::new(self.1.clone())),
@@ -2365,4 +2365,42 @@ fn oversized_remote_solution_is_fatal_in_service_silent_and_lateral() {
             "{q}"
         );
     }
+}
+
+#[test]
+fn legacy_view_multiplicity_obeys_row_and_provider_work_limits() {
+    let snap = store().snapshot();
+    let q = r#"SELECT ?x { SERVICE <urn:x-sparkles:view#read> { [] <urn:x-sparkles:view#name> "v" ; <urn:x-sparkles:view#bind> ?x } }"#;
+    let options = |weight, limit| QueryOptions {
+        views: Some(Arc::new(LegacyViews(weight))),
+        max_rows: Some(1000),
+        max_rows_produced: limit,
+        ..opts()
+    };
+    let read = query(snap.clone(), q, &options(513, None)).unwrap();
+    assert_eq!(read.len(), 513);
+    assert!(read.rows_produced >= 2 * 513);
+    for limit in [read.rows_produced - 1, read.rows_produced] {
+        let o = options(513, Some(limit));
+        for result in [
+            eager(&snap, q, &o),
+            streamed(&snap, q, &o, &CursorOptions::default()).map(|r| r.0),
+        ] {
+            if limit == read.rows_produced {
+                assert_eq!(result.unwrap().len(), 513);
+            } else {
+                assert!(
+                    matches!(result, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::RowsProduced)
+                );
+            }
+        }
+    }
+    assert!(eager(&snap, q, &options(-1, None)).unwrap().is_empty());
+    assert!(
+        matches!(eager(&snap, q, &options(i64::MAX, None)), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows)
+    );
+    assert!(matches!(
+        streamed(&snap, q, &options(513, None), &strict(1)),
+        Err(Error::Unsupported(_))
+    ));
 }

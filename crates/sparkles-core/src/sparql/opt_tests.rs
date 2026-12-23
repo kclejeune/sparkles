@@ -2647,3 +2647,51 @@ fn numeric_top_k_prefilter_keeps_the_exact_decimal_winner() {
         assert_eq!(solutions(&fast), ["<http://ex.org/decimal>"]);
     }
 }
+
+/// Only switch the group implementation. SAMPLE and GROUP_CONCAT must see
+/// the same sequence, and the Rows arm must remain an independent oracle.
+#[test]
+fn aggregate_error_policies_match_the_rows_oracle() {
+    let store = Store::in_memory(StoreOptions::default());
+    for policy in [
+        AggregateErrors::Jena,
+        AggregateErrors::Sparkles,
+        AggregateErrors::Spec,
+    ] {
+        for values in [
+            "(UNDEF 0) (1 0) (3 1) (3 1) (3 2) (1 1) (8 1) (UNDEF 1)",
+            "(UNDEF 1) (4 0) (4 0)",
+            "",
+        ] {
+            let q = format!(
+                r#"SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?rows)
+                (COUNT(DISTINCT ?x / ?d) AS ?c)
+                (MIN(?x / ?d) AS ?lo) (MAX(DISTINCT ?x / ?d) AS ?hi)
+                (SAMPLE(?x / ?d) AS ?first) (SAMPLE(DISTINCT ?x) AS ?sample)
+                (GROUP_CONCAT(?x ; SEPARATOR="::") AS ?all)
+                (GROUP_CONCAT(DISTINCT STR(?x / ?d) ; SEPARATOR="::") AS ?unique)
+                WHERE {{ VALUES (?x ?d) {{ {values} }} }}"#
+            );
+            let execute = |incremental_group| {
+                let options = QueryOptions {
+                    aggregate_errors: Some(policy),
+                    optimizations: Some(Optimizations {
+                        incremental_group,
+                        ..Optimizations::ALL
+                    }),
+                    no_cache: true,
+                    ..Default::default()
+                };
+                let result = query(store.snapshot(), &q, &options).unwrap();
+                assert_eq!(
+                    has_desc(result.plan(), "[incremental]"),
+                    incremental_group,
+                    "{policy:?} {q}"
+                );
+                assert_eq!(result.len(), 1);
+                result.test_application_rows()
+            };
+            assert_eq!(execute(true), execute(false), "{policy:?} {q}");
+        }
+    }
+}

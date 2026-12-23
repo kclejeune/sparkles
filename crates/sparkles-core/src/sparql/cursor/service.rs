@@ -41,8 +41,8 @@ use crate::id::Id;
 use crate::sparql::ctx::{Charge, Ctx, OwnedCharge};
 use crate::sparql::enhancer::CacheMode;
 use crate::sparql::exec::{
-    LocalCall, RemoteAnswer, ServiceSolution, check_service_endpoint, fill_cached_service_row,
-    fill_service_solution_row, map_service_columns, service_cache_spec, service_endpoint_url,
+    LocalCall, RemoteAnswer, ServiceSolution, fill_cached_service_row, fill_service_solution_row,
+    map_service_columns, service_cache_spec, service_endpoint,
 };
 use crate::sparql::plan::{Kind, Node, PathEnd};
 use crate::sparql::query_memory::QueryMemoryLease;
@@ -474,10 +474,7 @@ impl<'a> Service<'a> {
 
     /// Send the request, or open the in-process call or the cache entry.
     fn open(&mut self, ctx: &Arc<Ctx>, options: &CursorOptions) -> Result<()> {
-        let id = check_service_endpoint(ctx, &self.endpoint)?;
-        let term = ctx.term(id);
-        ctx.check()?;
-        let url = service_endpoint_url(term)?;
+        let url = service_endpoint(ctx, &self.endpoint, None)?;
         if let Some(target) = ctx
             .local_endpoints
             .as_ref()

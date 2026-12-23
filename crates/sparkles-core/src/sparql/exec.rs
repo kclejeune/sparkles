@@ -2142,7 +2142,10 @@ pub(super) fn apply_kernel<'ctx>(
                 output_lease = Some(held.output_lease(super::algosvc::table_capacity(&table)?)?);
                 table
             } else {
-                super::viewsvc::run(ctx, spec, &n.vars)?
+                let (table, credit) =
+                    super::viewsvc::run(ctx, spec, &n.vars, &n.sorted)?.into_fast_parts()?;
+                output_fast = Some(credit);
+                table
             }
         }
         Kind::HistoryChanges(spec) => {
@@ -12856,6 +12859,10 @@ impl AggState {
 
 /// One aggregate of one group, over the group's rows; `arg` holds the argument's value
 /// in every row of `t` when it was evaluated beforehand (unbound in it: an error).
+///
+/// With incremental_group off, Rows calls this independent per-group oracle.
+/// Keep COUNT, MIN/MAX, SAMPLE and GROUP_CONCAT independent of the running
+/// transitions, including DISTINCT and the policy for argument errors.
 pub(super) fn aggregate(
     ctx: &Ctx,
     t: &Table,
@@ -17202,17 +17209,26 @@ pub(super) fn vector_search_order_charged(
 
 // ---------------------------------------------------------------- service ------
 
-/// Validate SERVICE permission and require a constant endpoint ID.
-pub(super) fn check_service_endpoint(ctx: &Ctx, endpoint: &PathEnd) -> Result<Id> {
+/// Resolve an endpoint once, before any cache lookup or request. Attached
+/// queries reuse their decode envelope. An unattached evaluator keeps its
+/// explicit credit alive through the callback-based fetch.
+pub(super) fn service_endpoint(
+    ctx: &Ctx,
+    endpoint: &PathEnd,
+    credit: Option<&super::ctx::Charge<'_>>,
+) -> Result<oxrdf::NamedNode> {
     super::enhancer::check_allowed(ctx)?;
     let PathEnd::Const(id) = endpoint else {
         return Err(Error::unsupported("SERVICE with a variable endpoint"));
     };
-    Ok(*id)
-}
-
-/// Extract the IRI from a decoded SERVICE endpoint term.
-pub(super) fn service_endpoint_url(term: Option<oxrdf::Term>) -> Result<oxrdf::NamedNode> {
+    let term = match credit {
+        Some(credit) => ctx.term_checked_into(*id, credit)?,
+        None => {
+            let term = ctx.term(*id);
+            ctx.check()?;
+            term
+        }
+    };
     match term {
         Some(oxrdf::Term::NamedNode(url)) => Ok(url),
         _ => Err(Error::Service("invalid SERVICE endpoint".into())),
@@ -17281,9 +17297,8 @@ fn service_unshared<'ctx>(
     query: &str,
     vars: &[VarId],
 ) -> Result<(Table, super::ctx::Charge<'ctx>)> {
-    let id = check_service_endpoint(ctx, endpoint)?;
     let endpoint_credit = ctx.charge(0)?;
-    let url = service_endpoint_url(ctx.term_checked_into(id, &endpoint_credit)?)?;
+    let url = service_endpoint(ctx, endpoint, Some(&endpoint_credit))?;
     let mut t = Materialized::empty_fast(ctx, vars, &[])?;
     // the endpoint's blank nodes are its own: new ones here, one per label of the result
     let mut bnodes = FxHashMap::default();
