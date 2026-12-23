@@ -2,6 +2,7 @@ package io.github.kclejeune.sparkles.jena
 
 import io.github.kclejeune.sparkles.jena.engine.SmallQueries
 import io.github.kclejeune.sparkles.jena.internal.ffi.SparklesJni
+import org.apache.jena.query.QueryCancelledException
 import org.apache.jena.query.QueryFactory
 import org.apache.jena.query.ReadWrite
 import org.apache.jena.sparql.JenaTransactionException
@@ -58,12 +59,42 @@ class SmallQueriesTest {
 
     @Test
     fun one_shot_answers_expire_with_the_originating_read() {
+        assertExpiresWithRead("SELECT ?x { :p3 :knows ?x }")
+    }
+
+    private val grouped = "SELECT ?x (COUNT(*) AS ?n) WHERE { :p3 :knows ?x } GROUP BY ?x"
+
+    @Test
+    fun buffered_groups_expire_with_the_originating_read() {
+        // GROUP BY drains the BGP before returning the first result.
+        assertExpiresWithRead(grouped)
+    }
+
+    @Test
+    fun buffered_groups_observe_interrupt_and_abort() {
+        assumeTrue(SparklesJni.directQuery && SparklesJni.directFind)
+        val ds = data()
+        for (interrupt in listOf(true, false)) {
+            QueryExec.dataset(ds).query(prefixes + grouped).build().use { query ->
+                val rows = query.select()
+                rows.next()
+                try {
+                    if (interrupt) Thread.currentThread().interrupt() else query.abort()
+                    assertThrows(QueryCancelledException::class.java) { rows.hasNext() }
+                } finally {
+                    if (interrupt) Thread.interrupted()
+                }
+            }
+        }
+    }
+
+    private fun assertExpiresWithRead(text: String) {
         val ds = data()
         assumeTrue(SparklesJni.directQuery && SparklesJni.directFind)
         val before = ds.stats().smallQueries
         ds.begin(ReadWrite.READ)
         try {
-            QueryExec.dataset(ds).query(prefixes + "SELECT ?x { :p3 :knows ?x }").build().use { query ->
+            QueryExec.dataset(ds).query(prefixes + text).build().use { query ->
                 val rows = query.select()
                 rows.next()
                 assertEquals(before + 1, ds.stats().smallQueries)

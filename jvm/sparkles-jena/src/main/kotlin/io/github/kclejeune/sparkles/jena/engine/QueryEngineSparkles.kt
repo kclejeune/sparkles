@@ -7,6 +7,7 @@ import io.github.kclejeune.sparkles.jena.internal.CancelWatcher
 import io.github.kclejeune.sparkles.jena.internal.PatternBatch
 import io.github.kclejeune.sparkles.jena.internal.RowBatch
 import io.github.kclejeune.sparkles.jena.internal.RowDecoder
+import io.github.kclejeune.sparkles.jena.internal.TxnState
 import io.github.kclejeune.sparkles.jena.internal.ffi.ErrorKind
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiException
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiQuery
@@ -20,6 +21,7 @@ import io.github.kclejeune.sparkles.jena.SparklesInternalException
 import org.apache.jena.atlas.io.IndentedWriter
 import org.apache.jena.graph.Node
 import org.apache.jena.query.Query
+import org.apache.jena.query.QueryCancelledException
 import org.apache.jena.query.QueryExecException
 import org.apache.jena.query.Syntax
 import org.apache.jena.sparql.JenaTransactionException
@@ -42,6 +44,7 @@ import org.apache.jena.sparql.engine.QueryIterator
 import org.apache.jena.sparql.engine.binding.Binding
 import org.apache.jena.sparql.engine.binding.BindingBase
 import org.apache.jena.sparql.engine.iterator.QueryIteratorBase
+import org.apache.jena.sparql.engine.iterator.QueryIteratorWrapper
 import org.apache.jena.sparql.engine.iterator.QueryIterPlainWrapper
 import org.apache.jena.sparql.engine.main.QueryEngineMain
 import org.apache.jena.sparql.engine.main.StageBuilder
@@ -54,6 +57,7 @@ import org.apache.jena.sparql.syntax.ElementGroup
 import org.apache.jena.sparql.util.Context
 import org.slf4j.LoggerFactory
 import java.io.Writer
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The query engine (P04 §3.4): a whole query runs in Sparkles' planner and executor, and
@@ -154,7 +158,12 @@ public object QueryEngineSparkles {
             val local = if (input.isEmpty && !unionDefaultGraph(dsg, context) &&
                 SparklesJni.QUERY && SparklesJni.directFind && FallbackDetector.hooks(context) == null
             ) starContext(dsg, context) else context
-            return arqPlan(query, dsg, input, local)
+            // GROUP BY can drain the entire stage on its first pull. Bind the
+            // final ARQ iterator to the read that opened the plan as well.
+            val txn = dsg.txn()
+            val inner = arqPlan(query, dsg, input, local)
+            val rows = SmallQueryIterator(inner.iterator(), txn, Context.getCancelSignal(local))
+            return PlanOp(inner.op, inner, rows)
         }
         dsg.handle.nativeQueries.incrementAndGet()
         val text = sparklesText(query)
@@ -184,17 +193,9 @@ public object QueryEngineSparkles {
             }
             val txn = dsg.txn()
             val signal = Context.getCancelSignal(exec.context)
-            fun checkActive() {
-                if (txn != null && !txn.active) {
-                    throw JenaTransactionException("the transaction of this query has ended")
-                }
-                if (Thread.currentThread().isInterrupted || signal?.get() == true) {
-                    throw org.apache.jena.query.QueryCancelledException()
-                }
-            }
-            checkActive()
+            checkSmallQuery(txn, signal)
             val bytes = dsg.source().executeOneShot(request.toByteArray())
-            checkActive()
+            checkSmallQuery(txn, signal)
             if (bytes == null) return@stage standard.execute(pattern, input, exec)
             input.close()
             val decoder = RowDecoder()
@@ -207,7 +208,7 @@ public object QueryEngineSparkles {
             val answers = object : Iterator<Binding> {
                 private var row = 0
                 override fun hasNext(): Boolean {
-                    checkActive()
+                    checkSmallQuery(txn, signal)
                     return row < batch.rows
                 }
                 override fun next(): Binding {
@@ -730,6 +731,37 @@ internal class BindingSparkles(
             for (i in vars.indices.reversed()) m[vars[i]] = i
             return m
         }
+    }
+}
+
+private fun checkSmallQuery(txn: TxnState?, signal: AtomicBoolean?) {
+    if (txn != null && !txn.active) {
+        throw JenaTransactionException("the transaction of this query has ended")
+    }
+    if (Thread.currentThread().isInterrupted || signal?.get() == true) {
+        throw QueryCancelledException()
+    }
+}
+
+/** QueryIteratorWrapper forwards close and cancel to the complete ARQ pipeline. */
+private class SmallQueryIterator(
+    delegate: QueryIterator,
+    private val txn: TxnState?,
+    private val signal: AtomicBoolean?,
+) : QueryIteratorWrapper(delegate) {
+    override fun hasNextBinding(): Boolean = guarded { iterator.hasNext() }
+    override fun moveToNextBinding(): Binding = guarded { iterator.nextBinding() }
+
+    private inline fun <T> guarded(pull: () -> T): T = try {
+        checkSmallQuery(txn, signal)
+        pull().also { checkSmallQuery(txn, signal) }
+    } catch (e: Throwable) {
+        try {
+            if (e is QueryCancelledException) cancel()
+        } finally {
+            close()
+        }
+        throw e
     }
 }
 
