@@ -620,13 +620,25 @@ fn closure(tax: &Taxonomy, plain: bool, s: &Scratch<'_>) -> Result<Option<Closur
     if plain {
         s.grow(n)?;
         made_up = vec![false; n];
-        for (x, node) in nodes.iter().enumerate() {
-            if !s.spend(1 + node.classes.len())? {
+        for node in nodes {
+            if !s.spend_with_poll_interval(1usize.saturating_add(node.classes.len()), 64)? {
                 return Ok(None);
             }
-            made_up[x] =
-                !node.classes.is_empty() && node.classes.iter().all(|c| guarded::ours(c.as_str()));
         }
+        let limits = s.limits;
+        fill_rows(&mut made_up, limits, MIN_CLASSES, |x, flag| {
+            *flag = !nodes[x].classes.is_empty();
+            for (i, c) in nodes[x].classes.iter().enumerate() {
+                if i % 64 == 63 {
+                    poll(limits)?;
+                }
+                if !guarded::ours(c.as_str()) {
+                    *flag = false;
+                    break;
+                }
+            }
+            Ok(())
+        })?;
     }
     let (Some(top), Some(bottom)) = (
         tax.node_of_iri(crate::vocab::OWL_THING),
@@ -647,9 +659,44 @@ fn closure(tax: &Taxonomy, plain: bool, s: &Scratch<'_>) -> Result<Option<Closur
     state[bottom] = 2;
     let mut stack: Vec<(u32, u32)> = Vec::with_capacity(n);
     let mut row: Vec<u32> = Vec::new();
-    for start in 0..n {
+    // Multi-parent leaves cannot be dependencies of another row. Defer
+    // them until every parent has a stable range. Thin DAGs keep the DFS.
+    let mut parallel = n >= MIN_CLASSES && threads_of(s.limits) > 1 && s.limits.charge.is_none();
+    let mut deferred = 0usize;
+    let mut starts = 0..n;
+    loop {
+        let Some(start) = starts.next() else {
+            if deferred == 0 {
+                break;
+            }
+            if deferred >= MIN_CLASSES
+                && close_leaves(&mut above, &state, nodes, &made_up, deferred, s)?
+            {
+                if s.work.get() > ROW_WORK {
+                    return Ok(None);
+                }
+                break;
+            }
+            // Scratch refused or too few independent rows. Their parents
+            // are complete and the original row builder can take over.
+            starts = 0..n;
+            parallel = false;
+            deferred = 0;
+            for flag in &mut state {
+                scan.step()?;
+                if *flag == 3 {
+                    *flag = 0;
+                }
+            }
+            continue;
+        };
         scan.step()?;
         if state[start] != 0 {
+            continue;
+        }
+        if parallel && nodes[start].parents.len() > 1 && nodes[start].children.is_empty() {
+            state[start] = 3;
+            deferred += 1;
             continue;
         }
         state[start] = 1;
@@ -828,6 +875,106 @@ fn closure(tax: &Taxonomy, plain: bool, s: &Scratch<'_>) -> Result<Option<Closur
         top: top as u32,
         bottom: bottom as u32,
     }))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FOLD_BASE: Cell<usize> = const { Cell::new(0) };
+    static SIZED_ROWS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A refused batch leaves the DFS input untouched. Each worker owns one
+/// pre-sized merge buffer and reads only the completed prefix of the DAG.
+fn close_leaves(
+    above: &mut Ancestors,
+    state: &[u8],
+    nodes: &[taxonomy::Node],
+    hidden: &[bool],
+    count: usize,
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    let mut scratch = Held::new(s.meter);
+    let remaining = ROW_WORK.saturating_sub(s.work.get());
+    if count > remaining {
+        return Ok(false);
+    }
+    let mut batch: Vec<(usize, Vec<u32>)> = Vec::new();
+    if scratch.reserve_vec(&mut batch, count, s).is_err() {
+        return Ok(false);
+    }
+    let limits = s.limits;
+    let mut scan = TerminologyScan { limits, steps: 0 };
+    let mut work = 0usize;
+    for (x, &flag) in state.iter().enumerate() {
+        scan.step()?;
+        if flag != 3 {
+            continue;
+        }
+        #[cfg(test)]
+        SIZED_ROWS.with(|v| v.set(v.get().saturating_add(1)));
+        let parents = &nodes[x].parents;
+        let mut len = parents.len();
+        work = work
+            .saturating_add(1)
+            .saturating_add(parents.len().saturating_mul(2));
+        if work > remaining {
+            return Ok(false);
+        }
+        for &p in parents {
+            scan.step()?;
+            if state[p] != 2 || p == taxonomy::BOTTOM_NODE {
+                return Ok(false);
+            }
+            let ancestors = above[p].len();
+            work = work.saturating_add(ancestors);
+            if work > remaining {
+                return Ok(false);
+            }
+            len = len.saturating_add(ancestors);
+        }
+        if scratch
+            .grow(len.saturating_mul(size_of::<u32>()), s)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        batch.push((x, Vec::with_capacity(len)));
+    }
+    fill_rows(&mut batch, limits, MIN_CLASSES / 2, |_, (x, row)| {
+        let mut scan = TerminologyScan { limits, steps: 0 };
+        for &p in &nodes[*x].parents {
+            scan.step()?;
+            if !hidden.get(p).copied().unwrap_or(false) {
+                row.push(p as u32);
+            }
+            for &e in &above[p] {
+                scan.step()?;
+                row.push(e);
+            }
+        }
+        scan.sort_unique(row)
+    })?;
+    let mut added = 0usize;
+    for (_, row) in &batch {
+        scan.step()?;
+        added = added.saturating_add(row.len());
+    }
+    if s.reserve(&mut above.ids, added).is_err() {
+        return Ok(false);
+    }
+    if !s.spend(work)? {
+        return Ok(true);
+    }
+    for (x, row) in batch {
+        scan.step()?;
+        let start = above.ids.len();
+        for block in row.chunks(64) {
+            poll(limits)?;
+            above.ids.extend_from_slice(block);
+        }
+        above.ranges[x] = start..above.ids.len();
+    }
+    Ok(true)
 }
 
 /// The named classes that a lower bound proved above every disjunct of a union.
@@ -1381,6 +1528,10 @@ fn variant(
             s.push(&mut owned, k)?;
         }
     }
+    #[cfg(test)]
+    if up {
+        tests::pressure(tests::Stage::Variant, s)?;
+    }
     Ok(Some((owned, width)))
 }
 
@@ -1585,12 +1736,60 @@ impl Drop for MeteredAxioms<'_> {
     }
 }
 
+/// Shared retry context for independent preparation steps. Each step
+/// publishes its output only on success, so its scratch can be discarded.
+struct LowerRetry<'a, 'm> {
+    released: &'a Cell<usize>,
+    scratch: &'a Scratch<'m>,
+}
+
+impl LowerRetry<'_, '_> {
+    fn prepare<T>(
+        &self,
+        saved: &mut Option<(Live<'_>, Stats, usize)>,
+        run: impl FnMut() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        retry_without_lower(saved, self.released, self.scratch, |_| false, run)
+    }
+}
+
 /// The saturation of a bound's complete run. The run admitted its state against the
 /// memory limit, and the meter holds that state for as long as the saturation lives, so
 /// that what the call reads and builds beside it is admitted beside it.
 struct Live<'m> {
     sat: Saturation,
     held: Held<'m>,
+}
+
+/// A retained graph is optional. On refusal discard only the failed
+/// attempt's scratch and the graph. Work already spent and the session's
+/// paid high water survive the retry. The caller must not publish a
+/// partial result or release pre-existing buffers inside the attempt.
+fn retry_without_lower<T>(
+    saved: &mut Option<(Live<'_>, Stats, usize)>,
+    released: &Cell<usize>,
+    s: &Scratch<'_>,
+    refused: impl FnOnce(&T) -> bool,
+    mut run: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mark = s.meter.mark();
+    let result = run();
+    if saved.is_some()
+        && match &result {
+            Err(Error::Memory { .. }) => true,
+            Ok(value) => refused(value),
+            _ => false,
+        }
+    {
+        drop(result);
+        s.meter.settle(mark, 0, 0);
+        let (low, _, _) = saved.take().unwrap();
+        released.set(low.held.bytes);
+        drop(low);
+        poll(s.limits)?;
+        return run();
+    }
+    result
 }
 
 /// A complete run of a bound: its saturation, whether it is consistent, its taxonomy and
@@ -2672,15 +2871,17 @@ fn types_fast_inner(
     let n_static = sat.interner.nodes.len();
     s.grow(n_static.saturating_mul(size_of::<u32>()))?;
     let mut ex_to_node = vec![SKIP; n_static];
-    for (e, slot) in ex_to_node.iter_mut().enumerate() {
-        if e.is_multiple_of(32) {
-            poll(s.limits)?;
-        }
+    let dictionary = NodeNames::new(tax, s)?;
+    let names = dictionary.table.as_ref().map(|(table, _)| table);
+    fill_rows(&mut ex_to_node, s.limits, MIN_AXIOMS, |e, slot| {
         match sat.interner.nodes[e] {
             Node::Class(id) if sat.interner.met.get(id as usize).copied().unwrap_or(false) => {
                 let c = sat.interner.classes[id as usize].as_str();
                 if keep_name(c) && !unsatisfiable(e as Ex) && !(plain && guarded::ours(c)) {
-                    *slot = match tax.node_of_iri(c) {
+                    *slot = match names.map_or_else(
+                        || tax.node_of_iri(c),
+                        |table| table.node_of(tax, &sat.interner.classes[id as usize]),
+                    ) {
                         Some(n) => n as u32,
                         None => DECLINE,
                     };
@@ -2694,7 +2895,9 @@ fn types_fast_inner(
             }
             _ => {}
         }
-    }
+        Ok(())
+    })?;
+    drop(dictionary);
 
     let Some(thing_node) = tax.node_of_iri(crate::vocab::OWL_THING) else {
         return Ok(None);
@@ -2722,6 +2925,18 @@ fn types_fast_inner(
     s.push(&mut top_nodes, thing_node)?;
     scan.sort_unique(&mut top_nodes)?;
     drop((bottom, top, closure));
+
+    // One context per individual permits a disjoint output range.
+    // Aliases with several context IDs use the ordered union below.
+    if extra_ind_ex.is_empty()
+        && ind_ex.len() >= MIN_AXIOMS
+        && threads_of(s.limits) > 1
+        && s.limits.charge.is_none()
+        && let Some((result, work)) =
+            type_ranges(sat, &ind_ex, &top_nodes, top_raw_count, &ex_to_node, s)?
+    {
+        return Ok(s.spend(work)?.then_some(result));
+    }
 
     let mut pairs: Vec<u64> = Vec::new();
     let mut local: Vec<u32> = Vec::new();
@@ -2811,6 +3026,121 @@ fn types_fast_inner(
         }
     }
     Ok(Some(pairs))
+}
+
+/// Size disjoint ranges from frozen contexts. Compact in order after
+/// joining, keeping the same sorted (individual, class) keys and work
+/// debit as the serial walk. Refused scratch leaves the walk available.
+fn type_ranges(
+    sat: &Saturation,
+    individuals: &[Ex],
+    top: &[u32],
+    top_raw: usize,
+    nodes: &[u32],
+    s: &Scratch<'_>,
+) -> Result<Option<(Vec<u64>, usize)>, Error> {
+    const BLOCK: usize = 512;
+    // Count repeated contexts separately. Hidden labels can make this
+    // estimate high, so leave the precise debit to the serial walk on refusal.
+    let mut remaining = ROW_WORK.saturating_sub(s.work.get());
+    if individuals.len() > remaining {
+        return Ok(None);
+    }
+    let mut held = Held::new(s.meter);
+    let mut parts = Vec::new();
+    if held
+        .reserve_vec(&mut parts, individuals.len().div_ceil(BLOCK), s)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let mut scan = TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
+    let context = |e: Ex| sat.ctx.get(e as usize).and_then(|c| c.get());
+    for chunk in individuals.chunks(BLOCK) {
+        let mut len = 0usize;
+        for &e in chunk {
+            scan.step()?;
+            #[cfg(test)]
+            SIZED_ROWS.with(|v| v.set(v.get().saturating_add(1)));
+            if e != Ex::MAX {
+                let subs = context(e).map_or(0, |c| c.st.lock().subs.len());
+                let Some(left) = remaining.checked_sub(top_raw.max(top.len()).saturating_add(subs))
+                else {
+                    return Ok(None);
+                };
+                remaining = left;
+                len = len.saturating_add(top.len()).saturating_add(subs);
+            }
+        }
+        let mut keys = Vec::<u64>::new();
+        if held.reserve_vec(&mut keys, len, s).is_err() {
+            return Ok(None);
+        }
+        parts.push((keys, Some(0usize)));
+    }
+    let limits = s.limits;
+    fill_rows(&mut parts, limits, 1, |block, (keys, work)| {
+        let mut scan = TerminologyScan { limits, steps: 0 };
+        let start = block * BLOCK;
+        let mut raw = 0usize;
+        for (i, &e) in individuals.iter().enumerate().skip(start).take(BLOCK) {
+            scan.step()?;
+            if e == Ex::MAX {
+                continue;
+            }
+            let hi = (i as u64) << 32;
+            raw = raw.saturating_add(top_raw);
+            for &n in top {
+                scan.step()?;
+                keys.push(hi | u64::from(n));
+            }
+            if let Some(c) = context(e) {
+                let st = c.st.lock();
+                if !st.bottom {
+                    for &sub in &st.subs {
+                        scan.step()?;
+                        let Some(&n) = nodes.get(sub as usize) else {
+                            continue;
+                        };
+                        if n == u32::MAX {
+                            continue;
+                        }
+                        if n == u32::MAX - 1 {
+                            *work = None;
+                            return Ok(());
+                        }
+                        raw = raw.saturating_add(1);
+                        keys.push(hi | u64::from(n));
+                    }
+                }
+            }
+        }
+        *work = Some(raw);
+        scan.sort_unique(keys)
+    })?;
+    let mut count = 0usize;
+    let mut work = 0usize;
+    for (keys, raw) in &parts {
+        scan.step()?;
+        let Some(n) = raw else { return Ok(None) };
+        work = work.saturating_add(*n);
+        count = count.saturating_add(keys.len());
+    }
+    let mut result = Vec::new();
+    if s.reserve(&mut result, count).is_err() {
+        return Ok(None);
+    }
+    for (keys, _) in parts {
+        scan.step()?;
+        for chunk in keys.chunks(64) {
+            poll(limits)?;
+            result.extend_from_slice(chunk);
+        }
+    }
+    Ok(Some((result, work)))
 }
 
 struct Upper {
@@ -2961,6 +3291,8 @@ fn read_gaps(
         };
         s.push(&mut read, a)?;
     }
+    #[cfg(test)]
+    tests::pressure(tests::Stage::Gaps, s)?;
     let mut open = Vec::new();
     let mut usable: Vec<(usize, u32)> = Vec::new();
     for (x, node) in low.nodes().iter().enumerate() {
@@ -3481,6 +3813,27 @@ impl Cap {
         if (super::index::TOP as usize) < n_expr {
             expr_to_low[super::index::TOP as usize] = rows.top;
         }
+        let dense = n_low >= MIN_CLASSES;
+        let mut class_ex_of = vec![u32::MAX; n_low];
+        let mut answer_ex_of = vec![u32::MAX; n_low];
+        if dense {
+            // The quotient belongs to this lower, the expression numbers
+            // to this upper. Never reuse IDs from a different dictionary.
+            let dictionary = NodeNames::new(low, s)?;
+            let names = dictionary.table.as_ref().map(|(t, _)| t);
+            fill_rows(&mut expr_to_low, s.limits, MIN_AXIOMS, |e, target| {
+                if let index::Node::Class(id) = up.interner.nodes[e]
+                    && up.interner.met.get(id as usize).copied().unwrap_or(false)
+                {
+                    let c = &up.interner.classes[id as usize];
+                    if let Some(x) = names.map_or_else(|| low.node_of(c), |t| t.node_of(low, c)) {
+                        *target = x as u32;
+                    }
+                }
+                Ok(())
+            })?;
+            class_ex_of[rows.top as usize] = index::TOP;
+        }
         let mut bottom = FxHashSet::default();
         let mut queue = Vec::new();
         for (id, &is_met) in up.interner.met.iter().enumerate() {
@@ -3495,7 +3848,16 @@ impl Cap {
             if up.is_bottom(e) && s.hash_set_insert(&mut bottom, e)? {
                 s.push(&mut queue, e)?;
             }
-            if let Some(l) = low.node_of(c) {
+            if dense {
+                let x = expr_to_low[e as usize];
+                if x != u32::MAX {
+                    if low.node(x as usize).classes.first() == Some(c) {
+                        class_ex_of[x as usize] = e;
+                    }
+                } else if !(probed && guarded::ours(c.as_str())) {
+                    return Ok(None);
+                }
+            } else if let Some(l) = low.node_of(c) {
                 if (e as usize) < n_expr {
                     expr_to_low[e as usize] = l as u32;
                 }
@@ -3506,6 +3868,17 @@ impl Cap {
         // Lift bottom through mutual subsumption as query_closure does. Check
         // the reverse edge after the visitor has released the context lock.
         let mut candidates = Vec::new();
+        // A world stores a linear list. Charge and poll each inspected
+        // entry on the serial path, including during bottom propagation.
+        let has_subsumer = |a, b| -> Result<bool, ScanStop> {
+            if !up.worlds.is_empty()
+                && a != b
+                && let Some((_, world)) = up.worlds.get(&a)
+            {
+                return s.scan_any(world, |&e| Ok(e == b));
+            }
+            Ok(up.raw_has_subsumer(a, b))
+        };
         while let Some(u) = queue.pop() {
             s.scan_step()?;
             candidates.clear();
@@ -3521,9 +3894,7 @@ impl Cap {
             )?;
             for &e in &candidates {
                 s.scan_step()?;
-                if up.raw_has_subsumer_poll(e, u, || s.scan_step())?
-                    && s.hash_set_insert(&mut bottom, e)?
-                {
+                if has_subsumer(e, u)? && s.hash_set_insert(&mut bottom, e)? {
                     s.push(&mut queue, e)?;
                 }
             }
@@ -3531,8 +3902,39 @@ impl Cap {
         let unsatisfiable = |e| e == super::index::BOTTOM || bottom.contains(&e) || up.is_bottom(e);
         let this_unsat = 1 + bottom.len();
         let mut probe_buf = String::new();
-        let mut class_ex_of: Vec<u32> = vec![u32::MAX; n_low];
-        let mut answer_ex_of: Vec<u32> = vec![u32::MAX; n_low];
+        if dense && probed {
+            // Decode only exact root probes, never filler probes. Require
+            // the canonical member even for an equivalence class.
+            for (id, &met) in up.interner.met.iter().enumerate() {
+                if id.is_multiple_of(64) {
+                    poll(s.limits)?;
+                }
+                if !met {
+                    continue;
+                }
+                let Some(tag) = up.interner.classes[id].as_str().strip_prefix(guarded::OURS) else {
+                    continue;
+                };
+                let name = match tag {
+                    "p0" => crate::vocab::OWL_THING,
+                    _ => match tag.strip_prefix("c:") {
+                        Some(c) if c != crate::vocab::OWL_THING => c,
+                        _ => continue,
+                    },
+                };
+                if let Some(source) = up.met_class_ex(name)
+                    && let Some(&x) = expr_to_low.get(source as usize)
+                    && x != u32::MAX
+                    && class_ex_of[x as usize] == source
+                    && let Some(probe) = up.interner.get(&index::Node::Class(id as u32))
+                {
+                    answer_ex_of[x as usize] = probe;
+                }
+            }
+        }
+        // Even a first fold can be retried with a partially populated cap.
+        // Establish its starting counts while mapping the visible sources.
+        let mut initial = OpenRows::default();
         for (x, node) in low.nodes().iter().enumerate() {
             s.scan_step()?;
             let x_u32 = x as u32;
@@ -3542,7 +3944,22 @@ impl Cap {
             if x_u32 == rows.bottom {
                 continue;
             }
-            let Some(e) = up.met_class_ex(c.as_str()) else {
+            if self.count == 0 {
+                match &self.extras[x] {
+                    None => initial.unsat = initial.unsat.saturating_add(1),
+                    Some(v) if !v.is_empty() => {
+                        initial.satisfiable = initial.satisfiable.saturating_add(1);
+                        initial.pairs = initial.pairs.saturating_add(v.len());
+                    }
+                    Some(_) => {}
+                }
+            }
+            let source = if dense {
+                (class_ex_of[x] != u32::MAX).then_some(class_ex_of[x])
+            } else {
+                up.met_class_ex(c.as_str())
+            };
+            let Some(e) = source else {
                 // Missing targets are empty in the module extension. Every
                 // open source must still be present, even if only declared.
                 if classes_only && self.extras[x].as_ref().is_some_and(Vec::is_empty) {
@@ -3552,7 +3969,12 @@ impl Cap {
             };
             class_ex_of[x] = e;
             answer_ex_of[x] = if probed {
-                if let Some(p) = up.met_class_ex(metered_probe(c.as_str(), &mut probe_buf, s)?) {
+                let probe = if dense {
+                    (answer_ex_of[x] != u32::MAX).then_some(answer_ex_of[x])
+                } else {
+                    up.met_class_ex(metered_probe(c.as_str(), &mut probe_buf, s)?)
+                };
+                if let Some(p) = probe {
                     p
                 } else if own || direct_low.is_some_and(|d| d.get(x).copied().unwrap_or(false)) {
                     e
@@ -3671,7 +4093,68 @@ impl Cap {
         };
         drop(mine);
 
-        let mut open = OpenRows::default();
+        if self.count == 0 {
+            self.open_rows = initial;
+        }
+        // Stage known-row intersections before mutating the cap. Unknown
+        // rows still require the full source/probe checks below.
+        let mut proposals = Held::new(s.meter);
+        let mut keep = Vec::new();
+        let mut offsets = Vec::new();
+        #[cfg(test)]
+        {
+            FOLD_BASE.set(s.meter.mark());
+            tests::PROPOSAL_WORK.set(s.work.get());
+            tests::PROPOSED.set(false);
+        }
+        let pairs = self.open_rows.pairs;
+        let proposal_bytes = n_low
+            .saturating_mul(size_of::<usize>())
+            .saturating_add(pairs.saturating_mul(size_of::<(Ex, u32)>()));
+        // The commit walk charges one step per source and known pair.
+        // Only speculate when that entire walk fits and each worker
+        // lookup is bounded. Unknown rows are still read serially.
+        if pairs >= MIN_CLASSES
+            && up.worlds.is_empty()
+            && n_low.saturating_add(pairs) <= ROW_WORK.saturating_sub(s.work.get())
+            && threads_of(s.limits) > 1
+            && s.limits.charge.is_none()
+            && proposals.grow(proposal_bytes, s).is_ok()
+        {
+            #[cfg(test)]
+            tests::PROPOSED.set(true);
+            offsets.reserve_exact(n_low);
+            keep.reserve_exact(pairs);
+            for (x, extra) in self.extras.iter().enumerate() {
+                if x.is_multiple_of(64) {
+                    poll(s.limits)?;
+                }
+                offsets.push(keep.len());
+                if let Some(row) = extra {
+                    for &target in row {
+                        if keep.len().is_multiple_of(64) {
+                            poll(s.limits)?;
+                        }
+                        if keep.len() >= pairs {
+                            return Ok(None);
+                        }
+                        keep.push((answer_ex_of[x], target));
+                    }
+                }
+            }
+            fill_rows(&mut keep, s.limits, MIN_CLASSES / 2, |_, (ans, target)| {
+                let theirs = class_ex_of[*target as usize];
+                if *ans != u32::MAX
+                    && (theirs == u32::MAX || !up.raw_has_subsumer(*ans, theirs))
+                    && top_low.binary_search(target).is_err()
+                {
+                    *target = u32::MAX;
+                }
+                Ok(())
+            })?;
+        }
+        // Publish each completed intersection with its counters. A refusal
+        // on a later row leaves these sound reductions usable on retry.
         for (x, node) in low.nodes().iter().enumerate() {
             s.scan_step()?;
             let x_u32 = x as u32;
@@ -3690,6 +4173,14 @@ impl Cap {
             match extra {
                 _ if ans_ex == u32::MAX || unsatisfiable(ans_ex) => {}
                 None => {
+                    // The remaining proposals are optional. Release both
+                    // vectors before any mandatory row allocation and
+                    // intersect subsequent known rows directly.
+                    if !offsets.is_empty() {
+                        offsets = Vec::new();
+                        keep = Vec::new();
+                        proposals.release(proposal_bytes);
+                    }
                     let mut row: Vec<u32> = Vec::new();
                     if let Some(&self_l) = expr_to_low.get(ans_ex as usize)
                         && self_l != u32::MAX
@@ -3721,6 +4212,12 @@ impl Cap {
                         row.dedup();
                         row.shrink_to_fit();
                         self.bytes = self.bytes.saturating_add(vec_bytes(&row));
+                        self.open_rows.unsat = self.open_rows.unsat.saturating_sub(1);
+                        if !row.is_empty() {
+                            self.open_rows.satisfiable =
+                                self.open_rows.satisfiable.saturating_add(1);
+                            self.open_rows.pairs = self.open_rows.pairs.saturating_add(row.len());
+                        }
                         *extra = Some(row);
                     }
                 }
@@ -3730,13 +4227,23 @@ impl Cap {
                         s.scan_step()?;
                         let l = cur[i];
                         let theirs = class_ex_of[l as usize];
-                        if (theirs != u32::MAX
-                            && up.raw_has_subsumer_poll(ans_ex, theirs, || s.scan_step())?)
-                            || top_low.binary_search(&l).is_ok()
-                        {
+                        let present = if offsets.is_empty() {
+                            (theirs != u32::MAX && has_subsumer(ans_ex, theirs)?)
+                                || top_low.binary_search(&l).is_ok()
+                        } else {
+                            keep[offsets[x].saturating_add(i)].1 != u32::MAX
+                        };
+                        if present {
                             cur[kept] = l;
                             kept += 1;
                         }
+                    }
+                    self.open_rows.pairs = self
+                        .open_rows
+                        .pairs
+                        .saturating_sub(cur.len().saturating_sub(kept));
+                    if kept == 0 && !cur.is_empty() {
+                        self.open_rows.satisfiable = self.open_rows.satisfiable.saturating_sub(1);
                     }
                     cur.truncate(kept);
                     if cur.is_empty() {
@@ -3746,16 +4253,7 @@ impl Cap {
                     }
                 }
             }
-            match extra {
-                None => open.unsat += 1,
-                Some(v) if !v.is_empty() => {
-                    open.satisfiable += 1;
-                    open.pairs = open.pairs.saturating_add(v.len());
-                }
-                Some(_) => {}
-            }
         }
-        self.open_rows = open;
 
         let old_et = self.extra_types.as_ref().map_or(0, vec_bytes);
         let new_et = vec_bytes(&next_extra_types);
@@ -6011,16 +6509,27 @@ fn classify_inner(
         refs.extend(extra.iter());
         let with = beside(&meter);
         let answer = with_released_lower(session, released_lower.get(), horn, |session| {
-            component_outcome(
-                initial_lower.replace(false),
-                session,
-                &refs,
-                with,
-                horn,
-                counting.get(),
-                seed_for(first, horn),
-                runs,
-            )
+            let mut solve = |lower, session: &Session<'_>| {
+                component_outcome(
+                    lower,
+                    session,
+                    &refs,
+                    with,
+                    horn,
+                    counting.get(),
+                    seed_for(first, horn),
+                    runs,
+                )
+            };
+            if initial_lower.replace(false) {
+                let answer = horn_delta::bounded(session, |inner| solve(true, inner))?;
+                if !matches!(answer, ComponentOutcome::Memory) || limits.horn_memory.is_none() {
+                    return Ok(answer);
+                }
+                // The private graph and its proof rows have gone away.
+                // Retry the original cold policy, including deferral.
+            }
+            solve(false, session)
         });
         drop(refs);
         meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
@@ -6262,10 +6771,8 @@ fn classify_inner(
         rows.len() >= 10_000
             && individuals.len() < 64
             && allow_tableau
-            && limits.deadline.is_none()
-            && limits.cancelled.is_none()
-            && limits.charge.is_none()
-            && limits.horn_memory.is_none(),
+            && !session.defer.get()
+            && horn_delta::candidate(limits, live_bytes(&meter)),
     );
     let (low, consistent, mut low_tax, low_stats, low_with) =
         match run_on_outcome(&base, &lower, &[], true, &mut effort.runs)? {
@@ -6430,6 +6937,10 @@ fn classify_inner(
     let lower_bytes = Cell::new(low.held.bytes);
     let warm = low.sat.horn_lower && horn_delta::eligible(&low, &s, live_bytes(&meter));
 
+    let retry = LowerRetry {
+        released: &released_lower,
+        scratch: &s,
+    };
     let mut saved_low = if warm || can_keep_low(low.held.bytes, &meter) {
         Some((low, low_stats, low_with))
     } else {
@@ -6438,19 +6949,18 @@ fn classify_inner(
         released_lower.set(released);
         None
     };
-    let before_closure = meter.mark();
-    let Some(mut low_rows) = closure(&low_tax, false, &s)? else {
+    let Some(mut low_rows) = retry.prepare(&mut saved_low, || closure(&low_tax, false, &s))? else {
         return Ok(None);
     };
 
-    let first_closure_bytes = meter.mark() - before_closure;
+    let first_closure_bytes = closure_bytes(&low_rows);
     if private.is_none() && subset.is_none()
         && !refined_unions
         // Both Horn directions must have survived variant's filtering.
         && lower.len() == triggers.len().saturating_mul(2)
         && individuals.is_empty()
         && nameless.is_empty()
-        && let Some(extra) = covered::prove(&triggers, &base, &low_tax, &low_rows, &s)?
+        && let Some(extra) = retry.prepare(&mut saved_low, || covered::prove(&triggers, &base, &low_tax, &low_rows, &s))?
     {
         drop(saved_low);
         let bytes = low_tax
@@ -6501,7 +7011,10 @@ fn classify_inner(
                         break;
                     }
                 }
-                s.push(&mut logical_rows, ax)?;
+                if logical_rows.len() == logical_rows.capacity() {
+                    retry.prepare(&mut saved_low, || s.reserve(&mut logical_rows, 1))?;
+                }
+                logical_rows.push(ax);
             }
         }
         if !over_cap
@@ -6653,7 +7166,11 @@ fn classify_inner(
         private.is_none()
             && !skip_plain_uppers
             && !prefer_profiles
-            && !ScanStop::finish(enumeration_refutes_plain(rows, &triggers, &s))?.unwrap_or(false),
+            && !retry
+                .prepare(&mut saved_low, || {
+                    ScanStop::finish(enumeration_refutes_plain(rows, &triggers, &s))
+                })?
+                .unwrap_or(false),
     );
     let mut pick = 0;
     let medium_plain = large_ontology && rows.len() <= 40_960 && plain_roles && allow_tableau;
@@ -6662,7 +7179,10 @@ fn classify_inner(
     let mut plain_consec_rejected = 0usize;
     let mut seen_plain = SeenUppers::new(&meter);
     while pick < picks {
-        let Some((mut owned, width)) = variant(&triggers, true, pick, None, None, &s)? else {
+        let Some((mut owned, width)) = retry.prepare(&mut saved_low, || {
+            variant(&triggers, true, pick, None, None, &s)
+        })?
+        else {
             break;
         };
         picks = width.clamp(1, UPPERS);
@@ -6690,7 +7210,9 @@ fn classify_inner(
             && counting.get()
             && !initial_lower.get()
             && plain_pair::eligible(limits)
-            && let Some((mut other, width)) = variant(&triggers, true, pick, None, None, &s)?
+            && let Some((mut other, width)) = retry.prepare(&mut saved_low, || {
+                variant(&triggers, true, pick, None, None, &s)
+            })?
         {
             let other_bytes = heap(&other) + vec_bytes(&other);
             sort(&mut other, limits)?;
@@ -6723,7 +7245,13 @@ fn classify_inner(
             drop(other);
             meter.free(other_bytes);
         }
-        let outcome = run_on_outcome(&base, &owned, &[], true, &mut effort.runs)?;
+        let outcome = retry_without_lower(
+            &mut saved_low,
+            &released_lower,
+            &s,
+            |outcome| matches!(outcome, RunOutcome::Memory),
+            || run_on_outcome(&base, &owned, &[], true, &mut effort.runs),
+        )?;
         meter.free(owned_after_heap + owned_before_vec);
         drop(owned);
         let (up, _, tax, _, _) = match outcome {
@@ -6740,34 +7268,38 @@ fn classify_inner(
             }
             RunOutcome::Memory => break,
         };
-        let from = meter.mark();
-        s.grow(tax.estimated_bytes())?;
-        let Some(types) = types(&up.sat, &tax, &individuals, false, &s)? else {
+        let Some(types) = retry.prepare(&mut saved_low, || {
+            s.grow(tax.estimated_bytes())?;
+            types(&up.sat, &tax, &individuals, false, &s)
+        })?
+        else {
             return Ok(None);
         };
-        let state = up.held.bytes;
         drop(up);
-        let Some(rows) = closure(&tax, false, &s)? else {
+        let Some(rows) = retry.prepare(&mut saved_low, || closure(&tax, false, &s))? else {
             return Ok(None);
         };
-        let bytes = (meter.mark() + state).saturating_sub(from);
-        s.push(
-            &mut uppers,
-            Upper {
-                tax,
-                rows,
-                types,
-                probed: false,
-                own: false,
-                direct: Box::default(),
-                bytes,
-            },
-        )?;
+        let bytes = tax
+            .estimated_bytes()
+            .saturating_add(vec_bytes(&types))
+            .saturating_add(closure_bytes(&rows));
+        retry.prepare(&mut saved_low, || s.reserve(&mut uppers, 1))?;
+        uppers.push(Upper {
+            tax,
+            rows,
+            types,
+            probed: false,
+            own: false,
+            direct: Box::default(),
+            bytes,
+        });
         // An upper bound that adds no class to a row of the lower bound and no type
         // to an individual closes the bounds, and a further pick could only repeat
         // that. The check reads every row, so only a small taxonomy makes it early.
         if pick < picks && (medium_plain || low_tax.nodes().len() <= CLOSED_EARLY_NODES) {
-            let Some((now_open, now_apart)) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s)?
+            let Some((now_open, now_apart)) = retry.prepare(&mut saved_low, || {
+                gaps(&low_tax, &low_rows, &low_types, &uppers, &s)
+            })?
             else {
                 return Ok(None);
             };
@@ -6795,7 +7327,10 @@ fn classify_inner(
     let (mut open, mut apart) = if uppers.is_empty() {
         (Vec::new(), true)
     } else {
-        let Some(found) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s)? else {
+        let Some(found) = retry.prepare(&mut saved_low, || {
+            gaps(&low_tax, &low_rows, &low_types, &uppers, &s)
+        })?
+        else {
             return Ok(None);
         };
         found
@@ -6820,73 +7355,96 @@ fn classify_inner(
         if open.is_empty() && !apart {
             break;
         }
-        let common = Common {
-            tax: &low_tax,
-            rows: &low_rows,
-            names: &individuals,
-            types: &low_types,
-            s: &s,
-            stopped: RefCell::new(None),
-        };
-        let Some((refined, _)) = variant(&triggers, false, 0, Some(&common), None, &s)? else {
-            return Ok(None);
-        };
-        let Some(mut refined) = split::counts(rows, refined, &low_tax, &low_rows, &s)? else {
-            return Ok(None);
-        };
-        // The clauses that are Horn, which the ontology entails as it entails the axioms
-        // they were read from, and the lemmas of the clauses that are not.
-        if round == 0 {
-            let mark = meter.mark();
-            let clauses = guarded::clauses(&triggers, guarded::Deep::Nested, &s);
-            let held = Held {
-                meter: &meter,
-                bytes: meter.mark() - mark,
+        // Build the delta and any first-round clause cache together. A
+        // failed attempt must drop both before the meter rolls back.
+        let Some((more, clauses)) = retry.prepare(&mut saved_low, || {
+            let common = Common {
+                tax: &low_tax,
+                rows: &low_rows,
+                names: &individuals,
+                types: &low_types,
+                s: &s,
+                stopped: RefCell::new(None),
             };
-            read = clauses?.map(|clauses| (clauses, held));
-        }
-        if let Some((read, _)) = &read {
-            if round == 0 {
-                for k in &read.horn {
-                    s.grow(dl_reduce::axiom_retained_heap_bytes(k))?;
-                    s.push(&mut refined, k.clone())?;
+            let Some((refined, _)) = variant(&triggers, false, 0, Some(&common), None, &s)? else {
+                return Ok(None);
+            };
+            let Some(mut refined) = split::counts(rows, refined, &low_tax, &low_rows, &s)? else {
+                return Ok(None);
+            };
+            // The clauses that are Horn, which the ontology entails as it entails the axioms
+            // they were read from, and the lemmas of the clauses that are not.
+            let clauses = if round == 0 {
+                let mark = meter.mark();
+                let clauses = guarded::clauses(&triggers, guarded::Deep::Nested, &s);
+                let held = Held {
+                    meter: &meter,
+                    bytes: meter.mark().saturating_sub(mark),
+                };
+                clauses?.map(|clauses| (clauses, held))
+            } else {
+                None
+            };
+            if let Some((read, _)) = clauses.as_ref().or(read.as_ref()) {
+                if round == 0 {
+                    for (i, k) in read.horn.iter().enumerate() {
+                        if i.is_multiple_of(64) {
+                            poll(limits)?;
+                        }
+                        s.grow(dl_reduce::axiom_retained_heap_bytes(k))?;
+                        s.push(&mut refined, k.clone())?;
+                    }
+                }
+                #[cfg(test)]
+                tests::pressure(tests::Stage::Refinement, &s)?;
+                let mut lemma_axioms: Vec<&K> = Vec::new();
+                let mut lemma_axioms_held = Held::new(&meter);
+                lemma_axioms_held.reserve_vec(
+                    &mut lemma_axioms,
+                    base.len().saturating_add(lower.len()),
+                    &s,
+                )?;
+                lemma_axioms.extend(base.iter().copied());
+                lemma_axioms.extend(lower.iter());
+                let lemmas =
+                    guarded::lemmas(read, &lemma_axioms, &triggers, &common, refined.len(), &s)?;
+                drop(lemma_axioms);
+                drop(lemma_axioms_held);
+                if let Some(lemmas) = lemmas {
+                    lemmas.transfer_into(&mut refined, &s)?;
                 }
             }
-            let mut lemma_axioms: Vec<&K> = Vec::new();
-            let mut lemma_axioms_held = Held::new(&meter);
-            lemma_axioms_held.reserve_vec(&mut lemma_axioms, base.len() + lower.len(), &s)?;
-            lemma_axioms.extend(base.iter().copied());
-            lemma_axioms.extend(lower.iter());
-            let lemmas =
-                guarded::lemmas(read, &lemma_axioms, &triggers, &common, refined.len(), &s)?;
-            drop(lemma_axioms);
-            drop(lemma_axioms_held);
-            if let Some(lemmas) = lemmas {
-                lemmas.transfer_into(&mut refined, &s)?;
+            // a lower bound keeps what the earlier ones held, so that the bounds only grow
+            let refined_bytes = heap(&refined).saturating_add(vec_bytes(&refined));
+            let have_bytes = lower.len().saturating_mul(size_of::<&K>());
+            s.grow(have_bytes)?;
+            let mut have: Vec<&K> = lower.iter().collect();
+            sort(&mut have, limits)?;
+            let mut more: Vec<K> = Vec::new();
+            for k in refined {
+                if !s.spend_with_poll_interval(1, 64)? {
+                    return Ok(None);
+                }
+                if already_entailed_by_low(&k, &low_tax, &low_rows) {
+                    continue;
+                }
+                if have.binary_search(&&k).is_err() {
+                    s.grow(dl_reduce::axiom_retained_heap_bytes(&k))?;
+                    s.push(&mut more, k)?;
+                }
             }
+            drop(have);
+            sort(&mut more, limits)?;
+            more.dedup();
+            meter.free(refined_bytes.saturating_add(have_bytes));
+            Ok(Some((more, clauses)))
+        })?
+        else {
+            return Ok(None);
+        };
+        if round == 0 {
+            read = clauses;
         }
-        // a lower bound keeps what the earlier ones held, so that the bounds only grow
-        let refined_bytes = heap(&refined) + vec_bytes(&refined);
-        s.grow(lower.len() * size_of::<&K>())?;
-        let mut have: Vec<&K> = lower.iter().collect();
-        sort(&mut have, limits)?;
-        let mut more: Vec<K> = Vec::new();
-        for k in refined {
-            if !s.spend(1)? {
-                return Ok(None);
-            }
-            if already_entailed_by_low(&k, &low_tax, &low_rows) {
-                continue;
-            }
-            if have.binary_search(&&k).is_err() {
-                s.grow(dl_reduce::axiom_retained_heap_bytes(&k))?;
-                s.push(&mut more, k)?;
-            }
-        }
-        drop(have);
-        sort(&mut more, limits)?;
-        more.dedup();
-        meter.free(refined_bytes + lower.len() * size_of::<&K>());
         if more.is_empty() {
             break;
         }
@@ -6955,7 +7513,7 @@ fn classify_inner(
             drop(next);
             None
         };
-        let Some(rows) = closure(&tax, false, &s)? else {
+        let Some(rows) = retry.prepare(&mut saved_low, || closure(&tax, false, &s))? else {
             return Ok(None);
         };
         let prev_nodes = low_tax.nodes().len();
@@ -6968,8 +7526,14 @@ fn classify_inner(
                 .saturating_add(closure_bytes(&low_rows))
                 .saturating_add(vec_bytes(&low_types)),
         );
-        for k in more {
-            s.push(&mut lower, k)?;
+        for (i, k) in more.into_iter().enumerate() {
+            if i.is_multiple_of(64) {
+                poll(limits)?;
+            }
+            if lower.len() == lower.capacity() {
+                retry.prepare(&mut saved_low, || s.reserve(&mut lower, 1))?;
+            }
+            lower.push(k);
         }
         low_tax = tax;
         low_rows = rows;
@@ -6983,7 +7547,9 @@ fn classify_inner(
             }
             continue;
         }
-        let Some((now_open, now_apart)) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s)?
+        let Some((now_open, now_apart)) = retry.prepare(&mut saved_low, || {
+            gaps(&low_tax, &low_rows, &low_types, &uppers, &s)
+        })?
         else {
             return Ok(None);
         };
@@ -6999,7 +7565,7 @@ fn classify_inner(
     if warm
         && saved_low
             .as_ref()
-            .is_some_and(|(low, _, _)| low.held.bytes > 768 << 20)
+            .is_some_and(|(low, _, _)| limits.horn_memory.is_some() || low.held.bytes > 768 << 20)
     {
         let (low, _, _) = saved_low.take().unwrap();
         let bytes = low.held.bytes;
@@ -7150,6 +7716,14 @@ fn classify_inner(
             {
                 return Ok(None);
             }
+            let before_groups = meter.mark();
+            if cache && low_tax.nodes().len() >= MIN_CLASSES && !plain.prepare_groups(&s)? {
+                return Ok(None);
+            }
+            // Preparation can decline its optional grant and still succeed.
+            // Only an admitted recipe table can free space on a second pass.
+            let grouped = meter.mark() > before_groups;
+            retry_uncached.set(grouped);
             // a guarded union takes a disjunct by an order that each bound moves
             let orders = if split::covers(&heads) {
                 split::COVERS
@@ -7211,7 +7785,7 @@ fn classify_inner(
             // picks without `root_alt` when headroom permits, avoiding rescanning the full
             // base ontology and regenerating class/individual marks on every split run.
             let mut base_marked: Option<(split::Marked<'_>, usize)> = None;
-            let mut cache_base_marked = limits.charge.is_none();
+            let mut cache_base_marked = cache && limits.charge.is_none();
             enum SplitRun {
                 Ran {
                     width: usize,
@@ -7260,6 +7834,9 @@ fn classify_inner(
                 {
                     return Ok(SplitRun::Stop);
                 }
+                // Arm the retry before building even the first pick buffer.
+                // Disarm it below before the cap can change.
+                retry_uncached.set(grouped || partitioned || pre_base_marked.is_some());
                 let mut alt_held = Held::new(&meter);
                 let mut alt_zones = Vec::new();
                 if root_alt_mode.is_some() {
@@ -7289,6 +7866,8 @@ fn classify_inner(
                     drop(parted);
                     return Ok(SplitRun::Duplicate { width: 1 });
                 }
+                #[cfg(test)]
+                tests::pressure(tests::Stage::Split, &s)?;
                 s.grow(parted.len() * size_of::<&K>())?;
                 let refs: Vec<&K> = parted.iter().collect();
                 let Some((mut owned, width)) = variant(
@@ -7363,9 +7942,6 @@ fn classify_inner(
                     && cache_base_marked
                     && (base_marked.is_some()
                         || limits.max_memory.is_none_or(|m| beside(&meter) <= m / 2));
-                // Only retry while preparing or running a pick, before it
-                // can change the intersection of the upper bounds.
-                retry_uncached.set(partitioned || pre_base_marked.is_some());
                 let (outcome, classes_only) = loop {
                     if partitioned
                         && cap.count > 0
@@ -8490,8 +9066,8 @@ fn classify_inner(
             drop(seen_split);
             Ok(Some(()))
         };
-        // The locality index borrows the marked axioms. Leave their common
-        // scope and release both charges before retrying without the cache.
+        // Leave the round's scope to release recipes, marked axioms and
+        // their borrowing locality index before retrying without caches.
         // Keep every completed fold and the work already spent.
         for cache in [true, false] {
             let mark = meter.mark();

@@ -213,6 +213,21 @@ fn instances(
 ) -> Result<Option<Vec<Vec<u32>>>, Error> {
     let mut scratch = Held::new(s.meter);
     let mut seeds = Vec::new();
+    let same = tax.shares_storage(low);
+    let mut index = Held::new(s.meter);
+    let mut translated = Vec::new();
+    if !same
+        && types.len() >= low.nodes().len().max(MIN_CLASSES)
+        && index
+            .reserve_vec(&mut translated, low.nodes().len(), s)
+            .is_ok()
+    {
+        translated.resize(low.nodes().len(), None);
+        fill_rows(&mut translated, s.limits, MIN_CLASSES, |n, slot| {
+            *slot = low.node(n).classes.first().and_then(|c| tax.node_of(c));
+            Ok(())
+        })?;
+    }
     for &pair in types {
         if !s.spend(1)? {
             return Ok(None);
@@ -222,14 +237,18 @@ fn instances(
         if n == TOP_NODE {
             continue;
         }
-        let Some(c) = low.node(n).classes.first() else {
-            return Ok(None);
+        let node = if same {
+            low.node(n).classes.first().map(|_| n)
+        } else if translated.is_empty() {
+            low.node(n).classes.first().and_then(|c| tax.node_of(c))
+        } else {
+            translated[n]
         };
-        let Some(node) = tax.node_of(c) else {
-            return Ok(None);
-        };
+        let Some(node) = node else { return Ok(None) };
         scratch.push_vec(&mut seeds, (i, node), s)?;
     }
+    drop(translated);
+    drop(index);
     for k in proved {
         if !s.spend(1)? {
             return Ok(None);

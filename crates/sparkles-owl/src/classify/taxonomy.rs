@@ -1199,33 +1199,46 @@ pub(super) fn build_with_retained(
             at.capacity()
                 .saturating_mul(std::mem::size_of::<(u32, u32)>()),
         );
-    for (idx, node) in nodes.iter().enumerate() {
-        if idx.is_multiple_of(POLL_EVERY) && stop() {
-            return Err(Halt::Stopped);
+    // All class, parent and child ranges are final. Reduce their sizes
+    // independently without building another list of per-node counts.
+    let payload = std::sync::atomic::AtomicUsize::new(0);
+    super::par_chunks_at(&mut nodes, threads, super::MIN_CLASSES, |_, chunk| {
+        let mut bytes = 0usize;
+        for (i, node) in chunk.iter().enumerate() {
+            if i.is_multiple_of(64) && halt(0) {
+                return;
+            }
+            bytes = bytes
+                .saturating_add(
+                    node.classes
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Class>()),
+                )
+                .saturating_add(
+                    node.parents
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<usize>()),
+                )
+                .saturating_add(
+                    node.children
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<usize>()),
+                );
+            for (j, c) in node.classes.iter().enumerate() {
+                if j % 64 == 63 && halt(0) {
+                    return;
+                }
+                bytes = bytes.saturating_add(c.as_str().len());
+            }
         }
-        est_bytes = est_bytes
-            .saturating_add(
-                node.classes
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Class>()),
-            )
-            .saturating_add(
-                node.classes
-                    .iter()
-                    .map(|c| c.as_str().len())
-                    .fold(0usize, usize::saturating_add),
-            )
-            .saturating_add(
-                node.parents
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<usize>()),
-            )
-            .saturating_add(
-                node.children
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<usize>()),
-            );
+        let _ = payload.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_add(bytes))
+        });
+    });
+    if stopped.load(Ordering::Relaxed) {
+        return Err(Halt::Stopped);
     }
+    est_bytes = est_bytes.saturating_add(payload.into_inner());
     let inner = std::sync::Arc::new(TaxonomyData::new(nodes, at, est_bytes));
     let retained = if retain && !close {
         RetainedTaxonomy::capture(k, &classes, &inner, retained_top_subs, bytes, stop, budget)?

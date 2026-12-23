@@ -716,6 +716,9 @@ pub(super) struct Plain<'a> {
     /// whether the classes of a node have a probe
     probed: Vec<bool>,
     passive: Vec<bool>,
+    // Built after isolation and scoped to this immutable lower quotient.
+    recipes: Vec<Recipe>,
+    real: Vec<bool>,
     /// for each pair of slots, whether a later witness of the first takes the part of
     /// the same number in the second
     aligned: Vec<bool>,
@@ -734,7 +737,133 @@ pub(super) struct Plain<'a> {
     names: Option<NameIndex>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Recipe {
+    made: bool,
+    full_span: bool,
+    probe: Guards,
+    stated: Guards,
+}
+
+/// One bit per zone. Larger sets retain the unrestricted marking walk.
+/// Emit non-default guards in zone order before compressing default spans.
+#[derive(Clone, Copy, Default)]
+struct Guards {
+    default: u32,
+    other: u32,
+}
+
+impl Guards {
+    const WIDTH: usize = u32::BITS as usize;
+
+    fn add(&mut self, z: usize, default: bool) {
+        if default {
+            self.default |= 1 << z;
+        } else {
+            self.other |= 1 << z;
+        }
+    }
+
+    fn emit(self, zones: &[Zone], out: &mut Vec<C>) {
+        let mut bits = self.other;
+        while bits != 0 {
+            let z = bits.trailing_zeros() as usize;
+            out.push(guard(z, !zones[z].all_few));
+            bits &= bits - 1;
+        }
+        if self.default != 0 {
+            let wants: [bool; Self::WIDTH] = std::array::from_fn(|z| self.default & (1 << z) != 0);
+            spans(0, zones.len(), &wants, out);
+        }
+    }
+}
+
 impl Plain<'_> {
+    /// Default marks depend only on the frozen quotient and zones.
+    /// Re-evaluate that part whenever the pick can withdraw a parent mark.
+    pub(super) fn prepare_groups(&mut self, s: &Scratch<'_>) -> Result<bool, Error> {
+        let nodes = self.tax.nodes();
+        let mut held = Held::new(s.meter);
+        if held
+            .grow(
+                nodes
+                    .len()
+                    .saturating_mul(size_of::<Recipe>() + size_of::<bool>()),
+                s,
+            )
+            .is_err()
+        {
+            return Ok(true);
+        }
+        let small = self.zones.len() <= Guards::WIDTH;
+        for (x, node) in nodes.iter().enumerate() {
+            let mut work = 1usize
+                .saturating_add(node.parents.len())
+                .saturating_add(node.classes.len());
+            if small && !self.quiet[x] {
+                work = work.saturating_add(
+                    self.zones
+                        .len()
+                        .saturating_mul(node.parents.len().saturating_add(1)),
+                );
+            }
+            if !s.spend_with_poll_interval(work, 64)? {
+                return Ok(false);
+            }
+        }
+        let mut real = vec![false; nodes.len()];
+        let mut recipes = vec![Recipe::default(); nodes.len()];
+        let limits = s.limits;
+        fill_rows(&mut real, limits, MIN_CLASSES, |x, slot| {
+            let mut scan = TerminologyScan { limits, steps: 0 };
+            if x != self.bottom && !self.passive(x) {
+                for c in &nodes[x].classes {
+                    scan.step()?;
+                    if !guarded::ours(c.as_str()) && c.as_str() != crate::vocab::OWL_THING {
+                        *slot = true;
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        fill_rows(&mut recipes, limits, MIN_CLASSES, |x, r| {
+            r.made = self.made_roles.is_none() && !self.above[x];
+            r.full_span = !self.zones.is_empty() && self.quiet[x];
+            if small && !self.quiet[x] {
+                let mut scan = TerminologyScan { limits, steps: 0 };
+                'zones: for (z, zone) in self.zones.iter().enumerate() {
+                    scan.step()?;
+                    if let Some(few) = zone.needs(x) {
+                        r.probe.add(z, few == zone.all_few);
+                    }
+                    let Some(want) = zone.stated(x) else { continue };
+                    for &p in &nodes[x].parents {
+                        scan.step()?;
+                        if real[p] && zone.stated(p) == Some(want) {
+                            continue 'zones;
+                        }
+                    }
+                    r.stated.add(z, want == zone.all_few);
+                }
+            }
+            for (i, &p) in nodes[x].parents.iter().enumerate() {
+                if i % 64 == 63 {
+                    poll(limits)?;
+                }
+                if real[p] {
+                    r.made &= self.above[p];
+                    r.full_span &= !self.quiet[p];
+                }
+            }
+            Ok(())
+        })?;
+        self.real = real;
+        self.recipes = recipes;
+        held.bytes = 0;
+        Ok(true)
+    }
+
     /// The node of a class in the lower bound's taxonomy, as [`Taxonomy::node_of`]
     /// gives it.
     fn node_of(&self, k: &Class) -> Option<usize> {
@@ -844,7 +973,13 @@ impl Plain<'_> {
             out.push(made());
         }
         if !self.quiet[x] {
-            self.guards(&|zone| zone.needs(x), out);
+            if let Some(recipe) = self.recipes.get(x)
+                && self.zones.len() <= Guards::WIDTH
+            {
+                recipe.probe.emit(&self.zones, out);
+            } else {
+                self.guards(&|zone| zone.needs(x), out);
+            }
         }
     }
 
@@ -4205,6 +4340,8 @@ fn plain_inner<'a>(
     drop((fillers, leaders, slot_scratch));
     Ok(Some(Plain {
         passive: Vec::new(),
+        recipes: Vec::new(),
+        real: Vec::new(),
         tax,
         bottom,
         above,
@@ -4748,7 +4885,7 @@ pub(super) struct Groups<'a, 'm> {
     plain: &'a Plain<'a>,
     alt: Option<&'a RootAlt>,
     affected: Option<&'a [bool]>,
-    has_real_class: Vec<bool>,
+    has_real_class: std::borrow::Cow<'a, [bool]>,
     marks: Vec<C>,
     fill_marks: Vec<C>,
     stated: Vec<C>,
@@ -4763,22 +4900,27 @@ impl<'a, 'm> Groups<'a, 'm> {
         s: &Scratch<'m>,
     ) -> Result<Self, ScanStop> {
         let mut held = Held::new(s.meter);
-        let mut has_real_class = Vec::new();
-        held.reserve_vec(&mut has_real_class, plain.tax.nodes().len(), s)?;
-        for (x, node) in plain.tax.nodes().iter().enumerate() {
-            s.scan_step()?;
-            let mut real = false;
-            if x != plain.bottom && !plain.passive(x) {
-                for c in &node.classes {
-                    s.scan_step()?;
-                    if !guarded::ours(c.as_str()) && c.as_str() != crate::vocab::OWL_THING {
-                        real = true;
-                        break;
+        let has_real_class = if plain.real.is_empty() {
+            let mut has_real_class = Vec::new();
+            held.reserve_vec(&mut has_real_class, plain.tax.nodes().len(), s)?;
+            for (x, node) in plain.tax.nodes().iter().enumerate() {
+                s.scan_step()?;
+                let mut real = false;
+                if x != plain.bottom && !plain.passive(x) {
+                    for c in &node.classes {
+                        s.scan_step()?;
+                        if !guarded::ours(c.as_str()) && c.as_str() != crate::vocab::OWL_THING {
+                            real = true;
+                            break;
+                        }
                     }
                 }
+                has_real_class.push(real);
             }
-            has_real_class.push(real);
-        }
+            std::borrow::Cow::Owned(has_real_class)
+        } else {
+            std::borrow::Cow::Borrowed(plain.real.as_slice())
+        };
         let mut marks = Vec::new();
         let mut fill_marks = Vec::new();
         let mut stated = Vec::new();
@@ -4902,7 +5044,10 @@ impl<'a, 'm> Groups<'a, 'm> {
             steps: 0,
         };
         let mut needs_made = false;
-        if plain.made_roles.is_none() && !plain.above[x] {
+        let recipe = plain.recipes.get(x);
+        if let Some(r) = recipe {
+            needs_made = r.made;
+        } else if plain.made_roles.is_none() && !plain.above[x] {
             if !s.spend(node.parents.len())? {
                 return Ok(false);
             }
@@ -4919,7 +5064,12 @@ impl<'a, 'm> Groups<'a, 'm> {
             }
         }
         let mut needs_full_span = false;
-        if count > 0 && plain.quiet[x] && !open_anc {
+        if let Some(r) = recipe
+            && root_alt.is_none()
+            && plain.quiet[x]
+        {
+            needs_full_span = r.full_span;
+        } else if count > 0 && plain.quiet[x] && !open_anc {
             if !s.spend(node.parents.len())? {
                 return Ok(false);
             }
@@ -4937,6 +5087,11 @@ impl<'a, 'm> Groups<'a, 'm> {
             if !inherited {
                 needs_full_span = true;
             }
+        } else if let Some(r) = recipe
+            && root_alt.is_none()
+            && count <= Guards::WIDTH
+        {
+            r.stated.emit(&plain.zones, stated);
         } else if count > 0 {
             // Admit the whole scan once, then poll across both loops even if
             // a single zone has a very long list of parents to examine.
@@ -5439,7 +5594,7 @@ fn marked_part_inner<'a>(
             if !s.spend(1 + (next - from) + special_work + if any_special { count } else { 0 })? {
                 return Ok(None);
             }
-            if count == 0 && has_made {
+            if has_made && (count == 0 || (has_quiet && !any_special)) {
                 continue;
             }
             let mut tmp = Held::new(s.meter);
@@ -5950,7 +6105,7 @@ mod leaf_tests {
             .partition(|ax| dl::is_horn_polled(ax, &mut || Ok::<(), Error>(())).unwrap());
         let slots = slots(&triggers, &s).unwrap().unwrap();
         let heads = heads(&triggers, true, true, &s).unwrap().unwrap();
-        let plain = plain(
+        let mut plain = plain(
             &slots,
             &heads,
             &base,
@@ -5969,6 +6124,16 @@ mod leaf_tests {
         let mut cap = Cap::new(n, &s).unwrap();
         cap.extras.fill(Some(Vec::new()));
         cap.extras[child] = None;
+        let uncached = marked(&base, &[], &slots, &plain, None, &[], &[], &[], &s)
+            .unwrap()
+            .unwrap()
+            .owned;
+        assert!(plain.prepare_groups(&s).unwrap());
+        let cached = marked(&base, &[], &slots, &plain, None, &[], &[], &[], &s)
+            .unwrap()
+            .unwrap()
+            .owned;
+        assert_eq!(uncached, cached);
         let local = LocalBase::build(&base, &slots, &plain, &cap, &rows, &s)
             .unwrap()
             .unwrap();

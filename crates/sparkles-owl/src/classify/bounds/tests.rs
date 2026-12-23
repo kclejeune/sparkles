@@ -7803,3 +7803,545 @@ fn picked_index_refusal_keeps_ill_typed_literal_nonlocals() {
         }
     }
 }
+
+#[test]
+fn review_types_stop_sizing_repeated_contexts_at_work_limit() {
+    let limits = Limits {
+        threads: 4,
+        ..Limits::default()
+    };
+    let axioms = ontology("SubClassOf(:A :B) SubClassOf(:B :C) ClassAssertion(:A :i)");
+    let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (_, sat) = classify(&refs, &limits);
+    let mut repeated = Vec::new();
+    sat.try_visit_met_individuals(
+        || Ok::<_, Error>(()),
+        |ex, _| {
+            repeated.resize(MIN_AXIOMS, ex);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(repeated.len(), MIN_AXIOMS);
+    let map = vec![0; sat.interner.nodes.len()];
+    for left in [1, MIN_AXIOMS] {
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(ROW_WORK - left),
+        };
+        SIZED_ROWS.set(0);
+        let result = type_ranges(&sat, &repeated, &[0], 1, &map, &s).unwrap();
+        assert!(
+            result.is_none(),
+            "{} rows, peak {}",
+            SIZED_ROWS.get(),
+            meter.peak()
+        );
+        assert!(SIZED_ROWS.get() <= left.div_ceil(2));
+        assert!(meter.peak() <= 256);
+        assert_eq!(meter.live(), 0);
+        assert_eq!(s.work.get(), ROW_WORK - left);
+    }
+}
+
+#[test]
+fn review_leaves_stop_sizing_overlapping_rows_at_work_limit() {
+    let limits = Limits {
+        threads: 8,
+        ..Limits::default()
+    };
+    let n = MIN_CLASSES + 4;
+    let mut above = Ancestors::new(n);
+    above.ids.extend(4..n as u32);
+    above.ranges[2] = 0..MIN_CLASSES;
+    above.ranges[3] = 0..MIN_CLASSES;
+    let nodes = vec![
+        taxonomy::Node {
+            classes: Vec::new(),
+            parents: vec![2, 3],
+            children: Vec::new()
+        };
+        n
+    ];
+    let mut state = vec![3; n];
+    state[..4].fill(2);
+    for left in [1, MIN_CLASSES] {
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(ROW_WORK - left),
+        };
+        SIZED_ROWS.set(0);
+        assert!(!close_leaves(&mut above, &state, &nodes, &[], MIN_CLASSES, &s).unwrap());
+        assert!(
+            SIZED_ROWS.get() <= 1,
+            "{} rows, peak {}",
+            SIZED_ROWS.get(),
+            meter.peak()
+        );
+        assert!(
+            meter.peak()
+                <= if left == 1 {
+                    0
+                } else {
+                    MIN_CLASSES * size_of::<(usize, Vec<u32>)>()
+                }
+        );
+        assert_eq!(meter.live(), 0);
+        assert_eq!(s.work.get(), ROW_WORK - left);
+        assert_eq!(above.ids.len(), MIN_CLASSES);
+    }
+}
+
+fn review_retry(upper: bool) {
+    use std::sync::Arc;
+    let mut axioms = ontology(
+        "SubClassOf(:A ObjectSomeValuesFrom(:p :B)) SubClassOf(:A ObjectAllValuesFrom(:p :C))",
+    );
+    for n in 0..256 {
+        axioms.push(Axiom::sub_class_of(class(&format!("X{n}")), class("A")));
+    }
+    let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let run = |retain: bool, pool: bool, limit: usize| {
+        let paid = Arc::new(AtomicUsize::new(0));
+        let charges = paid.clone();
+        let limits = Limits {
+            threads: 1,
+            horn_memory: Some(if pool { 128 << 20 } else { limit }),
+            max_memory: (!pool).then_some(limit),
+            charge: Some(Arc::new(move |n| {
+                charges
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        v.checked_add(n).filter(|&p| p <= limit)
+                    })
+                    .is_ok()
+            })),
+            ..Limits::default()
+        };
+        let session = Session {
+            limits: &limits,
+            admitted: &Arc::new(AtomicUsize::new(0)),
+            held: 0,
+            peak: Cell::new(0),
+            defer: Cell::new(false),
+        };
+        let accept = |n| session.accept(n);
+        let meter = Meter::new(Some(&accept));
+        let s = Scratch {
+            limits: &limits,
+            meter: &meter,
+            work: Cell::new(0),
+        };
+        let mut sat = Saturation::new();
+        sat.horn_lower = true;
+        let (ok, tax, stats) = horn_delta::bounded(&session, |inner| {
+            inner.exact(&mut sat, &refs, None, 0, true)
+        })
+        .unwrap()
+        .unwrap();
+        assert!(ok);
+        let mut held = Held::new(&meter);
+        let state = stats.memory - stats.taxonomy_memory + size_of::<Saturation>();
+        held.grow(state, &s).unwrap();
+        let low = Live { sat, held };
+        let mut saved = retain.then_some((low, stats, 0));
+        let released = Cell::new(0);
+        // Leave room for the lower but no room for its additional closure.
+        let beside = if upper {
+            tax.estimated_bytes()
+        } else {
+            session.peak.get()
+                - state
+                - tax.nodes().len()
+                    * (size_of::<std::ops::Range<usize>>() + 1 + size_of::<(u32, u32)>())
+        };
+        s.grow(beside).unwrap();
+        let mut runs = 0;
+        let answer = retry_without_lower(&mut saved, &released, &s, Option::is_none, || {
+            runs += 1;
+            if upper {
+                match component_outcome(
+                    false,
+                    &session,
+                    &refs,
+                    meter.mark(),
+                    true,
+                    true,
+                    None,
+                    &mut 0,
+                )? {
+                    ComponentOutcome::Memory => Ok(None),
+                    ComponentOutcome::Done(_, true, answer, _) => Ok(Some(answer)),
+                    _ => panic!("expected a complete consistent upper"),
+                }
+            } else {
+                let closed = closure(&tax, false, &s)?.unwrap();
+                assert_eq!(closed.above.ranges.len(), tax.nodes().len());
+                assert_eq!(meter.live(), beside + closure_bytes(&closed));
+                Ok(Some(tax.clone()))
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(runs, if retain { 2 } else { 1 });
+        assert_eq!(released.get(), if retain { state } else { 0 });
+        assert!(saved.is_none());
+        assert_eq!(
+            paid.load(Ordering::Relaxed),
+            session.admitted.load(Ordering::Relaxed)
+        );
+        assert!(session.peak.get() <= limit);
+        (answer.nodes().to_vec(), paid.load(Ordering::Relaxed))
+    };
+    let (_, cap) = run(false, false, 128 << 20);
+    for pool in [false, true] {
+        let cold = run(false, pool, cap);
+        assert_eq!(run(true, pool, cap), cold);
+    }
+}
+
+#[test]
+fn review_retry_lower_closure() {
+    review_retry(false);
+}
+
+#[test]
+fn review_retry_plain_upper() {
+    review_retry(true);
+}
+
+#[test]
+fn review_mixed_fold_proposals_never_starve_unknown_rows() {
+    let mut lower = ontology("Declaration(Class(:Z)) Declaration(Class(:T))");
+    for i in 0..MIN_CLASSES {
+        lower.push(Axiom::sub_class_of(class(&format!("X{i}")), class("P")));
+    }
+    let refs: Vec<_> = lower.iter().map(|a| &a.kind).collect();
+    let low = classify(&refs, &Limits::default()).0.taxonomy;
+    let mut added = ontology("SubClassOf(:Z :T) SubClassOf(:Z :P)");
+    for i in 0..MIN_CLASSES / 2 {
+        added.push(Axiom::sub_class_of(class(&format!("X{i}")), class("T")));
+    }
+    let upper: Vec<_> = refs
+        .iter()
+        .copied()
+        .chain(added.iter().map(|a| &a.kind))
+        .collect();
+    let (_, up) = classify(&upper, &Limits::default());
+    let n = low.nodes().len();
+    let z = low.node_of(&class("Z")).unwrap();
+    let t = low.node_of(&class("T")).unwrap() as u32;
+    let proposal = n * size_of::<usize>() + MIN_CLASSES * size_of::<(Ex, u32)>();
+    let run = |threads, limit, refuse| {
+        let ceiling = Cell::new(limit);
+        let accept = |n| n <= ceiling.get();
+        let limits = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let meter = Meter::new(Some(&accept));
+        let s = Scratch {
+            limits: &limits,
+            meter: &meter,
+            work: Cell::new(0),
+        };
+        let rows = closure(&low, false, &s).unwrap().unwrap();
+        let mut cap = Cap::new(n, &s).unwrap();
+        cap.extras.fill(Some(Vec::new()));
+        cap.extras[z] = None;
+        for i in 0..MIN_CLASSES {
+            let x = low.node_of(&class(&format!("X{i}"))).unwrap();
+            assert!(x < z);
+            cap.extras[x] = Some(vec![t]);
+        }
+        let payload = MIN_CLASSES * size_of::<u32>();
+        s.grow(payload).unwrap();
+        cap.bytes += payload;
+        cap.count = 1;
+        cap.open_rows = OpenRows {
+            unsat: 1,
+            satisfiable: MIN_CLASSES,
+            pairs: MIN_CLASSES,
+        };
+        let fold =
+            |cap: &mut Cap| cap.fold_sat(&up, &low, &rows, &[], &[], false, false, false, None, &s);
+        let check = |cap: &Cap| {
+            let pairs: usize = cap.extras.iter().flatten().map(Vec::len).sum();
+            let nonempty = cap
+                .extras
+                .iter()
+                .flatten()
+                .filter(|v| !v.is_empty())
+                .count();
+            assert_eq!(
+                cap.open_work(),
+                (usize::from(cap.extras[z].is_none()), nonempty, pairs, 0)
+            );
+            assert_eq!(
+                cap.bytes,
+                vec_bytes(&cap.extras) + cap.extras.iter().flatten().map(vec_bytes).sum::<usize>()
+            );
+            assert_eq!(meter.live(), closure_bytes(&rows) + cap.bytes);
+            assert!(!cap.broken);
+        };
+        if refuse {
+            assert!(matches!(fold(&mut cap), Err(Error::Memory { .. })));
+            check(&cap);
+            ceiling.set(usize::MAX);
+        }
+        fold(&mut cap).unwrap().unwrap();
+        let base = FOLD_BASE.get();
+        check(&cap);
+        assert_eq!(
+            cap.open_work(),
+            (0, MIN_CLASSES / 2 + 1, MIN_CLASSES / 2 + 2, 0)
+        );
+        let expected = cap.extras.clone();
+        fold(&mut cap).unwrap().unwrap();
+        check(&cap);
+        assert_eq!(cap.extras, expected);
+        (base, expected)
+    };
+    let (base, expected) = run(1, usize::MAX, false);
+    for threads in [4, 8, 1] {
+        for limit in [base + proposal, base + proposal - 1] {
+            assert_eq!(run(threads, limit, false).1, expected);
+        }
+        assert_eq!(run(threads, base, true).1, expected);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    Variant,
+    Gaps,
+    Refinement,
+    Split,
+}
+
+thread_local! {
+    static PRESSURE_BYTES: Cell<usize> = const {Cell::new(0)};
+    static PRESSURE: Cell<Option<(Stage,usize)>> = const {Cell::new(None)};
+    pub(super) static PROPOSAL_WORK: Cell<usize> = const {Cell::new(0)};
+    pub(super) static PROPOSED: Cell<bool> = const {Cell::new(false)};
+}
+
+// Ask the real meter for one byte more than fits on first entry. The
+// identical request on retry succeeds only if the operation released space.
+pub(super) fn pressure(stage: Stage, s: &Scratch<'_>) -> Result<(), Error> {
+    let Some((target, mut bytes)) = PRESSURE.get() else {
+        return Ok(());
+    };
+    if target != stage {
+        return Ok(());
+    }
+    if bytes == 0 {
+        bytes = s.limits.max_memory.unwrap() - s.meter.live() + 1;
+        PRESSURE_BYTES.set(bytes);
+        PRESSURE.set(Some((target, bytes)));
+        let result = s.grow(bytes);
+        assert!(matches!(result, Err(Error::Memory { .. })));
+        return result;
+    }
+    s.grow(bytes)?;
+    s.meter.free(bytes);
+    PRESSURE.set(None);
+    Ok(())
+}
+
+fn check_retained_preparation(stage: Stage) {
+    use std::sync::Arc;
+    let axioms = ontology(
+        "InverseObjectProperties(:p :q)
+        SubClassOf(:X ObjectUnionOf(:Y :Z)) SubClassOf(:Y :V) SubClassOf(:Z :V)
+        Declaration(Class(:Padding))",
+    );
+    let mut rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let declaration = *rows
+        .iter()
+        .find(|a| matches!(a, K::Declaration(_)))
+        .unwrap();
+    rows.resize(10_000, declaration);
+    let run = |warm: bool, pressure: usize| {
+        let cap = 64 << 20;
+        let paid = Arc::new(AtomicUsize::new(0));
+        let charges = paid.clone();
+        let limits = Limits {
+            threads: 1,
+            max_memory: Some(cap),
+            horn_memory: warm.then_some(cap),
+            charge: Some(Arc::new(move |n| {
+                charges
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+                        p.checked_add(n).filter(|&total| total <= cap)
+                    })
+                    .is_ok()
+            })),
+            ..Limits::default()
+        };
+        let session = Session {
+            limits: &limits,
+            admitted: &Arc::new(AtomicUsize::new(0)),
+            held: 0,
+            peak: Cell::new(0),
+            defer: Cell::new(false),
+        };
+        let mut sat = Saturation::new();
+        PRESSURE.set(Some((stage, pressure)));
+        let (ok, tax, _) = classify_inner(
+            &mut sat,
+            &rows,
+            &session,
+            0,
+            true,
+            &mut Effort::default(),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(ok && sat.excluded().is_empty());
+        assert!(tax.is_subclass(&class("X"), &class("V")));
+        assert_eq!(PRESSURE.get(), None, "missed {stage:?}");
+        let credit = paid.load(Ordering::Relaxed);
+        assert_eq!(credit, session.admitted.load(Ordering::Relaxed));
+        assert_eq!(credit, session.peak.get());
+        (tax.nodes().to_vec(), credit)
+    };
+    let result = run(true, 0);
+    assert_eq!(result, run(false, PRESSURE_BYTES.get()));
+}
+
+#[test]
+fn retry_preparation_upper_variant() {
+    check_retained_preparation(Stage::Variant);
+}
+#[test]
+fn retry_preparation_gap_comparison() {
+    check_retained_preparation(Stage::Gaps);
+}
+#[test]
+fn retry_preparation_refinement() {
+    check_retained_preparation(Stage::Refinement);
+}
+
+#[test]
+fn retry_preparation_split_without_recipes() {
+    let mut axioms=ontology("EquivalentClasses(:Pair ObjectIntersectionOf(:Holder ObjectMaxCardinality(2 :r :Filler) ObjectMinCardinality(2 :r :Filler)))
+         SubClassOf(:Filler :U) EquivalentClasses(:U ObjectUnionOf(:D1 :D2))
+         SubClassOf(:D1 :Tag1) SubClassOf(:D2 :Tag2)");
+    for i in 0..MIN_CLASSES {
+        axioms.push(Axiom::sub_class_of(
+            class(&format!("Side{i}")),
+            class("Side"),
+        ));
+    }
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        threads: 1,
+        max_memory: Some(128 << 20),
+        ..tight()
+    };
+    let run = || {
+        let mut sat = Saturation::new();
+        let mut effort = Effort::default();
+        let session = Session {
+            limits: &limits,
+            admitted: &std::sync::Arc::new(AtomicUsize::new(0)),
+            held: 0,
+            peak: Cell::new(0),
+            defer: Cell::new(false),
+        };
+        let (ok, tax, _) = classify_inner(
+            &mut sat,
+            &rows,
+            &session,
+            0,
+            true,
+            &mut effort,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            ok && effort.split > 0,
+            "{ok} {} {:?}",
+            effort.split,
+            PRESSURE.get()
+        );
+        assert!(session.peak.get() <= limits.max_memory.unwrap());
+        tax.nodes().to_vec()
+    };
+    let expected = run();
+    PRESSURE.set(Some((Stage::Split, 0)));
+    assert_eq!(run(), expected);
+    assert_eq!(PRESSURE.get(), None);
+}
+
+#[test]
+fn retry_preparation_proposals_obey_row_work_and_worlds() {
+    let mut axioms = ontology("Declaration(Class(:A))");
+    for i in 0..MIN_CLASSES {
+        axioms.push(Axiom::sub_class_of(class(&format!("X{i}")), class("P")));
+    }
+    let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        threads: 4,
+        ..Limits::default()
+    };
+    let (out, mut up) = classify(&refs, &limits);
+    let low = &out.taxonomy;
+    let a = low.node_of(&class("A")).unwrap();
+    let targets: Vec<_> = (0..MIN_CLASSES)
+        .map(|i| low.node_of(&class(&format!("X{i}"))).unwrap() as u32)
+        .collect();
+    let run = |up: &Saturation, spent: usize, expected: bool| {
+        let meter = Meter::new(None);
+        let s = Scratch {
+            limits: &limits,
+            meter: &meter,
+            work: Cell::new(0),
+        };
+        let rows = closure(low, false, &s).unwrap().unwrap();
+        let mut cap = Cap::new(low.nodes().len(), &s).unwrap();
+        cap.extras.fill(Some(Vec::new()));
+        cap.extras[a] = Some(targets.clone());
+        s.grow(vec_bytes(&targets)).unwrap();
+        cap.bytes += vec_bytes(&targets);
+        cap.count = 1;
+        cap.open_rows = OpenRows {
+            unsat: 0,
+            satisfiable: 1,
+            pairs: MIN_CLASSES,
+        };
+        s.work.set(spent);
+        PROPOSAL_WORK.set(usize::MAX);
+        let result = cap
+            .fold_sat(up, low, &rows, &[], &[], false, false, false, None, &s)
+            .unwrap();
+        assert_eq!(PROPOSED.get(), expected);
+        if spent != 0 {
+            assert_eq!(result, None);
+            assert_eq!(s.work.get(), ROW_WORK + 1);
+        } else {
+            assert!(result.is_some());
+        }
+        assert_eq!(meter.live(), closure_bytes(&rows) + cap.bytes);
+        PROPOSAL_WORK.get()
+    };
+    let work = run(&up, 0, true);
+    assert_eq!(run(&up, ROW_WORK - work - 1, false), ROW_WORK - 1);
+    let ex = up.met_class_ex(class("A").as_str()).unwrap();
+    up.worlds.insert(ex, (false, vec![ex; 4096]));
+    let work = run(&up, 0, false);
+    // Enough for the ordinary fold, but not even the first world search.
+    // An unmetered linear lookup would incorrectly finish this fold.
+    let left = low.nodes().len() + MIN_CLASSES + 64;
+    assert_eq!(run(&up, ROW_WORK - work - left, false), ROW_WORK - left);
+}

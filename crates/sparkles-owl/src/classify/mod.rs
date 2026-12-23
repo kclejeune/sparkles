@@ -5951,6 +5951,40 @@ fn par_chunks_at<T: Send>(
     });
 }
 
+/// Fill already admitted disjoint rows. Workers only borrow immutable
+/// inputs and their output slice. A one-shot stop survives the join.
+fn fill_rows<T: Send>(
+    rows: &mut [T],
+    limits: &Limits,
+    min: usize,
+    fill: impl Fn(usize, &mut T) -> Result<(), Error> + Sync,
+) -> Result<(), Error> {
+    let workers = if limits.charge.is_some() {
+        1
+    } else {
+        threads_of(limits)
+    };
+    let failure = parking_lot::Mutex::new(None);
+    par_chunks_at(rows, workers, min, |at, chunk| {
+        let mut run = || {
+            for (i, row) in chunk.iter_mut().enumerate() {
+                if i.is_multiple_of(64) {
+                    if failure.lock().is_some() {
+                        break;
+                    }
+                    poll(limits)?;
+                }
+                fill(at + i, row)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = run() {
+            failure.lock().get_or_insert(e);
+        }
+    });
+    failure.into_inner().map_or(Ok(()), Err)
+}
+
 /// The answers of `f` on chunks of `items` of at least `min` items, in order, computed on
 /// up to `threads` scoped threads. `f` takes the offset of its chunk.
 pub(crate) fn par_map<T: Sync, R: Send>(
@@ -13336,15 +13370,59 @@ impl Saturation {
                 ax: seed.install(&mut self.interner)?,
                 ..Normalized::default()
             };
-            normalize_axioms(
-                &axioms[seed.len..],
-                seed.len,
-                &is_outside,
-                &mut self.interner,
-                &mut out,
+            let tail = &axioms[seed.len..];
+            let translated = index::horn_base::translate_tail(
+                tail,
+                &is_outside[seed.len..],
+                &self.interner,
+                &out.ax,
                 limits,
-                None,
             )?;
+            // Commit fragments in source order. Anything that can create a
+            // name, change polarity or depend on a role stays on the
+            // original interner, including all gaps between fragments.
+            if let Some((pairs, _grant)) = translated {
+                let mut start = 0;
+                for (i, pair) in pairs.iter().enumerate() {
+                    if i.is_multiple_of(64) {
+                        poll(limits)?;
+                    }
+                    let Some((a, b)) = *pair else { continue };
+                    if start < i {
+                        normalize_axioms(
+                            &tail[start..i],
+                            seed.len + start,
+                            &is_outside,
+                            &mut self.interner,
+                            &mut out,
+                            limits,
+                            None,
+                        )?;
+                    }
+                    let eq = matches!(tail[i], AxiomKind::EquivalentClasses(_));
+                    index::horn_base::append_binary(&self.interner, &mut out.ax, a, b, eq, limits)?;
+                    start = i + 1;
+                }
+                normalize_axioms(
+                    &tail[start..],
+                    seed.len + start,
+                    &is_outside,
+                    &mut self.interner,
+                    &mut out,
+                    limits,
+                    None,
+                )?;
+            } else {
+                normalize_axioms(
+                    &axioms[seed.len..],
+                    seed.len,
+                    &is_outside,
+                    &mut self.interner,
+                    &mut out,
+                    limits,
+                    None,
+                )?;
+            }
             ax = out.ax;
             partial.extend(out.partial);
             chains.extend(out.chains);
@@ -14539,7 +14617,7 @@ impl Saturation {
                             }
                             p.state.flatten_subs(&mut ax.subs, limits)?;
                         }
-                        let built = Index::build_for_run(
+                        let built = Index::build_with_limits(
                             &mut ax,
                             &mut self.interner,
                             limits.max_memory,
@@ -14548,6 +14626,7 @@ impl Saturation {
                             self.assembly_work
                                 .as_ref()
                                 .map(|left| (left, &assembly_exhausted)),
+                            Some(limits),
                         );
                         self.dl_guards = self.interner.guards_built;
                         built.map_err(halt)?
@@ -14581,7 +14660,7 @@ impl Saturation {
                 // tests that turn the kept state off keep no counts either
                 #[cfg(test)]
                 let retainable = retainable && !retained_norm::OFF.with(|c| c.get());
-                let built = Index::build_for_run(
+                let built = Index::build_with_limits(
                     &mut ax,
                     &mut self.interner,
                     limits.max_memory,
@@ -14590,6 +14669,7 @@ impl Saturation {
                     self.assembly_work
                         .as_ref()
                         .map(|left| (left, &assembly_exhausted)),
+                    Some(limits),
                 );
                 // read before the error leaves, so that a build that kept the directory
                 // and then stopped on memory still starts again with the plain postings

@@ -6757,7 +6757,7 @@ impl Index {
         limit: Option<usize>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Index, Halt> {
-        let mut ix = Self::build_tables(ax, it, limit, stop, false, None)?;
+        let mut ix = Self::build_tables(ax, it, limit, stop, false, None, None)?;
         if let (Some(d), Some(dx)) = (&ax.dl, &mut ix.dl) {
             dx.theory = d.theory.clone();
         }
@@ -6778,6 +6778,7 @@ impl Index {
         Self::build_for_run(ax, it, limit, stop, counted, None)
     }
 
+    #[cfg(test)]
     pub fn build_for_run(
         ax: &mut Axioms,
         it: &mut Interner,
@@ -6786,9 +6787,21 @@ impl Index {
         counted: bool,
         assembly: Assembly<'_>,
     ) -> Result<Index, Halt> {
+        Self::build_with_limits(ax, it, limit, stop, counted, assembly, None)
+    }
+
+    pub fn build_with_limits(
+        ax: &mut Axioms,
+        it: &mut Interner,
+        limit: Option<usize>,
+        stop: &dyn Fn() -> bool,
+        counted: bool,
+        assembly: Assembly<'_>,
+        limits: Option<&super::Limits>,
+    ) -> Result<Index, Halt> {
         // The normalized axioms pay for the theory during every build admission.
         // Transfer it only after success so the returned index owns its charge.
-        let mut ix = Self::build_tables(ax, it, limit, stop, counted, assembly)?;
+        let mut ix = Self::build_tables(ax, it, limit, stop, counted, assembly, limits)?;
         if let (Some(d), Some(dx)) = (&mut ax.dl, &mut ix.dl) {
             dx.theory = d.theory.take();
         }
@@ -6805,6 +6818,7 @@ impl Index {
         stop: &dyn Fn() -> bool,
         counted: bool,
         assembly: Assembly<'_>,
+        limits: Option<&super::Limits>,
     ) -> Result<Index, Halt> {
         super::saturate::pin_page_layout();
         it.guards_built = false;
@@ -7225,18 +7239,32 @@ impl Index {
             g.grow(it.nodes.len() * size_of::<Head>())
                 .map_err(dt_fires_halt)?;
         }
-        ix.heads = it
-            .nodes
-            .iter()
-            .map(|&node| Head {
-                node,
-                succ: match node {
-                    Node::Exist(_, f) => f,
-                    _ => TOP,
-                },
-                ..NO_HEAD
+        let head = |node| Head {
+            node,
+            succ: match node {
+                Node::Exist(_, f) => f,
+                _ => TOP,
+            },
+            ..NO_HEAD
+        };
+        if let Some(limits) = limits
+            && assembly.is_none()
+            && ax.horn.is_some()
+            && it.nodes.len() >= super::PARALLEL_AXIOMS
+            && super::threads_of(limits) > 1
+        {
+            // Storage was admitted above. Only the range-adjusted successors
+            // depend on the ordered writes below.
+            ix.heads = vec![NO_HEAD; it.nodes.len()];
+            let nodes = &it.nodes;
+            super::fill_rows(&mut ix.heads, limits, super::MIN_AXIOMS, |i, h| {
+                *h = head(nodes[i]);
+                Ok(())
             })
-            .collect();
+            .map_err(|_| Halt::Stopped)?;
+        } else {
+            ix.heads = it.nodes.iter().copied().map(head).collect();
+        }
         for &(e, succ) in b.succ.iter().chain(&data_succ) {
             ix.heads[e as usize].succ = succ;
         }

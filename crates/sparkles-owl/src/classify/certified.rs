@@ -131,6 +131,9 @@ impl Session<'_> {
         sat.predict_defer = false;
         sat.horn_defer = false;
         let again = match &r {
+            // The owner of an optional bounded lower retries cold after
+            // dropping all private state. Never defer on a retained graph.
+            _ if sat.horn_lower && self.limits.horn_memory.is_some() => None,
             Err(Error::Memory { .. }) if predicted && !sat.numeric_halt && !sat.partial_over => {
                 Some(false)
             }
