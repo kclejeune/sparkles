@@ -13,7 +13,7 @@ use super::published::{self, OrderedPlan, OrderedPlanner, SlotIndex, SlotPlan};
 use super::terms::Terms;
 use super::zset::{Changes, Row, ZSet};
 use oxrdf::Term;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_budget::{MemoryLease, ParentHandle};
 use sparkles_core::access::GraphAccess;
 use sparkles_core::error::{Error, Result};
@@ -378,7 +378,11 @@ pub struct Circuit {
 /// How the next published table is made.
 enum TablePlan<'a> {
     /// every row copied into new pages
-    Fresh { rows: usize },
+    Fresh {
+        rows: usize,
+        delta: &'a [(Row, i64)],
+        changed: FxHashSet<&'a [Id]>,
+    },
     /// an unordered table's changed places, sharing the other pages
     Slots(SlotPlan<'a>),
     /// an ordered table's pages, reusing those the order kept
@@ -1132,6 +1136,8 @@ impl Circuit {
     ) -> Result<TablePlan<'a>> {
         let fresh = |this: &Self| TablePlan::Fresh {
             rows: this.version_row_count(),
+            delta: &[],
+            changed: FxHashSet::default(),
         };
         let (Some(changes), Some(prev)) = (changes, self.version.as_ref()) else {
             return Ok(fresh(self));
@@ -1168,7 +1174,7 @@ impl Circuit {
         let width = self.root.schema.len();
         let width_u64 = u64::try_from(width).map_err(|_| overflow())?;
         let (table_bytes, index_bytes) = match plan {
-            TablePlan::Fresh { rows } => {
+            TablePlan::Fresh { rows, .. } => {
                 let pages = published::uniform_pages_bytes(width, *rows)?;
                 let spine = ViewTable::spine_bytes_for(published::uniform_page_count(*rows), false);
                 let index = if self.ordered() || !SlotIndex::worth(*rows) {
@@ -1229,18 +1235,14 @@ impl Circuit {
     }
 
     fn publish_fresh_version_budgeted(&mut self) -> Result<()> {
-        self.publish_version_budgeted(false, None)
-    }
-
-    fn publish_updated_version_budgeted(&mut self, remapped: bool, out: &Changes) -> Result<()> {
-        // A remap moved the state to other ids, so every row is published again.
-        self.publish_version_budgeted(!remapped, (!remapped).then_some(out))
+        self.publish_version_budgeted(false, None, 0)
     }
 
     fn publish_version_budgeted(
         &mut self,
         reuse_terms: bool,
         changes: Option<&Changes>,
+        growth: u64,
     ) -> Result<()> {
         if !self.keep_result || self.snap.is_none() {
             self.version = None;
@@ -1255,12 +1257,41 @@ impl Circuit {
         let mut scratch = self.budget.scratch_lease();
         scratch.try_reserve(self.projection_scratch())?;
         // a table that may lack the result's latest changes is made again from every row
-        let changes = changes.filter(|_| !self.version_stale);
-        let plan = self.plan_table(changes, &mut scratch)?;
+        let indexed = changes.filter(|_| reuse_terms && !self.version_stale);
+        let mut plan = self.plan_table(indexed, &mut scratch)?;
+        if let TablePlan::Fresh {
+            rows,
+            delta,
+            changed,
+        } = &mut plan
+            && !self.ordered()
+            && let Some(changes) = changes
+        {
+            // Append-only rewrites and single-row changes need no table.
+            // Only index keys that could shadow a row of the committed bag.
+            let mut shadowed = 0;
+            for (row, weight) in changes {
+                let old = self.result.get(row);
+                shadowed += usize::from(old > 0);
+                *rows = *rows - usize::from(old > 0) + usize::from(old + weight > 0);
+            }
+            if shadowed != 0 && changes.len() > 1 {
+                use sparkles_budget::sizes::{table_bytes_for, table_capacity};
+                scratch.try_reserve(table_bytes_for::<&[Id]>(table_capacity(shadowed)) as u64)?;
+                changed.reserve(shadowed);
+                for (row, _) in changes {
+                    if self.result.get(row) > 0 {
+                        changed.insert(&row[..]);
+                    }
+                }
+            }
+            *delta = changes;
+        }
         let alloc_bytes = self.projected_version_alloc_bytes(reuse_terms, &plan)?;
         let target = self
             .accounted_bytes()
             .checked_add(alloc_bytes)
+            .and_then(|n| n.checked_add(growth))
             .ok_or_else(|| super::budget::budget_error(sparkles_budget::ParentRefused::Overflow))?;
         self.budget.try_reserve_pass_to_cover(target)?;
         self.publish_version_with_plan(reuse_terms, plan);
@@ -1329,11 +1360,35 @@ impl Circuit {
         };
         let width = self.root.schema.len();
         let (table, slots) = match plan {
-            TablePlan::Fresh { rows } => {
+            TablePlan::Fresh {
+                rows,
+                delta,
+                changed,
+            } => {
                 let table = share(published::fresh_table(
                     width,
                     rows,
-                    |f| self.for_each_published_row(f),
+                    |f| {
+                        if delta.is_empty() {
+                            self.for_each_published_row(f);
+                            return;
+                        }
+                        for (row, w) in self.result.iter() {
+                            let replaced = match delta {
+                                [(key, _)] => key == row,
+                                _ => changed.contains(&row[..]),
+                            };
+                            if w > 0 && !replaced {
+                                f(row, w);
+                            }
+                        }
+                        for (row, weight) in delta {
+                            let w = self.result.get(row) + weight;
+                            if w > 0 {
+                                f(row, w);
+                            }
+                        }
+                    },
                     seal,
                 ));
                 let slots = if self.ordered() || !SlotIndex::worth(rows) {
@@ -1419,6 +1474,8 @@ impl Circuit {
             scratch.try_reserve(self.projection_scratch())?;
             let plan = TablePlan::Fresh {
                 rows: self.version_row_count(),
+                delta: &[],
+                changed: FxHashSet::default(),
             };
             let bytes = self.projected_version_alloc_bytes(false, &plan)?;
             let old_live_bytes = if old_pool.is_none() { old_bytes } else { 0 };
@@ -1631,6 +1688,7 @@ impl Circuit {
         super::budget::ScratchLease,
         Option<(AChanges, super::budget::ScratchLease)>,
     )> {
+        p.log_paths = true;
         let width = root.schema.len();
         let budget = p.budget_handle();
         if p.prov.is_none() {
@@ -1645,37 +1703,14 @@ impl Circuit {
         Ok((w, w_lease, Some((a, a_lease))))
     }
 
-    /// Apply `out` into `self.result` while pre-admitting persistent Z-set growth via
-    /// per-owner `pass_bytes` before cloning new rows.
-    fn apply_result_budgeted(&mut self, out: &Changes) -> Result<()> {
+    /// Admit every new key before installing a consolidated delta. The
+    /// previous keys remain live until the publication commits.
+    fn result_growth(&self, out: &Changes) -> u64 {
         if !self.keep_result {
-            return Ok(());
+            return 0;
         }
-        let width = self.root.schema.len();
-        let r_bytes = super::zset::row_bytes(width);
-        let base = self.result.bytes(width);
-        let mut pass_reserved = 0u64;
-        let handle = self.budget.handle();
-        for (r, w) in out {
-            if *w == 0 {
-                continue;
-            }
-            if self.result.get(r) == 0 {
-                let target = (self.result.len() as u64 + 1).saturating_mul(r_bytes);
-                let needed = target.saturating_sub(base);
-                if needed > pass_reserved {
-                    handle.try_reserve_pass(needed - pass_reserved)?;
-                    pass_reserved = needed;
-                }
-            }
-            self.result.add_borrowed(r, *w);
-            let needed = self.result.bytes(width).saturating_sub(base);
-            if needed < pass_reserved {
-                handle.release_pass(pass_reserved - needed);
-                pass_reserved = needed;
-            }
-        }
-        Ok(())
+        let added = out.iter().filter(|(r, _)| self.result.get(r) == 0).count();
+        (added as u64).saturating_mul(super::zset::row_bytes(self.root.schema.len()))
     }
 
     /// Move build output rows into `self.result`, transferring moved row payload credit
@@ -1729,7 +1764,11 @@ impl Circuit {
 
     /// Add the annotations' changes to the result's, pre-admitting retained annotation
     /// map growth before mutating `self.ann`.
-    fn absorb_budgeted(&mut self, a: Option<AChanges>) -> Result<()> {
+    fn absorb_budgeted(
+        &mut self,
+        a: Option<AChanges>,
+        mut undo: Option<&mut super::fixpoint::AnnUndo<Row>>,
+    ) -> Result<()> {
         let Some(a) = a else {
             return Ok(());
         };
@@ -1737,23 +1776,33 @@ impl Circuit {
             return Ok(());
         }
         let width = self.root.schema.len();
-        let r_bytes = super::zset::row_bytes(width);
         let base = prov::map_bytes(&self.ann, width);
         let mut pass_reserved = 0u64;
         let handle = self.budget.handle();
         for (r, _, d) in a {
-            let extra = d.bytes().saturating_add(if self.ann.contains_key(&r) {
-                0
-            } else {
-                r_bytes
-            });
+            if d.is_zero() {
+                continue;
+            }
+            if let Some(log) = &mut undo {
+                let old_bytes = self
+                    .ann
+                    .get(&r)
+                    .map_or(0, prov::Ann::bytes_with_spare_supports);
+                log.prepare(old_bytes.saturating_add(size_of_val(&r[..]) as u64))?;
+            }
+            let extra = super::ops::annotation_growth(&self.ann, &r, &d);
             let target = prov::map_bytes(&self.ann, width).saturating_add(extra);
             let needed = target.saturating_sub(base);
             if needed > pass_reserved {
                 handle.try_reserve_pass(needed - pass_reserved)?;
                 pass_reserved = needed;
             }
-            prov::absorb_row_state(&mut self.ann, &r, d, self.prov);
+            if let Some(log) = &mut undo {
+                let previous = self.ann.absorb_logged(&r, d, self.prov);
+                log.entries.push((r, previous));
+            } else {
+                prov::absorb_row_state(&mut self.ann, &r, d, self.prov);
+            }
             let needed = prov::map_bytes(&self.ann, width).saturating_sub(base);
             if needed < pass_reserved {
                 handle.release_pass(pass_reserved - needed);
@@ -1992,7 +2041,7 @@ impl Circuit {
         drop(out_lease);
         self.ann.clear();
         if let Some((a, a_lease)) = ann {
-            let res = self.absorb_budgeted(Some(a));
+            let res = self.absorb_budgeted(Some(a), None);
             drop(a_lease);
             if let Err(e) = res {
                 self.clear_state();
@@ -2030,7 +2079,7 @@ impl Circuit {
     /// now holds that the circuit held as local ids), through the checkpoint encoding.
     fn remap(&mut self, from: &Arc<Snapshot>, to: &Arc<Snapshot>) -> Result<()> {
         let (body, lease) = self.encode_charged(from)?;
-        let result = self.decode_with_input_charged(&body, to);
+        let result = self.retaining_publication(|c| c.decode_inner(&body, to));
         drop(body);
         drop(lease);
         result
@@ -2081,6 +2130,28 @@ impl Circuit {
         snap: &Arc<Snapshot>,
     ) -> Result<()> {
         self.budget.set_local_limit(self.max_memory_bytes);
+        if self.rebuild_pending {
+            return self.retaining_publication(|c| c.decode_inner(body, snap));
+        }
+        self.decode_inner(body, snap)
+    }
+
+    fn retaining_publication<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        // Decoding replaces all state. Keep the publication (including its
+        // dictionary backings) charged independently until it succeeds.
+        let mut held = self.hold_publication()?;
+        let published = self.version.take();
+        let applied = self.applied;
+        let result = run(self);
+        if result.is_err() {
+            self.restore_published(published, applied, &mut held);
+        } else {
+            drop(published);
+        }
+        result
+    }
+
+    fn decode_inner(&mut self, body: &[u8], snap: &Arc<Snapshot>) -> Result<()> {
         self.root.clear();
         self.result = ZSet::new();
         self.terms = Terms::default();
@@ -2237,9 +2308,21 @@ impl Circuit {
         Ok((diff, diff_lease))
     }
 
+    fn hold_publication(&self) -> Result<super::budget::ScratchLease> {
+        // The version's charge follows it out of the state while the evaluation runs.
+        // Its key backings go with it, since the evaluation drops the dictionary that
+        // paid for them while the version keeps them alive.
+        let held_bytes = if self.budget.backs_publication() && self.version_pool.is_some() {
+            0
+        } else {
+            self.version.as_ref().map_or(0, |v| v.retained_bytes())
+        };
+        self.budget.move_state_to_scratch(held_bytes)
+    }
+
     /// Evaluate the query again after a failed pass, and compare the new result with the
-    /// last version a pass published. A failed pass leaves changes in the result that no
-    /// version holds, so the result cannot be compared with. The published version stays
+    /// last version a pass published. A retry can itself fail after clearing the
+    /// result, so only the publication is a stable baseline. The published version stays
     /// with the circuit until the evaluation and the comparison succeed, so that a
     /// failure, such as a cancelled evaluation or comparison, discards the rebuild's
     /// state and leaves the rebuild pending and readers on the last version, and the next
@@ -2250,15 +2333,7 @@ impl Circuit {
         control: &Control,
     ) -> Result<(Changes, super::budget::ScratchLease)> {
         self.budget.set_local_limit(self.max_memory_bytes);
-        // The version's charge follows it out of the state while the evaluation runs.
-        // Its key backings go with it, since the evaluation drops the dictionary that
-        // paid for them while the version keeps them alive.
-        let held_bytes = if self.budget.backs_publication() && self.version_pool.is_some() {
-            0
-        } else {
-            self.version.as_ref().map_or(0, |v| v.retained_bytes())
-        };
-        let mut held_lease = self.budget.move_state_to_scratch(held_bytes)?;
+        let mut held_lease = self.hold_publication()?;
         let applied = self.applied;
         let published = self.version.take();
         self.slots = None;
@@ -2474,75 +2549,64 @@ impl Circuit {
         snap: Arc<Snapshot>,
         stats: PassStats,
         remapped: bool,
+        paths_logged: bool,
     ) -> Result<ChargedAdvance> {
-        let (out, out_lease, ann) = match res {
-            Ok(v) => v,
-            Err(e) => {
-                // A sibling may already have applied its delta, for example
-                // DISTINCT on the left of a UNION whose right probe failed.
-                self.require_rebuild();
-                self.budget.abort_pass(self.accounted_bytes());
-                return Err(e);
-            }
-        };
-        if let Err(e) = self.apply_result_budgeted(&out) {
-            self.require_rebuild();
-            drop(ann);
-            drop(out);
-            drop(out_lease);
-            self.budget.abort_pass(self.accounted_bytes());
-            return Err(e);
-        }
-        if let Some((a, a_lease)) = ann {
-            let res = self.absorb_budgeted(Some(a));
-            drop(a_lease);
-            if let Err(e) = res {
-                self.require_rebuild();
-                drop(out);
-                drop(out_lease);
-                self.budget.abort_pass(self.accounted_bytes());
-                return Err(e);
-            }
-        }
+        let mut annotations = super::fixpoint::Journal::new(self.scratch_lease());
         let prev_applied = self.applied;
         let prev_snap = self.snap.clone();
         let prev_last = self.last;
-        let commit = snap.commit;
-        self.applied = commit;
-        self.snap = Some(snap.clone());
-        self.last = stats;
-        // An unchanged bag proves an unordered table unchanged. An ordered table also
-        // needs the window's own proof that no row entered, left or moved, since rows
-        // can change places while the bag stays.
-        let unchanged = out.is_empty() && !remapped && (!self.ordered() || self.window_still());
-        let published = if unchanged {
-            self.bump_version_budgeted(commit, snap)
-        } else {
-            self.publish_updated_version_budgeted(remapped, &out)
-        };
-        if let Err(e) = published {
+        let mut prev_version = self.version.clone();
+        let result = res.and_then(|(out, out_lease, ann)| {
+            if let Some((a, _lease)) = ann {
+                self.absorb_budgeted(Some(a), Some(&mut annotations))?;
+            }
+            let growth = self.result_growth(&out);
+            let commit = snap.commit;
+            self.applied = commit;
+            self.snap = Some(snap.clone());
+            self.last = stats;
+            #[cfg(test)]
+            circuit_test_hook(CircuitTestPhase::BeforeDeltaPublication);
+            // A window can move tied rows without changing the bag.
+            if out.is_empty() && !remapped && (!self.ordered() || self.window_still()) {
+                self.bump_version_budgeted(commit, snap)?;
+            } else {
+                self.publish_version_budgeted(!remapped, Some(&out), growth)?;
+            }
+            self.budget
+                .commit_pass(self.accounted_bytes().saturating_add(growth))?;
+            drop(prev_version.take());
+            if self.keep_result {
+                for (row, weight) in &out {
+                    self.result.add_borrowed(row, *weight);
+                }
+            }
+            Ok(ChargedAdvance::Changed(out, out_lease))
+        });
+        if paths_logged {
+            self.root
+                .finish_paths(result.is_ok(), &self.budget.handle());
+        }
+        if result.is_err() {
+            annotations.cover_rollback(&self.budget.handle());
+        }
+        self.ann.finish_logged(annotations, result.is_ok());
+        if result.is_err() {
             self.applied = prev_applied;
             self.snap = prev_snap;
             self.last = prev_last;
-            // The result and the operators keep the pass's changes. A retry from the
-            // restored commit reads the changes since that commit, which may net this
-            // pass's changes away or repeat them, so applying them to the state that
-            // already holds this pass would diverge. The next pass evaluates the query
-            // again at its own snapshot, and its version is made from every row.
+            self.version = prev_version;
+            self.publication_installed();
+            // Cached fact IDs can be recomputed. Release any from the failed pass.
+            self.facts.clear();
+            // Stateful siblings may have consumed a prefix of the delta.
             self.require_rebuild();
-            drop(out);
-            drop(out_lease);
             self.budget.abort_pass(self.accounted_bytes());
-            return Err(e);
+        } else {
+            // Deleted keys and their annotations stayed live through commit.
+            self.budget.shrink_state_to(self.accounted_bytes());
         }
-        // Keep `out_lease` intact while `out` is returned to the caller.
-        if let Err(e) = self.budget.commit_pass(self.accounted_bytes()) {
-            drop(out);
-            drop(out_lease);
-            self.budget.abort_pass(self.accounted_bytes());
-            return Err(e);
-        }
-        Ok(ChargedAdvance::Changed(out, out_lease))
+        result
     }
 
     fn support_gated_footprint(&self, snap: &Snapshot) -> bool {
@@ -2582,6 +2646,20 @@ impl Circuit {
         self.advance_indexed(d, control, None)
     }
 
+    /// A reset requested by advance still has readers on the old version.
+    /// Preserve their baseline even if rebuilding or comparing is cancelled.
+    fn reset_for_advance(&mut self, d: &DeltaSet, control: &Control) -> Result<ChargedAdvance> {
+        let result = if self.keep_result && self.version.is_some() {
+            self.rebuild_against_published(d.snapshot.clone(), control)
+        } else {
+            self.reset_charged(d, control)
+        };
+        if result.is_err() {
+            self.require_rebuild();
+        }
+        result.map(|(diff, lease)| ChargedAdvance::Reset(diff, lease))
+    }
+
     pub(crate) fn advance_indexed(
         &mut self,
         d: &DeltaSet,
@@ -2593,25 +2671,45 @@ impl Circuit {
     ) -> Result<ChargedAdvance> {
         self.clear_moves();
         let snap = d.snapshot.clone();
-        // A failed pass left state that holds changes after `self.applied`, which no
-        // delta from `self.applied` describes, so the query is evaluated again.
+        // A failed pass may have updated stateful siblings. Rebuild them
+        // before consuming any more changes from the last applied commit.
         if !d.complete || self.rebuild_pending {
-            let (diff, lease) = self.reset_charged(d, control)?;
-            return Ok(ChargedAdvance::Reset(diff, lease));
+            return self.reset_for_advance(d, control);
         }
-        let mut remapped = false;
-        if let Some(prev) = self.snap.clone() {
-            if prev.generation.uid != snap.generation.uid {
-                self.remap(&prev, &snap)?;
-                remapped = true;
-            } else if snap.dvocab_len > prev.dvocab_len
-                && !self.terms.absorbed(&snap, prev.dvocab_len).is_empty()
-            {
-                // the store now holds terms the circuit kept as local ids
-                self.remap(&prev, &snap)?;
-                remapped = true;
-            }
+        if let Some(prev) = self.snap.clone()
+            && (prev.generation.uid != snap.generation.uid
+                || (!self.terms.is_empty()
+                    && (prev.dvocab_len..snap.dvocab_len).any(|i| {
+                        snap.generation
+                            .dvocab
+                            .with_unlocked_key(i, |key| self.terms.find_local_key(key).is_some())
+                            .unwrap_or(false)
+                    })))
+        {
+            // Remapping can succeed and the delta still fail. Keep the
+            // original snapshot and term table until both have committed.
+            let (body, lease) = self.encode_charged(&prev)?;
+            return self.retaining_publication(move |c| {
+                c.decode_inner(&body, &snap)?;
+                drop(body);
+                drop(lease);
+                c.advance_mapped(d, control, index, true)
+            });
         }
+        self.advance_mapped(d, control, index, false)
+    }
+
+    fn advance_mapped(
+        &mut self,
+        d: &DeltaSet,
+        control: &Control,
+        index: Option<(
+            &super::footprint::PredicateIndex,
+            &parking_lot::Mutex<super::footprint::Subscriptions>,
+        )>,
+        remapped: bool,
+    ) -> Result<ChargedAdvance> {
+        let snap = d.snapshot.clone();
         let ev_restricted = self.access.as_ref().is_some_and(|a| !a.reads_everything());
         let (mut eval_snap, new_gen, new_ev_key) = if ev_restricted {
             let frozen = snap.pin_live_evidence();
@@ -2634,8 +2732,7 @@ impl Circuit {
                 || self.inference.is_some()
                 || self.support_gated_footprint(&eval_snap));
         if ev_restricted && (stamp_changed || needs_masked_reset) {
-            let (diff, lease) = self.reset_charged(d, control)?;
-            return Ok(ChargedAdvance::Reset(diff, lease));
+            return self.reset_for_advance(d, control);
         }
         if new_ev_key.is_some() {
             // Only this pass has proved its footprint cannot read the policy output.
@@ -2667,8 +2764,7 @@ impl Circuit {
                 .unwrap()
                 .touches(d.added.iter().chain(&d.removed))
             {
-                let (diff, lease) = self.reset_charged(d, control)?;
-                return Ok(ChargedAdvance::Reset(diff, lease));
+                return self.reset_for_advance(d, control);
             }
         }
         if whole || (self.inference.is_some() && !self.inferred_plan) {
@@ -2725,9 +2821,9 @@ impl Circuit {
                 self.pass(eval_snap, Some(old), &d.added, &d.removed, &vis, control)?;
             p.full = true;
             let res = Self::run_delta(root, &mut p);
-            let stats = p.stats;
+            let (stats, paths_logged) = (p.stats, p.paths_logged);
             drop(p);
-            let out = self.finish_delta_pass(res, snap, stats, remapped)?;
+            let out = self.finish_delta_pass(res, snap, stats, remapped, paths_logged)?;
             self.evidence_key = new_ev_key;
             self.managed_generation = new_gen;
             return Ok(out);
@@ -2797,9 +2893,9 @@ impl Circuit {
         let old = d.old()?;
         let (mut p, root) = self.pass(eval_snap, Some(old), &added, &removed, &vis, control)?;
         let res = Self::run_delta(root, &mut p);
-        let stats = p.stats;
+        let (stats, paths_logged) = (p.stats, p.paths_logged);
         drop(p);
-        self.finish_delta_pass(res, snap, stats, remapped)
+        self.finish_delta_pass(res, snap, stats, remapped, paths_logged)
     }
 
     /// Resume an unrestricted subscriber from the cell's immutable BGP
@@ -2900,6 +2996,17 @@ impl Circuit {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(Vec<(Vec<Option<Term>>, i64)>, super::budget::ScratchLease)> {
         let mut lease = self.budget.scratch_lease();
+        if let Some(version) = self.pending_version() {
+            let mut out = Vec::new();
+            for (i, (row, w)) in version.table.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    check()?;
+                }
+                reserve_vec_slot(&out, &mut lease)?;
+                out.push((Self::published_terms(version, row, &mut lease)?, w));
+            }
+            return Ok((out, lease));
+        }
         let Some(snap) = &self.snap else {
             return Ok((Vec::new(), lease));
         };
@@ -2925,6 +3032,23 @@ impl Circuit {
         Ok((out, lease))
     }
 
+    // An ordered operator may already have refilled its window when a
+    // sibling fails. Every reader must then use the last published order.
+    fn pending_version(&self) -> Option<&ViewVersion> {
+        self.version.as_deref().filter(|_| self.rebuild_pending)
+    }
+
+    fn published_terms(
+        version: &ViewVersion,
+        row: &[Id],
+        lease: &mut super::budget::ScratchLease,
+    ) -> Result<Vec<Option<Term>>> {
+        lease.try_reserve((row.len() * size_of::<Option<Term>>()) as u64)?;
+        row.iter()
+            .map(|&id| version.terms.term_budgeted(&version.snap, id, lease))
+            .collect()
+    }
+
     /// Decode one row after admitting each term's owned representation.
     pub(crate) fn decode_row_budgeted(
         &self,
@@ -2948,11 +3072,17 @@ impl Circuit {
     /// Number of rows in the ordered window, when this circuit is an ordered window.
     pub(crate) fn ordered_row_count(&self) -> Option<usize> {
         let (w, _) = self.root.result_window()?;
-        w.positions.then(|| w.row_count())
+        w.positions.then(|| {
+            self.pending_version()
+                .map_or_else(|| w.row_count(), |v| v.table.len())
+        })
     }
 
     /// Total number of removed + added move runs from the latest ordered-window pass.
     pub(crate) fn moves_row_count(&self) -> Option<usize> {
+        if self.rebuild_pending {
+            return None;
+        }
         let (w, _) = self.root.result_window()?;
         let m = w.moves.as_ref()?;
         Some(m.removed.len().saturating_add(m.added.len()))
@@ -2964,6 +3094,21 @@ impl Circuit {
         &self,
     ) -> Result<(Arc<[super::live::LiveRow]>, super::budget::ScratchLease)> {
         let mut lease = self.budget.scratch_lease();
+        if let Some(version) = self.pending_version() {
+            let mut out = Vec::new();
+            let mut at = 0;
+            for (row, w) in version.table.iter() {
+                reserve_vec_slot(&out, &mut lease)?;
+                let count = w.unsigned_abs();
+                out.push(super::live::LiveRow {
+                    terms: Self::published_terms(version, row, &mut lease)?,
+                    count,
+                    position: self.ordered().then_some(at),
+                });
+                at += count;
+            }
+            return Ok((into_arc_rows(out, &mut lease)?, lease));
+        }
         let Some(snap) = &self.snap else {
             return Ok((Arc::from(Vec::new()), lease));
         };
@@ -3007,6 +3152,9 @@ impl Circuit {
 
     /// Decode the ordered window's latest moves with their positions.
     pub(crate) fn moves_live_budgeted(&self) -> Result<Option<LiveDiffRows>> {
+        if self.rebuild_pending {
+            return Ok(None);
+        }
         let Some(((window, cols), snap)) = self.root.result_window().zip(self.snap.as_ref()) else {
             return Ok(None);
         };
@@ -3069,8 +3217,16 @@ impl Circuit {
         if let Some(rows) = self.ordered_rows() {
             return rows;
         }
-        let rows: Vec<(Row, i64)> = self.result.iter().map(|(r, w)| (r.clone(), w)).collect();
-        self.decode_rows(&rows)
+        if let Some(version) = self.pending_version() {
+            return version.to_view_rows().rows;
+        }
+        let Some(snap) = &self.snap else {
+            return Vec::new();
+        };
+        self.result
+            .iter()
+            .map(|(row, w)| (self.decode_projected(snap, None, row), w))
+            .collect()
     }
 
     /// Whether the result is an ordered window whose rows have positions (spec F13
@@ -3079,10 +3235,18 @@ impl Circuit {
         self.root.result_window().is_some_and(|(w, _)| w.positions)
     }
 
-    fn window_row(cols: Option<&[Option<usize>]>, r: &Row) -> Row {
+    fn decode_projected(
+        &self,
+        snap: &Snapshot,
+        cols: Option<&[Option<usize>]>,
+        row: &[Id],
+    ) -> Vec<Option<Term>> {
         match cols {
-            None => r.clone(),
-            Some(cols) => cols.iter().map(|c| c.map_or(Id::UNDEF, |i| r[i])).collect(),
+            None => row.iter().map(|&id| self.terms.term(snap, id)).collect(),
+            Some(cols) => cols
+                .iter()
+                .map(|c| c.and_then(|i| self.terms.term(snap, row[i])))
+                .collect(),
         }
     }
 
@@ -3092,12 +3256,18 @@ impl Circuit {
         if !w.positions {
             return None;
         }
-        let rows: Vec<(Row, i64)> = w
-            .rows()
-            .iter()
-            .map(|(r, n)| (Self::window_row(cols, r), *n))
-            .collect();
-        Some(self.decode_rows(&rows))
+        if let Some(version) = self.pending_version() {
+            return Some(version.to_view_rows().rows);
+        }
+        let mut rows = Vec::new();
+        if let Some(snap) = &self.snap {
+            w.for_each_row(|row, n| {
+                rows.push((self.decode_projected(snap, cols, row), n));
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        }
+        Some(rows)
     }
 
     /// The rows that entered and left an ordered window in the latest pass, each with
@@ -3109,17 +3279,15 @@ impl Circuit {
         Vec<(u64, Vec<Option<Term>>, u64)>,
         Vec<(u64, Vec<Option<Term>>, u64)>,
     )> {
+        if self.rebuild_pending {
+            return None;
+        }
         let (w, cols) = self.root.result_window()?;
         let m = w.moves.as_ref()?;
+        let snap = self.snap.as_ref()?;
         let side = |v: &[(u64, Row, u64)]| {
-            let rows: Vec<(Row, i64)> = v
-                .iter()
-                .map(|(_, r, n)| (Self::window_row(cols, r), *n as i64))
-                .collect();
-            self.decode_rows(&rows)
-                .into_iter()
-                .zip(v)
-                .map(|((t, _), (pos, _, n))| (*pos, t, *n))
+            v.iter()
+                .map(|(pos, row, n)| (*pos, self.decode_projected(snap, cols, row), *n))
                 .collect()
         };
         Some((side(&m.removed), side(&m.added)))
@@ -3152,6 +3320,7 @@ impl Circuit {
 enum CircuitTestPhase {
     AfterBuildSample,
     AfterAdvanceSample,
+    BeforeDeltaPublication,
     /// before each batch of published rows a rebuild compares with
     CompareRows,
 }

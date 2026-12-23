@@ -460,7 +460,7 @@ fn a_refused_publication_keeps_the_version_and_publishes_every_row_next() {
         assert_eq!(c.version_publish_attempts, attempts + 1);
         assert_eq!(c.version_allocs, allocs, "refused before allocating");
         assert!(Arc::ptr_eq(&version(&c), &v0));
-        // the result kept the pass's change, so the index no longer serves the next one
+        // Operator state may be dirty, so retries still rebuild the index.
         assert!(c.version_stale && c.slots.is_none());
         assert_eq!(
             published.as_ref().map(|p| p.load(Ordering::Relaxed)),
@@ -474,9 +474,8 @@ fn a_refused_publication_keeps_the_version_and_publishes_every_row_next() {
         }
     }
 
-    // A refused publication leaves the result and the operators with the pass's
-    // changes. DISTINCT then emits only the next new value when the pass is retried
-    // from the restored commit, so the next version is made from every row.
+    // DISTINCT may have changed its weights before publication failed.
+    // A retry must recover both values from the store.
     let text = "SELECT DISTINCT ?o WHERE { ?s <urn:p> ?o }";
     for pooled in [false, true] {
         let pool = QueryPool::new(64 << 20);
@@ -504,8 +503,8 @@ fn a_refused_publication_keeps_the_version_and_publishes_every_row_next() {
         assert!(c.version_stale && c.slots.is_none());
         assert_eq!(
             c.result.len(),
-            v0.table.len() + 1,
-            "the result kept the pass"
+            v0.table.len(),
+            "the refused pass left the committed result intact"
         );
 
         c.max_memory_bytes = None;
@@ -618,10 +617,10 @@ fn an_index_without_room_for_new_rows_refills_its_allocation() {
         let mut changes: Changes = delete.map(|i| (row(i), -1)).collect();
         changes.extend((next..next + insert).map(|i| (row(i), 1)));
         next += insert;
+        let plan = SlotPlan::new(table, index.as_ref().unwrap(), &changes, result).unwrap();
         for (r, w) in &changes {
             result.add(r.clone(), *w);
         }
-        let plan = SlotPlan::new(table, index.as_ref().unwrap(), &changes, result).unwrap();
         assert_eq!(
             plan.index_alloc_bytes(),
             0,
@@ -943,9 +942,8 @@ fn a_fresh_index_has_the_projected_size() {
 
 #[test]
 fn a_pass_retried_after_a_refused_publication_evaluates_the_query_again() {
-    // The refused pass leaves its insert in the result and the operators. The quad is
-    // then deleted, so the changes since the restored commit net it away, and a pass
-    // that applied them would publish the stale row under the newer commit.
+    // The refused insert is then deleted. The retry must rebuild from the
+    // published frontier even when the subsequent net delta is empty.
     let text = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
     for pooled in [false, true] {
         let store = store_with(ROWS);
@@ -972,8 +970,8 @@ fn a_pass_retried_after_a_refused_publication_evaluates_the_query_again() {
         assert_eq!(c.applied, applied);
         assert_eq!(
             c.result.len(),
-            v0.table.len() + 1,
-            "the result kept the pass"
+            v0.table.len(),
+            "the refused pass left the committed result intact"
         );
         assert!(c.rebuild_pending);
 
@@ -1526,5 +1524,202 @@ fn a_rebuild_cancelled_while_comparing_keeps_the_published_version() {
     assert!(!c.rebuild_pending && !c.version_stale);
     assert_eq!(version(&c).commit, store.snapshot().commit);
     check_unordered(&c);
+    check_fresh(&store, &c, text);
+}
+
+fn refuse_publication(store: &Store, c: &mut Circuit, change: &str) {
+    c.set_local_limit(Some(LIMIT));
+    let handle = c.budget_handle();
+    let held = Rc::new(std::cell::RefCell::new(None));
+    let hog = held.clone();
+    let guard = set_hook(move |phase| {
+        if phase == CircuitTestPhase::BeforeDeltaPublication {
+            let mut lease = crate::budget::ScratchLease::new(Some(handle.clone()));
+            lease
+                .try_reserve(handle.remaining_local().unwrap())
+                .unwrap();
+            *hog.borrow_mut() = Some(lease);
+        }
+    });
+    let result = run(store, c, change);
+    drop(guard);
+    assert!(held.borrow_mut().take().is_some());
+    assert!(matches!(result, Err(Error::BudgetExceeded(_))));
+}
+
+#[test]
+fn pending_window_reads_stay_on_the_last_publication_after_a_path_refill() {
+    let store = Store::in_memory(StoreOptions::default());
+    let triples = |n| {
+        (0..n)
+            .map(|i| format!("<urn:a> <urn:p> <urn:b{i:03}> . "))
+            .collect::<String>()
+    };
+    update::update(
+        &store,
+        &format!("INSERT DATA {{ {} }}", triples(150)),
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let text = "SELECT ?x WHERE { <urn:a> <urn:p>+ ?x } ORDER BY ?x LIMIT 3";
+    let mut c = circuit(&store, text, None);
+    assert!(c.has_fixpoint() && c.ordered());
+    let old = c.rows();
+    assert_eq!(old.len(), 3);
+    refuse_publication(
+        &store,
+        &mut c,
+        &format!("DELETE DATA {{ {} }}", triples(110)),
+    );
+    assert!(c.rebuild_pending);
+    assert!(c.root.result_window().unwrap().0.refills > 0);
+    assert_eq!(old, c.rows());
+    assert_eq!(old, c.rows_charged().unwrap().0);
+    let (live, lease) = c.live_rows_budgeted().unwrap();
+    assert_eq!(live.len(), old.len());
+    for (i, (row, (terms, count))) in live.iter().zip(&old).enumerate() {
+        assert_eq!(&row.terms, terms);
+        assert_eq!(row.count, count.unsigned_abs());
+        assert_eq!(row.position, Some(i as u64));
+    }
+    drop((live, lease));
+    assert!(c.moves().is_none() && c.moves_live_budgeted().unwrap().is_none());
+    assert_eq!(charged(&c), c.accounted_bytes());
+    let d = DeltaSet::read(&store, c.applied, &Control::none());
+    assert!(matches!(
+        c.advance(&d, &Control::none()).unwrap(),
+        Advance::Reset(_)
+    ));
+    assert_ne!(old, c.rows());
+    check_fresh(&store, &c, text);
+}
+
+#[test]
+fn refusal_restores_closure_records_witnesses_and_committed_bag() {
+    fn path(n: &Node) -> Option<&crate::ops::path::PathOp> {
+        if let Op::Path(p) = &n.op {
+            return Some(p);
+        }
+        n.children().into_iter().find_map(path)
+    }
+    let text = "SELECT ?x WHERE { <urn:a> <urn:p>+ ?x }";
+    for mode in [Provenance::None, Provenance::why(), Provenance::Lineage] {
+        let store = Store::in_memory(StoreOptions::default());
+        update::update(
+            &store,
+            "INSERT DATA {
+            <urn:a> <urn:p> <urn:b>, <urn:c>, <urn:d> .
+            <urn:b> <urn:p> <urn:c> . <urn:c> <urn:p> <urn:b> .
+            <urn:d> <urn:p> <urn:e> . <urn:e> <urn:p> <urn:d> .
+        }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let query = parse_query(text, None, &[]).unwrap();
+        let mut c = Circuit::new(crate::compile(&query, None).unwrap(), None);
+        let pool = QueryPool::new(2 * LIMIT);
+        c.set_pool(Some(pool.clone()), Some(pool.work_parent()));
+        c.set_provenance(mode).unwrap();
+        c.build(store.snapshot(), &Control::none()).unwrap();
+        let snapshot = store.snapshot();
+        let old = version(&c);
+        let bag = c.result.clone();
+        let ann = c.ann.clone();
+        let before = path(&c.root).unwrap().fixed.clone();
+        let applied = c.applied;
+        // Replace a direct proof with a two-hop proof, disconnect a cycle
+        // and add a new endpoint in the same pass.
+        refuse_publication(
+            &store,
+            &mut c,
+            "DELETE DATA {
+            <urn:a> <urn:p> <urn:c>, <urn:d>
+        } ; INSERT DATA { <urn:c> <urn:p> <urn:f> }",
+        );
+        assert_eq!(c.applied, applied);
+        assert!(Arc::ptr_eq(&old, &version(&c)));
+        assert_eq!(bag, c.result);
+        assert_eq!(*ann, *c.ann);
+        assert_eq!(charged(&c), c.accounted_bytes());
+        let after = &path(&c.root).unwrap().fixed;
+        assert_eq!(before.len(), after.len());
+        for (fact, rec) in before.facts() {
+            assert_eq!(after.record(&fact), Some(rec));
+            assert_eq!(before.annotation(&fact), after.annotation(&fact));
+        }
+        assert!(c.rebuild_pending && c.version_stale);
+        assert!(matches!(c.encode(&snapshot), Err(Error::Corrupt(_))));
+        let d = DeltaSet::read(&store, applied, &Control::none());
+        let Advance::Reset(diff) = c.advance(&d, &Control::none()).unwrap() else {
+            panic!("expected a rebuild")
+        };
+        assert_eq!(diff.len(), 3);
+        assert_eq!(c.result.len(), 3);
+        assert!(!c.rebuild_pending);
+        check_unordered(&c);
+        check_fresh(&store, &c, text);
+        drop((old, c));
+        assert_eq!(pool.granted(), 0);
+    }
+}
+
+#[test]
+fn cancelled_advance_with_an_incomplete_delta_preserves_the_comparison_baseline() {
+    let store = store_with(5);
+    let text = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
+    let mut c = circuit(&store, text, None);
+    let old = version(&c);
+    let applied = c.applied;
+    update::update(
+        &store,
+        "INSERT DATA { <urn:new> <urn:p> 42 }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let mut d = DeltaSet::read(&store, applied, &Control::none());
+    d.complete = false;
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    assert!(matches!(
+        c.advance(&d, &Control::with_cancel(cancel)),
+        Err(Error::Cancelled)
+    ));
+    assert!(c.rebuild_pending && c.version_stale);
+    assert!(Arc::ptr_eq(&version(&c), &old));
+    assert_eq!(c.rows(), old.to_view_rows().rows);
+    assert_eq!(c.applied, applied);
+    assert!(c.encode(&d.snapshot).is_err());
+    assert!(c.decode(&[], &d.snapshot).is_err());
+    assert!(Arc::ptr_eq(&version(&c), &old));
+    assert!(c.rebuild_pending && c.encode(&d.snapshot).is_err());
+    let Advance::Reset(diff) = c.advance(&d, &Control::none()).unwrap() else {
+        panic!("expected a rebuild")
+    };
+    assert_eq!(diff.len(), 1);
+    check_fresh(&store, &c, text);
+}
+
+#[test]
+fn refusing_a_delta_after_local_id_remap_restores_the_original_publication() {
+    let store = store_with(3);
+    let text = r#"SELECT ?s (CONCAT("local", STR(?o)) AS ?v) WHERE { ?s <urn:p> ?o }"#;
+    let mut c = circuit(&store, text, None);
+    assert!(c.terms.key_count() > 0);
+    let old = version(&c);
+    let applied = c.applied;
+    refuse_publication(
+        &store,
+        &mut c,
+        r#"INSERT DATA { <urn:new> <urn:p> "local0" }"#,
+    );
+    assert!(c.rebuild_pending && c.version_stale);
+    assert!(Arc::ptr_eq(&old, &version(&c)));
+    assert_eq!(c.applied, applied);
+    assert_eq!(c.rows_charged().unwrap().0, old.to_view_rows().rows);
+    assert_eq!(charged(&c), c.accounted_bytes());
+    let d = DeltaSet::read(&store, applied, &Control::none());
+    let Advance::Reset(diff) = c.advance(&d, &Control::none()).unwrap() else {
+        panic!("expected a rebuild")
+    };
+    assert_eq!(diff.len(), 1);
     check_fresh(&store, &c, text);
 }

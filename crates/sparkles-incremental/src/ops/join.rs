@@ -447,10 +447,7 @@ impl Join {
                     } else {
                         merge.seed_left(row)
                     };
-                    let (matches, _credit) = b.probe_with_charged(p, slots, which, &seed)?;
-                    for (r, w) in &matches {
-                        emit(r, *w, p)?;
-                    }
+                    b.visit_probe(p, slots, which, &seed, |r| emit(r, 1, p))?;
                 }
             }
             Ok(())

@@ -197,6 +197,8 @@ pub struct Pass<'a> {
     pub stats: PassStats,
     /// every `recompute` node evaluates (a build or a reset)
     pub full: bool,
+    pub(crate) log_paths: bool,
+    pub(crate) paths_logged: bool,
     /// the budget of one evaluation's intermediate results
     pub max_memory_bytes: Option<u64>,
     /// hierarchical budget handle for the owning circuit, when attached
@@ -316,6 +318,8 @@ impl<'a> Pass<'a> {
             vars,
             stats: PassStats::default(),
             full,
+            log_paths: false,
+            paths_logged: false,
             max_memory_bytes: None,
             budget: None,
             pool: None,

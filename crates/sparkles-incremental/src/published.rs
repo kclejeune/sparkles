@@ -264,9 +264,7 @@ enum IndexStep {
 
 /// The scratch bytes a plan for `changes` changes uses at most.
 pub(crate) fn slot_plan_scratch(changes: usize) -> u64 {
-    // the rows found in the table, those whose weight changes, and the new rows
-    let maps = 2 * table_bytes_for::<(u32, i64)>(table_capacity(changes))
-        + table_bytes_for::<(&[Id], i64)>(table_capacity(changes));
+    let maps = table_bytes_for::<(u32, i64)>(table_capacity(changes));
     let vecs = changes
         * (std::mem::size_of::<(u32, Src<'_>)>()
             + std::mem::size_of::<(&[Id], i64)>()
@@ -278,8 +276,8 @@ pub(crate) fn slot_plan_scratch(changes: usize) -> u64 {
 }
 
 impl<'a> SlotPlan<'a> {
-    /// Plan the next table from `old` and the pass's `changes` to `result`, which already
-    /// holds the changes. `index` describes `old`.
+    /// Plan from the committed result and the consolidated delta. The result
+    /// is untouched until the entire publication has been admitted.
     pub(crate) fn new(
         old: &Arc<ViewTable>,
         index: &SlotIndex,
@@ -290,35 +288,22 @@ impl<'a> SlotPlan<'a> {
             return None;
         }
         let n = old.len();
-        let mut existing: FxHashMap<u32, i64> =
-            FxHashMap::with_capacity_and_hasher(changes.len(), FxBuildHasher);
-        let mut fresh: FxHashMap<&'a [Id], i64> =
-            FxHashMap::with_capacity_and_hasher(changes.len(), FxBuildHasher);
-        let mut fresh_order: Vec<(&'a [Id], i64)> = Vec::with_capacity(changes.len());
-        for (row, _) in changes {
-            let w = result.get(row);
+        // Both annotated and plain deltas are consolidated before publication.
+        // Each row can therefore name at most one slot or one new assignment.
+        let mut deleted = Vec::with_capacity(changes.len());
+        let mut updated = FxHashMap::with_capacity_and_hasher(changes.len(), FxBuildHasher);
+        let mut fresh_order = Vec::with_capacity(changes.len());
+        for (row, delta) in changes {
+            let w = result.get(row) + delta;
             match index.find(old, row) {
-                Some(slot) => {
-                    existing.insert(slot, w);
+                Some(slot) if w <= 0 => deleted.push(slot),
+                Some(slot) if w != old.row(slot as usize).1 => {
+                    updated.insert(slot, w);
                 }
-                None if w > 0 && fresh.insert(&row[..], w).is_none() => {
-                    fresh_order.push((&row[..], w));
-                }
-                None => {}
+                None if w > 0 => fresh_order.push((&row[..], w)),
+                _ => {}
             }
         }
-        drop(fresh);
-        let mut deleted: Vec<u32> = Vec::with_capacity(existing.len());
-        let mut updated: FxHashMap<u32, i64> =
-            FxHashMap::with_capacity_and_hasher(existing.len(), FxBuildHasher);
-        for (&slot, &w) in &existing {
-            if w <= 0 {
-                deleted.push(slot);
-            } else if w != old.row(slot as usize).1 {
-                updated.insert(slot, w);
-            }
-        }
-        drop(existing);
         deleted.sort_unstable();
         let len = n - deleted.len() + fresh_order.len();
         u32::try_from(len).ok()?;

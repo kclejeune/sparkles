@@ -500,6 +500,39 @@ impl AnnMap {
         old
     }
 
+    /// A bounded WHY update may displace a witness, so its inverse is the
+    /// previous annotation, not the negated delta. Keep zero slots until
+    /// commit so that rollback cannot trigger a rehash.
+    pub(crate) fn absorb_logged(&mut self, row: &Row, d: Ann, mode: Provenance) -> Option<Ann> {
+        if let Some(a) = self.map.get_mut(row) {
+            let old = a.clone();
+            a.absorb_state(d, mode.max_witnesses());
+            self.bytes = self.bytes - old.bytes() + a.bytes();
+            Some(old)
+        } else {
+            let mut a = Ann::zero(mode);
+            a.absorb_state(d, mode.max_witnesses());
+            self.insert(row.clone(), a);
+            None
+        }
+    }
+
+    pub(crate) fn finish_logged(&mut self, mut log: super::fixpoint::AnnUndo<Row>, commit: bool) {
+        while let Some((row, old)) = log.entries.pop() {
+            if commit {
+                if self.get(&row).is_some_and(Ann::is_zero) {
+                    self.remove(&row);
+                }
+            } else if let Some(old) = old {
+                let slot = self.map.get_mut(&row).expect("journaled result annotation");
+                self.bytes = self.bytes - slot.bytes() + old.bytes();
+                *slot = old;
+            } else {
+                self.remove(&row);
+            }
+        }
+    }
+
     pub fn remove<Q>(&mut self, row: &Q) -> Option<Ann>
     where
         Row: std::borrow::Borrow<Q>,

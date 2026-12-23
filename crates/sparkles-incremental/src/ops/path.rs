@@ -22,7 +22,7 @@
 
 use super::super::budget::{BudgetHandle, ScratchLease};
 use super::super::fixpoint::{
-    self, Change, FactStore, FixedPoint, HashStore, NewStore, Program, Sink,
+    self, AnnUndo, Change, FactStore, FixedPoint, Journal, NewStore, Program, Sink,
 };
 use super::super::pass::{GraphSel, Pass, Which};
 use super::super::persist::{Reader, Writer};
@@ -98,9 +98,61 @@ struct Cache {
     bytes: u64,
 }
 
-/// The approximate memory of a memo entry: its key, its slot and a list of `n` ids.
-fn memo_bytes(n: usize) -> u64 {
-    32 + 16 + 16 + 8 * n as u64
+/// Insert-only tables have no tombstones. While reserving the next
+/// allocation, keep credit for the existing buckets until reserve returns.
+fn reserve_set<T: Eq + std::hash::Hash>(
+    set: &mut FxHashSet<T>,
+    lease: &mut ScratchLease,
+) -> Result<()> {
+    use sparkles_budget::sizes::{table_bytes_for, table_grown};
+    if set.len() == set.capacity() {
+        let old = set.capacity();
+        lease.try_reserve(table_bytes_for::<T>(table_grown(old, old, 1)) as u64)?;
+        set.reserve(1);
+        lease.release(table_bytes_for::<T>(old) as u64);
+    }
+    Ok(())
+}
+
+fn memoize<K: Eq + std::hash::Hash>(
+    p: &mut Pass,
+    table: &mut FxHashMap<K, Arc<[Id]>>,
+    bytes: &mut u64,
+    key: K,
+    values: Vec<Id>,
+) -> Result<Arc<[Id]>> {
+    use sparkles_budget::sizes::{table_bytes_for, table_grown};
+    let cap = table.capacity();
+    let old = if cap == table.len() {
+        table_bytes_for::<(K, Arc<[Id]>)>(cap)
+    } else {
+        0
+    };
+    let replacement = if cap == table.len() {
+        table_bytes_for::<(K, Arc<[Id]>)>(table_grown(cap, cap, 1))
+    } else {
+        0
+    };
+    let added = (replacement + 16 + size_of_val(values.as_slice())) as u64;
+    p.reserve_pass(added)?;
+    let values: Arc<[Id]> = values.into();
+    table.insert(key, values.clone());
+    p.release_pass(old as u64);
+    *bytes += added - old as u64;
+    Ok(values)
+}
+
+/// The existing buffer stays charged until the replacement is installed.
+fn reserve_slot<T>(v: &mut Vec<T>, lease: &mut ScratchLease) -> Result<()> {
+    if v.len() == v.capacity() {
+        let old = v.capacity();
+        let size = size_of::<T>();
+        let cap = sparkles_budget::sizes::vec_grown(old, v.len(), 1, size);
+        lease.try_reserve((cap * size) as u64)?;
+        v.reserve_exact(cap - old);
+        lease.release((old * size) as u64);
+    }
+    Ok(())
 }
 
 fn side(w: Which) -> bool {
@@ -138,61 +190,47 @@ impl Closure {
     }
 
     /// The seeds of a step's probe: the walk's `from` and `to` ends and the graph.
-    fn seed(&self, s: &Step, from: Option<Id>, to: Option<Id>, g: Id) -> Vec<(usize, Id)> {
+    fn seed(&self, s: &Step, from: Option<Id>, to: Option<Id>, g: Id) -> ([(usize, Id); 3], usize) {
         let (a, b) = if self.forward { (s.x, s.y) } else { (s.y, s.x) };
-        let mut seed = Vec::with_capacity(3);
-        if let Some(f) = from {
-            seed.push((a, f));
-        }
-        if let Some(t) = to {
-            seed.push((b, t));
-        }
-        if let Some(gp) = s.g
-            && !g.is_undef()
+        let mut seed = [(0, Id::UNDEF); 3];
+        let mut n = 0;
+        for pair in [
+            from.map(|f| (a, f)),
+            to.map(|t| (b, t)),
+            s.g.filter(|_| !g.is_undef()).map(|gp| (gp, g)),
+        ]
+        .into_iter()
+        .flatten()
         {
-            seed.push((gp, g));
+            seed[n] = pair;
+            n += 1;
         }
-        seed
+        (seed, n)
     }
 
     /// The step's rows at `w` with the given ends, as (graph, from, to).
-    fn rows(
+    fn visit_steps(
         &mut self,
         p: &mut Pass,
         w: Which,
         from: Option<Id>,
         to: Option<Id>,
         g: Id,
-    ) -> Result<(Vec<Fact>, ScratchLease)> {
+        mut emit: impl FnMut(Fact) -> Result<()>,
+    ) -> Result<()> {
         self.ensure(p);
-        let mut out_lease = p.scratch_lease();
-        let mut out = Vec::new();
-        for (i, s) in self.steps.iter().enumerate() {
-            let seed = self.seed(s, from, to, g);
-            let (probed, probe_lease) =
-                s.bgp.probe_with_charged(p, &self.cache.rps[i], w, &seed)?;
-            for (r, _) in probed {
+        for (s, rps) in self.steps.iter().zip(&self.cache.rps) {
+            let (seed, n) = self.seed(s, from, to, g);
+            s.bgp.visit_probe(p, rps, w, &seed[..n], |r| {
                 let (a, b) = if self.forward {
                     (r[s.x], r[s.y])
                 } else {
                     (r[s.y], r[s.x])
                 };
-                let gg = s.g.map_or(Id::UNDEF, |gp| r[gp]);
-                let next_cap = sparkles_budget::sizes::vec_grown(
-                    out.capacity(),
-                    out.len(),
-                    1,
-                    std::mem::size_of::<Fact>(),
-                );
-                let need = (next_cap as u64) * std::mem::size_of::<Fact>() as u64;
-                if need > out_lease.bytes() {
-                    out_lease.try_set(need)?;
-                }
-                out.push([gg, a, b]);
-            }
-            drop(probe_lease);
+                emit([s.g.map_or(Id::UNDEF, |gp| r[gp]), a, b])
+            })?;
         }
-        Ok((out, out_lease))
+        Ok(())
     }
 
     /// The nodes one step from `z` in graph `g` at `w`, walking forward or backward.
@@ -201,27 +239,16 @@ impl Closure {
         if let Some(v) = self.cache.next.get(&key) {
             return Ok(v.clone());
         }
-        let (rows, rows_lease) = if fwd {
-            self.rows(p, w, Some(z), None, g)?
-        } else {
-            self.rows(p, w, None, Some(z), g)?
-        };
-        let mut v_lease = p.scratch_lease();
-        v_lease.try_reserve((rows.len() as u64) * std::mem::size_of::<Id>() as u64)?;
-        let mut v: Vec<Id> = rows
-            .into_iter()
-            .map(|r| if fwd { r[2] } else { r[1] })
-            .collect();
-        drop(rows_lease);
+        let mut lease = p.scratch_lease();
+        let mut v = Vec::new();
+        self.visit_steps(p, w, fwd.then_some(z), (!fwd).then_some(z), g, |r| {
+            reserve_slot(&mut v, &mut lease)?;
+            v.push(if fwd { r[2] } else { r[1] });
+            Ok(())
+        })?;
         v.sort_unstable();
         v.dedup();
-        let added = memo_bytes(v.len());
-        p.reserve_pass(added)?;
-        let v: Arc<[Id]> = v.into();
-        drop(v_lease);
-        self.cache.bytes += added;
-        self.cache.next.insert(key, v.clone());
-        Ok(v)
+        memoize(p, &mut self.cache.next, &mut self.cache.bytes, key, v)
     }
 
     /// Whether a step leads from `a` to `b` in graph `g` at `w`.
@@ -230,38 +257,43 @@ impl Closure {
     }
 
     /// The smallest support of a step from `a` to `b` at `w`.
-    fn support(&mut self, p: &mut Pass, w: Which, g: Id, a: Id, b: Id) -> Result<Witness> {
+    fn support(
+        &mut self,
+        p: &mut Pass,
+        w: Which,
+        g: Id,
+        a: Id,
+        b: Id,
+    ) -> Result<(Witness, ScratchLease)> {
         self.ensure(p);
-        let saved = p.prov;
-        p.prov = Provenance::why();
+        let mut credit = p.scratch_lease();
         let mut best: Option<Witness> = None;
-        let mut err = None;
-        for s in &self.steps {
-            let seed = self.seed(s, Some(a), Some(b), g);
-            match s.bgp.probe_a_charged(p, w, &seed) {
-                Ok((rows, rows_lease)) => {
-                    for (_, _, ann) in rows {
-                        if let Ann::Why(x) = ann {
-                            for (wit, _) in x.supports {
-                                if best.as_ref().is_none_or(|b| wit < *b) {
-                                    best = Some(wit);
-                                }
-                            }
-                        }
+        for (s, rps) in self.steps.iter().zip(&self.cache.rps) {
+            let (seed, n) = self.seed(s, Some(a), Some(b), g);
+            let mut scratch = p.scratch_lease();
+            scratch.try_reserve((rps.len() * size_of::<Atom>()) as u64)?;
+            let mut atoms = Vec::with_capacity(rps.len());
+            s.bgp
+                .walk_probe(p, rps, w, &seed[..n], true, &mut |_, trail| {
+                    atoms.clear();
+                    atoms.extend(trail.iter().map(|q| Atom::Fact(p.fact_key(q))));
+                    atoms.sort_unstable();
+                    atoms.dedup();
+                    // Witness order is cardinality, then lexicographic atom order.
+                    if best.as_ref().is_none_or(|prev| {
+                        (atoms.len(), atoms.as_slice()) < (prev.len(), prev.atoms())
+                    }) {
+                        let old = credit.bytes();
+                        credit.try_reserve(size_of_val(atoms.as_slice()) as u64)?;
+                        best = Some(Witness::new(atoms.clone()));
+                        credit.release(old);
                     }
-                    drop(rows_lease);
-                }
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
+                    Ok(())
+                })?;
         }
-        p.prov = saved;
-        if let Some(e) = err {
-            return Err(e);
-        }
-        best.ok_or_else(|| Error::Corrupt("a path's recorded step does not hold".into()))
+        let best =
+            best.ok_or_else(|| Error::Corrupt("a path's recorded step does not hold".into()))?;
+        Ok((best, credit))
     }
 
     /// The steps the pass's changes touch, each with whether it holds before and after.
@@ -276,52 +308,27 @@ impl Closure {
         if !(p.added.is_empty() && p.removed.is_empty()) {
             for s in &mut self.steps {
                 let mark = p.output_lease_mark();
+                let (x, y) = if self.forward { (s.x, s.y) } else { (s.y, s.x) };
+                let mut remember = |r: Row| -> Result<()> {
+                    let f = [s.g.map_or(Id::UNDEF, |gp| r[gp]), r[x], r[y]];
+                    if !seen.contains(&f) {
+                        reserve_set(&mut seen, &mut seen_lease)?;
+                        seen.insert(f);
+                    }
+                    Ok(())
+                };
                 if p.prov.is_none() {
                     let delta = s.bgp.delta(p)?;
-                    let leases = p.take_output_leases_since(mark);
+                    let _leases = p.take_output_leases_since(mark);
                     for (r, _) in delta {
-                        let (a, b) = if self.forward {
-                            (r[s.x], r[s.y])
-                        } else {
-                            (r[s.y], r[s.x])
-                        };
-                        let g = s.g.map_or(Id::UNDEF, |gp| r[gp]);
-                        let f = [g, a, b];
-                        if !seen.contains(&f) {
-                            let next_cap =
-                                sparkles_budget::sizes::table_grown(seen.capacity(), seen.len(), 1);
-                            let need =
-                                sparkles_budget::sizes::table_bytes(next_cap, fact_sz) as u64;
-                            if need > seen_lease.bytes() {
-                                seen_lease.try_set(need)?;
-                            }
-                            seen.insert(f);
-                        }
+                        remember(r)?;
                     }
-                    drop(leases);
                 } else {
                     let delta = s.bgp.delta_a(p)?;
-                    let leases = p.take_output_leases_since(mark);
+                    let _leases = p.take_output_leases_since(mark);
                     for (r, _, _) in delta {
-                        let (a, b) = if self.forward {
-                            (r[s.x], r[s.y])
-                        } else {
-                            (r[s.y], r[s.x])
-                        };
-                        let g = s.g.map_or(Id::UNDEF, |gp| r[gp]);
-                        let f = [g, a, b];
-                        if !seen.contains(&f) {
-                            let next_cap =
-                                sparkles_budget::sizes::table_grown(seen.capacity(), seen.len(), 1);
-                            let need =
-                                sparkles_budget::sizes::table_bytes(next_cap, fact_sz) as u64;
-                            if need > seen_lease.bytes() {
-                                seen_lease.try_set(need)?;
-                            }
-                            seen.insert(f);
-                        }
+                        remember(r)?;
                     }
-                    drop(leases);
                 }
             }
         }
@@ -338,7 +345,7 @@ impl Closure {
             let new = self.edge(p, Which::New, g, a, b)?;
             out.push((g, a, b, old, new));
         }
-        let added = 32 * out.len() as u64;
+        let added = (16 + size_of_val(out.as_slice())) as u64;
         p.reserve_pass(added)?;
         let out: Arc<[Edge]> = out.into();
         drop(vec_lease);
@@ -356,41 +363,25 @@ impl Closure {
         let mut walk_lease = p.scratch_lease();
         let mut seen: FxHashSet<Id> = FxHashSet::default();
         let mut stack: Vec<Id> = Vec::new();
-        let id_sz = std::mem::size_of::<Id>();
-        let preadmit_walk =
-            |seen: &FxHashSet<Id>, stack: &Vec<Id>, lease: &mut ScratchLease| -> Result<()> {
-                let next_seen_cap =
-                    sparkles_budget::sizes::table_grown(seen.capacity(), seen.len(), 1);
-                let next_stack_cap =
-                    sparkles_budget::sizes::vec_grown(stack.capacity(), stack.len(), 1, id_sz);
-                let need = (sparkles_budget::sizes::table_bytes(next_seen_cap, id_sz) as u64)
-                    .saturating_add((next_stack_cap as u64) * id_sz as u64);
-                if need > lease.bytes() {
-                    lease.try_set(need)?;
-                }
-                Ok(())
-            };
-        preadmit_walk(&seen, &stack, &mut walk_lease)?;
+        reserve_set(&mut seen, &mut walk_lease)?;
+        reserve_slot(&mut stack, &mut walk_lease)?;
         seen.insert(z);
         stack.push(z);
         while let Some(x) = stack.pop() {
             p.tick()?;
             for &y in self.next(p, w, false, g, x)?.iter() {
                 if !seen.contains(&y) {
-                    preadmit_walk(&seen, &stack, &mut walk_lease)?;
+                    reserve_set(&mut seen, &mut walk_lease)?;
+                    reserve_slot(&mut stack, &mut walk_lease)?;
                     seen.insert(y);
                     stack.push(y);
                 }
             }
         }
-        let added = memo_bytes(seen.len());
-        p.reserve_pass(added)?;
-        let v: Arc<[Id]> = seen.into_iter().collect::<Vec<_>>().into();
         drop(stack);
-        drop(walk_lease);
-        self.cache.bytes += added;
-        self.cache.reach.insert(key, v.clone());
-        Ok(v)
+        walk_lease.try_reserve((seen.len() * size_of::<Id>()) as u64)?;
+        let values = seen.into_iter().collect();
+        memoize(p, &mut self.cache.reach, &mut self.cache.bytes, key, values)
     }
 
     /// The starts whose facts a step from `a` in graph `g` at `w` can extend.
@@ -403,11 +394,21 @@ impl Closure {
     }
 }
 
-/// A [`HashStore`] for path closures that routes fixed-point buffer reservations and
-/// map capacity growth through the owning circuit's [`BudgetHandle`] during a pass.
+/// Erasure leaves a vacant value in an occupied bucket until publication.
+/// This makes undo allocation-free even at the hash table's growth boundary.
+#[derive(Debug)]
+enum RecordUndo {
+    Insert(Fact),
+    Replace(Fact, Id),
+    Delete(Fact, Id),
+}
+
 #[derive(Debug)]
 pub struct PathStore {
-    inner: HashStore<Fact, Id>,
+    inner: hashbrown::HashMap<Fact, Option<Id>, rustc_hash::FxBuildHasher>,
+    deleted: usize,
+    records: Option<Journal<RecordUndo>>,
+    annotations: Option<AnnUndo<Fact>>,
     budget: Option<BudgetHandle>,
     base: u64,
     pass_reserved: u64,
@@ -417,6 +418,9 @@ impl Clone for PathStore {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            deleted: 0,
+            records: None,
+            annotations: None,
             budget: None,
             base: 0,
             pass_reserved: 0,
@@ -427,8 +431,10 @@ impl Clone for PathStore {
 impl PathStore {
     fn new() -> Self {
         Self {
-            // the key, the record and the map's slot overhead
-            inner: HashStore::new(24 + 8 + 8),
+            inner: Default::default(),
+            deleted: 0,
+            records: None,
+            annotations: None,
             budget: None,
             base: 0,
             pass_reserved: 0,
@@ -437,7 +443,7 @@ impl PathStore {
 
     fn attach_budget(&mut self, budget: Option<BudgetHandle>) {
         self.budget = budget;
-        self.base = self.inner.bytes();
+        self.base = self.bytes();
         self.pass_reserved = 0;
     }
 
@@ -471,64 +477,94 @@ impl FactStore<Fact, Id> for PathStore {
 
     #[inline]
     fn contains(&self, f: &Fact) -> bool {
-        self.inner.contains(f)
+        self.record(f).is_some()
     }
 
     #[inline]
     fn record(&self, f: &Fact) -> Option<Id> {
-        self.inner.record(f)
+        self.inner.get(f).copied().flatten()
     }
 
-    #[inline]
     fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.len() - self.deleted
     }
 
     fn for_each(&self, visit: &mut dyn FnMut(&Fact, &Id)) {
-        self.inner.for_each(visit);
+        for (f, r) in &self.inner {
+            if let Some(r) = r {
+                visit(f, r);
+            }
+        }
     }
 
     fn bytes(&self) -> u64 {
-        self.inner.bytes()
+        self.inner.allocation_size() as u64
     }
 
     #[inline]
     fn insert(&mut self, f: Fact, r: Id) -> Result<bool> {
-        if self.inner.contains(&f) {
-            return Ok(false);
-        }
-        let cap = self.inner.capacity();
-        let len = self.inner.len();
-        if len >= cap {
-            let next_cap = sparkles_budget::sizes::table_grown(cap, len, 1);
-            let predicted = (next_cap as u64).saturating_mul(self.inner.fact_bytes());
-            if predicted > self.base.saturating_add(self.pass_reserved) {
-                self.sync_store_pass(predicted)?;
+        if let Some(slot) = self.inner.get_mut(&f) {
+            if slot.is_some() {
+                return Ok(false);
             }
+            // A one-step pass only deletes after all insertions.
+            return Err(Error::Corrupt("path insertion after deletion".into()));
         }
-        let inserted = self.inner.insert(f, r)?;
-        if inserted {
-            let actual = self.inner.bytes();
-            if let Err(e) = self.sync_store_pass(actual) {
-                let _ = self.inner.remove(&f);
-                return Err(e);
-            }
+        if let Some(log) = &mut self.records {
+            log.prepare(0)?;
         }
-        Ok(inserted)
+        let grow = self.inner.len() == self.inner.capacity();
+        if grow {
+            let extra = super::replacement_bytes::<(Fact, Option<Id>)>(
+                self.inner.capacity(),
+                self.inner.allocation_size(),
+            );
+            self.sync_store_pass(self.bytes().saturating_add(extra as u64))?;
+        }
+        self.inner.insert(f, Some(r));
+        if let Some(log) = &mut self.records {
+            log.entries.push(RecordUndo::Insert(f));
+        }
+        if grow {
+            self.sync_store_pass(self.bytes())?;
+        }
+        Ok(true)
     }
 
-    #[inline]
     fn set_record(&mut self, f: Fact, r: Id) -> Result<()> {
-        self.inner.set_record(f, r)
+        let Some(old) = self.inner.get_mut(&f).and_then(Option::as_mut) else {
+            return self.insert(f, r).map(|_| ());
+        };
+        if *old != r {
+            if let Some(log) = &mut self.records {
+                log.prepare(0)?;
+                log.entries.push(RecordUndo::Replace(f, *old));
+            }
+            *old = r;
+        }
+        Ok(())
     }
 
-    #[inline]
     fn remove(&mut self, f: &Fact) -> Result<bool> {
-        self.inner.remove(f)
+        let Some(log) = &mut self.records else {
+            return Ok(self.inner.remove(f).is_some());
+        };
+        let Some(slot @ Some(_)) = self.inner.get_mut(f) else {
+            return Ok(false);
+        };
+        log.prepare(0)?;
+        log.entries
+            .push(RecordUndo::Delete(*f, slot.take().unwrap()));
+        self.deleted += 1;
+        Ok(true)
     }
 
     fn clear(&mut self) -> Result<()> {
-        self.inner.clear()
+        self.inner = Default::default();
+        self.deleted = 0;
+        self.records = None;
+        self.annotations = None;
+        Ok(())
     }
 
     fn reserve(&self, bytes: u64) -> Result<()> {
@@ -588,11 +624,9 @@ impl Program for Closure {
         match self.start {
             Some(_) => {
                 if let Some(s) = self.cache.start {
-                    let (rows, rows_lease) = self.rows(p, Which::New, Some(s), None, Id::UNDEF)?;
-                    for f in rows {
-                        out.push((f, Id::UNDEF))?;
-                    }
-                    drop(rows_lease);
+                    self.visit_steps(p, Which::New, Some(s), None, Id::UNDEF, |f| {
+                        out.push((f, Id::UNDEF))
+                    })?;
                 }
             }
             None => {
@@ -707,11 +741,14 @@ impl Program for Closure {
         recorded: &dyn Fn(&Fact) -> Option<Id>,
         out: &mut Sink<'_, Fact, Error>,
     ) -> Result<()> {
+        if matches!(p.prov, Provenance::Count) {
+            return Ok(());
+        }
         for &(g, a, b, old, new) in self.edges(p)?.iter() {
             if !(old && new) {
                 continue;
             }
-            if self.support(p, Which::Old, g, a, b)? == self.support(p, Which::New, g, a, b)? {
+            if self.support(p, Which::Old, g, a, b)?.0 == self.support(p, Which::New, g, a, b)?.0 {
                 continue;
             }
             for &s in self.starts(p, Which::New, g, a)?.iter() {
@@ -740,7 +777,7 @@ impl Program for Closure {
         }
         let [g, s, y] = *f;
         let from = if r.is_undef() { s } else { *r };
-        let w = self.support(p, Which::New, g, from, y)?;
+        let (w, _lease) = self.support(p, Which::New, g, from, y)?;
         let mut atoms: Vec<Atom> = w.atoms().to_vec();
         for a in premises {
             atoms.extend(fixpoint::atoms_of(a));
@@ -931,13 +968,36 @@ impl PathOp {
 
     fn init_rows(&mut self, p: &mut Pass, schema: &[u32]) -> Result<AChanges> {
         let ends = self.ends(p);
-        let max = p.max_memory_bytes;
-        let (ch, ch_bytes) = self.fixed.build_charged(p, max)?;
-        let ch_lease = ScratchLease::from_reserved(p.budget_handle(), ch_bytes);
         let mut out_lease = p.scratch_lease();
         let mut ann_bytes = 0u64;
-        let mut out = self.rows_of(p, schema, &ends, ch, &mut ann_bytes, &mut out_lease)?;
-        drop(ch_lease);
+        let mut out = if p.log_paths {
+            // A window refill runs after its input delta. Read the updated
+            // closure without rebuilding it and destroying its undo log.
+            let mut rows = AChanges::new();
+            for (fact, record) in &self.fixed.store().inner {
+                p.tick()?;
+                if record.is_none() {
+                    continue;
+                }
+                let Some(row) = self.fact_row(schema, &ends, fact) else {
+                    continue;
+                };
+                let a = self.fixed.annotation(fact);
+                p.preadmit_achanges_push(
+                    &rows,
+                    schema.len(),
+                    &mut ann_bytes,
+                    a.map_or(8, Ann::bytes),
+                    &mut out_lease,
+                )?;
+                rows.push((row, 1, a.cloned().unwrap_or(Ann::Count(1))));
+            }
+            rows
+        } else {
+            let (ch, ch_bytes) = self.fixed.build_charged(p, p.max_memory_bytes)?;
+            let _ch_lease = ScratchLease::from_reserved(p.budget_handle(), ch_bytes);
+            self.rows_of(p, schema, &ends, ch, &mut ann_bytes, &mut out_lease)?
+        };
         if self.zero {
             self.zero_build(p, schema, &ends, &mut out, &mut ann_bytes, &mut out_lease)?;
         }
@@ -969,7 +1029,18 @@ impl PathOp {
     fn delta_rows(&mut self, p: &mut Pass, schema: &[u32]) -> Result<AChanges> {
         let ends = self.ends(p);
         let max = p.max_memory_bytes;
-        let (ch, ch_bytes) = self.fixed.advance_charged(p, max)?;
+        let (ch, ch_bytes) = if p.log_paths {
+            p.paths_logged = true;
+            let store = self.fixed.store_mut();
+            debug_assert!(store.records.is_none());
+            store.records = Some(Journal::new(p.scratch_lease()));
+            let mut annotations = Journal::new(p.scratch_lease());
+            let result = self.fixed.advance_logged(p, max, &mut annotations);
+            self.fixed.store_mut().annotations = Some(annotations);
+            result?
+        } else {
+            self.fixed.advance_charged(p, max)?
+        };
         let ch_lease = ScratchLease::from_reserved(p.budget_handle(), ch_bytes);
         let mut out_lease = p.scratch_lease();
         let mut ann_bytes = 0u64;
@@ -980,6 +1051,36 @@ impl PathOp {
         }
         p.push_output_lease(out_lease);
         Ok(out)
+    }
+
+    /// Resolve a pass only after all siblings, result and publication succeed.
+    pub(crate) fn finish_delta(&mut self, commit: bool, budget: &BudgetHandle) {
+        let Some(mut records) = self.fixed.store_mut().records.take() else {
+            return;
+        };
+        if let Some(mut log) = self.fixed.store_mut().annotations.take()
+            && !commit
+        {
+            log.cover_rollback(budget);
+            self.fixed.rollback_annotations(log);
+        }
+        while let Some(entry) = records.entries.pop() {
+            let store = self.fixed.store_mut();
+            match (commit, entry) {
+                (true, RecordUndo::Delete(f, _)) => {
+                    store.inner.remove(&f);
+                    self.fixed.drop_ann(&f);
+                }
+                (false, RecordUndo::Delete(f, r) | RecordUndo::Replace(f, r)) => {
+                    *store.inner.get_mut(&f).expect("journaled fact") = Some(r);
+                }
+                (false, RecordUndo::Insert(f)) => {
+                    store.inner.remove(&f);
+                }
+                _ => {}
+            }
+        }
+        self.fixed.store_mut().deleted = 0;
     }
 
     /// The graph selector of the active graph `g` (`UNDEF` outside `GRAPH ?g`).
@@ -1090,31 +1191,15 @@ impl PathOp {
         if matches!(mode, Provenance::Count | Provenance::None) {
             return Ok(Ann::one(mode));
         }
-        let mut quads_lease = p.scratch_lease();
-        let mut quads: Vec<[Id; 4]> = Vec::new();
-        let quad_sz = std::mem::size_of::<[Id; 4]>();
-        let mut reserve_err: Option<Error> = None;
+        // Compare on the scan, keeping only the winning named-graph quad.
+        let mut best = None;
         self.node_quads(p, w, g, n, &mut |q| {
-            let next_cap =
-                sparkles_budget::sizes::vec_grown(quads.capacity(), quads.len(), 1, quad_sz);
-            let need = (next_cap as u64).saturating_mul(quad_sz as u64);
-            if need > quads_lease.bytes()
-                && let Err(e) = quads_lease.try_set(need)
-            {
-                reserve_err = Some(e);
-                return false;
+            let candidate = (p.fact_key_of(&q), q);
+            if best.is_none_or(|prev| candidate < prev) {
+                best = Some(candidate);
             }
-            quads.push(q);
             true
         })?;
-        if let Some(e) = reserve_err {
-            drop(quads);
-            drop(quads_lease);
-            return Err(e);
-        }
-        // in the union default graph, the named-graph quads that hold the triples
-        let best = quads.into_iter().map(|q| (p.fact_key_of(&q), q)).min();
-        drop(quads_lease);
         let Some((_, q)) = best else {
             return Err(Error::Corrupt(
                 "a zero-length path row's node is in no quad".into(),
@@ -1381,4 +1466,72 @@ impl PathOp {
 struct Ends {
     subj: Option<Id>,
     obj: Option<Id>,
+}
+
+#[test]
+fn record_log_refuses_overlap_before_writing_and_rolls_back_without_headroom() {
+    let mut op = PathOp::new(
+        Closure::new(Vec::new(), true, None, Scope::Default),
+        End::Var(0),
+        End::Var(1),
+        false,
+        String::new(),
+    );
+    let budget = crate::budget::ViewBudget::new(None, None);
+    let store = op.fixed.store_mut();
+    let fact = |i| [Id::UNDEF, Id(1), Id(i)];
+    for i in 2..=6 {
+        store.insert(fact(i), Id::UNDEF).unwrap();
+    }
+    let size = store.bytes();
+    budget.try_set_state(size).unwrap();
+    store.attach_budget(Some(budget.handle()));
+    store.records = Some(Journal::new(budget.scratch_lease()));
+    store.insert(fact(7), Id(2)).unwrap();
+    store.set_record(fact(2), Id(3)).unwrap();
+    store.remove(&fact(3)).unwrap();
+    store.remove(&fact(4)).unwrap();
+    let entry = size_of::<RecordUndo>() as u64;
+    let limit = size + 12 * entry - 1;
+    budget.set_local_limit(Some(limit));
+    assert!(matches!(
+        store.remove(&fact(5)),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert!(store.contains(&fact(5)));
+    assert_eq!(store.records.as_ref().unwrap().entries.len(), 4);
+    store.detach_budget();
+    budget.set_local_limit(Some(size));
+    op.finish_delta(false, &budget.handle());
+    assert_eq!(op.fixed.len(), 5);
+    for i in 2..=6 {
+        assert_eq!(op.fixed.record(&fact(i)), Some(Id::UNDEF));
+    }
+    assert_eq!(op.bytes(), size);
+    budget.set_local_limit(Some(limit));
+    assert_eq!(budget.handle().remaining_local(), Some(limit - size));
+}
+
+#[test]
+fn closure_growth_admits_the_old_and_new_tables_together() {
+    let mut store = PathStore::new();
+    for i in 1..=3 {
+        store.insert([Id(i); 3], Id::UNDEF).unwrap();
+    }
+    let old = store.bytes();
+    let next =
+        super::replacement_bytes::<(Fact, Option<Id>)>(store.inner.capacity(), old as usize) as u64;
+    let budget = crate::budget::ViewBudget::new(Some(old + next - 1), None);
+    budget.try_set_state(old).unwrap();
+    store.attach_budget(Some(budget.handle()));
+    assert!(matches!(
+        store.insert([Id(4); 3], Id::UNDEF),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(store.bytes(), old);
+    assert_eq!(store.len(), 3);
+    budget.set_local_limit(Some(old + next));
+    assert!(store.insert([Id(4); 3], Id::UNDEF).unwrap());
+    assert_eq!(store.bytes(), next);
+    assert_eq!(budget.handle().remaining_local(), Some(old));
 }

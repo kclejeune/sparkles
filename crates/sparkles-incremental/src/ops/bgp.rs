@@ -130,6 +130,18 @@ impl RPat {
             }
     }
 
+    /// Positions a successful or partially failed bind can change.
+    fn unbound(&self, b: &[Id]) -> [Option<usize>; 4] {
+        let graph = match self.g {
+            RG::Var(i) => R::Var(i),
+            _ => R::Never,
+        };
+        [self.s, self.p, self.o, graph].map(|slot| match slot {
+            R::Var(i) if b[i].is_undef() => Some(i),
+            _ => None,
+        })
+    }
+
     /// Bind quad `q` into `b`; `false` when it does not match.
     fn bind(&self, q: &[Id; 4], b: &mut [Id]) -> bool {
         let mut one = |r: R, x: Id| -> bool {
@@ -169,7 +181,7 @@ impl RPat {
 
 impl Bgp {
     /// The patterns with their constants resolved at the pass, for
-    /// [`probe_with`](Self::probe_with).
+    /// [`visit_probe`](Self::visit_probe).
     pub(crate) fn resolve(&self, p: &Pass) -> Vec<RPat> {
         self.resolve_with(p, |t| Ok::<_, std::convert::Infallible>(p.constant(t)))
             .unwrap()
@@ -355,14 +367,7 @@ impl Bgp {
         let rp = rps[j];
         if !rp.never() {
             let bounds = Self::bounds(&rp, b);
-            let graph = match rp.g {
-                RG::Var(i) => R::Var(i),
-                _ => R::Never,
-            };
-            let clear = [rp.s, rp.p, rp.o, graph].map(|slot| match slot {
-                R::Var(i) if b[i].is_undef() => Some(i),
-                _ => None,
-            });
+            let clear = rp.unbound(b);
             let stream = rest.len() < 8;
             let mut visit = |src: [Id; 4]| {
                 let mut q = src;
@@ -793,36 +798,69 @@ impl Bgp {
         seed: &[(usize, Id)],
     ) -> Result<(Changes, super::super::budget::ScratchLease)> {
         let rps = self.resolve(p);
-        self.probe_with_charged(p, &rps, w, seed)
+        let mut out = Changes::new();
+        let mut lease = p.scratch_lease();
+        self.visit_probe(p, &rps, w, seed, |row| {
+            p.preadmit_changes_push(&out, row.len(), &mut lease)?;
+            out.push((row.into(), 1));
+            Ok(())
+        })?;
+        Ok((out, lease))
     }
 
-    /// [`probe`](Self::probe) with the patterns that [`resolve`](Self::resolve) gave
-    /// at this pass, for a caller that probes many times.
-    pub(crate) fn probe_with_charged(
+    /// Visit each solution, including repeated projections, with a single
+    /// row buffer shared by all matches of this probe.
+    pub(super) fn visit_probe(
         &self,
-        p: &mut Pass,
+        p: &Pass,
         rps: &[RPat],
         w: Which,
         seed: &[(usize, Id)],
-    ) -> Result<(Changes, super::super::budget::ScratchLease)> {
+        mut emit: impl FnMut(&[Id]) -> Result<()>,
+    ) -> Result<()> {
+        let mut scratch = p.scratch_lease();
+        scratch.try_reserve((self.out.len() * size_of::<Id>()) as u64)?;
+        let mut row = Vec::with_capacity(self.out.len());
+        self.walk_probe(p, rps, w, seed, false, &mut |b, _| {
+            row.clear();
+            row.extend(self.out.iter().map(|&s| b[s]));
+            emit(&row)
+        })
+    }
+
+    /// A witness consumer needs the matching quads without a projected row.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn walk_probe(
+        &self,
+        p: &Pass,
+        rps: &[RPat],
+        w: Which,
+        seed: &[(usize, Id)],
+        annotated: bool,
+        emit: &mut dyn FnMut(&[Id], &[[Id; 4]]) -> Result<()>,
+    ) -> Result<()> {
+        let mut scratch = p.scratch_lease();
+        let quads = if annotated { rps.len() } else { 0 };
+        scratch.try_reserve(
+            (self.slots * size_of::<Id>()
+                + rps.len() * size_of::<usize>()
+                + quads * size_of::<[Id; 4]>()) as u64,
+        )?;
         let mut b = vec![Id::UNDEF; self.slots];
         for &(pos, v) in seed {
             b[self.out[pos]] = v;
         }
-        let mut out = Changes::new();
-        let mut out_lease = p.scratch_lease();
-        let mut rest: Vec<usize> = (0..rps.len()).collect();
-        self.extend(
+        let mut rest = (0..rps.len()).collect();
+        Self::walk(
             p,
             rps,
             &|_| w,
             &mut rest,
             &mut b,
-            1,
-            &mut out,
-            &mut out_lease,
-        )?;
-        Ok((out, out_lease))
+            &mut Vec::with_capacity(quads),
+            annotated,
+            emit,
+        )
     }
 
     pub fn describe(&self) -> String {
@@ -1057,7 +1095,7 @@ impl Bgp {
                     rest.extend((0..n).filter(|&j| j != i));
                     rest_ready = true;
                 }
-                if !join.extend(p, i, &mut rest, &b, w)? {
+                if !join.extend(p, i, &mut rest, &mut b, w)? {
                     return Ok(None);
                 }
             }
@@ -1161,7 +1199,7 @@ impl BoundedMergedJoin<'_> {
         p: &mut Pass,
         pivot: usize,
         rest: &mut Vec<usize>,
-        b: &[Id],
+        b: &mut [Id],
         w: i64,
     ) -> Result<bool> {
         if rest.is_empty() {
@@ -1235,33 +1273,27 @@ impl BoundedMergedJoin<'_> {
                 return Ok(false);
             }
         }
-        let level = (found.len() * MERGED_TRIPLE_BYTES) as u64;
-        if !self.scratch.charge(level)? {
-            rest.push(j);
-            let last = rest.len() - 1;
-            rest.swap(k, last);
-            return Ok(false);
-        }
-        let mut list: Vec<[Id; 3]> = Vec::with_capacity(found.len());
-        list.extend(found);
-        self.scratch.shrink(set_bytes);
-        list.sort_unstable();
+        // The merged graph has set semantics. Each distinct triple is
+        // probed once and the binding is restored even on a partial match.
+        let clear = rp.unbound(b);
         let mut ok = true;
-        for t in list {
+        for t in found {
             p.tick()?;
-            let mut nb = b.to_vec();
             let q = [t[0], t[1], t[2], Id::DEFAULT_GRAPH];
-            if rp.bind(&q, &mut nb) && !self.extend(p, pivot, rest, &nb, w)? {
-                ok = false;
+            if rp.bind(&q, b) {
+                ok = self.extend(p, pivot, rest, b, w)?;
+            }
+            for i in clear.into_iter().flatten() {
+                b[i] = Id::UNDEF;
+            }
+            if !ok {
                 break;
             }
         }
         rest.push(j);
         let last = rest.len() - 1;
         rest.swap(k, last);
-        if ok {
-            self.scratch.shrink(level);
-        }
+        self.scratch.shrink(set_bytes);
         Ok(ok)
     }
 }

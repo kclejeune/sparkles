@@ -162,14 +162,6 @@ impl<F, R> HashStore<F, R> {
             fact_bytes,
         }
     }
-
-    pub(crate) fn capacity(&self) -> usize {
-        self.map.capacity()
-    }
-
-    pub(crate) fn fact_bytes(&self) -> u64 {
-        self.fact_bytes
-    }
 }
 
 impl<F: Copy + Eq + Hash, R: Copy> FactStore<F, R> for HashStore<F, R> {
@@ -684,13 +676,52 @@ pub fn consolidate<F: Copy + Eq + Hash>(changes: &[Change<F>]) -> Vec<(F, i64)> 
         .collect()
 }
 
+/// Undo entries own displaced payloads until the enclosing circuit commits.
+/// A refusal while growing the log always precedes the corresponding write.
+#[derive(Debug)]
+pub(crate) struct Journal<T> {
+    pub entries: Vec<T>,
+    lease: super::budget::ScratchLease,
+}
+
+impl<T> Journal<T> {
+    pub fn new(lease: super::budget::ScratchLease) -> Self {
+        Self {
+            entries: Vec::new(),
+            lease,
+        }
+    }
+
+    /// Restoring displaced values can grow the live payload while the map
+    /// keeps its larger buckets. Carry their credit through abort_pass.
+    pub fn cover_rollback(&mut self, budget: &super::budget::BudgetHandle) {
+        let bytes = self.lease.bytes();
+        budget.move_scratch_to_pass(&mut self.lease, bytes);
+    }
+
+    pub fn prepare(&mut self, payload: u64) -> Result<()> {
+        self.lease.try_reserve(payload)?;
+        let old = self.entries.capacity();
+        if self.entries.len() == old {
+            let size = size_of::<T>();
+            let cap = sparkles_budget::sizes::vec_grown(old, old, 1, size);
+            self.lease.try_reserve(slots_bytes::<T>(cap))?;
+            self.entries.reserve_exact(cap - old);
+            self.lease.release(slots_bytes::<T>(old));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) type AnnUndo<F> = Journal<(F, Option<Ann>)>;
+
 /// The state of a fixed-point operator: the facts that hold at the latest snapshot
 /// with their records, and their annotations when it keeps them.
 #[derive(Clone, Debug)]
 pub struct FixedPoint<P: Program> {
     pub program: P,
     store: P::Store,
-    ann: FxHashMap<P::Fact, Ann>,
+    ann: hashbrown::HashMap<P::Fact, Ann, rustc_hash::FxBuildHasher>,
     ann_bytes: u64,
     mode: Provenance,
 }
@@ -758,7 +789,7 @@ impl<P: Program> FixedPoint<P> {
         FixedPoint {
             program,
             store,
-            ann: FxHashMap::default(),
+            ann: Default::default(),
             ann_bytes: 0,
             mode: Provenance::None,
         }
@@ -775,7 +806,7 @@ impl<P: Program> FixedPoint<P> {
     /// Clear all derived facts and annotations, releasing backing capacity.
     pub fn clear_state(&mut self) {
         let _ = self.store.clear();
-        self.ann = FxHashMap::default();
+        self.ann = Default::default();
         self.ann_bytes = 0;
     }
 
@@ -824,7 +855,7 @@ impl<P: Program> FixedPoint<P> {
         self.store
             .bytes()
             .saturating_add(self.ann_bytes)
-            .saturating_add(self.ann.len() as u64 * 16)
+            .saturating_add(self.ann.allocation_size() as u64)
     }
 
     /// What counts against `max_bytes` beside a producer's sink: the state and the
@@ -833,7 +864,7 @@ impl<P: Program> FixedPoint<P> {
         self.store
             .bytes()
             .checked_add(self.ann_bytes)?
-            .checked_add(self.ann.len() as u64 * 16)?
+            .checked_add(self.ann.allocation_size() as u64)?
             .checked_add(self.program.scratch_bytes())
     }
 
@@ -1086,8 +1117,10 @@ impl<P: Program> FixedPoint<P> {
     ) -> std::result::Result<(), P::Error> {
         if !pending.buf.is_empty() && pending.buf.remove(&g) {
             self.store.set_record(g, r)?;
-            self.room(charges, proved, 1)?;
-            proved.buf.push(g);
+            if !self.mode.is_none() {
+                self.room(charges, proved, 1)?;
+                proved.buf.push(g);
+            }
         } else if self.insert_new(g, r, max)? {
             self.room(charges, added, 1)?;
             added.buf.push(g);
@@ -1184,10 +1217,14 @@ impl<P: Program> FixedPoint<P> {
                     // Pre-admit persistent `self.ann` growth before cloning the
                     // already-charged `annotate` output, then move the original into
                     // `Change.ann` so `out_ann_bytes` retains its scratch reservation.
-                    let target_ann = self.ann_state_bytes().saturating_add(ab).saturating_add(16);
+                    let target_ann = self
+                        .ann_state_bytes()
+                        .saturating_add(ab)
+                        .saturating_add(self.ann_growth());
                     self.sync_ann_pass(base_ann, &mut ann_pass_reserved, target_ann)?;
                     let a = m.remove(&f).expect("checked above");
                     self.store_ann(f, a.clone());
+                    self.sync_ann_pass(base_ann, &mut ann_pass_reserved, self.ann_state_bytes())?;
                     out_ann_bytes = out_ann_bytes.saturating_add(ab);
                     Some(a)
                 }
@@ -1204,7 +1241,8 @@ impl<P: Program> FixedPoint<P> {
     }
 
     fn ann_state_bytes(&self) -> u64 {
-        self.ann_bytes.saturating_add(self.ann.len() as u64 * 16)
+        self.ann_bytes
+            .saturating_add(self.ann.allocation_size() as u64)
     }
 
     /// Reconcile net annotation growth above `base_ann` against `store.reserve_pass` /
@@ -1227,14 +1265,41 @@ impl<P: Program> FixedPoint<P> {
         Ok(())
     }
 
-    fn store_ann(&mut self, f: P::Fact, a: Ann) {
+    fn ann_growth(&self) -> u64 {
+        if self.ann.len() < self.ann.capacity() {
+            return 0;
+        }
+        super::ops::replacement_bytes::<(P::Fact, Ann)>(
+            self.ann.capacity(),
+            self.ann.allocation_size(),
+        ) as u64
+    }
+
+    fn store_ann(&mut self, f: P::Fact, a: Ann) -> Option<Ann> {
         self.ann_bytes += a.bytes();
-        if let Some(old) = self.ann.insert(f, a) {
+        let old = self.ann.insert(f, a);
+        if let Some(old) = &old {
             self.ann_bytes -= old.bytes();
+        }
+        old
+    }
+
+    pub(crate) fn rollback_annotations(&mut self, mut log: AnnUndo<P::Fact>) {
+        while let Some((f, old)) = log.entries.pop() {
+            match old {
+                Some(a) => {
+                    let current = self.ann.get_mut(&f).expect("journaled annotation");
+                    self.ann_bytes = self.ann_bytes - current.bytes() + a.bytes();
+                    *current = a;
+                }
+                None => {
+                    self.drop_ann(&f);
+                }
+            }
         }
     }
 
-    fn drop_ann(&mut self, f: &P::Fact) -> Option<Ann> {
+    pub(crate) fn drop_ann(&mut self, f: &P::Fact) -> Option<Ann> {
         let old = self.ann.remove(f);
         if let Some(o) = &old {
             self.ann_bytes -= o.bytes();
@@ -1375,7 +1440,7 @@ impl<P: Program> FixedPoint<P> {
             self.pass_keeping(cx, |s, cx, charges| s.advance_exact(cx, max_bytes, charges))
         } else {
             self.pass_keeping(cx, |s, cx, charges| {
-                s.advance_one_step(cx, max_bytes, charges)
+                s.advance_one_step(cx, max_bytes, charges, None)
             })
         }
     }
@@ -1524,12 +1589,27 @@ impl<P: Program> FixedPoint<P> {
         Ok((out.buf, out.bytes))
     }
 
+    /// Path stores defer physical deletions and journal record writes.
+    /// Keep the matching annotations reversible through publication as well.
+    pub(crate) fn advance_logged(
+        &mut self,
+        cx: &mut P::Cx<'_>,
+        max_bytes: Option<u64>,
+        log: &mut AnnUndo<P::Fact>,
+    ) -> std::result::Result<ChargedChanges<P::Fact>, P::Error> {
+        debug_assert!(!P::EXACT);
+        self.pass_keeping(cx, |s, cx, charges| {
+            s.advance_one_step(cx, max_bytes, charges, Some(log))
+        })
+    }
+
     /// A pass of the one-step mode (see the module's documentation).
     fn advance_one_step(
         &mut self,
         cx: &mut P::Cx<'_>,
         max_bytes: Option<u64>,
         charges: &mut Charges,
+        mut undo: Option<&mut AnnUndo<P::Fact>>,
     ) -> std::result::Result<ChargedChanges<P::Fact>, P::Error> {
         let base_ann = self.ann_state_bytes();
         let mut ann_pass_reserved = 0u64;
@@ -1621,8 +1701,10 @@ impl<P: Program> FixedPoint<P> {
                 if let Some(r) = v {
                     pending.buf.remove(&f);
                     self.store.set_record(f, r)?;
-                    self.room(charges, &mut proved, 1)?;
-                    proved.buf.push(f);
+                    if !self.mode.is_none() {
+                        self.room(charges, &mut proved, 1)?;
+                        proved.buf.push(f);
+                    }
                     self.room(charges, &mut queue, 1)?;
                     queue.buf.push_back(f);
                 }
@@ -1678,7 +1760,13 @@ impl<P: Program> FixedPoint<P> {
                 }
                 self.room(charges, &mut out, 1)?;
                 self.store.remove(f)?;
-                let ann = self.drop_ann(f).map(|a| a.scaled(-1));
+                let ann = if undo.is_some() {
+                    // Keep the original in place until the record deletion commits.
+                    self.ann.get(f).cloned()
+                } else {
+                    self.drop_ann(f)
+                }
+                .map(|a| a.scaled(-1));
                 self.sync_ann_pass(base_ann, &mut ann_pass_reserved, self.ann_state_bytes())?;
                 out_ann_bytes = out_ann_bytes.saturating_add(ab);
                 out.buf.push(Change {
@@ -1732,12 +1820,15 @@ impl<P: Program> FixedPoint<P> {
         self.free(charges, moved);
         let mut seen: Held<FxHashSet<P::Fact>> = Held::default();
         while let Some(f) = stack.buf.pop() {
-            self.room(charges, &mut seen, 1)?;
-            if !seen.buf.insert(f) {
+            if seen.contains(&f) {
                 continue;
             }
-            self.room(charges, &mut dirty, 1)?;
-            dirty.buf.insert(f);
+            self.room(charges, &mut seen, 1)?;
+            seen.buf.insert(f);
+            if !dirty.contains(&f) {
+                self.room(charges, &mut dirty, 1)?;
+                dirty.buf.insert(f);
+            }
             self.program.tick(cx)?;
             self.produce(cx, max_bytes, charges, &mut found, |p, cx, store, sink| {
                 p.consequences(cx, store, Which::New, &f, &|x| store.contains(x), sink)
@@ -1763,6 +1854,12 @@ impl<P: Program> FixedPoint<P> {
                 continue;
             };
             let ab = a.bytes();
+            if !fresh.contains(&f) && self.ann.get(&f) == Some(&a) {
+                drop(a);
+                self.store.release(ab);
+                charges.live = charges.live.saturating_sub(ab);
+                continue;
+            }
             let (old_bytes, has_old) = match self.ann.get(&f) {
                 Some(o) => (o.bytes(), true),
                 None => (0, false),
@@ -1807,12 +1904,11 @@ impl<P: Program> FixedPoint<P> {
                 continue;
             }
             self.room(charges, &mut out, 1)?;
-            let new_entry = ab.saturating_add(16);
-            let old_entry = if has_old {
-                old_bytes.saturating_add(16)
-            } else {
-                0
-            };
+            if let Some(log) = &mut undo {
+                log.prepare(old_bytes)?;
+            }
+            let new_entry = ab.saturating_add(if has_old { 0 } else { self.ann_growth() });
+            let old_entry = old_bytes;
             let target_ann = self
                 .ann_state_bytes()
                 .saturating_sub(old_entry)
@@ -1823,7 +1919,12 @@ impl<P: Program> FixedPoint<P> {
             if target_ann > self.ann_state_bytes() {
                 self.sync_ann_pass(base_ann, &mut ann_pass_reserved, target_ann)?;
             }
-            self.store_ann(f, a);
+            let previous = self.store_ann(f, a);
+            if let Some(log) = &mut undo {
+                log.entries.push((f, previous));
+            } else {
+                drop(previous);
+            }
             if ab > 0 {
                 self.store.release(ab);
                 charges.live = charges.live.saturating_sub(ab);
@@ -1894,9 +1995,14 @@ impl<P: Program> FixedPoint<P> {
         }
         if !self.mode.is_none() {
             for f in order {
-                r.charge_state(16)?;
+                let growth = self.ann_growth();
+                let before = self.ann.allocation_size() as u64;
+                r.charge_state(growth)?;
                 let a = Ann::load(r, self.mode)?;
                 self.store_ann(f, a);
+                r.release_state(
+                    (before + growth).saturating_sub(self.ann.allocation_size() as u64),
+                );
             }
         }
         drop(order_lease);

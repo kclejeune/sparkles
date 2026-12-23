@@ -72,7 +72,7 @@ fn table_growth(t: &HashTable<usize>) -> usize {
 
 /// The old table remains charged until rehashing finishes. Project the
 /// complete new allocation from the physical size of the old one.
-pub(super) fn replacement_bytes<T>(capacity: usize, allocation: usize) -> usize {
+pub(crate) fn replacement_bytes<T>(capacity: usize, allocation: usize) -> usize {
     // Tombstones can reduce capacity below the physical bucket count.
     // Round back up to the nominal load limit even when reported
     // capacity and physical capacity map to the same allocation.

@@ -325,14 +325,14 @@ fn root_absorbs_long_property_path_witness_without_an_effective_copy() {
     target.set_provenance(mode).unwrap();
     let input_bytes = ann.bytes() + std::mem::size_of::<(Row, i64, prov::Ann)>() as u64;
     target.set_local_limit(Some(
-        input_bytes + ann.bytes() + super::super::zset::row_bytes(0),
+        input_bytes + super::super::ops::annotation_growth(&target.ann, &[], &ann),
     ));
     let mut input = target.budget.scratch_lease();
     input.try_set(input_bytes).unwrap();
     let row: Row = Box::default();
     let change = Some(vec![(row.clone(), 1, ann)]);
     let largest = crate::test_alloc::record_largest(|| {
-        target.absorb_budgeted(change).unwrap();
+        target.absorb_budgeted(change, None).unwrap();
     });
     assert_eq!(target.annotation(&row).unwrap().witnesses[0].len(), 128);
     assert!(

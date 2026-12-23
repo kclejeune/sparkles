@@ -16,6 +16,7 @@ pub mod path;
 pub mod recompute;
 mod slab;
 pub use slab::RowSlab;
+pub(crate) use slab::replacement_bytes;
 pub mod template;
 pub mod window;
 
@@ -250,21 +251,25 @@ impl Node {
         }
     }
 
-    pub(crate) fn children_mut(&mut self) -> Vec<&mut Node> {
+    fn child_slots(&mut self) -> [Option<&mut Node>; 2] {
         match &mut self.op {
-            Op::Bgp(_) | Op::Values(_) | Op::Recompute(_) | Op::Path(_) => vec![],
-            Op::Filter(o) => vec![&mut o.inner],
-            Op::Extend(o) => vec![&mut o.inner],
-            Op::Project(o) => vec![&mut o.inner],
-            Op::Union(o) => vec![&mut o.left, &mut o.right],
-            Op::Join(o) => vec![&mut o.left, &mut o.right],
-            Op::Match(o) => vec![&mut o.left, &mut o.right],
-            Op::Distinct(o) => vec![&mut o.inner],
-            Op::Exists(o) => vec![&mut o.inner],
-            Op::Group(o) => vec![&mut o.inner],
-            Op::Template(o) => vec![&mut o.inner],
-            Op::Window(o) => vec![&mut o.inner],
+            Op::Bgp(_) | Op::Values(_) | Op::Recompute(_) | Op::Path(_) => [None, None],
+            Op::Filter(o) => [Some(&mut o.inner), None],
+            Op::Extend(o) => [Some(&mut o.inner), None],
+            Op::Project(o) => [Some(&mut o.inner), None],
+            Op::Union(o) => [Some(&mut o.left), Some(&mut o.right)],
+            Op::Join(o) => [Some(&mut o.left), Some(&mut o.right)],
+            Op::Match(o) => [Some(&mut o.left), Some(&mut o.right)],
+            Op::Distinct(o) => [Some(&mut o.inner), None],
+            Op::Exists(o) => [Some(&mut o.inner), None],
+            Op::Group(o) => [Some(&mut o.inner), None],
+            Op::Template(o) => [Some(&mut o.inner), None],
+            Op::Window(o) => [Some(&mut o.inner), None],
         }
+    }
+
+    pub(crate) fn children_mut(&mut self) -> Vec<&mut Node> {
+        self.child_slots().into_iter().flatten().collect()
     }
 
     /// The approximate memory of the node's state and its children's.
@@ -383,6 +388,15 @@ impl Node {
                 .children()
                 .iter()
                 .any(|c| c.depends_on_default_existence())
+    }
+
+    pub(crate) fn finish_paths(&mut self, commit: bool, budget: &super::budget::BudgetHandle) {
+        if let Op::Path(path) = &mut self.op {
+            path.finish_delta(commit, budget);
+        }
+        for child in self.child_slots().into_iter().flatten() {
+            child.finish_paths(commit, budget);
+        }
     }
 
     /// Whether the node or a node under it is a fixed-point operator, whose state
@@ -656,7 +670,7 @@ impl ArrangementPool {
 /// Additional state for absorbing a change. The retained map already
 /// owns its current table and existing keys. A new key clones the row
 /// and may require a complete replacement table while the old one lives.
-fn annotation_growth(state: &AnnMap, row: &[Id], change: &prov::Ann) -> u64 {
+pub(crate) fn annotation_growth(state: &AnnMap, row: &[Id], change: &prov::Ann) -> u64 {
     let payload = change.bytes();
     if change.is_zero() || state.contains_key(row) {
         return payload;
