@@ -324,7 +324,7 @@ impl<'a> Reader<'a> {
             peeked: None,
             last: 0,
             borrowed_names: prefixes,
-            names: Vec::new(),
+            prefix_order: Default::default(),
             prefixes: Vec::new(),
             header: Header::default(),
             depth: 0,
@@ -878,8 +878,10 @@ pub struct Reader<'a> {
     last: usize,
     /// caller-supplied or parent-chunk prefixes borrowed without cloning
     borrowed_names: &'a [(String, String)],
-    /// document-declared prefixes that take precedence over `borrowed_names` and standard ones
-    names: Vec<(String, String)>,
+    /// Indices into the declarations sorted by name and declaration position.
+    /// Parallel chunks borrow the same index. Single-value readers use a
+    /// caller's unsorted slice directly, without allocating an index.
+    prefix_order: std::borrow::Cow<'a, [u32]>,
     prefixes: Vec<(String, String)>,
     header: Header,
     depth: usize,
@@ -914,7 +916,7 @@ impl<'a> Reader<'a> {
             peeked: None,
             last: 0,
             borrowed_names: &[],
-            names: Vec::new(),
+            prefix_order: Default::default(),
             prefixes: Vec::new(),
             header: Header::default(),
             depth: 0,
@@ -951,8 +953,8 @@ impl<'a> Reader<'a> {
             pos: start,
             peeked: None,
             last: start,
-            borrowed_names: &self.names,
-            names: Vec::new(),
+            borrowed_names: &self.prefixes,
+            prefix_order: std::borrow::Cow::Borrowed(&self.prefix_order),
             prefixes: Vec::new(),
             header: Header::default(),
             depth: 0,
@@ -1227,11 +1229,24 @@ impl<'a> Reader<'a> {
     // ---- IRIs
 
     fn lookup_prefix(&self, prefix: &str) -> Option<&str> {
-        if let Some((_, ns)) = self.names.iter().rev().find(|(p, _)| p == prefix) {
-            return Some(ns.as_str());
-        }
-        if let Some((_, ns)) = self.borrowed_names.iter().rev().find(|(p, _)| p == prefix) {
-            return Some(ns.as_str());
+        let names = if self.prefixes.is_empty() {
+            self.borrowed_names
+        } else {
+            &self.prefixes
+        };
+        let entry = if self.prefix_order.is_empty() {
+            names.iter().rev().find(|(p, _)| p == prefix)
+        } else {
+            // The last declaration wins, including redefinitions of builtins.
+            let end = self
+                .prefix_order
+                .partition_point(|&i| names[i as usize].0.as_str() <= prefix);
+            end.checked_sub(1)
+                .map(|i| &names[self.prefix_order[i] as usize])
+                .filter(|(p, _)| p == prefix)
+        };
+        if let Some((_, ns)) = entry {
+            return Some(ns);
         }
         crate::STANDARD_PREFIXES
             .iter()
@@ -1372,8 +1387,19 @@ impl<'a> Reader<'a> {
                 }
             };
             self.close()?;
-            self.prefixes.push((name.clone(), ns.clone()));
-            self.names.push((name, ns));
+            self.prefixes.push((name, ns));
+        }
+        // Keep declaration order for round trips. Replace the duplicate
+        // name and namespace strings with at most four bytes per declaration.
+        // Tiny dictionaries and allocation refusal use the linear lookup.
+        let mut order = Vec::new();
+        if self.prefixes.len() > 8
+            && let Ok(n) = u32::try_from(self.prefixes.len())
+            && order.try_reserve_exact(self.prefixes.len()).is_ok()
+        {
+            order.extend(0..n);
+            order.sort_unstable_by_key(|&i| (&self.prefixes[i as usize].0, i));
+            self.prefix_order = std::borrow::Cow::Owned(order);
         }
         match self.take()? {
             Tok::Name("Ontology") => self.open()?,
@@ -2315,6 +2341,27 @@ pub fn triples(doc: &Document, fresh: &mut dyn FnMut() -> oxrdf::BlankNode) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_prefix_index_preserves_shadowing_and_document_order() {
+        let mut text = String::from("Prefix(owl:=<urn:old:>)\n");
+        for i in (0..40).rev() {
+            text.push_str(&format!("Prefix(shared{i}:=<urn:{i}:>)\n"));
+        }
+        text.push_str("Prefix(owl:=<urn:new:>)\nPrefix(:=<urn:default:>)\nOntology(\n");
+        text.push_str(&"SubClassOf(shared1:A owl:B)\nSubClassOf(:C shared10:D)\n".repeat(32));
+        text.push(')');
+        let reader = Reader::new(&text).unwrap();
+        assert_eq!(reader.prefix_order.len(), reader.prefixes.len());
+        assert_eq!(reader.prefixes()[1].0, "shared39");
+        assert_eq!(reader.lookup_prefix("owl"), Some("urn:new:"));
+        assert_eq!(reader.lookup_prefix(""), Some("urn:default:"));
+        assert_eq!(reader.lookup_prefix("shared"), None);
+        assert_eq!(reader.lookup_prefix("shared4"), Some("urn:4:"));
+        let borrowed = Reader::one("", reader.prefixes());
+        assert_eq!(borrowed.lookup_prefix("owl"), Some("urn:new:"));
+        assert_eq!(parse_parallel(&text, 4).unwrap(), parse(&text).unwrap());
+    }
 
     #[test]
     fn iri_mode_defaults_to_strict_and_rejects_structural_errors() {
