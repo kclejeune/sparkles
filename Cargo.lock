@@ -5983,6 +5983,7 @@ dependencies = [
  "oxttl",
  "proptest",
  "rayon",
+ "serde_json",
  "spargebra",
  "sparkles-fmt",
  "sparkles-shaclc",

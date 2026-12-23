@@ -19,7 +19,7 @@ reqwest = { workspace = true, optional = true }
 serde_json.workspace = true
 similar.workspace = true
 sparkles-client = { workspace = true, optional = true }
-sparkles-fmt.workspace = true
+sparkles-fmt = { workspace = true, features = ["json"] }
 tempfile.workspace = true
 toml.workspace = true
 

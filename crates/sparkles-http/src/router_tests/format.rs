@@ -513,3 +513,63 @@ async fn format_and_lint_memory_is_independent_of_body_limit() {
         assert_eq!(r.json()["budget"], "memory");
     }
 }
+
+#[tokio::test]
+async fn format_and_lint_wire_contract() {
+    let (_d, app) = fmt_server(|_| {});
+    let cases: Vec<J> = serde_json::from_str(include_str!(
+        "../../../../testsuite/consolidation/format-lint.json"
+    ))
+    .unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let uri = format!("/$/{}", case["route"].as_str().unwrap());
+        let req = &case["request"];
+        let r = post_json(&app, &uri, req.clone()).await;
+        assert_eq!(case["status"], r.status.as_u16(), "{uri} {req}");
+        let mut body = r.json();
+        if !r.status.is_success() {
+            assert!(body["requestId"].is_string(), "{body}");
+            body.as_object_mut().unwrap().remove("requestId");
+        }
+        assert_eq!(
+            &body,
+            case.get("httpBody").unwrap_or(&case["body"]),
+            "{uri} {req}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_overrides_query_defaults_and_preserves_error_order() {
+    let (_d, app) = fmt_server(|_| {});
+    let uri = "/$/format?language=turtle&indentWidth=2";
+    let r = post_json(
+        &app,
+        uri,
+        json!({
+            "text": "SELECT ?s WHERE { ?s ?p ?o }",
+            "language": "sparql", "options": {"indentWidth": 4}
+        }),
+    )
+    .await;
+    assert_eq!(r.json()["text"], "SELECT ?s\nWHERE {\n    ?s ?p ?o .\n}\n");
+    let r = post_json(
+        &app,
+        uri,
+        json!({
+            "text": "ASK {}", "language": 1, "options": {"bogus": null}, "cursorOffset": -1
+        }),
+    )
+    .await;
+    assert_eq!(r.json()["option"], "bogus");
+    let r = post_json(
+        &app,
+        "/$/format?language=sparql",
+        json!({
+            "text": "ASK {}", "language": null
+        }),
+    )
+    .await;
+    assert_eq!(r.json()["language"], "sparql");
+}

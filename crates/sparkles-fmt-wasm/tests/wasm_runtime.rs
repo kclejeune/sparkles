@@ -51,3 +51,29 @@ fn every_language_lints_and_formats_without_a_clock() {
         assert!(f["text"].is_string(), "{lang}: {f}");
     }
 }
+
+#[wasm_bindgen_test]
+fn format_and_lint_wire_contract() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../testsuite/consolidation/format-lint.json"
+    ))
+    .unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let input = case["request"].to_string();
+        let output = match case["route"].as_str().unwrap() {
+            "format" => format(&input),
+            "lint" => lint(&input),
+            route => panic!("unknown route {route}"),
+        };
+        let mut body: Value = serde_json::from_str(&output).unwrap();
+        if case["status"] != 200 {
+            assert_eq!(
+                body.as_object_mut().unwrap().remove("status").unwrap(),
+                case["status"],
+                "{input}"
+            );
+        }
+        assert_eq!(body, case["body"], "{input}");
+    }
+}

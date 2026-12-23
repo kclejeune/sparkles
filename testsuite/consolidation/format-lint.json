@@ -1,0 +1,601 @@
+[
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "expected `text`, the document to format"
+    },
+    "request": {},
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "expected `text`, the document to format"
+    },
+    "request": {
+      "text": null
+    },
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "unknown language 'cobol': sparql, turtle, trig, ntriples, nquads, jsonld or shaclc"
+    },
+    "request": {
+      "language": "cobol",
+      "text": "ASK {}"
+    },
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "error": "RDF/XML formatting is not supported; convert to Turtle to format"
+    },
+    "request": {
+      "language": "rdfxml",
+      "text": "ASK {}"
+    },
+    "route": "format",
+    "status": 415
+  },
+  {
+    "body": {
+      "code": "syntax",
+      "column": 1,
+      "error": "Turtle syntax error at line 1, column 1: A variable name is not allowed to be empty",
+      "language": "turtle",
+      "line": 1
+    },
+    "request": {
+      "text": "???"
+    },
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "`language` must be a string"
+    },
+    "request": {
+      "language": 2,
+      "text": "ASK {}"
+    },
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "expected `text`, the document to lint"
+    },
+    "request": {},
+    "route": "lint",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "expected `text`, the document to lint"
+    },
+    "request": {
+      "text": null
+    },
+    "route": "lint",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "unknown language 'cobol': sparql, turtle, trig, ntriples, nquads, jsonld or shaclc"
+    },
+    "request": {
+      "language": "cobol",
+      "text": "ASK {}"
+    },
+    "route": "lint",
+    "status": 400
+  },
+  {
+    "body": {
+      "error": "RDF/XML formatting is not supported; convert to Turtle to format"
+    },
+    "request": {
+      "language": "rdfxml",
+      "text": "ASK {}"
+    },
+    "route": "lint",
+    "status": 415,
+    "httpBody": {
+      "code": "unsupported-language",
+      "error": "RDF/XML is not linted"
+    }
+  },
+  {
+    "body": {
+      "diagnostics": [
+        {
+          "column": 1,
+          "endColumn": 2,
+          "endLine": 1,
+          "from": 0,
+          "line": 1,
+          "message": "A variable name is not allowed to be empty",
+          "rule": "syntax",
+          "severity": "error",
+          "to": 1
+        }
+      ],
+      "language": "turtle"
+    },
+    "request": {
+      "text": "???"
+    },
+    "route": "lint",
+    "status": 200
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "`language` must be a string"
+    },
+    "request": {
+      "language": 2,
+      "text": "ASK {}"
+    },
+    "route": "lint",
+    "status": 400
+  },
+  {
+    "body": {
+      "changed": true,
+      "cursorOffset": 0,
+      "language": "sparql",
+      "text": "SELECT (\"😀é\" AS ?x)\nWHERE {}\n",
+      "warnings": []
+    },
+    "request": {
+      "cursorOffset": 0,
+      "options": {
+        "lineWidth": null
+      },
+      "text": "SELECT (\"😀é\" AS ?x)\r\nWHERE {}\r\n"
+    },
+    "route": "format",
+    "status": 200
+  },
+  {
+    "body": {
+      "changed": true,
+      "cursorOffset": 11,
+      "language": "sparql",
+      "text": "SELECT (\"😀é\" AS ?x)\nWHERE {}\n",
+      "warnings": []
+    },
+    "request": {
+      "cursorOffset": 10,
+      "options": {
+        "lineWidth": null
+      },
+      "text": "SELECT (\"😀é\" AS ?x)\r\nWHERE {}\r\n"
+    },
+    "route": "format",
+    "status": 200
+  },
+  {
+    "body": {
+      "changed": true,
+      "cursorOffset": 11,
+      "language": "sparql",
+      "text": "SELECT (\"😀é\" AS ?x)\nWHERE {}\n",
+      "warnings": []
+    },
+    "request": {
+      "cursorOffset": 11,
+      "options": {
+        "lineWidth": null
+      },
+      "text": "SELECT (\"😀é\" AS ?x)\r\nWHERE {}\r\n"
+    },
+    "route": "format",
+    "status": 200
+  },
+  {
+    "body": {
+      "changed": true,
+      "cursorOffset": 28,
+      "language": "sparql",
+      "text": "SELECT (\"😀é\" AS ?x)\nWHERE {}\n",
+      "warnings": []
+    },
+    "request": {
+      "cursorOffset": 29,
+      "options": {
+        "lineWidth": null
+      },
+      "text": "SELECT (\"😀é\" AS ?x)\r\nWHERE {}\r\n"
+    },
+    "route": "format",
+    "status": 200
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "`cursorOffset` must be a non-negative integer"
+    },
+    "request": {
+      "cursorOffset": -1,
+      "options": {
+        "lineWidth": null
+      },
+      "text": "SELECT (\"😀é\" AS ?x)\r\nWHERE {}\r\n"
+    },
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "`cursorOffset` is beyond the end of the text"
+    },
+    "request": {
+      "cursorOffset": 500,
+      "options": {
+        "lineWidth": null
+      },
+      "text": "SELECT (\"😀é\" AS ?x)\r\nWHERE {}\r\n"
+    },
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "changed": true,
+      "cursorOffset": null,
+      "language": "sparql",
+      "text": "SELECT (\"😀é\" AS ?x)\nWHERE {}\n",
+      "warnings": []
+    },
+    "request": {
+      "cursorOffset": null,
+      "options": {
+        "lineWidth": null
+      },
+      "text": "SELECT (\"😀é\" AS ?x)\r\nWHERE {}\r\n"
+    },
+    "route": "format",
+    "status": 200
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "`options` must be an object"
+    },
+    "request": {
+      "options": null,
+      "text": "ASK { ?s ex:p ?o }"
+    },
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "bogus: unknown option",
+      "option": "bogus"
+    },
+    "request": {
+      "options": {
+        "bogus": null
+      },
+      "text": "ASK { ?s ex:p ?o }"
+    },
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "prefixGroups: expected an array of arrays of prefix labels",
+      "option": "prefixGroups"
+    },
+    "request": {
+      "options": {
+        "prefixGroups": [
+          [
+            "a"
+          ],
+          [
+            1
+          ]
+        ]
+      },
+      "text": "ASK { ?s ex:p ?o }"
+    },
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "changed": true,
+      "cursorOffset": null,
+      "language": "sparql",
+      "text": "ASK {\n    ?s ex:p ?o .\n}\n",
+      "warnings": [
+        {
+          "code": "undeclared-prefix",
+          "column": 10,
+          "line": 1,
+          "message": "the prefix ex: is not declared here; it is formatted as declared elsewhere"
+        }
+      ]
+    },
+    "request": {
+      "options": {
+        "indentWidth": 4,
+        "prefixGroups": [
+          [
+            "a",
+            "b"
+          ]
+        ]
+      },
+      "text": "ASK { ?s ex:p ?o }"
+    },
+    "route": "format",
+    "status": 200
+  },
+  {
+    "body": {
+      "code": "syntax",
+      "column": 2,
+      "detail": "expected one of ABS, AGG, AVG, DAY, IRI, MAX, MD5, MIN, NOT, NOW, PREDICATE, STDEV_POP, STR, STRBEFORE, STRSTARTS, SUM, URI, [_], isLITERAL, isNUMERIC",
+      "error": "SPARQL syntax error at line 3, column 2: expected one of ABS, AGG, AVG, DAY, IRI, MAX, MD5, MIN, NOT, NOW, PREDICATE, STDEV_POP, STR, STRBEFORE, STRSTARTS, SUM, …",
+      "language": "sparql",
+      "line": 3
+    },
+    "request": {
+      "language": "sparql",
+      "text": "SELECT * {\n  FILTER(?o > )\n}"
+    },
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "applied": 1,
+      "diagnostics": [],
+      "language": "ntriples",
+      "text": "<urn:s> <urn:p> \"😀é\"@en .\r\n"
+    },
+    "request": {
+      "fix": true,
+      "language": "ntriples",
+      "rules": null,
+      "text": "<urn:s> <urn:p> \"😀é\"@EN .\r\n"
+    },
+    "route": "lint",
+    "status": 200
+  },
+  {
+    "body": {
+      "diagnostics": [
+        {
+          "column": 22,
+          "endColumn": 25,
+          "endLine": 1,
+          "fix": {
+            "edits": [
+              {
+                "from": 22,
+                "insert": "@en",
+                "to": 25
+              }
+            ],
+            "title": "Write @en"
+          },
+          "from": 22,
+          "line": 1,
+          "message": "write the language tag EN as en",
+          "rule": "language-tag-case",
+          "severity": "warning",
+          "to": 25
+        }
+      ],
+      "language": "ntriples"
+    },
+    "request": {
+      "fix": false,
+      "language": "ntriples",
+      "rules": null,
+      "text": "<urn:s> <urn:p> \"😀é\"@EN .\r\n"
+    },
+    "route": "lint",
+    "status": 200
+  },
+  {
+    "body": {
+      "diagnostics": [
+        {
+          "column": 22,
+          "endColumn": 25,
+          "endLine": 1,
+          "fix": {
+            "edits": [
+              {
+                "from": 22,
+                "insert": "@en",
+                "to": 25
+              }
+            ],
+            "title": "Write @en"
+          },
+          "from": 22,
+          "line": 1,
+          "message": "write the language tag EN as en",
+          "rule": "language-tag-case",
+          "severity": "warning",
+          "to": 25
+        }
+      ],
+      "language": "ntriples"
+    },
+    "request": {
+      "fix": null,
+      "language": "ntriples",
+      "rules": null,
+      "text": "<urn:s> <urn:p> \"😀é\"@EN .\r\n"
+    },
+    "route": "lint",
+    "status": 200
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "`fix` must be true or false"
+    },
+    "request": {
+      "fix": "yes",
+      "language": "ntriples",
+      "rules": null,
+      "text": "<urn:s> <urn:p> \"😀é\"@EN .\r\n"
+    },
+    "route": "lint",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "`rules` must be an object"
+    },
+    "request": {
+      "rules": [],
+      "text": "ASK {}"
+    },
+    "route": "lint",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "bogus: unknown lint rule"
+    },
+    "request": {
+      "rules": {
+        "bogus": "off"
+      },
+      "text": "ASK {}"
+    },
+    "route": "lint",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "language-tag-case: expected a severity or \"off\""
+    },
+    "request": {
+      "rules": {
+        "language-tag-case": false
+      },
+      "text": "ASK {}"
+    },
+    "route": "lint",
+    "status": 400
+  },
+  {
+    "body": {
+      "diagnostics": [
+        {
+          "column": 11,
+          "endColumn": 11,
+          "endLine": 1,
+          "from": 10,
+          "line": 1,
+          "message": "expected one of \"$\", \"'\", \"'''\", \"(\", \"+\", \"-\", \".\", \":\", \"<\", \"<<\", \"<<(\", \"?\", \"[\", \"\\\"\", \"\\\"\\\"\\\"\", \"_:\", \"{\", \"}\", ['0'..='9'], ['A' ..= 'Z' | 'a' ..= 'z' | '\\u{00C0}'..='\\u{00D6}' | '\\u{00D8}'..='\\u{00F6}'\n| '\\u{00F8}'..='\\u{02FF}' | '\\u{0370}'..='\\u{037D}' | '\\u{037F}'..='\\u{1FFF}'\n| '\\u{200C}'..='\\u{200D}' | '\\u{2070}'..='\\u{218F}' | '\\u{2C00}'..='\\u{2FEF}'\n| '\\u{3001}'..='\\u{D7FF}' | '\\u{F900}'..='\\u{FDCF}' | '\\u{FDF0}'..='\\u{FFFD}'], [_]",
+          "rule": "syntax",
+          "severity": "error",
+          "to": 10
+        }
+      ],
+      "language": "sparql"
+    },
+    "request": {
+      "language": "sparql",
+      "text": "SELECT * {"
+    },
+    "route": "lint",
+    "status": 200
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "cannot tell the language of the text: set `language`"
+    },
+    "request": {
+      "text": "# just a comment"
+    },
+    "route": "lint",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "expected a JSON object"
+    },
+    "request": [],
+    "route": "lint",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "cannot tell the language of the text: set `language`"
+    },
+    "request": {
+      "text": "# just a comment"
+    },
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "expected a JSON object"
+    },
+    "request": [],
+    "route": "format",
+    "status": 400
+  },
+  {
+    "body": {
+      "changed": true,
+      "cursorOffset": 7,
+      "language": "sparql",
+      "text": "ASK {}\n",
+      "warnings": []
+    },
+    "request": {
+      "cursorOffset": 6,
+      "text": "ASK {}"
+    },
+    "route": "format",
+    "status": 200
+  },
+  {
+    "body": {
+      "code": "bad-request",
+      "error": "`cursorOffset` is beyond the end of the text"
+    },
+    "request": {
+      "cursorOffset": 7,
+      "text": "ASK {}"
+    },
+    "route": "format",
+    "status": 400
+  }
+]

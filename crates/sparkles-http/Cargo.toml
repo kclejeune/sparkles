@@ -17,7 +17,7 @@ sparkles-reasoner = { workspace = true, optional = true }
 sparkles-shacl = { workspace = true, optional = true }
 sparkles-shex = { workspace = true, optional = true }
 sparkles-backup = { workspace = true, optional = true }
-sparkles-fmt = { workspace = true, optional = true }
+sparkles-fmt = { workspace = true, optional = true, features = ["json"] }
 sparkles-graphql = { workspace = true, optional = true }
 oxrdf.workspace = true
 oxrdfio.workspace = true

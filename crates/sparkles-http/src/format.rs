@@ -11,9 +11,10 @@ use axum::extract::{DefaultBodyLimit, Extension};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::IntoResponse;
 use axum::routing::post;
-use serde_json::{Value as J, json};
+use serde_json::Value as J;
 use sparkles_fmt::options::{self, OptionError, Value};
-use sparkles_fmt::{Detection, FormatError, Language, Options, byte_to_utf16, utf16_to_byte};
+use sparkles_fmt::protocol;
+use sparkles_fmt::{FormatError, Language, Options};
 use sparkles_runtime::auth::Principal;
 use sparkles_runtime::state::{AppState, FormatEndpoint};
 use std::sync::Arc;
@@ -117,25 +118,7 @@ async fn format(
             )
                 .into_response(),
             None => {
-                let warnings: Vec<J> = f
-                    .warnings
-                    .iter()
-                    .map(|w| {
-                        json!({
-                            "code": w.code,
-                            "message": w.message,
-                            "line": w.line,
-                            "column": w.column,
-                        })
-                    })
-                    .collect();
-                let answer = json!({
-                    "cursorOffset": f.cursor.map(|c| byte_to_utf16(&f.text, c)),
-                    "text": f.text,
-                    "changed": f.changed,
-                    "language": f.language.name(),
-                    "warnings": warnings,
-                });
+                let answer = protocol::formatted(&f);
                 (
                     [(header::CONTENT_TYPE, "application/json")],
                     super::buffered::json(&answer, memory, None)?,
@@ -154,42 +137,20 @@ fn timed_out() -> ApiError {
     )
 }
 
-fn bad_request(msg: impl Into<String>) -> ApiError {
-    ApiError(
-        StatusCode::BAD_REQUEST,
-        json!({ "error": msg.into(), "code": "bad-request" }),
-    )
+fn bad_request(msg: impl AsRef<str>) -> ApiError {
+    api_error(protocol::bad_request(msg))
 }
 
 /// A bad option, named in its HTTP spelling.
 fn bad_option(e: OptionError) -> ApiError {
     let name = options::camel(&e.key).unwrap_or(&e.key).to_string();
-    ApiError(
-        StatusCode::BAD_REQUEST,
-        json!({
-            "error": format!("{name}: {}", e.message),
-            "code": "bad-request",
-            "option": name,
-        }),
+    api_error(
+        protocol::JsonOptionError {
+            option: Some(name),
+            message: e.message,
+        }
+        .into(),
     )
-}
-
-/// The kebab-case key of an HTTP option name (camelCase only).
-fn http_key(name: &str) -> Result<&'static str, ApiError> {
-    options::KEYS
-        .iter()
-        .find(|(_, camel)| *camel == name)
-        .map(|(kebab, _)| *kebab)
-        .ok_or_else(|| {
-            ApiError(
-                StatusCode::BAD_REQUEST,
-                json!({
-                    "error": format!("{name}: unknown option"),
-                    "code": "bad-request",
-                    "option": name,
-                }),
-            )
-        })
 }
 
 /// The options of the query string: every key in camelCase, `prefixGroup=a,b` once per
@@ -202,7 +163,7 @@ fn query_options(params: &Params) -> ApiResult<Options> {
             "language" => {}
             "prefixGroup" => groups.push(options::group_from_list(v).map_err(bad_option)?),
             name => {
-                let key = http_key(name)?;
+                let key = protocol::option_key(name).map_err(|e| api_error(e.into()))?;
                 let value = match key {
                     "line-width" | "indent-width" => v
                         .parse::<i64>()
@@ -231,51 +192,18 @@ fn query_options(params: &Params) -> ApiResult<Options> {
     Ok(o)
 }
 
-/// The `options` object of a JSON body, over the query string's.
-fn json_options(v: &J, o: &mut Options) -> ApiResult<()> {
-    sparkles_runtime::fmt::config::json_options(v, o).map_err(|e| match e.option {
-        None => bad_request(e.message),
-        Some(name) => ApiError(
-            StatusCode::BAD_REQUEST,
-            json!({
-                "error": format!("{name}: {}", e.message),
-                "code": "bad-request",
-                "option": name,
-            }),
-        ),
-    })
+pub(super) fn api_error(e: protocol::Error) -> ApiError {
+    ApiError(
+        StatusCode::from_u16(e.status).expect("valid formatter status"),
+        e.body,
+    )
 }
 
 fn json_job(bytes: &[u8], params: &Params, mut opts: Options) -> ApiResult<Job> {
     let body: J =
         serde_json::from_slice(bytes).map_err(|e| bad_request(format!("invalid JSON: {e}")))?;
-    let Some(obj) = body.as_object() else {
-        return Err(bad_request("expected a JSON object"));
-    };
-    let Some(text) = obj.get("text").and_then(J::as_str) else {
-        return Err(bad_request("expected `text`, the document to format"));
-    };
-    if let Some(o) = obj.get("options") {
-        json_options(o, &mut opts)?;
-    }
-    let name = match obj.get("language") {
-        None | Some(J::Null) => params.get("language"),
-        Some(J::String(l)) => Some(l.as_str()),
-        Some(_) => return Err(bad_request("`language` must be a string")),
-    };
-    let language = language(name, None, text)?;
-    opts.cursor = match obj.get("cursorOffset") {
-        None | Some(J::Null) => None,
-        Some(v) => {
-            let units = v
-                .as_u64()
-                .ok_or_else(|| bad_request("`cursorOffset` must be a non-negative integer"))?;
-            Some(
-                utf16_to_byte(text, units)
-                    .ok_or_else(|| bad_request("`cursorOffset` is beyond the end of the text"))?,
-            )
-        }
-    };
+    let (text, language) =
+        protocol::format_request(&body, params.get("language"), &mut opts).map_err(api_error)?;
     Ok(Job {
         text: text.to_string(),
         language,
@@ -309,7 +237,8 @@ fn raw_job(bytes: &[u8], mt: &str, params: &Params, opts: Options) -> ApiResult<
             "a text/plain body needs the language parameter",
         ));
     }
-    let language = language(name, by_type, &text)?;
+    let language =
+        protocol::language(name, by_type, &text, protocol::rdf_xml).map_err(api_error)?;
     Ok(Job {
         text,
         language,
@@ -318,80 +247,22 @@ fn raw_job(bytes: &[u8], mt: &str, params: &Params, opts: Options) -> ApiResult<
     })
 }
 
-/// The language a request names, else the body's media type, else what the text looks
-/// like.
-fn language(name: Option<&str>, by_type: Option<Language>, text: &str) -> ApiResult<Language> {
-    let rdf_xml = || {
-        err(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            sparkles_fmt::RDF_XML_MESSAGE,
-        )
-    };
-    if let Some(name) = name {
-        if name.eq_ignore_ascii_case("rdfxml") {
-            return Err(rdf_xml());
-        }
-        return Language::from_name(name).ok_or_else(|| {
-            bad_request(format!(
-                "unknown language '{name}': sparql, turtle, trig, ntriples, nquads, jsonld or shaclc"
-            ))
-        });
-    }
-    if let Some(l) = by_type {
-        return Ok(l);
-    }
-    match sparkles_fmt::detect(None, text) {
-        Detection::Lang(l) => Ok(l),
-        Detection::RdfXml => Err(rdf_xml()),
-        _ => Err(bad_request(
-            "cannot tell the language of the text: set `language`",
-        )),
-    }
-}
-
 fn format_error(e: &FormatError, job: &Job) -> ApiError {
-    match e {
-        FormatError::Syntax {
-            message,
-            line,
-            column,
-            ..
-        } => {
-            // the head of the parser's message; the whole of it in `detail`
-            let short = sparkles_runtime::fmt::report::short_message(message);
-            let mut body = json!({
-                "error": format!(
-                    "{} syntax error at line {line}, column {column}: {short}",
-                    job.language.display_name()
-                ),
-                "line": line,
-                "column": column,
-                "code": "syntax",
-                "language": job.language.name(),
-            });
-            if short != message.trim() {
-                body["detail"] = message.as_str().into();
-            }
-            ApiError(StatusCode::BAD_REQUEST, body)
-        }
-        FormatError::Unsupported { .. } | FormatError::Unsafe { .. } => {
-            tracing::warn!(
-                target: "sparkles::http::format",
-                code = e.code(),
-                sha256 = %sha256_hex(&job.text),
-                "the formatter refused its output: {e}"
-            );
-            ApiError(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({ "error": e.to_string(), "code": e.code() }),
-            )
-        }
-        FormatError::UnsupportedLanguage { .. } => {
-            err(StatusCode::UNSUPPORTED_MEDIA_TYPE, e.to_string())
-        }
-        FormatError::Timeout => timed_out(),
-        FormatError::TooLarge => err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+    if matches!(e, FormatError::Timeout) {
+        return timed_out();
     }
+    if matches!(
+        e,
+        FormatError::Unsupported { .. } | FormatError::Unsafe { .. }
+    ) {
+        tracing::warn!(
+            target: "sparkles::http::format",
+            code = e.code(),
+            sha256 = %sha256_hex(&job.text),
+            "the formatter refused its output: {e}"
+        );
+    }
+    api_error(protocol::format_error(e, job.language))
 }
 
 fn sha256_hex(text: &str) -> String {

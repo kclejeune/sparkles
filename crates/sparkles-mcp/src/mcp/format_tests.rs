@@ -95,6 +95,14 @@ async fn options_and_warnings() {
     for (options, needle) in [
         (json!({"lineWidth": 5}), "options.lineWidth"),
         (json!({"bogus": 1}), "options.bogus: unknown option"),
+        (
+            json!({"line-width": null}),
+            "options.line-width: unknown option",
+        ),
+        (
+            json!({"prefixGroups": [["ex"], [1]]}),
+            "options.prefixGroups: expected an array of arrays of prefix labels",
+        ),
         (json!([]), "`options` must be an object"),
     ] {
         let (text, meta) = c

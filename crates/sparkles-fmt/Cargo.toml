@@ -8,6 +8,7 @@ license.workspace = true
 # No server dependency, and no std-only dependency where it is cheap to avoid one, so the
 # library builds for wasm32-unknown-unknown (crates/sparkles-fmt-wasm).
 [dependencies]
+serde_json = { workspace = true, optional = true }
 spargebra.workspace = true
 thiserror.workspace = true
 unicode-width.workspace = true
@@ -38,6 +39,8 @@ toml.workspace = true
 
 [features]
 default = ["parallel"]
+# JSON requests and responses for editor and server adapters
+json = ["dep:serde_json"]
 # format the statements of N-Triples and N-Quads on every core (off for the WASM build)
 parallel = ["dep:rayon"]
 # Test only: with `SPARKLES_FMT_FAULT=drop-token` in the environment the printer drops one

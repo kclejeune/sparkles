@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # without `parallel`: no threads in the browser
-sparkles-fmt = { path = "../sparkles-fmt", default-features = false }
+sparkles-fmt = { path = "../sparkles-fmt", default-features = false, features = ["json"] }
 wasm-bindgen.workspace = true
 serde_json.workspace = true
 

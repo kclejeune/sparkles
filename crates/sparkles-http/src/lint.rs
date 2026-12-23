@@ -6,22 +6,16 @@
 //! The endpoint follows `--format-endpoint`, `--format-max-mb` and `--format-timeout`,
 //! and shares the formatter's slots. The UI's WebAssembly module answers the same.
 
+use super::format::api_error;
 use super::{ApiError, ApiResult, St, blocking, content_type, err, read_body};
 use axum::extract::Extension;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use serde_json::{Value as J, json};
-use sparkles_fmt::lint::{self, LintError, LintOptions};
-use sparkles_fmt::{Detection, Language};
+use serde_json::Value as J;
+use sparkles_fmt::lint::{self, LintError};
+use sparkles_fmt::protocol;
 use sparkles_runtime::auth::Principal;
 use sparkles_runtime::state::FormatEndpoint;
-
-fn bad_request(msg: impl Into<String>) -> ApiError {
-    ApiError(
-        StatusCode::BAD_REQUEST,
-        json!({ "error": msg.into(), "code": "bad-request" }),
-    )
-}
 
 pub(super) async fn lint_handler(
     axum::extract::State(st): St,
@@ -52,52 +46,18 @@ pub(super) async fn lint_handler(
     }
     let bytes = read_body(body, st.format.max_bytes, "--format-max-mb").await?;
     let memory = super::format::workspace(&st, bytes.len())?;
-    let req: J =
-        serde_json::from_slice(&bytes).map_err(|e| bad_request(format!("invalid JSON: {e}")))?;
-    let Some(obj) = req.as_object() else {
-        return Err(bad_request("expected a JSON object"));
-    };
-    let Some(text) = obj.get("text").and_then(J::as_str) else {
-        return Err(bad_request("expected `text`, the document to lint"));
-    };
-    let text = text.to_string();
-    let language = match obj.get("language") {
-        None | Some(J::Null) => match sparkles_fmt::detect(None, &text) {
-            Detection::Lang(l) => l,
-            Detection::RdfXml => return Err(rdf_xml()),
-            _ => {
-                return Err(bad_request(
-                    "cannot tell the language of the text: set `language`",
-                ));
-            }
-        },
-        // a language the linter knows and does not take, as opposed to an unknown name
-        Some(J::String(n)) if n.eq_ignore_ascii_case("rdfxml") => return Err(rdf_xml()),
-        Some(J::String(n)) => Language::from_name(n).ok_or_else(|| {
-            bad_request(format!(
-                "unknown language '{n}': sparql, turtle, trig, ntriples, nquads, jsonld or shaclc"
-            ))
-        })?,
-        Some(_) => return Err(bad_request("`language` must be a string")),
-    };
-    let mut opts = LintOptions::default();
-    match obj.get("rules") {
-        None | Some(J::Null) => {}
-        Some(J::Object(rules)) => {
-            for (rule, level) in rules {
-                let level = level.as_str().ok_or_else(|| {
-                    bad_request(format!("{rule}: expected a severity or \"off\""))
-                })?;
-                opts.set(rule, level).map_err(bad_request)?;
-            }
-        }
-        Some(_) => return Err(bad_request("`rules` must be an object")),
-    }
-    let fix = match obj.get("fix") {
-        None | Some(J::Null) => false,
-        Some(J::Bool(b)) => *b,
-        Some(_) => return Err(bad_request("`fix` must be true or false")),
-    };
+    let req: J = serde_json::from_slice(&bytes)
+        .map_err(|e| api_error(protocol::bad_request(format!("invalid JSON: {e}"))))?;
+    let protocol::LintRequest {
+        text,
+        language,
+        mut opts,
+        fix,
+    } = protocol::lint_request(&req, || {
+        protocol::lint_error(&LintError::UnsupportedLanguage("RDF/XML"))
+    })
+    .map_err(api_error)?;
+    let text = text.to_owned();
     let deadline = std::time::Instant::now() + st.format.timeout;
     let permit = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
@@ -109,25 +69,13 @@ pub(super) async fn lint_handler(
     opts.deadline = Some(deadline);
     blocking(move || {
         let _permit = permit;
-        let within = Some(deadline);
-        let answer = if fix {
-            lint::fix(&text, language, &opts).and_then(|f| {
-                Ok(json!({
-                    "language": language.name(),
-                    "diagnostics": diagnostics(&f.text, &f.diagnostics, within)?,
-                    "text": f.text,
-                    "applied": f.applied,
-                }))
-            })
-        } else {
-            lint::lint(&text, language, &opts).and_then(|l| {
-                Ok(json!({
-                    "language": language.name(),
-                    "diagnostics": diagnostics(&text, &l.diagnostics, within)?,
-                }))
-            })
-        }
-        .map_err(|e| lint_error(&e))?;
+        let answer = protocol::lint_response(&text, language, &opts, fix, |text, found| {
+            diagnostics(text, found, Some(deadline))
+        })
+        .map_err(|e| match e {
+            LintError::Timeout => timed_out(),
+            _ => api_error(protocol::lint_error(&e)),
+        })?;
         Ok((
             [(axum::http::header::CONTENT_TYPE, "application/json")],
             super::buffered::json(&answer, memory, None)?,
@@ -135,11 +83,6 @@ pub(super) async fn lint_handler(
             .into_response())
     })
     .await
-}
-
-/// `415` with `code: "unsupported-language"`: RDF/XML is not linted.
-fn rdf_xml() -> ApiError {
-    lint_error(&LintError::UnsupportedLanguage("RDF/XML"))
 }
 
 fn timed_out() -> ApiError {
@@ -223,43 +166,7 @@ impl Utf16 {
 /// A finding as JSON: lines and columns, `from` and `to` in UTF-16 code units, and the
 /// fix of a rule whose fixes are safe. `utf16` holds the finding's offsets.
 pub fn diagnostic(utf16: &Utf16, d: &lint::Diagnostic) -> J {
-    let u16 = |b: usize| utf16.get(b);
-    let mut j = json!({
-        "rule": d.rule,
-        "severity": d.severity.name(),
-        "message": d.message,
-        "line": d.line,
-        "column": d.column,
-        "endLine": d.end_line,
-        "endColumn": d.end_column,
-        "from": u16(d.start),
-        "to": u16(d.end),
-    });
-    if let Some(f) = d
-        .fix
-        .as_ref()
-        .filter(|_| lint::rule(d.rule).is_some_and(|r| r.safe_fix))
-    {
-        j["fix"] = json!({
-            "title": f.title,
-            "edits": f.edits.iter().map(|e| json!({
-                "from": u16(e.start),
-                "to": u16(e.end),
-                "insert": e.insert,
-            })).collect::<Vec<J>>(),
-        });
-    }
-    j
-}
-
-fn lint_error(e: &LintError) -> ApiError {
-    let status = match e {
-        LintError::UnsupportedLanguage(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-        LintError::Timeout => return timed_out(),
-        LintError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        LintError::UnsafeFix => StatusCode::UNPROCESSABLE_ENTITY,
-    };
-    ApiError(status, json!({ "error": e.to_string(), "code": e.code() }))
+    protocol::diagnostic(d, |b| utf16.get(b))
 }
 
 #[cfg(test)]

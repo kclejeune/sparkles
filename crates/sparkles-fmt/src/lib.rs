@@ -46,6 +46,9 @@ pub mod options;
 pub mod pattern;
 #[doc(hidden)]
 pub mod pragma;
+#[cfg(feature = "json")]
+#[doc(hidden)]
+pub mod protocol;
 #[doc(hidden)]
 pub mod shaclc;
 #[doc(hidden)]
