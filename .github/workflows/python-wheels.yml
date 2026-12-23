@@ -37,6 +37,7 @@ on:
       - "!crates/sparkles*/tests/**"
       - "crates/sparkles-py/tests/**"
       - "crates/sparkles-core/tests/patch/**"
+      - "testsuite/consolidation/results.json"
       - "testsuite/formats/**"
       - "testsuite/memory/demo21-core.json"
       - "!crates/sparkles*/benches/**"
