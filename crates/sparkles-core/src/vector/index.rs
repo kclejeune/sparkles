@@ -825,6 +825,9 @@ impl GenerationVectors {
 
 /// What [`pack`] found: segments by dimension and the skipped rows.
 struct Packed {
+    // Configured carry only. A mapped segment must retain its entire
+    // file's admission and is never detached from its original build.
+    reused: Option<Arc<Segment>>,
     lease: Option<sparkles_budget::MemoryLease>,
     by_dim: FxHashMap<usize, Segment>,
     /// literals (implicit partitions) or rows (configured indexes) of the datatype that
@@ -1119,7 +1122,19 @@ fn pack(
         only.map(|_| total)
     } else if let Some(dim) = only {
         let mut count = 0usize;
-        scan(true, &mut |_, _, _| {
+        // The bounded pack already counts rows before allocating. Reuse
+        // an unchanged owned segment only if every new PSO key (including
+        // graph) matches and translation selected that exact frozen row.
+        // Equal numeric term IDs alone prove nothing across generations.
+        let mut reusable = known
+            .map(|o| &o.built.segment)
+            .filter(|seg| !seg.ids.is_mapped() && seg.dim == dim && seg.rows() != 0);
+        let (malformed, wrong_dim) = scan(true, &mut |key, v, _| {
+            if let Some(seg) = reusable
+                && (seg.ids.get(count) != Some(&key) || !std::ptr::eq(seg.row(count), v))
+            {
+                reusable = None;
+            }
             count = count.checked_add(1).ok_or_else(overflow)?;
             Ok(())
         })?;
@@ -1134,6 +1149,21 @@ fn pack(
                 limit: budget,
                 requested: bytes,
             }));
+        }
+        if let Some(seg) = reusable.filter(|seg| seg.rows() == count) {
+            check()?;
+            // Each generation owns its full credit. An old reader can
+            // outlive retirement of either build, in either order.
+            let held = seg.bytes().saturating_add(seg.graphs.capacity() as u64 * 8);
+            let lease = retained.reserve(held)?;
+            progress(1.);
+            return Ok(Packed {
+                reused: Some(seg.clone()),
+                lease,
+                by_dim: FxHashMap::default(),
+                malformed,
+                wrong_dim,
+            });
         }
         Some(count)
     } else {
@@ -1186,6 +1216,7 @@ fn pack(
     };
     let (malformed, wrong_dim) = scan(false, &mut append)?;
     Ok(Packed {
+        reused: None,
         lease,
         by_dim: by_dim
             .into_iter()
@@ -1898,10 +1929,10 @@ pub(crate) fn build_index(
     }
     let (segment, skipped, mut lease) = match pred {
         None => (
-            Segment {
+            Arc::new(Segment {
                 dim: cfg.dimension,
                 ..Default::default()
-            },
+            }),
             VectorSkipped::default(),
             None,
         ),
@@ -1926,9 +1957,11 @@ pub(crate) fn build_index(
                 Err(e @ Error::BudgetExceeded(_)) => return Ok(Outcome::OverBudget(e.to_string())),
                 Err(e) => return Err(e),
             };
-            let seg = packed.by_dim.remove(&cfg.dimension).unwrap_or(Segment {
-                dim: cfg.dimension,
-                ..Default::default()
+            let seg = packed.reused.unwrap_or_else(|| {
+                Arc::new(packed.by_dim.remove(&cfg.dimension).unwrap_or(Segment {
+                    dim: cfg.dimension,
+                    ..Default::default()
+                }))
             });
             let zero = seg.norms.iter().filter(|&&n| n == 0.0).count() as u64;
             (
@@ -1986,7 +2019,6 @@ pub(crate) fn build_index(
     if let Err(e) = snap.cache.retained.resize(&mut lease, need) {
         return Ok(Outcome::OverBudget(e.to_string()));
     }
-    let segment = Arc::new(segment);
     let Some(counts) = graph_rows(&segment, &cancelled) else {
         return Ok(Outcome::Cancelled);
     };
@@ -3456,6 +3488,45 @@ mod tests {
         drop(held);
         drop(b);
         assert_eq!(pool.domain_stats().retained_reserved, baseline);
+    }
+
+    #[test]
+    fn bounded_carry_shares_identical_owned_segment_and_pays_for_both_builds() {
+        let (store, cfg) = review_fixture(64, 16, 3);
+        let pool =
+            crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 8 << 20).unwrap();
+        store.bind_bulk_pool(&pool);
+        let snap = store.snapshot();
+        let Outcome::Ready(old) = build_index(&snap, "emb", &cfg, &review_ctl(), &|_| {}).unwrap()
+        else {
+            panic!("initial build")
+        };
+        let (other, _) = review_fixture(64, 16, 3);
+        other.bind_bulk_pool(&pool);
+        let next = other.snapshot();
+        let mut ctl = review_ctl();
+        ctl.carry = Some(Carry {
+            old: old.clone(),
+            snap,
+        });
+        let Outcome::Ready(new) = build_index(&next, "emb", &cfg, &ctl, &|_| {}).unwrap() else {
+            panic!("carried build")
+        };
+        assert!(Arc::ptr_eq(&old.segment, &new.segment));
+        assert_eq!(new.skipped.wrong_dimension, 3);
+        assert_ne!(new.build_id, old.build_id);
+        assert!(!Arc::ptr_eq(&old.live, &new.live));
+        for b in [&old, &new] {
+            assert_eq!(b.lease.lock().as_ref().unwrap().bytes(), b.bytes());
+        }
+        ctl.budget = new.segment.bytes() - 1;
+        assert!(matches!(
+            build_index(&next, "emb", &cfg, &ctl, &|_| {}).unwrap(),
+            Outcome::OverBudget(_)
+        ));
+        drop(ctl);
+        drop(old);
+        assert_eq!(new.segment.row(0), &[1.; 16]);
     }
 
     #[test]

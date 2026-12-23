@@ -112,8 +112,10 @@ enum Blocked {
 struct LiveGraph {
     /// (subject, object) per live node
     keys: Vec<(u64, u64)>,
-    /// the vectors, `dim` values per live node, and their norms
+    /// Small rows stay packed. Wide rows share the decoded immutable
+    /// payload with readers of every pinned revision and the overlay.
     data: Vec<f32>,
+    shared: Vec<Arc<[f32]>>,
     norms: Vec<f32>,
     levels: Vec<u8>,
     /// links per live node and layer (0..=level)
@@ -142,6 +144,7 @@ impl LiveGraph {
         Self {
             keys: copy(&self.keys, rows),
             data: copy(&self.data, floats),
+            shared: copy(&self.shared, if floats == 0 { rows } else { 0 }),
             norms: copy(&self.norms, rows),
             levels: copy(&self.levels, rows),
             links: copy(&self.links, rows),
@@ -180,13 +183,33 @@ struct Caught {
 struct PreparedInsert {
     first: u32,
     valid: Vec<(u64, u64)>,
-    bdata: Vec<f32>,
+    bdata: Vec<Arc<[f32]>>,
     bnorms: Vec<f32>,
     levels: Vec<u8>,
     skipped: Vec<(u64, u64)>,
     chosen: Vec<Vec<Vec<u32>>>,
     updates: Vec<LinkUpdate>,
     exact_bytes: u64,
+}
+
+// Bound the extra per-row metadata to 1/16 of the payload or less.
+// Each revision conservatively pays for the full slice even when another
+// pin or the overlay also owns it. Either owner can disappear first.
+const HANDLE_BYTES: usize = size_of::<Arc<[f32]>>();
+const HEADER_BYTES: usize = 2 * size_of::<usize>();
+fn share_rows(dim: usize) -> bool {
+    dim >= (HANDLE_BYTES + HEADER_BYTES) * 4
+}
+
+fn row_bytes(dim: usize) -> u64 {
+    let metadata = if share_rows(dim) {
+        HANDLE_BYTES + HEADER_BYTES
+    } else {
+        0
+    };
+    (dim as u64)
+        .saturating_mul(4)
+        .saturating_add(metadata as u64)
 }
 
 /// Exact net increase in [`LiveState::bytes`] caused by applying `(valid, skipped, chosen,
@@ -202,7 +225,7 @@ fn exact_insert_bytes(
     updates: &[LinkUpdate],
 ) -> u64 {
     let mut delta: i64 = 0;
-    delta += (valid_len as i64) * ((dim as i64) * 4 + 4 + 16 + 1 + SKIPPED_ROW_BYTES as i64);
+    delta += (valid_len as i64) * (row_bytes(dim) as i64 + 4 + 16 + 1 + SKIPPED_ROW_BYTES as i64);
     delta += (skipped_len as i64) * (SKIPPED_ROW_BYTES as i64);
     for layers in chosen {
         for links in layers {
@@ -289,7 +312,7 @@ impl Live {
                         skipped.push(key);
                     } else {
                         valid.push(key);
-                        bdata.extend_from_slice(&v);
+                        bdata.push(v);
                         bnorms.push(n);
                     }
                 }
@@ -361,15 +384,24 @@ impl Live {
         let exact = prep.exact_bytes;
         let nb = prep.valid.len();
         let changed = nb != 0 || !prep.skipped.is_empty();
+        let shared = share_rows(state.dim);
+        let floats = if shared { 0 } else { nb * state.dim };
         let apply = |w: &mut LiveGraph| {
             let top = w.entry.or(Layers::entry(g)).map(|e| e.1);
             let mut best: Option<(u32, usize)> = None;
-            w.data.reserve_exact(prep.bdata.len());
+            if shared {
+                w.shared.reserve_exact(nb);
+                w.shared.extend(prep.bdata);
+            } else {
+                w.data.reserve_exact(floats);
+                for v in prep.bdata {
+                    w.data.extend_from_slice(&v);
+                }
+            }
             w.norms.reserve_exact(nb);
             w.keys.reserve_exact(nb);
             w.levels.reserve_exact(nb);
             w.links.reserve_exact(nb);
-            w.data.extend_from_slice(&prep.bdata);
             w.norms.extend_from_slice(&prep.bnorms);
             for (j, (key, links)) in prep.valid.into_iter().zip(prep.chosen).enumerate() {
                 let id = prep.first + j as u32;
@@ -406,6 +438,18 @@ impl Live {
             }
         };
         if let Some(unique) = Arc::get_mut(&mut state.graph) {
+            // The growth reservation covers the net difference. Hold the
+            // previous row array through reserve_exact's replacement.
+            let overlap = if nb == 0 {
+                0
+            } else {
+                unique.shared.capacity() * HANDLE_BYTES + unique.data.capacity() * 4
+            } as u64;
+            let Ok(_overlap) = snap.cache.retained.reserve(overlap) else {
+                state.budget_blocked_bytes =
+                    Some(Blocked::Retained(transient.saturating_add(overlap)));
+                return None;
+            };
             apply(unique);
         } else {
             let old = state.graph.clone();
@@ -433,7 +477,7 @@ impl Live {
             let Ok(lease) = snap.cache.retained.reserve(before) else {
                 return blocked();
             };
-            let mut next = old.copy_for_append(nb, prep.bdata.len());
+            let mut next = old.copy_for_append(nb, floats);
             apply(&mut next);
             let next = Arc::new(next);
             let retired = Arc::new(reservation.retire(lease));
@@ -552,10 +596,12 @@ impl LiveState {
     #[inline]
     pub fn vector(&self, x: u32) -> (&[f32], f32) {
         let i = (x - self.base) as usize;
-        (
-            &self.graph.data[i * self.dim..(i + 1) * self.dim],
-            self.graph.norms[i],
-        )
+        let row = if share_rows(self.dim) {
+            &self.graph.shared[i][..]
+        } else {
+            &self.graph.data[i * self.dim..(i + 1) * self.dim]
+        };
+        (row, self.graph.norms[i])
     }
 
     /// The level of live node `x`.
@@ -612,6 +658,8 @@ impl LiveState {
     /// Heap bytes of the layer.
     pub fn bytes(&self) -> u64 {
         (self.graph.data.capacity() * 4
+            + self.graph.shared.capacity() * HANDLE_BYTES
+            + self.graph.shared.len() * (self.dim * 4 + HEADER_BYTES)
             + self.graph.norms.capacity() * 4
             + self.graph.keys.capacity() * 16
             + self.graph.levels.capacity()) as u64
@@ -687,7 +735,7 @@ struct Vectors<'a> {
     seg: &'a Segment,
     node_rows: &'a [u32],
     live: &'a LiveState,
-    batch: &'a [f32],
+    batch: &'a [Arc<[f32]>],
     batch_norms: &'a [f32],
     first: u32,
     metric: Metric,
@@ -704,8 +752,7 @@ impl Vectors<'_> {
             self.live.vector(x)
         } else {
             let j = (x - self.first) as usize;
-            let d = self.live.dim;
-            (&self.batch[j * d..(j + 1) * d], self.batch_norms[j])
+            (&self.batch[j], self.batch_norms[j])
         }
     }
 }
@@ -889,8 +936,7 @@ fn frozen_on_layer(g: &Graph, layer: usize) -> usize {
 
 /// Lower bound on bytes added by one valid node at `level` (even with zero links).
 fn node_min_bytes(dim: usize, level: usize) -> u64 {
-    (dim as u64)
-        .saturating_mul(4)
+    row_bytes(dim)
         .saturating_add(4 + 16 + 1 + SKIPPED_ROW_BYTES)
         .saturating_add(((level as u64) + 1).saturating_mul(24))
 }
@@ -900,9 +946,7 @@ fn node_min_bytes(dim: usize, level: usize) -> u64 {
 /// outgoing link lists on layers `0..=level`, and worst-case reverse-link updates
 /// (including new replacement lists in `side` for frozen target nodes).
 fn node_max_bytes(g: &Graph, dim: usize, p: &Params, level: usize) -> u64 {
-    let mut bytes = (dim as u64)
-        .saturating_mul(4)
-        .saturating_add(4 + 16 + 1 + SKIPPED_ROW_BYTES);
+    let mut bytes = row_bytes(dim).saturating_add(4 + 16 + 1 + SKIPPED_ROW_BYTES);
     for layer in 0..=level {
         let cap = p.cap(layer);
         let outgoing = (cap as u64).saturating_mul(4).saturating_add(24);
@@ -1766,7 +1810,7 @@ mod tests {
             seg: &b.segment,
             node_rows: &b.node_rows,
             live: &live,
-            batch: &v,
+            batch: &[Arc::from(v)],
             batch_norms: &norms,
             first: 43,
             metric: b.config.metric,
@@ -1809,7 +1853,13 @@ mod tests {
         review_add(&store, 17, 1);
         assert_eq!(catch_up(&store.snapshot(), &b, &|| false), 1);
         let after = b.live.read().clone();
-        assert_eq!(after.graph.data.capacity(), 17 * 128);
+        assert_eq!(after.graph.data.capacity(), 0);
+        assert_eq!(after.graph.shared.capacity(), 17);
+        for (i, row) in pin.graph.shared.iter().enumerate() {
+            assert!(Arc::ptr_eq(row, &after.graph.shared[i]));
+            let x = pin.base + i as u32;
+            assert_eq!(pin.vector(x), after.vector(x));
+        }
         assert_eq!(after.graph.norms.capacity(), 17);
         assert_eq!(gv.index_used_bytes(), b.bytes() + pin.bytes());
         drop(pin);
