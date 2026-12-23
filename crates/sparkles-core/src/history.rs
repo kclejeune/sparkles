@@ -2395,6 +2395,12 @@ pub(crate) enum Newer {
 /// The infix of the name a generation above `CURRENT` gets when open keeps it aside.
 pub(crate) const SET_ASIDE: &str = ".set-aside-";
 
+#[cfg(test)]
+thread_local! {
+    // Let a test occupy the exact destination of the next set-aside rename.
+    pub(crate) static NEXT_SET_ASIDE_MS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether `dir`, a generation above `CURRENT`, is an unfinished build of this dataset, and
 /// why not when it is not. A build is unfinished when its compaction marker is empty or
 /// names this dataset, or when it has no marker and its `commit.json` is missing, empty or
@@ -2588,7 +2594,10 @@ fn settle_newer_generations_except(
                 }
             },
             Err(why) => {
-                let aside = format!("{name}{SET_ASIDE}{}", commit::now_ms());
+                let ms = commit::now_ms();
+                #[cfg(test)]
+                let ms = NEXT_SET_ASIDE_MS.take().unwrap_or(ms);
+                let aside = format!("{name}{SET_ASIDE}{ms}");
                 let moved = std::fs::rename(&dir, root.join(&aside))
                     .map_err(crate::error::Error::from)
                     .and_then(|_| crate::store::sync_dir(root));

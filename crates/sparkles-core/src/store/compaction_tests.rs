@@ -3001,11 +3001,11 @@ fn interrupted_windows_retirement_requires_an_unpublished_matching_commit() {
     let current = base.generation;
     drop(store);
 
-    let stage = |no, owner| {
+    let stage = |no, owner, generation| {
         let dir = root.join(commit::generation_name(no));
         std::fs::create_dir_all(&dir).unwrap();
         let mut record = base;
-        record.generation = no;
+        record.generation = generation;
         std::fs::write(
             dir.join("commit.json.deleting"),
             commit::gen_commit_bytes(owner, "compaction", &record),
@@ -3013,10 +3013,11 @@ fn interrupted_windows_retirement_requires_an_unpublished_matching_commit() {
         .unwrap();
         dir
     };
-    let live = stage(current, id);
-    let retired = stage(current + 1, id);
-    let foreign = stage(current + 2, uuid::Uuid::new_v4());
-    let published = stage(current + 3, id);
+    let live = stage(current, id, current);
+    let retired = stage(current + 1, id, current + 1);
+    let foreign = stage(current + 2, uuid::Uuid::new_v4(), current);
+    let published = stage(current + 3, id, current + 3);
+    let future = stage(current + 4, id, current + 5);
     std::fs::copy(
         published.join("commit.json.deleting"),
         published.join("commit.json"),
@@ -3025,15 +3026,12 @@ fn interrupted_windows_retirement_requires_an_unpublished_matching_commit() {
     std::fs::write(retired.join("remaining"), b"old bytes").unwrap();
     crate::fsutil::windows::finish_retirements(root, id, current).unwrap();
     assert!(!retired.exists());
-    for kept in [live, foreign, published] {
+    for kept in [live, foreign, published, future] {
         assert!(kept.join("commit.json.deleting").is_file());
     }
 }
 
-#[test]
-fn windows_retirement_reopen_keeps_foreign_data_when_reusing_the_number() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+fn stage_foreign_retirement(root: &Path) -> (String, Vec<u8>) {
     let store = Store::open(root, Default::default()).unwrap();
     churn(&store, 0);
     let mut record = store.head_commit();
@@ -3044,8 +3042,14 @@ fn windows_retirement_reopen_keeps_foreign_data_when_reusing_the_number() {
     let bytes = commit::gen_commit_bytes(uuid::Uuid::new_v4(), "compaction", &record);
     std::fs::write(dir.join("commit.json.deleting"), &bytes).unwrap();
     std::fs::write(dir.join("payload"), b"foreign").unwrap();
-    drop(store);
+    (name, bytes)
+}
 
+#[test]
+fn windows_retirement_reopen_keeps_foreign_data_when_reusing_the_number() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (name, bytes) = stage_foreign_retirement(root);
     let reopened = Store::open(root, Default::default()).unwrap();
     let aside = set_aside(root);
     assert_eq!(aside.len(), 1);
@@ -3058,6 +3062,44 @@ fn windows_retirement_reopen_keeps_foreign_data_when_reusing_the_number() {
     reopened.compact().unwrap();
     assert_eq!(current(root), name);
     assert_eq!(std::fs::read(kept.join("payload")).unwrap(), b"foreign");
+}
+
+#[test]
+fn windows_retirement_blocked_set_aside_prevents_compaction_and_bulk_reuse() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (name, bytes) = stage_foreign_retirement(root);
+    let dir = root.join(&name);
+    let before = current(root);
+    // A directory cannot replace a file. Exercise the real rename failure
+    // without relying on the test user's privileges or host sharing rules.
+    let blocker = root.join(format!("{name}{}42", crate::history::SET_ASIDE));
+    std::fs::write(&blocker, b"occupied").unwrap();
+    crate::history::NEXT_SET_ASIDE_MS.set(Some(42));
+    let store = Store::open(
+        root,
+        StoreOptions {
+            bulk_threshold: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(crate::history::NEXT_SET_ASIDE_MS.get(), None);
+    assert_eq!(std::fs::read(&blocker).unwrap(), b"occupied");
+    let check = |error: crate::Error| {
+        assert!(
+            matches!(&error, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{error}"
+        );
+        assert_eq!(current(root), before);
+        assert_eq!(
+            std::fs::read(dir.join("commit.json.deleting")).unwrap(),
+            bytes
+        );
+        assert_eq!(std::fs::read(dir.join("payload")).unwrap(), b"foreign");
+    };
+    check(store.compact().unwrap_err());
+    check(store.load(&[nt(10, 0)]).unwrap_err());
 }
 
 #[cfg(any(unix, windows))]
@@ -3130,9 +3172,15 @@ fn windows_retirement_reopen_after_second_interruption_keeps_identity_until_last
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let store = Store::open(root, Default::default()).unwrap();
-    let older = root.join(current(root));
-    let record = std::fs::read(older.join("commit.json")).unwrap();
     churn(&store, 0);
+    store.compact().unwrap();
+    let name = current(root);
+    let older = root.join(&name);
+    let (_, base, origin) = commit::read_gen_commit(&older).unwrap().unwrap();
+    assert_eq!(origin, "compaction");
+    assert!(base.generation < commit::generation_number(&name));
+    let record = std::fs::read(older.join("commit.json")).unwrap();
+    churn(&store, 6);
     store.compact().unwrap();
     drop(store);
     assert!(!older.exists());

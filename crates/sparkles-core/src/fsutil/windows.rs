@@ -219,7 +219,9 @@ pub(crate) fn finish_retirements(
             &bytes,
             &mut crate::budgeted::Unlimited,
         ) && record.value.dataset_id == dataset
-            && record.value.commit.generation == no
+            // Compaction copies the original head commit into a newer
+            // physical generation. Only a future commit is impossible.
+            && record.value.commit.generation <= no
         {
             remove_retired(&dir, pin)?;
         }
