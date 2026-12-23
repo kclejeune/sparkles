@@ -3079,3 +3079,39 @@ fn shared_lookup_tracks_edits_equivalence_and_checked_restart() {
         assert!(snapshots[1].is_subclass(&cls("Leaf0"), &cls("Leaf1")));
     }
 }
+
+#[test]
+fn adding_and_removing_a_universal_matches_cold_classification_after_each_edit() {
+    let limits = Limits {
+        threads: 1,
+        ..Default::default()
+    };
+    let mut held = ofn("SubClassOf(:A ObjectSomeValuesFrom(:p :B))
+        SubClassOf(ObjectSomeValuesFrom(:p :C) :D)
+        SubClassOf(:E :A) DisjointClasses(:D :F)");
+    let edits = ofn("SubClassOf(:A ObjectAllValuesFrom(:p :C))
+        SubClassOf(:E :F) SubClassOf(:B :C)");
+    let mut kept = Classifier::of(&held);
+    let initial = kept.classify(&limits).unwrap();
+    assert!(!initial.taxonomy.is_subclass(&cls("A"), &cls("D")));
+    // The universal takes the ontology outside EL. The B-to-C edit gives
+    // A a second proof of D before the universal is removed.
+    for (add, index, entails) in [
+        (true, 0, true),
+        (true, 1, true),
+        (true, 2, true),
+        (false, 0, true),
+        (false, 2, false),
+        (false, 1, false),
+    ] {
+        if add {
+            add_one(&mut kept, &mut held, &edits[index]);
+        } else {
+            remove_one(&mut kept, &mut held, &edits[index]);
+        }
+        let out = kept.classify(&limits).unwrap();
+        let cold = cold_coverage_classify(&held, &limits);
+        assert_exact_classification(&out, &cold, "universal restriction");
+        assert_eq!(out.taxonomy.is_subclass(&cls("A"), &cls("D")), entails);
+    }
+}

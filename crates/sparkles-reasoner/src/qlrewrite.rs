@@ -2304,6 +2304,32 @@ struct RegisteredCall<'a> {
 }
 
 impl Bgp<'_> {
+    /// A free occurrence always gets its own name. Scoped variables use
+    /// the shared projection, including names assigned to blank nodes.
+    fn term_pattern(&self, t: T, names: &[Variable], rw: &mut Rewriter<'_>) -> TermPattern {
+        match t {
+            T::Const(c) => match &self.consts[c as usize] {
+                Term::NamedNode(n) => TermPattern::NamedNode(n.clone()),
+                Term::Literal(l) => TermPattern::Literal(l.clone()),
+                other => unreachable!("a constant of a pattern: {other}"),
+            },
+            T::Free => TermPattern::Variable(rw.fresh_var()),
+            T::Var(v) => TermPattern::Variable(names[v as usize].clone()),
+        }
+    }
+
+    fn binding(&self, t: T, names: &[Variable]) -> Option<Expression> {
+        Some(match t {
+            T::Const(c) => match &self.consts[c as usize] {
+                Term::NamedNode(n) => Expression::NamedNode(n.clone()),
+                Term::Literal(l) => Expression::Literal(l.clone()),
+                other => unreachable!("a constant of a pattern: {other}"),
+            },
+            T::Var(w) => Expression::Variable(names[w as usize].clone()),
+            T::Free => return None,
+        })
+    }
+
     /// Never introduce an application callback through a schema inclusion.
     fn registered(&self, p: u32) -> bool {
         self.extensions.is_some_and(|ext| {
@@ -4390,6 +4416,35 @@ impl Rewriter<'_> {
         }
     }
 
+    /// Allocate one name per scoped variable or shared blank node, after
+    /// admitting the projection. Both lowerers transfer this credit on success.
+    fn branch_names(&mut self, bgp: &Bgp<'_>) -> Result<(crate::budget::Held, Vec<Variable>)> {
+        let names_bytes = bgp.vars.iter().fold(0usize, |bytes, (term, _)| {
+            let len = match term {
+                TermPattern::Variable(v) => v.as_str().len(),
+                _ => FRESH_NAME_BYTES,
+            };
+            bytes.saturating_add(size_of::<Variable>().saturating_add(len))
+        });
+        let names_held = crate::budget::Held::try_new(&self.budget, names_bytes)
+            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+        let mut names = Vec::with_capacity(bgp.vars.len());
+        for (x, _) in &bgp.vars {
+            names.push(match x {
+                TermPattern::Variable(v) => v.clone(),
+                _ => self.fresh_var(),
+            });
+        }
+        Ok((names_held, names))
+    }
+
+    /// The value variable and its filter belong to the same data alternative.
+    fn data_value(&mut self, datatype: &str) -> (TermPattern, Expression) {
+        let variable = self.fresh_var();
+        let filter = datatype_filter(&variable, datatype);
+        (TermPattern::Variable(variable), filter)
+    }
+
     /// The rewriting of one basic graph pattern, whose variables in `needed` are
     /// distinguished: the context of the pattern reads their values.
     fn bgp(&mut self, patterns: &[TriplePattern], needed: &Needed) -> Result<Outcome> {
@@ -4613,22 +4668,7 @@ impl Rewriter<'_> {
             }
         };
         // The branches share names for the query's variables and for blank nodes.
-        let names_bytes = bgp.vars.iter().fold(0usize, |bytes, (term, _)| {
-            let len = match term {
-                TermPattern::Variable(v) => v.as_str().len(),
-                _ => FRESH_NAME_BYTES,
-            };
-            bytes.saturating_add(size_of::<Variable>().saturating_add(len))
-        });
-        let mut names_held = crate::budget::Held::try_new(&self.budget, names_bytes)
-            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-        let mut names = Vec::with_capacity(bgp.vars.len());
-        for (x, _) in &bgp.vars {
-            names.push(match x {
-                TermPattern::Variable(v) => v.clone(),
-                _ => self.fresh_var(),
-            });
-        }
+        let (mut names_held, names) = self.branch_names(&bgp)?;
         // the branches grouped by the variables they give a value: a branch that gives
         // every variable one answers as the stored and derived facts would, and one that
         // leaves some to unnamed individuals answers only where no branch that names more
@@ -4640,17 +4680,7 @@ impl Rewriter<'_> {
         // each triple pattern is read in the default graph and each named input graph
         let graphs = self.graphs;
         let graph_factor = 1 + graphs.len();
-        let tp = |t: T, rw: &mut Self| -> TermPattern {
-            match t {
-                T::Const(c) => match &bgp.consts[c as usize] {
-                    Term::NamedNode(n) => TermPattern::NamedNode(n.clone()),
-                    Term::Literal(l) => TermPattern::Literal(l.clone()),
-                    other => unreachable!("a constant of a pattern: {other}"),
-                },
-                T::Free => TermPattern::Variable(rw.fresh_var()),
-                T::Var(v) => TermPattern::Variable(names[v as usize].clone()),
-            }
-        };
+        let tp = |t, rw: &mut Self| bgp.term_pattern(t, &names, rw);
         let push_group = |groups: &mut Vec<(Vec<u32>, Vec<Rendered>)>,
                           groups_held: &mut crate::budget::Held,
                           set: Vec<u32>,
@@ -4709,14 +4739,14 @@ impl Rewriter<'_> {
                     },
                     // a value of the property, in the datatype
                     Atom::Rd(p, s, d) => {
-                        let v = self.fresh_var();
-                        filters.push(datatype_filter(&v, iri(d)));
+                        let (object, filter) = self.data_value(iri(d));
+                        filters.push(filter);
                         TriplePattern {
                             subject: tp(s, self),
                             predicate: NamedNodePattern::NamedNode(NamedNode::new_unchecked(iri(
                                 p,
                             ))),
-                            object: TermPattern::Variable(v),
+                            object,
                         }
                     }
                     // an individual of the stored facts; normalization leaves no
@@ -4731,14 +4761,8 @@ impl Rewriter<'_> {
             }
             let mut binds: Vec<(u32, Expression)> = Vec::with_capacity(q.binds.len());
             for &(v, t) in &q.binds {
-                let expression = match t {
-                    T::Const(c) => match &bgp.consts[c as usize] {
-                        Term::NamedNode(n) => Expression::NamedNode(n.clone()),
-                        Term::Literal(l) => Expression::Literal(l.clone()),
-                        other => unreachable!("a constant of a pattern: {other}"),
-                    },
-                    T::Var(w) => Expression::Variable(names[w as usize].clone()),
-                    T::Free => continue,
+                let Some(expression) = bgp.binding(t, &names) else {
+                    continue;
                 };
                 binds.push((v, expression));
             }

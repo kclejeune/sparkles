@@ -1891,6 +1891,73 @@ mod tests {
     }
 
     #[test]
+    fn selected_and_sparse_inverse_sequences_follow_the_full_report() {
+        use crate::validate::{Compilation, Sel, validate, validate_selected, validate_sparse};
+        use sparkles_core::{sparql::update::update, store::Store};
+        let (shapes, _) = model(
+            "ex:S a sh:PropertyShape ; sh:targetNode ex:z ;
+             sh:path [ sh:inversePath ( ex:p ex:q ) ] ; sh:minCount 1 .
+             ex:T a sh:PropertyShape ; sh:targetNode ex:a ; sh:path ex:p ; sh:minCount 1 .",
+        );
+        let store = Store::in_memory(Default::default());
+        let opts = Default::default();
+        let compiled = Compilation::default();
+        let index = shapes
+            .shapes
+            .iter()
+            .position(|s| s.node.to_string() == "<http://ex.org/S>")
+            .unwrap();
+        for (edit, failures) in [
+            (
+                "INSERT DATA { ex:a ex:p ex:b, ex:c . ex:z ex:other ex:a }",
+                1,
+            ),
+            ("INSERT DATA { ex:b ex:q ex:z . ex:c ex:q ex:z }", 0),
+            ("DELETE DATA { ex:c ex:q ex:z }", 0),
+            ("DELETE DATA { ex:b ex:q ex:z }", 1),
+            ("INSERT DATA { ex:d ex:unrelated ex:z }", 1),
+        ] {
+            update(
+                &store,
+                &format!("PREFIX ex: <http://ex.org/> {edit}"),
+                &Default::default(),
+            )
+            .unwrap();
+            let snap = store.snapshot();
+            let full = validate(&snap, &shapes, &opts).unwrap();
+            assert_eq!(full.results.len(), failures, "{edit}");
+            let node = snap.lookup_iri("http://ex.org/z").unwrap();
+            let (mut data, ids) = DataGraph::new(snap, None, &[], &[], &shapes).unwrap();
+            let mut selection = vec![Sel::Skip; shapes.len()];
+            selection[index] = Sel::Nodes(vec![node, node]);
+            let selected = validate_selected(
+                &mut data,
+                &ids,
+                &shapes,
+                &opts,
+                &selection,
+                None,
+                Some(&compiled),
+            )
+            .unwrap();
+            let sparse = validate_sparse(
+                &mut data,
+                &ids,
+                &shapes,
+                &opts,
+                vec![(index, Sel::Admitted(vec![node]))],
+                None,
+                &compiled,
+            )
+            .unwrap();
+            for run in [&selected[index], &sparse[0]] {
+                assert_eq!(run.focus, 1);
+                assert_eq!(run.results, full.results, "{edit}");
+            }
+        }
+    }
+
+    #[test]
     fn reads_of_paths_and_references() {
         let (s, m) = model(
             "ex:S a sh:NodeShape ; sh:targetClass ex:C ;

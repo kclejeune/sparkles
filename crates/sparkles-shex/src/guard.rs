@@ -1913,21 +1913,19 @@ pub fn read_config(root: &Path) -> Result<Option<ShexValidationConfig>> {
 
 /// [`read_config`], and the SHA-256 of the file.
 fn read_config_hashed(root: &Path) -> Result<Option<(ShexValidationConfig, String)>> {
-    let Some(bytes) = generic::read_config_bytes(root)? else {
-        return Ok(None);
-    };
-    let path = root.join(CONFIG_FILE);
-    let raw = serde_json::from_slice(&bytes).with_context(|| format!("{}", path.display()))?;
-    sparkles_core::formats::check_settings(CONFIG_FILE, &raw)?;
-    let cfg: ShexValidationConfig = serde_json::from_value(raw)?;
-    cfg.check()?;
-    if cfg.schema.graphs.is_some() && cfg.schema.file.is_some() {
-        anyhow::ensure!(
-            cfg.format == COMPOSED_CONFIG_FORMAT,
-            "a graph and file schema requires format {COMPOSED_CONFIG_FORMAT}"
-        );
-    }
-    Ok(Some((cfg, sha256_hex(&bytes))))
+    generic::read_config_hashed(root, |path, bytes| {
+        let raw = serde_json::from_slice(bytes).with_context(|| format!("{}", path.display()))?;
+        sparkles_core::formats::check_settings(CONFIG_FILE, &raw)?;
+        let cfg: ShexValidationConfig = serde_json::from_value(raw)?;
+        cfg.check()?;
+        if cfg.schema.graphs.is_some() && cfg.schema.file.is_some() {
+            anyhow::ensure!(
+                cfg.format == COMPOSED_CONFIG_FORMAT,
+                "a graph and file schema requires format {COMPOSED_CONFIG_FORMAT}"
+            );
+        }
+        Ok(cfg)
+    })
 }
 
 /// Validate a staged ShEx configuration, its copied schema, and its shape map from `dir`

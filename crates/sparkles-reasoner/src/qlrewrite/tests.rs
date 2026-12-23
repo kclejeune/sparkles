@@ -2368,6 +2368,10 @@ fn the_datatype_filter_holds_where_the_value_space_test_does() {
         ("-3", "integer"),
         ("0", "nonNegativeInteger"),
         ("300", "integer"),
+        ("-129", "integer"),
+        ("-128", "integer"),
+        ("127.0", "decimal"),
+        ("128.0", "decimal"),
         ("7", "byte"),
         ("5.0", "decimal"),
         ("5.5", "decimal"),
@@ -4853,4 +4857,34 @@ fn review_cold_ql_profile_check_warns_once() {
         }
     });
     assert_eq!(count.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn single_and_joined_data_alternatives_keep_their_own_bounds() {
+    let store = test_store(
+        r#"@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        ex:Small a owl:Class . ex:Marked a owl:Class .
+        ex:p a owl:DatatypeProperty .
+        [ a owl:Restriction ; owl:onProperty ex:p ; owl:someValuesFrom xsd:nonNegativeInteger ]
+            rdfs:subClassOf ex:Small .
+        ex:a a ex:Marked ; ex:p 0 .
+        ex:b a ex:Marked ; ex:p 127.0 .
+        ex:c a ex:Marked ; ex:p -1 .
+        ex:d a ex:Marked ; ex:p -1.0 .
+        ex:e a ex:Marked ; ex:p 1.5 .
+        ex:f a ex:Marked ; ex:p "7"^^ex:unknown .
+        ex:g a ex:Marked, ex:Small ; ex:p -999 ."#,
+    );
+    // The asserted type of g must survive even though its p value is out of range.
+    let expected = ["a", "b", "g"].map(|name| format!("<{EX}{name}>"));
+    for q in [
+        "SELECT ?__ql1 { ?__ql1 a ex:Small }",
+        "SELECT ?__ql1 { ?__ql1 a ex:Small, ex:Marked }",
+    ] {
+        let flat = run_flat_ql(&store, q, 1024, vec![]);
+        let actual = run_sparql(&store, q, &ql_opts(1024));
+        assert_eq!(actual.reasoning().unwrap().report.tables, 0);
+        assert_eq!(sorted_rows(&flat), expected, "{q}");
+        assert_eq!(sorted_rows(&actual), expected, "{q}");
+    }
 }

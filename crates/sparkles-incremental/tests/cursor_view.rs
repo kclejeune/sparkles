@@ -1959,3 +1959,102 @@ fn view_cursor_honors_deadline_and_cancel_across_mode_change() {
     rt.close(&s);
     worker.join().unwrap();
 }
+
+#[test]
+fn path_views_follow_each_commit_including_the_last_support() {
+    fn uses_fixpoint(plan: &sparkles_incremental::PlanNode) -> bool {
+        plan.operator == "FixedPoint" || plan.children.iter().any(uses_fixpoint)
+    }
+
+    let mut fixture = include_str!("../../../testsuite/consolidation/paths.tsv")
+        .lines()
+        .filter(|line| !line.starts_with('#'));
+    let graph = fixture.next().unwrap();
+    let store = Store::in_memory(Default::default());
+    upd(
+        &store,
+        &format!("INSERT DATA {{ {graph} GRAPH ex:g {{ {graph} }} }}"),
+    );
+    let rt = runtime(&store);
+    let opts = QueryOptions {
+        views: Some(rt.clone()),
+        no_cache: true,
+        ..Default::default()
+    };
+    let mut views = Vec::new();
+    for line in fixture {
+        let [start, path, endpoints, strategy] =
+            line.split('\t').collect::<Vec<_>>().try_into().unwrap();
+        let q = format!("{P}SELECT ?end {{ ex:{start} {path} ?end }}");
+        let plan = rt.explain(&q, None).unwrap().1;
+        assert_eq!(
+            uses_fixpoint(&plan),
+            strategy == "fixpoint",
+            "{q}: {plan:?}"
+        );
+        assert_eq!(
+            plan.has_recompute(),
+            strategy == "recompute",
+            "{q}: {plan:?}"
+        );
+        let mut got = eager_rows(&store.snapshot(), &q, &opts)
+            .into_iter()
+            .map(|row| row[0].as_ref().unwrap().to_string())
+            .collect::<Vec<_>>();
+        got.sort();
+        got.dedup();
+        assert_eq!(
+            got,
+            endpoints
+                .split(',')
+                .map(|e| format!("<http://example.org/{e}>"))
+                .collect::<Vec<_>>(),
+            "{q}"
+        );
+        views.push(q);
+    }
+    views.push(format!(
+        "{P}SELECT ?end {{ GRAPH ex:g {{ ex:a ex:p+ ?end }} }}"
+    ));
+    // Distinct routes to d in each named graph contribute to the projected bag.
+    views.push(format!(
+        "{P}SELECT ?end {{ GRAPH ?g {{ ex:a ex:p/ex:p ?end }} }}"
+    ));
+    // The offset splits the copies of d. Removing one support changes the window.
+    views.push(format!(
+        "{P}SELECT ?end {{ GRAPH ?g {{ ex:a ex:p/ex:p ?end }} }} ORDER BY ?end LIMIT 2 OFFSET 1"
+    ));
+    for (i, q) in views.iter().enumerate() {
+        rt.put(&store, &format!("paths{i}"), ViewDef::table(q.clone()))
+            .unwrap();
+    }
+    for edit in [
+        "",
+        "INSERT DATA { GRAPH ex:h { ex:a ex:p ex:b . ex:b ex:p ex:d } }",
+        "INSERT DATA { ex:y ex:unrelated ex:z }",
+        "DELETE DATA { ex:b ex:p ex:d }",
+        "DELETE DATA { ex:c ex:p ex:d }",
+        "INSERT DATA { ex:x ex:p ex:a }",
+        "DELETE DATA { GRAPH ex:g { ex:a ex:p ex:c } }",
+        "DELETE DATA { ex:b ex:q ex:z }",
+        "INSERT DATA { ex:c ex:p ex:d }",
+    ] {
+        if !edit.is_empty() {
+            upd(&store, edit);
+        }
+        rt.round(&store);
+        let snap = store.snapshot();
+        for (i, q) in views.iter().enumerate() {
+            let read = format!(
+                "{P}SELECT ?end {{ SERVICE view:read {{ [] view:name \"paths{i}\" ; view:bind ?end }} }}"
+            );
+            let (rows, materialized) = drain(&snap, &read, &opts, 1).unwrap();
+            assert!(!materialized);
+            assert_eq!(
+                bag(rows),
+                bag(eager_rows(&snap, q, &opts)),
+                "{q} after {edit}"
+            );
+        }
+    }
+}

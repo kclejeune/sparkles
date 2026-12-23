@@ -674,6 +674,19 @@ pub fn read_config_bytes(root: &Path) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// Pair a checked configuration with the digest used by its saved status.
+/// The language parser sees the exact bytes hashed, even if the file is replaced.
+pub fn read_config_hashed<C, E: From<std::io::Error>>(
+    root: &Path,
+    parse: impl FnOnce(&Path, &[u8]) -> std::result::Result<C, E>,
+) -> std::result::Result<Option<(C, String)>, E> {
+    let Some(bytes) = read_config_bytes(root)? else {
+        return Ok(None);
+    };
+    let config = parse(&root.join(CONFIG_FILE), &bytes)?;
+    Ok(Some((config, super::config::sha256_hex(&bytes))))
+}
+
 /// Remove a store's guard and its persisted validation and status files.
 pub fn remove_guard_config(store: &Store, root: Option<&Path>) -> Result<()> {
     store.set_guard(None);
@@ -973,5 +986,9 @@ mod tests {
         // First two ("a", true) cancel with before; third ("a", true) is new;
         // ("b", true) did not block in before so it is new; ("d", false) does not block.
         assert_eq!(diff, vec![false, false, true, true, false]);
+        // A decrease leaves both surviving copies grandfathered, but the
+        // removed c is new when the edit is reversed.
+        let reverse = new_blocking_multiset(&before, &after, |x| x.0, |x| x.1, |x| x.1);
+        assert_eq!(reverse, vec![false, false, false, true]);
     }
 }

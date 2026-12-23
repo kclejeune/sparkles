@@ -3061,6 +3061,44 @@ mod bounded_walk_tests {
         data.snap.lookup_iri(&format!("{EX}{local}")).unwrap()
     }
 
+    #[test]
+    fn bounded_paths_match_the_shared_endpoint_fixture() {
+        use PropertyPath as P;
+        let mut fixture = include_str!("../../../testsuite/consolidation/paths.tsv")
+            .lines()
+            .filter(|line| !line.starts_with('#'));
+        let (_, data) = graph(fixture.next().unwrap());
+        for line in fixture {
+            let [start, path, ends, _] = line.split('\t').collect::<Vec<_>>().try_into().unwrap();
+            let expression = match path {
+                "ex:p+" => P::OneOrMore(Box::new(pred("p"))),
+                "ex:p*" => P::ZeroOrMore(Box::new(pred("p"))),
+                "^(ex:p/ex:q)" => P::Inverse(Box::new(P::Sequence(vec![pred("p"), pred("q")]))),
+                "(ex:p|ex:q)+" => {
+                    P::OneOrMore(Box::new(P::Alternative(vec![pred("p"), pred("q")])))
+                }
+                "ex:p/ex:p" => P::Sequence(vec![pred("p"), pred("p")]),
+                "!ex:p" => continue, // Only SPARQL has negated property sets.
+                _ => panic!("unknown fixture path {path}"),
+            };
+            let mut expected = ends.split(',').map(|e| id(&data, e)).collect::<Vec<_>>();
+            expected.sort_unstable();
+            let c = compile(&data, &expression);
+            let node = id(&data, start);
+            let mut actual = c
+                .eval_bounded(&data, node, expected.len())
+                .unwrap()
+                .unwrap();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{line}");
+            assert!(
+                c.eval_bounded(&data, node, expected.len() - 1)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
     /// Within its limit the bounded walk finds what the unbounded evaluation finds, for
     /// every path form; past it, `None`.
     #[test]

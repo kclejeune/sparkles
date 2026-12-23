@@ -19,8 +19,7 @@
 use super::prune::{self, MaskIndex, admit_hashmap_reserve};
 use super::{
     Atom, Basic, Bgp, Cq, FILTER_BYTES, FRESH_NAME_BYTES, INDIVIDUALS_BYTES, Outcome, Rewriter,
-    Role, T, Tbox, admit_hashset_insert, admit_vec_push, datatype_filter, find, individuals,
-    read_in,
+    Role, T, Tbox, admit_hashset_insert, admit_vec_push, find, individuals, read_in,
 };
 use oxrdf::{NamedNode, Term, Variable};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -2435,17 +2434,7 @@ fn lower_fconj(
         None
     };
 
-    let tp = |t: T, rw: &mut Rewriter<'_>| -> TermPattern {
-        match t {
-            T::Const(c) => match &bgp.consts[c as usize] {
-                Term::NamedNode(n) => TermPattern::NamedNode(n.clone()),
-                Term::Literal(l) => TermPattern::Literal(l.clone()),
-                other => unreachable!("a constant of a pattern: {other}"),
-            },
-            T::Free => TermPattern::Variable(rw.fresh_var()),
-            T::Var(v) => TermPattern::Variable(names[v as usize].clone()),
-        }
-    };
+    let tp = |t, rw: &mut Rewriter<'_>| bgp.term_pattern(t, names, rw);
 
     let mut plain_patterns: Vec<TriplePattern> = Vec::new();
     let mut plain_pf_patterns: Vec<TriplePattern> = Vec::new();
@@ -2559,7 +2548,7 @@ fn lower_fconj(
                 ));
             }
             for ((x, d), ps) in shapes.data_normal {
-                let val_var = rw.fresh_var();
+                let (object, filter) = rw.data_value(iri.get(d));
                 let (predicate, vals) = if ps.len() > 1 {
                     let sel = rw.fresh_var();
                     (NamedNodePattern::Variable(sel.clone()), Some((sel, ps)))
@@ -2573,23 +2562,23 @@ fn lower_fconj(
                     TriplePattern {
                         subject: tp(x, rw),
                         predicate,
-                        object: TermPattern::Variable(val_var.clone()),
+                        object,
                     },
                     vals,
-                    Some(datatype_filter(&val_var, iri.get(d))),
+                    Some(filter),
                 ));
             }
             for (p, x, d) in shapes.data_pf {
-                let val_var = rw.fresh_var();
+                let (object, filter) = rw.data_value(iri.get(d));
                 slot_alts.push(BgpAlt::Pf(
                     TriplePattern {
                         subject: tp(x, rw),
                         predicate: NamedNodePattern::NamedNode(NamedNode::new_unchecked(
                             iri.get(p),
                         )),
-                        object: TermPattern::Variable(val_var.clone()),
+                        object,
                     },
-                    Some(datatype_filter(&val_var, iri.get(d))),
+                    Some(filter),
                 ));
             }
             for v in shapes.tops {
@@ -2659,7 +2648,7 @@ fn lower_fconj(
         }
 
         for ((x, d), ps) in shapes.data_normal {
-            let val_var = rw.fresh_var();
+            let (object, filter) = rw.data_value(iri.get(d));
             let (predicate, vals) = if ps.len() > 1 {
                 let sel = rw.fresh_var();
                 (NamedNodePattern::Variable(sel.clone()), Some((sel, ps)))
@@ -2673,7 +2662,7 @@ fn lower_fconj(
                 vec![TriplePattern {
                     subject: tp(x, rw),
                     predicate,
-                    object: TermPattern::Variable(val_var.clone()),
+                    object,
                 }],
                 graphs,
             );
@@ -2685,7 +2674,7 @@ fn lower_fconj(
             }
             // Value-space filter stays strictly inside its own Rd alternative.
             alts.push(GraphPattern::Filter {
-                expr: datatype_filter(&val_var, iri.get(d)),
+                expr: filter,
                 inner: Box::new(inner),
             });
         }
@@ -2804,14 +2793,8 @@ fn lower_fconj(
 
     // Preserve `Assign` (`LET`) semantics for correlated `EXISTS` / `LATERAL`.
     for &(v, t) in &conj.binds {
-        let expression = match t {
-            T::Const(c) => match &bgp.consts[c as usize] {
-                Term::NamedNode(n) => Expression::NamedNode(n.clone()),
-                Term::Literal(l) => Expression::Literal(l.clone()),
-                other => unreachable!("a constant of a pattern: {other}"),
-            },
-            T::Var(w) => Expression::Variable(names[w as usize].clone()),
-            T::Free => continue,
+        let Some(expression) = bgp.binding(t, names) else {
+            continue;
         };
         gp = GraphPattern::Assign {
             inner: Box::new(gp),
@@ -3124,22 +3107,7 @@ pub(super) fn rewrite_bgp_factored(
     // 5. Prepare shared variable names for BGP projection (including blank nodes) and lower
     //    each component in place, charging into a candidate `bgp_emitted` guard that transfers
     //    to `rw.emitted_held` ONLY after lowering succeeds.
-    let names_bytes = bgp.vars.iter().fold(0usize, |bytes, (term, _)| {
-        let len = match term {
-            TermPattern::Variable(v) => v.as_str().len(),
-            _ => FRESH_NAME_BYTES,
-        };
-        bytes.saturating_add(size_of::<Variable>().saturating_add(len))
-    });
-    let mut names_held = crate::budget::Held::try_new(&rw.budget, names_bytes)
-        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-    let mut names = Vec::with_capacity(bgp.vars.len());
-    for (x, _) in &bgp.vars {
-        names.push(match x {
-            TermPattern::Variable(v) => v.clone(),
-            _ => rw.fresh_var(),
-        });
-    }
+    let (mut names_held, names) = rw.branch_names(bgp)?;
 
     let mut bgp_emitted = crate::budget::Held::new(&rw.budget);
     let mut groups_meta_held = crate::budget::Held::new(&rw.budget);

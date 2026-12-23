@@ -4719,3 +4719,52 @@ fn inferable_predicate(p: &str) -> bool {
 mod read_determinism_tests;
 #[cfg(test)]
 mod terminology_tests;
+
+#[test]
+fn declaring_the_repaired_property_makes_both_rdf_readers_agree() {
+    use oxrdfio::{RdfFormat, RdfParser};
+    let read = |mode, declaration: &str| {
+        let text = format!(
+            "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+            <urn:A> a owl:Class . <urn:B> a owl:Class .
+            <urn:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf>
+                [ a owl:Restriction ; owl:onProperty <urn:p> ; owl:someValuesFrom <urn:B> ] .
+            {declaration}"
+        );
+        let graph = RdfParser::from_format(RdfFormat::Turtle)
+            .for_reader(text.as_bytes())
+            .map(|q| Triple::from(q.unwrap()));
+        read_graph(
+            graph,
+            ReadOptions {
+                mode,
+                ..Default::default()
+            },
+        )
+    };
+    let strict = read(Mode::Strict, "");
+    let repaired = read(Mode::Lenient, "");
+    assert!(
+        strict
+            .errors()
+            .any(|d| d.code == "unmapped" && d.severity == Severity::Error)
+    );
+    assert!(
+        repaired
+            .errors()
+            .any(|d| d.code == "undeclared" && d.severity == Severity::Warning)
+    );
+    let logical = |o: &Ontology| {
+        o.axiom_set()
+            .filter(|a| a.axiom_type() != AxiomType::Declaration)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    assert!(logical(&strict).is_empty());
+    assert_eq!(logical(&repaired).len(), 1);
+    for mode in [Mode::Strict, Mode::Lenient] {
+        let declared = read(mode, "<urn:p> a owl:ObjectProperty .");
+        assert!(declared.errors().next().is_none());
+        assert_eq!(logical(&declared), logical(&repaired));
+    }
+}

@@ -1366,14 +1366,12 @@ impl CommitGuard for ShaclGuard {
 
 /// `validation.json` of a database, if any, and the SHA-256 of the file.
 fn read_config_hashed(root: &Path) -> Result<Option<(ValidationConfig, String)>> {
-    let Some(bytes) = generic::read_config_bytes(root)? else {
-        return Ok(None);
-    };
-    let path = root.join(CONFIG_FILE);
-    let cfg: ValidationConfig =
-        serde_json::from_slice(&bytes).with_context(|| format!("{}", path.display()))?;
-    cfg.check()?;
-    Ok(Some((cfg, sha256_hex(&bytes))))
+    generic::read_config_hashed(root, |path, bytes| {
+        let cfg: ValidationConfig =
+            serde_json::from_slice(bytes).with_context(|| format!("{}", path.display()))?;
+        cfg.check()?;
+        Ok(cfg)
+    })
 }
 
 /// `validation.json` of a database, if any.

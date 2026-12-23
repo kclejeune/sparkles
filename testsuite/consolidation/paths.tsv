@@ -1,0 +1,9 @@
+# Turtle graph with the ex: prefix supplied by the reader.
+ex:a ex:p ex:b, ex:c . ex:b ex:p ex:d . ex:c ex:p ex:d . ex:d ex:p ex:a . ex:b ex:q ex:z . ex:x ex:q ex:z .
+# Start, SPARQL path, distinct endpoints, incremental strategy
+a	ex:p+	a,b,c,d	fixpoint
+x	ex:p*	x	fixpoint
+z	^(ex:p/ex:q)	a	expanded
+a	(ex:p|ex:q)+	a,b,c,d,z	fixpoint
+a	ex:p/ex:p	d	expanded
+b	!ex:p	z	recompute

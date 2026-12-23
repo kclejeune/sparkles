@@ -3093,6 +3093,39 @@ mod bgp_rewrite_tests {
     }
 
     #[test]
+    fn jena_applies_domain_and_range_only_to_stored_predicates() {
+        let n = |name| iri(EX, name);
+        let schema = RdfsSchema::from_triples(&[
+            Triple::new(n("sub"), rdfs::SUB_PROPERTY_OF.into_owned(), n("p")),
+            Triple::new(n("p"), rdfs::DOMAIN.into_owned(), n("D")),
+            Triple::new(n("p"), rdfs::RANGE.into_owned(), n("R")),
+        ]);
+        let store = load_quads(&[
+            Quad::new(n("a"), n("sub"), n("b"), GraphName::DefaultGraph),
+            Quad::new(n("c"), n("p"), n("d"), GraphName::DefaultGraph),
+        ]);
+        let opts = QueryOptions {
+            rdfs: Some(Arc::new(RdfsOnRead::fixed(schema))),
+            ..Default::default()
+        };
+        for (pattern, expected) in [
+            ("?x ex:p ?y", vec!["a", "c"]),
+            ("?x a ex:D", vec!["c"]),
+            ("?x a ex:R", vec!["d"]),
+        ] {
+            let q = format!("PREFIX ex: <{EX}> SELECT ?x {{ {pattern} }}");
+            assert_eq!(
+                eval_bag(&store, &q, &opts),
+                expected
+                    .into_iter()
+                    .map(|x| vec![Some(n(x).to_string())])
+                    .collect::<Vec<_>>(),
+                "{q}"
+            );
+        }
+    }
+
+    #[test]
     fn leaf_classes_stay_in_bgp_and_bound_types_become_exists_probes() {
         let s = lubm_schema();
         let pfx = format!(

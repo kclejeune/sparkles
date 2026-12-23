@@ -1894,3 +1894,75 @@ fn review_streamed_describe_reports_the_completed_traversal() {
         }
     }
 }
+
+#[test]
+fn restarted_proofs_and_demand_follow_the_last_subclass_support() {
+    use sparkles_reasoner::{Cache, Incremental, Method, materialize_incremental};
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile::RdfsSimple;
+    let q = "SELECT ?x { ?x a ex:C }";
+    let mut since = None;
+    let r = reasoner(&profile);
+    for (edit, supports) in [
+        (
+            "INSERT DATA { ex:A rdfs:subClassOf ex:C . ex:B rdfs:subClassOf ex:C . ex:i a ex:A, ex:B }",
+            2,
+        ),
+        ("DELETE DATA { ex:i a ex:B }", 1),
+        ("DELETE DATA { ex:i a ex:A }", 0),
+    ] {
+        let s = Store::open(dir.path(), Default::default()).unwrap();
+        sparkles_core::sparql::update::update(
+            &s,
+            edit,
+            &QueryOptions {
+                prefixes: prefixes(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cache = Cache::default();
+        let report = materialize_incremental(
+            &s,
+            &profile,
+            &Extras::default(),
+            Incremental {
+                since,
+                cache: Some(&cache),
+            },
+            &ReasonOptions {
+                witnesses: Some(4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if since.is_some() {
+            assert_eq!(report.method, Method::Incremental);
+            assert!(!report.witnesses.unwrap().built, "expected restored proofs");
+        }
+        since = Some(report.receipt.unwrap().commit.seq);
+        let target = Triple::new(
+            iri(format!("{EX}i")),
+            oxrdf::vocab::rdf::TYPE.into_owned(),
+            iri(format!("{EX}C")),
+        );
+        assert_eq!(
+            cache
+                .witnesses(&target)
+                .map_or(0, |w| w.annotation.witnesses.len()),
+            supports
+        );
+        // Keep the cold store independent of the maintained inferred graph.
+        let mut base = String::from("ex:A rdfs:subClassOf ex:C . ex:B rdfs:subClassOf ex:C .");
+        for class in ["A", "B"].into_iter().take(supports) {
+            base.push_str(&format!(" ex:i a ex:{class} ."));
+        }
+        let cold = store(&base);
+        let demanded = rows(&run(&cold, q, &demand(&r)));
+        materialize(&cold, &profile, &ReasonOptions::default()).unwrap();
+        let rebuilt = rows(&run(&cold, q, &materialized()));
+        assert_eq!(rebuilt.len(), usize::from(supports != 0));
+        assert_eq!(demanded, rebuilt);
+        assert_eq!(rows(&run(&s, q, &materialized())), rebuilt);
+    }
+}
