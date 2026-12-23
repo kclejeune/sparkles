@@ -6,6 +6,7 @@ use crate::access::Reservation;
 use crate::commit::{ForkedFrom, RetainedGenerationCommit};
 use crate::guard::WriteOptions;
 use crate::managed::Installed;
+use crate::store::backup::CaptureBudget;
 use crate::store::cold::ColdBudget;
 use crate::store::{CapturedFile, FileKind, FileSource};
 use sha2::{Digest, Sha256};
@@ -1475,6 +1476,7 @@ pub(in crate::store) fn build_branch_standalone_provenance(
     installed: &Installed,
     captured: &BranchProvenanceCapture,
     mut wal_interval_inputs: Option<DirectBranchWalInput<'_>>,
+    mut budget: Option<&mut CaptureBudget>,
     preparation: &Preparation,
     control: &WriteOptions,
 ) -> Result<Vec<CapturedFile>> {
@@ -1657,7 +1659,7 @@ pub(in crate::store) fn build_branch_standalone_provenance(
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        read_prior_imports_for_clone(froot, family, preparation)?
+        read_prior_imports(froot, family, preparation, budget.as_deref())?
     } else {
         // In-memory branch.
         let ds = managed_history::Bytes::from_serialized(2048, preparation, || {
@@ -1913,17 +1915,32 @@ pub(in crate::store) fn build_branch_standalone_provenance(
     let mut out = Vec::with_capacity(total_files);
     for (rel, digest) in staged_immutable {
         control.check()?;
-        let file = managed_history::capture::pinned_file(
-            &staging_dir.join(&rel),
-            digest,
-            preparation,
-            control,
-        )?;
+        let path = staging_dir.join(&rel);
+        let file = managed_history::capture::pinned_file(&path, digest, preparation, control)?;
+        let len = file.metadata()?.len();
+        let src = if let Some(budget) = &mut budget {
+            // Only link private staged copies, never live publications. Keep
+            // the origin in the inventory used to select the dataset reader.
+            if rel != ROOT_FILE && budget.pin(&rel, &path, &file)? {
+                continue;
+            }
+            let src = budget.retain(file)?;
+            if let FileSource::Bytes(bytes) = &src
+                && Sha256Digest::of_bytes(bytes, preparation.control())? != digest
+            {
+                return Err(managed_history::unavailable(
+                    "staged configuration copy differs",
+                ));
+            }
+            src
+        } else {
+            FileSource::File(file)
+        };
         out.push(CapturedFile {
             path: rel,
             kind: FileKind::Immutable,
-            len: file.metadata()?.len(),
-            src: FileSource::File(file),
+            len,
+            src,
         });
     }
     let managed_bytes = dest_installed.file_bytes();
@@ -2901,7 +2918,19 @@ pub(in crate::store) fn read_prior_imports_for_clone(
     family: &crate::store::family::Family,
     preparation: &Preparation,
 ) -> Result<PriorImportsSnapshot> {
-    let Some(closure) = DiskClosure::load_for_family(root, family, preparation)? else {
+    read_prior_imports(root, family, preparation, None)
+}
+
+fn read_prior_imports(
+    root: &Path,
+    family: &crate::store::family::Family,
+    preparation: &Preparation,
+    budget: Option<&CaptureBudget>,
+) -> Result<PriorImportsSnapshot> {
+    // Each source directory stays open until staging has read its members.
+    // Payloads are read one at a time into preparation-charged bytes.
+    let Some(closure) = DiskClosure::load_inner(root, Some(family), preparation, budget.is_some())?
+    else {
         return Ok((Vec::new(), Vec::new()));
     };
     let mut prior_dirs = Vec::new();
@@ -2943,6 +2972,55 @@ pub(in crate::store) fn read_prior_imports_for_clone(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_replication_preflights_prior_directories_before_opening_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let prep = Preparation::new(crate::task::Control::none(), 8 << 20).unwrap();
+        let dataset_id = Uuid::new_v4();
+        let digest = |i| Sha256Digest::from_digest_bytes([i; 32]);
+        let origin = Origin {
+            format: 2,
+            dataset_id,
+            destination: Some(destination::Publication {
+                genesis: ConfigurationIdentity {
+                    dataset_id,
+                    lineage_id: Uuid::new_v4(),
+                    generation: digest(1),
+                },
+                coverage: digest(2),
+                creation_commit: None,
+            }),
+            sources: (1..=DiskClosure::REPLICATION_HANDLES as u8)
+                .map(digest)
+                .collect(),
+            bases: Vec::new(),
+            ranges: Vec::new(),
+        };
+        let dataset =
+            crate::commit::dataset_file_bytes(dataset_id, "memory", crate::commit::now_ms());
+        let dataset =
+            crate::commit::with_reader(&dataset, crate::commit::IMPORTED_DESTINATION_READER)
+                .unwrap();
+        std::fs::write(root.join("dataset.json"), dataset).unwrap();
+        std::fs::create_dir_all(root.join("evidence-history/imports")).unwrap();
+        std::fs::write(root.join(ROOT_FILE), serde_json::to_vec(&origin).unwrap()).unwrap();
+        let lock = std::sync::Arc::new(crate::store::lock_database(root).unwrap());
+        let family = crate::store::family::Family::new(Some(lock.clone()));
+        family.select_opening_origin(root, &lock, &prep).unwrap();
+        // The intentionally absent source directories must only be reached
+        // by the ordinary clone, which has no replication descriptor cap.
+        assert!(matches!(
+            read_prior_imports(root, &family, &prep, Some(&CaptureBudget::default())),
+            Err(Error::Conflict(message)) if message.contains("directory budget")
+        ));
+        assert!(matches!(
+            read_prior_imports_for_clone(root, &family, &prep),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound
+        ));
+    }
 
     fn synthetic_node(
         dir: &Path,

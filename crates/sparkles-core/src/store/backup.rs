@@ -2340,6 +2340,7 @@ impl Store {
                         installed,
                         captured,
                         None,
+                        None,
                         &adm_prep,
                         &control,
                     )?;
@@ -3016,6 +3017,7 @@ impl Store {
                             wal_extent: wal_len,
                             commit_bytes: orig_commit_bytes,
                         }),
+                        budget.as_mut(),
                         &adm_prep,
                         control,
                     );
@@ -6194,6 +6196,101 @@ mod tests {
             Err(Error::Corrupt(_))
         ));
         assert_eq!(leases(&store), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_replication_bounds_staged_provenance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let publish = |store: &Store| {
+            let settings = crate::evidence::Settings::default();
+            let canonical = settings.canonical(&crate::task::Control::none()).unwrap();
+            for _ in 0..48 {
+                store
+                    .enable_managed(
+                        crate::managed::OwnerKind::Evidence,
+                        crate::managed::OwnerEntry::for_settings(
+                            1,
+                            settings.managed_graphs(),
+                            canonical.bytes(),
+                        ),
+                        canonical.bytes(),
+                    )
+                    .unwrap();
+            }
+        };
+        // Keep both an imported and a local lineage. The prior source has
+        // many payloads but only needs one anchored directory while staging.
+        let source = history_store(&tmp.path().join("source"));
+        publish(&source);
+        ins(&source, 1);
+        let root = tmp.path().join("family");
+        source.clone_to(&root, &Default::default()).unwrap();
+        drop(source);
+        let family = Store::open(&root, StoreOptions::default()).unwrap();
+        publish(&family);
+        ins(&family, 2);
+        family.create_branch("fork", &Default::default()).unwrap();
+        let branch = family.branch("fork").unwrap();
+        ins(&branch, 3);
+        branch.compact().unwrap();
+        ins(&branch, 4);
+        let before = leases(&branch);
+        let legacy = branch.replication_capture("legacy").unwrap();
+        let retained = |capture: &BackupCapture| {
+            capture
+                .files
+                .iter()
+                .filter(|f| f.src.descriptor().is_some())
+                .count()
+        };
+        assert!(retained(&legacy) < 16);
+        let expected = legacy.files.len();
+        drop(legacy);
+        let mut captures = Vec::new();
+        let mut directories = Vec::new();
+        for i in 0..4 {
+            let capture = branch
+                .streaming_replication_capture(&format!("fork-{i}"))
+                .unwrap();
+            assert!(!capture.materialized);
+            assert_eq!(capture.replication_members().count(), expected);
+            assert!(retained(&capture) < 16);
+            let pins = capture.pins().unwrap();
+            assert!(
+                pins.files
+                    .keys()
+                    .filter(|name| name.contains("/generations/"))
+                    .count()
+                    >= 96
+            );
+            directories.extend(pins.directories.values().map(|dir| dir.path().to_owned()));
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let registry = capture
+                    .file(crate::managed::FILE)
+                    .unwrap()
+                    .src
+                    .descriptor()
+                    .unwrap();
+                let path =
+                    std::fs::read_link(format!("/proc/self/fd/{}", registry.as_raw_fd())).unwrap();
+                directories.push(path.parent().unwrap().to_owned());
+            }
+            captures.push(capture);
+        }
+        let restored = tmp.path().join("restored");
+        captures[0].write_to(&restored).unwrap();
+        drop(captures);
+        assert_eq!(leases(&branch), before);
+        assert!(directories.iter().all(|path| !path.exists()));
+        let prep = crate::access::Preparation::new(crate::task::Control::none(), 64 << 20).unwrap();
+        super::super::configuration_history::validate_copy_imported(&restored, &prep).unwrap();
+        let opened = Store::open(&restored, StoreOptions::default()).unwrap();
+        assert_eq!(opened.dataset_id(), branch.dataset_id());
+        assert_eq!(opened.head_commit().seq, branch.head_commit().seq);
+        assert_eq!(dump(&opened), dump(&branch));
     }
 
     #[cfg(unix)]
