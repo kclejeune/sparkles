@@ -4106,53 +4106,87 @@ pub struct Axioms {
 impl Axioms {
     /// Translate private chunks in place. No output buffer or hash table
     /// grows while the other workers still hold their local ID maps.
-    pub fn remap(&mut self, nodes: &[Ex], roles: &[Role]) {
+    pub fn remap<E>(
+        &mut self,
+        nodes: &[Ex],
+        roles: &[Role],
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
         let n = |e: &mut Ex| *e = nodes[*e as usize];
         let r = |x: &mut Role| *x = roles[*x as usize];
         debug_assert!(
             self.data_ranges.is_empty() && self.dt_ranges.is_empty() && self.dt_disjoint.is_empty()
         );
         for (a, b) in &mut self.subs {
+            tick()?;
             n(a);
             n(b);
         }
         for d in &mut self.disjoint {
-            d.iter_mut().for_each(n);
-            d.sort_unstable();
+            tick()?;
+            for x in &mut *d {
+                tick()?;
+                n(x);
+            }
+            super::dl_rules::sort_polled_keys(d, &mut |_| tick())?;
         }
         for (a, b) in &mut self.role_subs {
+            tick()?;
             r(a);
             r(b);
         }
         for (rs, sup) in &mut self.chains {
-            rs.iter_mut().for_each(r);
+            for role in rs {
+                tick()?;
+                r(role);
+            }
+            tick()?;
             r(sup);
         }
-        self.reflexive.iter_mut().for_each(r);
-        self.functional.iter_mut().for_each(r);
+        for role in self.reflexive.iter_mut().chain(&mut self.functional) {
+            tick()?;
+            r(role);
+        }
         for (x, c) in &mut self.ranges {
+            tick()?;
             r(x);
             n(c);
         }
         for k in &mut self.keys {
+            tick()?;
             n(&mut k.class);
-            k.objects.iter_mut().for_each(r);
-            k.data.iter_mut().for_each(r);
+            for role in k.objects.iter_mut().chain(&mut k.data) {
+                tick()?;
+                r(role);
+            }
         }
-        self.individuals.iter_mut().for_each(n);
-        self.classes.iter_mut().for_each(n);
+        for x in self.individuals.iter_mut().chain(&mut self.classes) {
+            tick()?;
+            n(x);
+        }
+        Ok(())
     }
 
-    pub fn append_mapped(&mut self, chunk: Axioms) {
+    pub fn append_mapped<E>(
+        &mut self,
+        chunk: Axioms,
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
         self.subs.extend(chunk.subs);
         for mut d in chunk.disjoint {
-            // Operands that coalesced during merging imply bottom.
-            for w in d.windows(2) {
-                if w[0] == w[1] {
-                    self.subs.push((w[0], BOTTOM));
+            // Compact in the same polled pass that emits bottom for operands
+            // that coalesced during the merge.
+            let mut kept = 0;
+            for i in 0..d.len() {
+                tick()?;
+                if kept != 0 && d[kept - 1] == d[i] {
+                    self.subs.push((d[i], BOTTOM));
+                } else {
+                    d[kept] = d[i];
+                    kept += 1;
                 }
             }
-            d.dedup();
+            d.truncate(kept);
             if d.len() >= 2 {
                 self.disjoint.push(d);
             }
@@ -4165,6 +4199,7 @@ impl Axioms {
         self.keys.extend(chunk.keys);
         self.individuals.extend(chunk.individuals);
         self.classes.extend(chunk.classes);
+        Ok(())
     }
 
     /// The bytes the normalized axioms take, roughly, from the lengths of the lists

@@ -4401,3 +4401,78 @@ fn patch_fallback_refuses_oversized_full_build() {
         "oversized full-build fallback must return a controlled memory refusal, got {err:?}"
     );
 }
+
+#[test]
+fn parallel_remap_propagates_a_one_shot_stop_inside_wide_operands() {
+    use std::sync::Arc;
+
+    for field in ["chain", "objects", "data", "disjoint", "subs"] {
+        let mut outs = [Normalized::default(), Normalized::default()];
+        for out in &mut outs {
+            let wide = vec![0; 8 * RANGE_POLL_STEP];
+            match field {
+                "chain" => out.ax.chains.push((wide, 0)),
+                "disjoint" => out.ax.disjoint.push(wide),
+                "subs" => out.ax.subs = vec![(0, 0); wide.len()],
+                _ => {
+                    let (objects, data) = if field == "objects" {
+                        (wide, Vec::new())
+                    } else {
+                        (Vec::new(), wide)
+                    };
+                    out.ax.keys.push(index::Key {
+                        class: 0,
+                        objects,
+                        data,
+                    });
+                }
+            }
+        }
+        let maps = [(vec![1], vec![1]), (vec![1], vec![1])];
+        let seen = AtomicUsize::new(0);
+        // Two initial worker polls and a final caller poll alone cannot
+        // observe the fourth, non-sticky cancellation.
+        let limits = Limits {
+            cancelled: Some(Arc::new(move || seen.fetch_add(1, Ordering::Relaxed) == 3)),
+            ..lim(2)
+        };
+        assert_eq!(
+            remap_chunks(&mut outs, &maps, 2, &limits),
+            Err(Error::Cancelled),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn wide_disjoint_remap_polls_inside_the_sort_and_coalescing_pass() {
+    let width = 4 * RANGE_POLL_STEP;
+    let mut ax = Axioms {
+        disjoint: vec![vec![0; width]],
+        ..Default::default()
+    };
+    let mut visits = 0;
+    let mut stop = || {
+        visits += 1;
+        if visits > width + 32 {
+            Err(Error::Timeout)
+        } else {
+            Ok(())
+        }
+    };
+    assert_eq!(ax.remap(&[1], &[], &mut stop), Err(Error::Timeout));
+    let mut merged = Axioms::default();
+    let mut visits = 0;
+    assert_eq!(
+        merged.append_mapped(ax, &mut || {
+            visits += 1;
+            if visits > 32 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        }),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(merged.subs.len(), 31);
+}

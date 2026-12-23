@@ -13133,7 +13133,7 @@ impl Saturation {
                     view.comps.set_all_checker();
                 }
                 if view.comps.any() {
-                    let mut tick = dt_probe_tick(limits);
+                    let mut tick = operand_tick(limits);
                     let retained = view
                         .comps
                         .bytes_poll(&mut tick)?
@@ -13171,7 +13171,7 @@ impl Saturation {
         // member assertions split into EL.
         let mut names_only = declared && !outside.is_empty() && !limits.el_only;
         if names_only {
-            let mut tick = dt_probe_tick(limits);
+            let mut tick = operand_tick(limits);
             for (i, &k) in axioms.iter().enumerate() {
                 tick()?;
                 if matches!(k, AxiomKind::Declaration(_)) {
@@ -13361,15 +13361,12 @@ impl Saturation {
                 // Remap the workers' own buffers once the global numbering is
                 // fixed. Keep the merge and duplicate-disjoint consequences in
                 // source order, including when several operands became equal.
-                par_chunks_at(&mut outs, threads, 1, |at, chunk| {
-                    for (out, (nodes, roles)) in chunk.iter_mut().zip(&maps[at..]) {
-                        out.ax.remap(nodes, roles);
-                    }
-                });
+                remap_chunks(&mut outs, &maps, threads, limits)?;
                 drop(maps);
+                let mut tick = operand_tick(limits);
                 for out in outs {
                     poll(limits)?;
-                    ax.append_mapped(out.ax);
+                    ax.append_mapped(out.ax, &mut tick)?;
                     partial.extend(out.partial);
                     chains.extend(out.chains);
                 }
@@ -13725,7 +13722,7 @@ impl Saturation {
                 DEFS_VIEW.with(|v| v.set(Some((live_before, numeric::tests::sample().live))));
             }
             if !data_candidates {
-                let mut tick = dt_probe_tick(limits);
+                let mut tick = operand_tick(limits);
                 for &k in &candidates {
                     tick()?;
                     if dl_norm::may_accept(k) || !dl_norm::may_accept_data(k, allow_rooted) {
@@ -25456,6 +25453,42 @@ struct Normalized<'k> {
     chains: Vec<&'k AxiomKind>,
 }
 
+/// Remap private buffers before publishing any chunk. A one-shot stop
+/// observed on one worker must stop its peers and survive the scope join.
+fn remap_chunks(
+    outs: &mut [Normalized<'_>],
+    maps: &[index::Mapped],
+    threads: usize,
+    limits: &Limits,
+) -> Result<(), Error> {
+    let stopped = OnceLock::new();
+    par_chunks_at(outs, threads, 1, |at, chunk| {
+        let mut steps = 0usize;
+        let mut tick = || {
+            if steps.is_multiple_of(RANGE_POLL_STEP) {
+                if stopped.get().is_some() {
+                    return Err(());
+                }
+                if let Err(error) = poll(limits) {
+                    let _ = stopped.set(error);
+                    return Err(());
+                }
+            }
+            steps = steps.wrapping_add(1);
+            Ok(())
+        };
+        for (out, (nodes, roles)) in chunk.iter_mut().zip(&maps[at..]) {
+            if out.ax.remap(nodes, roles, &mut tick).is_err() {
+                return;
+            }
+        }
+    });
+    match stopped.into_inner() {
+        Some(error) => Err(error),
+        None => poll(limits),
+    }
+}
+
 /// Normalizes a run of axioms that starts at `at` in the run's axioms into `it`. Axioms
 /// outside OWL 2 EL give only their classes, and chains wait in `out.chains`.
 /// A chunk of a parallel normalization tells `gauge` what it holds every
@@ -25642,8 +25675,8 @@ fn normalize_admitted(
     Ok(why)
 }
 
-/// Ticks once per axiom or range operand during datatype definition preparation.
-fn dt_probe_tick(limits: &Limits) -> impl FnMut() -> Result<(), Error> + '_ {
+/// Ticks once per axiom or operand during normalization.
+fn operand_tick(limits: &Limits) -> impl FnMut() -> Result<(), Error> + '_ {
     let mut visited = 0usize;
     move || {
         if visited.is_multiple_of(RANGE_POLL_STEP) {
@@ -25674,7 +25707,7 @@ fn dt_probe_has_definition(
     comparison_steps: &mut usize,
     limits: &Limits,
 ) -> Result<bool, Error> {
-    let mut tick = dt_probe_tick(limits);
+    let mut tick = operand_tick(limits);
     for &k in candidates {
         tick()?;
         if let AxiomKind::DatatypeDefinition(d, r) = k
@@ -25723,7 +25756,7 @@ fn dt_comps(
 ) -> Result<DtComponents, Error> {
     let mut guard = std::cell::RefCell::new(budget.scratch_guard());
     let mut dt_defs: FxHashMap<Datatype, std::sync::Arc<DataRange>> = FxHashMap::default();
-    let mut tick = dt_probe_tick(limits);
+    let mut tick = operand_tick(limits);
     tick()?;
     for &k in all_axioms {
         if let AxiomKind::DatatypeDefinition(d, r) = k

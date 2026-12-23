@@ -6770,13 +6770,18 @@ impl<'m> Search<'_, '_, 'm> {
         let over = |t: u32| if flip { inv(t) } else { t };
         let mut mask = 0u64;
         for &t in new {
+            self.s.scan_step()?;
             mask |= 1 << (t % 64);
             self.fire_some_guards_for_edge(from, to, over(t), dep)?;
         }
         // Include every new superrole. Check hits exactly in the edge direction.
-        let added = |r| {
+        let scratch = self.s;
+        let added = |r| -> Result<bool, ScanStop> {
             let t = over(r);
-            mask & (1 << (t % 64)) != 0 && new.contains(&t)
+            if mask & (1 << (t % 64)) == 0 {
+                return Ok(false);
+            }
+            scratch.scan_any(new, |&role| Ok(role == t))
         };
         // Self-edges use add_self. Only the target label changes in this loop.
         debug_assert_ne!(from, to);
@@ -6785,13 +6790,14 @@ impl<'m> Search<'_, '_, 'm> {
             let (c, d) = self.st.nodes[from as usize].label[at];
             match self.kb.cons[c as usize] {
                 Con::All(r2, f) if self.kb.nfa_start[r2 as usize] == u32::MAX => {
-                    if added(r2) {
+                    if added(r2)? {
                         let d = self.union(d, dep)?;
                         self.add(to, f, d)?;
                     }
                     for at in 0..self.kb.trans_sub[r2 as usize].len() {
+                        self.s.scan_step()?;
                         let t = self.kb.trans_sub[r2 as usize][at];
-                        if added(t) {
+                        if added(t)? {
                             let next = self.kb.all(t, f, self.s)?;
                             let d = self.union(d, dep)?;
                             self.add(to, next, d)?;
@@ -6801,8 +6807,9 @@ impl<'m> Search<'_, '_, 'm> {
                 Con::AllNfa(q, f) => {
                     let count = self.kb.nfa_trans[q as usize].len();
                     for at in 0..count {
+                        self.s.scan_step()?;
                         let (s, q2) = self.kb.nfa_trans[q as usize][at];
-                        if added(s) {
+                        if added(s)? {
                             let next = self.kb.all_nfa(q2, f, self.s)?;
                             let d = self.union(d, dep)?;
                             self.add(to, next, d)?;

@@ -865,3 +865,45 @@ fn unflagged_clique_never_proves_its_own_edges() {
     assert_eq!(visits, 1);
     assert!(mode.components.read().0.is_empty());
 }
+
+#[test]
+fn excluded_predicate_blocks_still_poll_raw_rows() {
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::Store;
+    use std::fmt::Write;
+
+    let store = Store::in_memory(Default::default());
+    let mut nq = String::from("<urn:a> <urn:other> <urn:b> <urn:included> .\n");
+    let rows = 2 * BLOCK_ROWS + 13;
+    for i in 0..rows {
+        writeln!(nq, "<urn:s{i}> <urn:p> <urn:o> <urn:excluded> .").unwrap();
+    }
+    store
+        .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+        .unwrap();
+    let snap = store.snapshot();
+    let q = snap.lookup_iri("urn:p").unwrap().0;
+    let o = snap.lookup_iri("urn:o").unwrap().0;
+    let included = snap.lookup_iri("urn:included").unwrap();
+    let base = Arc::new(Base::new(snap, &[included]).unwrap());
+    assert!(base.blocks(None, Some(q), None) > 1);
+    let g = Graph::with_base(base);
+    let budget = Budget::unlimited();
+    let cancel = AtomicBool::new(false);
+    let mut poll = Poll::new(Some(&cancel));
+    let local = Local::scan(&g, q, g.len(), &budget, &mut poll).unwrap();
+    assert!(local.ids.is_empty());
+    drop(local);
+    // Even the rejected tail advances the shared row counter.
+    assert_eq!(poll.steps, (rows - 1) % POLL_EVERY);
+    cancel.store(true, Ordering::Relaxed);
+    let result = Local::scan(&g, q, g.len(), &budget, &mut poll);
+    assert!(matches!(result, Err(e) if e.to_string().contains("cancelled")));
+    // The block check runs before the next 32-row interval expires.
+    assert_eq!(poll.steps, (rows - 1) % POLL_EVERY);
+    // The bound guard scan also polls even when no triple reaches its visitor.
+    let mut poll = Poll::new(Some(&cancel));
+    let result = poll.scan_base(g.base().unwrap(), q, Some(o), |_| unreachable!());
+    assert!(matches!(result, Err(e) if e.to_string().contains("cancelled")));
+    assert_eq!(budget.used(), 0);
+}

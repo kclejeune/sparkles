@@ -38,13 +38,14 @@
 use crate::budget::{Budget, BudgetFailure, Held, table_bytes, table_capacity, table_grown};
 use crate::builtins::{BuiltinKind, same_value};
 use crate::engine::{Atom, CHead, CRule, Slot, incremental_blocker, reads_lists};
-use crate::facts::{BaseRange, Memo};
+use crate::facts::{Base, Memo};
 use crate::graph::{Graph, Triple};
 use crate::terms::{Kind, Terms};
 use oxrdf::Term;
 use oxrdf::vocab::rdf;
 use rustc_hash::{FxHashMap, FxHashSet};
-use sparkles_core::index::BLOCK_ROWS;
+use sparkles_core::index::{BLOCK_ROWS, Perm};
+use sparkles_core::store::Chunk;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -80,6 +81,73 @@ impl<'a> Poll<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Meter before the base tier filters excluded graphs or duplicate quads.
+    fn scan_base(
+        &mut self,
+        base: &Base,
+        predicate: u64,
+        object: Option<u64>,
+        visit: impl FnMut(Triple) -> bool,
+    ) -> anyhow::Result<()> {
+        if self.cancel.is_none() {
+            base.for_each(None, Some(predicate), object, visit)?;
+        } else {
+            let mut memo = Memo::default();
+            let done = base.for_each_with_poll(
+                &mut memo,
+                None,
+                Some(predicate),
+                object,
+                || self.tick(1),
+                visit,
+            );
+            base.add_scans(memo.scans);
+            done?;
+        }
+        Ok(())
+    }
+
+    /// Stream one graph in PSO order without pinning a memo of expanded
+    /// blocks beside the adjacency. The store checks between blocks and
+    /// during delta merges. The visitor meters even rejected rows.
+    fn scan_blocks(
+        &mut self,
+        base: &Base,
+        q: u64,
+        graph: u64,
+        mut visit: impl FnMut(Triple) -> bool,
+    ) -> anyhow::Result<()> {
+        let cancel = self.cancel;
+        let check = || {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(sparkles_core::Error::Cancelled);
+            }
+            Ok(())
+        };
+        base.add_scans(1);
+        let scanned = base.snap.scan_checked(Perm::Pso, &[q], check, |chunk| {
+            let mut row = |[p, s, o, g]: [u64; 4]| {
+                self.tick(1).map_err(|_| sparkles_core::Error::Cancelled)?;
+                Ok(g != graph || visit([s, p, o]))
+            };
+            match chunk {
+                Chunk::Block(block, start, end) => {
+                    for i in start..end {
+                        if !row(block.key(i))? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                Chunk::Row(key) => row(key),
+            }
+        });
+        if matches!(scanned, Err(sparkles_core::Error::Cancelled)) {
+            anyhow::bail!("reasoning cancelled");
+        }
+        Ok(scanned?)
     }
 }
 
@@ -1639,11 +1707,7 @@ impl Op {
                     && g.reads_base(0, now)
                 {
                     let mut err: Option<anyhow::Error> = None;
-                    b.for_each(None, Some(gp), Some(go), |t| {
-                        if let Err(e) = poll.tick(1) {
-                            err = Some(e);
-                            return false;
-                        }
+                    poll.scan_base(b, gp, Some(go), |t| {
                         if !g.base_triple_visible(&t) || !wanted(t[0]) {
                             return true;
                         }
@@ -2122,15 +2186,11 @@ impl Local {
             && g.reads_base(0, now)
         {
             let mut err: Option<anyhow::Error> = None;
-            let mut visit = |t: Triple| {
+            let visit = |t: Triple| {
                 if !g.base_triple_visible(&t) {
                     return true;
                 }
-                match b
-                    .edge(t[0], t[2])
-                    .map_err(anyhow::Error::from)
-                    .and_then(|()| poll.tick(1))
-                {
+                match b.edge(t[0], t[2]).map_err(anyhow::Error::from) {
                     Ok(()) => true,
                     Err(e) => {
                         err = Some(e);
@@ -2139,30 +2199,20 @@ impl Local {
                 }
             };
             let blocks = base.blocks(None, Some(q), None);
-            if blocks > 1 && base.passes() == 1 {
-                // A warm packed column still expands into a private reader.
-                // Drop the memo at each block boundary rather than pinning
-                // several expanded blocks alongside the growing adjacency.
-                // A single graph needs no cross-block triple grouping.
-                // ranges() builds at most one cut per block. Include Vec
-                // growth, intermediate key pairs and final shares together.
-                let per_block =
-                    4 * size_of::<[u64; 4]>() + size_of::<[[u64; 4]; 2]>() + size_of::<BaseRange>();
+            if blocks > 1
+                && base.passes() == 1
+                && let Some(graph) = base.iter_graph_ids().next()
+            {
+                // One expanded block, reader metadata and read-ahead spans
+                // (including moving growth of the store's span deque).
                 let scratch = blocks
-                    .saturating_mul(per_block)
+                    .saturating_mul(4 * size_of::<(usize, usize)>())
                     .saturating_add(BLOCK_ROWS * size_of::<[u64; 4]>())
                     .saturating_add(4096);
                 let _scratch = Held::try_new(budget, scratch)?;
-                for range in base.ranges(None, Some(q), None, usize::MAX)? {
-                    let mut memo = Memo::default();
-                    let done = base.for_range(&mut memo, &range, None, Some(q), None, &mut visit);
-                    base.add_scans(memo.scans);
-                    if !done? {
-                        break;
-                    }
-                }
+                poll.scan_blocks(base, q, graph.0, visit)?;
             } else {
-                base.for_each(None, Some(q), None, visit)?;
+                poll.scan_base(base, q, None, visit)?;
             }
             if let Some(e) = err {
                 return Err(e);

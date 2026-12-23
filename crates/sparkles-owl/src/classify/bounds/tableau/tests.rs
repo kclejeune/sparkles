@@ -2474,10 +2474,8 @@ fn prune_pure_polarity_precharges_large_object_one_of_before_cloning() {
     }
 }
 
-#[test]
-fn can_subset_block_polls_every_32_nfa_transitions() {
+fn wide_nfa_axioms() -> Vec<Axiom> {
     use std::fmt::Write;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let mut body = String::from(
         "Declaration(Class(:A))
@@ -2492,7 +2490,85 @@ fn can_subset_block_polls_every_32_nfa_transitions() {
         )
         .unwrap();
     }
-    let axioms = ontology(&body);
+    ontology(&body)
+}
+
+#[test]
+fn edge_propagation_charges_wide_role_scans() {
+    let mut axioms = wide_nfa_axioms();
+    for i in 0..72 {
+        axioms.extend(ontology(&format!(
+            "TransitiveObjectProperty(:t{i}) SubObjectPropertyOf(:t{i} :trans)"
+        )));
+    }
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        let r = 2 * kb.properties[&ObjectProperty::new("urn:t:r")];
+        let other = 2 * kb.properties[&ObjectProperty::new("urn:t:other")];
+        let trans = 2 * kb.properties[&ObjectProperty::new("urn:t:trans")];
+        assert!(kb.trans_sub[trans as usize].len() >= 72);
+        let start = kb.nfa_start[r as usize];
+        let roles: Vec<_> = kb.nfa_trans[start as usize]
+            .iter()
+            .map(|&(t, _)| t)
+            .filter(|&t| t != other)
+            .collect();
+        assert!(roles.len() >= 72);
+        let f = kb.intern(Con::Atom(kb.atom_of[&class("F")]), s).unwrap();
+        let nfa = kb.all_nfa(start, f, s).unwrap();
+        let all = kb.all(other, f, s).unwrap();
+        let trans_all = kb.all(trans, f, s).unwrap();
+        assert_eq!(kb.nfa_start[other as usize], u32::MAX);
+        let mut work = WORK;
+        {
+            let mut search = Search::new(&mut kb, s, &mut work);
+            let from = search.alloc_node(u32::MAX, false, 0).unwrap();
+            let to = search.alloc_node(from, false, 0).unwrap();
+            // A mask must charge even when no label or guard uses any role.
+            s.work.set(ROW_WORK - 32);
+            assert!(matches!(
+                search.propagate_edge_universals(from, to, &roles, false, 0),
+                Err(Stop::Over)
+            ));
+            s.work.set(0);
+            search.add(from, all, 0).unwrap();
+            // A hit in the last slot exhausts work during exact membership.
+            let mut late = roles;
+            late.push(other);
+            s.work.set(ROW_WORK - late.len() - 32);
+            assert!(matches!(
+                search.propagate_edge_universals(from, to, &late, false, 0),
+                Err(Stop::Over)
+            ));
+            // No new superroles match. Every transitive subrole and NFA
+            // transition still consumes a step, even on mask misses.
+            s.work.set(0);
+            search.add(from, trans_all, 0).unwrap();
+            s.work.set(ROW_WORK - 32);
+            assert!(matches!(
+                search.propagate_edge_universals(from, to, &[], false, 0),
+                Err(Stop::Over)
+            ));
+            s.work.set(0);
+            let nfa_from = search.alloc_node(u32::MAX, false, 0).unwrap();
+            search.add(nfa_from, nfa, 0).unwrap();
+            s.work.set(ROW_WORK - 32);
+            assert!(matches!(
+                search.propagate_edge_universals(nfa_from, to, &[other], false, 0),
+                Err(Stop::Over)
+            ));
+        }
+        kb.mem.free(s);
+        assert_eq!(s.meter.live(), 0);
+    });
+}
+
+#[test]
+fn can_subset_block_polls_every_32_nfa_transitions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let axioms = wide_nfa_axioms();
     let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
 
     let setup_meter = Meter::new(None);
