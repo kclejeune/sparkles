@@ -8473,7 +8473,12 @@ fn classify_inner(
                 };
                 let max_rot = split::max_union_group_size(&heads).clamp(2, rotation_limit);
                 #[cfg(test)]
-                tests::pressure(tests::Stage::BetweenPicks, &s)?;
+                {
+                    if cache {
+                        tests::BETWEEN_PICKS_STATE.set((cached_picks.get(), cap.split));
+                    }
+                    tests::pressure(tests::Stage::BetweenPicks, &s)?;
+                }
                 let (units, _units_held) = split::rotation_units(&heads, &low_tax, &low_rows, &s)?;
                 // Phase 2A: Global hierarchy-consistent rotation across all non-poison union
                 // units simultaneously (`rot = 0..max_rot`, paired with `variant_pick = best_pick

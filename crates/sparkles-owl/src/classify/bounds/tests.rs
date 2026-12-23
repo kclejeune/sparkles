@@ -8129,6 +8129,7 @@ thread_local! {
     static PRESSURE: Cell<Option<(Stage,usize)>> = const {Cell::new(None)};
     pub(super) static PROPOSAL_WORK: Cell<usize> = const {Cell::new(0)};
     pub(super) static PROPOSED: Cell<bool> = const {Cell::new(false)};
+    pub(super) static BETWEEN_PICKS_STATE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 // Ask the real meter for one byte more than fits on first entry. The
@@ -8348,11 +8349,11 @@ fn retry_preparation_between_picks_without_recipes() {
     assert_eq!(run(), expected);
     assert_eq!(PRESSURE.get(), None);
 
-    // Mixed initial-pick outcome: pick 0 clashes (D1 forces a clash on Pair),
-    // pick 1 folds (resumed cap.split == 1 while 2 initial picks ran).
+    // Mixed initial-pick outcome: pick 0 clashes globally (owl:Thing ⊑ :U and
+    // :D1 ⊑ owl:Nothing), while pick 1 folds (2 initial attempts, 1 fold).
     let mut mixed_axioms = ontology(
         "EquivalentClasses(:Pair ObjectIntersectionOf(:Holder ObjectMaxCardinality(2 :r :Filler) ObjectMinCardinality(2 :r :Filler)))
-         SubClassOf(:Filler :U) EquivalentClasses(:U ObjectUnionOf(:D1 :D2 :D3))
+         SubClassOf(:Filler :U) SubClassOf(owl:Thing :U) EquivalentClasses(:U ObjectUnionOf(:D1 :D2 :D3))
          SubClassOf(:D1 owl:Nothing)
          SubClassOf(:D2 :S23) SubClassOf(:D3 :S23)
          SubClassOf(:D2 :Only2) SubClassOf(:D3 :Only3)",
@@ -8397,8 +8398,14 @@ fn retry_preparation_between_picks_without_recipes() {
         tax.nodes().to_vec()
     };
     let expected_mixed = run_mixed();
+    BETWEEN_PICKS_STATE.set((0, 0));
     PRESSURE.set(Some((Stage::BetweenPicks, 0)));
     assert_eq!(run_mixed(), expected_mixed);
+    let (attempts, folds) = BETWEEN_PICKS_STATE.get();
+    assert!(
+        attempts > folds && folds > 0,
+        "expected mixed clashes and folds, got attempts={attempts} folds={folds}"
+    );
     assert_eq!(PRESSURE.get(), None);
 }
 
