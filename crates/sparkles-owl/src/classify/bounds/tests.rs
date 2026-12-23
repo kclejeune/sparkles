@@ -8347,6 +8347,59 @@ fn retry_preparation_between_picks_without_recipes() {
     PRESSURE.set(Some((Stage::BetweenPicks, 0)));
     assert_eq!(run(), expected);
     assert_eq!(PRESSURE.get(), None);
+
+    // Mixed initial-pick outcome: pick 0 clashes (D1 forces a clash on Pair),
+    // pick 1 folds (resumed cap.split == 1 while 2 initial picks ran).
+    let mut mixed_axioms = ontology(
+        "EquivalentClasses(:Pair ObjectIntersectionOf(:Holder ObjectMaxCardinality(2 :r :Filler) ObjectMinCardinality(2 :r :Filler)))
+         SubClassOf(:Filler :U) EquivalentClasses(:U ObjectUnionOf(:D1 :D2 :D3))
+         SubClassOf(:D1 owl:Nothing)
+         SubClassOf(:D2 :S23) SubClassOf(:D3 :S23)
+         SubClassOf(:D2 :Only2) SubClassOf(:D3 :Only3)",
+    );
+    for i in 0..MIN_CLASSES {
+        mixed_axioms.push(Axiom::sub_class_of(
+            class(&format!("Side{i}")),
+            class("Side"),
+        ));
+    }
+    let mixed_rows: Vec<_> = mixed_axioms.iter().map(|a| &a.kind).collect();
+    let run_mixed = || {
+        let mut sat = Saturation::new();
+        let mut effort = Effort::default();
+        let session = Session {
+            limits: &limits,
+            admitted: &std::sync::Arc::new(AtomicUsize::new(0)),
+            held: 0,
+            peak: Cell::new(0),
+            defer: Cell::new(false),
+        };
+        let (ok, tax, _) = classify_inner(
+            &mut sat,
+            &mixed_rows,
+            &session,
+            0,
+            true,
+            &mut effort,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            ok && effort.split > 0,
+            "{ok} {} {:?}",
+            effort.split,
+            PRESSURE.get()
+        );
+        assert!(session.peak.get() <= limits.max_memory.unwrap());
+        tax.nodes().to_vec()
+    };
+    let expected_mixed = run_mixed();
+    PRESSURE.set(Some((Stage::BetweenPicks, 0)));
+    assert_eq!(run_mixed(), expected_mixed);
+    assert_eq!(PRESSURE.get(), None);
 }
 
 #[test]

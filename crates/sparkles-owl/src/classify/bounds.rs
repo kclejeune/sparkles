@@ -7615,8 +7615,8 @@ fn classify_inner(
     // Such a bound keeps a class with an exact cardinality of two or more satisfiable.
     let split_round = |cap: &mut Cap, runs: &mut usize| -> Result<(), Error> {
         let retry_uncached = Cell::new(false);
+        let cached_picks = Cell::new(0usize);
         let round = |cap: &mut Cap, runs: &mut usize, cache: bool| -> Result<Option<()>, Error> {
-            let resumed_splits = cap.split;
             let Some(slots) = split::slots(&triggers, &s)? else {
                 return Ok(None);
             };
@@ -8346,6 +8346,9 @@ fn classify_inner(
                         picks = width.clamp(1, UPPERS).max(orders);
                         best_width = best_width.max(width);
                         pick += 1;
+                        if cache {
+                            cached_picks.set(pick);
+                        }
                     }
                     SplitRun::Ran {
                         width,
@@ -8356,6 +8359,9 @@ fn classify_inner(
                         picks = width.clamp(1, UPPERS).max(orders);
                         best_width = best_width.max(width);
                         pick += 1;
+                        if cache {
+                            cached_picks.set(pick);
+                        }
                         // Rotation and shunning start from the bare order,
                         // even when it collapses more classes than its mask.
                         if folded && (retry || this_unsat < best_unsat) {
@@ -8394,7 +8400,7 @@ fn classify_inner(
                             }
                         } else if cap.count > 0
                             && pick >= 2
-                            && (cache || pick > resumed_splits)
+                            && (cache || pick > cached_picks.get())
                             && (paired.is_none() || retry)
                             && folded
                             && !shrunk
