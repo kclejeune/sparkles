@@ -1806,6 +1806,31 @@ pub(crate) fn walk_catalog_with<C: crate::budgeted::BudgetControl>(
     })
 }
 
+/// Scalar result shared by writable recovery and the bounded retained-origin
+/// reader. Only the writer may set a file aside or append missing records.
+pub(crate) struct CatalogPrefix {
+    pub(crate) first: u64,
+    pub(crate) restart: bool,
+    pub(crate) add_base: bool,
+}
+
+pub(crate) fn catalog_prefix(first: u64, last: Option<u64>, base: u64) -> CatalogPrefix {
+    let restart = match last {
+        None => first != base,
+        Some(last) => last.saturating_add(1) < base,
+    };
+    CatalogPrefix {
+        first: if restart { base } else { first },
+        restart,
+        add_base: last.is_none_or(|seq| seq < base),
+    }
+}
+
+/// Existing records win over replay, and replay cannot undo prefix pruning.
+pub(crate) fn missing_tail(first: u64, last: Option<u64>, seq: u64) -> bool {
+    seq >= first && last.is_none_or(|last| seq > last)
+}
+
 /// The commit catalog: every retained commit record, in memory, backed by `commits.bin`
 /// for persistent stores and bounded to the newest `ring` entries for in-memory ones.
 pub(crate) struct Catalog {
@@ -1882,7 +1907,7 @@ impl Catalog {
         existing: Option<(uuid::Uuid, Vec<CommitInfo>)>,
     ) -> Result<Catalog> {
         let head = replayed.last().map_or(base.seq, |c| c.seq);
-        let (mut first, mut records) = match existing {
+        let (first, mut records) = match existing {
             Some((id, _)) if id != dataset_id => {
                 return Err(Error::Corrupt(format!(
                     "{}: belongs to dataset {id}, not {dataset_id}",
@@ -1905,13 +1930,10 @@ impl Catalog {
                 path.display()
             );
         }
-        let last = records.last().map(|c| c.seq);
-        let gap = match last {
-            None => first != base.seq,
-            Some(l) => l + 1 < base.seq,
-        };
+        let prefix = catalog_prefix(first, records.last().map(|c| c.seq), base.seq);
+        let first = prefix.first;
         let mut intact = !existing_is_invalid(path)? && dropped == 0;
-        if gap {
+        if prefix.restart {
             // history between the catalog and the generation's base is gone
             if path.exists() {
                 let aside = path.with_extension(format!("bin.corrupt-{}", now_ms()));
@@ -1924,21 +1946,18 @@ impl Catalog {
                 );
                 std::fs::rename(path, aside)?;
             }
-            first = base.seq;
             records.clear();
             intact = false;
         }
-        let add = |c: &CommitInfo, records: &mut Vec<CommitInfo>| {
-            if records.last().is_none_or(|l| c.seq == l.seq + 1) && c.seq >= first {
-                records.push(*c);
-            }
-        };
-        if records.last().is_none_or(|l| l.seq < base.seq) {
-            add(&base, &mut records);
+        if prefix.add_base {
+            records.push(base);
         }
         for c in replayed {
-            if records.last().is_none_or(|l| l.seq < c.seq) {
-                add(c, &mut records);
+            let last = records.last().map(|l| l.seq);
+            if missing_tail(first, last, c.seq)
+                && last.is_none_or(|seq| seq.checked_add(1) == Some(c.seq))
+            {
+                records.push(*c);
             }
         }
         // the file is kept and appended to only if it is exactly the valid records read

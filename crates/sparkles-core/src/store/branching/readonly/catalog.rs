@@ -58,18 +58,14 @@ pub(super) fn select_catalog(
                 "retained catalog belongs to another branch".into(),
             ));
         }
-        let gap = last.is_some_and(|last: u64| last.saturating_add(1) < base.seq);
-        if gap {
-            first = None;
-            last = None;
+        let prefix = commit::catalog_prefix(first.unwrap_or(base.seq), last, base.seq);
+        if prefix.restart {
             selected = None;
         }
-        let effective_first = first.unwrap_or(base.seq);
-        if last.is_none_or(|last| last < base.seq) && base.seq >= effective_first && accepts(&base)
-        {
-            selected = Some(base);
-        }
-        if last.is_none_or(|last| last < base.seq) {
+        if prefix.add_base {
+            if accepts(&base) {
+                selected = Some(base);
+            }
             last = Some(base.seq);
         }
         budget.check()?;
@@ -77,7 +73,7 @@ pub(super) fn select_catalog(
             selected,
             recovered: false,
             last,
-            first: effective_first,
+            first: prefix.first,
         })
     })();
     budget.release(budget.used() - start);
@@ -125,7 +121,7 @@ pub(super) fn reconcile_tail(
                     At::Time(ms) => timestamp_ms <= *ms,
                     _ => wanted == Some(seq),
                 };
-                if seq > last && seq >= selection.first && accepts {
+                if commit::missing_tail(selection.first, Some(last), seq) && accepts {
                     selection.selected = Some(CommitInfo {
                         seq,
                         timestamp_ms,
@@ -151,4 +147,47 @@ pub(super) fn reconcile_tail(
     })();
     budget.release(budget.used() - start);
     result
+}
+
+#[test]
+fn retained_selection_matches_writable_reconciliation_without_repair() {
+    let id = uuid::Uuid::new_v4();
+    let root = Store::in_memory(Default::default()).head_commit();
+    let commit = |seq| CommitInfo {
+        seq,
+        timestamp_ms: 100,
+        ..root
+    };
+    // Disconnected prefix, exact predecessor, pruned prefix, and metadata
+    // beyond the proven head. Equal timestamps select the last visible record.
+    for (first, end, base, head) in [(1, 2, 4, 4), (2, 3, 4, 4), (3, 5, 2, 5), (2, 6, 3, 4)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commits.bin");
+        let suffix = (first + 1..=end).map(commit).collect::<Vec<_>>();
+        drop(commit::Catalog::open(&path, id, commit(first), &suffix).unwrap());
+        let mut before = std::fs::read(&path).unwrap();
+        before.extend_from_slice(b"torn");
+        std::fs::write(&path, &before).unwrap();
+        let options = crate::history::HistoryOptions::default();
+        let mut budget = ColdBudget::new(crate::history::ReadLimit {
+            options: &options,
+            memory: Some(1 << 20),
+            held: 0,
+        })
+        .unwrap();
+        let read = |at: At, wanted, budget: &mut ColdBudget<'_>| {
+            select_catalog(dir.path(), id, &at, wanted, commit(base), head, budget).unwrap()
+        };
+        let selected = read(At::Time(100), None, &mut budget);
+        let prior = read(At::Commit(first - 1), Some(first - 1), &mut budget);
+        assert!(prior.selected.is_none());
+        assert_eq!(budget.used(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let replay = (base + 1..=head).map(commit).collect::<Vec<_>>();
+        let writable = commit::Catalog::open(&path, id, commit(base), &replay).unwrap();
+        assert_eq!(selected.first, writable.first().unwrap().seq);
+        assert_eq!(selected.selected, writable.at_time(100));
+        assert_eq!(selected.last, Some(head));
+    }
 }

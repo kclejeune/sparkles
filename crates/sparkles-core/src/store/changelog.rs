@@ -438,6 +438,27 @@ pub struct Unrecorded {
     pub reason: UnrecordedReason,
 }
 
+/// Intersect a hole between two retained segments with an inclusive query.
+/// A query can lie entirely in the gap and touch neither segment.
+fn segment_gap(previous: u64, next: u64, from: u64, to: u64) -> Option<Unrecorded> {
+    let from = from.max(previous.checked_add(1)?);
+    let to = to.min(next.checked_sub(1)?);
+    (from <= to).then_some(Unrecorded {
+        from,
+        to,
+        reason: UnrecordedReason::Gap,
+    })
+}
+
+fn consecutive(previous: Option<u64>, first: u64) -> bool {
+    previous.is_none_or(|last| last.checked_add(1) == Some(first))
+}
+
+fn segment_name(name: &str) -> Option<(u64, &str)> {
+    let (stem, ext) = name.split_once('.')?;
+    Some((stem.parse().ok()?, ext))
+}
+
 /// One commit's record, as [`ChangeLog::commits`] reads it.
 pub(crate) enum LogCommit {
     /// the commit's net changes, `true` for an addition
@@ -1965,9 +1986,7 @@ fn scan_bytes(buf: &[u8]) -> (Vec<(Record, u64)>, usize) {
     while let Some((body, next)) = frame(buf, at) {
         let Some(r) = decode(body) else { break };
         // records follow each other without holes
-        if let Some((prev, _)) = out.last()
-            && r.first() != Record::last(prev) + 1
-        {
+        if !consecutive(out.last().map(|(prev, _)| Record::last(prev)), r.first()) {
             break;
         }
         out.push((r, at as u64));
@@ -2191,10 +2210,7 @@ impl ChangeLog {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
-            let Some((stem, ext)) = name.split_once('.') else {
-                continue;
-            };
-            let Ok(first) = stem.parse::<u64>() else {
+            let Some((first, ext)) = segment_name(&name) else {
                 continue;
             };
             match ext {
@@ -3211,7 +3227,10 @@ impl ChangeLog {
             })?;
             return holes.finish(checked, check);
         };
-        let oldest = inner.segs.first().map_or(newest + 1, |s| s.first);
+        let oldest = inner
+            .segs
+            .first()
+            .map_or_else(|| newest.saturating_add(1), |s| s.first);
         if !descending && from < oldest {
             holes.push(Unrecorded {
                 from,
@@ -3237,26 +3256,18 @@ impl ChangeLog {
             let (sf, sl) = (inner.segs[i].first, inner.segs[i].last);
             // holes between segments (damage) are reported as gaps even when the queried
             // range lies entirely inside the intersegment gap
-            if !descending && i > 0 && inner.segs[i - 1].last + 1 < sf {
-                let (a, b) = (inner.segs[i - 1].last + 1, sf - 1);
-                if a <= to && b >= from {
-                    holes.push(Unrecorded {
-                        from: a.max(from),
-                        to: b.min(to),
-                        reason: UnrecordedReason::Gap,
-                    })?;
-                }
+            if !descending
+                && i > 0
+                && let Some(gap) = segment_gap(inner.segs[i - 1].last, sf, from, to)
+            {
+                holes.push(gap)?;
             }
             if sl < from || sf > to {
-                if descending && i > 0 && inner.segs[i - 1].last + 1 < sf {
-                    let (a, b) = (inner.segs[i - 1].last + 1, sf - 1);
-                    if a <= to && b >= from {
-                        holes.push(Unrecorded {
-                            from: a.max(from),
-                            to: b.min(to),
-                            reason: UnrecordedReason::Gap,
-                        })?;
-                    }
+                if descending
+                    && i > 0
+                    && let Some(gap) = segment_gap(inner.segs[i - 1].last, sf, from, to)
+                {
+                    holes.push(gap)?;
                 }
                 continue;
             }
@@ -3304,15 +3315,10 @@ impl ChangeLog {
                         })?;
                     }
                 }
-                if i > 0 && inner.segs[i - 1].last + 1 < sf {
-                    let (a, b) = (inner.segs[i - 1].last + 1, sf - 1);
-                    if a <= to && b >= from {
-                        holes.push(Unrecorded {
-                            from: a.max(from),
-                            to: b.min(to),
-                            reason: UnrecordedReason::Gap,
-                        })?;
-                    }
+                if i > 0
+                    && let Some(gap) = segment_gap(inner.segs[i - 1].last, sf, from, to)
+                {
+                    holes.push(gap)?;
                 }
             } else {
                 for (idx, r) in ix.recs[lo..hole_hi].iter().enumerate() {
@@ -3623,7 +3629,10 @@ impl ChangeLog {
             });
             return Ok(holes);
         };
-        let oldest = inner.segs.first().map_or(newest + 1, |s| s.first);
+        let oldest = inner
+            .segs
+            .first()
+            .map_or_else(|| newest.saturating_add(1), |s| s.first);
         if from < oldest {
             holes.push(Unrecorded {
                 from,
@@ -3645,15 +3654,10 @@ impl ChangeLog {
             let (sf, sl) = (inner.segs[i].first, inner.segs[i].last);
             // Check intersegment gaps before skipping a following segment so a query
             // entirely enclosed between two segments still reports the gap.
-            if i > 0 && inner.segs[i - 1].last + 1 < sf {
-                let (a, b) = (inner.segs[i - 1].last + 1, sf - 1);
-                if a <= to && b >= from {
-                    holes.push(Unrecorded {
-                        from: a.max(from),
-                        to: b.min(to),
-                        reason: UnrecordedReason::Gap,
-                    });
-                }
+            if i > 0
+                && let Some(gap) = segment_gap(inner.segs[i - 1].last, sf, from, to)
+            {
+                holes.push(gap);
             }
             if sf > to {
                 break;

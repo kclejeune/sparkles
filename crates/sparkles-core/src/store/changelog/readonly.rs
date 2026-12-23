@@ -56,10 +56,7 @@ impl ReadOnlyLog {
                 let Some(name) = name.to_str() else {
                     continue;
                 };
-                let Some((stem, "log")) = name.split_once('.') else {
-                    continue;
-                };
-                let Ok(first) = stem.parse::<u64>() else {
+                let Some((first, "log")) = segment_name(name) else {
                     continue;
                 };
                 if first > head {
@@ -447,7 +444,7 @@ impl ReadOnlyLog {
                 let Some(record) = decode(&body, control)? else {
                     break;
                 };
-                if previous.is_some_and(|last: u64| last.checked_add(1) != Some(record.first())) {
+                if !consecutive(previous, record.first()) {
                     break;
                 }
                 if record.first() > maximum {
@@ -620,24 +617,9 @@ impl ReadOnlyLog {
             };
             let start = self.segments[index].first;
             if let Some(prev) = previous
-                && prev < start.saturating_sub(1)
+                && let Some(gap) = segment_gap(prev, start, from, to)
             {
-                let lower = from.max(prev.saturating_add(1));
-                let upper = to.min(start - 1);
-                if lower <= upper {
-                    push_with(
-                        &mut local_holes,
-                        (
-                            index,
-                            Unrecorded {
-                                from: lower,
-                                to: upper,
-                                reason: UnrecordedReason::Gap,
-                            },
-                        ),
-                        &control,
-                    )?;
-                }
+                push_with(&mut local_holes, (index, gap), &control)?;
             }
             previous = Some(*end);
         }
@@ -901,11 +883,7 @@ impl ReadOnlyLog {
                     let Some(record) = decode_view_with(&body, &control, true)? else {
                         break;
                     };
-                    if cur
-                        .previous
-                        .is_some_and(|last: u64| last.checked_add(1) != Some(record.first()))
-                        || record.first() > self.through
-                    {
+                    if !consecutive(cur.previous, record.first()) || record.first() > self.through {
                         break;
                     }
                     if record.first() > to {
@@ -978,9 +956,7 @@ impl ReadOnlyLog {
             let mut offset = SEG_HEADER as u64;
             let mut previous = None;
             while let Some(record) = self.segments[segment].structure(offset, &control)? {
-                if previous.is_some_and(|last: u64| last.checked_add(1) != Some(record.first))
-                    || record.first > to
-                {
+                if !consecutive(previous, record.first) || record.first > to {
                     break;
                 }
                 if record.last >= from && record.changes {
@@ -1008,5 +984,44 @@ impl ReadOnlyLog {
             }
             held.record(0)?;
         }
+    }
+}
+
+#[test]
+fn captured_and_writable_logs_stop_at_the_same_prefix_across_rename() {
+    let id = uuid::Uuid::new_v4();
+    let mut good = seg_header(id).to_vec();
+    good.extend(encode(&Record::Gap {
+        from: 1,
+        through: 3,
+    }));
+    let frame = |from| encode(&Record::Gap { from, through: 7 });
+    let mut damaged = frame(4);
+    damaged[4] ^= 1;
+    for tail in [frame(5), damaged, frame(4)[..9].to_vec(), vec![255; 8]] {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join(CHANGES_DIR);
+        std::fs::create_dir(&logs).unwrap();
+        let path = logs.join(seg_name(1));
+        let mut bytes = good.clone();
+        bytes.extend(tail);
+        std::fs::write(&path, &bytes).unwrap();
+        let (records, extent) = scan_bytes(&bytes);
+        assert_eq!(extent, good.len());
+        let options = crate::history::HistoryOptions::default();
+        let mut budget = ColdBudget::new(crate::history::ReadLimit {
+            options: &options,
+            memory: Some(1 << 20),
+            held: 0,
+        })
+        .unwrap();
+        let captured = ReadOnlyLog::capture(dir.path(), id, 7, 7, &mut budget).unwrap();
+        let expected = (Some(1), Some(records.last().unwrap().0.last()));
+        assert_eq!(captured.value.coverage().unwrap(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 1);
+        std::fs::rename(&path, logs.join("previous")).unwrap();
+        std::fs::write(&path, seg_header(id)).unwrap();
+        assert_eq!(captured.value.coverage().unwrap(), expected);
     }
 }
