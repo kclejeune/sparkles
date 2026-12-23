@@ -10836,6 +10836,28 @@ fn lexical_cross_resumes_without_caching_filtered_pairs_as_a_product() {
     let want = eager(s.snapshot(), q, &opts).1;
     assert_eq!(want.len(), 60);
     demand_note(&s, q, &opts, &want, "lexical candidates", false);
+    opts.max_rows_produced = Some(500);
+    assert_eq!(eager(s.snapshot(), q, &opts).1, want);
+    demand_note(&s, q, &opts, &want, "lexical candidates", true);
+    let body = "{ ?s <urn:l> ?a . ?t <urn:r> ?b FILTER (?a = ?b) }";
+    let limited = format!("SELECT ?s ?t WHERE {body} LIMIT 1");
+    let first = eager(s.snapshot(), &limited, &QueryOptions::default()).1;
+    demand_note(&s, &limited, &opts, &first, "lexical candidates", false);
+    use sparkles_core::sparql::{ExecutionMode, QueryExecution, query_execution};
+    let ask = query_execution(
+        s.snapshot(),
+        &format!("ASK {body}"),
+        &opts,
+        &options(1),
+        ExecutionMode::Streaming,
+    )
+    .unwrap();
+    let QueryExecution::Ask(answer) = &ask else {
+        panic!("expected ASK")
+    };
+    assert!(answer.value());
+    assert!(!ask.plan_json().unwrap().contains("lexical candidates"));
+    opts.max_rows_produced = None;
     opts.max_rows = Some(100);
     demand_note(&s, q, &opts, &want, "lexical candidates", true);
     let product = "SELECT * WHERE { ?s <urn:l> ?a . ?t <urn:r> ?b }";
@@ -10877,5 +10899,106 @@ fn reach_counts_prove_one_bound_endpoint_and_respect_row_headroom() {
                 false,
             );
         }
+    }
+}
+
+#[test]
+fn sorted_union_preserves_observable_aggregate_order() {
+    use sparkles_core::sparql::svccache::{Parts, Rows, Slice, key};
+    let s = store(2);
+    let snap = s.snapshot();
+    let endpoint = "http://example.org/sparql";
+    let pattern = "?s ?p ?o .";
+    let cache_key = key("", endpoint, pattern, &[]);
+    // Only the first argument evaluation removes the entry. Concatenation
+    // sees 1 first, while a sorted merge would visit 0 first.
+    let q = "PREFIX se: <http://jena.apache.org/service-enhancer#>
+        SELECT (SUM(?x * se:cacheRm()) AS ?total) WHERE {
+          SELECT DISTINCT ?x WHERE {
+            { <urn:s:1> <urn:p> ?x } UNION { <urn:s:0> <urn:p> ?x }
+          }
+        }";
+    for enabled in [false, true] {
+        snap.results.service.put(
+            cache_key.clone(),
+            Parts::of("", endpoint, pattern),
+            Slice::ALL,
+            Arc::new(Rows {
+                vars: vec!["x".into()],
+                rows: vec![vec![Some(Term::Literal(oxrdf::Literal::from(1i64)))]],
+            }),
+        );
+        assert!(snap.results.service.get(&cache_key, Slice::ALL).is_some());
+        let opts = QueryOptions {
+            service_cache_mgmt: true,
+            optimizations: Some(sparkles_core::sparql::Optimizations {
+                sorted_union_distinct: enabled,
+                ..Default::default()
+            }),
+            no_cache: true,
+            ..Default::default()
+        };
+        let want = vec![vec![Some(Term::Literal(oxrdf::Literal::from(1i64)))]];
+        demand_note(&s, q, &opts, &want, "merged sorted UNION branches", false);
+        assert!(snap.results.service.get(&cache_key, Slice::ALL).is_none());
+    }
+}
+
+#[test]
+fn counted_bind_checks_input_and_charges_only_produced_rows() {
+    use sparkles_core::sparql::pool::QueryPool;
+    use std::sync::atomic::AtomicU64;
+    let s = store(0);
+    let values = "-1 1 ".repeat(600);
+    let q = format!(
+        "SELECT ?k (COUNT(*) AS ?n) WHERE {{ VALUES ?x {{ {values} }} BIND(ABS(?x) AS ?k) }} GROUP BY ?k"
+    );
+    let run = |stream, max_rows, limit| {
+        let work = Arc::new(AtomicU64::new(0));
+        let pool = QueryPool::new(4 << 20);
+        let opts = QueryOptions {
+            max_rows,
+            max_rows_produced: Some(limit),
+            no_cache: true,
+            work: Some(work.clone()),
+            pool: Some(pool.clone()),
+            ..Default::default()
+        };
+        let result = if stream {
+            select_cursor(s.snapshot(), &q, &opts, &options(1)).and_then(|mut cur| {
+                let mut rows = Vec::new();
+                while let Some(b) = cur.next_batch()? {
+                    rows.push(b.row(0)?.values().to_vec());
+                }
+                Ok(rows)
+            })
+        } else {
+            query(s.snapshot(), &q, &opts).map(|r| r.application_rows())
+        };
+        assert_eq!(pool.granted(), 0);
+        let result = result.map_err(|e| match e {
+            Error::BudgetExceeded(b) => (b.kind, b.limit, b.requested),
+            e => panic!("{e}"),
+        });
+        (result, work.load(Ordering::Relaxed))
+    };
+    for (max_rows, limit) in [
+        (Some(3), 2),
+        (Some(3), 3000),
+        (None, 1199),
+        (None, 1200),
+        (None, 1201),
+        (None, 1202),
+        (None, 1203),
+        (None, 2399),
+        (None, 2400),
+        (None, 2401),
+        (None, 3000),
+    ] {
+        assert_eq!(
+            run(true, max_rows, limit),
+            run(false, max_rows, limit),
+            "{max_rows:?} / {limit}"
+        );
     }
 }

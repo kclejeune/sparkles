@@ -24,7 +24,7 @@ use super::imp::{Resolved, graph_name, key_hash, term_key, text_err};
 use super::{DEFAULT_GRAPH_IRI, unavailable};
 use crate::error::{Error, Result};
 use crate::id::Id;
-use crate::sparql::ctx::Ctx;
+use crate::sparql::ctx::{Charge, Ctx};
 use crate::sparql::plan::{GraphFilter, PathEnd, TextSpec};
 use crate::sparql::table::{Table, VarId};
 use crate::store::Snapshot;
@@ -142,8 +142,7 @@ struct Prepared<'a> {
     resolved: &'a Resolved,
     field: Field,
     matchers: super::lucene::Matchers,
-    query: Box<dyn Query>,
-    scorer_bitsets: usize,
+    scope: Scoped<'a>,
 }
 
 /// Check a call against the snapshot's text view and parse its query, or `None` when
@@ -201,7 +200,14 @@ fn prepare<'a>(
     else {
         return Ok(None);
     };
-    let Some((query, scope_bitsets)) = scoped(snap, spec, &sh.fields, parsed.query, subjects)
+    let Some(scope) = scoped(
+        ctx,
+        spec,
+        &sh.fields,
+        parsed.query,
+        subjects,
+        parsed_bitsets,
+    )?
     else {
         return Ok(None);
     };
@@ -211,10 +217,7 @@ fn prepare<'a>(
         resolved,
         field,
         matchers: parsed.matchers,
-        query,
-        scorer_bitsets: parsed_bitsets
-            .checked_add(scope_bitsets)
-            .ok_or_else(|| text_err("scorer bitset count overflow"))?,
+        scope,
     }))
 }
 
@@ -274,8 +277,7 @@ struct Adjusted<'a> {
     resolved: Resolved,
     field: Field,
     matchers: super::lucene::Matchers,
-    query: Box<dyn Query>,
-    scorer_bitsets: usize,
+    scope: Scoped<'a>,
 }
 
 fn prepare_adjusted<'a>(
@@ -354,7 +356,14 @@ fn prepare_adjusted<'a>(
     else {
         return Ok(None);
     };
-    let Some((query, scope_bitsets)) = scoped(&ctx.snap, spec, &sh.fields, parsed.query, subjects)
+    let Some(scope) = scoped(
+        ctx,
+        spec,
+        &sh.fields,
+        parsed.query,
+        subjects,
+        parsed_bitsets,
+    )?
     else {
         return Ok(None);
     };
@@ -366,10 +375,7 @@ fn prepare_adjusted<'a>(
         resolved,
         field,
         matchers: parsed.matchers,
-        query,
-        scorer_bitsets: parsed_bitsets
-            .checked_add(scope_bitsets)
-            .ok_or_else(|| text_err("scorer bitset count overflow"))?,
+        scope,
     }))
 }
 
@@ -753,6 +759,7 @@ impl Adjusted<'_> {
             // contract. Boolean scopes, phrases and unlimited hit counting
             // stay on the ordinary scorer.
             let term = self
+                .scope
                 .query
                 .downcast_ref::<TermQuery>()
                 .map(TermQuery::term)
@@ -772,7 +779,7 @@ impl Adjusted<'_> {
                 None
             };
             let weight = if term_weight.is_none() {
-                Some(self.query.weight(scoring).map_err(text_err)?)
+                Some(self.scope.query.weight(scoring).map_err(text_err)?)
             } else {
                 None
             };
@@ -783,7 +790,7 @@ impl Adjusted<'_> {
                 // slots. Keep the charge until the segment scorer is dropped.
                 let words = u64::from(reader.max_doc()).div_ceil(64);
                 let _scorer_charge = ctx.charge(adjusted_hit_bytes(
-                    self.scorer_bitsets,
+                    self.scope.scorer_bitsets,
                     words * size_of::<u64>() as u64,
                 )?)?;
                 let alive = reader.alive_bitset();
@@ -1068,8 +1075,7 @@ impl LiteralReader {
                 resolved: p.resolved.clone(),
                 field: p.field,
                 matchers: p.matchers,
-                query: p.query,
-                scorer_bitsets: p.scorer_bitsets,
+                scope: p.scope,
             }
         };
         let limit = spec.limit.filter(|&n| n <= prepared.sh.config.max_hits);
@@ -1320,15 +1326,57 @@ fn highlight(
     Ok(())
 }
 
+/// The subject terms live until the query and its scorers have been dropped.
+struct Scoped<'a> {
+    query: Box<dyn Query>,
+    scorer_bitsets: usize,
+    _subjects: Option<Charge<'a>>,
+}
+
+fn subject_terms<'a>(ctx: &'a Ctx, field: Field, ids: &[Id]) -> Result<(Vec<Term>, Charge<'a>)> {
+    use crate::id::Tag;
+    // As in the entity reader, allow for the term vectors, headers and
+    // filter set. Literal indexes additionally store variable-length keys.
+    let held = ctx.charge(adjusted_hit_bytes(ids.len(), 256)?)?;
+    let mut terms = Vec::with_capacity(ids.len());
+    for &id in ids {
+        ctx.check()?;
+        match id.tag() {
+            Tag::BNode => {
+                let key = term_key(&ctx.snap, id).expect("blank node key");
+                terms.push(Term::from_field_bytes(field, &key));
+            }
+            Tag::Vocab | Tag::Delta => {
+                // Admission must happen outside the vocabulary lock. Borrow
+                // the key again to build the term directly, with room for
+                // both its payload and the term set's automaton.
+                let Some(len) = ctx.with_controlled_key(id, |k| Ok(k.len()))? else {
+                    continue;
+                };
+                held.add(adjusted_hit_bytes(len, 2)?)?;
+                if let Some(term) =
+                    ctx.with_controlled_key(id, |k| Ok(Term::from_field_bytes(field, k)))?
+                {
+                    terms.push(term);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((terms, held))
+}
+
 /// The parsed query restricted to the call's predicates, language, subject, the given
-/// subjects and graphs; `None` when nothing can match (a subject the index cannot hold).
-fn scoped(
-    snap: &Snapshot,
+/// subjects and graphs. A subject the index cannot hold yields no match.
+fn scoped<'a>(
+    ctx: &'a Ctx,
     spec: &TextSpec,
     f: &super::imp::Fields,
     text: Box<dyn Query>,
     subjects: Option<&[Id]>,
-) -> Option<(Box<dyn Query>, usize)> {
+    parsed_bitsets: usize,
+) -> Result<Option<Scoped<'a>>> {
+    let snap = &ctx.snap;
     let mut filters: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     let str_terms = |field: Field, vals: &mut dyn Iterator<Item = String>| -> Box<dyn Query> {
         Box::new(TermSetQuery::new(
@@ -1351,7 +1399,9 @@ fn scoped(
         ));
     }
     if let PathEnd::Const(s) = &spec.subject {
-        let k = term_key(snap, *s)?;
+        let Some(k) = term_key(snap, *s) else {
+            return Ok(None);
+        };
         filters.push((
             Occur::Must,
             Box::new(TermQuery::new(
@@ -1360,16 +1410,13 @@ fn scoped(
             )),
         ));
     }
+    let mut subject_charge = None;
     if let Some(ids) = subjects {
-        // literals and other terms that cannot be subjects have no key
-        let keys: Vec<Term> = ids
-            .iter()
-            .filter_map(|&id| term_key(snap, id))
-            .map(|k| Term::from_field_bytes(f.s, &k))
-            .collect();
+        let (keys, held) = subject_terms(ctx, f.s, ids)?;
         if keys.is_empty() {
-            return None;
+            return Ok(None);
         }
+        subject_charge = Some(held);
         filters.push((Occur::Must, Box::new(TermSetQuery::new(keys))));
     }
     let default_term = || Term::from_field_text(f.g, DEFAULT_GRAPH_IRI);
@@ -1399,7 +1446,11 @@ fn scoped(
         }
     }
     if filters.is_empty() {
-        return Some((text, 0));
+        return Ok(Some(Scoped {
+            query: text,
+            scorer_bitsets: parsed_bitsets,
+            _subjects: None,
+        }));
     }
     // Each term set above targets one field. Its automaton scorer builds
     // one bitset, even if another clause matches no documents.
@@ -1426,7 +1477,13 @@ fn scoped(
             )),
         ));
     }
-    Some((Box::new(BooleanQuery::new(must)), bitsets))
+    Ok(Some(Scoped {
+        query: Box::new(BooleanQuery::new(must)),
+        scorer_bitsets: parsed_bitsets
+            .checked_add(bitsets)
+            .ok_or_else(|| text_err("scorer bitset count overflow"))?,
+        _subjects: subject_charge,
+    }))
 }
 
 /// Where a call's outputs go, and which of a hit's terms they need.
@@ -2051,6 +2108,7 @@ mod tests {
                 .chain(resolved.overlay.as_ref().map(|overlay| (overlay, false)))
             {
                 let weight = self
+                    .scope
                     .query
                     .weight(EnableScoring::enabled_from_statistics_provider(
                         stats, searcher,
@@ -2263,6 +2321,9 @@ mod tests {
             .map(|r| r.max_doc())
             .max()
             .unwrap();
+        // The scoped cases retain one subject term alongside the scorer
+        // bitsets. Derive its payload independently from the document key.
+        let subject_bytes = 256 + 2 * term_key(&snap, ids[0]).unwrap().len() as u64;
         let one = u64::from(max_doc).div_ceil(64) * 8;
         eprintln!("max_doc={max_doc} bytes_per_scorer_bitset={one}");
         for (query, scoped, bitsets) in [
@@ -2284,7 +2345,7 @@ mod tests {
             if scoped {
                 spec.predicates.push("urn:label".into());
             }
-            let bytes = one * bitsets;
+            let bytes = one * bitsets + if scoped { subject_bytes } else { 0 };
             if bytes > 0 {
                 let mut ctx = Ctx::new(snap.clone());
                 ctx.mem_limit = bytes - 1;
@@ -2607,7 +2668,7 @@ mod tests {
         let scoped = prepare_adjusted(&ctx, &wildcard, None, false, &base_snap, &mut |_| Ok(()))
             .unwrap()
             .unwrap();
-        assert_eq!(scoped.scorer_bitsets, 2);
+        assert_eq!(scoped.scope.scorer_bitsets, 2);
         assert_eq!(
             scoped
                 .hits(&ctx, &base_snap, Some(5), &mut |_| Ok(()))

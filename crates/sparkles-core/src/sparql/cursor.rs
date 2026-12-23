@@ -4566,7 +4566,8 @@ impl Operator {
             let bound = ctx
                 .max_rows
                 .min(ctx.rows_within_budget(cross.vars.len() + 1));
-            (product > bound as f64
+            let remaining = ctx.max_rows_produced.saturating_sub(ctx.rows_produced());
+            ((product > bound as f64 || product > remaining as f64)
                 && exec::plain_cross_input(ctx, &cross.children[0])?
                 && exec::plain_cross_input(ctx, &cross.children[1])?)
             .then_some(keys)
@@ -6449,6 +6450,17 @@ impl Operator {
                     let Some(mut b) = self.children[0].next(ctx, input_options, demand)? else {
                         return Ok(None);
                     };
+                    // A counted group has already admitted its output. Its
+                    // aliases and projection each produce that same batch.
+                    // As in eager execution, a refused output is never work.
+                    if ctx.max_rows_produced != u64::MAX
+                        && !self.uncounted
+                        && !self.skip_row_accounting
+                        && matches!(node.kind, Kind::Project(_) | Kind::Extend(_, Expr::Var(_)))
+                        && group::counted_output(&self.children[0])
+                    {
+                        ctx.check_output_rows(b.table.len)?;
+                    }
                     if let Kind::Project(vars) = &node.kind {
                         b.project(vars)?;
                         self.done = self.children[0].done;

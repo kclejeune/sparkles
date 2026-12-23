@@ -88,6 +88,16 @@ pub(super) struct Group {
     pub(super) passes: usize,
 }
 
+/// Only projections and simple aliases preserve a counted result unchanged.
+pub(super) fn counted_output(mut op: &Operator) -> bool {
+    use crate::sparql::expr::Expr;
+    while matches!(&op.state, State::Unary(n) if matches!(n.kind, Kind::Project(_) | Kind::Extend(_, Expr::Var(_))))
+    {
+        op = &op.children[0];
+    }
+    matches!(&op.state, State::Group(g) if g.counts.is_some())
+}
+
 impl Group {
     pub(super) fn new(ctx: &Ctx, node: &Node) -> Result<Self> {
         let Kind::Group { keys, aggs } = &node.kind else {
@@ -125,16 +135,33 @@ impl Group {
             _ => return Ok(()),
         };
         let n = t.len;
+        if n < exprcache::MIN_ROWS {
+            return Ok(());
+        }
+        // Preflight the complete VALUES input before any tally or expression
+        // evaluation. A declined shortcut leaves accounting to the ordinary pull.
+        let count_input = !source.skip_row_accounting && !source.uncounted;
+        if count_input {
+            ctx.check_output_rows(n)?;
+        } else if !source.skip_row_accounting {
+            ctx.check_rows(n)?;
+        }
         let bytes = (n as u64).saturating_mul(size_of::<exprcache::GroupCount>() as u64);
         let Some(_groups) = ctx.try_charge_optional(bytes) else {
             return Ok(());
         };
         let Some(groups) = exprcache::grouped_counts(ctx, t, e, &mut Report::default(), |v| {
+            // Once the tally calls its evaluator it cannot decline. Like the
+            // eager shortcut, it produces VALUES but no full BIND column.
+            if count_input {
+                ctx.produced(n)?;
+            }
             exec::column_rows(ctx, v, e)
         })?
         else {
             return Ok(());
         };
+        ctx.check_output_rows(groups.len())?;
         let mut out = Buffer::new(ctx, vars, groups.len())?;
         for (i, g) in groups.into_iter().enumerate() {
             if i.is_multiple_of(1024) {
@@ -147,21 +174,14 @@ impl Group {
             }
             out.table.len += 1;
         }
-        let account = |op: &mut Operator| -> Result<()> {
-            if !op.skip_row_accounting {
-                ctx.check_rows(n)?;
-                if !op.uncounted {
-                    ctx.produced(n)?;
-                }
-            }
+        let finish = |op: &mut Operator| {
             op.rows = n;
             op.info.actual_rows = n as i64;
             op.done = true;
             op.release_finished();
-            Ok(())
         };
-        account(source)?;
-        account(child)?;
+        finish(source);
+        finish(child);
         if !ctx.should_redact_plan() {
             child
                 .info

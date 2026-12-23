@@ -84,6 +84,17 @@ pub(crate) fn hashable(ctx: &Ctx, aggs: &[(VarId, Agg)]) -> bool {
     aggs.iter().all(|(_, agg)| running(ctx, agg))
 }
 
+// A commutative accumulator can still observe input order through its
+// argument, for example when only the first se:cacheRm() removes an entry.
+fn observable_argument(ctx: &Ctx, agg: &Agg) -> bool {
+    agg.fold.is_none()
+        && agg.registered.is_none()
+        && agg.expr.as_ref().is_some_and(|expr| {
+            !matches!(expr, Expr::Var(_))
+                && crate::sparql::exprcache::observable(ctx, expr).is_some()
+        })
+}
+
 /// Whether an aggregate's result is the same whatever the order of its group's rows, as
 /// SPARQL defines it: COUNT, SUM, AVG, MIN and MAX, with or without DISTINCT, when they
 /// keep running state. GROUP_CONCAT joins its values in row order and SAMPLE keeps the
@@ -93,6 +104,7 @@ pub(crate) fn hashable(ctx: &Ctx, aggs: &[(VarId, Agg)]) -> bool {
 /// open as well.
 pub(crate) fn order_free(ctx: &Ctx, agg: &Agg) -> bool {
     running(ctx, agg)
+        && !observable_argument(ctx, agg)
         && matches!(
             agg.func,
             AggregateFunction::Count
@@ -1125,14 +1137,7 @@ fn whole_inner(
         out.len = 1;
         return Ok((out, false));
     }
-    let has_observable_agg_expr = aggs.iter().any(|(_, a)| {
-        a.fold.is_none()
-            && a.registered.is_none()
-            && a.expr.as_ref().is_some_and(|expr| {
-                !matches!(expr, Expr::Var(_))
-                    && crate::sparql::exprcache::observable(ctx, expr).is_some()
-            })
-    });
+    let has_observable_agg_expr = aggs.iter().any(|(_, a)| observable_argument(ctx, a));
     if !keys.is_empty()
         && table.sorted.starts_with(keys)
         && hashable(ctx, aggs)

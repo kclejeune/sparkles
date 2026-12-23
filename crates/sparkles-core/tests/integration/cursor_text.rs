@@ -593,3 +593,85 @@ fn complete_subject_set_preserves_scores_duplicates_and_unbound_rows() {
         }
     }
 }
+
+#[test]
+fn complete_subject_set_admits_long_keys_against_parent_grant() {
+    use sparkles_core::sparql::pool::QueryPool;
+    use std::sync::atomic::Ordering;
+    let s = Store::in_memory(StoreOptions::default());
+    let mut data = String::new();
+    let mut values = String::new();
+    for i in 0..64 {
+        let iri = format!("<urn:{i}:{}>", "a".repeat(4096));
+        values.push_str(&format!("{iri} "));
+        data.push_str(&format!(
+            "{iri} <http://www.w3.org/2000/01/rdf-schema#label> \"fox\" .\n"
+        ));
+    }
+    s.load(&[Source::from_bytes(
+        data.into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    s.enable_text(TextConfig::default()).unwrap();
+    let snap = s.snapshot();
+    // A wildcard keeps the same join shape after the index is warm.
+    let q = format!(
+        "SELECT ?sc WHERE {{ VALUES ?s {{ {values} }} (?s ?sc) text:query (rdfs:label \"fox*\") }}"
+    );
+    let (rows, _, plan) = streamed(&snap, &q, &opts(), &strict(1)).unwrap();
+    assert_eq!(rows.len(), 64);
+    assert!(
+        find(&plan, "TextSearch")
+            .unwrap()
+            .operator
+            .description
+            .contains("searched the 64 subjects")
+    );
+
+    let pool = QueryPool::new(4 << 20);
+    let grant = Arc::new(pool.empty_grant());
+    for (push, cancel) in [(false, false), (true, true), (true, false)] {
+        let o = QueryOptions {
+            grant: Some(grant.clone()),
+            optimizations: Some(sparkles_core::sparql::Optimizations {
+                text_subject_pushdown: push,
+                ..Default::default()
+            }),
+            ..opts()
+        };
+        let mut cursor = select_cursor(snap.clone(), &format!("{P}{q}"), &o, &strict(1)).unwrap();
+        // Admit the query text first, then leave enough room for the ID
+        // table and ordinary search but less than the encoded keys alone.
+        let parent = grant.growth_room().checked_sub(192 << 10).unwrap();
+        grant.charge(parent).unwrap();
+        if cancel {
+            cursor.cancellation_token().store(true, Ordering::Relaxed);
+            assert!(matches!(cursor.next_batch(), Err(Error::Cancelled)));
+        } else if push {
+            let result = cursor.next_batch().map(|b| b.map(|b| b.len()));
+            assert!(
+                find(cursor.plan(), "TextSearch")
+                    .unwrap()
+                    .operator
+                    .description
+                    .contains("searched the 64 subjects"),
+                "{:?}",
+                cursor.plan()
+            );
+            assert!(
+                matches!(&result, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ServerMemory),
+                "{result:?}"
+            );
+        } else {
+            assert!(cursor.next_batch().unwrap().is_some());
+        }
+        drop(cursor);
+        assert_eq!(grant.used(), parent);
+        grant.release(parent);
+        assert_eq!(grant.used(), 0);
+    }
+    drop(grant);
+    assert_eq!(pool.granted(), 0);
+}
