@@ -22,6 +22,7 @@ use super::iostat::{Tmp, TmpBytes};
 use super::memory::{self, BuildPlan, MIB};
 use crate::builder::VocabCodec;
 use crate::error::{Error, Result};
+use crate::format6::writer::full::{Full, Vocabulary};
 use crate::index::read_varint_checked;
 use crate::vocab::{VocabWriter, fsst, write_varint};
 use parking_lot::Mutex;
@@ -387,6 +388,7 @@ pub(super) fn merge(
     threads: usize,
     plan: BuildPlan,
     codec: VocabCodec,
+    full_build: Option<&mut Full>,
     tmp_bytes: &TmpBytes,
     disk: &super::ParseDisk,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
@@ -412,7 +414,8 @@ pub(super) fn merge(
         .ok_or_else(|| memory::exceeded(plan.share(256), usize::MAX))?;
     let record_limit = plan.share(256) / 128;
     let max_ranges = record_limit.saturating_sub(full) / parts.len().max(1);
-    let mut w = match codec {
+    let dir = if full_build.is_some() { tmp } else { dir };
+    let writer = match codec {
         VocabCodec::Front => VocabWriter::create(dir)?,
         VocabCodec::Fsst => {
             let [a, b] = training_sample(parts, interrupted)?;
@@ -421,6 +424,13 @@ pub(super) fn merge(
             VocabWriter::create_fsst(dir, fsst::Encoder::train([&a, &b]))?
         }
     };
+    let upper = parts.iter().fold(0u64, |n, p| n.saturating_add(p.keys));
+    let mut w = Vocabulary::new(
+        full_build,
+        writer,
+        interrupted,
+        crate::format6::writer::targets(upper, 0).0,
+    );
     if parts.len() > MAX_INPUTS
         || cursor_bytes > cursor_pool
         || max_ranges == 0
@@ -1162,6 +1172,7 @@ mod tests {
             12,
             BuildPlan::for_bytes(&mut Default::default(), 512 * MIB).unwrap(),
             VocabCodec::Front,
+            None,
             &Default::default(),
             &Default::default(),
             &|| Ok(()),
@@ -1229,6 +1240,7 @@ mod tests {
             )
             .unwrap(),
             codec,
+            None,
             &Default::default(),
             &Default::default(),
             &|| Ok(()),

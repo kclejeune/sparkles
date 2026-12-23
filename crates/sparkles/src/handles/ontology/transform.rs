@@ -59,6 +59,18 @@ impl WorkingOntology {
         iri_mode: IriMode,
     ) -> Result<WorkingOntology> {
         req.validate()?;
+        file::with_workers(threads, |threads| {
+            Self::read_document(path, req, threads, opts, iri_mode)
+        })
+    }
+
+    fn read_document(
+        path: &Path,
+        req: &OntologyRequest,
+        threads: usize,
+        opts: &QueryOptions,
+        iri_mode: IriMode,
+    ) -> Result<WorkingOntology> {
         // the native read answers the default graph of the file, leniently, at its only
         // state; any other request goes through the readers that honour it
         let plain = req.at.is_none()
@@ -71,10 +83,6 @@ impl WorkingOntology {
                 || crate::io::RdfSyntax::from_path(path)
                     == Some(crate::io::RdfSyntax::OwlFunctional))
         {
-            let threads = match threads {
-                0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
-                n => n,
-            };
             let doc = if owx {
                 file::read_owx(path, iri_mode)?
             } else {
@@ -224,6 +232,7 @@ fn classifier<'a>(
     // a transformation reads the taxonomy and what was left out, not which classes keep
     // their answer
     let c = ClassifyRequest {
+        threads: file::worker_count(c.threads),
         partial: false,
         skip_coverage: true,
         ..c.clone()

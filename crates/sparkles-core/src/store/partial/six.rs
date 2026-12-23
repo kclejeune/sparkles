@@ -4,7 +4,7 @@ use super::*;
 use crate::budgeted::Unlimited;
 use crate::format6::{
     self, Directory, File as Descriptor, Partition, Range, bad, key_hex,
-    writer::{Build, RangeShape, binary_stats, sidecar, targets},
+    writer::{Build, binary_stats, sidecar, targets},
 };
 use crate::vocab::VocabRank;
 use std::{
@@ -488,7 +488,7 @@ impl Sink<'_, '_> {
             self.candidate.uuid,
             self.out.len(),
             (p.first, p.last),
-            RangeShape::PackedRows(p.rows),
+            p.rows,
         )?);
         Ok(())
     }
@@ -689,31 +689,22 @@ mod tests {
             shift: 48,
             interrupt: &|| Ok(()),
         };
-        let mut writer = crate::vocab::VocabWriter::create(dir).unwrap();
-        for i in 0..64 {
-            writer.push(format!("<urn:s{i:02}").as_bytes()).unwrap();
-        }
-        writer.finish().unwrap();
         let id = |i: u64| Id::new(id::Tag::Vocab, (i + 1) << 48);
-        for perm in Perm::ALL {
-            let mut w = PermWriter::create(dir, perm).unwrap();
-            for i in 0..64 {
-                w.push(perm.to_key(&[id(i), id(0), id(i), Id::DEFAULT_GRAPH]))
-                    .unwrap();
-                if i % 16 == 15 {
-                    w.end_block().unwrap();
-                }
-            }
-            w.finish(dir, perm).unwrap();
-        }
         let mut m = IndexMeta {
             quads: 64,
             terms: 64,
             created: crate::builder::now_rfc3339(),
             ..Default::default()
         };
-        fs::write(dir.join("stats.json"), b"{}").unwrap();
-        build.partition(&mut m, 16, 1).unwrap();
+        build
+            .fixture(
+                &mut m,
+                |i| format!("<urn:s{i:02}").into_bytes(),
+                16,
+                16,
+                crate::builder::VocabCodec::Front,
+            )
+            .unwrap();
         let old = m.directory.as_deref().unwrap();
         let v = Vocab::open_partitioned(dir, old, &mut Unlimited)
             .unwrap()

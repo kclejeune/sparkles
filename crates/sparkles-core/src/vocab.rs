@@ -3608,7 +3608,17 @@ impl VocabWriter {
         self.count == 0
     }
 
-    pub fn finish(mut self) -> Result<u64> {
+    pub fn finish(self) -> Result<u64> {
+        self.finish_part().map(|(count, _, _)| count)
+    }
+
+    pub(crate) fn last_len(&self) -> usize {
+        self.prev.len()
+    }
+
+    /// Hand the fence key and trained tables to the next partition without
+    /// decoding a finished vocabulary or training another encoder.
+    pub(crate) fn finish_part(mut self) -> Result<(u64, Vec<u8>, Option<fsst::Encoder>)> {
         if self.fsst.is_some() {
             self.flush_fsst()?;
         }
@@ -3624,7 +3634,7 @@ impl VocabWriter {
                 .tables(f.split.unwrap_or(self.count))
                 .write(&self.dir)?;
         }
-        Ok(self.count)
+        Ok((self.count, self.prev, self.fsst.map(|f| f.enc)))
     }
 }
 

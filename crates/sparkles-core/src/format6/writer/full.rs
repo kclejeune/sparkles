@@ -1,0 +1,362 @@
+//! Final output of a sorted build. Only the current member of each stream
+//! has a scratch name. Readers for derived indexes use the finished members
+//! directly, before the generation has a visible meta.json.
+use super::*;
+use crate::{
+    history::{HistoryOptions, ReadLimit},
+    store::cold::ColdBudget,
+};
+
+pub(crate) struct Full {
+    dir: std::path::PathBuf,
+    scratch: std::path::PathBuf,
+    dataset: Uuid,
+    generation: u32,
+    build: Uuid,
+    pub shift: u8,
+    rows: u64,
+    pub permutations: Permutations,
+    partitions: Vec<Partition>,
+    fence_bytes: usize,
+    allowance: usize,
+}
+
+impl Full {
+    pub(crate) fn new(
+        dir: &Path,
+        scratch: &Path,
+        (dataset, generation): (Uuid, u32),
+        input: u64,
+        allowance: usize,
+    ) -> Self {
+        Self {
+            dir: dir.into(),
+            scratch: scratch.into(),
+            dataset,
+            generation,
+            build: Uuid::new_v4(),
+            shift: 0,
+            rows: targets(0, input).1.saturating_mul(BLOCK_ROWS as u64),
+            partitions: Vec::new(),
+            permutations: Permutations::default(),
+            fence_bytes: 0,
+            allowance,
+        }
+    }
+
+    fn files<'a>(&'a self, interrupt: &'a dyn Fn() -> Result<()>) -> Build<'a> {
+        Build {
+            dir: &self.dir,
+            scratch: &self.scratch,
+            dataset: self.dataset,
+            generation: self.generation,
+            shift: self.shift,
+            interrupt,
+        }
+    }
+
+    pub(crate) fn set_grid(&mut self, terms: u64) -> Result<()> {
+        self.assign_shift(shift(terms)?);
+        Ok(())
+    }
+
+    fn assign_shift(&mut self, shift: u8) {
+        self.shift = shift;
+        for p in &mut self.partitions {
+            p.first_id = p.grid_start << self.shift;
+            p.last_id = (p.grid_start + p.terms - 1) << self.shift;
+        }
+    }
+
+    pub(crate) fn vocab(&self) -> Result<Vocab> {
+        let options = HistoryOptions::default();
+        let mut budget = ColdBudget::new(ReadLimit {
+            options: &options,
+            memory: Some(self.allowance as u64),
+            held: 0,
+        })?;
+        Ok(Vocab::open_parts(&self.dir, self.shift, &self.partitions, &mut budget)?.value)
+    }
+
+    pub(crate) fn index(&self, perm: Perm, allowance: usize) -> Result<PermIndex> {
+        let options = HistoryOptions::default();
+        let mut budget = ColdBudget::new(ReadLimit {
+            options: &options,
+            memory: Some(allowance as u64),
+            held: 0,
+        })?;
+        PermIndex::open_members(
+            &self.dir,
+            perm,
+            self.shift,
+            self.permutations.get(perm),
+            &mut budget,
+        )
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        meta: &mut IndexMeta,
+        interrupt: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let partitions = std::mem::take(&mut self.partitions);
+        let permutations = std::mem::take(&mut self.permutations);
+        self.files(interrupt)
+            .publish(meta, self.build, partitions, permutations)
+    }
+}
+
+/// Both the ordered and multi-pass vocabulary merges count global ranks,
+/// even as a new member resets front coding, numeric ranks and FSST offsets.
+pub(crate) struct Vocabulary<'a> {
+    full: Option<&'a mut Full>,
+    writer: Option<VocabWriter>,
+    interrupt: &'a (dyn Fn() -> Result<()> + Sync),
+    target: u64,
+    base: u64,
+    first: Vec<u8>,
+}
+
+impl<'a> Vocabulary<'a> {
+    pub(crate) fn new(
+        full: Option<&'a mut Full>,
+        writer: VocabWriter,
+        interrupt: &'a (dyn Fn() -> Result<()> + Sync),
+        target: u64,
+    ) -> Self {
+        Self {
+            full,
+            writer: Some(writer),
+            interrupt,
+            target,
+            base: 0,
+            first: Vec::new(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.base + self.writer.as_ref().unwrap().len()
+    }
+
+    pub(crate) fn push(&mut self, key: &[u8]) -> Result<()> {
+        if let Some(full) = self.full.as_mut() {
+            let current = self.writer.as_ref().unwrap();
+            // Prefer short occupied fences near a nominal cut without
+            // retaining a second window of potentially very long keys.
+            if current.len() >= self.target
+                && (current.len() >= self.target + 512
+                    || current.last_len().saturating_add(key.len()) <= 128)
+            {
+                let (terms, encoder) = Self::install(
+                    full,
+                    self.interrupt,
+                    self.base,
+                    &self.first,
+                    self.writer.take().unwrap(),
+                )?;
+                self.base += terms;
+                self.writer = Some(match encoder {
+                    Some(enc) => VocabWriter::create_fsst(&full.scratch, enc)?,
+                    None => VocabWriter::create(&full.scratch)?,
+                });
+            }
+            if self.writer.as_ref().unwrap().is_empty() {
+                self.first.clear();
+                self.first.extend_from_slice(key);
+            }
+        }
+        self.writer.as_mut().unwrap().push(key)?;
+        Ok(())
+    }
+
+    fn install(
+        full: &mut Full,
+        interrupt: &dyn Fn() -> Result<()>,
+        base: u64,
+        first: &[u8],
+        writer: VocabWriter,
+    ) -> Result<(u64, Option<fsst::Encoder>)> {
+        interrupt()?;
+        let (terms, last, encoder) = writer.finish_part()?;
+        let codec = if encoder.is_some() {
+            VocabCodec::Fsst
+        } else {
+            VocabCodec::Front
+        };
+        let cost = first
+            .len()
+            .saturating_add(last.len())
+            .saturating_mul(2)
+            .saturating_add(1024);
+        full.fence_bytes = full.fence_bytes.saturating_add(cost);
+        if full.fence_bytes > full.allowance.min(LIMIT as usize) {
+            return Err(crate::builder::memory::exceeded(
+                full.allowance.min(LIMIT as usize),
+                full.fence_bytes,
+            ));
+        }
+        let build = full.files(interrupt);
+        let owner = build.origin(full.build, full.partitions.len())?;
+        let stem = owner.stem("v");
+        let from = full.scratch.join("vocab");
+        let file = |ext| build.install(&from, &stem, ext);
+        let partition = Partition {
+            owner,
+            first: key_hex(first),
+            last: key_hex(&last),
+            terms,
+            first_id: 0,
+            last_id: 0,
+            grid_start: base + 1,
+            grid_count: terms,
+            exceptions: 0,
+            codec,
+            dat: file("dat")?,
+            off: file("off")?,
+            idx: file("idx")?,
+            fsst: (codec == VocabCodec::Fsst)
+                .then(|| file("fsst"))
+                .transpose()?,
+            num: from
+                .with_extension("num")
+                .try_exists()?
+                .then(|| file("num"))
+                .transpose()?,
+            ids: None,
+        };
+        full.partitions.push(partition);
+        Ok((terms, encoder))
+    }
+
+    pub(crate) fn finish(self) -> Result<u64> {
+        let writer = self.writer.unwrap();
+        match self.full {
+            Some(full) if !writer.is_empty() => {
+                Ok(self.base
+                    + Self::install(full, self.interrupt, self.base, &self.first, writer)?.0)
+            }
+            _ => writer.finish(),
+        }
+    }
+}
+
+pub(crate) struct Output<'a> {
+    full: &'a Full,
+    interrupt: &'a (dyn Fn() -> Result<()> + Sync),
+    perm: Perm,
+    writer: Option<PermWriter>,
+    ranges: Vec<Range>,
+    first: Key,
+    last: Key,
+    count: u64,
+}
+
+impl<'a> Output<'a> {
+    pub(crate) fn new(
+        full: &'a Full,
+        perm: Perm,
+        interrupt: &'a (dyn Fn() -> Result<()> + Sync),
+    ) -> Self {
+        Self {
+            full,
+            interrupt,
+            perm,
+            writer: None,
+            ranges: Vec::new(),
+            first: [0; 4],
+            last: [0; 4],
+            count: 0,
+        }
+    }
+    pub(crate) fn push(&mut self, key: Key) -> Result<()> {
+        if self.writer.is_none() {
+            let mut writer = PermWriter::create(&self.full.scratch, self.perm)?;
+            writer.shift = self.full.shift;
+            self.writer = Some(writer);
+            self.first = key;
+        }
+        self.writer.as_mut().unwrap().push(key)?;
+        self.last = key;
+        self.count += 1;
+        if self.count == self.full.rows {
+            self.flush()?;
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        if let Some(writer) = self.writer.take() {
+            let range = self.full.files(self.interrupt).finish_range(
+                writer,
+                self.perm,
+                self.full.build,
+                self.ranges.len(),
+                (self.first, self.last),
+                self.count,
+            )?;
+            self.ranges.push(range);
+            self.count = 0;
+        }
+        Ok(())
+    }
+    pub(crate) fn finish(mut self) -> Result<Vec<Range>> {
+        self.flush()?;
+        Ok(self.ranges)
+    }
+}
+
+#[cfg(test)]
+impl Build<'_> {
+    /// Exercise the production stream with small members and irregular
+    /// blocks, including a caller-selected shift for partial reuse tests.
+    pub(crate) fn fixture(
+        &self,
+        meta: &mut IndexMeta,
+        key: impl Fn(u64) -> Vec<u8>,
+        block_rows: u64,
+        range_rows: u64,
+        codec: VocabCodec,
+    ) -> Result<()> {
+        use crate::id::{Id, Tag};
+        let n = meta.terms;
+        let mut full = Full::new(
+            self.dir,
+            self.scratch,
+            (self.dataset, self.generation),
+            n,
+            32 << 20,
+        );
+        full.rows = range_rows;
+        let writer = self.vocab_writer(codec, 0, n, |i| Ok(key(i)))?;
+        let mut vocabulary = Vocabulary::new(Some(&mut full), writer, &|| Ok(()), 16);
+        for i in 0..n {
+            vocabulary.push(&key(i))?;
+        }
+        assert_eq!(vocabulary.finish()?, n);
+        full.assign_shift(self.shift);
+        assert!(!self.dir.join("vocab.dat").exists());
+        let id = |i| Id::new(Tag::Vocab, (i + 1) << self.shift);
+        for perm in Perm::ALL {
+            let mut output = Output::new(&full, perm, &|| Ok(()));
+            for i in 0..n {
+                output.push(perm.to_key(&[id(i), id(0), id(i), Id::DEFAULT_GRAPH]))?;
+                if (i + 1) % block_rows == 0
+                    && let Some(w) = &mut output.writer
+                {
+                    w.end_block()?;
+                }
+            }
+            let ranges = output.finish()?;
+            *full
+                .permutations
+                .outputs()
+                .find(|(p, _)| *p == perm)
+                .unwrap()
+                .1 = ranges;
+            assert!(!self.dir.join(format!("{}.dat", perm.name())).exists());
+        }
+        assert!(full.index(Perm::Spo, 1).is_err());
+        assert_eq!(full.vocab()?.find_id(&key(n - 1)), Some(id(n - 1)));
+        fs::write(self.dir.join("stats.json"), b"{}")?;
+        full.finish(meta, self.interrupt)
+    }
+}

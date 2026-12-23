@@ -1066,7 +1066,7 @@ fn every_permutation_decodes_the_same_generation_after_reopen() {
         INSERT DATA { ex:s ex:p 42, "042"^^<http://www.w3.org/2001/XMLSchema#integer> .
         ex:r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ex:s ex:p 42 )>> .
         GRAPH ex:g { ex:z ex:p ex:s } }"#;
-    let delta = "INSERT DATA { GRAPH <urn:g> { <urn:t> <urn:p> <urn:s> } }";
+    let delta = "INSERT DATA { GRAPH <urn:g> { <urn:zz> <urn:p> <urn:s> } }";
     let memory = Store::in_memory(StoreOptions::default());
     for command in [initial, delta] {
         update(&memory, command, &QueryOptions::default()).unwrap();
@@ -1079,13 +1079,16 @@ fn every_permutation_decodes_the_same_generation_after_reopen() {
         let store = open();
         for (command, partial) in [(initial, PartialMode::Off), (delta, PartialMode::Always)] {
             update(&store, command, &QueryOptions::default()).unwrap();
-            store
+            let report = store
                 .compact_with(&CompactOptions {
                     format6,
                     partial: Some(partial),
                     ..Default::default()
                 })
                 .unwrap();
+            if partial == PartialMode::Always {
+                assert_eq!(report.mode, "partial", "format6={format6}: {report:?}");
+            }
         }
         let verify = |store: &Store| {
             let snap = store.snapshot();

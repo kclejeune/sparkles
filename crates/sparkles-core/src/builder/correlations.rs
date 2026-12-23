@@ -531,6 +531,7 @@ pub(crate) fn node_sets_with_links(
         plan.bytes,
         predicates,
         None,
+        None,
         interrupted,
     )
 }
@@ -544,9 +545,10 @@ pub(super) fn node_sets_budgeted(
     bytes: usize,
     predicates: &[super::PredicateStat],
     resident: Option<Vec<super::sort::Compact>>,
+    full: Option<&crate::format6::writer::full::Full>,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<(Vec<CharSet>, Rest, links::Links)> {
-    let mut spo = Columns::open(dir, Perm::Spo, bytes / 10)?;
+    let mut spo = Columns::open(dir, Perm::Spo, bytes / 10, full)?;
     // Use only the mapping allowance already reserved for SPO. In
     // particular, never take memory from the node sets or OPS scratch.
     if let Some(rows) = resident
@@ -555,7 +557,7 @@ pub(super) fn node_sets_budgeted(
     {
         spo.resident = Some(rows);
     }
-    let ops = Columns::open(dir, Perm::Ops, bytes / 10)?;
+    let ops = Columns::open(dir, Perm::Ops, bytes / 10, full)?;
     let pool = memory::pool(bytes / 2);
     let threads = threads.min((bytes / (128 * MIB)).max(1));
     // pieces of the node ids, split at block boundaries of both permutations
@@ -748,6 +750,14 @@ struct Columns {
     resident: Option<Vec<super::sort::Compact>>,
     index: PermIndex,
     file: Option<File>,
+    positional_ranges: bool,
+}
+
+/// One descriptor per active scan, independent of the number of ranges.
+#[derive(Default)]
+struct ColumnBuffer {
+    range: Option<(usize, File)>,
+    bytes: Vec<u8>,
 }
 
 impl std::ops::Deref for Columns {
@@ -758,7 +768,21 @@ impl std::ops::Deref for Columns {
 }
 
 impl Columns {
-    fn open(dir: &Path, perm: Perm, allowance: usize) -> Result<Self> {
+    fn open(
+        dir: &Path,
+        perm: Perm,
+        allowance: usize,
+        full: Option<&crate::format6::writer::full::Full>,
+    ) -> Result<Self> {
+        if let Some(full) = full {
+            let index = full.index(perm, allowance)?;
+            return Ok(Self {
+                positional_ranges: index.disk_bytes() > allowance as u64,
+                index,
+                file: None,
+                resident: None,
+            });
+        }
         let index = PermIndex::open(dir, perm)?;
         let file = (index.disk_bytes() > allowance as u64)
             .then(|| File::open(dir.join(format!("{}.dat", perm.name()))))
@@ -766,11 +790,12 @@ impl Columns {
         Ok(Self {
             index,
             file,
+            positional_ranges: false,
             resident: None,
         })
     }
 
-    fn column(&self, b: usize, c: usize, buf: &mut Vec<u8>) -> Result<crate::index::Col> {
+    fn column(&self, b: usize, c: usize, buf: &mut ColumnBuffer) -> Result<crate::index::Col> {
         if let Some(rows) = &self.resident {
             use super::sort::Row;
             let m = &self.blocks[b];
@@ -781,7 +806,15 @@ impl Columns {
                 .collect::<Vec<_>>();
             return Ok(values.into());
         }
-        let Some(file) = &self.file else {
+        let file = if self.positional_ranges {
+            let (start, path) = self.index.build_member(b);
+            if buf.range.as_ref().is_none_or(|(at, _)| *at != start) {
+                buf.range = Some((start, File::open(path)?));
+            }
+            &buf.range.as_ref().unwrap().1
+        } else if let Some(file) = &self.file {
+            file
+        } else {
             return self.decode_col(b, c);
         };
         let m = &self.blocks[b];
@@ -797,21 +830,9 @@ impl Columns {
         if rows > crate::index::BLOCK_ROWS || len > rows * 32 {
             return Err(bad());
         }
-        buf.resize(len, 0);
-        file.read_exact_at(buf, off)?;
-        let mut out = vec![0; rows];
-        let mut bytes = buf.as_slice();
-        for (s, dst) in out.chunks_mut(self.segs.seg_rows).enumerate() {
-            let (frame, rest) = bytes
-                .split_at_checked(self.segs.frame_len(b, s, c))
-                .ok_or_else(bad)?;
-            crate::index::decode_frame_into(frame, dst)?;
-            bytes = rest;
-        }
-        if !bytes.is_empty() {
-            return Err(bad());
-        }
-        Ok(out.into())
+        buf.bytes.resize(len, 0);
+        file.read_exact_at(&mut buf.bytes, off)?;
+        self.index.decode_block_column(b, c, &buf.bytes)
     }
 }
 
@@ -828,7 +849,7 @@ fn blocks_of(perm: &PermIndex, lo: u64, hi: Option<u64>) -> std::ops::Range<usiz
 /// Rows of one permutation, read block by block, with the columns `cols` decoded.
 struct Rows<'a> {
     perm: &'a Columns,
-    buf: Vec<u8>,
+    buf: ColumnBuffer,
     blocks: std::ops::Range<usize>,
     cols: &'a [usize],
     cur: Vec<crate::index::Col>,
@@ -840,7 +861,7 @@ impl<'a> Rows<'a> {
     fn new(perm: &'a Columns, blocks: std::ops::Range<usize>, cols: &'a [usize]) -> Rows<'a> {
         Rows {
             perm,
-            buf: Vec::new(),
+            buf: ColumnBuffer::default(),
             blocks,
             cols,
             cur: Vec::new(),
@@ -1319,14 +1340,64 @@ mod tests {
             w.push([i, i % 5, u64::MAX - i, 0]).unwrap();
         }
         w.finish(dir.path(), Perm::Spo).unwrap();
-        let cols = Columns::open(dir.path(), Perm::Spo, 0).unwrap();
+        let cols = Columns::open(dir.path(), Perm::Spo, 0, None).unwrap();
         assert!(cols.file.is_some());
-        let mut buf = Vec::new();
+        let mut buf = ColumnBuffer::default();
         for block in 0..cols.blocks.len() {
             for column in 0..4 {
                 assert_eq!(
                     cols.column(block, column, &mut buf).unwrap(),
                     cols.decode_col(block, column).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn positional_statistics_follow_range_offsets_and_restore_grid_labels() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir_in(root.path()).unwrap();
+        let mut meta = crate::builder::IndexMeta {
+            terms: 50,
+            quads: 50,
+            created: crate::builder::now_rfc3339(),
+            ..Default::default()
+        };
+        crate::format6::writer::Build {
+            dir: root.path(),
+            scratch: scratch.path(),
+            dataset: uuid::Uuid::new_v4(),
+            generation: 1,
+            shift: 48,
+            interrupt: &|| Ok(()),
+        }
+        .fixture(
+            &mut meta,
+            |i| format!("<urn:s{i:02}").into_bytes(),
+            7,
+            14,
+            crate::builder::VocabCodec::Front,
+        )
+        .unwrap();
+        let index = PermIndex::open_ranges(
+            root.path(),
+            Perm::Spo,
+            meta.directory.as_deref().unwrap(),
+            &mut crate::budgeted::Unlimited,
+        )
+        .unwrap();
+        let cols = Columns {
+            index,
+            file: None,
+            positional_ranges: true,
+            resident: None,
+        };
+        let mut buf = ColumnBuffer::default();
+        for block in (0..cols.blocks.len()).rev() {
+            for c in 0..4 {
+                assert_eq!(
+                    cols.column(block, c, &mut buf).unwrap(),
+                    cols.decode_col(block, c).unwrap()
                 );
             }
         }

@@ -171,8 +171,31 @@ pub fn load_dataset(path: &Path, iri_mode: IriMode) -> Result<Dataset> {
     Ok(ds)
 }
 
+pub(super) fn worker_count(requested: usize) -> usize {
+    sparkles_budget::cpu::CpuProfile::BackgroundOnline
+        .with_override(requested)
+        .threads()
+}
+
+/// Bound both the parser and the parallel transforms that consume its results.
+pub(super) fn with_workers<T: Send>(
+    requested: usize,
+    work: impl FnOnce(usize) -> Result<T> + Send,
+) -> Result<T> {
+    let threads = worker_count(requested);
+    if rayon::current_thread_index().is_some() && rayon::current_num_threads() == threads {
+        return work(threads);
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("ontology-{i}"))
+        .build()
+        .map_err(|e| Error::Io(std::io::Error::other(e)))?
+        .install(|| work(threads))
+}
+
 impl OntologyFile {
-    /// Read `path` as `req` asks, parsing on up to `threads` threads (0: one per core),
+    /// Read `path` as `req` asks, parsing on up to `threads` threads (zero uses the background CPU policy),
     /// or `None` when the store path reads the file instead (see the module).
     pub fn read(
         path: &Path,
@@ -197,10 +220,18 @@ impl OntologyFile {
         let Ok(src) = Source::from_path(path, None) else {
             return Ok(None);
         };
-        let threads = match threads {
-            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
-            n => n,
-        };
+        with_workers(threads, |threads| {
+            Self::read_source(path, req, threads, iri_mode, src)
+        })
+    }
+
+    fn read_source(
+        path: &Path,
+        req: &OntologyRequest,
+        threads: usize,
+        iri_mode: IriMode,
+        src: Source,
+    ) -> Result<Option<Self>> {
         let name = path.display().to_string();
         let file = match src.format {
             RdfSyntax::OwlFunctional if req.mode == Mode::Lenient => {
@@ -572,8 +603,13 @@ impl OntologyFile {
             rules.avoid_collision(&mut out, seen.borrow().as_ref());
             out
         };
-        let (classification, excluded) =
-            super::classify::classify_once_working(&axioms, c, &opts, dropped, &unmapped, &work)?;
+        let request = ClassifyRequest {
+            threads: worker_count(c.threads),
+            ..c.clone()
+        };
+        let (classification, excluded) = super::classify::classify_once_working(
+            &axioms, &request, &opts, dropped, &unmapped, &work,
+        )?;
         if c.strict && !classification.complete {
             return Err(super::classify::refuse_strict(
                 &classification,

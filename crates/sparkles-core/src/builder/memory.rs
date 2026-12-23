@@ -12,7 +12,7 @@ const BASE_BYTES: usize = 2816 * MIB;
 const SMALL_HOST_CAP: u64 = 2560 << 20;
 const AUTO_MAX_BYTES: u64 = 16 << 30;
 
-pub(super) fn exceeded(limit: usize, requested: usize) -> Error {
+pub(crate) fn exceeded(limit: usize, requested: usize) -> Error {
     Error::BudgetExceeded(Budget {
         kind: BudgetKind::Memory,
         limit: limit as u64,
@@ -73,7 +73,10 @@ impl BuildPlan {
         // A full slot has 16 MiB of quads, 8 wide, 32 key bytes, 8 offsets,
         // 10 hash table, 8 rank/order and 8 hot pairs. Leave growth room,
         // plus 24 MiB of flush scratch. Scale down a lone slot on small hosts.
-        let workers = opts.threads.clamp(1, 12).min((bytes / (235 * MIB)).max(1));
+        let workers = opts
+            .worker_limit(false)
+            .min(12)
+            .min((bytes / (235 * MIB)).max(1));
         let share = |mib: usize| bytes / (BASE_BYTES / MIB) * mib;
         let remappers = (bytes / (224 * MIB)).clamp(1, 12);
         // Budget at most half the plan for parser slots at 120 bytes per
@@ -128,9 +131,9 @@ impl BuildPlan {
             hot_key_bytes,
             workers,
             flush_group: (bytes / (112 * MIB) / workers).clamp(1, 4),
-            remappers,
+            remappers: remappers.min(workers),
             fan_in: (bytes / (176 * MIB)).clamp(2, 16),
-            orders: (bytes / (640 * MIB)).clamp(1, 4),
+            orders: (bytes / (640 * MIB)).clamp(1, workers.min(4)),
         };
         opts.threads = workers;
         Ok(plan)

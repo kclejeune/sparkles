@@ -475,6 +475,9 @@ pub(crate) struct Track {
     pub rebuilding: AtomicUsize,
     /// a compaction is running
     pub running: AtomicBool,
+    // A one-shot test estimate follows this store onto its build pool.
+    #[cfg(test)]
+    node_set_estimate: AtomicU64,
     /// the generation number a background compaction builds (0: none)
     pub reserved: AtomicU32,
     /// Only the embedded scheduler holds a strong registration.
@@ -493,6 +496,8 @@ impl Track {
             last_commit_ms: AtomicI64::new(last.unwrap_or(NONE)),
             rebuilding: AtomicUsize::new(0),
             running: AtomicBool::new(false),
+            #[cfg(test)]
+            node_set_estimate: AtomicU64::new(0),
             reserved: AtomicU32::new(0),
             scheduler: Mutex::default(),
             settings: Mutex::new(CompactionSettings::default()),
@@ -623,7 +628,7 @@ impl Drop for Rebuilding<'_> {
 pub struct CompactOptions {
     /// Opt in to Format 6. Only a Format 6 base can share its immutable ranges.
     pub format6: bool,
-    /// threads for the build (`None`: the global pool, every core)
+    /// threads for the build (`None` uses the background CPU policy)
     pub threads: Option<usize>,
     /// lower the build threads' priority (Linux: nice 10)
     pub low_priority: bool,
@@ -1596,7 +1601,10 @@ impl Store {
         }
         self.failpoint("compact-started");
         let tb = Instant::now();
-        let pool = build_pool(o, self.opts.build.threads)?;
+        let threads = o
+            .threads
+            .map_or_else(|| self.opts.build.worker_limit(true), |n| n.max(1));
+        let pool = build_pool(o, threads)?;
         let mode = o
             .partial
             .unwrap_or_else(|| self.compaction.settings.lock().partial.unwrap_or_default());
@@ -1605,12 +1613,9 @@ impl Store {
                 .build_relinked(main, source, &snap0, &dir, &name, next_bnode, o)
                 .map(|meta| (meta, How::Relink)),
             None => {
-                let build = build.expect("a rebuild has captured build options");
-                let write = || self.build_new(&snap0, &dir, next_bnode, o, mode, build);
-                match &pool {
-                    Some(p) => p.install(write),
-                    None => write(),
-                }
+                let mut build = build.expect("a rebuild has captured build options");
+                build.threads = threads;
+                pool.install(|| self.build_new(&snap0, &dir, next_bnode, o, mode, build))
             }
         }?;
         let mut build = tb.elapsed();
@@ -1651,10 +1656,7 @@ impl Store {
         let prepare_geo = || {
             let base_only = self.base_snapshot(&gen_, base.seq);
             let stop = || cancelled();
-            match &pool {
-                Some(p) => p.install(|| self.prebuild_geo(&base_only, &snap0, &stop)),
-                None => self.prebuild_geo(&base_only, &snap0, &stop),
-            }
+            pool.install(|| self.prebuild_geo(&base_only, &snap0, &stop))
         };
         let tg = Instant::now();
         let geo = prepare_geo();
@@ -1665,10 +1667,7 @@ impl Store {
             let tv = Instant::now();
             let base_only = self.base_snapshot(&gen_, base.seq);
             let stop = || cancelled();
-            match &pool {
-                Some(p) => p.install(|| self.prebuild_vectors(&base_only, &snap0, base.seq, &stop)),
-                None => self.prebuild_vectors(&base_only, &snap0, base.seq, &stop),
-            }
+            pool.install(|| self.prebuild_vectors(&base_only, &snap0, base.seq, &stop));
             build += tv.elapsed();
         }
         self.failpoint("compact-indexed");
@@ -2235,9 +2234,6 @@ impl Store {
         mut bopts: crate::builder::BuildOptions,
     ) -> Result<IndexMeta> {
         bopts.first_bnode = next_bnode;
-        if let Some(t) = o.threads {
-            bopts.threads = t.max(1);
-        }
         let peer_stop = Arc::new(AtomicBool::new(false));
         #[cfg(any(test, feature = "failpoints"))]
         let (pos_pacing_state, on_pacing_enter) = {
@@ -2538,15 +2534,11 @@ impl Store {
     }
 }
 
-/// The thread pool a compaction builds in: its own when `o` limits the threads or
-/// lowers their priority (`None`: the global pool). `threads` is the default count.
-fn build_pool(o: &CompactOptions, threads: usize) -> Result<Option<rayon::ThreadPool>> {
-    if o.threads.is_none() && !o.low_priority {
-        return Ok(None);
-    }
+/// Keep parallel iterators within the same limit as the compaction workers.
+fn build_pool(o: &CompactOptions, threads: usize) -> Result<rayon::ThreadPool> {
     let low = o.low_priority;
     rayon::ThreadPoolBuilder::new()
-        .num_threads(o.threads.unwrap_or(threads).max(1))
+        .num_threads(threads)
         .thread_name(|i| format!("compact-{i}"))
         .start_handler(move |_| {
             if low {
@@ -2554,7 +2546,6 @@ fn build_pool(o: &CompactOptions, threads: usize) -> Result<Option<rayon::Thread
             }
         })
         .build()
-        .map(Some)
         .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))
 }
 
@@ -2771,8 +2762,6 @@ mod streaming_full {
 
     #[cfg(any(test, feature = "failpoints"))]
     std::thread_local! {
-        #[cfg(test)]
-        pub(super) static NODE_SET_ESTIMATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static CURRENT_PERM: std::cell::Cell<Option<Perm>> = const { std::cell::Cell::new(None) };
     }
 
@@ -5060,7 +5049,12 @@ mod streaming_full {
                 )
                 .saturating_add(shared_sig_items.saturating_mul(32));
             #[cfg(test)]
-            let shared_sets_bytes = shared_sets_bytes.max(NODE_SET_ESTIMATE.take());
+            let shared_sets_bytes = shared_sets_bytes.max(
+                store
+                    .compaction
+                    .node_set_estimate
+                    .swap(0, Ordering::Relaxed),
+            );
             let per_worker_entries =
                 usize::try_from(total_nodes.min(admitted_cap.saturating_mul(2)))
                     .unwrap_or(usize::MAX);
@@ -6413,7 +6407,8 @@ mod tests {
         let snap = store.snapshot();
         let out = dir.path().join("stage");
         let interrupt: crate::builder::InterruptFn = Arc::new(|| Ok(()));
-        streaming_full::NODE_SET_ESTIMATE.set(256 << 20);
+        let estimate = &store.compaction.node_set_estimate;
+        estimate.store(256 << 20, Ordering::Relaxed);
         assert!(
             store
                 .build_merged(
@@ -6426,9 +6421,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(streaming_full::NODE_SET_ESTIMATE.take(), 0);
+        assert_eq!(estimate.load(Ordering::Relaxed), 0);
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
-        streaming_full::NODE_SET_ESTIMATE.set(256 << 20);
+        estimate.store(256 << 20, Ordering::Relaxed);
         let options = CompactOptions {
             partial: Some(PartialMode::Off),
             ..Default::default()
@@ -6440,11 +6435,11 @@ mod tests {
             }),
             Err(Error::BudgetExceeded(_))
         ));
-        assert_eq!(streaming_full::NODE_SET_ESTIMATE.take(), 0);
+        assert_eq!(estimate.load(Ordering::Relaxed), 0);
         assert_eq!(snap.commit, store.snapshot().commit);
-        streaming_full::NODE_SET_ESTIMATE.set(256 << 20);
+        estimate.store(256 << 20, Ordering::Relaxed);
         assert_eq!(store.compact_with(&options).unwrap().quads, 2);
-        assert_eq!(streaming_full::NODE_SET_ESTIMATE.take(), 0);
+        assert_eq!(estimate.load(Ordering::Relaxed), 0);
         assert_eq!(
             crate::check::check(&root, &Default::default())
                 .unwrap()

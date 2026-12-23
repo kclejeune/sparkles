@@ -237,7 +237,7 @@ pub(super) fn merge(
     tmp: &Path,
     parts: &[Partial],
     plan: BuildPlan,
-    mut vocab: VocabWriter,
+    mut vocab: Vocabulary<'_>,
     stats: &TmpBytes,
     disk: &ParseDisk,
     check: &dyn Fn() -> Result<()>,
@@ -299,7 +299,7 @@ pub(super) fn merge(
     out.writer.write_all(MAP)?;
     let mut last = Vec::new();
     tournament(&mut inputs, None, check, |c| {
-        if vocab.is_empty() || last != c.key {
+        if vocab.len() == 0 || last != c.key {
             if c.key < last {
                 return Err(Error::Corrupt("unsorted vocabulary run".into()));
             }

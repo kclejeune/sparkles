@@ -1,9 +1,11 @@
-//! Full Format 6 build. The sort and statistics pass already uses final labels.
-//! Its scratch permutations have normal IDs, just like the external sort runs.
+//! Format 6 member installation and directory publication.
+pub(crate) mod full;
 use super::*;
+#[cfg(test)]
+use crate::vocab::VocabRank;
 use crate::{
     index::{BLOCK_ROWS, PermIndex, PermWriter},
-    vocab::{Vocab, VocabRank, VocabWriter, fsst},
+    vocab::{Vocab, VocabWriter, fsst},
 };
 pub(crate) fn shift(n: u64) -> Result<u8> {
     if n >= 1 << 60 {
@@ -49,13 +51,6 @@ pub(crate) struct Build<'a> {
     pub shift: u8,
     pub interrupt: &'a dyn Fn() -> Result<()>,
 }
-/// Full builds retain source block boundaries. New partial ranges pack
-/// consecutive rows into full blocks except for the last one.
-pub(crate) enum RangeShape {
-    SourceBlocks(usize),
-    PackedRows(u64),
-}
-
 impl Build<'_> {
     pub(crate) fn origin(&self, build: Uuid, slot: usize) -> Result<Origin> {
         Ok(Origin {
@@ -75,20 +70,15 @@ impl Build<'_> {
         build: Uuid,
         slot: usize,
         bounds: (Key, Key),
-        shape: RangeShape,
+        expected: u64,
     ) -> Result<Range> {
         let codec = writer.codec();
-        let rows = writer.finish(self.scratch, perm)?;
+        let (rows, blocks) = writer.finish_with_blocks(self.scratch, perm)?;
+        if rows != expected {
+            return Err(bad("range count"));
+        }
+        let blocks = u32::try_from(blocks).map_err(|_| bad("block count"))?;
         let owner = self.origin(build, slot)?;
-        let blocks = match shape {
-            RangeShape::SourceBlocks(n) => u32::try_from(n).map_err(|_| bad("range blocks"))?,
-            RangeShape::PackedRows(expected) => {
-                if rows != expected {
-                    return Err(bad("range count"));
-                }
-                u32::try_from(rows.div_ceil(BLOCK_ROWS as u64)).map_err(|_| bad("block count"))?
-            }
-        };
         let stem = owner.stem(perm.name());
         let install = |ext| self.install(&self.scratch.join(perm.name()), &stem, ext);
         Ok(Range {
@@ -104,10 +94,6 @@ impl Build<'_> {
         })
     }
 
-    pub fn finish(&self, m: &mut IndexMeta) -> Result<()> {
-        let (terms, blocks) = targets(m.terms, m.quads);
-        self.partition(m, terms, blocks)
-    }
     pub(crate) fn install(&self, from: &Path, stem: &str, ext: &str) -> Result<File> {
         let path = self.dir.join(stem).with_extension(ext);
         fs::rename(from.with_extension(ext), &path)?;
@@ -135,128 +121,14 @@ impl Build<'_> {
             VocabWriter::create(self.scratch)?
         })
     }
-    pub(crate) fn partition(&self, m: &mut IndexMeta, target: u64, blocks: u64) -> Result<()> {
-        let build = Uuid::new_v4();
-        let codec = if m.terms > 0 && m.has_feature(crate::builder::FEATURE_FSST_VOCAB) {
-            VocabCodec::Fsst
-        } else {
-            VocabCodec::Front
-        };
-        let mut partitions = Vec::new();
-        let mut fence_bytes = 0usize;
-        let mut base = 0;
-        let vocab = Vocab::open_codec(self.dir, m.has_feature(crate::builder::FEATURE_FSST_VOCAB))?;
-        let key = |i| {
-            vocab
-                .get(VocabRank(i))
-                .ok_or_else(|| bad("missing build key"))
-        };
-        while base < m.terms {
-            (self.interrupt)()?;
-            let mut end = (base + target).min(m.terms);
-            // Prefer short adjacent occupied fences near the nominal cut.
-            if end < m.terms && target >= 1024 {
-                let mut best = usize::MAX;
-                let nominal = end;
-                for i in 0..32 {
-                    let cut = nominal - i * 16;
-                    let cost = key(cut - 1)?.len() + key(cut)?.len();
-                    if cost < best {
-                        best = cost;
-                        end = cut;
-                    }
-                    if cost <= 128 {
-                        break;
-                    }
-                }
-            }
-            let first = key(base)?;
-            let last = key(end - 1)?;
-            fence_bytes = fence_bytes
-                .saturating_add(first.len())
-                .saturating_add(last.len());
-            if fence_bytes > LIMIT as usize / 2 {
-                return Err(bad("partition keys exceed meta.json limit"));
-            }
-            let source = if base == 0 && end == m.terms {
-                self.dir.join("vocab")
-            } else {
-                let mut w = self.vocab_writer(codec, base, end, key)?;
-                for i in base..end {
-                    if i % 4096 == 0 {
-                        (self.interrupt)()?;
-                    }
-                    w.push(&key(i)?)?;
-                }
-                w.finish()?;
-                self.scratch.join("vocab")
-            };
-            let owner = self.origin(build, partitions.len())?;
-            let stem = owner.stem("v");
-            let file = |ext| self.install(&source, &stem, ext);
-            partitions.push(Partition {
-                owner,
-                first: key_hex(&first),
-                last: key_hex(&last),
-                terms: end - base,
-                first_id: (base + 1) << self.shift,
-                last_id: end << self.shift,
-                grid_start: base + 1,
-                grid_count: end - base,
-                exceptions: 0,
-                codec,
-                dat: file("dat")?,
-                off: file("off")?,
-                idx: file("idx")?,
-                fsst: (codec == VocabCodec::Fsst)
-                    .then(|| file("fsst"))
-                    .transpose()?,
-                num: source
-                    .with_extension("num")
-                    .try_exists()?
-                    .then(|| file("num"))
-                    .transpose()?,
-                ids: None,
-            });
-            base = end;
-        }
-        drop(vocab);
-        for ext in ["dat", "idx", "off", "num", "fsst"] {
-            let path = self.dir.join("vocab").with_extension(ext);
-            if path.try_exists()? {
-                fs::remove_file(path)?;
-            }
-        }
-        let mut permutations = Permutations::default();
-        for (perm, out) in permutations.outputs() {
-            let input = PermIndex::open(self.dir, perm)?;
-            let mut b = 0;
-            for chunk in input.blocks.chunks(blocks as usize) {
-                let mut writer = PermWriter::create(self.scratch, perm)?;
-                writer.shift = self.shift;
-                for _ in chunk {
-                    (self.interrupt)()?;
-                    let block = input.decode_block(b)?;
-                    for row in 0..block.len() {
-                        writer.push(block.key(row))?;
-                    }
-                    writer.end_block()?;
-                    b += 1;
-                }
-                out.push(self.finish_range(
-                    writer,
-                    perm,
-                    build,
-                    out.len(),
-                    (chunk[0].first, chunk.last().unwrap().last),
-                    RangeShape::SourceBlocks(chunk.len()),
-                )?);
-            }
-            drop(input);
-            for ext in ["dat", "meta", "seg"] {
-                fs::remove_file(self.dir.join(perm.name()).with_extension(ext))?;
-            }
-        }
+    fn publish(
+        &self,
+        m: &mut IndexMeta,
+        build: Uuid,
+        partitions: Vec<Partition>,
+        permutations: Permutations,
+    ) -> Result<()> {
+        let codec = partitions.first().map_or(VocabCodec::Front, |p| p.codec);
         let file = |name: &str| File::read(&self.dir.join(name), self.interrupt);
         let d = Directory {
             build,
@@ -313,25 +185,8 @@ mod tests {
         let scratch = tempfile::tempdir_in(dir).unwrap();
         let n = 70;
         let g = shift(n).unwrap();
-        let mut w = VocabWriter::create(dir).unwrap();
         let key = |r: u64| format!("<urn:test:{r:03}").into_bytes();
-        for i in 0..n {
-            w.push(&key(i)).unwrap();
-        }
-        w.finish().unwrap();
         let id = |r: u64| Id::new(Tag::Vocab, (r + 1) << g);
-        for p in Perm::ALL {
-            let mut w = PermWriter::create(dir, p).unwrap();
-            for i in 0..n {
-                w.push(p.to_key(&[id(i), id(0), id(i), Id::DEFAULT_GRAPH]))
-                    .unwrap();
-                if i % 9 == 8 {
-                    w.end_block().unwrap();
-                }
-            }
-            w.finish(dir, p).unwrap();
-        }
-        fs::write(dir.join("stats.json"), b"{}").unwrap();
         let mut m = IndexMeta {
             quads: n,
             terms: n,
@@ -346,7 +201,7 @@ mod tests {
             shift: g,
             interrupt: &|| Ok(()),
         }
-        .partition(&mut m, 16, 2)
+        .fixture(&mut m, key, 9, 18, VocabCodec::Fsst)
         .unwrap();
         fs::write(dir.join("meta.json"), serde_json::to_vec(&m).unwrap()).unwrap();
         assert!(m.directory.as_ref().unwrap().partitions.len() > 1);

@@ -141,12 +141,233 @@ pub(super) fn parse<S: LineSink>(
         )?;
         return Ok(BTreeMap::new());
     }
+    if workers > 1
+        && !src.lenient
+        && matches!(src.data, SourceData::Reader(_))
+        && src.parse_mode != crate::io::ParseMode::Buffered
+        && stream_workers(plan) > 1
+    {
+        // ReaderSource is one-shot. Use the loader's decoded-reader hook
+        // so probing, compression, cancellation and byte budgets stay intact.
+        // The adapter consumes the stream and leaves EOF for the outer parser.
+        input.parse_mode = crate::io::ParseMode::Auto;
+        let mut parsed = Ok(());
+        sparkles_io::io::parse_line_stream_ref(
+            &input,
+            1,
+            |reader| {
+                parsed = parallel_reader(src, reader, stream_workers(plan), limit, &make_sink);
+                Box::new(io::empty())
+            },
+            || SinkAdapter(make_sink()),
+        )?;
+        return parsed.map(|()| BTreeMap::new());
+    }
     sparkles_io::io::parse_line_stream_ref(
         &input,
         workers,
         |inner| Box::new(Lines::new(inner, limit, src.lenient)),
         || SinkAdapter(make_sink()),
     )
+}
+
+// One ordinary buffer per encoder, one read block and one long-record
+// extension. The dispatcher waits for an extended buffer before reading
+// another. Even the smallest two-worker plan can admit the full record.
+const CHUNK: usize = 512 << 10;
+const READ: usize = 128 << 10;
+const SLOT: usize = CHUNK + READ + 1;
+
+fn stream_workers(plan: BuildPlan) -> usize {
+    let spare = plan
+        .share(128)
+        .saturating_sub(READ + CHUNK + record_limit(plan) + 2);
+    plan.workers.min(spare / SLOT)
+}
+
+fn fill(reader: &mut impl io::BufRead, bytes: &mut Vec<u8>, limit: usize) -> io::Result<()> {
+    bytes.clear();
+    loop {
+        let part = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if part.is_empty() {
+            return Ok(());
+        }
+        // After the target, stop at the first terminator. Lines has already
+        // checked the record length, so only one record can extend the slot.
+        let start = CHUNK.saturating_sub(bytes.len()).saturating_sub(1);
+        let end = part
+            .get(start..)
+            .and_then(|p| memchr::memchr2(b'\r', b'\n', p))
+            .map(|n| start + n + 1);
+        let n = end.unwrap_or(part.len());
+        if bytes.len() + n + 1 > bytes.capacity() {
+            bytes.reserve_exact(CHUNK + limit + 2 - bytes.len());
+        }
+        bytes.extend_from_slice(&part[..n]);
+        reader.consume(n);
+        if end.is_some() {
+            if bytes.last() == Some(&b'\r') {
+                loop {
+                    match reader.fill_buf() {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Ok([b'\n', ..]) => {
+                            bytes.push(b'\n');
+                            reader.consume(1);
+                        }
+                        other => {
+                            other?;
+                        }
+                    }
+                    break;
+                }
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn parse_chunk(
+    src: &Source,
+    parser: &oxrdfio::RdfParser,
+    skipped: u64,
+    bytes: &[u8],
+    sink: &mut impl QuadSink,
+) -> Result<()> {
+    sparkles_io::nesting::check(src.format.rdf().unwrap(), bytes, &src.name)?;
+    for quad in parser.clone().for_slice(bytes) {
+        sink.quad(quad.map_err(|e| {
+            let mut message = e.to_string();
+            if let Some(loc) = e.location() {
+                // Change only the location prefix, never the offending text.
+                for line in [loc.end.line, loc.start.line] {
+                    let from = format!("line {} ", line + 1);
+                    let to = format!("line {} ", skipped + line + 1);
+                    if let Some((prefix, detail)) = message.split_once(": ") {
+                        message = format!("{}: {detail}", prefix.replacen(&from, &to, 1));
+                    }
+                    if loc.start.line == loc.end.line {
+                        break;
+                    }
+                }
+            }
+            crate::Error::RdfParse(format!("{}: {message}", src.name))
+        })?)?;
+    }
+    Ok(())
+}
+
+/// A worker owns one document sink across many chunks. Both queues have one
+/// slot and results are consumed in input order, including at EOF. Dropping
+/// the dispatcher's endpoints on error unblocks every worker before joining.
+fn parallel_reader<S: QuadSink>(
+    src: &Source,
+    reader: impl Read,
+    workers: usize,
+    limit: usize,
+    make_sink: impl Fn() -> S + Sync,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    struct Worker {
+        input: SyncSender<(u64, Vec<u8>)>,
+        output: Receiver<Result<Vec<u8>>>,
+    }
+    impl Worker {
+        fn receive(&self) -> Result<Vec<u8>> {
+            self.output.recv().map_err(|_| super::panicked())?
+        }
+    }
+    let mut parser = oxrdfio::RdfParser::from_format(src.format.rdf().unwrap());
+    if let Some(graph) = &src.graph {
+        parser = parser.with_default_graph(graph.clone());
+    }
+    let mut reader = io::BufReader::with_capacity(READ, Lines::new(reader, limit, false));
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut pool = Vec::<Worker>::new();
+        let mut handles = Vec::new();
+        let mut next = 0;
+        let mut skipped = 0;
+        let mut pending = std::collections::VecDeque::<usize>::new();
+        let mut read_error = None;
+        while !failed.load(Ordering::Relaxed) {
+            let mut bytes = if pending.front() == Some(&next) {
+                pending.pop_front();
+                pool[next].receive()?
+            } else {
+                Vec::with_capacity(SLOT)
+            };
+            if let Err(e) = fill(&mut reader, &mut bytes, limit) {
+                // Earlier dispatched records take precedence over a later
+                // read failure, including a decompressed byte limit.
+                read_error = Some(crate::codec::io_error(e));
+                break;
+            }
+            if bytes.is_empty() {
+                break;
+            }
+            if next == pool.len() {
+                let (input, rx) = sync_channel::<(u64, Vec<u8>)>(1);
+                let (tx, output) = sync_channel(1);
+                let parser = &parser;
+                let failed = &failed;
+                let make_sink = &make_sink;
+                handles.push(
+                    std::thread::Builder::new()
+                        .name(format!("rdf-lines-{next}"))
+                        .spawn_scoped(scope, move || {
+                            let mut sink = make_sink();
+                            for (line, bytes) in rx {
+                                let parsed = parse_chunk(src, parser, line, &bytes, &mut sink);
+                                if let Err(e) = parsed {
+                                    failed.store(true, Ordering::Relaxed);
+                                    let _ = tx.send(Err(e));
+                                    return None;
+                                }
+                                tx.send(Ok(bytes)).ok()?;
+                            }
+                            Some(sink)
+                        })?,
+                );
+                pool.push(Worker { input, output });
+            }
+            let lines = memchr::memchr_iter(b'\n', &bytes).count()
+                + memchr::memchr_iter(b'\r', &bytes)
+                    .filter(|&i| bytes.get(i + 1) != Some(&b'\n'))
+                    .count();
+            let extended = bytes.capacity() > SLOT;
+            pool[next]
+                .input
+                .send((skipped, bytes))
+                .map_err(|_| super::panicked())?;
+            pending.push_back(next);
+            skipped += lines as u64;
+            next = (next + 1) % workers;
+            if extended {
+                while let Some(i) = pending.pop_front() {
+                    pool[i].receive()?;
+                }
+            }
+        }
+        while let Some(i) = pending.pop_front() {
+            pool[i].receive()?;
+        }
+        drop(pool);
+        if let Some(e) = read_error {
+            return Err(e);
+        }
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| super::panicked())?
+                .ok_or_else(super::panicked)?
+                .finish()?;
+        }
+        Ok(())
+    })
 }
 
 fn stream_limit(src: &Source, plan: BuildPlan) -> Result<Option<usize>> {
@@ -254,6 +475,158 @@ mod tests {
         ] {
             assert!(iris(line.as_bytes(), false).is_none());
         }
+    }
+
+    fn stdin(format: RdfFormat, bytes: Vec<u8>) -> Source {
+        let mut src = Source::from_reader(io::Cursor::new(bytes), format, None);
+        src.name = "<stdin>".into();
+        src.base = Some("file:///stdin".into());
+        src.parse_mode = ParseMode::Streaming;
+        src
+    }
+
+    #[test]
+    fn streaming_reader_reuses_bounded_workers_even_inside_rayon() {
+        use std::sync::atomic::AtomicUsize;
+        struct Sink<'a>(&'a AtomicUsize);
+        impl QuadSink for Sink<'_> {
+            fn quad(&mut self, _: oxrdf::Quad) -> Result<()> {
+                assert!(
+                    std::thread::current()
+                        .name()
+                        .unwrap()
+                        .starts_with("rdf-lines-")
+                );
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn finish(self) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl LineSink for Sink<'_> {
+            fn iris(&mut self, _: [&str; 3], _: Option<&str>) -> Result<()> {
+                unreachable!()
+            }
+        }
+        let mut opts = BuildOptions::new().with_threads(12);
+        let plan = BuildPlan::for_bytes(&mut opts, 470 * MIB).unwrap();
+        assert_eq!(stream_workers(plan), 2);
+        let row = "_:x <urn:p> _:x .\n#";
+        let chunk = format!("{row}{}\r\n", "a".repeat(CHUNK - row.len() - 1));
+        let src = stdin(RdfFormat::NTriples, chunk.repeat(5).into_bytes());
+        let rows = AtomicUsize::new(0);
+        let sinks = AtomicUsize::new(0);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                parse(&src, plan, 1, || {
+                    sinks.fetch_add(1, Ordering::Relaxed);
+                    Sink(&rows)
+                })
+                .unwrap();
+            });
+        assert_eq!(rows.load(Ordering::Relaxed), 5);
+        assert_eq!(sinks.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn stdin_blank_nodes_span_chunks_and_stay_local_to_one_source() {
+        for format in [RdfFormat::NTriples, RdfFormat::NQuads] {
+            let g = if format == RdfFormat::NQuads {
+                " _:x"
+            } else {
+                ""
+            };
+            let text = format!(
+                "_:x <urn:p> _:x{g} .\r\n#{}\r_:x <urn:q> \"雪\"{g} .\n#{}\n_:x <urn:p> _:x{g} .",
+                "a".repeat(CHUNK),
+                "b".repeat(2 * MIB)
+            );
+            let out = tempfile::tempdir().unwrap();
+            let mut opts = BuildOptions::new()
+                .with_threads(2)
+                .with_memory_budget(512 << 20);
+            // Force several spills, including identical rows in distinct chunks.
+            opts.batch_quads = Some(1);
+            opts.sort_mem_quads = Some(2);
+            let builder = Builder::new(out.path(), opts).unwrap();
+            for data in [text.as_bytes().to_vec(), gzip(text.as_bytes())] {
+                builder.add_source(&stdin(format, data)).unwrap();
+            }
+            let meta = builder.finish_format6(uuid::Uuid::new_v4(), 1).unwrap();
+            assert_eq!((meta.quads, meta.next_bnode), (4, 2));
+            for perm in Perm::ALL {
+                let index = crate::index::PermIndex::open(out.path(), perm).unwrap();
+                assert_eq!(index.rows, 4);
+                assert!(!out.path().join(format!("{}.dat", perm.name())).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn stdin_preserves_worker_errors_and_record_admission() {
+        let out = tempfile::tempdir().unwrap();
+        let opts = BuildOptions::new()
+            .with_threads(2)
+            .with_memory_budget(512 << 20);
+        let builder = Builder::new(out.path(), opts.clone())
+            .unwrap()
+            .with_interrupt(Arc::new(|| Err(Error::Cancelled)));
+        let data = "<urn:s> <urn:p> <urn:o> .\n".repeat(2 * CHUNK / 24);
+        let src = stdin(RdfFormat::NTriples, data.into_bytes());
+        assert!(matches!(
+            builder.add_source_classified(&src),
+            Err(AddSourceError::Sink(Error::Cancelled))
+        ));
+        assert!(builder.finish().is_err());
+        let out = tempfile::tempdir().unwrap();
+        let builder = Builder::new(out.path(), opts).unwrap();
+        let mut src = Source::from_decoded_reader(
+            io::repeat(b'#').take((16 * MIB + 1) as u64),
+            RdfFormat::NQuads,
+            None,
+        );
+        src.parse_mode = ParseMode::Streaming;
+        assert!(
+            matches!(builder.add_source_classified(&src), Err(AddSourceError::Source(Error::BudgetExceeded(b))) if b.kind == BudgetKind::Memory && b.limit == 16 << 20)
+        );
+        assert!(builder.finish().is_err());
+    }
+
+    #[test]
+    fn stdin_reports_document_lines_and_refuses_over_budget_streams() {
+        let text = format!(
+            "#{}\r\n\r#雪\n_:x <urn:p> _:x .\ninvalid .\n",
+            "a".repeat(CHUNK - 2)
+        );
+        let parse = |threads, max| {
+            let out = tempfile::tempdir().unwrap();
+            let mut src = stdin(RdfFormat::NTriples, gzip(text.as_bytes()));
+            src.max_decompressed = max;
+            let builder = Builder::new(
+                out.path(),
+                BuildOptions::new()
+                    .with_threads(threads)
+                    .with_memory_budget(512 << 20),
+            )
+            .unwrap();
+            let err = builder.add_source(&src).unwrap_err();
+            assert!(builder.finish().is_err());
+            assert!(!out.path().join("meta.json").exists());
+            err
+        };
+        let parallel = parse(2, None).to_string();
+        assert_eq!(parallel, parse(1, None).to_string());
+        assert!(
+            parallel.contains("<stdin>") && parallel.contains("line 5 "),
+            "{parallel}"
+        );
+        assert!(
+            matches!(parse(2, Some(123)), Error::BudgetExceeded(e) if e.kind == BudgetKind::DecompressedBytes)
+        );
     }
 
     fn fixture(path: &Path, nq: bool) {

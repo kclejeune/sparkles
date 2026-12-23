@@ -161,12 +161,21 @@ impl PermIndex {
         d: &Directory,
         control: &mut C,
     ) -> Result<Self> {
+        Self::open_members(dir, perm, d.shift, d.permutations.get(perm), control)
+    }
+
+    pub(crate) fn open_members<C: crate::budgeted::BudgetControl>(
+        dir: &Path,
+        perm: Perm,
+        shift: u8,
+        ranges: &[Range],
+        control: &mut C,
+    ) -> Result<Self> {
         let dir = dir.canonicalize()?;
         let mut metadata = crate::format6::mappings::Metadata::default();
         let mut blocks: Vec<BlockMeta> = Vec::new();
         let mut segments = Segments::empty();
         let mut members = Vec::new();
-        let ranges = d.permutations.get(perm);
         let range_bytes = (size_of::<Member>()
             + size_of::<Physical>()
             + size_of::<Segments>()
@@ -189,18 +198,20 @@ impl PermIndex {
         let bytes = (count as u64)
             .checked_mul(size_of::<BlockMeta>() as u64)
             .ok_or_else(|| bad("block directory size"))?;
-        let shared =
-            LIVE.lock()
-                .iter()
-                .filter_map(Weak::upgrade)
-                .find_map(|reader| {
-                    (reader.perm == perm
-                        && reader.members.len() == ranges.len()
-                        && reader.members.iter().zip(ranges).all(|(m, r)| {
-                            m.physical.shift == d.shift && m.physical.descriptor == *r
-                        }))
-                    .then(|| reader.directory.clone())
-                });
+        let shared = LIVE
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find_map(|reader| {
+                (reader.perm == perm
+                    && reader.members.len() == ranges.len()
+                    && reader
+                        .members
+                        .iter()
+                        .zip(ranges)
+                        .all(|(m, r)| m.physical.shift == shift && m.physical.descriptor == *r))
+                .then(|| reader.directory.clone())
+            });
         let mut charge = crate::format6::mappings::Metadata::default();
         if shared.is_some() {
             control.charge(bytes)?;
@@ -322,7 +333,7 @@ impl PermIndex {
             let id = (r.owner.build, r.owner.slot, perm);
             let mut table = SHARED.lock();
             let physical = if let Some(old) = table.get(&id).and_then(Weak::upgrade) {
-                if old.descriptor != *r || old.shift != d.shift {
+                if old.descriptor != *r || old.shift != shift {
                     return Err(bad("conflicting shared range"));
                 }
                 old
@@ -332,7 +343,7 @@ impl PermIndex {
                 }
                 let p = Arc::new(Physical {
                     descriptor: r.clone(),
-                    shift: d.shift,
+                    shift,
                     uid: next_uid(),
                 });
                 table.insert(id, Arc::downgrade(&p));
@@ -376,10 +387,16 @@ impl PermIndex {
             segs: Arc::new(segments),
             data: None,
             uid: next_uid(),
-            shift: d.shift,
+            shift,
             ranges: Some(ranges),
         })
     }
+    /// Only for local, unpublished members owned by the current build.
+    pub(crate) fn build_member(&self, b: usize) -> (usize, &Path) {
+        let member = self.ranges.as_ref().expect("partitioned build").member(b);
+        (member.start, &member.path)
+    }
+
     /// Check each touched range once, before its first output block. Keep the
     /// verified data mapping pinned so every decode and patch sees that inode,
     /// including when the tier cache evicts the file during the rewrite.

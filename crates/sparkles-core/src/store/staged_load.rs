@@ -998,7 +998,8 @@ impl Store {
         let mut remaining = allowance - fork_bytes;
         // Price the owned rows (at most 256 KiB of term data), their
         // distinct keys, sorted probes and hash table before parsing.
-        let batched = remaining >= 16 << 20 && self.opts.build.threads > 1;
+        let batched =
+            remaining >= 16 << 20 && self.opts.build.worker_limit(self.bulk_pool().is_some()) > 1;
         if batched {
             remaining -= 4 << 20;
         }

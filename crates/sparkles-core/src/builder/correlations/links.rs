@@ -48,7 +48,7 @@ impl Sample {
         let mut edges = Vec::with_capacity(n);
         let mut nodes = Vec::with_capacity(2 * n);
         let mut start = 0;
-        let mut buf = Vec::new();
+        let mut buf = super::ColumnBuffer::default();
         let position = |i: usize| ((2 * i + 1) as u128 * rows as u128 / (2 * n) as u128) as u64;
         for (b, meta) in spo.blocks.iter().enumerate() {
             check()?;

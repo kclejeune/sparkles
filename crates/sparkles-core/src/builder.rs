@@ -49,6 +49,7 @@ pub use quad_runs::{
 };
 
 use crate::error::{Error, Result};
+use crate::format6::writer::full::{Full, Output};
 use crate::id::{self, Id, Tag};
 use crate::index::{Key, Perm, PermWriter};
 use crate::io::{QuadSink, Source};
@@ -69,6 +70,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[derive(Clone, Debug)]
 pub struct BuildOptions {
+    /// Worker limit. Zero selects the offline or server policy at admission.
     pub threads: usize,
     /// Working-set memory budget for the bulk build, in bytes (`None`: derived
     /// automatically from physical or cgroup memory capacity).
@@ -110,6 +112,16 @@ impl BuildOptions {
         Self::default()
     }
 
+    pub(crate) fn worker_limit(&self, online: bool) -> usize {
+        use sparkles_budget::cpu::CpuProfile;
+        let profile = if online {
+            CpuProfile::BackgroundOnline
+        } else {
+            CpuProfile::BatchOffline
+        };
+        profile.with_override(self.threads).threads()
+    }
+
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.threads = threads;
         self
@@ -134,7 +146,7 @@ impl BuildOptions {
 impl Default for BuildOptions {
     fn default() -> Self {
         BuildOptions {
-            threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            threads: 0,
             memory_budget: None,
             #[cfg(test)]
             batch_quads: None,
@@ -528,7 +540,10 @@ impl AddSourceError {
 }
 
 pub struct Builder {
-    grid: Option<u8>,
+    full: Option<Full>,
+    workers: std::sync::OnceLock<
+        std::result::Result<Arc<rayon::ThreadPool>, rayon::ThreadPoolBuildError>,
+    >,
     dir: PathBuf,
     tmp: tempfile::TempDir,
     opts: BuildOptions,
@@ -716,6 +731,7 @@ impl Builder {
         opts: &mut BuildOptions,
         pool: Option<&Arc<crate::sparql::pool::QueryPool>>,
     ) -> Result<(BuildPlan, Option<sparkles_budget::MemoryLease>)> {
+        opts.threads = opts.worker_limit(pool.is_some());
         let host = BuildPlan::new(opts)?;
         let Some(pool) = pool else {
             return Ok((host, None));
@@ -746,7 +762,8 @@ impl Builder {
             .rand_bytes(0)
             .tempdir_in(dir)?;
         Ok(Builder {
-            grid: None,
+            full: None,
+            workers: Default::default(),
             dir: dir.to_path_buf(),
             tmp,
             next_bnode: AtomicU64::new(opts.first_bnode),
@@ -1107,6 +1124,27 @@ impl Builder {
         }
     }
 
+    // Encoder flushes can run on scoped reader threads. Keep their parallel
+    // sorts on the same bounded pool as remapping and the final merge. Reuse
+    // a matching caller pool (in particular low-priority compaction).
+    fn worker_pool(&self) -> Result<Option<Arc<rayon::ThreadPool>>> {
+        let count = self.memory.workers;
+        if rayon::current_thread_index().is_some() && rayon::current_num_threads() == count {
+            return Ok(None);
+        }
+        self.workers
+            .get_or_init(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(count)
+                    .thread_name(|i| format!("bulk-{i}"))
+                    .build()
+                    .map(Arc::new)
+            })
+            .as_ref()
+            .map(|pool| Some(pool.clone()))
+            .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))
+    }
+
     /// Write a batch: its keys sorted as a partial vocabulary, and its quads with each
     /// local id replaced by the rank of its key. The hot keys of the batch (see
     /// [`hotkeys`]) are left out of the partial vocabulary. They are numbered after the
@@ -1225,6 +1263,15 @@ impl Builder {
     }
 
     fn finish_as(mut self, origin: Option<(uuid::Uuid, u32)>) -> Result<IndexMeta> {
+        match self.worker_pool()? {
+            // Keep ownership on the caller. Dropping the bulk grant there
+            // defers wake callbacks until its writer lock has been released.
+            Some(pool) => pool.install(|| self.finish_in_pool(origin)),
+            None => self.finish_in_pool(origin),
+        }
+    }
+
+    fn finish_in_pool(&mut self, origin: Option<(uuid::Uuid, u32)>) -> Result<IndexMeta> {
         if let Some(error) = self.flush_error.get_mut().take() {
             return Err(error);
         }
@@ -1289,6 +1336,15 @@ impl Builder {
                 samples: hot_samples,
             });
         }
+        let mut full = origin.map(|id| {
+            Full::new(
+                &self.dir,
+                self.tmp.path(),
+                id,
+                total_in,
+                self.memory.share(256),
+            )
+        });
         let (terms, maps) = vocabmerge::merge(
             &self.dir,
             self.tmp.path(),
@@ -1296,6 +1352,7 @@ impl Builder {
             self.memory.workers,
             self.memory,
             self.opts.vocab_codec.unwrap_or_default(),
+            full.as_mut(),
             &self.tmp_bytes,
             &self.parse_disk,
             &|| self.interrupted(),
@@ -1319,20 +1376,21 @@ impl Builder {
 
         // ---- 3. remap and sort; 4. permutations ------------------------------------
         let fsst = self.opts.vocab_codec.unwrap_or_default() == VocabCodec::Fsst;
-        self.grid = origin
-            .map(|_| crate::format6::writer::shift(terms))
-            .transpose()?;
-        let mut vocab = Vocab::open_codec(&self.dir, fsst)?;
-        if let Some(g) = self.grid {
-            vocab.use_grid(g);
+        if let Some(full) = &mut full {
+            full.set_grid(terms)?;
         }
+        self.full = full;
+        let vocab = match &self.full {
+            Some(full) => full.vocab()?,
+            None => Vocab::open_codec(&self.dir, fsst)?,
+        };
         let rdf_type = vocab
             .find_id(&id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
             .map(|id| id.0);
         let rdf_reifies = vocab.find_id(crate::reifiers::RDF_REIFIES_KEY);
         drop(vocab);
         let plan = Plan::new(self.named_graphs.load(Ordering::Relaxed));
-        let narrow = self.grid.is_none() && terms <= 1 << 28 && batches.iter().all(|b| b.narrow);
+        let narrow = self.full.is_none() && terms <= 1 << 28 && batches.iter().all(|b| b.narrow);
         let mut resident = None;
         let mut built = if total_in
             <= self
@@ -1367,16 +1425,24 @@ impl Builder {
             built
         };
         // statistics in Perm::ALL order: POS adds to the predicates PSO found
-        built.sort_by_key(|(p, _, _)| p.index());
+        built.sort_by_key(|(p, _, _, _)| p.index());
         let mut node_sets_seen = self.opts.node_sets_seen;
         let subject_items = built
             .iter()
-            .find_map(|(_, col, _)| col.as_ref()?.subject_item_bound())
+            .find_map(|(_, col, _, _)| col.as_ref()?.subject_item_bound())
             .expect("POS statistics");
         let mut stats = Stats::default();
         let mut patterns = None;
         let mut stats_credit = Vec::new();
-        for (perm, col, n) in built {
+        for (perm, col, n, ranges) in built {
+            if let Some(full) = &mut self.full {
+                let (_, output) = full
+                    .permutations
+                    .outputs()
+                    .find(|(p, _)| *p == perm)
+                    .unwrap();
+                *output = ranges;
+            }
             if let Some(col) = col {
                 node_sets_seen = col.node_set_limit(node_sets_seen);
                 let (scratch, retained) = col.finalization_bytes(subject_items);
@@ -1428,6 +1494,7 @@ impl Builder {
                 available,
                 &stats.predicates,
                 resident.take(),
+                self.full.as_ref(),
                 &|| self.interrupted(),
             )?;
             c.node_sets = sets.into();
@@ -1438,11 +1505,13 @@ impl Builder {
         let reifiers = if rdf_reifies.is_some() {
             self.interrupted()?;
             self.report("writing reifier index");
-            let mut vocab = Vocab::open_codec(&self.dir, fsst)?;
-            if let Some(g) = self.grid {
-                vocab.use_grid(g);
-            }
-            let pos = crate::index::PermIndex::open(&self.dir, Perm::Pos)?;
+            let (vocab, pos) = match &self.full {
+                Some(full) => (full.vocab()?, full.index(Perm::Pos, available / 10)?),
+                None => (
+                    Vocab::open_codec(&self.dir, fsst)?,
+                    crate::index::PermIndex::open(&self.dir, Perm::Pos)?,
+                ),
+            };
             let info = crate::reifiers::build(&self.dir, &vocab, &pos, rdf_reifies, &|| {
                 self.interrupted()
             })?;
@@ -1463,16 +1532,8 @@ impl Builder {
             reifiers,
         );
         stats.write_files(&self.dir)?;
-        if let Some((dataset, generation)) = origin {
-            crate::format6::writer::Build {
-                dir: &self.dir,
-                scratch: self.tmp.path(),
-                dataset,
-                generation,
-                shift: self.grid.unwrap(),
-                interrupt: &|| self.interrupted(),
-            }
-            .finish(&mut meta)?;
+        if let Some(full) = self.full.take() {
+            full.finish(&mut meta, &|| self.interrupted())?;
         }
         std::fs::remove_dir_all(self.tmp.path())?;
         self.tmp.disable_cleanup(true);
@@ -1555,8 +1616,8 @@ impl Builder {
                             for (v, &x) in row.iter_mut().zip(k) {
                                 *v = if Id(x).tag() == Tag::Local {
                                     let g = map.get(Id(x).payload() as usize).ok_or_else(bad)?;
-                                    if let Some(shift) = self.grid {
-                                        let label = (*g as u128 + 1) << shift;
+                                    if let Some(full) = &self.full {
+                                        let label = (*g as u128 + 1) << full.shift;
                                         if label >= 1 << 60 {
                                             return Err(bad());
                                         }
@@ -1786,7 +1847,11 @@ impl Builder {
                 senders.push(tx);
                 let regroup = perm != first && perm.order()[0] == first.order()[0];
                 handles.push(s.spawn(move || -> Result<Built> {
-                    let mut w = PermWriter::create(dir, perm)?;
+                    let interrupt = || self.interrupted();
+                    let mut w = match &self.full {
+                        Some(full) => EitherWriter::Ranges(Output::new(full, perm, &interrupt)),
+                        None => EitherWriter::Flat(PermWriter::create(dir, perm)?),
+                    };
                     let mut col = has_stats(perm).then(|| {
                         let mut c = StatsCollector::new(
                             perm,
@@ -1808,7 +1873,10 @@ impl Builder {
                         if let Some(c) = &mut col {
                             c.push(&k)?;
                         }
-                        w.push(k)
+                        match &mut w {
+                            EitherWriter::Ranges(w) => w.push(k),
+                            EitherWriter::Flat(w) => w.push(k),
+                        }
                     };
                     if regroup {
                         let bytes = self.memory.share(if perm == Perm::Pos { 384 } else { 192 });
@@ -1828,8 +1896,14 @@ impl Builder {
                     if let Some(c) = &mut col {
                         c.flush()?;
                     }
-                    let rows = w.finish(dir, perm)?;
-                    Ok((perm, col, rows))
+                    let (rows, ranges) = match w {
+                        EitherWriter::Flat(w) => (w.finish(dir, perm)?, Vec::new()),
+                        EitherWriter::Ranges(w) => {
+                            let ranges = w.finish()?;
+                            (ranges.iter().map(|r| r.rows).sum(), ranges)
+                        }
+                    };
+                    Ok((perm, col, rows, ranges))
                 }));
             }
             let mut batch: Vec<Key> = Vec::with_capacity(BATCH);
@@ -1887,11 +1961,17 @@ impl Builder {
     }
 }
 
-/// A permutation written: its statistics (if it gathers any) and its rows.
+enum EitherWriter<'a> {
+    Flat(PermWriter),
+    Ranges(Output<'a>),
+}
+
+/// Statistics, row count and any completed Format 6 ranges.
 type Built = (
     Perm,
     Option<StatsCollector<sparkles_budget::MemoryLease>>,
     u64,
+    Vec<crate::format6::Range>,
 );
 
 fn panicked() -> Error {
@@ -2597,9 +2677,15 @@ impl Encoder<'_> {
     fn flush_batch(&mut self) -> Result<()> {
         self.flush_capture();
         self.tap_keys.clear();
-        let written = self
-            .b
-            .write_batch(&self.keys, &self.quads, &mut self.order, &mut self.rank);
+        let mut write = || {
+            self.b
+                .write_batch(&self.keys, &self.quads, &mut self.order, &mut self.rank)
+        };
+        let written = match self.b.worker_pool() {
+            Ok(Some(pool)) => pool.install(write),
+            Ok(None) => write(),
+            Err(e) => Err(e),
+        };
         // the next batch reuses the memory of this one, and its local ids start over
         self.keys.clear();
         self.quads.clear();

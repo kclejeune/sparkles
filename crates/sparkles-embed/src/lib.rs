@@ -18,6 +18,10 @@
 //! # Ok::<(), sparkles_embed::Error>(())
 //! ```
 
+// The embedding crate has no dependency on the store or its memory pool.
+#[path = "../../sparkles-budget/src/cpu.rs"]
+#[allow(dead_code)]
+mod cpu;
 mod lin;
 mod model;
 mod nomic;
@@ -147,12 +151,9 @@ impl std::fmt::Debug for Release {
     }
 }
 
-/// Default inference pool thread count derived from available CPU parallelism,
-/// clamped to `1..=4`.
+/// Default inference pool size for a host shared with live queries.
 pub fn default_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| (n.get() / 4).clamp(1, 4))
-        .unwrap_or(1)
+    cpu::CpuProfile::BackgroundOnline.threads()
 }
 
 impl Default for Options {

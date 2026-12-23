@@ -19,16 +19,24 @@ impl Vocab {
         d: &Directory,
         control: &mut C,
     ) -> Result<crate::store::cold::Loaded<Self>> {
+        Self::open_parts(dir, d.shift, &d.partitions, control)
+    }
+
+    pub(crate) fn open_parts<C: BudgetControl>(
+        dir: &Path,
+        shift: u8,
+        partitions: &[crate::format6::Partition],
+        control: &mut C,
+    ) -> Result<crate::store::cold::Loaded<Self>> {
         let start = control.used();
         let mut v = Vocab::empty();
         let mut maps = Vec::new();
         let mut metadata = crate::format6::mappings::Metadata::default();
-        metadata.reserve(
-            (d.partitions.len() * (size_of::<Part>() + size_of::<ids::Labels>())) as u64,
-        )?;
-        control.reserve(&mut v.parts, d.partitions.len())?;
-        control.reserve(&mut maps, d.partitions.len())?;
-        for p in &d.partitions {
+        metadata
+            .reserve((partitions.len() * (size_of::<Part>() + size_of::<ids::Labels>())) as u64)?;
+        control.reserve(&mut v.parts, partitions.len())?;
+        control.reserve(&mut maps, partitions.len())?;
+        for p in partitions {
             control.check(0)?;
             let path = dir.join(p.owner.stem("v"));
             let idx = path.with_extension("idx");
@@ -60,7 +68,7 @@ impl Vocab {
                 return Err(bad("partition key fences"));
             }
             control.charge(last.capacity() as u64)?;
-            maps.push(ids::Labels::open(dir, p, v.len, d.shift, control)?);
+            maps.push(ids::Labels::open(dir, p, v.len, shift, control)?);
             metadata.reserve(local.resident_bytes() + last.capacity() as u64)?;
             v.parts.push(Part {
                 base: v.len,
@@ -71,9 +79,8 @@ impl Vocab {
         }
         let labels = VocabIds {
             len: v.len,
-            shift: Some(d.shift),
-            parts: d
-                .partitions
+            shift: Some(shift),
+            parts: partitions
                 .iter()
                 .any(|p| p.exceptions > 0)
                 .then(|| maps.into()),
@@ -94,13 +101,6 @@ impl Vocab {
             value: v,
             charge: control.used() - start,
         })
-    }
-    pub(crate) fn use_grid(&mut self, shift: u8) {
-        self.labels = Some(VocabIds {
-            len: self.len,
-            shift: Some(shift),
-            parts: None,
-        });
     }
     pub(super) fn local(&self, id: u64) -> Option<(&Self, u64)> {
         let i = self.parts.partition_point(|p| p.base <= id);

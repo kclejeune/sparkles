@@ -1306,7 +1306,11 @@ impl PermWriter {
         Ok(())
     }
 
-    pub fn finish(mut self, dir: &Path, perm: Perm) -> Result<u64> {
+    pub fn finish(self, dir: &Path, perm: Perm) -> Result<u64> {
+        Ok(self.finish_with_blocks(dir, perm)?.0)
+    }
+
+    pub(crate) fn finish_with_blocks(mut self, dir: &Path, perm: Perm) -> Result<(u64, usize)> {
         self.flush_block()?;
         self.data.flush()?;
         self.data.get_ref().get_ref().sync_all()?;
@@ -1324,7 +1328,7 @@ impl PermWriter {
         let mut m = File::create(dir.join(format!("{}.meta", perm.name())))?;
         m.write_all(&self.meta)?;
         m.sync_all()?;
-        Ok(self.rows)
+        Ok((self.rows, self.meta.len() / META_BYTES))
     }
 }
 
@@ -2050,6 +2054,13 @@ impl PermIndex {
         if !self.segmented() {
             return decode_column(bytes, m.rows as usize);
         }
+        self.decode_block_column(b, c, bytes)
+    }
+
+    /// Both mapped queries and positional statistics reads must verify the
+    /// segment codec and restore grid labels after decoding each frame.
+    pub(crate) fn decode_block_column(&self, b: usize, c: usize, bytes: &[u8]) -> Result<Col> {
+        let m = &self.blocks[b];
         let d = &self.segs;
         // every frame into one buffer, as the block cache keeps it
         let rows = m.rows as usize;
