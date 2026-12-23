@@ -253,6 +253,7 @@ pub fn run_guarded_with_support(
         limit.saturating_sub(fetch_memory.as_ref().map_or(0, |memory| memory.bytes()))
     });
     let effective_req = req.effective_profile_request();
+    let (threads, workers) = super::reason_workers(req.threads);
     let mut opts = sparkles_reasoner::ReasonOptions {
         storage: req.storage,
         witnesses: (supported && !matches!(effective_req.explicit(), Some(Profile::ShaclAf(_))))
@@ -260,13 +261,13 @@ pub fn run_guarded_with_support(
         progress: Some(progress),
         cancel: Some(cancel),
         inputs: req.inputs.clone(),
-        threads: req.threads,
+        threads,
         max_memory,
         memory_parent: state.pool.as_ref().map(|p| p.work_parent()),
         max_inferred: req
             .max_inferred
             .unwrap_or(sparkles_reasoner::DEFAULT_MAX_INFERRED),
-        pool: super::reason_pool(),
+        pool: workers,
         // the input graphs' axioms outside OWL 2 RL, in the state the run reads
         inspect: rl_inspector(ds, req, &effective_req, ctl, max_memory),
         promotion_ceiling: req.promotion_ceiling.clone(),

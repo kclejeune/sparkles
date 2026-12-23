@@ -12057,9 +12057,13 @@ impl<'m> Search<'_, '_, 'm> {
         skip_abox: bool,
         from_base: bool,
     ) -> Result<Option<bool>, Error> {
-        let mut pending = self
+        let pending = self
             .start_with(root, with_root, ind_assert, skip_abox, from_base)
             .err();
+        self.complete(pending)
+    }
+
+    fn complete(&mut self, mut pending: Option<Stop>) -> Result<Option<bool>, Error> {
         loop {
             let stop = match pending.take() {
                 Some(stop) => stop,
@@ -13205,12 +13209,86 @@ fn run_test_ex<'m>(
     ind_assert: Option<(u32, u32)>,
     skip_abox: bool,
     atoms: &mut Vec<u32>,
+    harvest: Option<&mut ModelCache>,
+    ind_models: Option<&mut [Vec<u32>]>,
+    pseudo_out: Option<&mut Option<PseudoModel<'m>>>,
+    work: &mut usize,
+    tests: &mut usize,
+    s: &Scratch<'m>,
+) -> Result<Option<bool>, Error> {
+    run_test_from(
+        kb, root, with_root, ind_assert, skip_abox, atoms, harvest, ind_models, pseudo_out, work,
+        tests, s, None,
+    )
+}
+
+/// A single source row owns the deterministic saturation of its root.
+/// A new complement always starts from this state, never from a model
+/// containing a previous complement or a disjunct chosen by search.
+/// Keep the original ledger until the last copy-on-write overlay drops.
+struct ClassRow<'m> {
+    source: u32,
+    state: State,
+    _ledger: Ledger<'m>,
+}
+
+impl<'m> ClassRow<'m> {
+    fn prepare(
+        kb: &mut Kb,
+        source: u32,
+        work: &mut usize,
+        s: &Scratch<'m>,
+    ) -> Result<Option<Self>, Error> {
+        // Speculative work is charged against the same test allowance.
+        // Only keep a small prefix, with no choices, merges of named
+        // individuals or counted-proxy assumptions to import.
+        let mut left = (*work / 8).min(1 << 14);
+        let before = left;
+        let mut search = Search::new(kb, s, &mut left);
+        let built = search
+            .start_with(&[source], true, None, true, false)
+            .and_then(|()| search.drain_base_abox_det());
+        let row = match built {
+            Ok(()) if search.mem.reserved <= 4 * CHUNK => {
+                debug_assert_eq!(search.next_epoch, 0);
+                Some(Self {
+                    source,
+                    state: search.st,
+                    _ledger: search.mem,
+                })
+            }
+            Err(Stop::Fail(e)) if !matches!(e, Error::Memory { .. }) => return Err(e),
+            _ => None,
+        };
+        *work -= before - left;
+        Ok(row)
+    }
+
+    fn test(&self, search: &mut Search<'_, '_, '_>, not_d: u32) -> Result<Option<bool>, Error> {
+        let start = search.init_from_state(&self.state).and_then(|()| {
+            search.st.test_root = self.state.test_root;
+            let root = search.rep(search.st.test_root);
+            search.add(root, not_d, 0)
+        });
+        search.complete(start.err())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_test_from<'m>(
+    kb: &mut Kb,
+    root: &[u32],
+    with_root: bool,
+    ind_assert: Option<(u32, u32)>,
+    skip_abox: bool,
+    atoms: &mut Vec<u32>,
     mut harvest: Option<&mut ModelCache>,
     mut ind_models: Option<&mut [Vec<u32>]>,
     pseudo_out: Option<&mut Option<PseudoModel<'m>>>,
     work: &mut usize,
     tests: &mut usize,
     s: &Scratch<'m>,
+    overlay: Option<&mut Option<ClassRow<'m>>>,
 ) -> Result<Option<bool>, Error> {
     *tests += 1;
     let use_abox = !skip_abox && !kb.individuals.is_empty();
@@ -13254,7 +13332,9 @@ fn run_test_ex<'m>(
                             search.node_atoms(search.st.test_root, atoms)?;
                         }
                         if !search.st.count.used_blocking {
-                            if let Some(cache) = harvest.as_deref_mut() {
+                            if let Some(cache) = harvest.as_deref_mut()
+                                && cache.labels.len() < MAX_HARVESTED
+                            {
                                 match search.ensure_blocking() {
                                     Ok(()) => cache.harvest(&search, &search.blocked_cache, s)?,
                                     Err(Stop::Fail(e)) => return Err(e.into()),
@@ -13329,8 +13409,25 @@ fn run_test_ex<'m>(
     } else {
         None
     };
+    let row = if let Some(slot) = overlay
+        && !use_abox
+        && !kb.has_nominals
+        && !kb.counted.active
+        && with_root
+        && ind_assert.is_none()
+        && root.len() == 2
+    {
+        if slot.is_none() {
+            *slot = ClassRow::prepare(kb, root[0], &mut local_work, s)?;
+        }
+        slot.as_ref().filter(|row| row.source == root[0])
+    } else {
+        None
+    };
     let mut search = Search::new(kb, s, &mut local_work);
-    let verdict = if let Some(ref base) = base_taken {
+    let verdict = if let Some(row) = row {
+        row.test(&mut search, root[1])
+    } else if let Some(ref base) = base_taken {
         match search.init_from_state(&base.st) {
             Ok(()) => search.run_with(root, with_root, ind_assert, skip_abox, true),
             Err(Stop::Over) => Ok(None),
@@ -13361,7 +13458,9 @@ fn run_test_ex<'m>(
             *slot = search.extract_pseudo_model(search.st.test_root)?;
         }
         if !search.st.count.used_blocking {
-            if let Some(cache) = harvest {
+            if let Some(cache) = harvest
+                && cache.labels.len() < MAX_HARVESTED
+            {
                 match search.ensure_blocking() {
                     Ok(()) => cache.harvest(&search, &search.blocked_cache, s)?,
                     Err(Stop::Fail(e)) => return Err(e.into()),
@@ -14374,6 +14473,7 @@ fn rows_of_shard(
             dl_rules::sort_polled_by(&mut open, |a, b| key(a) < key(b), &mut |_| scan.step())?;
         }
         proved.clear();
+        let mut overlay = None;
         let mut next = 0;
         'candidate: while let Some(&d) = open.get(next) {
             if !s.spend_with_poll_interval(1, 32)? {
@@ -14483,7 +14583,7 @@ fn rows_of_shard(
                 }
             }
             root[base_len] = not_d;
-            let Some(sat) = run_test_ex(
+            let Some(sat) = run_test_from(
                 kb,
                 &root[..=base_len],
                 true,
@@ -14496,6 +14596,7 @@ fn rows_of_shard(
                 work,
                 &mut tests,
                 s,
+                (overlay.is_some() || (next == 1 && open.len() >= 4)).then_some(&mut overlay),
             )?
             else {
                 return Ok(None);
@@ -15116,6 +15217,7 @@ fn full_of(
             }
         }
         proved.clear();
+        let mut overlay = None;
         let mut cursor = 0;
         'cand_full: while let Some(&d) = open.get(cursor) {
             cursor += 1;
@@ -15186,7 +15288,7 @@ fn full_of(
                 }
             }
             root[base_len] = not_d;
-            let Some(sat) = run_test_ex(
+            let Some(sat) = run_test_from(
                 kb,
                 &root[..=base_len],
                 true,
@@ -15199,6 +15301,7 @@ fn full_of(
                 work,
                 &mut tests,
                 s,
+                (overlay.is_some() || (cursor == 1 && open.len() >= 4)).then_some(&mut overlay),
             )?
             else {
                 return Ok(None);
@@ -15425,6 +15528,7 @@ fn full_of_classes(
             }
         }
         proved.clear();
+        let mut overlay = None;
         let mut cursor = 0;
         'cand_full: while let Some(&d) = open.get(cursor) {
             if !s.spend_with_poll_interval(1, 32)? {
@@ -15495,7 +15599,7 @@ fn full_of_classes(
                 }
             }
             root[base_len] = not_d;
-            let Some(sat) = run_test_ex(
+            let Some(sat) = run_test_from(
                 kb,
                 &root[..=base_len],
                 true,
@@ -15508,6 +15612,7 @@ fn full_of_classes(
                 work,
                 &mut tests,
                 s,
+                (overlay.is_some() || (cursor == 1 && open.len() >= 4)).then_some(&mut overlay),
             )?
             else {
                 return Ok(None);
@@ -16628,6 +16733,7 @@ fn batch_of<'m>(
         let below = C::Class(class.clone());
         let mut root = [atom_a, 0u32];
         let mut node_done = true;
+        let mut overlay = None;
         let mut cursor = 0;
         while let Some(&d) = open.get(cursor) {
             cursor += 1;
@@ -16690,7 +16796,7 @@ fn batch_of<'m>(
             root[1] = not_d;
             let cap = per_test_limit.map_or(*work, |l| (*work).min(l));
             let mut sub_work = cap;
-            let ans = run_test_ex(
+            let ans = run_test_from(
                 kb,
                 &root,
                 true,
@@ -16703,6 +16809,7 @@ fn batch_of<'m>(
                 &mut sub_work,
                 &mut tests,
                 s,
+                (overlay.is_some() || (cursor == 1 && open.len() >= 4)).then_some(&mut overlay),
             );
             *work = work.saturating_sub(cap - sub_work);
             let ans = ans?;
@@ -17111,6 +17218,7 @@ fn batch_of<'m>(
             }
         }
         proved.clear();
+        let mut overlay = None;
         let mut cursor = 0;
         while let Some(&d) = open.get(cursor) {
             cursor += 1;
@@ -17189,7 +17297,7 @@ fn batch_of<'m>(
                 }
             }
             root[base_len] = not_d;
-            let Some(sat) = run_test_ex(
+            let Some(sat) = run_test_from(
                 kb,
                 &root[..=base_len],
                 true,
@@ -17202,6 +17310,7 @@ fn batch_of<'m>(
                 work,
                 &mut tests,
                 s,
+                (overlay.is_some() || (cursor == 1 && open.len() >= 4)).then_some(&mut overlay),
             )?
             else {
                 complete = false;

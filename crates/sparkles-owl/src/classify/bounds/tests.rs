@@ -7621,6 +7621,22 @@ fn medium_lower_requires_headroom_and_an_unbounded_schedule() {
 }
 
 #[test]
+fn small_class_rotations_try_an_unseen_choice_then_retain_every_fallback() {
+    let remaining = (0, 11, 25, 0);
+    assert!(rotation_order(3, true, remaining).eq([2, 0, 1]));
+    assert!(rotation_order(2, true, remaining).eq([0, 1]));
+    assert!(rotation_order(4, false, remaining).eq(0..4));
+    for open in [(1, 1, 1, 0), (0, 1, 65, 0), (0, 1, 1, 1), (0, 0, 0, 0)] {
+        assert!(rotation_order(4, true, open).eq(0..4));
+    }
+    for width in 2..=6 {
+        let mut order: Vec<_> = rotation_order(width, true, remaining).collect();
+        order.sort_unstable();
+        assert!(order.into_iter().eq(0..width));
+    }
+}
+
+#[test]
 fn counted_class_handoff_waits_for_targeted_choices_and_settled_types() {
     let small = (0, 3, 3, 0);
     assert!(small_class_remainder(4, small, false, false));

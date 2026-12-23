@@ -255,7 +255,7 @@ fn generalized_work_credit_survives_until_finish_or_rollback() {
     inc.since = Some(since);
     run(&store, "INSERT DATA { <urn:s> <urn:p> 4 }");
     let budget = Budget::new(Some(8 << 20));
-    crate::with_permit(&opts, |exec| {
+    crate::admitted(&opts, |exec| {
         let mut laps = crate::Laps::new(std::time::Instant::now());
         let (mut txn, raw, resolved, _) =
             crate::lock_with_changes(&store, inc, &opts, &budget, None, &mut laps)?;

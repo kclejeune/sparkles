@@ -778,6 +778,7 @@ fn analyze_with_cache_limit(
         )?;
         input_names.push(name.to_string());
     }
+    let (threads, workers) = super::reason_workers(options.threads);
     let request = sparkles_reasoner::ReasonOptions {
         analysis: Some(context.clone()),
         inputs: Inputs {
@@ -791,9 +792,9 @@ fn analyze_with_cache_limit(
         max_inferred: options
             .max_inferred
             .unwrap_or(sparkles_reasoner::DEFAULT_MAX_INFERRED),
-        threads: options.threads,
+        threads,
         cancel: Some(control.cancel.clone()),
-        pool: super::reason_pool(),
+        pool: workers,
         ..Default::default()
     };
     let outcome = sparkles_reasoner::materialize_incremental(

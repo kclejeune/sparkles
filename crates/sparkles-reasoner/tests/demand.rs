@@ -316,6 +316,7 @@ fn budget_stops_a_runaway_rule() {
             assert_eq!(c.code, "reasoning-budget");
             assert!(c.message.contains("rule 'r'"), "{}", c.message);
             assert!(c.message.contains("10000"), "{}", c.message);
+            assert!(c.message.contains("--reason-max-derived"), "{}", c.message);
         }
         e => panic!("{e}"),
     }

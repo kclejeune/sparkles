@@ -334,6 +334,32 @@ impl Drop for OwnPool {
     }
 }
 
+/// Callers without an explicit worker count share one bounded pool.
+/// Initialize under the lock so simultaneous first runs cannot each start
+/// a full complement of workers. A failed creation leaves the slot empty.
+fn default_pool() -> anyhow::Result<Arc<ReasoningPool>> {
+    static DEFAULT: Mutex<Option<Arc<ReasoningPool>>> = Mutex::new(None);
+    let mut slot = DEFAULT.lock();
+    if let Some(pool) = slot.as_ref() {
+        return Ok(pool.clone());
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
+    let pool = crate::thread_pool(threads)?;
+    *slot = Some(pool.clone());
+    Ok(pool)
+}
+
+/// Resolve before parking a rayon worker so the reentry check sees
+/// both the worker and the admission owner, including during callbacks.
+pub(crate) fn for_run(opts: &crate::ReasonOptions) -> anyhow::Result<Option<Arc<ReasoningPool>>> {
+    let pool = match (&opts.pool, opts.threads) {
+        (None, None) => Some(default_pool()?),
+        (pool, _) => pool.clone(),
+    };
+    Exec::refuse_own_threads(pool.as_ref())?;
+    Ok(pool)
+}
+
 /// Where a run evaluates: the shared pool, a pool of its own, or the global pool. Its
 /// drop stops a pool of its own, then gives the workers back.
 pub(crate) struct Exec {
@@ -468,6 +494,56 @@ pub(crate) fn caller_threads() -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_default_shares_half_the_workers_and_honours_overrides() {
+        let expected = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
+        let opts = crate::ReasonOptions::default();
+        crate::admitted(&opts, |a| {
+            let pool = a.shared.as_ref().unwrap();
+            assert_eq!(a.install(rayon::current_num_threads), expected);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let shared = for_run(&opts).unwrap().unwrap();
+                    assert!(Arc::ptr_eq(pool, &shared));
+                    assert_eq!(shared.admitted_workers(), expected);
+                });
+            });
+            assert!(for_run(&opts).is_err());
+            assert!(a.install(|| for_run(&opts).is_err()));
+            Ok(())
+        })
+        .unwrap();
+        let explicit = crate::ReasonOptions {
+            threads: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::admitted(&explicit, |e| Ok(e.install(rayon::current_num_threads))).unwrap(),
+            3
+        );
+        let global = crate::ReasonOptions {
+            threads: Some(0),
+            ..Default::default()
+        };
+        assert!(for_run(&global).unwrap().is_none());
+    }
+
+    #[test]
+    fn default_admission_bounds_a_parked_worker_by_both_pools() {
+        let opts = crate::ReasonOptions::default();
+        let capacity = default_pool().unwrap().threads();
+        for width in [1, 3] {
+            let caller = rayon::ThreadPoolBuilder::new()
+                .num_threads(width)
+                .build()
+                .unwrap();
+            let actual = caller
+                .install(|| crate::admitted(&opts, |e| Ok(e.install(rayon::current_num_threads))))
+                .unwrap();
+            assert_eq!(actual, width.min(capacity));
+        }
+    }
 
     /// A run started on a thread of the pool it would use is refused: it would wait for
     /// workers that wait for it.

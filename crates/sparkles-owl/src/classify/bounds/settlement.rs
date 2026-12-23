@@ -122,7 +122,52 @@ impl<'a> Proofs<'a> {
         rows: &Closure,
         s: &Scratch<'_>,
     ) -> Result<bool, ScanStop> {
-        Ok(self.inherits(x, rows.bottom, rows, s)? || self.inherits(x, d, rows, s)?)
+        if self.inherits(x, rows.bottom, rows, s)? || self.inherits(x, d, rows, s)? {
+            return Ok(true);
+        }
+        // Overlay a small batch of certified edges on the full lower
+        // saturation. Every new path alternates a (possibly empty) lower
+        // path with a proved edge. Visit each reached target once, even
+        // when a batch joins formerly distinct equivalence classes.
+        // Larger batches keep the indexed one-hop check above. A miss
+        // leaves the question open for exact settlement.
+        const WIDTH: usize = 16;
+        if self.roots.is_empty() || self.roots.len() > WIDTH {
+            return Ok(false);
+        }
+        let mut queue = [x; WIDTH + 1];
+        let mut end = 1;
+        let mut next = 0;
+        let mut seen = 0u16;
+        let mut fuel = WIDTH * WIDTH;
+        while next < end {
+            let from = queue[next];
+            next += 1;
+            for (i, (&to, roots)) in self.roots.iter().enumerate() {
+                s.scan_step()?;
+                let bit = 1 << i;
+                if seen & bit != 0 {
+                    continue;
+                }
+                for &root in roots {
+                    s.scan_step()?;
+                    if fuel == 0 {
+                        return Ok(false);
+                    }
+                    fuel -= 1;
+                    if rows.has(from, root) {
+                        if to == rows.bottom || rows.has(to, d) {
+                            return Ok(true);
+                        }
+                        seen |= bit;
+                        queue[end] = to;
+                        end += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -415,6 +460,34 @@ mod tests {
         assert_eq!(meter.peak(), cap);
         s.grow(cap - meter.live()).unwrap();
         assert!(s.grow(1).is_err());
+    }
+
+    #[test]
+    fn proof_overlay_follows_lower_paths_across_cycles_without_combining_incomparable_sources() {
+        let input = ontology(
+            "SubClassOf(:Leaf :A) SubClassOf(:B :C) SubClassOf(:D :E) Declaration(Class(:Other))",
+        );
+        let axioms: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let low = classify(&axioms, &Limits::default()).0.taxonomy;
+        let id = |name: &str| low.node_of(&class(name)).unwrap() as u32;
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &Limits::default(),
+            work: Cell::new(0),
+        };
+        let rows = closure(&low, false, &s).unwrap().unwrap();
+        let mut proofs = Proofs::new(&s);
+        for (x, y) in [("A", "B"), ("C", "A"), ("C", "D")] {
+            proofs.insert(id(x), id(y), &s).unwrap();
+        }
+        let before = meter.live();
+        assert!(proofs.answers(id("Leaf"), id("E"), &rows, &s).unwrap());
+        assert!(!proofs.answers(id("Other"), id("E"), &rows, &s).unwrap());
+        assert!(!proofs.answers(id("Leaf"), id("Other"), &rows, &s).unwrap());
+        assert_eq!(meter.live(), before);
+        proofs.insert(id("E"), rows.bottom, &s).unwrap();
+        assert!(proofs.answers(id("Leaf"), id("Other"), &rows, &s).unwrap());
     }
 
     #[test]

@@ -47,16 +47,22 @@ use std::path::Path;
 
 /// The thread pool that materializations evaluate rules on, when the process set one.
 #[cfg(feature = "reasoning")]
-static POOL: std::sync::RwLock<Option<std::sync::Arc<sparkles_reasoner::ReasoningPool>>> =
-    std::sync::RwLock::new(None);
+enum Workers {
+    Default,
+    Global,
+    Pool(std::sync::Arc<sparkles_reasoner::ReasoningPool>),
+}
+
+#[cfg(feature = "reasoning")]
+static POOL: std::sync::RwLock<Workers> = std::sync::RwLock::new(Workers::Default);
 
 /// Evaluate the rules of later materializations on a pool of `threads` threads (the
 /// server's `--reason-threads`), or, with 0, on the global rayon pool.
 #[cfg(feature = "reasoning")]
 pub fn set_reason_threads(threads: usize) -> Result<()> {
     let pool = match threads {
-        0 => None,
-        n => Some(sparkles_reasoner::thread_pool(n).map_err(crate::handles::from_anyhow)?),
+        0 => Workers::Global,
+        n => Workers::Pool(sparkles_reasoner::thread_pool(n).map_err(crate::handles::from_anyhow)?),
     };
     *POOL.write().unwrap_or_else(|e| e.into_inner()) = pool;
     Ok(())
@@ -68,8 +74,17 @@ pub fn default_reason_threads() -> usize {
 }
 
 #[cfg(feature = "reasoning")]
-pub(crate) fn reason_pool() -> Option<std::sync::Arc<sparkles_reasoner::ReasoningPool>> {
-    POOL.read().unwrap_or_else(|e| e.into_inner()).clone()
+fn reason_workers(
+    threads: Option<usize>,
+) -> (
+    Option<usize>,
+    Option<std::sync::Arc<sparkles_reasoner::ReasoningPool>>,
+) {
+    match &*POOL.read().unwrap_or_else(|e| e.into_inner()) {
+        Workers::Default => (threads, None),
+        Workers::Global => (threads.or(Some(0)), None),
+        Workers::Pool(pool) => (threads, Some(pool.clone())),
+    }
 }
 
 /// The file of a persistent dataset that holds its [`ReasoningRecord`].

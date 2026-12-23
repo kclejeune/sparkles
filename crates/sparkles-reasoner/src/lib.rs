@@ -310,7 +310,9 @@ pub struct ReasonOptions {
     /// Parent memory handle that the run's budget reserves from in chunks (`None`: unpooled).
     pub memory_parent: Option<ParentHandle>,
     /// Threads for rule evaluation: at most the size of [`pool`](Self::pool) when there
-    /// is one. `None` uses the pool, or the caller's threads.
+    /// is one. Without a configured pool, the default is a shared
+    /// pool of half the available cores (at least one). An explicit zero selects
+    /// global rayon. The default also respects a smaller caller pool on rayon.
     pub threads: Option<usize>,
     /// The reasoning pool runs evaluate on and are admitted to (the server's), see
     /// [`ReasoningPool`].
@@ -672,16 +674,22 @@ fn admitted<T: Send>(
     opts: &ReasonOptions,
     f: impl FnOnce(&pool::Exec) -> anyhow::Result<T> + Send,
 ) -> anyhow::Result<T> {
-    pool::Exec::refuse_own_threads(opts.pool.as_ref())?;
-    pool::off_rayon(|| with_permit(opts, f))
+    let workers = pool::for_run(opts)?;
+    pool::off_rayon(|| with_permit(opts, workers.as_ref(), f))
 }
 
 /// Call on the native thread which owns and releases the reasoning permit.
 fn with_permit<T>(
     opts: &ReasonOptions,
+    workers: Option<&Arc<ReasoningPool>>,
     f: impl FnOnce(&pool::Exec) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let exec = pool::Exec::admit(opts.threads, opts.pool.as_ref(), opts.cancel.as_deref())?;
+    let threads = if opts.pool.is_none() && opts.threads.is_none() {
+        pool::caller_threads()
+    } else {
+        opts.threads
+    };
+    let exec = pool::Exec::admit(threads, workers, opts.cancel.as_deref())?;
     f(&exec)
 }
 
@@ -3111,15 +3119,17 @@ fn run_materialization<T: Send>(
     opts: &ReasonOptions,
     materialize: impl FnOnce(&pool::Exec) -> anyhow::Result<T> + Send,
 ) -> anyhow::Result<T> {
-    pool::Exec::refuse_own_threads(opts.pool.as_ref())?;
+    let workers = pool::for_run(opts)?;
     pool::off_rayon(|| {
         // A rejected preparation can release a copy lease under both the
         // import journal and RDF writer. Drain callbacks on their owning
         // thread after rollback (or commit) and reasoning permit release.
         let report = sparkles_core::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
-            with_permit(opts, materialize)
+            with_permit(opts, workers.as_ref(), materialize)
         })?;
         if let Some(callback) = &opts.progress {
+            // Only an explicitly configured pool forbids reentry after
+            // release. Default callers can start the next run from "done".
             pool::report_done(opts.pool.as_ref(), callback);
         }
         Ok(report)

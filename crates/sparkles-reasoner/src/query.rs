@@ -1534,7 +1534,7 @@ impl Session {
                     BUDGET_CODE,
                     format!(
                         "query-time reasoning passed the limit of {max} derived facts while \
-                         deriving {what}{}; raise the limit with maxDerived",
+                         deriving {what}{}. The server caps maxDerived at --reason-max-derived",
                         l.context
                     ),
                 );
