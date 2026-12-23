@@ -2108,82 +2108,7 @@ pub(crate) fn next_uid() -> u64 {
 /// Keep the full block ordinal independent of the segment number. The last
 /// field packs the namespace above the column's low eight bits.
 type ColumnKey = (u64, usize, u32, u32);
-type ColumnCache = quick_cache::sync::Cache<ColumnKey, CachedColumn, BlockWeighter>;
-
-#[derive(Clone)]
-enum CachedColumn {
-    Wide(Col),
-    Packed(Arc<PackedColumn>),
-}
-
-// Account for the packed allocation and the weak reference's retained
-// Arc header even when the payload is just one constant.
-const PACKED_OVERHEAD: u64 = (size_of::<PackedColumn>() + size_of::<ColumnData>() + 32) as u64;
-
-struct PackedColumn {
-    values: PackedValues,
-    rows: usize,
-    // Readers share one expanded slice. The cache itself never pins it.
-    reader: parking_lot::Mutex<std::sync::Weak<ColumnData>>,
-    _lease: Option<sparkles_budget::MemoryLease>,
-}
-
-enum PackedValues {
-    Constant(u64),
-    Narrow { base: u64, offsets: Box<[u32]> },
-    Runs(Box<[(u64, u32)]>),
-}
-
-impl CachedColumn {
-    // Controlled readers admit just the requested segment. Decode a
-    // packed slice directly without taking a lock or materializing a block.
-    fn slice(self, start: usize, end: usize) -> Col {
-        match self {
-            Self::Wide(col) if start == 0 && end == col.len() => col,
-            Self::Wide(col) => col[start..end].to_vec().into(),
-            Self::Packed(p) => p.values.expand(start, end).into(),
-        }
-    }
-
-    fn bytes(&self) -> u64 {
-        match self {
-            Self::Wide(col) => (col.len() * 8).max(1) as u64,
-            Self::Packed(p) => p.values.bytes() + PACKED_OVERHEAD,
-        }
-    }
-}
-
-impl PackedValues {
-    fn bytes(&self) -> u64 {
-        match self {
-            Self::Constant(_) => 8,
-            Self::Narrow { offsets, .. } => std::mem::size_of_val(&**offsets) as u64,
-            Self::Runs(v) => std::mem::size_of_val(&**v) as u64,
-        }
-    }
-
-    fn expand(&self, start: usize, end: usize) -> Vec<u64> {
-        match self {
-            Self::Constant(v) => vec![*v; end - start],
-            Self::Narrow { base, offsets } => offsets[start..end]
-                .iter()
-                .map(|&v| *base + u64::from(v))
-                .collect(),
-            Self::Runs(runs) => {
-                let mut out = Vec::with_capacity(end - start);
-                let first = runs.partition_point(|&(_, stop)| stop as usize <= start);
-                for &(value, stop) in &runs[first..] {
-                    let stop = stop as usize;
-                    out.resize(stop.min(end) - start, value);
-                    if stop >= end {
-                        break;
-                    }
-                }
-                out
-            }
-        }
-    }
-}
+type ColumnCache = quick_cache::sync::Cache<ColumnKey, Col, BlockWeighter>;
 
 /// Zero denotes the whole column. Individual segments are numbered from one.
 const WHOLE: u32 = 0;
@@ -2229,7 +2154,7 @@ impl SharedBlocks {
         let mut out: std::collections::HashMap<u32, NamespaceUsage> = Default::default();
         for ((_, _, _, c), v) in self.cache.iter() {
             let u = out.entry(c >> 8).or_default();
-            u.bytes += v.bytes();
+            u.bytes += (v.len() * 8).max(1) as u64;
             u.entries += 1;
         }
         out
@@ -2319,9 +2244,9 @@ fn warm_budget(capacity: u64) -> u64 {
 
 #[derive(Clone)]
 struct BlockWeighter;
-impl quick_cache::Weighter<ColumnKey, CachedColumn> for BlockWeighter {
-    fn weight(&self, _k: &ColumnKey, v: &CachedColumn) -> u64 {
-        v.bytes()
+impl quick_cache::Weighter<ColumnKey, Col> for BlockWeighter {
+    fn weight(&self, _k: &ColumnKey, v: &Col) -> u64 {
+        (v.len() * 8).max(1) as u64
     }
 }
 
@@ -2341,83 +2266,8 @@ impl BlockCache {
         self.retained.reserve(bytes)
     }
 
-    fn cached(&self, key: &ColumnKey) -> Option<Col> {
-        let packed = match self.cache.get(key)? {
-            CachedColumn::Wide(col) => return Some(col),
-            CachedColumn::Packed(p) => p,
-        };
-        if let Some(reader) = packed.reader.lock().upgrade() {
-            return Some(Col(reader));
-        }
-        // Reservation can wake a waiter. Hold no reader lock across it.
-        let lease = self.retained.reserve(packed.rows as u64 * 8).ok()?;
-        let mut reader = packed.reader.lock();
-        if let Some(col) = reader.upgrade() {
-            return Some(Col(col));
-        }
-        let data = Arc::new(ColumnData {
-            values: packed.values.expand(0, packed.rows).into_boxed_slice(),
-            lease,
-        });
-        *reader = Arc::downgrade(&data);
-        Some(Col(data))
-    }
-
-    fn pack(&self, col: &Col) -> Option<CachedColumn> {
-        // Count actual transitions, not distinct values. The run table
-        // must be smaller than even a narrow column to justify packing.
-        let rows = col.len();
-        if !(2 * SEG_ROWS..=BLOCK_ROWS).contains(&rows) {
-            return None;
-        }
-        let mut runs = 1;
-        let mut max = col[0];
-        let mut min = col[0];
-        for w in col.windows(2) {
-            runs += usize::from(w[0] != w[1]);
-            max = max.max(w[1]);
-            min = min.min(w[1]);
-        }
-        let run_bytes = runs * size_of::<(u64, u32)>();
-        let bytes = if runs == 1 {
-            8
-        } else if run_bytes < rows * 4 {
-            run_bytes
-        } else if u32::try_from(max - min).is_ok() {
-            // Tagged IDs can share high bits. Check the actual range
-            // before narrowing offsets, including across a tag boundary.
-            rows * 4
-        } else {
-            return None;
-        };
-        let lease = self.retained.reserve(bytes as u64 + PACKED_OVERHEAD).ok()?;
-        let values = if runs == 1 {
-            PackedValues::Constant(max)
-        } else if run_bytes < rows * 4 {
-            let mut table = Vec::with_capacity(runs);
-            for (i, w) in col.windows(2).enumerate() {
-                if w[0] != w[1] {
-                    table.push((w[0], i as u32 + 1));
-                }
-            }
-            table.push((col[rows - 1], rows as u32));
-            PackedValues::Runs(table.into_boxed_slice())
-        } else {
-            PackedValues::Narrow {
-                base: min,
-                offsets: col.iter().map(|&v| (v - min) as u32).collect(),
-            }
-        };
-        Some(CachedColumn::Packed(Arc::new(PackedColumn {
-            rows,
-            values,
-            reader: parking_lot::Mutex::new(Arc::downgrade(&col.0)),
-            _lease: lease,
-        })))
-    }
-
-    // A cached expansion needs its own lease, independent of any packed
-    // copy and of the request's temporary decode workspace.
+    // Each cached column or segment needs its own lease, independent of
+    // the request's temporary decode workspace.
     fn admit_wide(&self, col: &mut Col) -> bool {
         if !self.fill {
             return false;
@@ -2436,10 +2286,7 @@ impl BlockCache {
 
     fn keep(&self, key: ColumnKey, mut col: Col) -> Col {
         if self.admit_wide(&mut col) {
-            let cached = self
-                .pack(&col)
-                .unwrap_or_else(|| CachedColumn::Wide(col.clone()));
-            self.cache.insert(key, cached);
+            self.cache.insert(key, col.clone());
         }
         col
     }
@@ -2515,7 +2362,7 @@ impl BlockCache {
                 continue;
             }
             let key = self.key(idx, b, c, s as u32 + 1);
-            if let Some(v) = self.cached(&key) {
+            if let Some(v) = self.cache.get(&key) {
                 hits += 1;
                 *col = v;
                 continue;
@@ -2523,7 +2370,7 @@ impl BlockCache {
             if let Some(whole) = self.cache.get(&self.key(idx, b, c, WHOLE)) {
                 // cut once and kept, so that later requests find the segment
                 hits += 1;
-                let v = whole.slice(r0, r1);
+                let v = Col::from(whole[r0..r1].to_vec());
                 *col = self.keep(key, v);
                 continue;
             }
@@ -2648,7 +2495,7 @@ impl BlockCache {
             let key = self.key(idx, b, c, WHOLE);
             #[cfg(test)]
             self.evict_on_get(idx, b, c);
-            *col = match self.cached(&key) {
+            *col = match self.cache.get(&key) {
                 Some(v) => {
                     hits += 1;
                     v
@@ -2692,7 +2539,7 @@ impl BlockCache {
             }
             #[cfg(test)]
             self.evict_on_get(idx, b, c);
-            *col = self.cached(&self.key(idx, b, c, WHOLE))?;
+            *col = self.cache.get(&self.key(idx, b, c, WHOLE))?;
             found += 1;
         }
         self.hits
@@ -2837,7 +2684,7 @@ impl BlockCache {
         let mut u = NamespaceUsage::default();
         for ((_, _, _, c), v) in self.cache.iter() {
             if c >> 8 == self.ns {
-                u.bytes += v.bytes();
+                u.bytes += (v.len() * 8).max(1) as u64;
                 u.entries += 1;
             }
         }
@@ -2905,7 +2752,7 @@ impl WarmColumns<'_> {
         if self.seen.contains(&key) {
             return;
         }
-        // Bound the expanded column before its actual values are known.
+        // Match BlockWeighter exactly, including partial tails and empty columns.
         // Overflow declines the entire optional request before any decode occurs.
         let next = rows
             .checked_mul(8)
@@ -3377,7 +3224,7 @@ impl PermIndex {
             let cache_key = cache.key(self, b, column, segment as u32 + 1);
             if let Ok(Some(cached)) = cache.cache.try_get(&cache_key) {
                 cache.count_hits(1);
-                *output = cached.slice(0, rows);
+                *output = cached;
                 continue;
             }
             let mapping = {
@@ -3391,9 +3238,7 @@ impl PermIndex {
             crate::ioacct::column_decoded(self.perm, rows, frame.len());
             preparation.check()?;
             if cache.admit_wide(output) {
-                let _ = cache
-                    .cache
-                    .try_insert(cache_key, CachedColumn::Wide(output.clone()));
+                let _ = cache.cache.try_insert(cache_key, output.clone());
             }
         }
         let block = Block {
@@ -3687,11 +3532,11 @@ impl PermIndex {
             let cache_key = cache.key(self, b, column, part);
             if let Ok(Some(cached)) = cache.cache.try_get(&cache_key) {
                 cache.count_hits(1);
-                *output = cached.slice(0, rows);
+                *output = cached;
                 continue;
             }
             if let Ok(Some(whole)) = cache.cache.try_get(&cache.key(self, b, column, WHOLE)) {
-                *output = whole.slice(start, end);
+                *output = Col::from(whole[start..end].to_vec());
                 cache.count_hits(1);
             } else {
                 cache
@@ -3713,9 +3558,7 @@ impl PermIndex {
                 crate::ioacct::column_decoded(self.perm, rows, frame.len());
             }
             if cache.admit_wide(output) {
-                let _ = cache
-                    .cache
-                    .try_insert(cache_key, CachedColumn::Wide(output.clone()));
+                let _ = cache.cache.try_insert(cache_key, output.clone());
             }
         }
         let block = Block {
@@ -4783,20 +4626,24 @@ mod tests {
     fn controlled_segments_have_independent_retained_leases() {
         let (_dir, idx) = warm_fixture(BLOCK_ROWS);
         let segment_bytes = (SEG_ROWS * 8) as u64;
-        for packed in [true, false] {
+        for whole_cached in [true, false] {
             let pool =
                 crate::sparql::pool::QueryPool::with_retained_capacity(1024, 1 << 20).unwrap();
             let cache = BlockCache::new(1 << 24);
             cache.retained.bind(&pool);
             let key = cache.key(&idx, 0, 0, 1);
-            if packed {
+            if whole_cached {
                 drop(cache.keep(
                     cache.key(&idx, 0, 0, WHOLE),
                     Col::from((0..BLOCK_ROWS as u64).collect::<Vec<_>>()),
                 ));
             }
-            let baseline = pool.domain_stats().retained_reserved;
-            assert_eq!(baseline > 0, packed);
+            let baseline = if whole_cached {
+                (BLOCK_ROWS * 8) as u64
+            } else {
+                0
+            };
+            assert_eq!(pool.domain_stats().retained_reserved, baseline);
             let read = || {
                 idx.read_part_with(&cache, 0, 0, 1, &crate::budgeted::Unlimited, 0)
                     .unwrap()
@@ -4868,9 +4715,8 @@ mod tests {
             "other namespace must decode its own columns"
         );
         other.finish(&|| Ok(())).unwrap();
+        let per_namespace = (4 * BLOCK_ROWS * 4 * 8) as u64;
         let usage = shared.usage();
-        // Three narrow columns and a constant graph per block.
-        let per_namespace = 4 * (3 * BLOCK_ROWS as u64 * 4 + 8 + 4 * PACKED_OVERHEAD);
         assert_eq!(usage[&17].bytes, per_namespace);
         assert_eq!(usage[&23].bytes, per_namespace);
         assert_eq!(shared.bytes(), 2 * per_namespace);
@@ -6131,53 +5977,14 @@ mod retained_tests {
     use super::*;
 
     #[test]
-    fn packed_columns_round_trip_and_share_expanded_readers() {
-        for (values, weight) in [
-            (vec![u64::MAX; BLOCK_ROWS], 8),
-            ((0..BLOCK_ROWS).map(|i| i as u64).collect(), BLOCK_ROWS * 4),
-            (
-                (0..BLOCK_ROWS)
-                    .map(|i| u64::MAX - (i / 1024) as u64)
-                    .collect(),
-                BLOCK_ROWS / 1024 * size_of::<(u64, u32)>(),
-            ),
-            (
-                (0..BLOCK_ROWS).map(|i| u64::MAX - i as u64).collect(),
-                BLOCK_ROWS * 4,
-            ),
-            (
-                (0..BLOCK_ROWS).map(|i| (i as u64) << 32).collect(),
-                BLOCK_ROWS * 8,
-            ),
-        ] {
-            let pool =
-                crate::sparql::pool::QueryPool::with_retained_capacity(8 << 20, 4 << 20).unwrap();
-            let cache = BlockCache::new(8 << 20);
-            cache.retained.bind(&pool);
-            let key = (1, 2, 0, 4);
-            drop(cache.keep(key, Col::from(values.clone())));
-            let cost = weight as u64
-                + if weight == BLOCK_ROWS * 8 {
-                    0
-                } else {
-                    PACKED_OVERHEAD
-                };
-            assert_eq!(cache.bytes(), cost);
-            assert_eq!(pool.domain_stats().retained_reserved, cost);
-            let slice = cache.cache.get(&key).unwrap().slice(970, 2400);
-            assert_eq!(&*slice, &values[970..2400]);
-            let a = cache.cached(&key).unwrap();
-            let b = cache.cached(&key).unwrap();
-            assert!(Arc::ptr_eq(&a.0, &b.0));
-            assert_eq!(&*a, values);
-            cache.cache.remove(&key);
-            assert_eq!(
-                pool.domain_stats().retained_reserved,
-                (BLOCK_ROWS * 8) as u64
-            );
-            drop((a, b));
-            assert_eq!(pool.domain_stats().retained_reserved, 0);
-        }
+    fn warm_hits_reuse_the_column_after_the_last_reader_drops() {
+        let cache = BlockCache::new(8 << 20);
+        let key = (1, 2, WHOLE, 0);
+        let first = cache.keep(key, Col::from(vec![42; BLOCK_ROWS]));
+        let original = Arc::downgrade(&first.0);
+        drop(first);
+        let hit = cache.cache.get(&key).unwrap();
+        assert!(Arc::ptr_eq(&original.upgrade().unwrap(), &hit.0));
     }
 
     #[test]
