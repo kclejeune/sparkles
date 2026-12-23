@@ -608,7 +608,7 @@ fn hybrid_ranks_and_bound_text_propagate_memory_error() {
 
     let _held = hold_all_but(&ctx, 64);
     assert_memory_budget_error(
-        super::hybrid::ranks(&ctx, &table, v_s, v_score, None, false),
+        super::hybrid::ranks(&ctx, &table, v_s, v_score, None, false, &PathEnd::Var(v_s)),
         "hybrid::ranks score decode",
     );
     assert_memory_budget_error(

@@ -439,6 +439,7 @@ pub(super) fn ranks<'a>(
     score: VarId,
     graph: Option<VarId>,
     lower_better: bool,
+    subject: &PathEnd,
 ) -> Result<Ranks<'a>> {
     let (Some(cs), Some(cscore)) = (t.col_of(s), t.col_of(score)) else {
         return Ok(Ranks::default());
@@ -483,6 +484,32 @@ pub(super) fn ranks<'a>(
             .or_insert(v);
     }
     drop(values);
+    // A constant subject with no graph binding has at most one key.
+    // Rank against all deduplicated hits before discarding other keys.
+    // Filtering either search earlier would change ranks and ties.
+    if let (PathEnd::Const(s), None) = (subject, graph) {
+        ctx.check()?;
+        let key = (*s, Id::UNDEF);
+        let Some(&score) = best.get(&key) else {
+            return Ok(Ranks::default());
+        };
+        let mut rank = 1;
+        for (i, &value) in best.values().enumerate() {
+            if i.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            rank += usize::from(better(value, score));
+        }
+        drop(best);
+        drop(_maps);
+        let credit = ctx.charge(map_bytes::<(Key, usize)>(1))?;
+        let mut entries = FxHashMap::default();
+        entries.insert(key, rank);
+        return Ok(Ranks {
+            entries,
+            _credit: Some(credit),
+        });
+    }
     let _order = ctx.charge(bytes::<Ranked>(best.len())?)?;
     let mut order = BinaryHeap::with_capacity(best.len());
     for (i, (key, score)) in best.into_iter().enumerate() {
@@ -536,6 +563,7 @@ fn text_ranks<'a>(
         spec.text_score,
         spec.graph_var,
         false,
+        &spec.subject,
     )
 }
 
@@ -559,6 +587,7 @@ fn vector_ranks<'a>(
         spec.vector_score,
         spec.graph_var,
         spec.vector_lower_better,
+        &spec.subject,
     )
 }
 
@@ -1038,6 +1067,30 @@ fn fuse(
         }
     }
     Ok(t)
+}
+
+#[test]
+fn constant_subject_keeps_global_competition_rank() {
+    use crate::store::{Store, StoreOptions};
+    let store = Store::in_memory(StoreOptions::default());
+    let ctx = Ctx::new(store.snapshot());
+    let mut t = Table::new(vec![0, 1]);
+    for (s, score) in [(1, 2.), (1, 4.), (2, 2.), (3, 1.), (4, 4.)] {
+        t.push_row(&[Id::from_i64(s).unwrap(), Id::from_f64(score).unwrap()]);
+    }
+    for lower in [true, false] {
+        let all = ranks(&ctx, &t, 0, 1, None, lower, &PathEnd::Var(0)).unwrap();
+        assert_eq!(all.entries.len(), 4);
+        for n in 1..=5 {
+            let s = Id::from_i64(n).unwrap();
+            let one = ranks(&ctx, &t, 0, 1, None, lower, &PathEnd::Const(s)).unwrap();
+            assert_eq!(one.entries.len(), usize::from(n != 5));
+            assert_eq!(
+                one.entries.get(&(s, Id::UNDEF)),
+                all.entries.get(&(s, Id::UNDEF))
+            );
+        }
+    }
 }
 
 #[test]
