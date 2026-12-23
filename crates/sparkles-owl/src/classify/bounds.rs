@@ -7136,8 +7136,14 @@ fn classify_inner(
     // Many negative universal restrictions (e.g. `A ≡ ∀r.B`) interact with non-functional
     // Horn existentials so plain/split/mode-0/1 upper bounds consistently collapse; skip
     // directly to mode-2 guarded bounds (which guard all Horn existentials) first.
-    let neg_univ_heavy =
-        guardable && ScanStop::finish(has_many_neg_universals(&triggers, 16, &s))?.unwrap_or(false);
+    let neg_univ_heavy = guardable
+        && retry
+            .prepare(&mut saved_low, || {
+                #[cfg(test)]
+                tests::pressure(tests::Stage::NegUniversals, &s)?;
+                ScanStop::finish(has_many_neg_universals(&triggers, 16, &s))
+            })?
+            .unwrap_or(false);
 
     // the upper bounds, one for each pick until the picks repeat. Skip plain upper
     // bounds when the ontology is guardable and carries a positive at-most restriction
@@ -7610,6 +7616,7 @@ fn classify_inner(
     let split_round = |cap: &mut Cap, runs: &mut usize| -> Result<(), Error> {
         let retry_uncached = Cell::new(false);
         let round = |cap: &mut Cap, runs: &mut usize, cache: bool| -> Result<Option<()>, Error> {
+            let resumed_splits = cap.split;
             let Some(slots) = split::slots(&triggers, &s)? else {
                 return Ok(None);
             };
@@ -8161,7 +8168,6 @@ fn classify_inner(
                 drop(owned);
                 if retry_uncached.get() {
                     admit(!matches!(outcome, RunSatOutcome::Memory), limits)?;
-                    retry_uncached.set(false);
                 }
                 let up = match outcome {
                     RunSatOutcome::Done(up, true) => up,
@@ -8210,6 +8216,7 @@ fn classify_inner(
                 }
                 let before_count = cap.count;
                 let before_work = cap.open_work();
+                retry_uncached.set(false);
                 let this_unsat = cap.fold_sat(
                     &up.sat,
                     &low_tax,
@@ -8230,6 +8237,7 @@ fn classify_inner(
                     return Ok(SplitRun::Stop);
                 }
                 cap.split += 1;
+                retry_uncached.set(grouped || partitioned || pre_base_marked.is_some());
                 let after_work = cap.open_work();
                 let shrunk = before_count == 0
                     || after_work.0 < before_work.0
@@ -8386,6 +8394,7 @@ fn classify_inner(
                             }
                         } else if cap.count > 0
                             && pick >= 2
+                            && (cache || pick > resumed_splits)
                             && (paired.is_none() || retry)
                             && folded
                             && !shrunk
@@ -8457,6 +8466,8 @@ fn classify_inner(
                     6
                 };
                 let max_rot = split::max_union_group_size(&heads).clamp(2, rotation_limit);
+                #[cfg(test)]
+                tests::pressure(tests::Stage::BetweenPicks, &s)?;
                 let (units, _units_held) = split::rotation_units(&heads, &low_tax, &low_rows, &s)?;
                 // Phase 2A: Global hierarchy-consistent rotation across all non-poison union
                 // units simultaneously (`rot = 0..max_rot`, paired with `variant_pick = best_pick

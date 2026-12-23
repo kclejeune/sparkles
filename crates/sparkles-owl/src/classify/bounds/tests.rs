@@ -8116,10 +8116,12 @@ fn review_mixed_fold_proposals_never_starve_unknown_rows() {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stage {
+    NegUniversals,
     Variant,
     Gaps,
     Refinement,
     Split,
+    BetweenPicks,
 }
 
 thread_local! {
@@ -8217,6 +8219,10 @@ fn check_retained_preparation(stage: Stage) {
 }
 
 #[test]
+fn retry_preparation_neg_universals() {
+    check_retained_preparation(Stage::NegUniversals);
+}
+#[test]
 fn retry_preparation_upper_variant() {
     check_retained_preparation(Stage::Variant);
 }
@@ -8280,6 +8286,65 @@ fn retry_preparation_split_without_recipes() {
     };
     let expected = run();
     PRESSURE.set(Some((Stage::Split, 0)));
+    assert_eq!(run(), expected);
+    assert_eq!(PRESSURE.get(), None);
+}
+
+#[test]
+fn retry_preparation_between_picks_without_recipes() {
+    let mut axioms = ontology(
+        "EquivalentClasses(:Pair ObjectIntersectionOf(:Holder ObjectMaxCardinality(2 :r :Filler) ObjectMinCardinality(2 :r :Filler)))
+         SubClassOf(:Filler :U) EquivalentClasses(:U ObjectUnionOf(:D1 :D2 :D3))
+         SubClassOf(:D1 :S12) SubClassOf(:D2 :S12)
+         SubClassOf(:D1 :S13) SubClassOf(:D3 :S13)
+         SubClassOf(:D2 :S23) SubClassOf(:D3 :S23)",
+    );
+    for i in 0..MIN_CLASSES {
+        axioms.push(Axiom::sub_class_of(
+            class(&format!("Side{i}")),
+            class("Side"),
+        ));
+    }
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        threads: 1,
+        max_memory: Some(128 << 20),
+        ..tight()
+    };
+    let run = || {
+        let mut sat = Saturation::new();
+        let mut effort = Effort::default();
+        let session = Session {
+            limits: &limits,
+            admitted: &std::sync::Arc::new(AtomicUsize::new(0)),
+            held: 0,
+            peak: Cell::new(0),
+            defer: Cell::new(false),
+        };
+        let (ok, tax, _) = classify_inner(
+            &mut sat,
+            &rows,
+            &session,
+            0,
+            true,
+            &mut effort,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            ok && effort.split > 0,
+            "{ok} {} {:?}",
+            effort.split,
+            PRESSURE.get()
+        );
+        assert!(session.peak.get() <= limits.max_memory.unwrap());
+        tax.nodes().to_vec()
+    };
+    let expected = run();
+    PRESSURE.set(Some((Stage::BetweenPicks, 0)));
     assert_eq!(run(), expected);
     assert_eq!(PRESSURE.get(), None);
 }
