@@ -6786,7 +6786,7 @@ fn cached_split_module_reaches_the_same_fixed_point_as_a_fresh_module() {
     cap.extra_types = Some(Vec::new());
     cap.extras.fill_with(|| Some(Vec::new()));
     cap.extras[low.node_of(&class("A")).unwrap()] = None;
-    let mut loc = LocalityIndex::build(&rows, &|| false, &meter).unwrap();
+    let loc = bottom::Index::build(&rows, &s).unwrap();
     let held = meter.mark();
     for target in ["B", "D"] {
         let pick = ontology(&format!(
@@ -6800,9 +6800,20 @@ fn cached_split_module_reaches_the_same_fixed_point_as_a_fresh_module() {
         let (fresh, names) = open_split_module(&marked, &[], &cap, &low, &s)
             .unwrap()
             .unwrap();
-        let (cached, decls) = open_split_module_cached(&mut loc, &picked, &[], &[], &cap, &low, &s)
-            .unwrap()
-            .unwrap();
+        let mut generated = MeteredAxioms::new(&meter);
+        let (cached, decls) = open_split_module_cached(
+            &loc,
+            None,
+            &mut generated,
+            &picked,
+            &[],
+            &[],
+            &cap,
+            &low,
+            &s,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(decls.as_slice(), names.as_slice());
         assert_eq!(cached.len(), fresh.len());
         assert!(fresh.iter().all(|ax| cached.contains(ax)));
@@ -6810,7 +6821,7 @@ fn cached_split_module_reaches_the_same_fixed_point_as_a_fresh_module() {
         assert!(!cached.contains(&picked[usize::from(target == "B")]));
     }
     assert_eq!(meter.mark(), held);
-    loc.free(&meter);
+    drop(loc);
 }
 
 #[test]
@@ -6845,12 +6856,14 @@ fn cached_split_star_keeps_probes_and_only_the_requested_targets() {
         picks.push(Axiom::sub_class_of(class("A"), class(&format!("Extra{i}"))));
     }
     let rows: Vec<_> = picks.iter().map(|a| &a.kind).collect();
-    let mut loc = LocalityIndex::build(&rows, &|| false, &meter).unwrap();
+    let loc = bottom::Index::build(&rows, &s).unwrap();
     let held = meter.mark();
     {
-        let (module, _) = open_split_module_cached(&mut loc, &[], &[], &[], &cap, &low, &s)
-            .unwrap()
-            .unwrap();
+        let mut generated = MeteredAxioms::new(&meter);
+        let (module, _) =
+            open_split_module_cached(&loc, None, &mut generated, &[], &[], &[], &cap, &low, &s)
+                .unwrap()
+                .unwrap();
         assert_eq!(module.len(), 2);
         assert!(module.contains(&rows[0]) && module.contains(&rows[1]));
     }
@@ -6859,13 +6872,15 @@ fn cached_split_star_keeps_probes_and_only_the_requested_targets() {
     cap.open_rows.unsat = 1;
     cap.extras[a] = None;
     {
-        let (module, _) = open_split_module_cached(&mut loc, &[], &[], &[], &cap, &low, &s)
-            .unwrap()
-            .unwrap();
+        let mut generated = MeteredAxioms::new(&meter);
+        let (module, _) =
+            open_split_module_cached(&loc, None, &mut generated, &[], &[], &[], &cap, &low, &s)
+                .unwrap()
+                .unwrap();
         assert_eq!(module.len(), rows.len());
     }
     assert_eq!(meter.mark(), held);
-    loc.free(&meter);
+    drop(loc);
 }
 
 #[test]
@@ -7654,4 +7669,126 @@ fn earlier_guard_handoff_counts_both_types_and_subsumptions() {
     assert!(!small_guard_remainder(true, (513, 0, 0, 0)));
     assert!(!small_guard_remainder(true, (0, 1, 2048, 1)));
     assert!(!small_guard_remainder(true, (0, 1, usize::MAX, 1)));
+}
+#[test]
+fn joint_bottom_follows_cross_index_names_and_refuses_without_leaking() {
+    let base = ontology(
+        "SubClassOf(:B :C) SubClassOf(:E :F) Declaration(Class(:G))
+        SubClassOf(:C ObjectSomeValuesFrom(:r :D)) Declaration(Class(:A))",
+    );
+    let pick = ontology(
+        "SubClassOf(:A :B) SubClassOf(:D :E) SubClassOf(:F :G)
+        SubClassOf(:Missing :B) SubClassOf(ObjectIntersectionOf(:Missing :A) :Z)
+        Declaration(Class(:F)) Declaration(Class(:Unused))",
+    );
+    let fixed: Vec<_> = base.iter().map(|a| &a.kind).collect();
+    let picked: Vec<_> = pick.iter().map(|a| &a.kind).collect();
+    let all: Vec<_> = fixed.iter().chain(&picked).copied().collect();
+    let refuse = Cell::new(false);
+    let accept = |_: usize| !refuse.replace(false);
+    let meter = Meter::new(Some(&accept));
+    let limits = Limits::default();
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    refuse.set(true);
+    assert!(matches!(
+        bottom::Index::build(&fixed, &s),
+        Err(ScanStop::Caller(Error::Memory { .. }))
+    ));
+    assert_eq!(meter.mark(), 0);
+    let ix = bottom::Index::build(&fixed, &s).unwrap();
+    let held = meter.mark();
+    for c in ["A", "B", "Missing", "Unused", "G"] {
+        let seed = class(c);
+        let seeds = [seed.as_str()];
+        let eager = crate::transform::bottom_module_iris_refs(&all, &seeds, &|| false, &meter)
+            .unwrap()
+            .unwrap();
+        let expected = HeldVec::new(&meter, eager);
+        for decline in [false, true] {
+            let pad = meter.peak() - meter.mark();
+            assert!(meter.grow(pad));
+            refuse.set(decline);
+            let mut generated = MeteredAxioms::new(&meter);
+            let module = bottom::extract(&ix, &picked, &seeds, None, &mut generated, &s).unwrap();
+            if decline {
+                assert!(!refuse.get());
+                assert!(expected.iter().all(|ax| module.contains(ax)));
+            } else {
+                assert_eq!(&*expected, &*module, "{c}");
+            }
+            meter.free(pad);
+        }
+        drop(expected);
+        assert_eq!(meter.mark(), held);
+    }
+    s.work.set(ROW_WORK);
+    assert!(matches!(
+        bottom::Index::build(&picked, &s),
+        Err(ScanStop::Over)
+    ));
+    let cancelled = Limits {
+        cancelled: Some(std::sync::Arc::new(|| true)),
+        ..Limits::default()
+    };
+    let stop = Scratch {
+        meter: &meter,
+        limits: &cancelled,
+        work: Cell::new(31),
+    };
+    assert!(matches!(
+        bottom::Index::build(&picked, &stop),
+        Err(ScanStop::Caller(Error::Cancelled))
+    ));
+    assert_eq!(meter.mark(), held);
+    drop(ix);
+    assert_eq!(meter.mark(), 0);
+}
+
+#[test]
+fn picked_index_refusal_keeps_ill_typed_literal_nonlocals() {
+    let base = ontology("SubClassOf(:A :B)");
+    let fixed = [&base[0].kind];
+    let refuse = Cell::new(false);
+    let accept = |_: usize| !refuse.replace(false);
+    let meter = Meter::new(Some(&accept));
+    let limits = Limits::default();
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let ix = bottom::Index::build(&fixed, &s).unwrap();
+    let held = meter.mark();
+    for lhs in [":A", "ObjectIntersectionOf(:A :C)"] {
+        let pick = ontology(&format!(
+            r#"SubClassOf({lhs} DataHasValue(:p "bad"^^<http://www.w3.org/2001/XMLSchema#integer>))"#
+        ));
+        let picked = [&pick[0].kind];
+        for decline in [false, true] {
+            // Force the first allocation of the picked index to reach the admission hook.
+            let pad = meter.peak() - held;
+            assert!(meter.grow(pad));
+            refuse.set(decline);
+            let mut generated = MeteredAxioms::new(&meter);
+            let module = bottom::extract(
+                &ix,
+                &picked,
+                &["urn:bounds:Other"],
+                None,
+                &mut generated,
+                &s,
+            )
+            .unwrap();
+            assert!(!refuse.get());
+            assert!(module.contains(&picked[0]), "{lhs}, decline={decline}");
+            assert!(module.contains(&fixed[0]));
+            drop(module);
+            meter.free(pad);
+            assert_eq!(meter.mark(), held);
+        }
+    }
 }

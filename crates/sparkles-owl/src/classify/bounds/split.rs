@@ -4460,6 +4460,290 @@ pub(super) fn marked_inputs<'a>(
     Ok(Some(Marked { kept, owned }))
 }
 
+fn eff_stated(root_alt: Option<&RootAlt>, z: usize, zone: &Zone, y: usize) -> Option<bool> {
+    if root_alt.is_some_and(|ra| ra.open_ancestors[y] && ra.alt_zones[z]) {
+        None
+    } else {
+        zone.stated(y)
+    }
+}
+
+/// The eager bound and the bottom cursor use exactly the same node clauses.
+/// In particular inheritance always sees the full taxonomy, even if the parent
+/// has not been reached by the cursor.
+pub(super) struct Groups<'a, 'm> {
+    plain: &'a Plain<'a>,
+    alt: Option<&'a RootAlt>,
+    affected: Option<&'a [bool]>,
+    has_real_class: Vec<bool>,
+    marks: Vec<C>,
+    fill_marks: Vec<C>,
+    stated: Vec<C>,
+    _held: Held<'m>,
+}
+
+impl<'a, 'm> Groups<'a, 'm> {
+    pub(super) fn new(
+        plain: &'a Plain<'a>,
+        alt: Option<&'a RootAlt>,
+        affected: Option<&'a [bool]>,
+        s: &Scratch<'m>,
+    ) -> Result<Self, ScanStop> {
+        let mut held = Held::new(s.meter);
+        let mut has_real_class = Vec::new();
+        held.reserve_vec(&mut has_real_class, plain.tax.nodes().len(), s)?;
+        for (x, node) in plain.tax.nodes().iter().enumerate() {
+            s.scan_step()?;
+            let mut real = false;
+            if x != plain.bottom && !plain.passive(x) {
+                for c in &node.classes {
+                    s.scan_step()?;
+                    if !guarded::ours(c.as_str()) && c.as_str() != crate::vocab::OWL_THING {
+                        real = true;
+                        break;
+                    }
+                }
+            }
+            has_real_class.push(real);
+        }
+        let mut marks = Vec::new();
+        let mut fill_marks = Vec::new();
+        let mut stated = Vec::new();
+        let count = plain.zones.len();
+        // Each zone contributes at most one guard or span per list.
+        let n = count.saturating_add(2);
+        for v in [&mut marks, &mut fill_marks, &mut stated] {
+            held.reserve_vec(v, n, s)?;
+        }
+        held.grow(n.saturating_mul(3 * MARK_BYTES + 1), s)?;
+        let mut active = false;
+        if let Some(ra) = alt {
+            for &zone in &ra.alt_zones {
+                s.scan_step()?;
+                active |= zone;
+            }
+        }
+        Ok(Self {
+            plain,
+            alt: alt.filter(|_| active),
+            affected,
+            has_real_class,
+            marks,
+            fill_marks,
+            stated,
+            _held: held,
+        })
+    }
+
+    pub(super) fn node(&self, iri: &str) -> Option<usize> {
+        let name = match iri.strip_prefix(guarded::OURS) {
+            Some("p0") => crate::vocab::OWL_THING,
+            Some(rest) => rest
+                .strip_prefix("c:")
+                .or_else(|| rest.strip_prefix("fp:"))?,
+            None => iri,
+        };
+        self.plain.tax.node_of_iri(name)
+    }
+
+    pub(super) fn emit(
+        &mut self,
+        x: usize,
+        owned: &mut Vec<K>,
+        s: &Scratch<'_>,
+    ) -> Result<bool, Error> {
+        let plain = self.plain;
+        if x == plain.bottom {
+            return Ok(true);
+        }
+        let node = &plain.tax.nodes()[x];
+        if !s.spend_with_poll_interval(node.parents.len().saturating_mul(2), 32)? {
+            return Ok(false);
+        }
+        let root_alt = self
+            .alt
+            .filter(|_| self.affected.is_none_or(|mask| mask[x]));
+        let count = plain.zones.len();
+        let has_real_class = &self.has_real_class;
+        let (marks, fill_marks, stated) = (&mut self.marks, &mut self.fill_marks, &mut self.stated);
+        if !s.spend_with_poll_interval(1, 32)? {
+            return Ok(false);
+        }
+        if plain.passive(x) {
+            let k = &node.classes[0];
+            let _tmp = probe_scratch(k.as_str(), false, s)?;
+            let root = probe(k);
+            if !probe_below(owned, &root, &[], &C::Class(k.clone()), s)? {
+                return Ok(false);
+            }
+            for mark in &plain.all() {
+                if !probe_below(owned, &root, &[], mark, s)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        marks.clear();
+        fill_marks.clear();
+        stated.clear();
+        let open_anc = root_alt.is_some_and(|ra| ra.open_ancestors[x]);
+        let is_open = root_alt.is_some_and(|ra| ra.open_nodes[x]);
+        if open_anc {
+            if !s.spend(count * 2)? {
+                return Ok(false);
+            }
+            if plain.above[x] {
+                fill_marks.push(made());
+            }
+            plain.guards_indexed(&|_, zone| zone.needs(x), fill_marks);
+            if is_open {
+                let ra = root_alt.unwrap();
+                if plain.above[x] {
+                    marks.push(made());
+                }
+                let mut wants = vec![false; count];
+                for (z, zone) in plain.zones.iter().enumerate() {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(false);
+                    }
+                    if let Some(few) = zone.needs(x) {
+                        if ra.alt_zones[z] && !few {
+                            marks.push(root_guard(z));
+                        } else if few == zone.all_few {
+                            wants[z] = true;
+                        } else {
+                            marks.push(guard(z, few));
+                        }
+                    }
+                }
+                spans(0, count, &wants, marks);
+            }
+        } else if plain.probed[x] {
+            if !s.spend(count)? {
+                return Ok(false);
+            }
+            plain.marks(x, marks);
+        }
+        let mut needs_made = false;
+        if plain.made_roles.is_none() && !plain.above[x] {
+            let inherited = node
+                .parents
+                .iter()
+                .any(|&p| has_real_class[p] && !plain.above[p]);
+            if !inherited {
+                needs_made = true;
+            }
+        }
+        let mut needs_full_span = false;
+        if count > 0 && plain.quiet[x] && !open_anc {
+            let inherited = node.parents.iter().any(|&p| {
+                has_real_class[p]
+                    && plain.quiet[p]
+                    && !root_alt.is_some_and(|ra| ra.open_ancestors[p])
+            });
+            if !inherited {
+                needs_full_span = true;
+            }
+        } else if count > 0 {
+            // Admit the whole scan once, then poll across both loops even if
+            // a single zone has a very long list of parents to examine.
+            if !s.spend(count.saturating_mul(node.parents.len().saturating_add(1)))? {
+                return Ok(false);
+            }
+            let mut scan = TerminologyScan {
+                limits: s.limits,
+                steps: 0,
+            };
+            let mut wants = vec![false; count];
+            'zones: for (z, zone) in plain.zones.iter().enumerate() {
+                scan.step()?;
+                let Some(want) = eff_stated(root_alt, z, zone, x) else {
+                    continue;
+                };
+                for &p in &node.parents {
+                    scan.step()?;
+                    if has_real_class[p] && eff_stated(root_alt, z, zone, p) == Some(want) {
+                        continue 'zones;
+                    }
+                }
+                if want == zone.all_few {
+                    wants[z] = true;
+                } else {
+                    stated.push(guard(z, want));
+                }
+            }
+            spans(0, count, &wants, stated);
+        }
+        if needs_made && needs_full_span {
+            stated.push(all_marks());
+        } else {
+            if needs_made {
+                stated.push(made());
+            }
+            if needs_full_span {
+                stated.push(span(0, count));
+            }
+        }
+        for class in &node.classes {
+            if !s.spend_with_poll_interval(1, 32)? {
+                return Ok(false);
+            }
+            if guarded::ours(class.as_str())
+                || class.as_str() == crate::vocab::OWL_THING
+                || (!open_anc && !plain.probed[x] && stated.is_empty())
+            {
+                continue;
+            }
+            let _tmp = probe_scratch(class.as_str(), open_anc, s)?;
+            let this = C::Class(class.clone());
+            let mut emit =
+                |sub: &C, operands: &[C], sup: &C| probe_below(owned, sub, operands, sup, s);
+            for mark in stated.iter() {
+                if !emit(&this, &[], mark)? {
+                    return Ok(false);
+                }
+            }
+            if open_anc {
+                let fp = fill_probe(class);
+                if !fill_marks.is_empty() && !emit(&this, fill_marks, &fp)? {
+                    return Ok(false);
+                }
+                if !emit(&fp, &[], &this)? {
+                    return Ok(false);
+                }
+                for mark in fill_marks.iter() {
+                    if !emit(&fp, &[], mark)? {
+                        return Ok(false);
+                    }
+                }
+                if !is_open {
+                    if !emit(&probe(class), &[], &fp)? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+            }
+            if open_anc || plain.probed[x] {
+                let p = probe(class);
+                // Only default marks can name a recursive witness. Alternate
+                // probes constrain roots and must not be inherited by fillers.
+                if !open_anc && !marks.is_empty() && !emit(&this, marks, &p)? {
+                    return Ok(false);
+                }
+                if !emit(&p, &[], &this)? {
+                    return Ok(false);
+                }
+                for mark in marks.iter() {
+                    if !emit(&p, &[], mark)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// The first class-only pick fixes an upper bound on all future open
 /// ancestors. A root alternate can change a filler only if the input
 /// mentions such a class, and a class mark only at such a node or one
@@ -4469,7 +4753,7 @@ pub(super) struct LocalBase<'a> {
     pub(super) fixed: Marked<'a>,
     variable: Vec<&'a K>,
     ancestors: Vec<bool>,
-    affected: Vec<bool>,
+    pub(super) affected: Vec<bool>,
 }
 
 impl<'a> LocalBase<'a> {
@@ -4549,7 +4833,7 @@ impl<'a> LocalBase<'a> {
             &[],
             &[],
             &[],
-            Some((&affected, false)),
+            Some(false),
             s,
         )?
         else {
@@ -4592,7 +4876,7 @@ impl<'a> LocalBase<'a> {
             &[],
             &[],
             &[],
-            Some((&self.affected, true)),
+            Some(true),
             s,
         )
     }
@@ -4639,7 +4923,7 @@ fn marked_part<'a>(
     individuals: &[&NamedIndividual],
     types: &[u64],
     nameless: &[&Individual],
-    part_nodes: Option<(&[bool], bool)>,
+    part_nodes: Option<bool>,
     s: &Scratch<'_>,
 ) -> Result<Option<Marked<'a>>, Error> {
     let root_alt = root_alt.filter(|ra| ra.alt_zones.iter().any(|&b| b));
@@ -4648,7 +4932,7 @@ fn marked_part<'a>(
         return Ok(None);
     };
     let count = plain.zones.len();
-    if !matches!(part_nodes, Some((_, true))) {
+    if part_nodes != Some(true) {
         let n = slots.list.len();
         for (a, slot) in slots.list.iter().enumerate() {
             let filler = slots.filler(a);
@@ -4710,195 +4994,21 @@ fn marked_part<'a>(
             }
         }
     }
+    if part_nodes.is_some() {
+        debug_assert!(individuals.is_empty() && nameless.is_empty());
+        return Ok(Some(Marked { kept, owned }));
+    }
     let node_count = plain.tax.nodes().len();
-    let mut class_charge = Held::new(s.meter);
-    class_charge.grow(node_count, s)?;
-    let has_real_class: Vec<bool> = plain
-        .tax
-        .nodes()
-        .iter()
-        .enumerate()
-        .map(|(x, node)| {
-            x != plain.bottom
-                && !plain.passive(x)
-                && node
-                    .classes
-                    .iter()
-                    .any(|c| !guarded::ours(c.as_str()) && c.as_str() != crate::vocab::OWL_THING)
-        })
-        .collect();
-    let mut marks = Vec::new();
-    let mut fill_marks = Vec::new();
-    let mut stated = Vec::new();
-    let eff_stated = |z: usize, zone: &Zone, y: usize| -> Option<bool> {
-        if root_alt.is_some_and(|ra| ra.open_ancestors[y] && ra.alt_zones[z]) {
-            None
-        } else {
-            zone.stated(y)
-        }
+    let Some(mut groups) = ScanStop::finish(Groups::new(plain, root_alt, None, s))? else {
+        return Ok(None);
     };
-    for (x, node) in plain.tax.nodes().iter().enumerate() {
-        if x == plain.bottom || part_nodes.is_some_and(|(mask, want)| mask[x] != want) {
-            continue;
-        }
-        if !s.spend_with_poll_interval(1, 32)? {
+    for x in 0..node_count {
+        if !groups.emit(x, &mut owned, s)? {
             return Ok(None);
         }
-        if plain.passive(x) {
-            let k = &node.classes[0];
-            let _tmp = probe_scratch(k.as_str(), false, s)?;
-            let root = probe(k);
-            if !probe_below(&mut owned, &root, &[], &C::Class(k.clone()), s)? {
-                return Ok(None);
-            }
-            for mark in &plain.all() {
-                if !probe_below(&mut owned, &root, &[], mark, s)? {
-                    return Ok(None);
-                }
-            }
-            continue;
-        }
-        marks.clear();
-        fill_marks.clear();
-        stated.clear();
-        let open_anc = root_alt.is_some_and(|ra| ra.open_ancestors[x]);
-        let is_open = root_alt.is_some_and(|ra| ra.open_nodes[x]);
-        if open_anc {
-            if !s.spend(count * 2)? {
-                return Ok(None);
-            }
-            if plain.above[x] {
-                fill_marks.push(made());
-            }
-            plain.guards_indexed(&|_, zone| zone.needs(x), &mut fill_marks);
-            if is_open {
-                let ra = root_alt.unwrap();
-                if plain.above[x] {
-                    marks.push(made());
-                }
-                let mut wants = vec![false; count];
-                for (z, zone) in plain.zones.iter().enumerate() {
-                    if let Some(few) = zone.needs(x) {
-                        if ra.alt_zones[z] && !few {
-                            marks.push(root_guard(z));
-                        } else if few == zone.all_few {
-                            wants[z] = true;
-                        } else {
-                            marks.push(guard(z, few));
-                        }
-                    }
-                }
-                spans(0, count, &wants, &mut marks);
-            }
-        } else if plain.probed[x] {
-            if !s.spend(count)? {
-                return Ok(None);
-            }
-            plain.marks(x, &mut marks);
-        }
-        let mut needs_made = false;
-        if plain.made_roles.is_none() && !plain.above[x] {
-            let inherited = node
-                .parents
-                .iter()
-                .any(|&p| has_real_class[p] && !plain.above[p]);
-            if !inherited {
-                needs_made = true;
-            }
-        }
-        let mut needs_full_span = false;
-        if count > 0 && plain.quiet[x] && !open_anc {
-            let inherited = node.parents.iter().any(|&p| {
-                has_real_class[p]
-                    && plain.quiet[p]
-                    && !root_alt.is_some_and(|ra| ra.open_ancestors[p])
-            });
-            if !inherited {
-                needs_full_span = true;
-            }
-        } else if count > 0 {
-            if !s.spend(count * (1 + node.parents.len()))? {
-                return Ok(None);
-            }
-            plain.guards_indexed(
-                &|z, zone| {
-                    let want = eff_stated(z, zone, x)?;
-                    let inherited = node
-                        .parents
-                        .iter()
-                        .any(|&p| has_real_class[p] && eff_stated(z, zone, p) == Some(want));
-                    (!inherited).then_some(want)
-                },
-                &mut stated,
-            );
-        }
-        if needs_made && needs_full_span {
-            stated.push(all_marks());
-        } else {
-            if needs_made {
-                stated.push(made());
-            }
-            if needs_full_span {
-                stated.push(span(0, count));
-            }
-        }
-        for class in &node.classes {
-            if !s.spend_with_poll_interval(1, 32)? {
-                return Ok(None);
-            }
-            if guarded::ours(class.as_str())
-                || class.as_str() == crate::vocab::OWL_THING
-                || (!open_anc && !plain.probed[x] && stated.is_empty())
-            {
-                continue;
-            }
-            let _tmp = probe_scratch(class.as_str(), open_anc, s)?;
-            let this = C::Class(class.clone());
-            let mut emit =
-                |sub: &C, operands: &[C], sup: &C| probe_below(&mut owned, sub, operands, sup, s);
-            for mark in &stated {
-                if !emit(&this, &[], mark)? {
-                    return Ok(None);
-                }
-            }
-            if open_anc {
-                let fp = fill_probe(class);
-                if !fill_marks.is_empty() && !emit(&this, &fill_marks, &fp)? {
-                    return Ok(None);
-                }
-                if !emit(&fp, &[], &this)? {
-                    return Ok(None);
-                }
-                for mark in &fill_marks {
-                    if !emit(&fp, &[], mark)? {
-                        return Ok(None);
-                    }
-                }
-                if !is_open {
-                    if !emit(&probe(class), &[], &fp)? {
-                        return Ok(None);
-                    }
-                    continue;
-                }
-            }
-            if open_anc || plain.probed[x] {
-                let p = probe(class);
-                // Only default marks can name a recursive witness. Alternate
-                // probes constrain roots and must not be inherited by fillers.
-                if !open_anc && !marks.is_empty() && !emit(&this, &marks, &p)? {
-                    return Ok(None);
-                }
-                if !emit(&p, &[], &this)? {
-                    return Ok(None);
-                }
-                for mark in &marks {
-                    if !emit(&p, &[], mark)? {
-                        return Ok(None);
-                    }
-                }
-            }
-        }
     }
+    let has_real_class = &groups.has_real_class;
+    let marks = &mut groups.marks;
     // an individual takes a guard of each guarded inclusion unless the lower bound
     // proves it in a head. Precompute sparse per-node zone indices so individuals whose
     // types hit no zone take the full default span in O(types) without per-zone scans.
@@ -5046,7 +5156,7 @@ fn marked_part<'a>(
                 }
                 let inherited = types[from..next].iter().any(|&p| {
                     let x = (p & u32::MAX as u64) as usize;
-                    has_real_class[x] && eff_stated(c, zone, x) == Some(few)
+                    has_real_class[x] && eff_stated(root_alt, c, zone, x) == Some(few)
                 });
                 if inherited {
                     continue;
@@ -5057,7 +5167,7 @@ fn marked_part<'a>(
                     marks.push(guard(c, few));
                 }
             }
-            spans(0, count, &wants, &mut marks);
+            spans(0, count, &wants, marks);
             for mark in marks.drain(..) {
                 keep(&mut owned, K::ClassAssertion(mark, name.clone()), s)?;
             }
@@ -5286,6 +5396,138 @@ mod leaf_tests {
     use super::super::tests::{class, classify, ontology};
     use super::*;
 
+    fn assert_lazy_superset(
+        local: &LocalBase<'_>,
+        delta: &Marked<'_>,
+        whole: &Marked<'_>,
+        groups: &mut Groups<'_, '_>,
+        plain: &Plain<'_>,
+        s: &Scratch<'_>,
+    ) {
+        fn given<'b>(part: &'b Marked<'_>) -> Vec<&'b K> {
+            part.kept
+                .iter()
+                .copied()
+                .chain(&part.owned)
+                .filter(|k| !assertion(k))
+                .collect()
+        }
+        // Refuse the optional group scratch before constructing any
+        // clauses. The ordinary eager pass must still be usable afterwards.
+        let deny = |_: usize| false;
+        let limited = Meter::new(Some(&deny));
+        let tight = Scratch {
+            meter: &limited,
+            limits: s.limits,
+            work: Cell::new(0),
+        };
+        assert!(matches!(
+            Groups::new(plain, groups.alt, Some(&local.affected), &tight),
+            Err(ScanStop::Caller(Error::Memory { .. }))
+        ));
+        assert_eq!(limited.live(), 0);
+        let fixed = given(&local.fixed);
+        let variable = given(delta);
+        let all = given(whole);
+        let index = bottom::Index::build(&fixed, s).unwrap();
+        let top = guarded::probe(crate::vocab::OWL_THING);
+        let held = s.meter.mark();
+        for c in plain.tax.nodes().iter().flat_map(|node| &node.classes) {
+            let probe = guarded::probe(c.as_str());
+            let seeds = [c.as_str(), probe.as_str(), top.as_str()];
+            let mut lazy = MeteredAxioms::new(s.meter);
+            let module =
+                bottom::extract(&index, &variable, &seeds, Some(groups), &mut lazy, s).unwrap();
+            let eager = crate::transform::bottom_module_iris_refs(&all, &seeds, &|| false, s.meter)
+                .unwrap()
+                .unwrap();
+            let eager = HeldVec::new(s.meter, eager);
+            for ax in eager.iter() {
+                assert!(module.contains(ax), "missing {ax:?} for {seeds:?}");
+            }
+        }
+        assert_eq!(s.meter.mark(), held);
+    }
+
+    #[test]
+    fn group_emission_polls_inside_zone_parent_scan() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let body: String = (0..96)
+            .map(|i| format!("SubClassOf(:Child :P{i})\n"))
+            .collect();
+        let axioms = ontology(&body);
+        let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let tax = classify(&refs, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &s).unwrap().unwrap();
+        let slots = slots(&refs, &s).unwrap().unwrap();
+        let mut plain = plain(
+            &slots,
+            &[],
+            &refs,
+            refs.len(),
+            &[],
+            &tax,
+            &rows,
+            &[],
+            &[],
+            &s,
+        )
+        .unwrap()
+        .unwrap();
+        let child = tax.node_of(&class("Child")).unwrap();
+        let parents = &tax.node(child).parents;
+        assert_eq!(parents.len(), 96);
+        // Each zone states a default guard for the child and none for its
+        // parents. Deciding inheritance requires visiting every parent.
+        let mut open: Vec<_> = parents.iter().map(|&p| p as u32).collect();
+        open.sort_unstable();
+        plain.quiet[child] = false;
+        plain.probed[child] = false;
+        plain.zones = (0..4)
+            .map(|_| Zone {
+                below: Vec::new(),
+                below_inds: Vec::new(),
+                few: Vec::new(),
+                all_few: false,
+                open: open.clone(),
+            })
+            .collect();
+        let mut groups = Groups::new(&plain, None, None, &s).unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let seen = polls.clone();
+        let cancel = Limits {
+            cancelled: Some(Arc::new(move || seen.fetch_add(1, Ordering::Relaxed) >= 2)),
+            ..Limits::default()
+        };
+        let stop = Scratch {
+            meter: &meter,
+            limits: &cancel,
+            work: Cell::new(0),
+        };
+        let mut owned = Vec::new();
+        let held = meter.mark();
+        assert!(matches!(
+            groups.emit(child, &mut owned, &stop),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(polls.load(Ordering::Relaxed), 3);
+        assert!(owned.is_empty());
+        assert_eq!(meter.mark(), held);
+        assert!(groups.emit(child, &mut owned, &s).unwrap());
+        assert!(!owned.is_empty());
+    }
+
     #[test]
     fn root_alternate_delta_reconstructs_the_full_marked_terminology() {
         let input = ontology(
@@ -5354,7 +5596,19 @@ mod leaf_tests {
                 .unwrap()
                 .unwrap();
             let delta = local.delta(&[], &slots, &plain, alt, &s).unwrap().unwrap();
-            assert_eq!(collect(&[&whole]), collect(&[&local.fixed, &delta]));
+            let mut generated = Marked {
+                kept: Vec::new(),
+                owned: Vec::new(),
+            };
+            let mut groups = Groups::new(&plain, alt, Some(&local.affected), &s).unwrap();
+            for x in 0..n {
+                assert!(groups.emit(x, &mut generated.owned, &s).unwrap());
+            }
+            assert_eq!(
+                collect(&[&whole]),
+                collect(&[&local.fixed, &delta, &generated])
+            );
+            assert_lazy_superset(&local, &delta, &whole, &mut groups, &plain, &s);
         }
         ra.open_ancestors[tax.node_of(&class("D")).unwrap()] = true;
         assert!(
@@ -5434,7 +5688,19 @@ mod leaf_tests {
                 .unwrap()
                 .unwrap();
             let delta = local.delta(&[], &slots, &plain, alt, &s).unwrap().unwrap();
-            assert_eq!(collect(&[&whole]), collect(&[&local.fixed, &delta]));
+            let mut generated = Marked {
+                kept: Vec::new(),
+                owned: Vec::new(),
+            };
+            let mut groups = Groups::new(&plain, alt, Some(&local.affected), &s).unwrap();
+            for x in 0..n {
+                assert!(groups.emit(x, &mut generated.owned, &s).unwrap());
+            }
+            assert_eq!(
+                collect(&[&whole]),
+                collect(&[&local.fixed, &delta, &generated])
+            );
+            assert_lazy_superset(&local, &delta, &whole, &mut groups, &plain, &s);
         }
     }
 

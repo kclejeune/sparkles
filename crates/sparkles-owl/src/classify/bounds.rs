@@ -4290,8 +4290,11 @@ fn open_split_module<'a, 'm>(
 /// Extracts a sound bottom-locality module for the open classes of `cap` from a
 /// pre-indexed invariant `base_loc` plus the small per-pick `picked_kept`/`picked_owned`
 /// axioms, avoiding rebuilding `LocalityIndex` over the entire ontology on every split.
+#[allow(clippy::too_many_arguments)]
 fn open_split_module_cached<'a, 'b: 'a, 'm>(
-    base_loc: &mut LocalityIndex<'b>,
+    base_loc: &bottom::Index<'b, '_>,
+    groups: Option<&mut split::Groups<'_, '_>>,
+    generated: &'a mut MeteredAxioms<'m>,
     picked_kept: &[&'a K],
     picked_owned: &'a [K],
     enumerations: &[&Class],
@@ -4354,127 +4357,23 @@ fn open_split_module_cached<'a, 'b: 'a, 'm>(
         seed_held.push_vec(&mut seeds, probe.as_str(), s)?;
     }
 
-    let source_seeds = seeds.len();
-    struct ModGuard<'a, 's, 'm> {
-        m: crate::transform::ExtractedModule<'a>,
-        meter: &'s Meter<'m>,
-    }
-    impl Drop for ModGuard<'_, '_, '_> {
-        fn drop(&mut self) {
-            self.m.free(self.meter);
-        }
-    }
-    let stopped = OnceCell::new();
-    let stop = || record_stop(s.limits, &stopped);
-    let mut m_base = ModGuard {
-        m: match base_loc.bottom_module_iris(&seeds, None, &stop, s.meter) {
-            Ok(Some(m)) => m,
-            Ok(None) | Err(Stopped::Memory) => return Ok(None),
-            Err(Stopped::Caller) => return Err(stopped.into_inner().unwrap_or(Error::Cancelled)),
-        },
-        meter: s.meter,
+    let Some(rows) = ScanStop::finish(bottom::extract(
+        base_loc,
+        &picked_given,
+        &seeds,
+        groups,
+        generated,
+        s,
+    ))?
+    else {
+        return Ok(None);
     };
-
-    let mut picked_used = Vec::new();
-    held.reserve_vec(&mut picked_used, picked_given.len(), s)?;
-    picked_used.resize(picked_given.len(), false);
-    let mut picked_sig: FxHashSet<&'a str> = FxHashSet::default();
-    let mut extra_seeds: Vec<&'a str> = Vec::new();
-    let mut used_count = 0;
-    loop {
-        extra_seeds.clear();
-        for (i, &ax) in picked_given.iter().enumerate() {
-            scan.step()?;
-            if picked_used[i] {
-                continue;
-            }
-            let bot_local = match ax {
-                K::SubClassOf(C::Class(a), _) => {
-                    let iri = a.as_str();
-                    iri != crate::vocab::OWL_THING
-                        && !m_base.m.preserves(base_loc, iri)
-                        && !picked_sig.contains(iri)
-                }
-                K::SubClassOf(C::ObjectIntersectionOf(cs), _) => {
-                    let mut local = false;
-                    for c in cs {
-                        scan.step()?;
-                        if matches!(c, C::Class(a) if a.as_str() != crate::vocab::OWL_THING
-                            && !m_base.m.preserves(base_loc, a.as_str())
-                            && !picked_sig.contains(a.as_str()))
-                        {
-                            local = true;
-                            break;
-                        }
-                    }
-                    local
-                }
-                _ => false,
-            };
-            if bot_local {
-                continue;
-            }
-            picked_used[i] = true;
-            used_count += 1;
-            visit_axiom_entities(ax, &mut |e| {
-                scan.step()?;
-                let iri = match e {
-                    EntityRef::Class(c) => c.as_str(),
-                    EntityRef::ObjectProperty(p) => p.as_str(),
-                    EntityRef::DataProperty(p) => p.as_str(),
-                    EntityRef::NamedIndividual(n) => n.as_str(),
-                    EntityRef::Datatype(d) => d,
-                    _ => return Ok(()),
-                };
-                if held.insert_set(&mut picked_sig, iri, s)? {
-                    held.push_vec(&mut extra_seeds, iri, s)?;
-                }
-                Ok::<(), Error>(())
-            })?;
-        }
-        if extra_seeds.is_empty() {
-            break;
-        }
-        for &iri in &extra_seeds {
-            scan.step()?;
-            seed_held.push_vec(&mut seeds, iri, s)?;
-        }
-        let stopped2 = OnceCell::new();
-        let stop2 = || record_stop(s.limits, &stopped2);
-        let next_m = match base_loc.bottom_module_iris(&seeds, None, &stop2, s.meter) {
-            Ok(Some(m)) => m,
-            Ok(None) | Err(Stopped::Memory) => return Ok(None),
-            Err(Stopped::Caller) => {
-                return Err(stopped2.into_inner().unwrap_or(Error::Cancelled));
-            }
-        };
-        m_base = ModGuard {
-            m: next_m,
-            meter: s.meter,
-        };
-    }
-
-    let mut rows: Vec<&'a K> = Vec::new();
-    s.reserve(&mut rows, m_base.m.axioms.len().saturating_add(used_count))?;
-    for &ax in &m_base.m.axioms {
-        scan.step()?;
-        rows.push(ax);
-    }
-    for (i, &ax) in picked_given.iter().enumerate() {
-        scan.step()?;
-        if picked_used[i] {
-            rows.push(ax);
-        }
-    }
-    drop(m_base);
-    let rows = HeldVec::new(s.meter, rows);
     // After every open source has a satisfiable witness, intersection
     // can only ask about the targets still in its row. A star module
     // preserves these particular subsumptions, including those from
     // probes. Unlike bottom locality it cannot answer arbitrary new
     // targets. Keep enumeration constraints on the bottom-only path.
     if enumerations.is_empty() && rows.len() >= 10_000 && cap.open_work().0 == 0 {
-        seeds.truncate(source_seeds);
         for extra in &cap.extras {
             scan.step()?;
             let Some(targets) = extra else { continue };
@@ -7135,7 +7034,7 @@ fn classify_inner(
                 None
             };
             let local_base = OnceCell::new();
-            let mut pre_base_loc: Option<LocalityIndex<'_>> = None;
+            let mut pre_base_loc = None;
             let mut pre_base_loc_tried = false;
             // Lazily cache the invariant marked base/class/individual axioms across split
             // picks without `root_alt` when headroom permits, avoiding rescanning the full
@@ -7317,17 +7216,17 @@ fn classify_inner(
                             meter.free(owned_after_heap + owned_before_vec);
                             return Ok(SplitRun::Stop);
                         };
-                        Some((bm, picked))
+                        Some((bm, picked, None))
                     } else if let Some(Some(partition)) = local_base.get()
                         && want_mod
                     {
                         partition
                             .delta(&owned, &slots, &plain, root_alt_cfg.as_ref(), &s)?
-                            .map(|picked| (&partition.fixed, picked))
+                            .map(|picked| (&partition.fixed, picked, Some(partition)))
                     } else {
                         None
                     };
-                    if let Some((bm, picked)) = inputs {
+                    if let Some((bm, picked, partition)) = inputs {
                         let bytes = heap(&picked.owned)
                             + vec_bytes(&picked.owned)
                             + vec_bytes(&picked.kept);
@@ -7362,22 +7261,29 @@ fn classify_inner(
                                         given.push(ax);
                                     }
                                 }
-                                let stopped = OnceCell::new();
-                                let stop = || record_stop(limits, &stopped);
-                                match LocalityIndex::build(&given, &stop, &meter) {
-                                    Ok(ix) => pre_base_loc = Some(ix),
-                                    Err(Stopped::Memory) => {}
-                                    Err(Stopped::Caller) => {
-                                        return Err(stopped
-                                            .into_inner()
-                                            .unwrap_or(Error::Cancelled));
-                                    }
+                                match ScanStop::finish(bottom::Index::build(&given, &s)) {
+                                    Ok(ix) => pre_base_loc = ix,
+                                    Err(Error::Memory { .. }) => {}
+                                    Err(e) => return Err(e),
                                 }
                             }
                         }
-                        let module_outcome = if let Some(loc) = pre_base_loc.as_mut()
+                        let mut generated = MeteredAxioms::new(&meter);
+                        let mut groups = None;
+                        if let Some(partition) = partition {
+                            groups = ScanStop::finish(split::Groups::new(
+                                &plain,
+                                root_alt_cfg.as_ref(),
+                                Some(&partition.affected),
+                                &s,
+                            ))?;
+                        }
+                        let module_outcome = if (partition.is_none() || groups.is_some())
+                            && let Some(loc) = pre_base_loc.as_ref()
                             && let Some((module, names)) = match open_split_module_cached(
                                 loc,
+                                groups.as_mut(),
+                                &mut generated,
                                 &picked.kept,
                                 &picked.owned,
                                 &enumerations,
@@ -8383,9 +8289,7 @@ fn classify_inner(
                 }
             }
             drop(run_split);
-            if let Some(mut loc) = pre_base_loc.take() {
-                loc.free(&meter);
-            }
+            drop(pre_base_loc);
             drop(local_base);
             drop(pre_base_marked);
             drop(seen_split);
@@ -11672,6 +11576,7 @@ pub(super) fn covered_candidate(ax: &K) -> bool {
     covered::candidate(ax)
 }
 
+mod bottom;
 pub(super) mod finite;
 mod guarded;
 mod inactive;

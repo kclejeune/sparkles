@@ -2926,7 +2926,7 @@ fn dr_refs(r: &DataRange) -> usize {
 
 /// The most that checking one literal of an axiom holds ([`Lits::of`]), which checks
 /// them one at a time.
-fn literal_scratch(k: &AxiomKind) -> usize {
+pub(crate) fn literal_scratch(k: &AxiomKind) -> usize {
     use AxiomKind as K;
     match k {
         K::SubClassOf(a, b) => ce_literal_scratch(a).max(ce_literal_scratch(b)),
@@ -3134,6 +3134,11 @@ fn ill_literal(k: &AxiomKind) -> bool {
             }),
         _ => false,
     }
+}
+
+/// The split cache supplies a single signature across both sets of postings.
+pub(crate) fn split_local(k: &AxiomKind, has: &dyn Fn(&str) -> bool) -> bool {
+    bottom_local_with(k, &Sig(has), Lits::of(k))
 }
 
 /// Whether the axiom is bottom-local for the signature: a tautology once every entity
