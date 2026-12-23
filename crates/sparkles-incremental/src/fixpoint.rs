@@ -1265,6 +1265,11 @@ impl<P: Program> FixedPoint<P> {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn annotation_storage(&self) -> (usize, usize) {
+        (self.ann.capacity(), self.ann.allocation_size())
+    }
+
     fn ann_growth(&self) -> u64 {
         if self.ann.len() < self.ann.capacity() {
             return 0;
@@ -1277,11 +1282,15 @@ impl<P: Program> FixedPoint<P> {
 
     fn store_ann(&mut self, f: P::Fact, a: Ann) -> Option<Ann> {
         self.ann_bytes += a.bytes();
-        let old = self.ann.insert(f, a);
-        if let Some(old) = &old {
-            self.ann_bytes -= old.bytes();
+        // hashbrown can reserve before checking whether the key exists.
+        // Only a new fact has budget for a replacement table.
+        if let Some(slot) = self.ann.get_mut(&f) {
+            self.ann_bytes -= slot.bytes();
+            Some(std::mem::replace(slot, a))
+        } else {
+            self.ann.insert(f, a);
+            None
         }
-        old
     }
 
     pub(crate) fn rollback_annotations(&mut self, mut log: AnnUndo<P::Fact>) {

@@ -44,11 +44,13 @@
 //! first, and `truncated` is set exactly when the unknown count is not zero. Rows that a
 //! `recompute` node produces have unknown supports.
 
+use super::budget::{BudgetHandle, ScratchLease};
 use super::persist::{Reader, Writer};
 use super::zset::Row;
 use oxrdf::Term;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use sha2::{Digest, Sha256};
+use sparkles_budget::sizes::{table_bytes_for, table_capacity, table_grown};
 use sparkles_core::error::{Error, Result};
 
 type HbMap<K, V> = hashbrown::HashMap<K, V, FxBuildHasher>;
@@ -331,6 +333,42 @@ pub struct Lineage {
     pub atoms: FxHashMap<Atom, i64>,
 }
 
+impl Lineage {
+    fn table_bytes(capacity: usize) -> u64 {
+        table_bytes_for::<(Atom, i64)>(table_capacity(capacity)) as u64
+    }
+
+    /// Only missing atoms can require new buckets. Avoid a second walk
+    /// when even the upper bound fits in the existing allocation.
+    fn replacement_capacity(&self, delta: &Self) -> Option<usize> {
+        let spare = self.atoms.capacity() - self.atoms.len();
+        if delta.atoms.len() <= spare {
+            return None;
+        }
+        let missing = delta
+            .atoms
+            .keys()
+            .filter(|k| !self.atoms.contains_key(*k))
+            .count();
+        (missing > spare).then(|| self.atoms.len() + missing)
+    }
+
+    pub(super) fn growth(&self, delta: &Self) -> u64 {
+        self.replacement_capacity(delta)
+            .map_or(0, Self::table_bytes)
+    }
+
+    fn copy_with_capacity(&self, capacity: usize) -> Self {
+        let mut atoms = FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher);
+        atoms.extend(self.atoms.iter().map(|(&k, &v)| (k, v)));
+        Self {
+            n: self.n,
+            unknown: self.unknown,
+            atoms,
+        }
+    }
+}
+
 /// A `why` annotation or change: derivations per support, and those whose support is
 /// unknown.
 #[derive(Clone, Debug, Default)]
@@ -478,8 +516,10 @@ pub enum Ann {
 #[derive(Clone, Debug, Default)]
 pub struct AnnMap {
     map: HbMap<Row, Ann>,
-    /// the sum of [`Ann::bytes`] over the annotations
+    /// Logical payload is independent of a group's update history.
     bytes: u64,
+    /// The result and its undo log also retain spare lineage buckets.
+    lineage_spare: u64,
 }
 
 impl std::ops::Deref for AnnMap {
@@ -490,12 +530,56 @@ impl std::ops::Deref for AnnMap {
     }
 }
 
+/// Keep one pre-pass annotation per projected row, even when many
+/// derivations reach that row. A missing value marks a newly inserted row.
+pub(crate) struct ResultUndo {
+    pub(super) entries: HbMap<Row, Option<Ann>>,
+    lease: ScratchLease,
+}
+
+impl ResultUndo {
+    pub fn new(lease: ScratchLease) -> Self {
+        Self {
+            entries: HbMap::default(),
+            lease,
+        }
+    }
+
+    fn prepare(&mut self, row: &Row, old: Option<&Ann>) -> Result<bool> {
+        if self.entries.contains_key(row) {
+            return Ok(false);
+        }
+        let bytes = old.map_or(0, |a| a.bytes_with_spare_supports() + a.lineage_spare());
+        self.lease
+            .try_reserve(bytes.saturating_add(size_of_val(&row[..]) as u64))?;
+        if self.entries.len() == self.entries.capacity() {
+            let before = self.entries.allocation_size();
+            let growth = super::ops::replacement_bytes::<(Row, Option<Ann>)>(
+                self.entries.capacity(),
+                before,
+            );
+            self.lease.try_reserve(growth as u64)?;
+            self.entries.reserve(1);
+            self.lease
+                .release((before + growth - self.entries.allocation_size()) as u64);
+        }
+        Ok(true)
+    }
+
+    pub fn cover_rollback(&mut self, budget: &BudgetHandle) {
+        let bytes = self.lease.bytes();
+        budget.move_scratch_to_pass(&mut self.lease, bytes);
+    }
+}
+
 impl AnnMap {
     pub fn insert(&mut self, row: Row, a: Ann) -> Option<Ann> {
         self.bytes += a.bytes();
+        self.lineage_spare += a.lineage_spare();
         let old = self.map.insert(row, a);
         if let Some(o) = &old {
             self.bytes -= o.bytes();
+            self.lineage_spare -= o.lineage_spare();
         }
         old
     }
@@ -503,22 +587,45 @@ impl AnnMap {
     /// A bounded WHY update may displace a witness, so its inverse is the
     /// previous annotation, not the negated delta. Keep zero slots until
     /// commit so that rollback cannot trigger a rehash.
-    pub(crate) fn absorb_logged(&mut self, row: &Row, d: Ann, mode: Provenance) -> Option<Ann> {
-        if let Some(a) = self.map.get_mut(row) {
-            let old = a.clone();
+    pub(crate) fn absorb_logged(
+        &mut self,
+        row: Row,
+        d: Ann,
+        mode: Provenance,
+        log: &mut ResultUndo,
+    ) -> Result<()> {
+        let first = log.prepare(&row, self.map.get(&row))?;
+        let previous = if let Some(a) = self.map.get_mut(&row) {
+            let before = a.bytes();
+            let spare = a.lineage_spare();
+            let original = first.then(|| {
+                // Keep the actual old table for rollback. Cloning a sparse
+                // std map can copy hidden buckets left by tombstones. Build
+                // the working copy with an explicitly admitted capacity.
+                let working = match &*a {
+                    Ann::Lineage(l) => Ann::Lineage(Box::new(l.copy_with_capacity(l.atoms.len()))),
+                    _ => a.clone(),
+                };
+                std::mem::replace(a, working)
+            });
             a.absorb_state(d, mode.max_witnesses());
-            self.bytes = self.bytes - old.bytes() + a.bytes();
-            Some(old)
+            self.bytes = self.bytes - before + a.bytes();
+            self.lineage_spare = self.lineage_spare - spare + a.lineage_spare();
+            original
         } else {
             let mut a = Ann::zero(mode);
             a.absorb_state(d, mode.max_witnesses());
             self.insert(row.clone(), a);
             None
+        };
+        if first {
+            log.entries.insert(row, previous);
         }
+        Ok(())
     }
 
-    pub(crate) fn finish_logged(&mut self, mut log: super::fixpoint::AnnUndo<Row>, commit: bool) {
-        while let Some((row, old)) = log.entries.pop() {
+    pub(crate) fn finish_logged(&mut self, log: ResultUndo, commit: bool) {
+        for (row, old) in log.entries {
             if commit {
                 if self.get(&row).is_some_and(Ann::is_zero) {
                     self.remove(&row);
@@ -526,6 +633,8 @@ impl AnnMap {
             } else if let Some(old) = old {
                 let slot = self.map.get_mut(&row).expect("journaled result annotation");
                 self.bytes = self.bytes - slot.bytes() + old.bytes();
+                self.lineage_spare =
+                    self.lineage_spare - slot.lineage_spare() + old.lineage_spare();
                 *slot = old;
             } else {
                 self.remove(&row);
@@ -541,6 +650,7 @@ impl AnnMap {
         let old = self.map.remove(row);
         if let Some(o) = &old {
             self.bytes -= o.bytes();
+            self.lineage_spare -= o.lineage_spare();
         }
         old
     }
@@ -548,19 +658,29 @@ impl AnnMap {
     pub fn clear(&mut self) {
         self.map.clear();
         self.bytes = 0;
+        self.lineage_spare = 0;
     }
 
     /// Keep only the rows for which `f` holds.
     pub fn retain(&mut self, mut f: impl FnMut(&Row, &Ann) -> bool) {
         let mut bytes = 0;
+        let mut spare = 0;
         self.map.retain(|r, a| {
             let keep = f(r, a);
             if keep {
                 bytes += a.bytes();
+                spare += a.lineage_spare();
             }
             keep
         });
         self.bytes = bytes;
+        self.lineage_spare = spare;
+    }
+
+    /// Include spare lineage capacity when retaining a root result across
+    /// publication, rollback or rebuild.
+    pub(super) fn result_bytes(&self, width: usize) -> u64 {
+        map_bytes(self, width) + self.lineage_spare
     }
 
     /// The byte total that the map keeps.
@@ -719,10 +839,13 @@ impl Ann {
                 a.n += b.n;
                 a.unknown += b.unknown;
                 for (k, c) in &b.atoms {
-                    let e = a.atoms.entry(*k).or_insert(0);
-                    *e += c;
-                    if *e == 0 {
-                        a.atoms.remove(k);
+                    if let Some(e) = a.atoms.get_mut(k) {
+                        *e += c;
+                        if *e == 0 {
+                            a.atoms.remove(k);
+                        }
+                    } else if *c != 0 {
+                        a.atoms.insert(*k, *c);
                     }
                 }
             }
@@ -831,6 +954,13 @@ impl Ann {
     }
 
     fn absorb_state(&mut self, d: Ann, max: usize) {
+        // Allocate the admitted replacement directly. Incremental growth
+        // could otherwise keep an intermediate table live during rehash.
+        if let (Ann::Lineage(state), Ann::Lineage(delta)) = (&mut *self, &d)
+            && let Some(capacity) = state.replacement_capacity(delta)
+        {
+            **state = state.copy_with_capacity(capacity);
+        }
         match (self, d) {
             (Ann::Why(s), Ann::Why(mut d)) => {
                 s.absorb(&mut d, max, |_, _| {});
@@ -936,6 +1066,15 @@ impl Ann {
         }
     }
 
+    pub(super) fn lineage_spare(&self) -> u64 {
+        match self {
+            Ann::Lineage(l) => (size_of::<Lineage>() as u64
+                + Lineage::table_bytes(l.atoms.capacity()))
+            .saturating_sub(self.bytes()),
+            _ => 0,
+        }
+    }
+
     /// The effective annotation's charge includes unused WHY support slots.
     pub(super) fn bytes_with_spare_supports(&self) -> u64 {
         let spare = match self {
@@ -1014,7 +1153,12 @@ impl Ann {
                 for _ in 0..bounded(r.u64()?)? {
                     let a = atom(r)?;
                     let c = r.i64()?;
-                    r.charge_state(40)?;
+                    if l.atoms.len() == l.atoms.capacity() {
+                        let old = l.atoms.capacity();
+                        r.charge_state(Lineage::table_bytes(table_grown(old, old, 1)))?;
+                        l.atoms.reserve(1);
+                        r.release_state(Lineage::table_bytes(old));
+                    }
                     l.atoms.insert(a, c);
                 }
                 Ann::Lineage(Box::new(l))
@@ -1098,12 +1242,15 @@ fn update_row<T>(
     match m.map.get_mut(row) {
         Some(a) => {
             let before = a.bytes();
+            let spare = a.lineage_spare();
             let result = update(a);
             if a.is_zero() {
                 m.map.remove(row);
                 m.bytes -= before;
+                m.lineage_spare -= spare;
             } else {
                 m.bytes = m.bytes - before + a.bytes();
+                m.lineage_spare = m.lineage_spare - spare + a.lineage_spare();
             }
             result
         }
@@ -1259,6 +1406,8 @@ mod tests {
                 let live_rows = m.len() as u64 * 8;
                 let alloc = m.allocation_size() as u64;
                 assert_eq!(map_bytes(&m, 1), sum + live_rows + alloc);
+                let spare: u64 = m.values().map(Ann::lineage_spare).sum();
+                assert_eq!(m.result_bytes(1), sum + spare + live_rows + alloc);
             }
             // Tombstones do not reduce the backing allocation, so `map_bytes` must keep
             // charging the full backing table and `shrink_unused` must shrink based on

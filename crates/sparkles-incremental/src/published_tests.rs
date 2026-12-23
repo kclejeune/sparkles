@@ -1594,14 +1594,15 @@ fn pending_window_reads_stay_on_the_last_publication_after_a_path_refill() {
     check_fresh(&store, &c, text);
 }
 
+fn path(n: &Node) -> Option<&crate::ops::path::PathOp> {
+    if let Op::Path(p) = &n.op {
+        return Some(p);
+    }
+    n.children().into_iter().find_map(path)
+}
+
 #[test]
 fn refusal_restores_closure_records_witnesses_and_committed_bag() {
-    fn path(n: &Node) -> Option<&crate::ops::path::PathOp> {
-        if let Op::Path(p) = &n.op {
-            return Some(p);
-        }
-        n.children().into_iter().find_map(path)
-    }
     let text = "SELECT ?x WHERE { <urn:a> <urn:p>+ ?x }";
     for mode in [Provenance::None, Provenance::why(), Provenance::Lineage] {
         let store = Store::in_memory(StoreOptions::default());
@@ -1722,4 +1723,163 @@ fn refusing_a_delta_after_local_id_remap_restores_the_original_publication() {
     };
     assert_eq!(diff.len(), 1);
     check_fresh(&store, &c, text);
+}
+
+#[test]
+fn recovery_full_proof_table_replaces_in_place_before_refusal() {
+    let store = Store::in_memory(StoreOptions::default());
+    update::update(
+        &store,
+        "INSERT DATA { <urn:a> <urn:p> <urn:b>, <urn:c>, <urn:d> . <urn:b> <urn:p> <urn:c> }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let query = parse_query("SELECT ?x WHERE { <urn:a> <urn:p>+ ?x }", None, &[]).unwrap();
+    let mut c = Circuit::new(crate::compile(&query, None).unwrap(), None);
+    c.set_provenance(Provenance::why()).unwrap();
+    c.build(store.snapshot(), &Control::none()).unwrap();
+    let closure = &path(&c.root).unwrap().fixed;
+    let storage = closure.annotation_storage();
+    assert_eq!(closure.len(), storage.0);
+    let proofs = closure
+        .facts()
+        .into_iter()
+        .map(|(f, _)| (f, closure.annotation(&f).unwrap().clone()))
+        .collect::<Vec<_>>();
+    refuse_publication(&store, &mut c, "DELETE DATA { <urn:a> <urn:p> <urn:c> }");
+    let closure = &path(&c.root).unwrap().fixed;
+    for (fact, proof) in proofs {
+        assert_eq!(closure.annotation(&fact), Some(&proof));
+    }
+    assert_eq!(closure.annotation_storage(), storage);
+    assert_eq!(charged(&c), c.accounted_bytes());
+}
+
+#[test]
+fn recovery_sparse_lineage_admits_one_original_per_projected_row() {
+    let query = parse_query("SELECT ?s WHERE { ?s <urn:p> ?o }", None, &[]).unwrap();
+    let mut c = Circuit::new(crate::compile(&query, None).unwrap(), None);
+    let pool = QueryPool::new(16 << 20);
+    c.set_pool(Some(pool.clone()), Some(pool.work_parent()));
+    let mode = Provenance::Lineage;
+    c.set_provenance(mode).unwrap();
+    let row: Row = Box::new([Id(1)]);
+    let atom = |i| prov::Atom::Fact(FactKey(prov::Key128::from_u128(i)));
+    let mut sparse = prov::Ann::derivation(mode, (0..4096).map(atom).collect());
+    let prov::Ann::Lineage(lineage) = &mut sparse else {
+        unreachable!()
+    };
+    lineage.atoms.retain(|k, _| *k == atom(0));
+    let capacity = lineage.atoms.capacity();
+    assert!(capacity > 1024);
+    c.ann.insert(row.clone(), sparse);
+    let base = c.accounted_bytes();
+    c.budget.try_set_state(base).unwrap();
+    let changes = || {
+        (1..=32)
+            .map(|i| (row.clone(), 1, prov::Ann::derivation(mode, vec![atom(i)])))
+            .collect::<AChanges>()
+    };
+    let mut log = prov::ResultUndo::new(c.scratch_lease());
+    c.set_local_limit(Some(base + 2048));
+    let input = changes();
+    let largest = crate::test_alloc::record_largest(|| {
+        assert!(matches!(
+            c.absorb_budgeted(Some(input), Some(&mut log)),
+            Err(Error::BudgetExceeded(_))
+        ));
+    });
+    assert!(largest <= 2048, "allocated {largest} bytes before refusal");
+    assert!(log.entries.is_empty());
+    c.ann.finish_logged(log, false);
+    c.budget.abort_pass(c.accounted_bytes());
+    assert_eq!(c.accounted_bytes(), base);
+    c.set_local_limit(Some(base + (1 << 20)));
+    let mut log = prov::ResultUndo::new(c.scratch_lease());
+    c.absorb_budgeted(Some(changes()), Some(&mut log)).unwrap();
+    assert_eq!(log.entries.len(), 1);
+    assert_eq!(c.ann[&row].count(), 33);
+    // A second admission failure after the repeated changes must still
+    // restore the one original, including its spare buckets.
+    let remaining = c.budget_handle().remaining_local().unwrap();
+    let mut held = c.scratch_lease();
+    held.try_reserve(remaining).unwrap();
+    let mut next = changes();
+    next[0].0 = Box::new([Id(2)]);
+    assert!(matches!(
+        c.absorb_budgeted(Some(next), Some(&mut log)),
+        Err(Error::BudgetExceeded(_))
+    ));
+    drop(held);
+    log.cover_rollback(&c.budget_handle());
+    c.ann.finish_logged(log, false);
+    c.budget.abort_pass(c.accounted_bytes());
+    let prov::Ann::Lineage(restored) = &c.ann[&row] else {
+        unreachable!()
+    };
+    assert_eq!(restored.n, 1);
+    assert_eq!(restored.atoms.len(), 1);
+    assert_eq!(restored.atoms[&atom(0)], 1);
+    assert_eq!(restored.atoms.capacity(), capacity);
+    assert_eq!(c.accounted_bytes(), base);
+    assert_eq!(c.budget_handle().remaining_local(), Some(1 << 20));
+    drop(c);
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn recovery_cancelled_rebuild_preserves_why_and_resolves_old_facts() {
+    let store = store_with(1);
+    let query = parse_query(
+        r#"SELECT (CONCAT("value", STR(?o)) AS ?v) WHERE { ?s <urn:p> ?o }"#,
+        None,
+        &[],
+    )
+    .unwrap();
+    let mut c = Circuit::new(crate::compile(&query, None).unwrap(), None);
+    c.set_provenance(Provenance::why()).unwrap();
+    c.set_local_limit(Some(LIMIT));
+    c.build(store.snapshot(), &Control::none()).unwrap();
+    let before = c.annotated_rows();
+    let annotation = before[0].2.clone().unwrap();
+    let prov::Atom::Fact(key) = annotation.witnesses[0].atoms()[0] else {
+        unreachable!()
+    };
+    let facts = c.resolve_facts(&[key], &Control::none()).unwrap();
+    assert!(facts[0].1.is_some());
+    let applied = c.applied;
+    update::update(
+        &store,
+        "DELETE WHERE { ?s <urn:p> ?o }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let mut delta = DeltaSet::read(&store, applied, &Control::none());
+    delta.complete = false;
+    for _ in 0..2 {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        assert!(matches!(
+            c.advance(&delta, &Control::with_cancel(cancel)),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(c.applied, applied);
+        assert_eq!(c.rows(), vec![(before[0].0.clone(), 1)]);
+        assert_eq!(c.annotated_rows(), before);
+        let mut lease = c.scratch_lease();
+        assert_eq!(
+            c.annotated_rows_charged(&mut lease).unwrap(),
+            vec![(before[0].0.clone(), 1, annotation.clone())]
+        );
+        drop(lease);
+        assert_eq!(c.resolve_facts(&[key], &Control::none()).unwrap(), facts);
+        assert_eq!(charged(&c), c.accounted_bytes());
+        assert!(c.rebuild_pending && c.encode(&delta.snapshot).is_err());
+    }
+    c.advance(&delta, &Control::none()).unwrap();
+    assert!(c.annotated_rows().is_empty());
+    assert!(
+        c.resolve_facts(&[key], &Control::none()).unwrap()[0]
+            .1
+            .is_none()
+    );
 }

@@ -389,6 +389,15 @@ enum TablePlan<'a> {
     Ordered(OrderedPlan),
 }
 
+/// State visible to readers until a rebuild or remap succeeds. The
+/// annotation keys belong to the frozen version's id space.
+struct HeldPublication {
+    version: Option<Arc<ViewVersion>>,
+    annotations: AnnMap,
+    applied: u64,
+    lease: super::budget::ScratchLease,
+}
+
 type LiveDiffRows = (
     Arc<[super::live::LiveRow]>,
     Arc<[super::live::LiveRow]>,
@@ -782,6 +791,18 @@ impl Circuit {
         &self,
         lease: &mut super::budget::ScratchLease,
     ) -> Result<Vec<(Vec<Option<Term>>, u64, Annotation)>> {
+        if let Some(v) = self.pending_version() {
+            let mut rows = Vec::new();
+            for (row, weight) in v.table.iter() {
+                reserve_vec_slot(&rows, lease)?;
+                rows.push((
+                    Self::published_terms(v, row, lease)?,
+                    weight.unsigned_abs(),
+                    self.annotation_charged(row, lease)?,
+                ));
+            }
+            return Ok(rows);
+        }
         let Some(snap) = &self.snap else {
             return Ok(Vec::new());
         };
@@ -801,6 +822,16 @@ impl Circuit {
     /// The whole result as terms with each row's annotation (`None` without
     /// provenance).
     pub fn annotated_rows(&self) -> Vec<(Vec<Option<Term>>, i64, Option<Annotation>)> {
+        if let Some(v) = self.pending_version() {
+            return v
+                .table
+                .iter()
+                .map(|(row, weight)| {
+                    let terms = row.iter().map(|&id| v.terms.term(&v.snap, id)).collect();
+                    (terms, weight, self.annotation(row))
+                })
+                .collect();
+        }
         let Some(snap) = &self.snap else {
             return Vec::new();
         };
@@ -892,7 +923,12 @@ impl Circuit {
         let index = std::mem::size_of::<(FactKey, [Id; 4])>() + std::mem::size_of::<FactKey>() + 2;
         scan.try_reserve((keys.len().max(4) as u64).saturating_mul(4 * index as u64))?;
         let mut found: FxHashMap<FactKey, [Id; 4]> = FxHashMap::default();
-        let Some(snap) = self.snap.clone() else {
+        let Some(snap) = self
+            .pending_version()
+            .map(|v| &v.snap)
+            .or(self.snap.as_ref())
+            .cloned()
+        else {
             return Ok(keys.iter().map(|k| (*k, None)).collect());
         };
         let wanted: rustc_hash::FxHashSet<FactKey> = keys.iter().copied().collect();
@@ -925,7 +961,7 @@ impl Circuit {
                 }
                 let mut scratch = scan.sibling();
                 let mut key = |i| {
-                    self.terms
+                    p.terms
                         .key_budgeted(&snap, i, &mut scratch)
                         .map(Option::unwrap_or_default)
                 };
@@ -944,7 +980,7 @@ impl Circuit {
         }
         let _ = &scanned;
         drop(p);
-        let mut term = |i| self.terms.term_budgeted(&snap, i, credit);
+        let mut term = |i| terms.term_budgeted(&snap, i, credit);
         let mut out = Vec::with_capacity(keys.len());
         for k in keys {
             let fact = if let Some(q) = found.get(k) {
@@ -1067,7 +1103,7 @@ impl Circuit {
         self.result.bytes(self.root.schema.len())
             + self.terms.bytes()
             + self.version_bytes()
-            + prov::map_bytes(&self.ann, self.root.schema.len())
+            + self.ann.result_bytes(self.root.schema.len())
             + self.facts.bytes()
             + self.slots.as_ref().map_or(0, SlotIndex::bytes)
     }
@@ -1767,7 +1803,7 @@ impl Circuit {
     fn absorb_budgeted(
         &mut self,
         a: Option<AChanges>,
-        mut undo: Option<&mut super::fixpoint::AnnUndo<Row>>,
+        mut undo: Option<&mut prov::ResultUndo>,
     ) -> Result<()> {
         let Some(a) = a else {
             return Ok(());
@@ -1776,34 +1812,26 @@ impl Circuit {
             return Ok(());
         }
         let width = self.root.schema.len();
-        let base = prov::map_bytes(&self.ann, width);
+        let base = self.ann.result_bytes(width);
         let mut pass_reserved = 0u64;
         let handle = self.budget.handle();
         for (r, _, d) in a {
             if d.is_zero() {
                 continue;
             }
-            if let Some(log) = &mut undo {
-                let old_bytes = self
-                    .ann
-                    .get(&r)
-                    .map_or(0, prov::Ann::bytes_with_spare_supports);
-                log.prepare(old_bytes.saturating_add(size_of_val(&r[..]) as u64))?;
-            }
             let extra = super::ops::annotation_growth(&self.ann, &r, &d);
-            let target = prov::map_bytes(&self.ann, width).saturating_add(extra);
+            let target = self.ann.result_bytes(width).saturating_add(extra);
             let needed = target.saturating_sub(base);
             if needed > pass_reserved {
                 handle.try_reserve_pass(needed - pass_reserved)?;
                 pass_reserved = needed;
             }
             if let Some(log) = &mut undo {
-                let previous = self.ann.absorb_logged(&r, d, self.prov);
-                log.entries.push((r, previous));
+                self.ann.absorb_logged(r, d, self.prov, log)?;
             } else {
                 prov::absorb_row_state(&mut self.ann, &r, d, self.prov);
             }
-            let needed = prov::map_bytes(&self.ann, width).saturating_sub(base);
+            let needed = self.ann.result_bytes(width).saturating_sub(base);
             if needed < pass_reserved {
                 handle.release_pass(pass_reserved - needed);
                 pass_reserved = needed;
@@ -2139,14 +2167,10 @@ impl Circuit {
     fn retaining_publication<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         // Decoding replaces all state. Keep the publication (including its
         // dictionary backings) charged independently until it succeeds.
-        let mut held = self.hold_publication()?;
-        let published = self.version.take();
-        let applied = self.applied;
+        let held = self.hold_publication()?;
         let result = run(self);
         if result.is_err() {
-            self.restore_published(published, applied, &mut held);
-        } else {
-            drop(published);
+            self.restore_published(held);
         }
         result
     }
@@ -2308,7 +2332,7 @@ impl Circuit {
         Ok((diff, diff_lease))
     }
 
-    fn hold_publication(&self) -> Result<super::budget::ScratchLease> {
+    fn hold_publication(&mut self) -> Result<HeldPublication> {
         // The version's charge follows it out of the state while the evaluation runs.
         // Its key backings go with it, since the evaluation drops the dictionary that
         // paid for them while the version keeps them alive.
@@ -2317,7 +2341,14 @@ impl Circuit {
         } else {
             self.version.as_ref().map_or(0, |v| v.retained_bytes())
         };
-        self.budget.move_state_to_scratch(held_bytes)
+        let bytes = held_bytes.saturating_add(self.ann.result_bytes(self.root.schema.len()));
+        let lease = self.budget.move_state_to_scratch(bytes)?;
+        Ok(HeldPublication {
+            version: self.version.take(),
+            annotations: std::mem::take(&mut self.ann),
+            applied: self.applied,
+            lease,
+        })
     }
 
     /// Evaluate the query again after a failed pass, and compare the new result with the
@@ -2333,29 +2364,23 @@ impl Circuit {
         control: &Control,
     ) -> Result<(Changes, super::budget::ScratchLease)> {
         self.budget.set_local_limit(self.max_memory_bytes);
-        let mut held_lease = self.hold_publication()?;
-        let applied = self.applied;
-        let published = self.version.take();
+        let held = self.hold_publication()?;
         self.slots = None;
         self.publication_installed();
         if let Err(e) = self.build_inner(snap.clone(), control, None) {
-            self.restore_published(published, applied, &mut held_lease);
+            self.restore_published(held);
             return Err(e);
         }
         let diff = self
-            .minus_published(published.as_deref(), &snap, control)
+            .minus_published(held.version.as_deref(), &snap, control)
             .and_then(|diff| control.check().map(|()| diff));
         match diff {
-            Ok(diff) => {
-                drop(published);
-                drop(held_lease);
-                Ok(diff)
-            }
+            Ok(diff) => Ok(diff),
             Err(e) => {
                 // the rebuilt state and the keys the comparison added go with the
                 // version the rebuild published
                 self.clear_state();
-                self.restore_published(published, applied, &mut held_lease);
+                self.restore_published(held);
                 Err(e)
             }
         }
@@ -2452,19 +2477,17 @@ impl Circuit {
     /// rebuild failed: readers keep reading it, the next pass evaluates the query again,
     /// and the version it publishes is made from every row. The version holds its key
     /// backings alone, so [`Self::version_bytes`] keeps them charged until it drops.
-    fn restore_published(
-        &mut self,
-        published: Option<Arc<ViewVersion>>,
-        applied: u64,
-        held_lease: &mut super::budget::ScratchLease,
-    ) {
-        self.applied = applied;
-        self.version = published;
+    fn restore_published(&mut self, mut held: HeldPublication) {
+        self.applied = held.applied;
+        self.version = held.version;
+        self.ann = held.annotations;
         self.require_rebuild();
         self.publication_installed();
         // the version's charge returns to the state with it
-        let bytes = held_lease.bytes();
-        self.budget.handle().move_scratch_to_pass(held_lease, bytes);
+        let bytes = held.lease.bytes();
+        self.budget
+            .handle()
+            .move_scratch_to_pass(&mut held.lease, bytes);
         self.budget.abort_pass(self.accounted_bytes());
     }
 
@@ -2551,7 +2574,7 @@ impl Circuit {
         remapped: bool,
         paths_logged: bool,
     ) -> Result<ChargedAdvance> {
-        let mut annotations = super::fixpoint::Journal::new(self.scratch_lease());
+        let mut annotations = prov::ResultUndo::new(self.scratch_lease());
         let prev_applied = self.applied;
         let prev_snap = self.snap.clone();
         let prev_last = self.last;
