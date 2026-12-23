@@ -645,8 +645,17 @@ fn encode_meta(out: &mut Vec<u8>, c: &ChangeCommit) {
 }
 
 /// A framed record: length, CRC and body.
-fn encode(r: &Record) -> Vec<u8> {
-    let mut body = Vec::with_capacity(64);
+fn try_encode(r: &Record) -> Result<Vec<u8>> {
+    let mut body = vec![0; 8];
+    let mut size = 9u64;
+    if let Record::Summary(c) | Record::Changes(c, _) = r {
+        size += 10 + var_bytes(c.inserted) + var_bytes(c.deleted);
+        for s in [c.author.as_deref(), c.message.as_deref()] {
+            let n = s.unwrap_or_default().len() as u64;
+            size = size.saturating_add(n).saturating_add(var_bytes(n));
+        }
+        frame_length(size)?;
+    }
     match r {
         Record::Gap { from, through } => {
             body.push(REC_GAP);
@@ -666,15 +675,26 @@ fn encode(r: &Record) -> Vec<u8> {
             // written once
             let mut terms: FxHashMap<&[u8], u64> = FxHashMap::default();
             let mut order: Vec<&[u8]> = Vec::new();
+            let rows = changes.len() as u64;
+            size = size.saturating_add(var_bytes(rows)).saturating_add(rows);
+            frame_length(size.saturating_add(rows.saturating_mul(4)))?;
             for (_, k) in changes {
                 for t in k {
                     let n = terms.len() as u64;
-                    terms.entry(&t[..]).or_insert_with(|| {
+                    let index = terms.entry(&t[..]).or_insert_with(|| {
+                        let len = t.len() as u64;
+                        size = size.saturating_add(var_bytes(len)).saturating_add(len);
                         order.push(&t[..]);
                         n
                     });
+                    size = size.saturating_add(var_bytes(*index));
+                    frame_length(size)?;
                 }
             }
+            size += var_bytes(order.len() as u64);
+            frame_length(size)?;
+            body.try_reserve_exact(size as usize + 8 - body.len())
+                .map_err(|_| Error::invalid("change-log frame cannot be allocated"))?;
             put_varint(&mut body, order.len() as u64);
             for t in &order {
                 put_varint(&mut body, t.len() as u64);
@@ -689,11 +709,35 @@ fn encode(r: &Record) -> Vec<u8> {
             }
         }
     }
-    let mut out = Vec::with_capacity(body.len() + 8);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&crc32(&body).to_le_bytes());
-    out.extend_from_slice(&body);
-    out
+    let len = frame_length((body.len() - 8) as u64)?;
+    let crc = crc32(&body[8..]);
+    body[..4].copy_from_slice(&len.to_le_bytes());
+    body[4..8].copy_from_slice(&crc.to_le_bytes());
+    Ok(body)
+}
+
+fn var_bytes(v: u64) -> u64 {
+    u64::from((64 - v.leading_zeros()).max(1).div_ceil(7))
+}
+
+fn frame_length(n: u64) -> Result<u32> {
+    u32::try_from(n).map_err(|_| Error::invalid("change-log frame exceeds u32 length"))
+}
+
+#[cfg(test)]
+fn encode(r: &Record) -> Vec<u8> {
+    try_encode(r).unwrap()
+}
+
+#[test]
+fn change_log_frame_limit_is_checked_before_allocation() {
+    assert_eq!(frame_length((1 << 32) - 1).unwrap(), u32::MAX);
+    assert!(frame_length(1 << 32).is_err());
+    for v in [0, 1, 127, 128, 16383, 16384, u64::MAX] {
+        let mut bytes = Vec::new();
+        put_varint(&mut bytes, v);
+        assert_eq!(var_bytes(v), bytes.len() as u64);
+    }
 }
 
 pub(super) fn decode_meta_with<C: Control>(
@@ -2557,7 +2601,7 @@ impl ChangeLog {
             },
             r => r,
         };
-        let bytes = encode(&rec);
+        let bytes = try_encode(&rec)?;
         if inner.segs.last().is_none_or(|s| s.sealed) {
             self.start_segment(inner, rec.first())?;
         }

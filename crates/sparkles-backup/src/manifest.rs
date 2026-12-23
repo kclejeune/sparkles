@@ -1,6 +1,7 @@
 //! Reading and validating manifests. A manifest comes from storage that someone else
 //! may control: [`validate`] runs before anything is written for a restore.
 
+mod pages;
 use crate::cache::version_of;
 use crate::error::Result;
 use crate::layout::{
@@ -10,12 +11,16 @@ use crate::layout::{
 use crate::{BackupError, Code, Manifest, Repository};
 use futures::TryStreamExt;
 use object_store::{GetOptions, ObjectMeta, ObjectStore};
+pub(crate) use pages::encode;
 use std::collections::HashSet;
 
-/// Parse a stored manifest: at most [`MAX_MANIFEST_BYTES`], JSON, `kind`
-/// `sparkles-backup` and `format` 1 or 2, or a format 3 run with dataset
-/// manifests. Does not run [`validate`].
+/// Parse a plaintext manifest. Legacy JSON is bounded by [`MAX_MANIFEST_BYTES`].
+/// Larger objects use SPKM version 1 framing, with the same inner format
+/// checks for dataset manifests and runs. Does not run [`validate`].
 pub fn parse(bytes: &[u8]) -> Result<Manifest> {
+    if bytes.starts_with(pages::MAGIC) {
+        return pages::decode(bytes, None, &Default::default());
+    }
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(BackupError::invalid_backup(
             "manifest",
@@ -24,6 +29,10 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest> {
     }
     let m: Manifest =
         serde_json::from_slice(bytes).map_err(|e| BackupError::invalid_backup("manifest", e))?;
+    check_version(m)
+}
+
+fn check_version(m: Manifest) -> Result<Manifest> {
     if m.is_run() {
         crate::run::check_version(&m)?;
         return Ok(m);
@@ -582,7 +591,7 @@ pub fn logical_size(m: &Manifest) -> u64 {
 /// (a listing entry) matches a cached entry, else with a `GET` (then cached). Returns
 /// the manifest, its object metadata, and whether it was fetched with a `GET`.
 /// `404 no-such-backup` if it does not exist; `422 invalid-backup` if it is larger than
-/// [`MAX_MANIFEST_BYTES`] (checked before its body is read) or does not [`parse`].
+/// the storage framing allows or its manifest fails validation.
 pub(crate) async fn fetch(
     repo: &Repository,
     name: &str,
@@ -631,6 +640,10 @@ pub(crate) async fn fetch_with_security(
     };
     let meta = got.meta.clone();
     let (m, bytes) = read_manifest(got, name, security).await?;
+    // Never put a large manifest into the legacy cache.
+    if bytes.starts_with(pages::MAGIC) {
+        return Ok((m, meta, true));
+    }
     if security.encrypted() {
         repo.cache
             .put_sealed(name, &version_of(&meta), meta.size, &bytes);
@@ -646,25 +659,57 @@ pub(crate) async fn read_manifest(
     name: &str,
     security: &crate::security::Security,
 ) -> Result<(Manifest, Vec<u8>)> {
-    let limit = security.manifest_limit();
-    if got.meta.size > limit {
+    let size = got.meta.size;
+    let legacy = security.manifest_limit();
+    if size > pages::MAX_STORED {
         return Err(BackupError::invalid_backup(
             "manifest",
-            format!("larger than {MAX_MANIFEST_BYTES} bytes"),
+            "stored-size limit exceeded",
         ));
     }
     let mut stream = got.into_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.try_next().await? {
-        if (bytes.len() as u64).saturating_add(chunk.len() as u64) > limit {
+        if (bytes.len() as u64).saturating_add(chunk.len() as u64) > size {
             return Err(BackupError::invalid_backup(
                 "manifest",
-                "stored-size limit exceeded",
+                "stored size differs from metadata",
             ));
+        }
+        if size > legacy && bytes.len() < pages::MAGIC.len() {
+            let n = chunk.len().min(pages::MAGIC.len() - bytes.len());
+            if pages::MAGIC[bytes.len()..bytes.len() + n] != chunk[..n] {
+                return Err(BackupError::invalid_backup(
+                    "manifest",
+                    "legacy manifest exceeds size limit",
+                ));
+            }
+        }
+        let version = pages::MAGIC.len();
+        if bytes.len() <= version
+            && bytes.len() + chunk.len() > version
+            && bytes
+                .iter()
+                .chain(chunk.iter())
+                .take(version)
+                .copied()
+                .eq(*pages::MAGIC)
+        {
+            pages::check_version_byte(chunk[version - bytes.len()])?;
         }
         bytes.extend_from_slice(&chunk);
     }
-    let m = security.open_manifest(name, &bytes)?;
+    if bytes.len() as u64 != size {
+        return Err(BackupError::invalid_backup(
+            "manifest",
+            "truncated manifest",
+        ));
+    }
+    let m = if bytes.starts_with(pages::MAGIC) {
+        pages::decode(&bytes, Some(name), security)?
+    } else {
+        security.open_manifest(name, &bytes)?
+    };
     Ok((m, bytes))
 }
 

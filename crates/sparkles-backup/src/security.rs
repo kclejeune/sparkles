@@ -128,14 +128,41 @@ impl Security {
         Ok(plain)
     }
     pub fn open_manifest(&self, name: &str, stored: &[u8]) -> Result<crate::Manifest> {
+        if !self.encrypted() {
+            return self.check_manifest(name, crate::manifest::parse(stored)?, None);
+        }
+        let (plain, epoch) = self.open_part(name, stored)?;
+        let m = crate::manifest::parse(&plain).map_err(|_| {
+            crate::BackupError::invalid_backup("manifest", "decrypted manifest does not parse")
+        })?;
+        self.check_manifest(name, m, epoch)
+    }
+
+    pub fn open_part(
+        &self,
+        name: &str,
+        stored: &[u8],
+    ) -> Result<(zeroize::Zeroizing<Vec<u8>>, Option<u32>)> {
         #[cfg(feature = "encryption")]
         if let Some(keys) = &self.sealed {
             let epoch = crate::crypto::objects::Envelope::parse(stored)?.epoch;
+            return Ok((keys.key(epoch)?.open_manifest(name, stored)?, Some(epoch)));
+        }
+        let _ = name;
+        Ok((zeroize::Zeroizing::new(stored.to_vec()), None))
+    }
+
+    pub fn check_manifest(
+        &self,
+        name: &str,
+        manifest: crate::Manifest,
+        epoch: Option<u32>,
+    ) -> Result<crate::Manifest> {
+        #[cfg(feature = "encryption")]
+        if let Some(keys) = &self.sealed {
+            let epoch = epoch
+                .ok_or_else(|| crate::BackupError::invalid_backup("encryption", "missing epoch"))?;
             let key = keys.key(epoch)?;
-            let plain = key.open_manifest(name, stored)?;
-            let manifest = crate::manifest::parse(&plain).map_err(|_| {
-                crate::BackupError::invalid_backup("manifest", "decrypted manifest does not parse")
-            })?;
             if manifest.name != name
                 || manifest.repository_id != key.repository
                 || manifest
@@ -152,7 +179,8 @@ impl Security {
             }
             return Ok(manifest);
         }
-        let m = crate::manifest::parse(stored)?;
+        let _ = epoch;
+        let m = manifest;
         if m.is_run() && m.name != name {
             return Err(crate::BackupError::invalid_backup(
                 "name",

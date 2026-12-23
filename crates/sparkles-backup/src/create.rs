@@ -668,23 +668,15 @@ impl Repository {
         let ctl = &o.ctl;
         ctl.check()?;
         ctl.report(0.97, "writing the manifest");
-        let json = serde_json::to_vec(&manifest)
-            .map_err(|e| BackupError::internal(format!("manifest: {e}")))?;
-        if json.len() as u64 > layout::MAX_MANIFEST_BYTES {
-            return Err(BackupError::invalid_backup(
-                "manifest",
-                "manifest exceeds size limit",
-            ));
-        }
-        let body = Bytes::from(security.seal_manifest(&o.name, json)?);
-        let size = body.len() as u64;
+        let (body, cache) = crate::manifest::encode(&manifest, security, ctl)?;
+        let size = body.content_length() as u64;
         let span = tracing::info_span!("backup.manifest", sparkles.repository = %self.config.name,
             sparkles.backup.name = %o.name);
         let e_tag = async {
             match self
                 .publish_manifest(
                     &manifest,
-                    PutPayload::from(body.clone()),
+                    body,
                     ctl,
                     guard,
                     o.min_free_disk_bytes.unwrap_or(0),
@@ -703,7 +695,7 @@ impl Repository {
         }
         .instrument(span)
         .await?;
-        if let Some(tag) = &e_tag {
+        if let (Some(tag), Some(body)) = (&e_tag, cache) {
             if security.encrypted() {
                 self.cache.put_sealed(&o.name, tag, size, &body);
             } else {

@@ -1,4 +1,6 @@
-//! The merge of the partial vocabularies, in parallel over ranges of keys.
+//! Small merges split the key space into parallel ranges. Larger merges use
+//! bounded passes with the source of each key encoded in scratch runs. The
+//! final pass streams directly into the vocabulary and a disk-backed map.
 //!
 //! Each batch's partial vocabulary is a file of its sorted distinct keys in blocks (see
 //! [`write_partial`]), with a sample of every [`SAMPLE_EVERY`]th key and the byte offset
@@ -12,6 +14,8 @@
 //! memory until the ranges before it are appended. The ranges wait in memory as long as
 //! they hold at most [`RANGE_MEMORY`] together. A range that would go past that writes its
 //! keys to a file instead.
+
+mod multipass;
 
 use super::codec::{self, BlockCodec};
 use super::iostat::{Tmp, TmpBytes};
@@ -31,6 +35,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
+/// Limit the combined number of open inputs, including parallel range workers.
+pub(super) const MAX_INPUTS: usize = 64;
+/// Even the minimum plan has more than 5 MiB of metadata. Keep the rest
+/// for batch descriptors. Sequential passes do not need restart samples.
+const SAMPLE_BUDGET: u64 = 2 << 20;
 /// Every this many keys of a partial vocabulary, a sample is kept.
 pub(super) const SAMPLE_EVERY: u64 = 4096;
 /// Keys per block of a partial vocabulary at most.
@@ -103,11 +112,12 @@ pub(super) fn write_partial<'a>(
             in_block = 0;
         }
         if sample {
-            metadata
-                .lock()
-                .try_grow(128 + k.len() as u64)
-                .map_err(memory::refused)?;
-            samples.push((rank, offset, k.into()));
+            let cost = 128 + k.len() as u64;
+            let mut lease = metadata.lock();
+            if cost <= SAMPLE_BUDGET.saturating_sub(lease.bytes()) {
+                lease.try_grow(cost).map_err(memory::refused)?;
+                samples.push((rank, offset, k.into()));
+            }
         }
         let shared = if in_block == 0 {
             0
@@ -135,8 +145,10 @@ fn write_block(
 ) -> Result<u64> {
     let c = codec.compress(raw)?;
     disk.admit(8 + c.len() as u64)?;
-    w.write_all(&(c.len() as u32).to_le_bytes())?;
-    w.write_all(&(raw.len() as u32).to_le_bytes())?;
+    let length =
+        |n| u32::try_from(n).map_err(|_| Error::invalid("partial vocabulary block too large"));
+    w.write_all(&length(c.len())?.to_le_bytes())?;
+    w.write_all(&length(raw.len())?.to_le_bytes())?;
     w.write_all(&c)?;
     Ok(8 + c.len() as u64)
 }
@@ -147,6 +159,16 @@ struct MapRecord {
     offset: u64,
     len: u32,
     count: u32,
+}
+
+enum Directory {
+    Ranges(Vec<Vec<MapRecord>>),
+    // End of the last record for each batch. Each record links to its predecessor.
+    Linked {
+        ends: Vec<u64>,
+        disk: super::ParseDisk,
+        bytes: u64,
+    },
 }
 
 /// The maps of all batches from the rank of a key in its batch to the key's global id.
@@ -160,7 +182,7 @@ pub(super) struct Maps {
     path: PathBuf,
     file: File,
     /// per batch, its records in rank order
-    records: Vec<Vec<MapRecord>>,
+    directory: Directory,
     /// The first global id of each range followed by the final term count.
     starts: Vec<u64>,
     read_pool: ParentHandle,
@@ -179,7 +201,7 @@ impl Maps {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(Vec<u64>, MemoryLease)> {
         let bad = || Error::Corrupt("vocabulary map record".into());
-        let mut records = self.records.get(part).ok_or_else(bad)?.as_slice();
+
         let bytes = keys
             .checked_add(hot)
             .and_then(|n| n.checked_mul(8))
@@ -188,6 +210,15 @@ impl Maps {
         check()?;
         let grant = self.read_pool.reserve(bytes).map_err(memory::refused)?;
         let mut out = Vec::with_capacity(bytes as usize / 8);
+        let mut records = match &self.directory {
+            Directory::Ranges(records) => records.get(part).ok_or_else(bad)?.as_slice(),
+            Directory::Linked { ends, .. } => {
+                let end = *ends.get(part).ok_or_else(bad)?;
+                out.resize(keys as usize, 0);
+                self.read_linked(end, &mut out, check)?;
+                return Ok((out, grant));
+            }
+        };
         let mut tile = self.read_pool.reserve(0).map_err(memory::refused)?;
         let mut buf = Vec::new();
         while let Some(first) = records.first() {
@@ -264,6 +295,9 @@ impl Maps {
     pub(super) fn remove(self) -> Result<()> {
         drop(self.file);
         std::fs::remove_file(self.path)?;
+        if let Directory::Linked { disk, bytes, .. } = self.directory {
+            disk.release(bytes);
+        }
         Ok(())
     }
 }
@@ -354,6 +388,7 @@ pub(super) fn merge(
     plan: BuildPlan,
     codec: VocabCodec,
     tmp_bytes: &TmpBytes,
+    disk: &super::ParseDisk,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<(u64, Maps)> {
     // Each range can open every nonempty part. Include reader and map,
@@ -367,10 +402,37 @@ pub(super) fn merge(
                 .checked_add(p.max_key.checked_mul(8)?)
         })
         .ok_or_else(|| memory::exceeded(cursor_pool, usize::MAX))?;
-    if cursor_bytes > cursor_pool {
-        return Err(memory::exceeded(cursor_pool, cursor_bytes));
+    // A part contributes at most one short record per range, plus
+    // full MAP_BUF records. Both pending and final directories can coexist.
+    let full = parts
+        .iter()
+        .try_fold(0usize, |n, p| {
+            n.checked_add(usize::try_from(p.keys / MAP_BUF as u64).ok()?)
+        })
+        .ok_or_else(|| memory::exceeded(plan.share(256), usize::MAX))?;
+    let record_limit = plan.share(256) / 128;
+    let max_ranges = record_limit.saturating_sub(full) / parts.len().max(1);
+    let mut w = match codec {
+        VocabCodec::Front => VocabWriter::create(dir)?,
+        VocabCodec::Fsst => {
+            let [a, b] = training_sample(parts, interrupted)?;
+            let a: Vec<&[u8]> = a.iter().map(|k| &k[..]).collect();
+            let b: Vec<&[u8]> = b.iter().map(|k| &k[..]).collect();
+            VocabWriter::create_fsst(dir, fsst::Encoder::train([&a, &b]))?
+        }
+    };
+    if parts.len() > MAX_INPUTS
+        || cursor_bytes > cursor_pool
+        || max_ranges == 0
+        || parts
+            .iter()
+            .any(|p| p.keys.div_ceil(SAMPLE_EVERY) != p.samples.len() as u64)
+    {
+        return multipass::merge(tmp, parts, plan, w, tmp_bytes, disk, interrupted);
     }
-    let threads = threads.min(cursor_pool / cursor_bytes);
+    let threads = threads
+        .min(cursor_pool / cursor_bytes)
+        .min(MAX_INPUTS / parts.len().max(1));
     // the range boundaries: quantiles of the sampled keys
     let mut all: Vec<&[u8]> = parts
         .iter()
@@ -382,22 +444,6 @@ pub(super) fn merge(
         .iter()
         .try_fold(0u64, |n, p| n.checked_add(p.bytes))
         .ok_or_else(|| Error::invalid("partial vocabulary size overflow"))?;
-    // A part contributes at most one short record per range, plus
-    // full MAP_BUF records. Both pending and final directories can coexist.
-    let full = parts
-        .iter()
-        .try_fold(0usize, |n, p| {
-            n.checked_add(usize::try_from(p.keys / MAP_BUF as u64).ok()?)
-        })
-        .ok_or_else(|| memory::exceeded(plan.share(256), usize::MAX))?;
-    let record_limit = plan.share(256) / 128;
-    let max_ranges = record_limit.saturating_sub(full) / parts.len().max(1);
-    if max_ranges == 0 {
-        return Err(memory::exceeded(
-            plan.share(256),
-            full.saturating_add(parts.len()).saturating_mul(128),
-        ));
-    }
     let ranges = (threads.max(1) * 4)
         .max(bytes.div_ceil(RANGE_BYTES) as usize)
         .min(MAX_RANGES.min(max_ranges))
@@ -411,15 +457,6 @@ pub(super) fn merge(
         BufWriter::with_capacity(1 << 20, File::create(&map_path)?),
         0,
     ));
-    let mut w = match codec {
-        VocabCodec::Front => VocabWriter::create(dir)?,
-        VocabCodec::Fsst => {
-            let [a, b] = training_sample(parts, interrupted)?;
-            let a: Vec<&[u8]> = a.iter().map(|k| &k[..]).collect();
-            let b: Vec<&[u8]> = b.iter().map(|k| &k[..]).collect();
-            VocabWriter::create_fsst(dir, fsst::Encoder::train([&a, &b]))?
-        }
-    };
     let mut records: Vec<Vec<MapRecord>> = (0..parts.len()).map(|_| Vec::new()).collect();
     let mut starts = Vec::with_capacity(ranges + 1);
     let mut key = Vec::new();
@@ -487,7 +524,7 @@ pub(super) fn merge(
     let maps = File::open(&map_path).map(|file| Maps {
         path: map_path.clone(),
         file,
-        records,
+        directory: Directory::Ranges(records),
         starts,
         read_pool: memory::pool(plan.share(192)),
         #[cfg(test)]
@@ -587,6 +624,7 @@ struct Cursor {
     max_key: usize,
     /// the batch, and its ids not written yet
     part: usize,
+    tagged: bool,
     map: Vec<u64>,
 }
 
@@ -628,6 +666,11 @@ impl Cursor {
         self.key.truncate(shared);
         self.key.extend_from_slice(rest);
         self.pos += len;
+        if self.tagged {
+            self.part =
+                usize::try_from(read_varint_checked(&self.block, &mut self.pos).ok_or_else(bad)?)
+                    .map_err(|_| bad())?;
+        }
         self.rank += 1;
         #[cfg(test)]
         {
@@ -789,8 +832,23 @@ fn seek(
             (rank, offset) = (p.samples[i - 1].0, p.samples[i - 1].1);
         }
     }
+    open_cursor(f, part, p.keys, p.max_key, Some((rank, offset, lo)), check)
+}
+
+// A tagged run is always read sequentially, starting just after its header.
+fn open_cursor(
+    f: File,
+    part: usize,
+    keys: u64,
+    max_key: usize,
+    restart: Option<(u64, u64, Option<&[u8]>)>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<Cursor>> {
     let mut r = BufReader::with_capacity(16 << 10, f);
-    r.seek(SeekFrom::Start(offset))?;
+    let (rank, offset, lo) = restart.unwrap_or_default();
+    if restart.is_some() {
+        r.seek(SeekFrom::Start(offset))?;
+    }
     let mut c = Cursor {
         r,
         block: Vec::new(),
@@ -801,8 +859,9 @@ fn seek(
         #[cfg(test)]
         decoded: 0,
         rank,
-        keys: p.keys,
-        max_key: p.max_key,
+        keys,
+        max_key,
+        tagged: restart.is_none(),
         part,
         map: Vec::new(),
     };
@@ -841,6 +900,38 @@ fn merge_range(
         pending: Vec::new(),
         records: Vec::new(),
     };
+    let mut n = 0u64;
+    let mut last: Vec<u8> = Vec::new();
+    let mut buf = Vec::new();
+    tournament(cursors, hi, check, |c| {
+        if n == 0 || c.key != last {
+            front_code(&last, &c.key, n == 0, &mut buf);
+            out.write(&buf)?;
+            last.clone_from(&c.key);
+            n += 1;
+        }
+        c.put(&mut maps, n - 1)
+    })?;
+    for c in cursors {
+        if !c.map.is_empty() {
+            check()?;
+        }
+        c.flush(&mut maps)?;
+    }
+    maps.append()?;
+    Ok(RangeOut {
+        terms: n,
+        keys: out.finish()?,
+        records: maps.records,
+    })
+}
+
+fn tournament(
+    cursors: &mut [Cursor],
+    hi: Option<&[u8]>,
+    check: &dyn Fn() -> Result<()>,
+    mut visit: impl FnMut(&mut Cursor) -> Result<()>,
+) -> Result<()> {
     // Replay only the winner's path. Each internal node keeps the loser
     // of its last match, so advancing a cursor never copies its head key.
     let leaves = cursors.len().next_power_of_two();
@@ -875,25 +966,15 @@ fn merge_range(
             node = parent;
         }
     }
-    let mut n = 0u64;
-    let mut last: Vec<u8> = Vec::new();
-    let mut buf = Vec::new();
     let mut visits = 0u64;
     while winner != empty {
         let i = winner;
-        let k = &cursors[i].key;
         if visits.is_multiple_of(BLOCK_KEYS) {
             check()?;
         }
         visits += 1;
-        if n == 0 || *k != last {
-            front_code(&last, k, n == 0, &mut buf);
-            out.write(&buf)?;
-            last.clone_from(k);
-            n += 1;
-        }
         let c = &mut cursors[i];
-        c.put(&mut maps, n - 1)?;
+        visit(c)?;
         if !c.advance()? {
             c.exhausted = true;
         }
@@ -906,18 +987,7 @@ fn merge_range(
             parent /= 2;
         }
     }
-    for c in cursors {
-        if !c.map.is_empty() {
-            check()?;
-        }
-        c.flush(&mut maps)?;
-    }
-    maps.append()?;
-    Ok(RangeOut {
-        terms: n,
-        keys: out.finish()?,
-        records: maps.records,
-    })
+    Ok(())
 }
 
 /// `key` front-coded after `prev` into `buf`.
@@ -1061,11 +1131,71 @@ mod tests {
         ranges_merge_like_one_merge_with(VocabCodec::Fsst);
     }
 
+    #[test]
+    fn more_than_thirteen_thousand_inputs_share_a_bounded_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let voc = tmp.path().join("shared.voc");
+        let metadata = Mutex::new(memory::pool(128 * MIB).reserve(0).unwrap());
+        let (_, bytes, max_key) = write_partial(
+            &voc,
+            [b"duplicate".as_slice()].into_iter(),
+            &metadata,
+            &Default::default(),
+        )
+        .unwrap();
+        // Each input opens its own file description and has a separate
+        // destination map, even though the bytes are identical.
+        let parts: Vec<_> = (0..13_847)
+            .map(|_| Partial {
+                voc: voc.clone(),
+                keys: 1,
+                bytes,
+                max_key,
+                samples: Vec::new(),
+            })
+            .collect();
+        let (terms, maps) = merge(
+            dir.path(),
+            tmp.path(),
+            &parts,
+            12,
+            BuildPlan::for_bytes(&mut Default::default(), 512 * MIB).unwrap(),
+            VocabCodec::Front,
+            &Default::default(),
+            &Default::default(),
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(terms, 1);
+        for i in [0, MAX_INPUTS, MAX_INPUTS * MAX_INPUTS, parts.len() - 1] {
+            assert_eq!(maps.read_with_room(i, 1, 0, &|| Ok(())).unwrap().0, [0]);
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn linked_maps_match_global_ranks_over_repeated_passes() {
+        for codec in [VocabCodec::Front, VocabCodec::Fsst] {
+            check_merge(codec, true);
+        }
+    }
+
     fn ranges_merge_like_one_merge_with(codec: VocabCodec) {
+        check_merge(codec, false);
+    }
+
+    fn check_merge(codec: VocabCodec, multipass: bool) {
         let dir = tempfile::tempdir().unwrap();
         let tmp = dir.path().join("tmp");
         std::fs::create_dir_all(&tmp).unwrap();
-        let sets = key_sets();
+        let mut sets = key_sets();
+        if multipass {
+            // Force multiple passes with wide keys, including an empty batch.
+            for i in 0..8 {
+                sets.push(vec![vec![b'a' + i; 2 * MIB], vec![b'z']]);
+            }
+        }
         let metadata = Mutex::new(memory::pool(128 * MIB).reserve(0).unwrap());
         let parts: Vec<Partial> = sets
             .iter()
@@ -1093,8 +1223,13 @@ mod tests {
             &tmp,
             &parts,
             3,
-            BuildPlan::for_capacity(&mut Default::default(), None).unwrap(),
+            BuildPlan::for_bytes(
+                &mut Default::default(),
+                if multipass { 128 * MIB } else { 2816 * MIB },
+            )
+            .unwrap(),
             codec,
+            &Default::default(),
             &Default::default(),
             &|| Ok(()),
         )
@@ -1103,7 +1238,11 @@ mod tests {
         all.sort();
         all.dedup();
         assert_eq!(terms, all.len() as u64);
-        assert!(maps.starts.len() > 3);
+        if multipass {
+            assert!(matches!(maps.directory, Directory::Linked { .. }));
+        } else {
+            assert!(maps.starts.len() > 3);
+        }
         assert_eq!(maps.starts.last(), Some(&terms));
         let v = Vocab::open(dir.path()).unwrap();
         assert_eq!(v.is_fsst(), codec == VocabCodec::Fsst);
@@ -1115,6 +1254,14 @@ mod tests {
             for (k, &id) in keys.iter().zip(&ids) {
                 assert_eq!(&v.get(crate::vocab::VocabRank(id)).unwrap(), k);
             }
+        }
+        if multipass {
+            let file = File::options().write(true).open(&maps.path).unwrap();
+            file.write_all_at(b"VOC-MP99", 0).unwrap();
+            assert!(matches!(
+                maps.read_with_room(0, sets[0].len() as u64, 0, &|| Ok(())),
+                Err(Error::Corrupt(_))
+            ));
         }
         // the ranges left no files: the batch files and the map file are left
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), parts.len() + 1);
@@ -1136,7 +1283,7 @@ mod tests {
             file: File::open(&path).unwrap(),
             path,
             starts: vec![0, 5, 10],
-            records: vec![vec![record(0, 0), record(second_range, 2)]],
+            directory: Directory::Ranges(vec![vec![record(0, 0), record(second_range, 2)]]),
             read_pool: memory::pool(64),
             reads: AtomicUsize::new(0),
         };
@@ -1225,7 +1372,7 @@ mod tests {
             file: File::open(&path).unwrap(),
             path,
             starts,
-            records: vec![records],
+            directory: Directory::Ranges(vec![records]),
             read_pool: memory::pool(peak - 1),
             reads: AtomicUsize::new(0),
         };

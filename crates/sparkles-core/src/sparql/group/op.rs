@@ -414,6 +414,14 @@ pub(super) fn accumulator(
     if !running(ctx, agg) {
         return Box::new(Rows::new(agg));
     }
+    if charged
+        && agg.distinct
+        && matches!(agg.func, AggregateFunction::Count)
+        && ctx.spill.is_some()
+        && ctx.shared().is_some()
+    {
+        return Box::new(super::acc::SpillCount::default());
+    }
     let inner: Box<dyn Accumulator> = match agg.func {
         AggregateFunction::GroupConcat { .. } => Box::new(Concat::new(agg)),
         _ if spilling && sum_or_avg(agg) => Box::new(Running::new_generic(agg, false)),
@@ -1870,6 +1878,59 @@ mod tests {
             fold: None,
             registered: None,
         }
+    }
+
+    #[test]
+    fn spilling_count_distinct_ignores_unbound_and_counts_whole_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: dir.path().to_path_buf(),
+            max_bytes: 64 << 20,
+            query_bytes: 64 << 20,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        let mut ctx = test_ctx();
+        ctx.mem_limit = 512 << 10;
+        ctx.spill = Some(Arc::new(spill.query(None)));
+        ctx.enable_cursor_accounting().unwrap();
+        let ctx = ctx.into_shared();
+        let key = ctx.var("k");
+        let val = ctx.var("v");
+        let a = ctx.var("a");
+        let b = ctx.var("b");
+        let aggs = [
+            (
+                a,
+                make_agg(AggregateFunction::Count, Some(Expr::Var(val)), true),
+            ),
+            (b, make_agg(AggregateFunction::Count, None, true)),
+        ];
+        let mut grouping = Grouping::new(&ctx, &[key], &aggs, &[key, val], true, true).unwrap();
+        grouping.start_pass(&ctx);
+        for batch in 0..80 {
+            let mut t = Table::new(vec![key, val]);
+            for row in 0..256 {
+                let i = batch * 256 + row;
+                let v = if i % 4097 == 0 {
+                    Id::UNDEF
+                } else {
+                    Id::bnode(i % 4097)
+                };
+                t.push_row(&[Id::bnode(i % 2), v]);
+            }
+            grouping.add(&ctx, &t, &mut ExprReport::default()).unwrap();
+        }
+        grouping.end_input().unwrap();
+        for _ in 0..2 {
+            let t = grouping.output(&ctx, &[key, a, b], 1).unwrap().unwrap();
+            assert_eq!(t.cols[1], [Id::from_i64(4096).unwrap()]);
+            assert_eq!(t.cols[2], [Id::from_i64(4097).unwrap()]);
+        }
+        assert!(ctx.spill.as_ref().unwrap().files() > 1);
+        drop(grouping);
+        assert_eq!(spill.reserved_bytes(), 0);
     }
 
     fn assert_sorted_matches_hash(

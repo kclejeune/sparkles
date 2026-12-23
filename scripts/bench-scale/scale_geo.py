@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GeoSPARQL / Spatial scale benchmark (100M-1B+ geometries).
+"""GeoSPARQL / Spatial scale benchmark.
 
 Streams OSM-shaped WKT POINT features and multi-ring administrative POLYGON
 boundaries (with inner exclusion rings) or reads --input. Measures spatial
@@ -27,11 +27,13 @@ import scale_common as sc  # noqa: E402
 ALLOWED_COMPARATORS = ("sparkles", "postgis", "qlever")
 DEFAULT_COMPARATORS = ("sparkles", "postgis", "qlever")
 
+# Suite labels select tiers. Keep the largest synthetic tier at 10M
+# geometries, leaving over 400 bytes per geometry in a 4 GiB index budget.
 SCALES: dict[str, dict[str, Any]] = {
     "smoke": {"points": 10_000, "polygons": 100, "est_nt_gib": 0.01, "warm_runs": 3},
-    "100m": {"points": 99_500_000, "polygons": 500_000, "est_nt_gib": 36.0, "warm_runs": 5},
-    "1b": {"points": 995_000_000, "polygons": 5_000_000, "est_nt_gib": 360.0, "warm_runs": 3},
-    "10b": {"points": 9_950_000_000, "polygons": 50_000_000, "est_nt_gib": 3600.0, "warm_runs": 3},
+    "100m": {"points": 995_000, "polygons": 5_000, "est_nt_gib": 0.6, "warm_runs": 5},
+    "1b": {"points": 4_975_000, "polygons": 25_000, "est_nt_gib": 3.0, "warm_runs": 3},
+    "10b": {"points": 9_950_000, "polygons": 50_000, "est_nt_gib": 6.0, "warm_runs": 3},
 }
 
 GEO = "http://www.opengis.net/ont/geosparql#"
@@ -323,22 +325,35 @@ def _eval_qlever_geo(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Pat
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="scale_geo.py",
-        description="GeoSPARQL / spatial index benchmark (100M-1B+ points and multi-ring polygons).",
+        description="GeoSPARQL / spatial index benchmark with points and multi-ring polygons.",
     )
     sc.add_standard_args(
         p, "geo",
         default_comparators=DEFAULT_COMPARATORS,
         allowed_comparators=ALLOWED_COMPARATORS,
     )
+    p.add_argument("--points", type=int, help="override the synthetic point count")
+    p.add_argument("--polygons", type=int, help="override the synthetic polygon count")
     p.add_argument("--input", default="", help="optional OSM/GeoSPARQL N-Triples dump")
     p.add_argument("--postgis-dsn", default="", help="optional PostgreSQL/PostGIS DSN")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     comps = sc.parse_comparators(args.comparators, ALLOWED_COMPARATORS)
     cfg = dict(SCALES[args.scale])
+    for name in ("points", "polygons"):
+        value = getattr(args, name)
+        if value is not None:
+            if value < 1:
+                parser.error(f"--{name} must be positive")
+            cfg[name] = value
+    geometries = cfg["points"] + cfg["polygons"]
+    cfg["synthetic_input_triples"] = 4 * geometries
+    if args.points is not None or args.polygons is not None:
+        cfg["est_nt_gib"] = (640 * cfg["points"] + 896 * cfg["polygons"]) / 2**30
     out_dir = sc.prepare_out_dir("geo", args.scale, args.out, allow_overwrite=args.allow_overwrite)
     input_file = Path(args.input).expanduser().resolve() if args.input else None
 

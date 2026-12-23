@@ -12,10 +12,30 @@ use crate::Result;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The number of triangles each node is on.
-pub fn count(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<u32>> {
-    count_view(g.as_view(), par, ctl)
+pub fn count(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<u64>> {
+    count_u64_view(g.as_view(), par, ctl)
 }
 
+#[doc(hidden)]
+pub fn count_u64_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Vec<u64>> {
+    let s = g.simple_view(Some(par), ctl)?;
+    let counts = count_in_u64(&s, par, ctl)?;
+    wide_counts(&counts, ctl)
+}
+
+fn wide_counts(counts: &[AtomicU64], ctl: &Control) -> Result<Vec<u64>> {
+    let mut out = Buffer::<u64>::new("triangles-u64", counts.len(), ctl)?;
+    let mut work = Work::new(ctl)?;
+    for chunk in counts.chunks(CHECK_EVERY) {
+        work.tick_n(chunk.len(), "triangles-u64")?;
+        for c in chunk {
+            out.push_within(c.load(Ordering::Relaxed));
+        }
+    }
+    Ok(out.into_output())
+}
+
+/// Checked adapter for the existing 32-bit sparkles-core API.
 #[doc(hidden)]
 pub fn count_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Vec<u32>> {
     let s = g.simple_view(Some(par), ctl)?;
@@ -197,7 +217,7 @@ fn large<'a>(
 
 pub struct Clustering {
     pub coefficient: Vec<f64>,
-    pub triangles: Vec<u32>,
+    pub triangles: Vec<u64>,
 }
 
 /// The local clustering coefficient of each node: the triangles on it over the pairs of
@@ -210,7 +230,7 @@ pub fn clustering(g: &Graph, par: &Par, ctl: &Control) -> Result<Clustering> {
 pub fn clustering_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Clustering> {
     let s = g.simple_view(Some(par), ctl)?;
     let counts = count_in_u64(&s, par, ctl)?;
-    let triangles = checked_u32_counts(&counts, ctl)?;
+    let triangles = wide_counts(&counts, ctl)?;
     let mut coefficient = Buffer::new("clustering-output", s.n(), ctl)?;
     let mut work = Work::new(ctl)?;
     for u in 0..s.n() as u32 {
@@ -529,6 +549,8 @@ mod tests {
         let ok = checked_u32_counts(&ok_in, &Control::unlimited()).unwrap();
         assert_eq!(ok, vec![0, 1, u32::MAX]);
         let bad_in = [AtomicU64::new(0), AtomicU64::new(u32::MAX as u64 + 1)];
+        let ctl = Control::unlimited();
+        assert_eq!(wide_counts(&bad_in, &ctl).unwrap(), [0, 1 << 32]);
         let err = checked_u32_counts(&bad_in, &Control::unlimited()).unwrap_err();
         assert!(err.to_string().contains("u32::MAX"), "{err}");
     }
@@ -550,16 +572,16 @@ mod tests {
         let _lcc = clustering_graphalytics(&g, &Par::single(), &ctl).unwrap();
         assert_eq!(10_000 - ctl.remaining(), 800);
 
-        // The symmetric simple CSR is borrowed. Only the 400-byte counts
+        // The symmetric simple CSR is borrowed. Only the 800-byte counts
         // remain charged after releasing the 800-byte atomic scratch.
         let ctl = make_ctl(10_000);
         let _t = count(&g, &Par::single(), &ctl).unwrap();
-        assert_eq!(10_000 - ctl.remaining(), 400);
+        assert_eq!(10_000 - ctl.remaining(), 800);
 
         // Clustering retains the counts and the coefficients.
         let ctl = make_ctl(10_000);
         let _c = clustering(&g, &Par::single(), &ctl).unwrap();
-        assert_eq!(10_000 - ctl.remaining(), 400 + 800);
+        assert_eq!(10_000 - ctl.remaining(), 800 + 800);
 
         // Two clustering calls sharing a 5,500-byte budget both succeed once the first
         // call releases its 800-byte scratch counter charge.
@@ -605,7 +627,7 @@ mod tests {
                     adj[b as usize][a as usize] = true;
                 }
             }
-            let mut want = vec![0u32; n as usize];
+            let mut want = vec![0u64; n as usize];
             for a in 0..n as usize {
                 for b in a + 1..n as usize {
                     for c in b + 1..n as usize {

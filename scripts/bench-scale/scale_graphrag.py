@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Vector Search & GraphRAG scale benchmark (10M-100M 768-dim vectors + 1B KG).
+"""Vector Search & GraphRAG scale benchmark (768-dimensional vectors).
 
 Streams an entity -> document chunk -> citation KG alongside L2-normalized
 768-dim embeddings (or reads raw float32 vectors via --vectors). Measures HNSW
@@ -31,11 +31,13 @@ import scale_common as sc  # noqa: E402
 ALLOWED_COMPARATORS = ("sparkles", "qdrant", "faiss", "qlever")
 DEFAULT_COMPARATORS = ("sparkles", "qdrant", "faiss", "qlever")
 
+# Suite labels select tiers. The largest raw embedding matrix uses 2.86 GiB,
+# leaving room for HNSW, construction scratch, text search and the store.
 SCALES: dict[str, dict[str, Any]] = {
     "smoke": {"vectors": 2_000, "dim": 768, "kg_entities": 500, "queries": 25, "k": 10, "ef_search": 64, "est_vec_gib": 0.01},
-    "100m": {"vectors": 10_000_000, "dim": 768, "kg_entities": 10_000_000, "queries": 500, "k": 10, "ef_search": 128, "est_vec_gib": 28.6},
-    "1b": {"vectors": 50_000_000, "dim": 768, "kg_entities": 100_000_000, "queries": 1000, "k": 10, "ef_search": 128, "est_vec_gib": 143.0},
-    "10b": {"vectors": 100_000_000, "dim": 768, "kg_entities": 1_000_000_000, "queries": 1000, "k": 10, "ef_search": 256, "est_vec_gib": 286.0},
+    "100m": {"vectors": 100_000, "dim": 768, "kg_entities": 10_000_000, "queries": 500, "k": 10, "ef_search": 128, "est_vec_gib": 0.29},
+    "1b": {"vectors": 500_000, "dim": 768, "kg_entities": 100_000_000, "queries": 1000, "k": 10, "ef_search": 128, "est_vec_gib": 1.43},
+    "10b": {"vectors": 1_000_000, "dim": 768, "kg_entities": 1_000_000_000, "queries": 1000, "k": 10, "ef_search": 256, "est_vec_gib": 2.86},
 }
 
 VEC_PRED = "urn:x-bench:emb"
@@ -365,6 +367,8 @@ def build_parser() -> argparse.ArgumentParser:
         default_comparators=DEFAULT_COMPARATORS,
         allowed_comparators=ALLOWED_COMPARATORS,
     )
+    p.add_argument("--vector-count", type=int, help="override the number of generated or file-backed vectors")
+    p.add_argument("--kg-entities", type=int, help="override the entity ID space")
     p.add_argument("--vectors", default="", help="optional raw float32 binary vector file")
     p.add_argument("--hnsw-m", type=int, default=16, help="HNSW graph degree M (default: 16)")
     p.add_argument("--ef-construction", type=int, default=128, help="HNSW efConstruction (default: 128)")
@@ -373,9 +377,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     comps = sc.parse_comparators(args.comparators, ALLOWED_COMPARATORS)
     cfg = dict(SCALES[args.scale])
+    if args.vector_count is not None:
+        if args.vector_count < 1:
+            parser.error("--vector-count must be positive")
+        cfg["vectors"] = args.vector_count
+        cfg["est_vec_gib"] = cfg["vectors"] * cfg["dim"] * 4 / 2**30
+    if args.kg_entities is not None:
+        if args.kg_entities < 1:
+            parser.error("--kg-entities must be positive")
+        cfg["kg_entities"] = args.kg_entities
     out_dir = sc.prepare_out_dir("graphrag", args.scale, args.out, allow_overwrite=args.allow_overwrite)
     vectors_file = Path(args.vectors).expanduser().resolve() if args.vectors else None
     if vectors_file is not None:

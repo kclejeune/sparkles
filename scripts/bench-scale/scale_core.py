@@ -28,12 +28,17 @@ import scale_common as sc  # noqa: E402
 ALLOWED_COMPARATORS = ("sparkles", "qlever", "jena", "oxigraph", "fluree")
 DEFAULT_COMPARATORS = ("sparkles", "qlever", "jena", "oxigraph", "fluree")
 
-# Roughly 10 triples per entity (university/department/person/course/publication mix).
+# Each entity contributes 14 triples and every fourth one adds a homepage.
+# Targets refer to input lines before the store deduplicates repeated edges.
+def input_triples(entities: int) -> int:
+    return 14 * entities + (entities + 3) // 4
+
+
 SCALES: dict[str, dict[str, Any]] = {
     "smoke": {"entities": 10_000, "target_triples": 100_000, "est_nt_gib": 0.01, "est_idx_gib": 0.02, "warm_runs": 3, "cold_runs": 1},
     "100m": {"entities": 10_000_000, "target_triples": 100_000_000, "est_nt_gib": 14.0, "est_idx_gib": 8.0, "warm_runs": 5, "cold_runs": 1},
     "1b": {"entities": 100_000_000, "target_triples": 1_000_000_000, "est_nt_gib": 145.0, "est_idx_gib": 75.0, "warm_runs": 5, "cold_runs": 1},
-    "10b": {"entities": 1_000_000_000, "target_triples": 10_000_000_000, "est_nt_gib": 1450.0, "est_idx_gib": 680.0, "warm_runs": 3, "cold_runs": 1},
+    "10b": {"entities": 701_754_386, "target_triples": 10_000_000_000, "est_nt_gib": 1360.0, "est_idx_gib": 480.0, "warm_runs": 3, "cold_runs": 1},
 }
 
 PREFIXES = (
@@ -105,7 +110,7 @@ TOPICS = ("graphs", "indexes", "compaction", "queries", "vectors", "spatial", "r
 
 
 def stream_ntriples(entities: int, seed: int) -> Iterator[str]:
-    """Deterministically yield ~10 LUBM/WatDiv-shaped N-Triples per entity."""
+    """Deterministically yield 14 or 15 LUBM/WatDiv-shaped N-Triples per entity."""
     rng = sc.SplitMix64(seed)
     n_univ = max(1, entities // 10_000)
     n_dept = max(2, entities // 500)
@@ -140,15 +145,8 @@ def stream_ntriples(entities: int, seed: int) -> Iterator[str]:
             yield f'{subj} <http://example.org/watdiv/homepage> "https://example.org/~u{eid}" .\n'
 
 
-def feed_ntriples(stdin_pipe: Any, entities: int, seed: int) -> None:
-    buf: list[str] = []
-    for chunk in stream_ntriples(entities, seed):
-        buf.append(chunk)
-        if len(buf) >= 1024:
-            stdin_pipe.write("".join(buf).encode("utf-8"))
-            buf.clear()
-    if buf:
-        stdin_pipe.write("".join(buf).encode("utf-8"))
+def feed_ntriples(stdin_pipe: Any, entities: int, seed: int) -> int:
+    return _write_ntriples_stream(stdin_pipe, entities, seed)
 
 
 def _write_ntriples_stream(fh: Any, entities: int, seed: int) -> int:
@@ -305,6 +303,9 @@ def _run_comparator(
     metrics: dict[str, Any] = {}
     env = os.environ.copy()
 
+    def feed(pipe: Any) -> None:
+        metrics["generated_triples"] = feed_ntriples(pipe, cfg["entities"], args.seed)
+
     # Load phase
     if comp == "sparkles":
         bin_path = sc.stage_binary(tools["bin"], out_dir)
@@ -324,7 +325,7 @@ def _run_comparator(
                 timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
                 use_systemd=use_systemd, allow_uncapped=allow_uncapped,
                 unit_name="core-load-sparkles", disk_paths=[store],
-                feeder=lambda p: feed_ntriples(p, cfg["entities"], args.seed),
+                feeder=feed,
             )
         serve_cmd = [
             bin_path, "--result-cache-mb", "0", "serve",
@@ -350,7 +351,7 @@ def _run_comparator(
                 timeout_s=args.load_timeout_s, memory_cap_gb=args.memory_cap_gb,
                 use_systemd=use_systemd, allow_uncapped=allow_uncapped,
                 unit_name="core-load-oxigraph", disk_paths=[store],
-                feeder=lambda p: feed_ntriples(p, cfg["entities"], args.seed),
+                feeder=feed,
             )
         serve_cmd = [
             tools["bin"], "serve", "--location", str(store),
@@ -472,6 +473,7 @@ def build_parser() -> argparse.ArgumentParser:
         default_comparators=DEFAULT_COMPARATORS,
         allowed_comparators=ALLOWED_COMPARATORS,
     )
+    p.add_argument("--universities", type=int, help="generate 10,000 entities per university (100000 gives 14.25B input triples)")
     p.add_argument(
         "--data-file",
         default="",
@@ -486,16 +488,26 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     comps = sc.parse_comparators(args.comparators, ALLOWED_COMPARATORS)
     cfg = dict(SCALES[args.scale])
+    if args.universities is not None:
+        if args.universities < 1:
+            parser.error("--universities must be positive")
+        cfg["entities"] = args.universities * 10_000
+        cfg["target_triples"] = input_triples(cfg["entities"])
+        cfg["est_nt_gib"] = 1360 * cfg["target_triples"] / 10**10
+        cfg["est_idx_gib"] = 480 * cfg["target_triples"] / 10**10
+    cfg["synthetic_input_triples"] = input_triples(cfg["entities"])
     out_dir = sc.prepare_out_dir("core", args.scale, args.out, allow_overwrite=args.allow_overwrite)
 
     # Always validate streaming generator determinism on a bounded sample during --dry-run.
     if args.dry_run:
         sample_a = list(stream_ntriples(5, args.seed))
         sample_b = list(stream_ntriples(5, args.seed))
-        assert sample_a == sample_b and len(sample_a) > 0, "generator determinism check failed"
+        sample_lines = sum(chunk.count("\n") for chunk in sample_a)
+        assert sample_a == sample_b and sample_lines == input_triples(5), "generator determinism check failed"
         results: dict[str, dict[str, Any]] = {}
         for i, comp in enumerate(comps):
             tools = _resolve_tool(comp, args)
@@ -504,7 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         rec, man, status = sc.write_run_record(
             out_dir, suite="core", scale=args.scale, args=args,
             scale_config=cfg, comparators=results,
-            extra={"queries": list(QUERIES.keys()), "sample_lines": len(sample_a)},
+            extra={"queries": list(QUERIES.keys()), "sample_lines": sample_lines},
         )
         sc.log(f"[dry-run] core ({args.scale}) wrote {rec} and {man}")
         return sc.exit_code_for_status(status)

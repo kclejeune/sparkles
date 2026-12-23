@@ -34,10 +34,16 @@ const MIN_PIECE_ROWS: usize = 256;
 /// The minimum target frame size. Short runs can use smaller frames.
 const MIN_FRAME_ROWS: usize = 64;
 
-/// Whether a blocking node can sort externally: a Sort, or an ORDER BY without LIMIT.
+/// Whether a blocking node can sort externally: a Sort, or an ORDER BY including a large top-k.
 pub(super) fn eligible(node: &Node) -> bool {
-    matches!(node.kind, Kind::Sort(_) | Kind::OrderBy { limit: None, .. })
-        && node.children.len() == 1
+    node.children.len() == 1
+        && match &node.kind {
+            Kind::Sort(_) => true,
+            Kind::OrderBy { keys, limit } => {
+                limit.is_none() || !keys.iter().any(|(key, _)| key.has_exists())
+            }
+            _ => false,
+        }
 }
 
 /// How two rows of a run compare.
@@ -91,6 +97,8 @@ pub(super) struct External {
     /// room the query had when the sort started.
     frame_rows: usize,
     merge: Option<Merger>,
+    // Runs sort all their input. Only the final merge may truncate.
+    remaining: usize,
     /// What the plan reports.
     pub(super) written: u64,
     pub(super) run_count: usize,
@@ -158,6 +166,10 @@ impl External {
             threshold: 0,
             frame_rows: crate::spill::FRAME_ROWS,
             merge: None,
+            remaining: match node.kind {
+                Kind::OrderBy { limit: Some(k), .. } => k,
+                _ => usize::MAX,
+            },
             written: 0,
             run_count: 0,
             passes: 0,
@@ -543,13 +555,13 @@ impl External {
         let Some(mut merger) = self.merge.take() else {
             return Ok(None);
         };
-        if merger.heap.is_empty() {
+        if merger.heap.is_empty() || self.remaining == 0 {
             return Ok(None);
         }
         // Merge directly into the admitted result. Hidden keys stay in the heads.
         let row = self.width as u64 * 8 + 8;
         let fit = usize::try_from(ctx.memory_room() / 4 / row).unwrap_or(usize::MAX);
-        let cap = cap.min(fit.max(1));
+        let cap = cap.min(fit.max(1)).min(self.remaining);
         let mut buffer = Buffer::new(ctx, &self.columns[..self.width], cap)?;
         let n = merger.next(ctx, &self.keys, &mut buffer.table.cols, cap)?;
         if n == 0 {
@@ -557,10 +569,103 @@ impl External {
         }
         buffer.table.len = n;
         buffer.reconcile()?;
-        if !merger.heap.is_empty() {
+        self.remaining -= n;
+        if self.remaining != 0 && !merger.heap.is_empty() {
             self.merge = Some(merger);
         }
         Ok(Some(buffer))
+    }
+}
+
+/// Raw (group slot, value...) tuples. Reuse the sorter's charged buffers,
+/// file credits, encrypted frames and bounded merge fan-in. Equal tuples
+/// need only one previous row, even across run and output frame boundaries.
+pub(in crate::sparql) struct DistinctRows {
+    sort: External,
+    pending: Option<Buffer>,
+    capacity: usize,
+    _schema: OwnedCharge,
+}
+
+impl DistinctRows {
+    pub(in crate::sparql) fn new(ctx: &Arc<Ctx>, width: usize) -> Result<Self> {
+        let schema = OwnedCharge::new(ctx, size_of::<Self>() as u64 + 1024 + width as u64 * 64)?;
+        let vars: Vec<_> = (0..width as VarId).collect();
+        let node = Node::leaf(Kind::Sort(vars.clone()), vars.clone(), 1.0, String::new());
+        let mut sort = External::new(ctx, &node, &vars).expect("spill enabled");
+        sort.start(ctx);
+        let capacity = (ctx.memory_room() / 16 / (width as u64 * 8)).clamp(1, 65536) as usize;
+        Ok(Self {
+            sort,
+            pending: None,
+            capacity,
+            _schema: schema,
+        })
+    }
+
+    pub(in crate::sparql) fn push(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        slot: u32,
+        values: impl Iterator<Item = Id>,
+    ) -> Result<()> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|b| b.table.len == self.capacity)
+        {
+            self.sort.write_run(ctx, self.pending.take().unwrap())?;
+        }
+        if self.pending.is_none() {
+            self.pending = Some(Buffer::new(ctx, &self.sort.columns, self.capacity)?);
+        }
+        let t = &mut self.pending.as_mut().unwrap().table;
+        t.cols[0].push(Id(u64::from(slot)));
+        for (col, id) in t.cols[1..].iter_mut().zip(values) {
+            col.push(id);
+        }
+        t.len += 1;
+        Ok(())
+    }
+
+    pub(in crate::sparql) fn count(mut self, ctx: &Arc<Ctx>, counts: &mut [u64]) -> Result<()> {
+        let mut previous = Vec::<Id>::with_capacity(self.sort.width);
+        let mut visit = |b: &Buffer| -> Result<()> {
+            for row in 0..b.table.len {
+                if row.is_multiple_of(1024) {
+                    ctx.check()?;
+                }
+                let tuple = || b.table.cols.iter().map(|c| c[row]);
+                if !previous.iter().copied().eq(tuple()) {
+                    previous.clear();
+                    previous.extend(tuple());
+                    let count = counts.get_mut(previous[0].0 as usize).ok_or_else(|| {
+                        crate::error::Error::Corrupt("distinct spill group".into())
+                    })?;
+                    *count = count
+                        .checked_add(1)
+                        .ok_or_else(|| crate::error::Error::invalid("COUNT overflow"))?;
+                }
+            }
+            Ok(())
+        };
+        let Some(mut tail) = self.pending.take() else {
+            return Ok(());
+        };
+        if !self.sort.spilled() {
+            let _scratch = ctx.charge(External::raw_scratch_bytes(
+                tail.charge.bytes(),
+                tail.table.len,
+            ))?;
+            tail.table = exec::sort_run(ctx, &self.sort.sort, tail.table, &mut Report::default())?;
+            return visit(&tail);
+        }
+        self.sort.write_run(ctx, tail)?;
+        self.sort.finish(ctx)?;
+        while let Some(batch) = self.sort.next(ctx, self.capacity)? {
+            visit(&batch)?;
+        }
+        Ok(())
     }
 }
 
@@ -1064,6 +1169,80 @@ mod head_reload_tests {
         ctx.spill = Some(Arc::new(spill.query(limit)));
         ctx.enable_cursor_accounting().unwrap();
         (spill, ctx.into_shared())
+    }
+
+    #[test]
+    fn large_topk_truncates_only_the_final_merge() {
+        use super::super::{CursorOptions, FallbackPolicy, Operator};
+        use crate::sparql::table::Table;
+        let dir = tempfile::tempdir().unwrap();
+        let (spill, ctx) = sort_context(dir.path(), false);
+        let v = ctx.var("v");
+        let mut table = Table::new(vec![v]);
+        for i in (1..=4096).rev() {
+            table.push_row(&[Id::from_i64(i).unwrap()]);
+        }
+        let values = Node::leaf(Kind::Values(table), vec![v], 4096.0, String::new());
+        let node = Node::unary(
+            Kind::OrderBy {
+                keys: vec![(Expr::Var(v), true)],
+                limit: Some(1200),
+            },
+            values,
+            String::new(),
+        );
+        assert!(!super::super::topk::eligible(&ctx, &node));
+        let node = Node::unary(
+            Kind::Slice {
+                offset: 1100,
+                limit: Some(100),
+                whole: false,
+            },
+            node,
+            String::new(),
+        );
+        let mut sort = Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+        let options = CursorOptions {
+            batch_rows: 32,
+            ..Default::default()
+        };
+        let mut ids = Vec::new();
+        while let Some(batch) = sort.next(&ctx, &options, 31).unwrap() {
+            ids.extend_from_slice(&batch.table.cols[0]);
+        }
+        assert_eq!(
+            ids,
+            (1101..=1200)
+                .map(|i| Id::from_i64(i).unwrap())
+                .collect::<Vec<_>>()
+        );
+        assert!(ctx.spill.as_ref().unwrap().files() > 1);
+        drop(sort);
+        assert_eq!(spill.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn distinct_rows_deduplicate_across_frames_and_groups() {
+        for encrypted in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (spill, ctx) = sort_context(dir.path(), encrypted);
+            let start = ctx.live_bytes();
+            let mut rows = DistinctRows::new(&ctx, 3).unwrap();
+            for i in 0..8192 {
+                rows.push(
+                    &ctx,
+                    (i % 2) as u32,
+                    [Id::bnode(i % 999), Id::UNDEF].into_iter(),
+                )
+                .unwrap();
+            }
+            let mut counts = [0; 2];
+            rows.count(&ctx, &mut counts).unwrap();
+            assert_eq!(counts, [999, 999]);
+            assert!(ctx.spill.as_ref().unwrap().files() > 1);
+            assert_eq!(spill.reserved_bytes(), 0);
+            assert_eq!(ctx.live_bytes(), start);
+        }
     }
 
     #[test]

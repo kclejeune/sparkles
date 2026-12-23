@@ -23,10 +23,30 @@ const MAX_INPUT_ROWS: usize = 1 << 16;
 
 /// Whether the operator for `node` is a streaming top-k.
 pub(super) fn eligible(ctx: &Ctx, node: &Node) -> bool {
-    matches!(&node.kind, Kind::OrderBy { keys, limit: Some(k) }
-        if *k > 0 && !keys.iter().any(|(key, _)| key.has_exists()))
-        && node.children.len() == 1
-        && exec::heap_eligible(ctx)
+    let Kind::OrderBy {
+        keys,
+        limit: Some(k),
+    } = &node.kind
+    else {
+        return false;
+    };
+    if *k == 0
+        || node.children.len() != 1
+        || keys.iter().any(|(key, _)| key.has_exists())
+        || !exec::heap_eligible(ctx)
+    {
+        return false;
+    }
+    heap_fits(ctx, *k, node.children[0].vars.len(), keys.len())
+}
+
+fn heap_fits(ctx: &Ctx, k: usize, width: usize, keys: usize) -> bool {
+    // k already includes OFFSET. Leave room for decoded payloads and input.
+    let per = size_of::<Entry<u32>>() as u64
+        + 4
+        + width as u64 * 8
+        + keys as u64 * (size_of::<SortKey>() as u64 + 64);
+    ctx.spill.is_none() || (k as u64).saturating_add(1).saturating_mul(per) <= ctx.memory_room() / 2
 }
 
 /// The kept rows' IDs, one slot of `width` IDs per row, with a spare slot for the row
@@ -303,7 +323,14 @@ impl IndexTopK {
             let Kind::OrderedTopK(spec) = &self.node.kind else {
                 unreachable!("an ordered top-k node")
             };
-            match exec::ordered_topk_morsels_charged(ctx, spec, &self.node.vars)? {
+            // The index path can also keep k candidates. Its generic plan
+            // has the normal external ORDER BY fallback.
+            let indexed = if heap_fits(ctx, spec.k, self.node.vars.len(), 1) {
+                exec::ordered_topk_morsels_charged(ctx, spec, &self.node.vars)?
+            } else {
+                None
+            };
+            match indexed {
                 Some((table, charge, read)) => {
                     info.description = format!("{} [read {read} rows]", info.description);
                     self.loaded = Some(Buffer { table, charge });

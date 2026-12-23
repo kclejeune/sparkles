@@ -4331,6 +4331,81 @@ impl Distinct {
     }
 }
 
+/// Counts by slot stay charged as group state. Tuples and sort scratch
+/// use their own live query leases, released on finish or cancellation.
+#[derive(Default)]
+pub(super) struct SpillCount {
+    rows: Option<Box<crate::sparql::cursor::extsort::DistinctRows>>,
+    counts: Vec<u64>,
+}
+
+impl Accumulator for SpillCount {
+    fn init(&mut self, groups: usize) {
+        self.counts.resize(self.counts.len() + groups, 0);
+    }
+
+    fn group_bytes(&self) -> u64 {
+        32
+    }
+
+    fn add_batch(
+        &mut self,
+        ctx: &Ctx,
+        batch: &Batch<'_>,
+        slots: &[u32],
+        _: &mut BatchBudget<'_>,
+    ) -> Result<()> {
+        let owner = ctx.shared().expect("shared spill context");
+        for (row, &slot) in slots.iter().enumerate() {
+            if row.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            let value = batch.value(row);
+            if value.is_some_and(|id| id.is_undef()) || batch.add_weight(row) == 0 {
+                continue;
+            }
+            if self.rows.is_none() {
+                let width = if value.is_some() {
+                    2
+                } else {
+                    1 + batch.table.width()
+                };
+                self.rows = Some(Box::new(crate::sparql::cursor::extsort::DistinctRows::new(
+                    &owner, width,
+                )?));
+            }
+            let rows = self.rows.as_mut().unwrap();
+            if let Some(id) = value {
+                rows.push(&owner, slot, std::iter::once(id))?;
+            } else {
+                rows.push(
+                    &owner,
+                    slot,
+                    batch.table.cols.iter().map(|c| c[batch.base + row]),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, ctx: &Ctx, group: usize) -> Result<Id> {
+        if let Some(rows) = self.rows.take() {
+            rows.count(
+                &ctx.shared().expect("shared spill context"),
+                &mut self.counts,
+            )?;
+        }
+        crate::sparql::exec::count_id(ctx, self.counts[group])
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 impl Accumulator for Distinct {
     fn init_growth(&self, groups: usize) -> u64 {
         self.inner.init_growth(groups)

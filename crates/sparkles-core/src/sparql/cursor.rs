@@ -29,7 +29,7 @@ pub use collect::collect_table;
 mod countjoin;
 mod distinct;
 mod expand;
-mod extsort;
+pub(super) mod extsort;
 mod filter;
 pub mod graph;
 mod group;

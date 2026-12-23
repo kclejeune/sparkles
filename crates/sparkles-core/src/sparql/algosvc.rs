@@ -1888,13 +1888,15 @@ fn rows(
             b.finish(r.len(), ctx)
         }
         Algo::TriangleCount => {
-            let t = algo::triangles::count(g, par, ctl)?;
+            let t = algo::triangles::count_u64(g, par, ctl)?;
             let rank = ranking(&t, |&x| x as f64, ctl)?;
             let c = b.col(o.triangles);
             let mut stats = algo::Stats::new();
             stats.insert(
                 "triangles".into(),
-                (t.iter().map(|&x| x as u64).sum::<u64>() / 3).into(),
+                u64::try_from(t.iter().map(|&x| u128::from(x)).sum::<u128>() / 3)
+                    .map_err(|_| bad("total triangle count exceeds u64"))?
+                    .into(),
             );
             per_node!(Some(&rank), true, stats, |b: &mut Builder<'_>,
                                                  idx: &[u32]|

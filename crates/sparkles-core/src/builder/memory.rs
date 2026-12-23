@@ -74,13 +74,23 @@ impl BuildPlan {
         // 10 hash table, 8 rank/order and 8 hot pairs. Leave growth room,
         // plus 24 MiB of flush scratch. Scale down a lone slot on small hosts.
         let workers = opts.threads.clamp(1, 12).min((bytes / (235 * MIB)).max(1));
+        let share = |mib: usize| bytes / (BASE_BYTES / MIB) * mib;
+        let remappers = (bytes / (224 * MIB)).clamp(1, 12);
+        // Budget at most half the plan for parser slots at 120 bytes per
+        // entry. Concurrent remappers also need one u64 per local rank,
+        // with 32 shares left for read tiles. Round down so arena growth
+        // cannot round a slot up past its allowance. Keep room for at least
+        // two maximum-width cursors and their output even with one parser.
+        let affordable = (bytes / workers / 256)
+            .min(share(160) / remappers / 8)
+            .min(share(1280) / 32 / 32)
+            .min(1 << 24);
         let entries = match bytes / MIB {
             ..224 => 1 << 18,
             224..448 => 1 << 19,
-            _ => 1 << 20,
+            _ => 1 << affordable.max(1 << 20).ilog2(),
         };
         let key_bytes = entries * 32;
-        let share = |mib: usize| bytes / (BASE_BYTES / MIB) * mib;
         let max_sort_quads = (share(1792) / 32).max(1);
         let max_hot_bytes = share(256);
         #[cfg(test)]
@@ -118,7 +128,7 @@ impl BuildPlan {
             hot_key_bytes,
             workers,
             flush_group: (bytes / (112 * MIB) / workers).clamp(1, 4),
-            remappers: (bytes / (224 * MIB)).clamp(1, 12),
+            remappers,
             fan_in: (bytes / (176 * MIB)).clamp(2, 16),
             orders: (bytes / (640 * MIB)).clamp(1, 4),
         };
@@ -626,6 +636,22 @@ mod tests {
             BuildPlan::for_capacity(&mut opts, Some(64 << 20)),
             Err(Error::BudgetExceeded(_))
         ));
+    }
+
+    #[test]
+    fn large_batches_fit_parser_slots_and_simultaneous_map_reads() {
+        for threads in [1, 4, 12, 32] {
+            let mut opts = BuildOptions {
+                threads,
+                ..Default::default()
+            };
+            let plan = BuildPlan::for_capacity(&mut opts, Some(28 << 30)).unwrap();
+            assert!(plan.batch_quads > 1 << 20);
+            assert_eq!(plan.batch_key_bytes, plan.batch_quads * 32);
+            assert!(plan.entries * 120 * plan.workers <= plan.bytes / 2);
+            assert!(plan.remappers * (8 * plan.entries + 2 * 65536) <= plan.share(192));
+            assert!(plan.key_bytes * 32 <= plan.share(1280));
+        }
     }
 
     #[test]

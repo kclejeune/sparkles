@@ -500,3 +500,37 @@ fn branch_provenance_is_validated_without_breaking_legacy_manifests() {
     m.dataset.branch.as_mut().unwrap().id = uuid::Uuid::new_v4();
     assert_eq!(field_of(&m).1, "dataset.branch");
 }
+
+#[tokio::test]
+async fn paged_manifest_roundtrip_and_version_refusal() {
+    use object_store::{ObjectStoreExt, memory::InMemory};
+    let security = crate::security::Security::default();
+    let mut m = good();
+    let (body, cached) = encode(&m, &security, &Default::default()).unwrap();
+    assert_eq!(cached.unwrap(), serde_json::to_vec(&m).unwrap());
+    assert!(body.content_length() < 4096);
+    m.files[2] = file("gen-0001/spo.dat", &vec![PIECE; 210_000]);
+    let (body, cached) = encode(&m, &security, &Default::default()).unwrap();
+    assert!(cached.is_none());
+    assert!(body.content_length() as u64 > MAX_MANIFEST_BYTES);
+    let store = InMemory::new();
+    let key = manifest_key(&m.name);
+    store.put(&key, body).await.unwrap();
+    let (decoded, mut stored) = read_manifest(store.get(&key).await.unwrap(), &m.name, &security)
+        .await
+        .unwrap();
+    assert_eq!(decoded.files, m.files);
+    validate(&decoded, PIECE, &[2]).unwrap();
+    stored[4] = 99;
+    assert_eq!(parse(&stored).unwrap_err().code(), Code::IncompatibleFormat);
+    stored[4] = 1;
+    stored.pop();
+    assert!(parse(&stored).is_err());
+    stored.fill(b' ');
+    store.put(&key, stored.into()).await.unwrap();
+    assert!(
+        read_manifest(store.get(&key).await.unwrap(), &m.name, &security)
+            .await
+            .is_err()
+    );
+}

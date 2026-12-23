@@ -1070,3 +1070,33 @@ async fn encrypted_fastcdc_uses_epoch_keys_for_capture_copy_and_restore() {
         }
     }
 }
+
+#[tokio::test]
+async fn encrypted_paged_manifest_roundtrip_and_tampering() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("db");
+    fixture::make_big_db(&path);
+    let store = Arc::new(InMemory::new());
+    let repo = open(store.clone(), None, &options(13)).await;
+    backup(&repo, &path, "large").await;
+    let mut m = repo.manifest("large").await.unwrap();
+    m.note = Some("private-needle".repeat(1_250_000));
+    let security = repo.security().await.unwrap();
+    let (payload, cache) = crate::manifest::encode(&m, &security, &Ctl::default()).unwrap();
+    assert!(cache.is_none());
+    let key = layout::manifest_key("large");
+    store.put(&key, payload).await.unwrap();
+    let (roundtrip, mut bytes) =
+        crate::manifest::read_manifest(store.get(&key).await.unwrap(), "large", &security)
+            .await
+            .unwrap();
+    assert_eq!(roundtrip.note, m.note);
+    assert!(!bytes.windows(14).any(|w| w == b"private-needle"));
+    *bytes.last_mut().unwrap() ^= 1;
+    store.put(&key, bytes.into()).await.unwrap();
+    assert!(
+        crate::manifest::read_manifest(store.get(&key).await.unwrap(), "large", &security)
+            .await
+            .is_err()
+    );
+}

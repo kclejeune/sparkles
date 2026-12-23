@@ -243,17 +243,9 @@ impl Repository {
             check_manifest(destination, &copied)?;
             guards.0.check_live().await?;
             ctl.check()?;
-            let json = serde_json::to_vec(&copied)
-                .map_err(|error| BackupError::internal(error.to_string()))?;
-            if json.len() as u64 > crate::layout::MAX_MANIFEST_BYTES {
-                return Err(BackupError::invalid_backup(
-                    "manifest",
-                    "copied manifest exceeds the size limit",
-                ));
-            }
-            let body = transfer.target_security.seal_manifest(&copied.name, json)?;
+            let (body, _) = crate::manifest::encode(&copied, &transfer.target_security, ctl)?;
             if destination
-                .publish_manifest(&copied, body.into(), ctl, guards.1, 0)
+                .publish_manifest(&copied, body, ctl, guards.1, 0)
                 .await?
                 .is_some()
             {

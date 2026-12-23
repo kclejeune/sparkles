@@ -1192,15 +1192,14 @@ impl Builder {
 
         // ---- 2. vocabulary merge -------------------------------------------------
         self.interrupted()?;
-        // each merging thread reads every batch's vocabulary at once: as many threads as
-        // the open-file limit allows, down to one, which needs as many files as a merge
-        // in one thread
-        let files = |t: usize| t as u64 * (batches.len() as u64 + 1) + 256;
-        let mut threads = self.memory.workers;
-        while threads > 1 && crate::disk::ensure_open_files(files(threads)).is_err() {
-            threads -= 1;
-        }
-        crate::disk::ensure_open_files(files(threads))?;
+        // Both the parallel range merge and the sequential passes bound
+        // their combined input descriptors independently of batch count.
+        let descriptors = batches
+            .len()
+            .saturating_add(1)
+            .saturating_mul(self.memory.workers)
+            .min(vocabmerge::MAX_INPUTS);
+        crate::disk::ensure_open_files(256 + descriptors as u64)?;
         let mut parts: Vec<vocabmerge::Partial> = batches
             .iter_mut()
             .map(|b| vocabmerge::Partial {
@@ -1224,14 +1223,16 @@ impl Builder {
             &self.dir,
             self.tmp.path(),
             &parts,
-            threads,
+            self.memory.workers,
             self.memory,
             self.opts.vocab_codec.unwrap_or_default(),
             &self.tmp_bytes,
+            &self.parse_disk,
             &|| self.interrupted(),
         )?;
         for p in parts {
             std::fs::remove_file(p.voc)?;
+            self.parse_disk.release(p.bytes);
         }
         // the global id of each hot id
         let mut hot = vec![0u64; hot_keys as usize];
@@ -2139,7 +2140,7 @@ impl Encoder<'_> {
     fn object(&mut self, t: &Term, other_bytes: usize) -> Result<Option<u64>> {
         self.keybuf.clear();
         let (scope, next) = (&self.scope, &self.b.next_bnode);
-        let limit = self.b.memory.key_bytes;
+        let limit = self.b.memory.key_bytes.min(32 << 20);
         let checked_len = |term: &Term| {
             let len = id::term_key_len(term.as_ref())
                 .ok_or_else(|| memory::exceeded(limit, usize::MAX))?;
@@ -2207,8 +2208,9 @@ impl Encoder<'_> {
     // Flush before resolving the first local id, never half-way through a row.
     fn prepare(&mut self, bytes: usize) -> Result<()> {
         let plan = self.b.memory;
-        if bytes > plan.key_bytes {
-            return Err(memory::exceeded(plan.key_bytes, bytes));
+        let row_limit = plan.key_bytes.min(32 << 20);
+        if bytes > row_limit {
+            return Err(memory::exceeded(row_limit, bytes));
         }
         if self.keys.bytes() + bytes > plan.key_bytes
             || self.keys.len() + 4 > plan.entries
