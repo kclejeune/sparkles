@@ -10505,3 +10505,82 @@ fn text_vector_cursor_obeys_provider_policy_and_caches_only_successful_calls() {
     run(true, 4096).unwrap();
     assert_eq!(provider.state().requests, 2);
 }
+
+/// Exercise one physical plan under whole demand, a prefix, and a full drain.
+/// The caller supplies a total order so even a one-row prefix has a unique answer.
+fn compare_demands(s: &Store, q: &str, opts: &QueryOptions) -> Rows {
+    use sparkles_core::sparql::{ExecutionMode, QueryExecution, query_execution};
+    let (vars, expected) = eager(s.snapshot(), q, opts);
+    for (mode, fallback, rows) in [
+        (
+            ExecutionMode::Streaming,
+            FallbackPolicy::AllowMaterialization,
+            3,
+        ),
+        (
+            ExecutionMode::Streaming,
+            FallbackPolicy::RejectMaterialization,
+            1,
+        ),
+        (
+            ExecutionMode::Auto,
+            FallbackPolicy::RejectMaterialization,
+            7,
+        ),
+    ] {
+        let open = || {
+            let options = CursorOptions {
+                fallback,
+                ..options(rows)
+            };
+            let QueryExecution::Select(c) =
+                query_execution(s.snapshot(), q, opts, &options, mode).unwrap()
+            else {
+                panic!("expected streaming SELECT for {q}");
+            };
+            assert_eq!(c.variables(), vars, "{q}");
+            assert!(!c.plan().has_materialization(), "{q}");
+            assert_eq!(c.stats().emitted_rows, 0);
+            *c
+        };
+        let mut prefix = open();
+        if let Some(batch) = prefix.next_batch().unwrap() {
+            assert!(!batch.is_empty() && batch.len() <= rows);
+            for (i, row) in expected[..batch.len()].iter().enumerate() {
+                assert_eq!(batch.row(i).unwrap().values(), row, "{q}");
+            }
+            assert_eq!(prefix.stats().emitted_rows, batch.len() as u64);
+            // A pull can discover exhaustion while delivering its final batch.
+            let closed = match prefix.status() {
+                CursorStatus::Open => CursorStatus::Stopped,
+                CursorStatus::Complete => {
+                    assert_eq!(batch.len(), expected.len());
+                    CursorStatus::Complete
+                }
+                status => panic!("unexpected prefix status {status:?}"),
+            };
+            prefix.close();
+            assert_eq!(prefix.status(), closed);
+        } else {
+            assert!(expected.is_empty());
+            assert_eq!(prefix.status(), CursorStatus::Complete);
+        }
+        assert_eq!(all(open()), expected, "{q}");
+    }
+    expected
+}
+
+#[test]
+fn distinct_bind_and_sort_agree_across_demands() {
+    for s in [store(29), cached_store(29, 1 << 20)] {
+        for limit in [0, 9, 30] {
+            let q = format!(
+                "SELECT DISTINCT ?k WHERE {{ ?s <urn:p> ?x BIND(FLOOR(?x / 2) AS ?k) }} ORDER BY ?k LIMIT {limit}"
+            );
+            assert_eq!(
+                compare_demands(&s, &q, &QueryOptions::default()).len(),
+                limit.min(15)
+            );
+        }
+    }
+}
