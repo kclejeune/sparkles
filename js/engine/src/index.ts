@@ -331,6 +331,7 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
   }
   private batch: T[] = [];
   private dictionary: (() => RDF.Term)[] = [];
+  private dictionaryUnits = 0;
   /** the index in `batch` of the next item */
   private position = 0;
   /** the size of the batch being consumed, for the prefetch threshold */
@@ -402,14 +403,21 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     }
     if (this.type === 'quads') return decodeQuads({ text, data }, this.options.factory) as T[];
     const base = data[3] >>> 1;
-    if (!base) this.dictionary = [];
+    if (!base) {
+      this.dictionary = [];
+      this.dictionaryUnits = 0;
+    }
+    // Delta frames can be tiny while their references still name megabytes
+    // of earlier lexical forms. Bound a shared slab by the whole live dictionary.
+    this.dictionaryUnits += text.length;
+    const slabRows = this.options.factory || this.dictionaryUnits > 65536 ? 1 : 32;
     const getter = detachedCells(text, data, this.options.factory, this.dictionary);
     const out: T[] = new Array(rows);
     let cell = 4 + 4 * entries;
     // Only detached getters escape. Small slabs bound unrelated retention
     // when a consumer keeps a single binding past close or dictionary reset.
     for (let r = 0; r < rows;) {
-      const count = Math.min(rows - r, this.options.factory || text.length > 65536 ? 1 : 32);
+      const count = Math.min(rows - r, slabRows);
       const cells = new Array<(() => RDF.Term) | undefined>(width * count);
       for (let i = 0; i < count; i++, r++) {
         for (let col = 0; col < width; col++) {

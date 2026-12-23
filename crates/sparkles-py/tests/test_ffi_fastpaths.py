@@ -547,3 +547,78 @@ def test_arrow_empty_projection_preserves_bag_size() -> None:
     table = pa.RecordBatchReader.from_stream(source).read_all()
     assert table.num_columns == 0
     assert table.num_rows == 2
+
+
+def test_solution_eviction_across_two_precomputed_pages() -> None:
+    # Both pages fit separately. Page two crosses 8 MiB partway through.
+    ds = large_literals(2048, 5000)
+    rows = list(ds.select("SELECT ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s"))
+    assert len(rows) == 2048
+    assert rows[1024]["p"] is rows[0]["p"]
+    assert rows[-1]["p"] == rows[1024]["p"]
+    assert rows[-1]["p"] is not rows[1024]["p"]
+
+
+def test_arrow_repeated_terms_are_charged_until_final_buffer_release() -> None:
+    pa = pytest.importorskip("pyarrow")
+    ds = Dataset()
+    # One decoded id, 64 expanded strings. Escaping doubles the payload.
+    literal = Literal("\n" * (64 << 10))
+    ds.extend(Quad(ex(f"s{i}"), ex("p"), literal) for i in range(64))
+    query = "SELECT ?o WHERE { ?s ?p ?o }"
+
+    def stream(mib: int):
+        return pa.RecordBatchReader.from_stream(ds.select(query, max_memory_bytes=mib << 20))
+
+    # The source and decoded term fit easily. The expanded frame cannot.
+    with stream(2) as reader, pytest.raises(pa.ArrowException, match="BudgetExceededError"):
+        reader.read_next_batch()
+
+    # A data buffer alone must keep its detached reservation alive.
+    with stream(6) as reader:
+        first = reader.read_next_batch()
+        assert first.num_rows == 31
+        data = first.column(0).buffers()[2]
+        del first
+        with pytest.raises(pa.ArrowException, match="BudgetExceededError"):
+            reader.read_next_batch()
+    assert data.slice(0, 3).to_pybytes() == b'"\\n'
+    del data
+
+    # With the previous frame released each pull fits the very same limit.
+    with stream(6) as reader:
+        assert reader.read_next_batch().num_rows == 31
+        assert reader.read_next_batch().num_rows == 31
+        assert reader.read_next_batch().num_rows == 2
+
+
+def test_arrow_oversized_row_survives_early_stream_disposal() -> None:
+    pa = pytest.importorskip("pyarrow")
+    ds = Dataset()
+    literal = Literal("x" * (256 << 10))
+    ds.extend(Quad(ex(f"s{i}"), ex("p"), literal) for i in range(3))
+    # One row alone exceeds the frame target, despite sharing a single term.
+    binds = " ".join(f"BIND(?o AS ?v{i})" for i in range(17))
+    names = " ".join(f"?v{i}" for i in range(17))
+    query = f"SELECT {names} WHERE {{ ?s ?p ?o {binds} }}"
+    with pa.RecordBatchReader.from_stream(ds.select(query, max_memory_bytes=3 << 20)) as reader:
+        with pytest.raises(pa.ArrowException, match="BudgetExceededError"):
+            reader.read_next_batch()
+    reader = pa.RecordBatchReader.from_stream(ds.select(query))
+    batch = reader.read_next_batch()
+    assert batch.num_rows == 1
+    reader.close()
+    del reader, ds
+    gc.collect()
+    assert batch.column(16)[0].as_py() == str(literal)
+
+
+def test_arrow_checks_cancellation_inside_an_already_decoded_page() -> None:
+    pa = pytest.importorskip("pyarrow")
+    token = CancelToken()
+    rows = wide_dataset(10).select("SELECT ?s WHERE { ?s ?p ?o }", cancel=token)
+    next(rows)
+    with pa.RecordBatchReader.from_stream(rows) as reader:
+        token.cancel()
+        with pytest.raises(pa.ArrowException, match="CancelledError"):
+            reader.read_next_batch()

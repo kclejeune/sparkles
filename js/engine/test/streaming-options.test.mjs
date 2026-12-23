@@ -523,3 +523,36 @@ test('automatic SELECT returns the first frame and transmits a repeated term onl
   assert.equal(tail.data[0], 1);
   assert.equal(tail.data.at(-1), head.data.at(-1));
 });
+
+test('continued rows detach large neighbors across dictionary resets', async (t) => {
+  const ds = resource(t, Dataset.memory());
+  const literals = Array.from({ length: 6 }, (_, i) => String(i).repeat(800_000));
+  // Frame two references frame one. Frame three exceeds the cumulative 4 MiB
+  // retention cap, so frame four must define its terms again.
+  const values = [0, 1, 2, 0, 1, 2, 3, 4, 5, 3, 4, 5];
+  await ds.addAll(values.map((v, i) => quad(String(i).padStart(2, '0'), literals[v])));
+  const result = await ds.select(select + ' ORDER BY ?s', {
+    batchSize: 3,
+    batchBytes: 8 << 20,
+  });
+  // Observe actual continuation flags so an eager fallback or unshared
+  // dictionary cannot make this retention check pass accidentally.
+  const continued = [];
+  const decode = result.decode.bind(result);
+  result.decode = (frame) => {
+    continued.push(frame.data[3] >>> 1 !== 0);
+    return decode(frame);
+  };
+  const held = [];
+  let index = 0;
+  for await (const row of result) {
+    if (index++ % 3 === 0) held.push(row);
+  }
+  assert.equal(index, values.length);
+  assert.deepEqual(continued, [true, true, false]);
+  assert.equal(held.length, 4);
+  for (const [i, row] of held.entries()) {
+    assert.equal(row.cells.length, 2);
+    assert.equal(row.get('o').value, literals[values[3 * i]]);
+  }
+});

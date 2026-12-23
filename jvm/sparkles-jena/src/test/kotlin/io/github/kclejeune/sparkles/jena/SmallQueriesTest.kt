@@ -3,6 +3,8 @@ package io.github.kclejeune.sparkles.jena
 import io.github.kclejeune.sparkles.jena.engine.SmallQueries
 import io.github.kclejeune.sparkles.jena.internal.ffi.SparklesJni
 import org.apache.jena.query.QueryFactory
+import org.apache.jena.query.ReadWrite
+import org.apache.jena.sparql.JenaTransactionException
 import org.apache.jena.riot.Lang
 import org.apache.jena.sparql.core.Var
 import org.apache.jena.sparql.engine.binding.BindingFactory
@@ -16,6 +18,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
@@ -52,6 +55,27 @@ class SmallQueriesTest {
 
     @AfterEach
     fun close() = open.forEach { it.close() }
+
+    @Test
+    fun one_shot_answers_expire_with_the_originating_read() {
+        val ds = data()
+        assumeTrue(SparklesJni.directQuery && SparklesJni.directFind)
+        val before = ds.stats().smallQueries
+        ds.begin(ReadWrite.READ)
+        try {
+            QueryExec.dataset(ds).query(prefixes + "SELECT ?x { :p3 :knows ?x }").build().use { query ->
+                val rows = query.select()
+                rows.next()
+                assertEquals(before + 1, ds.stats().smallQueries)
+                ds.end()
+                // Beginning a new read must not resurrect the previous iterator.
+                ds.begin(ReadWrite.READ)
+                assertThrows(JenaTransactionException::class.java) { rows.next() }
+            }
+        } finally {
+            if (ds.isInTransaction) ds.end()
+        }
+    }
 
     @Test
     fun lookups_on_bound_subjects_qualify() {

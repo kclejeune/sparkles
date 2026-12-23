@@ -182,15 +182,19 @@ public object QueryEngineSparkles {
                 ) return@stage standard.execute(pattern, input, exec)
                 request.add(Quad.defaultGraphIRI, t.subject, t.predicate, if (obj.isVariable) null else obj)
             }
-            val signal = Context.getCancelSignal(original)
-            fun checkCancelled() {
+            val txn = dsg.txn()
+            val signal = Context.getCancelSignal(exec.context)
+            fun checkActive() {
+                if (txn != null && !txn.active) {
+                    throw JenaTransactionException("the transaction of this query has ended")
+                }
                 if (Thread.currentThread().isInterrupted || signal?.get() == true) {
                     throw org.apache.jena.query.QueryCancelledException()
                 }
             }
-            checkCancelled()
+            checkActive()
             val bytes = dsg.source().executeOneShot(request.toByteArray())
-            checkCancelled()
+            checkActive()
             if (bytes == null) return@stage standard.execute(pattern, input, exec)
             input.close()
             val decoder = RowDecoder()
@@ -198,10 +202,20 @@ public object QueryEngineSparkles {
             val names = vars.toTypedArray()
             val index = BindingSparkles.indexOf(names)
             val nodes = decoder.nodes()
-            val answers: List<Binding> = (0 until batch.rows).map { row ->
-                BindingSparkles(null, names, index, nodes, batch.cells, row * names.size)
+            // Decoding the frame does not detach the query from its transaction.
+            // Recheck even when next() follows an earlier successful hasNext().
+            val answers = object : Iterator<Binding> {
+                private var row = 0
+                override fun hasNext(): Boolean {
+                    checkActive()
+                    return row < batch.rows
+                }
+                override fun next(): Binding {
+                    if (!hasNext()) throw NoSuchElementException()
+                    return BindingSparkles(null, names, index, nodes, batch.cells, row++ * names.size)
+                }
             }
-            QueryIterPlainWrapper.create(answers.iterator(), exec)
+            QueryIterPlainWrapper.create(answers, exec)
         }
         return context
     }

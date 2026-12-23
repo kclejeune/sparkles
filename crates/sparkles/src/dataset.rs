@@ -1843,11 +1843,17 @@ impl Dataset {
         };
         loop {
             let before = revisions();
-            if let Some(hit) = state.query_defaults.read().as_ref()
+            // DatasetState exposes the RDFS lock publicly. A caller may replace
+            // its Arc directly without incrementing either revision. Do not
+            // nest the cache and RDFS locks or rely on pointer addresses after
+            // dropping the owning Arc.
+            let cached = state.query_defaults.read().clone();
+            if let Some(hit) = cached
                 && hit.revisions == before
+                && hit.rdfs.as_ref().map(Arc::as_ptr) == state.rdfs.read().as_ref().map(Arc::as_ptr)
                 && revisions() == before
             {
-                return hit.clone();
+                return hit;
             }
             // Do not hold the cache lock while sampling mutable settings.
             let (rdfs, extra) = crate::reasoning::mode::materialized(state);
@@ -3680,6 +3686,21 @@ mod tests {
     const EX: &str = "http://ex.org/";
     fn n(l: &str) -> NamedNode {
         NamedNode::new(format!("{EX}{l}")).unwrap()
+    }
+
+    #[test]
+    fn warmed_defaults_follow_direct_rdfs_replacement() {
+        use crate::sparql::rdfs::SchemaSource;
+        let ds = Dataset::memory();
+        assert!(ds.query_options().rdfs.is_none());
+        for graph in [None, Some("urn:schema".to_owned())] {
+            let schema = Arc::new(RdfsOnRead::new(SchemaSource::Graph(graph)));
+            *ds.state().rdfs.write() = Some(schema.clone());
+            assert!(Arc::ptr_eq(&ds.query_options().rdfs.unwrap(), &schema));
+            assert!(Arc::ptr_eq(&ds.query_options().rdfs.unwrap(), &schema));
+        }
+        *ds.state().rdfs.write() = None;
+        assert!(ds.query_options().rdfs.is_none());
     }
 
     #[test]

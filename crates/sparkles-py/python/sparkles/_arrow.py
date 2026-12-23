@@ -10,19 +10,29 @@ def stream(source: Any, names: list[str], requested_schema: Any) -> Any:
     pa = import_module("pyarrow")
     schema = pa.schema([(name, pa.large_string()) for name in names])
 
+    def column_array(column: Any, length: int) -> Any:
+        owner = pa.foreign_buffer(column.address, column.size, base=column)
+        offsets, data = column.offsets, column.data
+        return pa.Array.from_buffers(
+            pa.large_string(),
+            length,
+            [owner.slice(0, offsets), owner.slice(offsets, data - offsets), owner.slice(data)],
+        )
+
     def batches() -> Iterator[Any]:
         while batch := source.pull():
             length, buffers = batch
             if not names:
-                yield pa.RecordBatch.from_struct_array(pa.array([{}] * length, type=pa.struct([])))
-                continue
-            columns = [
-                pa.Array.from_buffers(
-                    pa.large_string(), length, [pa.py_buffer(buf) for buf in column]
+                yield pa.RecordBatch.from_struct_array(
+                    pa.Array.from_buffers(pa.struct([]), length, [None], children=[])
                 )
-                for column in buffers
-            ]
-            yield pa.RecordBatch.from_arrays(columns, schema=schema)
+            else:
+                yield pa.RecordBatch.from_arrays(
+                    [column_array(column, length) for column in buffers],
+                    schema=schema,
+                )
+            # Drop the generator's references before admitting another frame.
+            del buffers, batch
 
     # PyArrow owns the capsule, callbacks and buffers, including outstanding
     # arrays after close. Conversion runs on demand with Python attached.

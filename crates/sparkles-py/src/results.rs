@@ -594,84 +594,7 @@ impl PyQuerySolutions {
     }
 }
 
-/// Private owner passed to the optional PyArrow adapter. Each pull builds
-/// Arrow validity bits, offsets and UTF-8 data without Python row or term objects.
-#[pyclass]
-struct ArrowSource {
-    source: PyQuerySolutions,
-    pending: Option<SolRows>,
-}
-
-type ArrowBuffers<'py> = (
-    Bound<'py, PyBytes>,
-    Bound<'py, PyBytes>,
-    Bound<'py, PyBytes>,
-);
-
-#[pymethods]
-impl ArrowSource {
-    fn pull<'py>(&mut self, py: Python<'py>) -> PyResult<Option<(usize, Vec<ArrowBuffers<'py>>)>> {
-        py.check_signals()?;
-        let rows = match self.pending.take() {
-            Some(rows) => rows,
-            None => match self.source.take_batch(py)? {
-                Some(rows) => rows,
-                None => return Ok(None),
-            },
-        };
-        let (len, columns) = py.detach(|| {
-            use std::io::Write;
-            let mut columns: Vec<_> = (0..rows.width())
-                .map(|_| {
-                    (
-                        vec![0u8; rows.len().div_ceil(8)],
-                        vec![0u8; 8],
-                        Vec::<u8>::new(),
-                    )
-                })
-                .collect();
-            // Repeated large terms occupy one decoded slot but must be expanded
-            // for Arrow. Stop at a row boundary, allowing one oversized row.
-            let mut size = 0;
-            let mut len = 0;
-            for r in 0..rows.len() {
-                for (c, (valid, offsets, data)) in columns.iter_mut().enumerate() {
-                    if let Some(term) = rows.term(r, c) {
-                        valid[r / 8] |= 1 << (r % 8);
-                        let before = data.len();
-                        write!(data, "{term}").expect("writing to a Vec");
-                        size += data.len() - before;
-                    }
-                    offsets.extend_from_slice(&(data.len() as i64).to_ne_bytes());
-                }
-                len += 1;
-                if size >= 4 << 20 {
-                    break;
-                }
-            }
-            (len, columns)
-        });
-        if len < rows.len() {
-            self.pending = Some(SolRows {
-                start: rows.start + len,
-                batch: rows.batch,
-            });
-        }
-        Ok(Some((
-            len,
-            columns
-                .into_iter()
-                .map(|(valid, offsets, data)| {
-                    (
-                        PyBytes::new(py, &valid),
-                        PyBytes::new(py, &offsets),
-                        PyBytes::new(py, &data),
-                    )
-                })
-                .collect(),
-        )))
-    }
-}
+mod arrow;
 
 #[pymethods]
 impl PyQuerySolutions {
@@ -731,19 +654,18 @@ impl PyQuerySolutions {
                 next: st.next,
                 cache: st.cache.clone(),
             };
-            PyQuerySolutions {
-                vars: this.vars.clone(),
-                state: Mutex::new(state),
-            }
+            let budget = state.result.as_ref().unwrap().output_budget();
+            arrow::ArrowSource::new(
+                PyQuerySolutions {
+                    vars: this.vars.clone(),
+                    state: Mutex::new(state),
+                },
+                budget,
+            )
         };
-        module.getattr("stream")?.call1((
-            ArrowSource {
-                source,
-                pending: None,
-            },
-            vars,
-            requested_schema,
-        ))
+        module
+            .getattr("stream")?
+            .call1((source, vars, requested_schema))
     }
 
     /// Write the solutions as SPARQL results in `format` (`json`, `xml`, `csv` or `tsv`,
@@ -888,7 +810,14 @@ fn fill_solutions(st: &mut SolState, rowwise: bool) -> sparkles::Result<()> {
         }
     }
     keep += count as u64 * LARGE_BYTES;
-    let precompute = rowwise && decoded.len() <= TERM_CACHE_MAX && payload <= TERM_CACHE_BYTES;
+    // Include preceding pages. Conservatively count even cache hits twice:
+    // when a clear is possible, only row-order conversion preserves identity
+    // on both sides of the eviction. Never hold this lock over Python calls.
+    let precompute = rowwise && {
+        let cache = st.cache.0.lock().unwrap();
+        decoded.len() <= TERM_CACHE_MAX - cache.map.len()
+            && payload <= TERM_CACHE_BYTES - cache.bytes
+    };
     if precompute {
         keep += decoded.len() as u64 * std::mem::size_of::<Option<Py<PyAny>>>() as u64;
     }
