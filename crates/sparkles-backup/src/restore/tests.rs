@@ -1322,6 +1322,20 @@ async fn format6_repository_roundtrip() {
         ..Default::default()
     })
     .unwrap();
+    let repo = fixture::memory_repo().await;
+    let mut full = Vec::new();
+    db.dump_nquads(&mut full).unwrap();
+    let floor = db.snapshot().generation.meta.required_reader(true);
+    repo.create(
+        db.backup_capture("full").unwrap().into(),
+        &crate::CreateOptions {
+            name: "full".into(),
+            dataset_name: "source".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     fixture::upd(&db, "INSERT DATA { <urn:s1!> <urn:p0> \"new\" }");
     let partial = db
         .compact_with(&sparkles_core::store::CompactOptions {
@@ -1331,7 +1345,6 @@ async fn format6_repository_roundtrip() {
         })
         .unwrap();
     assert_eq!(partial.mode, "partial");
-    let repo = fixture::memory_repo().await;
     repo.create(
         db.backup_capture("format6").unwrap().into(),
         &crate::CreateOptions {
@@ -1347,7 +1360,7 @@ async fn format6_repository_roundtrip() {
     assert_eq!(m.index_format, 6);
     let report = repo
         .verify(
-            &["format6".into()],
+            &["full".into(), "format6".into()],
             &crate::VerifyOptions {
                 level: crate::VerifyLevel::Data,
                 ..Default::default()
@@ -1377,6 +1390,18 @@ async fn format6_repository_roundtrip() {
         .unwrap();
     assert!(!crate::chunking::eligible(&f.path, f.kind));
     assert!(f.chunker.is_none());
+    let original = temp.path().join("full");
+    repo.restore("full", &original, &RestoreOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(nquads(&original).as_bytes(), full);
+    assert_eq!(
+        sparkles_core::commit::read_dataset_versions(&original)
+            .unwrap()
+            .unwrap()
+            .minimum_reader,
+        floor
+    );
     let dest = temp.path().join("restored");
     repo.restore("format6", &dest, &RestoreOptions::default())
         .await

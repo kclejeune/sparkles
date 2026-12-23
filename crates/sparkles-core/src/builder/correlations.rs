@@ -555,7 +555,7 @@ pub(super) fn node_sets_budgeted(
         && rows.len() as u64 == spo.rows
         && rows.capacity() <= bytes / 10 / size_of::<super::sort::Compact>()
     {
-        spo.resident = Some(rows);
+        spo.resident = Some((rows, full.map(|f| f.shift)));
     }
     let ops = Columns::open(dir, Perm::Ops, bytes / 10, full)?;
     let pool = memory::pool(bytes / 2);
@@ -747,7 +747,7 @@ fn count_pass(
 /// RSS. Keep the checked segment directory and read only the columns needed
 /// for this block with positional I/O beyond the mapped allowance.
 struct Columns {
-    resident: Option<Vec<super::sort::Compact>>,
+    resident: Option<(Vec<super::sort::Compact>, Option<u8>)>,
     index: PermIndex,
     file: Option<Positioned>,
     positional_ranges: bool,
@@ -796,13 +796,13 @@ impl Columns {
     }
 
     fn column(&self, b: usize, c: usize, buf: &mut ColumnBuffer) -> Result<crate::index::Col> {
-        if let Some(rows) = &self.resident {
+        if let Some((rows, shift)) = &self.resident {
             use super::sort::Row;
             let m = &self.blocks[b];
             let start = m.row_start as usize;
             let values = rows[start..start + m.rows as usize]
                 .iter()
-                .map(|row| row.expand()[c])
+                .map(|row| row.expand(*shift)[c])
                 .collect::<Vec<_>>();
             return Ok(values.into());
         }
@@ -872,7 +872,7 @@ impl<'a> Rows<'a> {
 
     /// The column values of the next row, or `None` at the end.
     fn next(&mut self, out: &mut [u64; 3]) -> Result<bool> {
-        if let Some(rows) = &self.perm.resident {
+        if let Some((rows, shift)) = &self.perm.resident {
             use super::sort::Row;
             if self.i >= self.n {
                 let Some(b) = self.blocks.next() else {
@@ -882,7 +882,7 @@ impl<'a> Rows<'a> {
                 self.i = m.row_start as usize;
                 self.n = self.i + m.rows as usize;
             }
-            let row = rows[self.i].expand();
+            let row = rows[self.i].expand(*shift);
             self.i += 1;
             out.copy_from_slice(&row[..3]);
             return Ok(true);

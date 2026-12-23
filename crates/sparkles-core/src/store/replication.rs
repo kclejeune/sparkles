@@ -3599,6 +3599,7 @@ mod tests {
             })
             .unwrap();
         insert_test_quad(&primary, &make_quad("s", "p", "v"), None);
+        insert_test_quad(&primary, &make_quad("s", "q", "another"), None);
         primary
             .compact_with(&crate::store::CompactOptions {
                 format6: true,
@@ -3625,7 +3626,14 @@ mod tests {
         assert_eq!(replica.snapshot().generation.meta.format_version, 6);
         replica.snapshot().generation.stats.verify_sets().unwrap();
         assert_eq!(replica.snapshot().generation.stats.charsets.len(), 1);
-        assert_eq!(replica.snapshot().len(), 1);
+        assert_eq!(replica.snapshot().len(), 2);
+        for perm in crate::index::Perm::ALL {
+            assert_eq!(
+                replica.snapshot().scan_keys(perm, &[]).unwrap(),
+                primary.snapshot().scan_keys(perm, &[]).unwrap(),
+                "{perm:?}"
+            );
+        }
         assert_eq!(
             commit::read_dataset_versions(&root)
                 .unwrap()

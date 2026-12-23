@@ -729,6 +729,65 @@ fn format5_copies_require_the_mapped_file_at_its_declared_path() {
 }
 
 #[test]
+fn format6_default_graph_clone_preserves_grid_and_first_named_write() {
+    use crate::index::Perm;
+    use crate::store::{CompactOptions, PartialMode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source = Store::open(&tmp.path().join("source"), Default::default()).unwrap();
+    load(&source, "<urn:z> <urn:p> 1 . <urn:a> <urn:q> <urn:z> .");
+    let widths = Arc::new(Mutex::new(Vec::new()));
+    let log = widths.clone();
+    let opts = CompactOptions {
+        progress: Some(Arc::new(move |message| {
+            if message.starts_with("sorting with ") {
+                log.lock().push(message.to_owned());
+            }
+        })),
+        format6: true,
+        partial: Some(PartialMode::Off),
+        ..Default::default()
+    };
+    source.compact_with(&opts).unwrap();
+    let before = dump(&source);
+    let copy = tmp.path().join("copy");
+    source.clone_to(&copy, &CloneOptions::default()).unwrap();
+    let cloned = checked(&copy);
+    let meta = &source.snapshot().generation.meta;
+    assert_eq!(meta.virtual_gspo(), *crate::format6::WRITE_DEFAULT_GSPO);
+    assert_eq!(
+        crate::commit::read_dataset_versions(&copy)
+            .unwrap()
+            .unwrap()
+            .minimum_reader,
+        meta.required_reader(true)
+    );
+    for perm in Perm::ALL {
+        assert_eq!(
+            cloned.snapshot().scan_keys(perm, &[]).unwrap(),
+            source.snapshot().scan_keys(perm, &[]).unwrap(),
+            "{perm:?}"
+        );
+    }
+    upd(
+        &cloned,
+        "INSERT DATA { GRAPH <urn:g> { <urn:z> <urn:p> 1 } }",
+    );
+    let mixed = dump(&cloned);
+    assert_eq!(mixed.len(), before.len() + 1);
+    assert_eq!(cloned.compact_with(&opts).unwrap().mode, "full");
+    assert_eq!(
+        *widths.lock(),
+        ["sorting with 16-byte keys", "sorting with 32-byte keys"]
+    );
+    drop(cloned);
+    let reopened = checked(&copy);
+    assert!(!reopened.snapshot().generation.meta.virtual_gspo());
+    assert_eq!(dump(&reopened), mixed);
+    assert_eq!(dump(&source), before);
+}
+
+#[test]
 fn format6_default_gspo_closure_and_named_transition() {
     use crate::index::{BlockCache, Perm};
     use crate::store::{CompactOptions, PartialMode};

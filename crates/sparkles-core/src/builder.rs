@@ -543,6 +543,7 @@ pub fn check_features(what: &str, features: &[String], written_by: Option<&str>)
 
 struct BatchInfo {
     narrow: bool,
+    has_vocab_id: bool,
     id: usize,
     /// the place of the batch in the order of `id`, set before the vocabulary merge
     pos: usize,
@@ -1273,8 +1274,15 @@ impl Builder {
         if quads.named_graphs() {
             self.named_graphs.store(true, Ordering::Relaxed);
         }
+        // A pre-encoded Slot::Id is already a label, never a rank to shift.
+        let mut has_vocab_id = false;
+        let narrow = quads.wide.iter().copied().all(|id| {
+            has_vocab_id |= Id(id).tag() == Tag::Vocab;
+            sort::fits(id)
+        });
         self.batches.lock().push(BatchInfo {
-            narrow: quads.wide.iter().copied().all(sort::fits),
+            narrow,
+            has_vocab_id,
             id,
             pos: 0,
             keys: own as u64,
@@ -1445,7 +1453,10 @@ impl Builder {
             full.default_gspo = virtual_gspo;
         }
         let plan = Plan::new(named, virtual_gspo);
-        let narrow = self.full.is_none() && terms <= 1 << 28 && batches.iter().all(|b| b.narrow);
+        // Decide once across all batches, before the first chunk is remapped.
+        let narrow = terms <= 1 << 28
+            && batches.iter().all(|b| b.narrow)
+            && (self.full.is_none() || (!named && !batches.iter().any(|b| b.has_vocab_id)));
         let mut resident = None;
         let mut built = if total_in
             <= self
@@ -1636,6 +1647,9 @@ impl Builder {
                 n.saturating_mul(size_of::<Key>()),
             ));
         }
+        if chunk.first().is_some_and(|b| b.pos == 0) {
+            self.report(&format!("sorting with {}-byte keys", size_of::<R>()));
+        }
         buf.clear();
         buf.resize(n, R::default());
         let mut parts = Vec::with_capacity(chunk.len());
@@ -1684,7 +1698,13 @@ impl Builder {
                                         if label >= 1 << 60 {
                                             return Err(bad());
                                         }
-                                        Id::new(Tag::Vocab, label as u64).0
+                                        // Grid labels preserve rank order but can use all 60
+                                        // payload bits. Only compact sort rows defer the shift.
+                                        Id::new(
+                                            Tag::Vocab,
+                                            if R::COMPACT { *g } else { label as u64 },
+                                        )
+                                        .0
                                     } else {
                                         crate::vocab::VocabRank(*g).format5_id().ok_or_else(bad)?.0
                                     }
@@ -1756,7 +1776,12 @@ impl Builder {
                 }
                 let p = self.tmp.path().join(format!("run-{}-{c}", first.name()));
                 let p = tempfile::TempPath::try_from_path(p)?;
-                let n = R::write(&p, &buf, self.memory.remappers * 2)?;
+                let n = R::write(
+                    &p,
+                    &buf,
+                    self.memory.remappers * 2,
+                    self.full.as_ref().map(|f| f.shift),
+                )?;
                 self.tmp_bytes.add(iostat::Tmp::Runs, n);
                 runs[o].push(p);
             }
@@ -1858,7 +1883,8 @@ impl Builder {
                 buf.dedup();
             }
             out.extend(self.build_perms(*first, derived, rdf_type, |emit| {
-                buf.iter().try_for_each(|&k| emit(k.expand()))
+                let shift = self.full.as_ref().map(|f| f.shift);
+                buf.iter().try_for_each(|&k| emit(k.expand(shift)))
             })?);
         }
         debug_assert_eq!(cur, Perm::Spo);
@@ -3376,6 +3402,109 @@ mod tests {
         assert_eq!(short, big);
         assert_eq!(no_hot, big);
         assert_eq!(hot_spent, big);
+    }
+
+    #[test]
+    fn format6_sort_width_and_order_parity() {
+        let data = r#"<urn:z> <urn:p> <urn:a> .
+<urn:a> <urn:q> _:b .
+_:b <urn:p> "268435455"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:z> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:C> .
+<urn:z> <urn:p> <urn:a> .
+"#;
+        let build =
+            |extra: &str, spill: bool, prefer_virtual: bool, force_wide: bool, width: usize| {
+                let dir = tempfile::tempdir().unwrap();
+                let mut opts = BuildOptions::new().with_threads(1);
+                opts.batch_quads = Some(1);
+                opts.sort_mem_quads = Some(if spill { 2 } else { 10 });
+                let messages = Arc::new(Mutex::new(Vec::new()));
+                let log = messages.clone();
+                let b = Builder::new(dir.path(), opts)
+                    .unwrap()
+                    .with_progress(Arc::new(move |s| log.lock().push(s.to_owned())));
+                b.add_source(&Source::from_bytes(
+                    format!("{data}{extra}").into_bytes(),
+                    RdfFormat::NQuads,
+                    None,
+                ))
+                .unwrap();
+                if force_wide {
+                    // Keep the input identical while selecting the old full-build path.
+                    b.batches.lock()[0].narrow = false;
+                }
+                let meta = b
+                    .finish_partitioned(uuid::Uuid::new_v4(), 1, prefer_virtual)
+                    .unwrap();
+                let messages = messages.lock();
+                assert!(
+                    messages.contains(&format!("sorting with {width}-byte keys")),
+                    "{messages:?}"
+                );
+                assert_eq!(
+                    messages.iter().any(|s| s.starts_with("sorting chunk")),
+                    spill
+                );
+                let virtual_gspo = prefer_virtual && !extra.contains("<urn:g>");
+                assert_eq!(meta.format_version, 6);
+                assert_eq!(meta.virtual_gspo(), virtual_gspo);
+                let floor = if virtual_gspo {
+                    19
+                } else if meta.has_feature(FEATURE_BP128) {
+                    18
+                } else {
+                    17
+                };
+                assert_eq!(meta.required_reader(true), floor);
+                let d = meta.directory.unwrap();
+                assert_eq!(d.permutations.gspo.is_empty(), virtual_gspo);
+                d.verify(dir.path(), true, || Ok(())).unwrap();
+                let cache = BlockCache::new(1 << 20);
+                let read = |perm| {
+                    let idx = PermIndex::open(dir.path(), perm).unwrap();
+                    let mut keys = Vec::new();
+                    idx.for_each_range(&cache, &[], |b, start, end| {
+                        keys.extend((start..end).map(|i| b.key(i)));
+                        Ok(())
+                    })
+                    .unwrap();
+                    keys
+                };
+                let spo = read(Perm::Spo);
+                assert_eq!(spo.len(), 4 + usize::from(!extra.is_empty()));
+                for p in Perm::ALL {
+                    let mut want: Vec<_> = spo
+                        .iter()
+                        .map(|k| p.to_key(&Perm::Spo.to_quad(k)))
+                        .collect();
+                    want.sort_unstable();
+                    assert_eq!(read(p), want, "{p:?}");
+                }
+                // The random build UUID changes filenames, but every member's
+                // byte count and digest must match, including statistics.
+                let files = d
+                    .files()
+                    .into_iter()
+                    .map(|(_, f)| f.clone())
+                    .collect::<Vec<_>>();
+                (spo, files)
+            };
+        for prefer_virtual in [false, true] {
+            let wide = build("", false, prefer_virtual, true, 32);
+            for spill in [false, true] {
+                assert_eq!(build("", spill, prefer_virtual, false, 16), wide);
+            }
+        }
+        // A final batch can disqualify every earlier chunk.
+        for extra in [
+            "<urn:z> <urn:p> <urn:a> <urn:g> .",
+            r#"<urn:z> <urn:p> "268435456"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+        ] {
+            assert_eq!(
+                build(extra, true, true, false, 32),
+                build(extra, false, true, true, 32)
+            );
+        }
     }
 
     /// Every permutation holds each distinct quad once, in its own order, whether it is
