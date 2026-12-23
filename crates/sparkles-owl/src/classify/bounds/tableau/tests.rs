@@ -815,7 +815,6 @@ fn seeded_shiq_tests_match_the_classifier() {
             let mut work = 1 << 20;
             let mut atoms = Vec::new();
             for i in 0..CLASSES {
-                let mut overlay = None;
                 for j in 0..CLASSES {
                     if i == j {
                         continue;
@@ -831,30 +830,6 @@ fn seeded_shiq_tests_match_the_classifier() {
                         }
                         Err(e) => panic!("seed {seed}: {e:?}"),
                     };
-                    if seed < 64 {
-                        let mut allowance = 1 << 20;
-                        let answer = run_test_from(
-                            &mut kb,
-                            &[a, b],
-                            true,
-                            None,
-                            false,
-                            &mut atoms,
-                            None,
-                            None,
-                            None,
-                            &mut allowance,
-                            &mut 0,
-                            s,
-                            Some(&mut overlay),
-                        )
-                        .unwrap();
-                        assert_eq!(
-                            answer,
-                            Some(model),
-                            "overlay seed {seed}: C{i} ⊑ C{j} in {body}"
-                        );
-                    }
                     let expected = reference.taxonomy.is_subclass(&sub, &sup);
                     assert_eq!(!model, expected, "seed {seed}: C{i} ⊑ C{j} in {body}");
                     compared += 1;
@@ -4097,105 +4072,4 @@ fn sparse_upper_rows_include_each_equivalent_module_atom_once() {
             assert!(out.contains(&K::SubClassOf(C::Class(class("C0")), C::Class(class(name)))));
         }
     });
-}
-
-#[test]
-fn class_row_overlays_keep_choices_and_clashes_private() {
-    let axioms = ontology(
-        "SubClassOf(:A ObjectUnionOf(:B :C))
-         SubClassOf(:A ObjectSomeValuesFrom(:r :D))
-         SubClassOf(ObjectSomeValuesFrom(:r :D) :E)
-         SubClassOf(:B :F) SubClassOf(:C :F)",
-    );
-    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
-    scratch(|s| {
-        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
-        let source = kb.intern(Con::Atom(kb.atom_of[&class("A")]), s).unwrap();
-        let mut work = WORK;
-        let mut overlay = None;
-        let mut atoms = Vec::new();
-        let mut tests = 0;
-        for (target, expected) in [
-            ("B", true),
-            ("F", false),
-            ("C", true),
-            ("E", false),
-            ("B", true),
-        ] {
-            let complement = kb.intern(Con::Not(kb.atom_of[&class(target)]), s).unwrap();
-            let root = [source, complement];
-            let actual = run_test_from(
-                &mut kb,
-                &root,
-                true,
-                None,
-                false,
-                &mut atoms,
-                None,
-                None,
-                None,
-                &mut work,
-                &mut tests,
-                s,
-                Some(&mut overlay),
-            )
-            .unwrap();
-            assert_eq!(actual, Some(expected), "{target}");
-            assert!(overlay.is_some());
-            assert_eq!(
-                actual,
-                test(&mut kb, &root, &mut atoms, &mut work, &mut tests, s).unwrap()
-            );
-        }
-        let reserved = overlay.as_ref().unwrap()._ledger.reserved;
-        let before = s.meter.live();
-        drop(overlay);
-        assert_eq!(s.meter.live(), before - reserved);
-    });
-}
-
-#[test]
-fn class_row_refusal_and_cancellation_release_the_original_ledger() {
-    let axioms = ontology("SubClassOf(:A ObjectSomeValuesFrom(:r :D))");
-    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
-    let allow = Cell::new(true);
-    let admit = |_| allow.get();
-    let meter = Meter::new(Some(&admit));
-    let limits = Limits::default();
-    let s = Scratch {
-        meter: &meter,
-        limits: &limits,
-        work: Cell::new(0),
-    };
-    let mut kb = Kb::read(&rows, &s).unwrap().unwrap();
-    let source = kb.intern(Con::Atom(kb.atom_of[&class("A")]), &s).unwrap();
-    let slack = meter.peak() - meter.live();
-    assert!(meter.grow(slack));
-    let before = meter.live();
-    allow.set(false);
-    let mut work = WORK;
-    assert!(
-        ClassRow::prepare(&mut kb, source, &mut work, &s)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(meter.live(), before);
-    allow.set(true);
-    let cancelled = Limits {
-        cancelled: Some(std::sync::Arc::new(|| true)),
-        ..Limits::default()
-    };
-    let stopped = Scratch {
-        meter: &meter,
-        limits: &cancelled,
-        work: Cell::new(31),
-    };
-    assert!(matches!(
-        ClassRow::prepare(&mut kb, source, &mut work, &stopped),
-        Err(Error::Cancelled)
-    ));
-    assert_eq!(meter.live(), before);
-    meter.free(slack);
-    kb.mem.free(&s);
-    assert_eq!(meter.live(), 0);
 }

@@ -409,6 +409,80 @@ fn f16_reentry_from_run_threads_is_refused() {
     });
 }
 
+/// The first run occupies the default pool. The second has a private
+/// worker. A default run from that worker would wait for one worker
+/// from the first run's pool while the first waits for the second.
+#[test]
+fn nested_default_callbacks_refuse_reentry_across_an_independent_worker() {
+    within(
+        Duration::from_secs(15),
+        "the three-store callback chain",
+        || {
+            let outer = store(5);
+            let middle = store(5);
+            let inner = store(5);
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            // Release a blocked admission on failure so the other tests
+            // in this process can still use the default pool.
+            let watchdog = {
+                let cancel = cancel.clone();
+                std::thread::spawn(move || {
+                    if rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                })
+            };
+            let inner_opts = ReasonOptions {
+                cancel: Some(cancel.clone()),
+                ..Default::default()
+            };
+            let result = Arc::new(Mutex::new(None));
+            let observed = result.clone();
+            let middle_opts = ReasonOptions {
+                threads: Some(1),
+                progress: Some(Arc::new(move |_, stage| {
+                    if stage == "reasoning" {
+                        assert_eq!(rayon::current_num_threads(), 1);
+                        let run = materialize_with(
+                            &inner,
+                            &Profile::RdfsSimple,
+                            &Extras::default(),
+                            &inner_opts,
+                        );
+                        *observed.lock().unwrap() = Some(run);
+                    }
+                })),
+                ..Default::default()
+            };
+            let opts = ReasonOptions {
+                progress: Some(Arc::new(move |_, stage| {
+                    if stage == "reasoning" {
+                        materialize_with(
+                            &middle,
+                            &Profile::RdfsSimple,
+                            &Extras::default(),
+                            &middle_opts,
+                        )
+                        .unwrap();
+                    }
+                })),
+                ..Default::default()
+            };
+            materialize_with(&outer, &Profile::RdfsSimple, &Extras::default(), &opts).unwrap();
+            let _ = tx.send(());
+            watchdog.join().unwrap();
+            let run = result.lock().unwrap().take().expect("inner callback ran");
+            let err = run.expect_err("nested default admission must be refused");
+            assert!(
+                format!("{err:#}").contains("same reasoning pool"),
+                "{err:#}"
+            );
+            assert!(!cancel.load(Ordering::SeqCst));
+        },
+    );
+}
+
 #[test]
 fn nested_done_can_wait_for_an_independent_query_wake() {
     nested_done_wakes(true, true, "writing inferred graph");

@@ -983,30 +983,22 @@ fn extend<S: Sink, const DEFER: bool>(
         scratch.out.speculative_overflow();
         return false;
     };
+    if !scratch.admit(len.saturating_mul(size_of::<Ex>())) {
+        return false;
+    }
     let proofs = scratch.out.proven(n).is_some();
     let prune = proofs && !DEFER && ix.horn.as_ref().is_some_and(|h| h.has_fresh_subsumptions());
-    // Keep the merged core and its overlay of new fillers together.
-    // Most extensions need only the stack, including the ones that
-    // turn out to add nothing. Charge the entire spill before writing.
-    let Some(space) = len.checked_add(if prune { fs.len() } else { 0 }) else {
-        scratch.out.speculative_overflow();
-        return false;
-    };
-    let mut local = [0; 64];
-    let mut spill;
-    let buf = if space <= local.len() {
-        &mut local[..space]
-    } else {
-        if !scratch.admit(space.saturating_mul(size_of::<Ex>())) {
+    let mut added = if prune {
+        if !scratch.admit(std::mem::size_of_val(fs)) {
             return false;
         }
-        spill = vec![0; space];
-        spill.as_mut_slice()
+        Vec::with_capacity(fs.len())
+    } else {
+        Vec::new()
     };
-    let (core, added) = buf.split_at_mut(len);
-    let (mut used, mut extra) = (0, 0);
     let out = &mut *scratch.out;
     let before = target.get(out);
+    let mut core = Vec::with_capacity(len);
     // The core is canonical, and the per-role fillers are sorted and
     // deduplicated once per flush. Deferral only removes entries. Merge
     // the two runs instead of sorting their union for each successor.
@@ -1021,8 +1013,7 @@ fn extend<S: Sink, const DEFER: bool>(
             if proof_step(work, out).is_err() {
                 return false;
             }
-            core[used] = e;
-            used += 1;
+            core.push(e);
             rest = tail;
         }
         if v == TOP || rest.first() == Some(&v) {
@@ -1042,29 +1033,25 @@ fn extend<S: Sink, const DEFER: bool>(
             }
         }
         if prune {
-            added[extra] = v;
-            extra += 1;
+            added.push(v);
         }
-        core[used] = v;
-        used += 1;
+        core.push(v);
     }
     for &e in rest {
         if proof_step(work, out).is_err() {
             return false;
         }
-        core[used] = e;
-        used += 1;
+        core.push(e);
     }
-    if used == before.len() {
+    if core.len() == before.len() {
         return DEFER && gave;
     }
     // Only new fillers can displace existing core members. Keep the
     // additions themselves, even when two of them imply each other.
     if prune {
-        let added = &added[..extra];
         let mut kept = 0;
         let mut next = 0;
-        'member: for i in 0..used {
+        'member: for i in 0..core.len() {
             if proof_step(work, out).is_err() {
                 return false;
             }
@@ -1072,7 +1059,7 @@ fn extend<S: Sink, const DEFER: bool>(
             if added.get(next) == Some(&e) {
                 next += 1;
             } else if !matches!(ix.head(e).node, Node::Nominal(_)) {
-                for &a in added {
+                for &a in &added {
                     if proof_step(work, out).is_err() {
                         return false;
                     }
@@ -1084,12 +1071,11 @@ fn extend<S: Sink, const DEFER: bool>(
             core[kept] = e;
             kept += 1;
         }
-        used = kept;
+        core.truncate(kept);
     }
-    let core = &core[..used];
-    let m = match named(ix, real, core) {
+    let m = match named(ix, real, &core) {
         Some(a) => {
-            send_named(a, core, sends, out);
+            send_named(a, &core, sends, out);
             if sends.stop {
                 return false;
             }
@@ -1101,7 +1087,7 @@ fn extend<S: Sink, const DEFER: bool>(
             return true;
         }
         None if core.len() == 1 => core[0],
-        None => match out.conjunction(core) {
+        None => match out.conjunction(&core) {
             Some(m) => m,
             None => return false,
         },
@@ -1993,37 +1979,19 @@ impl Witnesses<'_> {
         let Some(core) = out.borrowed_core(me) else {
             return Ok(false);
         };
-        // Quotient the recursive extension by this context only if the
-        // same successor proves every remaining conjunct. Different links
-        // may have different witnesses. Bound the extra work per link and
-        // leave deferred automata on their original single-residue path.
-        let mut residual = [TOP; 16];
-        let mut len = 0;
+        let mut left = None;
         for &e in core {
             proof_step(work, out)?;
-            if fs.binary_search(&e).is_err() && !proves(out, TOP, e) {
-                if len == residual.len() || (len != 0 && defer(self.ix).is_some()) {
-                    return Ok(false);
-                }
-                residual[len] = e;
-                len += 1;
+            if fs.binary_search(&e).is_err() && !proves(out, TOP, e) && left.replace(e).is_some() {
+                return Ok(false);
             }
         }
-        if len == 0 {
-            return Ok(true);
-        }
-        'link: for &(s, a) in &self.links.list {
+        let Some(b) = left else { return Ok(true) };
+        for &(s, a) in &self.links.list {
             proof_step(work, out)?;
-            if r != s {
-                continue;
+            if r == s && proves(out, a, b) {
+                return Ok(true);
             }
-            for &b in &residual[..len] {
-                proof_step(work, out)?;
-                if !proves(out, a, b) {
-                    continue 'link;
-                }
-            }
-            return Ok(true);
         }
         Ok(false)
     }
@@ -2401,19 +2369,6 @@ impl FillerEntry {
     }
 }
 
-/// Exact set of applicable universal roles in one frozen flush. Bits
-/// identify positions, so two different role IDs never alias by modulo.
-fn applicable_roles(r: Role, sup: &[Role], universals: &[Role]) -> u32 {
-    debug_assert!(universals.len() <= 32);
-    let mut mask = 0;
-    for (i, &s) in universals.iter().enumerate() {
-        if role_sub_sup(r, sup, s) {
-            mask |= 1 << i;
-        }
-    }
-    mask
-}
-
 fn flush_r3<S: Sink, const DEFER: bool>(
     ix: &Index,
     st: &mut State,
@@ -2539,27 +2494,11 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                 if r3.is_empty() {
                     continue;
                 }
-                // Blocks are sorted by role. A homogeneous block
-                // needs one role test regardless of its filler count.
-                if r3[0].0 == r3[r3.len() - 1].0 {
-                    if role_sub_sup(r, r_sup, r3[0].0) {
-                        for &(_, a) in r3 {
-                            proof_step(scan_work, scratch.out).ok()?;
-                            if !add(a, scratch) {
-                                return None;
-                            }
-                        }
-                    }
-                    continue;
-                }
                 if r3.len() > 16 && r3.len() > (r_sup.len() + 1) * 4 {
                     for s in std::iter::once(r).chain(r_sup.iter().copied().filter(|&s| s != r)) {
                         *scan_work += 1;
                         if (*scan_work).is_multiple_of(POLL) && !scratch.out.proof_poll() {
                             return None;
-                        }
-                        if s < r3[0].0 || s > r3[r3.len() - 1].0 {
-                            continue;
                         }
                         let start = r3.partition_point(|&(role, _)| role < s);
                         for &(role, a) in &r3[start..] {
@@ -2702,12 +2641,6 @@ fn flush_r3<S: Sink, const DEFER: bool>(
         }
         Some(result)
     };
-    // With many holders and few universal roles, distinct successor
-    // roles can induce exactly the same filler set. Only the raw list
-    // is shared. Deferral, witness selection and delivery retain r.
-    let by_mask = (1..=32).contains(&h.all_roles.len())
-        && h.holders.len() + h.alls.len() >= 4 * h.all_roles.len();
-    let mut last = None;
     let mut selected = Vec::new();
     for (idx, &(r, n)) in prefix.iter().chain(tail).enumerate() {
         if idx != 0 && idx.is_multiple_of(POLL) && !scratch.out.go_on() {
@@ -2809,28 +2742,7 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                 continue;
             }
         }
-        let key = if by_mask {
-            let mask = match last {
-                Some((role, mask)) if role == r => mask,
-                _ => {
-                    let sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
-                    if scan_work % POLL + h.all_roles.len() >= POLL && !scratch.out.proof_poll() {
-                        return false;
-                    }
-                    scan_work += h.all_roles.len();
-                    let mask = applicable_roles(r, sup, &h.all_roles);
-                    last = Some((r, mask));
-                    mask
-                }
-            };
-            if mask == 0 {
-                continue;
-            }
-            mask
-        } else {
-            r
-        };
-        if few.len() == 8 && !few.iter().any(|(role, _)| *role == key) {
+        if few.len() == 8 && !few.iter().any(|(role, _)| *role == r) {
             for (role, fs) in few.drain(..) {
                 if !scratch.insert_fillers(&mut many, role, fs) {
                     return false;
@@ -2838,27 +2750,27 @@ fn flush_r3<S: Sink, const DEFER: bool>(
             }
         }
         let fs = if many.is_empty() {
-            if let Some(at) = few.iter().position(|(role, _)| *role == key) {
+            if let Some(at) = few.iter().position(|(role, _)| *role == r) {
                 &few[at].1
             } else {
                 let Some(v) = collect_fillers(r, &mut scan_work, &mut scratch) else {
                     return false;
                 };
-                if !scratch.push(&mut few, (key, v)) {
+                if !scratch.push(&mut few, (r, v)) {
                     return false;
                 }
                 &few[few.len() - 1].1
             }
         } else {
-            if !many.contains_key(&key) {
+            if !many.contains_key(&r) {
                 let Some(v) = collect_fillers(r, &mut scan_work, &mut scratch) else {
                     return false;
                 };
-                if !scratch.insert_fillers(&mut many, key, v) {
+                if !scratch.insert_fillers(&mut many, r, v) {
                     return false;
                 }
             }
-            &many[&key]
+            &many[&r]
         };
         if !fs.is_empty()
             // Returning to a seeded query would import existential constraints
@@ -5289,17 +5201,6 @@ mod tests {
     }
 
     #[test]
-    fn filler_masks_match_exact_superroles_even_when_role_ids_collide() {
-        let all: Vec<Role> = (0..32).map(|i| 10 + i * 64).collect();
-        let first = applicable_roles(1, &[1, 10, 74], &all);
-        assert_eq!(first, 3);
-        assert_eq!(first, applicable_roles(2, &[2, 10, 74], &all));
-        assert_eq!(applicable_roles(74, &[], &all), 2);
-        assert_eq!(applicable_roles(10 + 31 * 64, &[], &all), 1 << 31);
-        assert_eq!(applicable_roles(10 + 32 * 64, &[], &all), 0);
-    }
-
-    #[test]
     fn r3_merges_sorted_cores_with_overlapping_unordered_fillers() {
         struct Merge<'a> {
             before: &'a [Ex],
@@ -5469,47 +5370,6 @@ mod tests {
         assert!(!batch.recursive(100, 0, &cs[2..], &mut 0, &out).unwrap());
         assert!(batch.recursive(100, 0, &cs[1..], &mut 0, &out).unwrap());
         assert!(!batch.recursive(100, 1, &cs[1..], &mut 0, &out).unwrap());
-    }
-
-    #[test]
-    fn recursive_witness_can_prove_multiple_residuals_on_one_edge() {
-        struct Proofs {
-            core: Vec<Ex>,
-            witness: Ex,
-            row: Vec<Ex>,
-        }
-        impl Sink for Proofs {
-            fn me(&mut self, _: Concl) {}
-            fn send(&mut self, _: Ex, _: Concl) {}
-            fn borrowed_core(&self, _: Ex) -> Option<&[Ex]> {
-                Some(&self.core)
-            }
-            fn proven(&self, a: Ex) -> Option<&[Ex]> {
-                (a == self.witness).then_some(&self.row)
-            }
-        }
-        let (ix, cs) = index(5);
-        let mut links = Small::default();
-        links.insert((0, cs[4]));
-        let mut subs = super::super::saturate::Subs::default();
-        for &e in &cs[..4] {
-            subs.insert(e);
-        }
-        let batch = Witnesses {
-            ix: &ix,
-            subs: &subs,
-            links: &links,
-            prefix: &links.list,
-            tail: &[],
-        };
-        let out = Proofs {
-            core: cs[..4].to_vec(),
-            witness: cs[4],
-            row: cs[..2].to_vec(),
-        };
-        assert!(batch.recursive(100, 0, &cs[2..4], &mut 0, &out).unwrap());
-        assert!(!batch.recursive(100, 0, &cs[3..4], &mut 0, &out).unwrap());
-        assert!(!batch.recursive(100, 1, &cs[2..4], &mut 0, &out).unwrap());
     }
 
     #[test]
@@ -6901,7 +6761,7 @@ Ontology(
     }
 
     #[test]
-    fn flush_r3_polls_cancellation_every_32_entries_inside_matching_run() {
+    fn flush_r3_binary_search_polls_cancellation_every_32_entries_inside_matching_run() {
         use super::super::horn::HolderBlocks;
         use super::super::index::{Axioms, Index, Interner};
 
@@ -6972,7 +6832,8 @@ Ontology(
         hs(&mut st).succ.insert((r, succ_c));
         hs(&mut st).dirty = true;
 
-        // Even a single-role block must poll inside the matching run.
+        // With 100 matching R3 entries on role `r` and `r_sup = [r]`, `collect_fillers` takes
+        // the binary-search branch and must poll every 32 entries inside the matching run.
         let mut sink = PollCounterSink {
             polls: std::cell::Cell::new(0),
             cancel_on: 2,

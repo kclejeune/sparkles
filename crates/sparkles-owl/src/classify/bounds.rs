@@ -5381,22 +5381,6 @@ fn small_class_remainder(
         }
 }
 
-/// After two uniform picks, give a third alternative the first chance
-/// to refute the remaining pairs. The earlier positions still need
-/// coherent rotation if the third position does not close the bound.
-fn rotation_order(
-    width: usize,
-    two_uniform: bool,
-    open: (usize, usize, usize, usize),
-) -> impl Iterator<Item = usize> {
-    let fresh = if width >= 3 && two_uniform && matches!(open, (0, _, 1..=64, 0)) {
-        2
-    } else {
-        0
-    };
-    (fresh..width.min(3)).chain(0..fresh).chain(3..width)
-}
-
 /// Keep a medium lower bound only on an unrestricted run with room
 /// for a second state. The first is already charged in `live` and stays
 /// charged until it is returned or dropped before a refinement.
@@ -7818,14 +7802,7 @@ fn classify_inner(
                     let max_isolate_runs = if heavy_lower { 6 } else { 28 };
                     let max_isolate_per_rot = if heavy_lower { 4 } else { 16 };
                     let mut rot_no_shrink = 0usize;
-                    let two_uniform = large_ontology
-                        && !slots.is_empty()
-                        && !refined_unions
-                        && !cap.apart()
-                        && paired.is_none()
-                        && cap.split == 2;
-                    let order = rotation_order(max_rot, two_uniform, cap.open_work());
-                    for (attempt, rot) in order.enumerate() {
+                    for rot in 0..max_rot {
                         if stalled_split || closed(cap) {
                             break;
                         }
@@ -7946,7 +7923,7 @@ fn classify_inner(
                                             && ow.2 == 0
                                             && ow.3 == 0
                                             && rot_no_shrink >= 1)
-                                            || (attempt >= 2
+                                            || (rot >= 2
                                                 && ((ow.0 == 0
                                                     && (rot_no_shrink >= 2 || ow.2 <= 100))
                                                     || (rot_no_shrink >= 2 && ow.2 <= 100)))

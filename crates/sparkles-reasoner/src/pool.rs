@@ -25,7 +25,8 @@
 //! and the run logs a warning in the first case. A run started on a thread of the pool,
 //! on a thread of another run's own pool, or on the thread that holds another run's
 //! admission to the same pool, such as from a progress callback, is refused, since it
-//! would wait for itself.
+//! would wait for itself. Synchronous nested runs carry the outer admissions across
+//! the native thread and evaluation workers until the caller resumes.
 
 use parking_lot::{Condvar, Mutex};
 use sparkles_core::sparql::pool::QueryPool;
@@ -237,6 +238,17 @@ impl Holding {
         HOLDING.with(|h| h.borrow_mut().push(pool));
         Holding(pool)
     }
+
+    /// The caller waits for this work, so a callback cannot reenter any
+    /// of its pools. Install the marks only for this task, including on
+    /// shared workers that will later run unrelated jobs.
+    fn inherit<T>(work: impl FnOnce() -> T + Send) -> impl FnOnce() -> T + Send {
+        let pools = HOLDING.with(|h| h.borrow().clone());
+        move || {
+            let _guards: Vec<_> = pools.into_iter().map(Holding::new).collect();
+            work()
+        }
+    }
 }
 
 impl Drop for Holding {
@@ -270,10 +282,9 @@ struct OwnPool {
 const STOP_WAIT: Duration = Duration::from_secs(30);
 
 impl OwnPool {
-    /// A pool of `threads` threads. With a `holder`, its threads work for a run admitted
-    /// to that reasoning pool ([`mark`]), and a run started on them to the same pool is
-    /// refused.
-    fn new(threads: usize, holder: Option<usize>) -> anyhow::Result<OwnPool> {
+    /// All the private workers belong to this run, including workers
+    /// that steal tasks from the one that entered the pool.
+    fn new(threads: usize) -> anyhow::Result<OwnPool> {
         let exited: Arc<(Mutex<usize>, Condvar)> = Arc::default();
         let handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> = Arc::default();
         let e = exited.clone();
@@ -283,13 +294,13 @@ impl OwnPool {
             .spawn_handler(move |t| {
                 // counted from here, so that a thread that has not started yet is also seen
                 let counted = RunThread::new();
+                let index = t.index();
+                let run = Holding::inherit(move || t.run());
                 let j = std::thread::Builder::new()
-                    .name(format!("reason-run-{}", t.index()))
+                    .name(format!("reason-run-{index}"))
                     .spawn(move || {
                         let _counted = counted;
-                        // the thread ends with the pool, which ends its entry
-                        let _holding = holder.map(Holding::new);
-                        t.run()
+                        run()
                     })?;
                 h.lock().push(j);
                 Ok(())
@@ -402,7 +413,7 @@ impl Exec {
                         _holding: Some(holding),
                     },
                     Want::Own(n) => Exec {
-                        own: Some(OwnPool::new(n, Some(mark(p)))?),
+                        own: Some(OwnPool::new(n)?),
                         shared: None,
                         _permit: Some(permit),
                         _holding: Some(holding),
@@ -412,7 +423,7 @@ impl Exec {
             None => Ok(Exec {
                 own: asked
                     .or_else(caller_threads)
-                    .map(|n| OwnPool::new(n, None))
+                    .map(OwnPool::new)
                     .transpose()?,
                 shared: None,
                 _permit: None,
@@ -443,7 +454,9 @@ impl Exec {
             return p.install(QueryPool::inherit_release_wakes(f));
         }
         if let Some(p) = &self.shared {
-            return p.pool.install(QueryPool::inherit_release_wakes(f));
+            return p
+                .pool
+                .install(Holding::inherit(QueryPool::inherit_release_wakes(f)));
         }
         f()
     }
@@ -460,7 +473,7 @@ pub(crate) fn off_rayon<T: Send>(
     };
     // the caller's pool size: what "the caller's threads" means for a run without a pool
     let threads = rayon::current_num_threads();
-    let f = QueryPool::inherit_release_wakes(f);
+    let f = Holding::inherit(QueryPool::inherit_release_wakes(f));
     std::thread::scope(|s| {
         let h = std::thread::Builder::new()
             .name("call-reasoning".into())
@@ -543,6 +556,39 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, width.min(capacity));
         }
+    }
+
+    #[test]
+    fn nested_admissions_are_scoped_to_the_shared_worker_task() {
+        let outer = crate::thread_pool(2).unwrap();
+        let middle = crate::thread_pool(1).unwrap();
+        let opts = crate::ReasonOptions {
+            pool: Some(outer.clone()),
+            ..Default::default()
+        };
+        let nested = crate::ReasonOptions {
+            pool: Some(middle.clone()),
+            ..Default::default()
+        };
+        crate::admitted(&opts, |first| {
+            first.install(|| {
+                crate::admitted(&nested, |second| {
+                    assert!(for_run(&opts).is_err());
+                    second.install(|| {
+                        assert!(for_run(&opts).is_err());
+                        assert!(for_run(&nested).is_err());
+                    });
+                    Ok(())
+                })
+            })
+        })
+        .unwrap();
+        for pool in [&outer, &middle] {
+            assert_eq!(pool.admitted_workers(), 0);
+            assert_eq!(pool.waiting_runs(), 0);
+        }
+        // There is only one middle worker. Its next job is independent.
+        assert!(middle.pool.install(|| for_run(&opts).is_ok()));
     }
 
     /// A run started on a thread of the pool it would use is refused: it would wait for
