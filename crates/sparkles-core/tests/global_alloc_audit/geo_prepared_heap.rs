@@ -282,10 +282,9 @@ fn prepared_cache_physical_allocations_stay_within_admitted_and_settled_charges(
     );
 }
 
-/// Review r4 P1.1: 56-insert / 40-removal tombstone sequence on `PreparedCache::map`.
-/// Uses 56 colliding keys (`FxBuildHasher` low 6 bits == 0), then touches the oldest 8 and
-/// inserts a larger polygon that evicts 40 middle entries from the 56-entry map, leaving
-/// `map.capacity()` shrunk by tombstones while the underlying bucket allocation stays large.
+/// Use 55 colliding keys in a 56-entry table, then insert a larger polygon that evicts
+/// 40 middle entries. Leave one insertion free because hashbrown reserves before probing
+/// a full table and would rehash away the tombstones before the first observation.
 /// Asserts that the tombstone discrepancy is actually hit AND that physical live and peak
 /// bytes stay within credited charges across eviction, subsequent tombstone rehash, and clear.
 #[test]
@@ -301,43 +300,54 @@ fn prepared_cache_tombstone_map_allocation_stays_within_credit() {
         Id(u64),
         Ptr(usize),
     }
+    let bucket = |i| {
+        let id = Id::new(sparkles_core::id::Tag::Vocab, i);
+        FxBuildHasher.hash_one(MirrorKey::Id(id.0)) & 63
+    };
     let raw_ids: Vec<u64> = (1u64..200_000)
-        .filter(|&i| {
-            let id = Id::new(sparkles_core::id::Tag::Vocab, i);
-            FxBuildHasher.hash_one(MirrorKey::Id(id.0)) & 63 == 0
-        })
-        .take(64)
+        .filter(|&i| bucket(i) == 0)
+        .take(63)
         .collect();
-    assert_eq!(raw_ids.len(), 64);
+    assert_eq!(raw_ids.len(), 63);
+    // Bucket 47 is empty after 55 probes from bucket zero. Consume the last
+    // growth credit here so the following insert rehashes the tombstones.
+    let big_id = (1u64..200_000).find(|&i| bucket(i) == 47).unwrap();
 
-    // 16-vertex polygons (no RegionApprox since < 32v): each retained `mem_size` ~5,600 B.
+    // These small polygons stay below the 32-vertex RegionApprox threshold.
     let small_geom = Arc::new(parse(&circle_wkt(16, 0.0, 0.0, 5.0), WKT_LITERAL).unwrap());
     let small_ret = Prepared::estimate_retained_mem_size(&small_geom);
 
-    // Build a larger single-ring polygon whose retained size fits ~40 small entries so one
-    // insertion evicts ~40 victims from the 56-entry map.
-    let big_verts = ((small_ret * 40) / 160).clamp(512, 2048);
+    // The large ring also gets a packed edge tree. On 64-bit hosts the
+    // 1,165 coordinates including closure cost 189,848 bytes for preparation
+    // and 53,962 for the edge tree, just under 40 small entries (246,720).
+    let big_verts = 1164;
     let mut big_g = parse(&circle_wkt(big_verts, 50.0, 50.0, 10.0), WKT_LITERAL).unwrap();
     big_g.build_approx(); // keep retained size predictable (no on-demand RegionApprox)
     let big_geom = Arc::new(big_g);
     let big_ret = Prepared::estimate_retained_mem_size(&big_geom);
     assert!(
         big_ret >= small_ret * 36 && big_ret <= small_ret * 46,
-        "big_ret={big_ret} should evict ~40 of 56 small entries (small_ret={small_ret})"
+        "big_ret={big_ret} should evict ~40 of 55 small entries (small_ret={small_ret})"
     );
 
-    // Budget holds all 56 small entries + container overhead (~16 KiB), so inserting `big_geom`
-    // must evict ~40 entries from `map`.
-    let budget = small_ret * 56 + 16 * 1024;
     let mut ops = Vec::new();
-    // 1. Insert 56 colliding keys.
-    for &i in &raw_ids[..56] {
+    // 1. Insert 55 colliding keys.
+    for &i in &raw_ids[..55] {
         ops.push((
             Id::new(sparkles_core::id::Tag::Vocab, i),
             small_geom.clone(),
             true,
         ));
     }
+    // Size the fixture from the populated table, including the inline Prepared
+    // slots. A fixed allowance can start eviction before the 55th insert.
+    let mut budget = 0;
+    audit_prepared_cache_ops(&ctx, usize::MAX, &ops, |step, _, settled, (len, _, _)| {
+        if step == 54 {
+            assert_eq!(len, 55);
+            budget = settled as usize;
+        }
+    });
     // 2. Touch the first 8 keys so LRU tail holds `raw_ids[8..48]` (the exact 40 middle keys).
     for &i in &raw_ids[..8] {
         ops.push((
@@ -348,12 +358,12 @@ fn prepared_cache_tombstone_map_allocation_stays_within_credit() {
     }
     // 3. Insert `big_geom`, evicting ~40 middle victims and leaving dense tombstones in `map`.
     ops.push((
-        Id::new(sparkles_core::id::Tag::Vocab, 999_999),
+        Id::new(sparkles_core::id::Tag::Vocab, big_id),
         big_geom.clone(),
         true,
     ));
     // 4. Insert 8 fresh keys to trigger tombstone-bearing rehash on `map`.
-    for &i in &raw_ids[56..64] {
+    for &i in &raw_ids[55..] {
         ops.push((
             Id::new(sparkles_core::id::Tag::Vocab, i),
             small_geom.clone(),
@@ -375,6 +385,17 @@ fn prepared_cache_tombstone_map_allocation_stays_within_credit() {
                 assert_eq!(live, 0, "clear must release all heap bytes");
                 assert!(peak <= step_peak_admitted);
             } else {
+                if step == 62 {
+                    assert_eq!(
+                        (map_len, map_cap),
+                        (55, 56),
+                        "one growth credit must remain"
+                    );
+                } else if step == 63 {
+                    assert_eq!(map_len, 16, "one insertion must evict 40 entries");
+                } else if step == 64 {
+                    assert_eq!(map_cap, 56, "rehash must restore the table capacity");
+                }
                 // Detect the exact tombstone condition: `map.capacity()` shrunk below what its
                 // actual physical bucket table holds!
                 let naive_from_cap = table_bytes_for::<(MirrorKey, usize)>(map_cap);
