@@ -427,6 +427,18 @@ pub struct Growing<T> {
 }
 
 impl<T> Growing<T> {
+    pub(crate) fn capacity(&self) -> usize {
+        self.values.capacity()
+    }
+
+    /// Transfer the allocation together with its existing reservation.
+    pub(crate) fn into_buffer(self) -> Buffer<T> {
+        Buffer {
+            values: self.values,
+            charge: self.charge,
+        }
+    }
+
     #[doc(hidden)]
     pub fn new(name: &'static str, ctl: &Control) -> Result<Self> {
         Ok(Self {

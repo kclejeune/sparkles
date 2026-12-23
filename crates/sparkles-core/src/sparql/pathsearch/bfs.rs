@@ -30,32 +30,49 @@ where
     BN: ContainsKey<u64>,
     BE: ContainsKey<Edge>,
 {
-    let mut scan: Vec<u64> = Vec::new();
-    let mut virt_root = false;
-    let base_start = backend
-        .base_bytes(outer_excluding_tree)
-        .saturating_add(tree.retained_bytes());
-    if !frontier.is_empty() {
-        let scan_bytes = vec_bytes::<u64>(frontier.len());
-        charge.resize(base_start.saturating_add(scan_bytes))?;
-        scan.reserve_exact(frontier.len());
+    // Every frontier is a singleton root or the sorted, unique output of
+    // this routine. VIRT is u64::MAX, so closing a cycle only trims the
+    // last element. The caller already holds credit for the whole slice.
+    if B::FINE_POLLS {
+        backend.ctx().check()?;
     }
-    for (i, &x) in frontier.iter().enumerate() {
-        if B::FINE_POLLS && i.is_multiple_of(4096) {
-            backend.ctx().check()?;
-        }
-        if x == VIRT {
-            if tree.root == VIRT {
-                virt_root = true;
+    let ordinary = frontier.strip_suffix(&[VIRT]).unwrap_or(frontier);
+    let virt_root = tree.root == VIRT && ordinary.len() != frontier.len();
+    // A reverse cycle must not expand the real root twice. Only a root
+    // in the middle of a level needs a separate contiguous scan buffer.
+    let mut filtered = Vec::new();
+    let scan = if tree.root == VIRT
+        && let Ok(pos) = ordinary.binary_search(&virt)
+    {
+        let (before, after) = (&ordinary[..pos], &ordinary[pos + 1..]);
+        if before.is_empty() {
+            after
+        } else if after.is_empty() {
+            before
+        } else {
+            let bytes = vec_bytes::<u64>(ordinary.len() - 1);
+            charge.resize(
+                backend
+                    .base_bytes(outer_excluding_tree)
+                    .saturating_add(tree.retained_bytes())
+                    .saturating_add(bytes),
+            )?;
+            filtered.reserve_exact(ordinary.len() - 1);
+            for chunk in before.chunks(4096).chain(after.chunks(4096)) {
+                if B::FINE_POLLS {
+                    backend.ctx().check()?;
+                }
+                filtered.extend_from_slice(chunk);
             }
-        } else if !(tree.root == VIRT && x == virt) {
-            scan.push(x);
+            &filtered
         }
-    }
-    let scan_bytes = vec_bytes::<u64>(scan.capacity());
+    } else {
+        ordinary
+    };
+    let scan_bytes = vec_bytes::<u64>(filtered.capacity());
     let mut found: Vec<(u64, Step)> = Vec::new();
     backend.expand(
-        &scan,
+        scan,
         tree.forward,
         &mut found,
         charge,
@@ -63,7 +80,7 @@ where
             .saturating_add(tree.retained_bytes())
             .saturating_add(scan_bytes),
     )?;
-    drop(scan);
+    drop(filtered);
     if virt_root {
         let mut more: Vec<(u64, Step)> = Vec::new();
         let found_bytes = vec_bytes::<(u64, Step)>(found.capacity());

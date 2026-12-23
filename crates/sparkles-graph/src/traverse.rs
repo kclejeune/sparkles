@@ -24,7 +24,7 @@ pub fn bfs_view(g: GraphView<'_>, sources: &[u32], par: &Par, ctl: &Control) -> 
         (0..n).map(|_| AtomicU32::new(UNREACHED)),
         ctl,
     )?;
-    let mut frontier = Buffer::new("bfs-frontier", sources.len(), ctl)?;
+    let mut frontier = Buffer::new("bfs-frontier", sources.len().min(n), ctl)?;
     let mut work = Work::new(ctl)?;
     for &s in sources {
         work.tick("bfs-sources")?;
@@ -39,7 +39,7 @@ pub fn bfs_view(g: GraphView<'_>, sources: &[u32], par: &Par, ctl: &Control) -> 
     while !frontier.is_empty() {
         ctl.check()?;
         level += 1;
-        let parts = par.blocks(frontier.len(), BLOCK / 8, |lo, hi| {
+        let mut parts = par.blocks(frontier.len(), BLOCK / 8, |lo, hi| {
             let mut work = Work::new(ctl)?;
             let mut next = Growing::new("bfs-next", ctl)?;
             let block = &frontier[lo..hi];
@@ -73,6 +73,13 @@ pub fn bfs_view(g: GraphView<'_>, sources: &[u32], par: &Par, ctl: &Control) -> 
         let total = parts.iter().map(|p| p.len()).sum();
         // the old frontier goes before the new one is charged
         drop(frontier);
+        // A full single block already has the exact capacity the next
+        // level needs. Carry its credit forward without a second copy.
+        if parts.len() == 1 && parts[0].capacity() == total {
+            ctl.check()?;
+            frontier = parts.pop().unwrap().into_buffer();
+            continue;
+        }
         frontier = Buffer::new("bfs-frontier", total, ctl)?;
         for part in parts {
             ctl.check()?;
@@ -277,6 +284,20 @@ mod tests {
             assert_eq!(&d[..5], &[0, 1, 2, 3, 4]);
             assert_eq!(d[5], UNREACHED);
         }
+    }
+
+    #[test]
+    fn bfs_duplicate_sources_and_full_frontier_fit_two_node_arrays() {
+        let edges: Vec<_> = (1..=64).map(|v| (0, v)).collect();
+        let g = digraph(65, &edges);
+        let ctl = Control::unlimited();
+        let depths = bfs(&g, &[0; 4096], &Par::single(), &ctl).unwrap();
+        assert_eq!(depths[0], 0);
+        assert_eq!(depths[1..], [1; 64]);
+        assert!(ctl.peak() <= 65 * 8 + 64 * 4);
+        let ctl = Control::unlimited();
+        assert_eq!(bfs(&g, &[0], &Par::single(), &ctl).unwrap(), depths);
+        assert!(ctl.peak() <= 65 * 8);
     }
 
     /// The next frontier is charged a row at a time, for the nodes it finds, and not for
