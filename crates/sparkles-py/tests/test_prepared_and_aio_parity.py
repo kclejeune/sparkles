@@ -28,6 +28,45 @@ async def assert_no_owned_threads() -> None:
     ]
 
 
+@pytest.mark.parametrize("method", ["select_cursor", "graph_cursor"])
+def test_prepared_cursor_validates_lists_before_form(method: str) -> None:
+    with Dataset() as ds:
+        text = "ASK { ?s <urn:p> ?o }"
+        direct = getattr(ds, method)
+        prepared = getattr(ds.prepare(text), method)
+        invalid = {"s": [sparkles.BlankNode("b")]}
+        with pytest.raises(InvalidInputError, match="list parameter") as error:
+            direct(text, bindings=invalid)
+        with pytest.raises(InvalidInputError) as actual:
+            prepared(invalid)
+        assert str(actual.value) == str(error.value)
+        with pytest.raises(InvalidInputError, match="batch rows and bytes"):
+            prepared(invalid, batch_rows=0)
+        valid = {"s": [NamedNode("urn:s")]}
+        with pytest.raises(sparkles.UnsupportedError) as wrong_form:
+            direct(text, bindings=valid)
+        with pytest.raises(sparkles.UnsupportedError) as prepared_form:
+            prepared(valid)
+        assert str(prepared_form.value) == str(wrong_form.value)
+
+
+def test_wide_prepared_bindings_and_cancellation() -> None:
+    with Dataset() as ds:
+        names = [f"p{i}" for i in range(1024)]
+        query = ds.prepare("SELECT " + " ".join("?" + n for n in names) + " WHERE {}")
+        bindings = {name: Literal(i) for i, name in enumerate(names)}
+        assert len(query.parameters) == len(names)
+        with pytest.raises(InvalidInputError, match="unknown_param"):
+            query.select({**bindings, "unknown_param": Literal(0)})
+        token = CancelToken()
+        token.cancel()
+        with pytest.raises(sparkles.CancelledError):
+            query.select_cursor(bindings, cancel=token)
+        with query.select_cursor(bindings) as cursor:
+            row = next(cursor)
+            assert row[names[-1]] == bindings[names[-1]]
+
+
 def test_sync_prepared_query_all_forms_and_validation() -> None:
     ds = Dataset()
     ex = lambda local: NamedNode(f"http://ex.org/{local}")

@@ -34,6 +34,11 @@ impl QueryMetadata {
 /// and exact outer projection scope (excluding subquery-local variables and avoiding
 /// false clause-boundary matches on variables such as `?where` or `?from`).
 pub fn inspect_sse(sse: &str, original: &str) -> QueryMetadata {
+    inspect_sse_indexed(sse, original).0
+}
+
+/// Keep the set used for deduplication when the query will be bound repeatedly.
+pub(crate) fn inspect_sse_indexed(sse: &str, original: &str) -> (QueryMetadata, HashSet<String>) {
     let tokens = tokenize_sse(sse);
     let mut parameters = Vec::new();
     let mut seen_params = HashSet::new();
@@ -50,11 +55,14 @@ pub fn inspect_sse(sse: &str, original: &str) -> QueryMetadata {
         reorder_select_star(original, &mut variables);
     }
 
-    QueryMetadata {
-        kind,
-        variables,
-        parameters,
-    }
+    (
+        QueryMetadata {
+            kind,
+            variables,
+            parameters,
+        },
+        seen_params,
+    )
 }
 
 /// Promote scalar `NamedNode` and `Literal` entries in `opts.initial_bindings` to

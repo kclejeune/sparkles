@@ -31,7 +31,7 @@ pub fn cursor_options(
 /// Validate before resolving selectors or decoding a parameter value. Bindings
 /// report the same diagnostic through their own invalid-argument channels.
 pub fn validate_parameter(query: &PreparedQuery, name: &str) -> std::result::Result<(), String> {
-    if query.metadata().parameters.iter().any(|p| p == name) {
+    if query.has_parameter(name) {
         Ok(())
     } else {
         Err(format!(
@@ -52,6 +52,7 @@ pub fn execute(
         Cow::Borrowed(options),
         cursor,
         mode,
+        None,
         Instant::now(),
     )
 }
@@ -84,13 +85,14 @@ fn cursor_for(
             "cursor batch rows and bytes must be positive",
         ));
     }
-    let kind = query.metadata().kind;
-    if kind != expected && !(expected == QueryKind::Construct && kind == QueryKind::Describe) {
-        return Err(Error::Unsupported(format!(
-            "a {expected:?} cursor requires a {expected:?} query"
-        )));
-    }
-    execute(query, snapshot, options, cursor, ExecutionMode::Streaming)
+    query.execute_resolved(
+        snapshot,
+        Cow::Borrowed(options),
+        cursor,
+        ExecutionMode::Streaming,
+        Some(expected),
+        Instant::now(),
+    )
 }
 
 pub fn select_cursor(
@@ -122,6 +124,34 @@ mod tests {
     use super::*;
     use sparkles::Dataset;
     use sparkles::oxrdf::NamedNode;
+
+    #[test]
+    fn wide_parameter_index_accepts_every_name_and_rejects_unknowns() -> Result<()> {
+        let names: Vec<_> = (0..1024).map(|i| format!("p{i}")).collect();
+        let text = format!("SELECT ?{} WHERE {{}}", names.join(" ?"));
+        let query = PreparedQuery::parse(&text, None, &[])?;
+        assert_eq!(query.metadata().parameters, names);
+        for name in &names {
+            validate_parameter(&query, name).unwrap();
+        }
+        assert!(validate_parameter(&query, "p1024").is_err());
+
+        let ds = Dataset::memory();
+        let mut opts = ds.query_options();
+        let value = NamedNode::new_unchecked("urn:value");
+        opts.initial_bindings = names
+            .into_iter()
+            .map(|name| (name, value.clone().into()))
+            .collect();
+        opts.list_bindings.push(("p1024".into(), vec![]));
+        assert!(
+            eager(&query, ds.snapshot(), &opts)
+                .is_err_and(|e| { e.to_string().contains("unknown prepared variable ?p1024") })
+        );
+        opts.list_bindings.clear();
+        assert_eq!(eager(&query, ds.snapshot(), &opts)?.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn sampled_reads_reuse_algebra_and_preserve_the_supplied_snapshot() -> Result<()> {

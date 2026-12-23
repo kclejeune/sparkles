@@ -1,8 +1,9 @@
 //! Reusable parsed queries and reads pinned to a physical dataset state.
 use crate::history::{At, HistoryOptions};
-use crate::prepared::{QueryMetadata, inspect_sse, promote_graph_bindings};
+use crate::prepared::{QueryMetadata, inspect_sse_indexed, promote_graph_bindings};
 use crate::sparql::{self, CursorOptions, ExecutionMode, ParsedQuery, QueryExecution, QueryKind};
 use crate::{Dataset, Error, QueryRequest, Result};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -95,6 +96,7 @@ struct Prepared {
     prefixes: Vec<(String, String)>,
     parsed: ParsedQuery,
     metadata: QueryMetadata,
+    parameter_set: HashSet<String>,
     order: Option<String>,
     #[cfg(test)]
     parses: std::sync::atomic::AtomicUsize,
@@ -104,7 +106,7 @@ impl PreparedQuery {
     pub fn parse(text: &str, base: Option<&str>, prefixes: &[(String, String)]) -> Result<Self> {
         let parsed = ParsedQuery::parse(text, base, prefixes)?;
         let sse = sparql::depth::with_stack(parsed.depth(), || parsed.query().to_sse());
-        let metadata = inspect_sse(&sse, text);
+        let (metadata, parameter_set) = inspect_sse_indexed(&sse, text);
         // The parsed executor consults the source only for SELECT * order and
         // memory sizing. Keep comments and inner stars out of that decision.
         let order = (metadata.kind == QueryKind::Select && text.contains('*')).then(|| {
@@ -128,6 +130,7 @@ impl PreparedQuery {
             prefixes: prefixes.to_vec(),
             parsed,
             metadata,
+            parameter_set,
             order,
             #[cfg(test)]
             parses: std::sync::atomic::AtomicUsize::new(1),
@@ -136,6 +139,12 @@ impl PreparedQuery {
 
     pub fn metadata(&self) -> &QueryMetadata {
         &self.0.metadata
+    }
+
+    /// Binding adapters check names before resolving selectors or decoding values.
+    #[doc(hidden)]
+    pub fn has_parameter(&self, name: &str) -> bool {
+        self.0.parameter_set.contains(name)
     }
 
     pub fn text(&self) -> &str {
@@ -156,6 +165,7 @@ impl PreparedQuery {
             snapshot.ds.with_query_defaults(request.options()),
             cursor,
             mode,
+            None,
             started,
         )
     }
@@ -169,6 +179,7 @@ impl PreparedQuery {
         mut opts: std::borrow::Cow<'_, sparql::QueryOptions>,
         cursor: &CursorOptions,
         mode: ExecutionMode,
+        expected: Option<QueryKind>,
         started: Instant,
     ) -> Result<QueryExecution> {
         let prepared = &self.0;
@@ -178,7 +189,7 @@ impl PreparedQuery {
             .map(|(v, _)| v)
             .chain(opts.list_bindings.iter().map(|(v, _)| v))
         {
-            if !prepared.metadata.parameters.contains(name) {
+            if !self.has_parameter(name) {
                 return Err(Error::invalid(format!("unknown prepared variable ?{name}")));
             }
         }
@@ -206,6 +217,16 @@ impl PreparedQuery {
             opts.to_mut().list_bindings.clear();
             (&listed, started.elapsed().as_secs_f64() * 1000.0)
         };
+        // Match text cursors. Leading VALUES must parse successfully before
+        // checking the form, and a wrong form must never reach the planner.
+        let kind = prepared.metadata.kind;
+        if expected.is_some_and(|expected| {
+            kind != expected && !(expected == QueryKind::Construct && kind == QueryKind::Describe)
+        }) {
+            return Err(Error::Unsupported(format!(
+                "a {expected:?} cursor requires a {expected:?} query"
+            )));
+        }
         sparql::query_execution_parsed(
             snapshot,
             parsed,
