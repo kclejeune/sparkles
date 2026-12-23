@@ -538,6 +538,8 @@ fn deployment_prefix_limits_match_dry_run_and_startup() {
 
 #[test]
 fn deployment_limits_reach_the_running_server() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("deployment.json");
     std::fs::write(
@@ -562,13 +564,36 @@ fn deployment_limits_reach_the_running_server() {
     let (_, memory) = get(&format!("{}/$/server/memory", s.base)).unwrap();
     assert_eq!(memory["pool"]["capacityBytes"], 64 << 20);
     assert_eq!(memory["caches"]["block"]["capacityBytes"], 9 << 20);
+
+    // The server rejects a declared oversize before reading any bytes. Wait for
+    // that decision instead of racing the response with a large HTTP/1.1 write.
+    let len = (1 << 20) + 1;
+    let host = s.base.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(host).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /test/update HTTP/1.1\r\nHost: {host}\r\n\
+         Content-Type: application/sparql-update\r\nContent-Length: {len}\r\n\
+         Expect: 100-continue\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut status = String::new();
+    BufReader::new(stream).read_line(&mut status).unwrap();
+    assert!(status.starts_with("HTTP/1.1 413 "), "{status:?}");
+
+    // With no declared length the server must count the full limit plus one.
     let oversized = reqwest::blocking::Client::builder()
         .no_proxy()
         .build()
         .unwrap()
         .post(format!("{}/test/update", s.base))
         .header("content-type", "application/sparql-update")
-        .body(" ".repeat((1 << 20) + 1))
+        .body(reqwest::blocking::Body::new(
+            std::io::repeat(b' ').take(len),
+        ))
         .send()
         .unwrap();
     assert_eq!(oversized.status(), 413);

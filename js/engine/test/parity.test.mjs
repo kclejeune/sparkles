@@ -53,7 +53,10 @@ test('prepared queries parse once, validate bindings, and execute across forms a
 
     for (const name of ['?person', '$person']) {
       const result = await sel.select({ [name]: ex('bob') }, { execution: 'streaming' });
-      assert.deepEqual((await result.toArray()).map((row) => row.get('name').value), ['Bob']);
+      assert.deepEqual(
+        (await result.toArray()).map((row) => row.get('name').value),
+        ['Bob'],
+      );
     }
 
     // Unknown variable binding is rejected

@@ -1616,6 +1616,9 @@ fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
                 for (k, v) in p.prefixes() {
                     pm.insert(k.to_string(), v.to_string());
                 }
+                // A bulk sink can enter another Rayon pool during finish. The
+                // waiting worker may run a sibling chunk that needs this lock.
+                drop(pm);
                 sink.finish()
             })?;
         Ok(prefixes.into_inner())
@@ -2883,6 +2886,40 @@ mod tests {
             self.0.lock().extend(self.1);
             Ok(())
         }
+    }
+
+    #[test]
+    fn parallel_slice_sinks_can_finish_concurrently() {
+        struct Sink<'a>(&'a Mutex<usize>, &'a Condvar);
+        impl QuadSink for Sink<'_> {
+            fn quad(&mut self, _: Quad) -> Result<()> {
+                Ok(())
+            }
+
+            fn finish(self) -> Result<()> {
+                // A sink can yield to another chunk during a cross-pool Rayon
+                // install. Require that chunk to be able to finish as well.
+                let mut entered = self.0.lock();
+                *entered += 1;
+                self.1.notify_all();
+                self.1
+                    .wait_while_for(&mut entered, |n| *n < 2, std::time::Duration::from_secs(10));
+                assert_eq!(*entered, 2, "another sink could not enter finish");
+                Ok(())
+            }
+        }
+
+        let mut data = vec![b' '; 2 * PARALLEL_MIN_CHUNK];
+        data[PARALLEL_MIN_CHUNK] = b'\n';
+        let src = Source::from_bytes(data, RdfFormat::NTriples, None);
+        let entered = Mutex::new(0);
+        let ready = Condvar::new();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
+            .install(|| parse_source(&src, 2, || Sink(&entered, &ready)))
+            .unwrap();
     }
 
     fn gzip(data: &[u8]) -> Vec<u8> {
