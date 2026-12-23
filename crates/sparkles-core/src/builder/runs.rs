@@ -794,7 +794,8 @@ pub(super) fn compact(
 /// Sorts the keys of each run of equal first columns, which arrive in first-column order:
 /// a permutation sorted on the same first column as the input, by the other columns.
 /// A run larger than the memory budget is sorted in parts spilled to disk and merged.
-pub(super) struct Regroup<const N: usize> {
+pub(super) struct Regroup<'a, const N: usize> {
+    pool: &'a rayon::ThreadPool,
     // The leader is shared. Default-only builds also omit the graph.
     buf: Vec<[u64; N]>,
     cur: Option<u64>,
@@ -809,8 +810,9 @@ pub(super) struct Regroup<const N: usize> {
     pub(super) spilled_bytes: u64,
 }
 
-impl<const N: usize> Regroup<N> {
+impl<'a, const N: usize> Regroup<'a, N> {
     pub(super) fn new(
+        pool: &'a rayon::ThreadPool,
         tmp: &Path,
         name: &str,
         budget: usize,
@@ -818,6 +820,7 @@ impl<const N: usize> Regroup<N> {
         interrupt: Option<super::InterruptFn>,
     ) -> Self {
         Regroup {
+            pool,
             buf: Vec::new(),
             cur: None,
             budget: budget.max(1),
@@ -861,7 +864,6 @@ impl<const N: usize> Regroup<N> {
     }
 
     fn spill(&mut self) -> Result<()> {
-        self.buf.par_sort_unstable();
         let p = self
             .tmp
             .join(format!("{}-spill-{}", self.name, self.spilled));
@@ -870,9 +872,9 @@ impl<const N: usize> Regroup<N> {
             .checked_add(1)
             .ok_or_else(|| Error::invalid("spill count overflow"))?;
         let p = TempPath::try_from_path(p)?;
-        self.spilled_bytes = self
-            .spilled_bytes
-            .checked_add(write_run_from(
+        let bytes = self.pool.install(|| {
+            self.buf.par_sort_unstable();
+            write_run_from(
                 &p,
                 self.buf.len(),
                 self.fan_in.min(4),
@@ -880,7 +882,11 @@ impl<const N: usize> Regroup<N> {
                 |range, block| {
                     block.extend(self.buf[range].iter().map(|row| self.key(row)));
                 },
-            )?)
+            )
+        })?;
+        self.spilled_bytes = self
+            .spilled_bytes
+            .checked_add(bytes)
             .ok_or_else(|| Error::invalid("spill byte count overflow"))?;
         self.spills.push(p);
         self.buf.clear();
@@ -891,7 +897,7 @@ impl<const N: usize> Regroup<N> {
     pub(super) fn finish(&mut self, out: &mut impl FnMut(Key) -> Result<()>) -> Result<()> {
         if self.spills.is_empty() {
             if self.buf.len() >= PAR_SORT_MIN {
-                self.buf.par_sort_unstable();
+                self.pool.install(|| self.buf.par_sort_unstable());
             } else {
                 self.buf.sort_unstable();
             }
@@ -1142,8 +1148,9 @@ mod tests {
     #[test]
     fn regroup_default_graph_preserves_wide_values_across_spills() {
         let dir = tempfile::tempdir().unwrap();
+        let pool = super::super::BulkWorkers::new(2);
         for budget in [3, 4, 5] {
-            let mut rg = Regroup::<2>::new(dir.path(), "d", budget, 3, None);
+            let mut rg = Regroup::<2>::new(pool.get().unwrap(), dir.path(), "d", budget, 3, None);
             let mut got = Vec::new();
             let mut emit = |k| {
                 got.push(k);
@@ -1178,8 +1185,9 @@ mod tests {
         input.sort_by_key(|k| k[0]);
         let mut want = input.clone();
         want.sort_unstable();
+        let pool = super::super::BulkWorkers::new(2);
         for budget in [100, 1000, usize::MAX] {
-            let mut rg = Regroup::<3>::new(dir.path(), "t", budget, 3, None);
+            let mut rg = Regroup::<3>::new(pool.get().unwrap(), dir.path(), "t", budget, 3, None);
             let mut got = Vec::new();
             let mut out = |k: Key| {
                 got.push(k);

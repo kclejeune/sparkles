@@ -1973,6 +1973,42 @@ fn packed_wal_replay_recovers_every_permutation_before_later_changes() {
 }
 
 #[test]
+fn stage_probes_obey_two_workers_inside_larger_global_pool() {
+    const CHILD: &str = "SPARKLES_STAGE_PROBE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("RAYON_NUM_THREADS", "6")
+            .status()
+            .unwrap();
+        assert!(status.success(), "probe child failed: {status}");
+        return;
+    }
+    assert_eq!(rayon::current_num_threads(), 6);
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options();
+    opts.build = opts.build.with_threads(2).with_memory_budget(1 << 30);
+    let store = Store::open(dir.path(), opts).unwrap();
+    let data = |p| {
+        (0..1300)
+            .map(|i| format!("<urn:s{i}> <urn:{p}> <urn:o{i}> .\n"))
+            .collect::<String>()
+    };
+    store.load(&[source(&data("p"))]).unwrap();
+    staged_load::PROBE_WIDTH.set(0);
+    store.load(&[source(&data("q"))]).unwrap();
+    assert!(last_staged().is_some());
+    assert_eq!(store.snapshot().len(), 2600);
+    // A pool width bound holds even when the scheduler serializes a batch.
+    assert_eq!(staged_load::PROBE_WIDTH.get(), 2);
+}
+
+#[test]
 fn stage_lookup_batches_keep_source_order_and_scope() {
     let dir = tempfile::tempdir().unwrap();
     let reference = tempfile::tempdir().unwrap();

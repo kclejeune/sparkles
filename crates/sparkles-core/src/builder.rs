@@ -539,11 +539,37 @@ impl AddSourceError {
     }
 }
 
+/// Lazily start a job's compute pool. Its callers can be blocking writers
+/// or themselves occupy the last worker of an unrelated Rayon pool.
+pub(crate) struct BulkWorkers {
+    count: usize,
+    pool: std::sync::OnceLock<std::result::Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>>,
+}
+
+impl BulkWorkers {
+    pub(crate) fn new(count: usize) -> Self {
+        Self {
+            count,
+            pool: Default::default(),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Result<&rayon::ThreadPool> {
+        self.pool
+            .get_or_init(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(self.count)
+                    .thread_name(|i| format!("bulk-{i}"))
+                    .build()
+            })
+            .as_ref()
+            .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))
+    }
+}
+
 pub struct Builder {
     full: Option<Full>,
-    workers: std::sync::OnceLock<
-        std::result::Result<Arc<rayon::ThreadPool>, rayon::ThreadPoolBuildError>,
-    >,
+    workers: BulkWorkers,
     dir: PathBuf,
     tmp: tempfile::TempDir,
     opts: BuildOptions,
@@ -763,7 +789,7 @@ impl Builder {
             .tempdir_in(dir)?;
         Ok(Builder {
             full: None,
-            workers: Default::default(),
+            workers: BulkWorkers::new(memory.workers),
             dir: dir.to_path_buf(),
             tmp,
             next_bnode: AtomicU64::new(opts.first_bnode),
@@ -1124,27 +1150,6 @@ impl Builder {
         }
     }
 
-    // Encoder flushes can run on scoped reader threads. Keep their parallel
-    // sorts on the same bounded pool as remapping and the final merge. Reuse
-    // a matching caller pool (in particular low-priority compaction).
-    fn worker_pool(&self) -> Result<Option<Arc<rayon::ThreadPool>>> {
-        let count = self.memory.workers;
-        if rayon::current_thread_index().is_some() && rayon::current_num_threads() == count {
-            return Ok(None);
-        }
-        self.workers
-            .get_or_init(|| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(count)
-                    .thread_name(|i| format!("bulk-{i}"))
-                    .build()
-                    .map(Arc::new)
-            })
-            .as_ref()
-            .map(|pool| Some(pool.clone()))
-            .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))
-    }
-
     /// Write a batch: its keys sorted as a partial vocabulary, and its quads with each
     /// local id replaced by the rank of its key. The hot keys of the batch (see
     /// [`hotkeys`]) are left out of the partial vocabulary. They are numbered after the
@@ -1263,15 +1268,9 @@ impl Builder {
     }
 
     fn finish_as(mut self, origin: Option<(uuid::Uuid, u32)>) -> Result<IndexMeta> {
-        match self.worker_pool()? {
-            // Keep ownership on the caller. Dropping the bulk grant there
-            // defers wake callbacks until its writer lock has been released.
-            Some(pool) => pool.install(|| self.finish_in_pool(origin)),
-            None => self.finish_in_pool(origin),
-        }
-    }
-
-    fn finish_in_pool(&mut self, origin: Option<(uuid::Uuid, u32)>) -> Result<IndexMeta> {
+        // Keep the builder and its grant on the caller for deferred wake
+        // callbacks. Never occupy a compute worker while sending batches
+        // or joining permutation writers that need that same pool.
         if let Some(error) = self.flush_error.get_mut().take() {
             return Err(error);
         }
@@ -1292,8 +1291,10 @@ impl Builder {
         let hot_keys = hot.len() as u64;
         let hot_voc = self.tmp.path().join("hot.voc");
         let ((hot_samples, hot_bytes, hot_max), hot_order) = if hot_keys > 0 {
-            hot.write(|keys| {
-                vocabmerge::write_partial(&hot_voc, keys, &self.metadata, &self.parse_disk)
+            self.workers.get()?.install(|| {
+                hot.write(|keys| {
+                    vocabmerge::write_partial(&hot_voc, keys, &self.metadata, &self.parse_disk)
+                })
             })?
         } else {
             ((Vec::new(), 0, 0), Vec::new())
@@ -1345,18 +1346,20 @@ impl Builder {
                 self.memory.share(256),
             )
         });
-        let (terms, maps) = vocabmerge::merge(
-            &self.dir,
-            self.tmp.path(),
-            &parts,
-            self.memory.workers,
-            self.memory,
-            self.opts.vocab_codec.unwrap_or_default(),
-            full.as_mut(),
-            &self.tmp_bytes,
-            &self.parse_disk,
-            &|| self.interrupted(),
-        )?;
+        let (terms, maps) = self.workers.get()?.install(|| {
+            vocabmerge::merge(
+                &self.dir,
+                self.tmp.path(),
+                &parts,
+                self.memory.workers,
+                self.memory,
+                self.opts.vocab_codec.unwrap_or_default(),
+                full.as_mut(),
+                &self.tmp_bytes,
+                &self.parse_disk,
+                &|| self.interrupted(),
+            )
+        })?;
         for p in parts {
             std::fs::remove_file(p.voc)?;
             self.parse_disk.release(p.bytes);
@@ -1413,11 +1416,13 @@ impl Builder {
             self.phase_done("sort and permutations");
             built
         } else {
-            let runs = if narrow {
-                self.sorted_runs::<sort::Compact>(&batches, maps, &hot, &plan)?
-            } else {
-                self.sorted_runs::<Key>(&batches, maps, &hot, &plan)?
-            };
+            let runs = self.workers.get()?.install(|| {
+                if narrow {
+                    self.sorted_runs::<sort::Compact>(&batches, maps, &hot, &plan)
+                } else {
+                    self.sorted_runs::<Key>(&batches, maps, &hot, &plan)
+                }
+            })?;
             drop(hot);
             self.phase_done("chunk sorts");
             let built = self.merge_runs(runs, &plan, rdf_type)?;
@@ -1773,7 +1778,8 @@ impl Builder {
         resident: &mut Option<Vec<sort::Compact>>,
     ) -> Result<Vec<Built>> {
         let mut buf: Vec<R> = Vec::new();
-        self.load_chunk(batches, &maps, &hot, &mut buf)?;
+        let pool = self.workers.get()?;
+        pool.install(|| self.load_chunk(batches, &maps, &hot, &mut buf))?;
         drop(hot);
         maps.remove()?;
         let mut cur = Perm::Spo;
@@ -1788,7 +1794,7 @@ impl Builder {
                 .map(|p| p.name())
                 .collect();
             self.report(&format!("building permutations {}", names.join(", ")));
-            R::sort_as(&mut buf, cur, *first);
+            pool.install(|| R::sort_as(&mut buf, cur, *first));
             cur = *first;
             if i == 0 {
                 buf.dedup();
@@ -1811,6 +1817,7 @@ impl Builder {
         mut put: impl FnMut(Key) -> Result<()>,
     ) -> Result<()> {
         let mut rg = runs::Regroup::<N>::new(
+            self.workers.get()?,
             self.tmp.path(),
             perm.name(),
             rows,
@@ -2677,15 +2684,12 @@ impl Encoder<'_> {
     fn flush_batch(&mut self) -> Result<()> {
         self.flush_capture();
         self.tap_keys.clear();
-        let mut write = || {
-            self.b
-                .write_batch(&self.keys, &self.quads, &mut self.order, &mut self.rank)
-        };
-        let written = match self.b.worker_pool() {
-            Ok(Some(pool)) => pool.install(write),
-            Ok(None) => write(),
-            Err(e) => Err(e),
-        };
+        let written = self.b.workers.get().and_then(|pool| {
+            pool.install(|| {
+                self.b
+                    .write_batch(&self.keys, &self.quads, &mut self.order, &mut self.rank)
+            })
+        });
         // the next batch reuses the memory of this one, and its local ids start over
         self.keys.clear();
         self.quads.clear();
@@ -2747,6 +2751,71 @@ mod tests {
     use super::*;
     use crate::index::{BlockCache, PermIndex};
     use crate::io::{RdfFormat, Source};
+
+    // The only global worker is occupied by finish. Waiting for work
+    // submitted back to that worker would otherwise hang the test binary.
+    fn finish_from_global(spill: bool) {
+        const ROOT: &str = "SPARKLES_REGROUP_TEST_ROOT";
+        let Some(root) = std::env::var_os(ROOT) else {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(ROOT, dir.path())
+                .env("RAYON_NUM_THREADS", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "regroup child failed: {status}");
+            return;
+        };
+        assert_eq!(rayon::current_num_threads(), 1);
+        let rows = 131_071u64;
+        let mut opts = BuildOptions::new().with_memory_budget(512 << 20);
+        opts.first_bnode = rows;
+        // The POS regroup allowance is one quarter of the sort limit.
+        opts.sort_mem_quads = Some(4 * if spill { 65_536 } else { 131_072 });
+        let builder = Builder::new(Path::new(&root), opts).unwrap();
+        assert_eq!(builder.memory.workers, 1);
+        assert_eq!(builder.memory.sort_mem_quads / 4 < rows as usize, spill);
+        let mut encoder = builder.encoder(builder.new_scope());
+        for i in 0..rows {
+            encoder
+                .push_slots([
+                    Slot::Id(Id::bnode(i)),
+                    Slot::Key(b"<urn:p"),
+                    Slot::Id(Id::from_i64(((i * 48271) % rows) as i64).unwrap()),
+                    Slot::Id(Id::DEFAULT_GRAPH),
+                ])
+                .unwrap();
+        }
+        encoder.finish().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        rayon::spawn(move || {
+            let _ = send.send(builder.finish());
+        });
+        let meta = recv
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("regrouping blocked the sole global worker")
+            .unwrap();
+        assert_eq!(meta.quads, rows);
+        assert_eq!(
+            PermIndex::open(Path::new(&root), Perm::Pos).unwrap().rows,
+            rows
+        );
+    }
+
+    #[test]
+    fn regroup_in_memory_from_single_global_worker() {
+        finish_from_global(false);
+    }
+
+    #[test]
+    fn regroup_spill_from_single_global_worker() {
+        finish_from_global(true);
+    }
 
     #[test]
     fn concurrent_bulk_grants_cover_unknown_gzip_width_and_release_on_failure() {

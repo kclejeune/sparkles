@@ -318,6 +318,7 @@ const OFF_LOCK_ATTEMPTS: usize = 2;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static PROBE_WIDTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static STAGE_BYTES_FOR_TEST: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     /// A smaller [`STAGE_MAX_QUADS`] for this thread's loads.
@@ -404,12 +405,16 @@ struct StageEncoder {
     next_bnode: u64,
 }
 
+const PROBE_ROWS: usize = 512;
+const PROBE_MIN_KEYS: usize = 64;
+
 impl StageEncoder {
     // Parallel work touches only the immutable vocabulary. Apply the
     // results in source order so labels, delta IDs and graph checks keep
     // their original order, including across batch boundaries.
     fn encode_batch(
         &mut self,
+        probes: &crate::builder::BulkWorkers,
         quads: &mut Vec<Quad>,
         labels: &mut std::collections::HashMap<String, Id>,
         rows: &mut Vec<[Id; 4]>,
@@ -434,11 +439,23 @@ impl StageEncoder {
             iris.dedup();
             let keys: Vec<_> = iris.iter().map(|iri| id::iri_key(iri)).collect();
             self.generation.vocab.prefetch_keys(&keys);
-            let ids = keys
-                .par_iter()
-                .with_min_len(64)
-                .map(|k| self.generation.base_id_for_write(k))
-                .collect::<Result<Vec<_>>>()?;
+            #[cfg(test)]
+            let width = std::sync::atomic::AtomicUsize::new(0);
+            let ids = probes.get()?.install(|| {
+                keys.par_iter()
+                    .with_min_len(PROBE_MIN_KEYS)
+                    .map(|k| {
+                        #[cfg(test)]
+                        width.fetch_max(
+                            rayon::current_num_threads(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        self.generation.base_id_for_write(k)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            #[cfg(test)]
+            PROBE_WIDTH.set(PROBE_WIDTH.get().max(width.into_inner()));
             self.batch
                 .extend(iris.into_iter().map(str::to_owned).zip(ids));
         }
@@ -998,8 +1015,10 @@ impl Store {
         let mut remaining = allowance - fork_bytes;
         // Price the owned rows (at most 256 KiB of term data), their
         // distinct keys, sorted probes and hash table before parsing.
-        let batched =
-            remaining >= 16 << 20 && self.opts.build.worker_limit(self.bulk_pool().is_some()) > 1;
+        let workers = self.opts.build.worker_limit(self.bulk_pool().is_some());
+        let batched = remaining >= 16 << 20 && workers > 1;
+        // At most four keys per row, with at least 64 keys per task.
+        let probes = crate::builder::BulkWorkers::new(workers.min(PROBE_ROWS * 4 / PROBE_MIN_KEYS));
         if batched {
             remaining -= 4 << 20;
         }
@@ -1054,8 +1073,16 @@ impl Store {
                         let next = (len * 2).max(4).min(max);
                         stage.rows.reserve_exact(next - stage.rows.len());
                     }
-                    if batched && (batch.len() == 512 || bytes.saturating_add(price) > 1 << 20) {
-                        enc.encode_batch(&mut batch, &mut labels, &mut stage.rows, &|| o.check())?;
+                    if batched
+                        && (batch.len() == PROBE_ROWS || bytes.saturating_add(price) > 1 << 20)
+                    {
+                        enc.encode_batch(
+                            &probes,
+                            &mut batch,
+                            &mut labels,
+                            &mut stage.rows,
+                            &|| o.check(),
+                        )?;
                         bytes = 0;
                     }
                     if batched && price <= 1 << 20 {
@@ -1084,8 +1111,10 @@ impl Store {
             if let Some(e) = sink_err {
                 return Err(SparqlLoadError::Store(e));
             }
-            enc.encode_batch(&mut batch, &mut labels, &mut stage.rows, &|| o.check())
-                .map_err(SparqlLoadError::Store)?;
+            enc.encode_batch(&probes, &mut batch, &mut labels, &mut stage.rows, &|| {
+                o.check()
+            })
+            .map_err(SparqlLoadError::Store)?;
             let p = res.map_err(|e| {
                 classify_source_error(e, matches!(s.data, crate::io::SourceData::File(_)))
             })?;

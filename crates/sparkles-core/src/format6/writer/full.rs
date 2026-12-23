@@ -44,6 +44,16 @@ impl Full {
         }
     }
 
+    /// The retained directory and all live fence scratch share one allowance.
+    fn check_fences(&self, extra: usize) -> Result<()> {
+        let limit = self.allowance.min(LIMIT as usize);
+        let requested = self.fence_bytes.saturating_add(extra);
+        if requested > limit {
+            return Err(crate::builder::memory::exceeded(limit, requested));
+        }
+        Ok(())
+    }
+
     fn files<'a>(&'a self, interrupt: &'a dyn Fn() -> Result<()>) -> Build<'a> {
         Build {
             dir: &self.dir,
@@ -151,7 +161,7 @@ impl<'a> Vocabulary<'a> {
                     full,
                     self.interrupt,
                     self.base,
-                    &self.first,
+                    std::mem::take(&mut self.first),
                     self.writer.take().unwrap(),
                 )?;
                 self.base += terms;
@@ -161,8 +171,10 @@ impl<'a> Vocabulary<'a> {
                 });
             }
             if self.writer.as_ref().unwrap().is_empty() {
-                self.first.clear();
-                self.first.extend_from_slice(key);
+                // install takes ownership of the old buffer, so growing the
+                // next fence never requires two allocations at once.
+                full.check_fences(key.len())?;
+                self.first = key.to_vec();
             }
         }
         self.writer.as_mut().unwrap().push(key)?;
@@ -173,7 +185,7 @@ impl<'a> Vocabulary<'a> {
         full: &mut Full,
         interrupt: &dyn Fn() -> Result<()>,
         base: u64,
-        first: &[u8],
+        first: Vec<u8>,
         writer: VocabWriter,
     ) -> Result<(u64, Option<fsst::Encoder>)> {
         interrupt()?;
@@ -188,13 +200,11 @@ impl<'a> Vocabulary<'a> {
             .saturating_add(last.len())
             .saturating_mul(2)
             .saturating_add(1024);
-        full.fence_bytes = full.fence_bytes.saturating_add(cost);
-        if full.fence_bytes > full.allowance.min(LIMIT as usize) {
-            return Err(crate::builder::memory::exceeded(
-                full.allowance.min(LIMIT as usize),
-                full.fence_bytes,
-            ));
-        }
+        // Both raw keys are still live while producing the hex strings.
+        full.check_fences(
+            cost.saturating_add(first.capacity())
+                .saturating_add(last.capacity()),
+        )?;
         let build = full.files(interrupt);
         let owner = build.origin(full.build, full.partitions.len())?;
         let stem = owner.stem("v");
@@ -202,7 +212,7 @@ impl<'a> Vocabulary<'a> {
         let file = |ext| build.install(&from, &stem, ext);
         let partition = Partition {
             owner,
-            first: key_hex(first),
+            first: key_hex(&first),
             last: key_hex(&last),
             terms,
             first_id: 0,
@@ -225,6 +235,7 @@ impl<'a> Vocabulary<'a> {
             ids: None,
         };
         full.partitions.push(partition);
+        full.fence_bytes += cost;
         Ok((terms, encoder))
     }
 
@@ -233,7 +244,7 @@ impl<'a> Vocabulary<'a> {
         match self.full {
             Some(full) if !writer.is_empty() => {
                 Ok(self.base
-                    + Self::install(full, self.interrupt, self.base, &self.first, writer)?.0)
+                    + Self::install(full, self.interrupt, self.base, self.first, writer)?.0)
             }
             _ => writer.finish(),
         }
@@ -359,4 +370,39 @@ impl Build<'_> {
         fs::write(self.dir.join("stats.json"), b"{}")?;
         full.finish(meta, self.interrupt)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fence_refuses_before_copy_and_releases_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir_in(dir.path()).unwrap();
+    let mut full = Full::new(dir.path(), scratch.path(), (Uuid::new_v4(), 1), 1, 4096);
+    let writer = VocabWriter::create(scratch.path()).unwrap();
+    let mut vocab = Vocabulary::new(Some(&mut full), writer, &|| Ok(()), 1);
+    let result = vocab.push(&vec![b'x'; 8192]);
+    assert_eq!(vocab.first.capacity(), 0, "copied a rejected fence");
+    assert!(
+        matches!(result, Err(Error::BudgetExceeded(b)) if b.limit == 4096 && b.requested > b.limit)
+    );
+    assert_eq!(vocab.len(), 0);
+    drop(vocab);
+    assert_eq!(full.fence_bytes, 0);
+    assert!(full.partitions.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn fence_includes_raw_key_during_hex_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir_in(dir.path()).unwrap();
+    let mut full = Full::new(dir.path(), scratch.path(), (Uuid::new_v4(), 1), 1, 4096);
+    let writer = VocabWriter::create(scratch.path()).unwrap();
+    let mut vocab = Vocabulary::new(Some(&mut full), writer, &|| Ok(()), 1);
+    // The two hex strings and directory entry fit alone, but the raw
+    // first key remains live until the strings have been produced.
+    vocab.push(&[b'x'; 700]).unwrap();
+    assert!(matches!(vocab.finish(), Err(Error::BudgetExceeded(_))));
+    assert_eq!(full.fence_bytes, 0);
+    assert!(full.partitions.is_empty());
 }

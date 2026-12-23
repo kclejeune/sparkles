@@ -6,6 +6,7 @@ use crate::error::Result;
 use crate::io::{QuadSink, RdfFormat, SinkAdapter, Source, SourceData};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn record_limit(plan: BuildPlan) -> usize {
     (plan.key_bytes / 2).min(16 * MIB)
@@ -185,9 +186,16 @@ fn stream_workers(plan: BuildPlan) -> usize {
     plan.workers.min(spare / SLOT)
 }
 
-fn fill(reader: &mut impl io::BufRead, bytes: &mut Vec<u8>, limit: usize) -> io::Result<()> {
+fn fill(
+    reader: &mut impl io::BufRead,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+    failed: &AtomicBool,
+) -> io::Result<()> {
     bytes.clear();
-    loop {
+    // A read may already be in flight when a sink fails. Never start
+    // another one, even for a retry or to disambiguate a trailing CR.
+    while !failed.load(Ordering::Relaxed) {
         let part = match reader.fill_buf() {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             other => other?,
@@ -210,7 +218,7 @@ fn fill(reader: &mut impl io::BufRead, bytes: &mut Vec<u8>, limit: usize) -> io:
         reader.consume(n);
         if end.is_some() {
             if bytes.last() == Some(&b'\r') {
-                loop {
+                while !failed.load(Ordering::Relaxed) {
                     match reader.fill_buf() {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Ok([b'\n', ..]) => {
@@ -224,9 +232,10 @@ fn fill(reader: &mut impl io::BufRead, bytes: &mut Vec<u8>, limit: usize) -> io:
                     break;
                 }
             }
-            return Ok(());
+            break;
         }
     }
+    Ok(())
 }
 
 fn parse_chunk(
@@ -269,7 +278,6 @@ fn parallel_reader<S: QuadSink>(
     limit: usize,
     make_sink: impl Fn() -> S + Sync,
 ) -> Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
     struct Worker {
         input: SyncSender<(u64, Vec<u8>)>,
@@ -300,13 +308,13 @@ fn parallel_reader<S: QuadSink>(
             } else {
                 Vec::with_capacity(SLOT)
             };
-            if let Err(e) = fill(&mut reader, &mut bytes, limit) {
+            if let Err(e) = fill(&mut reader, &mut bytes, limit, &failed) {
                 // Earlier dispatched records take precedence over a later
                 // read failure, including a decompressed byte limit.
                 read_error = Some(crate::codec::io_error(e));
                 break;
             }
-            if bytes.is_empty() {
+            if bytes.is_empty() || failed.load(Ordering::Relaxed) {
                 break;
             }
             if next == pool.len() {
@@ -458,7 +466,6 @@ mod tests {
     use std::io::{BufWriter, Write};
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn borrowed_iris_require_strict_unescaped_terms() {
@@ -483,6 +490,81 @@ mod tests {
         src.base = Some("file:///stdin".into());
         src.parse_mode = ParseMode::Streaming;
         src
+    }
+
+    #[test]
+    fn dispatch_stops_after_worker_failure_during_read() {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        struct Sink<'a> {
+            reading: &'a Mutex<mpsc::Receiver<()>>,
+            stopped: mpsc::Sender<()>,
+        }
+        impl QuadSink for Sink<'_> {
+            fn quad(&mut self, _: oxrdf::Quad) -> Result<()> {
+                self.reading.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                Err(Error::Cancelled)
+            }
+            fn finish(self) -> Result<()> {
+                panic!("failed sink must be discarded");
+            }
+        }
+        impl Drop for Sink<'_> {
+            fn drop(&mut self) {
+                self.stopped.send(()).unwrap();
+            }
+        }
+        struct Input {
+            first: io::Cursor<Vec<u8>>,
+            reading: Option<mpsc::Sender<()>>,
+            stopped: mpsc::Receiver<()>,
+            extra: bool,
+            reply: Option<u8>,
+        }
+        impl Read for Input {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                let n = self.first.read(dst)?;
+                if n != 0 {
+                    return Ok(n);
+                }
+                let Some(reading) = self.reading.take() else {
+                    self.extra = true;
+                    return Err(io::Error::other("read after worker shutdown"));
+                };
+                reading.send(()).unwrap();
+                self.stopped.recv_timeout(TIMEOUT).unwrap();
+                dst[0] = self.reply.ok_or(io::ErrorKind::Interrupted)?;
+                Ok(1)
+            }
+        }
+        // Exercise another normal read, a retry and CRLF lookahead.
+        for reply in [Some(b'#'), None, Some(b'\r')] {
+            let (start, reading) = mpsc::channel();
+            let reading = Mutex::new(reading);
+            let (stopped, done) = mpsc::channel();
+            let mut first = b"<urn:s> <urn:p> <urn:o> .\n#".to_vec();
+            first.resize(CHUNK - 1, b'x');
+            first.push(b'\n');
+            if reply == Some(b'\r') {
+                first.resize(2 * CHUNK - 1, b'x');
+            }
+            let mut input = Input {
+                first: io::Cursor::new(first),
+                reading: Some(start),
+                stopped: done,
+                extra: false,
+                reply,
+            };
+            let src = stdin(RdfFormat::NTriples, vec![]);
+            let result = parallel_reader(&src, &mut input, 2, 2 * CHUNK, || Sink {
+                reading: &reading,
+                stopped: stopped.clone(),
+            });
+            assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+            assert!(input.reading.is_none());
+            assert!(!input.extra, "dispatcher read again after worker shutdown");
+        }
     }
 
     #[test]
