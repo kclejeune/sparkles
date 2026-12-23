@@ -1645,15 +1645,39 @@ impl CaptureManifest {
         }
         self.validate_inventory(root, &meta)?;
         crate::formats::check_dataset_dir(root)?;
-        let report = crate::check::check(root, &crate::check::CheckOptions { quick: true })?;
+        let (report, checked) =
+            crate::check::check_with_metadata(root, &crate::check::CheckOptions { quick: true })?;
         if report.status == crate::check::Status::Error {
             return Err(Error::Corrupt(format!(
                 "invalid staged capture: {}",
                 report.to_text()
             )));
         }
-        // The checker derives the recoverable sequence from the base and
-        // WAL. The last catalog record holds the quad count including deltas.
+        // Every authenticated history member had to be present in the exact
+        // directory inventory. Equal counts therefore exclude even a surplus
+        // member with a valid lineage or imported-source path.
+        let history_files = self
+            .files
+            .iter()
+            .filter(|f| f.path.starts_with("evidence-history/"))
+            .count();
+        if history_files as u64 != checked.history_files {
+            return Err(Error::Corrupt(
+                "capture configuration history inventory mismatch".into(),
+            ));
+        }
+        // With no replay, open uses commit.json as the head. After replay the
+        // base still describes the index, while the catalog includes deltas.
+        let base = checked
+            .base
+            .ok_or_else(|| Error::Corrupt("missing staged base commit".into()))?;
+        if base.quads != meta.quads
+            || (base.seq == self.commit.seq && base.quads != self.commit.quads)
+        {
+            return Err(Error::Corrupt(
+                "staged base commit disagrees with index or manifest".into(),
+            ));
+        }
         let path = root.join("commits.bin");
         let head =
             commit::walk_catalog_with(&path, &mut crate::budgeted::Unlimited, |_, _| Ok(()))?;

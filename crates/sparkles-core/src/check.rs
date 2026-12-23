@@ -340,7 +340,7 @@ pub fn configuration_history(
 ) -> Result<()> {
     let preparation =
         crate::store::managed_history::administrative_preparation_with(control.clone())?;
-    crate::store::configuration_history::validate_copy(root, required, &preparation)
+    crate::store::configuration_history::validate_copy(root, required, &preparation).map(|_| ())
 }
 
 /// Like [`configuration_history`], additionally requiring an authenticated
@@ -354,6 +354,20 @@ pub fn imported_configuration_history(root: &Path, control: &crate::task::Contro
 /// Check the database at `root` without modifying it. Fails only when `root` is not a
 /// readable directory; everything else is reported in the [`CheckReport`].
 pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
+    Ok(check_with_metadata(root, opts)?.0)
+}
+
+/// Keep the authenticated inputs for replication preflight without reopening
+/// the staged files or changing the public check report.
+pub(crate) struct CheckedMetadata {
+    pub(crate) base: Option<CommitInfo>,
+    pub(crate) history_files: u64,
+}
+
+pub(crate) fn check_with_metadata(
+    root: &Path,
+    opts: &CheckOptions,
+) -> Result<(CheckReport, CheckedMetadata)> {
     let t0 = Instant::now();
     let md =
         std::fs::metadata(root).map_err(|e| Error::Invalid(format!("{}: {e}", root.display())))?;
@@ -367,15 +381,19 @@ pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
     // that mixed report and start from the new CURRENT. Never downgrade errors
     // on the final pass, even if another switch races it.
     for attempt in 0..3 {
-        if let Some(mut report) = check_once(root, opts, attempt < 2) {
+        if let Some((mut report, metadata)) = check_once(root, opts, attempt < 2) {
             report.millis = t0.elapsed().as_secs_f64() * 1000.0;
-            return Ok(report);
+            return Ok((report, metadata));
         }
     }
     unreachable!()
 }
 
-fn check_once(root: &Path, opts: &CheckOptions, retry: bool) -> Option<CheckReport> {
+fn check_once(
+    root: &Path,
+    opts: &CheckOptions,
+    retry: bool,
+) -> Option<(CheckReport, CheckedMetadata)> {
     let mut c = Checker::new(root, !opts.quick);
     let observed = c.layout();
     if let Some(gen_name) = c.current.clone() {
@@ -417,9 +435,15 @@ fn check_once(root: &Path, opts: &CheckOptions, retry: bool) -> Option<CheckRepo
     // History upkeep retires generations without switching CURRENT. Retry
     // the entire closure from fresh directory entries, including linked
     // segments. Only a successful proof can clear a failed observation.
+    let mut history_files = 0;
     for attempt in 0..3 {
-        match configuration_history(root, false, &crate::task::Control::none()) {
-            Ok(()) => break,
+        match crate::store::managed_history::administrative_preparation()
+            .and_then(|prep| crate::store::configuration_history::validate_copy(root, false, &prep))
+        {
+            Ok(count) => {
+                history_files = count;
+                break;
+            }
             Err(error) if attempt == 2 => configuration.add(Issue::error(error.to_string())),
             Err(_) => continue,
         }
@@ -459,7 +483,7 @@ fn check_once(root: &Path, opts: &CheckOptions, retry: bool) -> Option<CheckRepo
         .map(|x| x.status)
         .max()
         .unwrap_or(Status::Ok);
-    Some(CheckReport {
+    let report = CheckReport {
         root: root.to_path_buf(),
         mode: if opts.quick { "quick" } else { "full" },
         status,
@@ -471,7 +495,14 @@ fn check_once(root: &Path, opts: &CheckOptions, retry: bool) -> Option<CheckRepo
         warnings: c.checks.iter().map(|x| x.warnings).sum(),
         millis: 0.0,
         checks: c.checks,
-    })
+    };
+    Some((
+        report,
+        CheckedMetadata {
+            base: c.base,
+            history_files,
+        },
+    ))
 }
 
 struct Checker<'a> {

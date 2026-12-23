@@ -1221,8 +1221,8 @@ async fn format6_lowered_backup_reader() {
     .unwrap();
     let repo = fixture::memory_repo().await;
     let mut rejected = Vec::new();
-    for name in ["current", "retained"] {
-        let mut src = if name == "current" {
+    for name in ["current", "datasets", "server", "retained"] {
+        let mut src = if name != "retained" {
             crate::Source::from(db.backup_capture(name).unwrap())
         } else {
             fixture::upd(&db, "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 2 } }");
@@ -1247,16 +1247,31 @@ async fn format6_lowered_backup_reader() {
         let bytes = serde_json::to_vec_pretty(&value).unwrap();
         file.len = bytes.len() as u64;
         file.src = sparkles_core::store::FileSource::Bytes(bytes.into());
-        repo.create(
-            src,
-            &crate::CreateOptions {
-                name: name.into(),
-                dataset_name: "ds".into(),
+        let options = crate::CreateOptions {
+            name: name.into(),
+            dataset_name: "ds".into(),
+            ..Default::default()
+        };
+        let run = matches!(name, "datasets" | "server");
+        if run {
+            let first = Store::open(&temp.path().join(name), Default::default()).unwrap();
+            let valid = crate::CreateOptions {
+                dataset_name: "another".into(),
                 ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+            };
+            repo.create_run(
+                vec![
+                    (first.backup_capture(name).unwrap().into(), valid),
+                    (src, options.clone()),
+                ],
+                (name == "server").then_some(temp.path()),
+                &options,
+            )
+            .await
+            .unwrap();
+        } else {
+            repo.create(src, &options).await.unwrap();
+        }
         let result = repo
             .verify(
                 &[name.into()],
@@ -1269,20 +1284,19 @@ async fn format6_lowered_backup_reader() {
         rejected.push(result.is_err_and(|e| e.message().contains("reader")));
         for check in [CheckLevel::None, CheckLevel::Full] {
             let dest = temp.path().join(format!("{name}-{check:?}"));
-            let result = repo
-                .restore(
-                    name,
-                    &dest,
-                    &RestoreOptions {
-                        check,
-                        ..Default::default()
-                    },
-                )
-                .await;
+            let opts = RestoreOptions {
+                check,
+                ..Default::default()
+            };
+            let result = if run {
+                repo.restore_run(name, &dest, &opts).await.map(|_| ())
+            } else {
+                repo.restore(name, &dest, &opts).await.map(|_| ())
+            };
             rejected.push(result.is_err_and(|e| e.message().contains("reader")) && !dest.exists());
         }
     }
-    assert_eq!(rejected, vec![true; 6]);
+    assert_eq!(rejected, vec![true; 12]);
 }
 
 #[test]

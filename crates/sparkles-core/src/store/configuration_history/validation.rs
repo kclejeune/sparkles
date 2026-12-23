@@ -28,7 +28,7 @@ pub(super) fn validate(
     required: bool,
     require_imported: bool,
     preparation: &Preparation,
-) -> Result<()> {
+) -> Result<u64> {
     preparation.check()?;
     let required = required || require_imported;
     let published = match primary::recorded_root(root, preparation) {
@@ -82,14 +82,18 @@ pub(super) fn validate(
             "copied dataset identity is missing",
         ));
     }
+    let mut history_files = 0u64;
     if let Some(history) = &published {
         let temporary = metadata_preparation(&budget)?;
         let family_id = family.expect("published root requires its real identity");
         // Even a copy with no bound data commits must authenticate the complete
         // current publication and coverage before it can supply a new Head.
-        verify_registry(root, family_id, history, &temporary)?;
+        history_files = verify_registry(root, family_id, history, &temporary)?;
         if let Some(closure) = &imported {
             closure.verify_destination(root, family_id, history, &temporary)?;
+            history_files = imported::reidentify::closure_import_file_count(closure)
+                .and_then(|n| history_files.checked_add(n as u64))
+                .ok_or_else(|| managed_history::unavailable("configuration file count overflow"))?;
         }
     }
     let legacy = !required && published.is_none();
@@ -123,7 +127,8 @@ pub(super) fn validate(
             )?;
         }
     }
-    budget.check()
+    budget.check()?;
+    Ok(history_files)
 }
 
 fn verify_registry(
@@ -131,7 +136,7 @@ fn verify_registry(
     family: uuid::Uuid,
     history: &managed_history::Root,
     preparation: &Preparation,
-) -> Result<()> {
+) -> Result<u64> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Registry {
@@ -177,7 +182,14 @@ fn verify_registry(
             &control,
         )?;
     }
-    preparation.check()
+    preparation.check()?;
+    // resolve authenticates every predecessor down to ordinal one and
+    // the lineage's one coverage document.
+    document
+        .value
+        .ordinal
+        .checked_add(1)
+        .ok_or_else(|| managed_history::unavailable("configuration file count overflow"))
 }
 
 /// The caller's cold allocations remain charged during this synchronous loan.

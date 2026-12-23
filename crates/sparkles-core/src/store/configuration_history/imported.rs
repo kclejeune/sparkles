@@ -395,7 +395,7 @@ fn digest_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn lineage_file(path: &str) -> bool {
+pub(super) fn lineage_file(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("evidence-history/") else {
         return false;
     };

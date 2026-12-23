@@ -992,7 +992,9 @@ pub(in crate::store) fn verify_imported_identity_for_family(
     closure.verify_identity(identity, preparation)
 }
 
-fn closure_import_file_count(closure: &DiskClosure) -> Option<usize> {
+pub(in crate::store::configuration_history) fn closure_import_file_count(
+    closure: &DiskClosure,
+) -> Option<usize> {
     let mut total = 1usize; // evidence-history/origin.json
     for node in &closure.nodes {
         total = total

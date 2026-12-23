@@ -1445,7 +1445,7 @@ impl BackupCapture {
             || path.split_once('/').is_some_and(|(dir, file)| {
                 (dir == super::source_manifests::DIRECTORY
                     && super::source_manifests::file_seq(file).is_some())
-                    || dir == "evidence-history"
+                    || super::configuration_history::capture_path(path)
             })
     }
 

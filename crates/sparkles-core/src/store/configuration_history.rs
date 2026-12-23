@@ -44,17 +44,22 @@ pub(super) fn load_disk_closure_for_family(
     DiskClosure::load_for_family(root, family, preparation)
 }
 
+pub(super) fn capture_path(path: &str) -> bool {
+    imported::lineage_file(path) || imported::imported_path(path)
+}
+
 /// Authenticate copied primary configuration references without opening a writer,
 /// recovering a WAL or publishing the directory. Backup restores call this even
 /// when the caller disabled optional index integrity checking.
-pub(crate) fn validate_copy(root: &Path, required: bool, preparation: &Preparation) -> Result<()> {
+/// Returns the number of authenticated files under evidence-history/.
+pub(crate) fn validate_copy(root: &Path, required: bool, preparation: &Preparation) -> Result<u64> {
     validation::validate(root, required, false, preparation)
 }
 
 /// Like [`validate_copy`], additionally requiring an authenticated format 2
 /// imported origin closure (`evidence-configuration-history/2`).
 pub(crate) fn validate_copy_imported(root: &Path, preparation: &Preparation) -> Result<()> {
-    validation::validate(root, true, true, preparation)
+    validation::validate(root, true, true, preparation).map(|_| ())
 }
 
 #[cfg(test)]

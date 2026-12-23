@@ -288,27 +288,32 @@ impl Repository {
                 .filter(|id| corrupt.contains(**id))
                 .map(|s| s.to_string())
                 .collect();
-            if o.level != VerifyLevel::Exists && miss.is_empty() && bad.is_empty() && !m.is_run() {
-                let dataset = m
-                    .files
-                    .iter()
-                    .find(|f| f.path == "dataset.json")
-                    .ok_or_else(|| BackupError::invalid_backup("files", "missing dataset.json"))?;
-                let bytes = self
-                    .metadata_bytes(dataset, ctl, &security, &mut req)
-                    .await?;
-                let recorded = sparkles_core::commit::captured_dataset_reader(&bytes)?;
-                let mut inventory = crate::manifest::generation_files(m, ctl)?;
-                for generation in crate::manifest::index_generations(m) {
+            if o.level != VerifyLevel::Exists && miss.is_empty() && bad.is_empty() {
+                for m in m.datasets() {
                     ctl.check()?;
-                    let entries = inventory.remove(generation).unwrap_or_default();
-                    let f = entries.get("meta.json").ok_or_else(|| {
-                        BackupError::invalid_backup("files", format!("{generation}/meta.json"))
-                    })?;
-                    let bytes = self.metadata_bytes(f, ctl, &security, &mut req).await?;
-                    let required =
-                        crate::manifest::check_generation(m, generation, &bytes, entries, ctl)?;
-                    crate::manifest::check_reader(generation, recorded, required)?;
+                    let dataset = m
+                        .files
+                        .iter()
+                        .find(|f| f.path == "dataset.json")
+                        .ok_or_else(|| {
+                            BackupError::invalid_backup("files", "missing dataset.json")
+                        })?;
+                    let bytes = self
+                        .metadata_bytes(dataset, ctl, &security, &mut req)
+                        .await?;
+                    let recorded = sparkles_core::commit::captured_dataset_reader(&bytes)?;
+                    let mut inventory = crate::manifest::generation_files(m, ctl)?;
+                    for generation in crate::manifest::index_generations(m) {
+                        ctl.check()?;
+                        let entries = inventory.remove(generation).unwrap_or_default();
+                        let f = entries.get("meta.json").ok_or_else(|| {
+                            BackupError::invalid_backup("files", format!("{generation}/meta.json"))
+                        })?;
+                        let bytes = self.metadata_bytes(f, ctl, &security, &mut req).await?;
+                        let required =
+                            crate::manifest::check_generation(m, generation, &bytes, entries, ctl)?;
+                        crate::manifest::check_reader(generation, recorded, required)?;
+                    }
                 }
             }
             let v = BackupVerify {

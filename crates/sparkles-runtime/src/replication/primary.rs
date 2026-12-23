@@ -1545,3 +1545,94 @@ fn replication_preflight_flat_inventory_and_head() {
         assert_eq!(std::fs::read(stage.join(&f.path)).unwrap(), bytes);
     }
 }
+
+#[test]
+fn replication_preflight_base_quads_without_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = sparkles::store::Store::open(&tmp.path().join("db"), Default::default()).unwrap();
+    let cap = store.streaming_replication_capture("base").unwrap();
+    let mut m = capture_manifest(&cap, "base".into(), "test".into(), 0, None).unwrap();
+    let stage = tmp.path().join("stage");
+    cap.write_to(&stage).unwrap();
+    m.validate_staged(&stage).unwrap();
+    let path = format!("{}/commit.json", m.generation);
+    let mut json: J = serde_json::from_slice(&std::fs::read(stage.join(&path)).unwrap()).unwrap();
+    assert_eq!(json["commit"]["seq"], m.commit.seq);
+    json["commit"]["quads"] = (m.commit.quads + 1).into();
+    let bytes = serde_json::to_vec_pretty(&json).unwrap();
+    std::fs::write(stage.join(&path), &bytes).unwrap();
+    m.files.iter_mut().find(|f| f.path == path).unwrap().size = bytes.len() as u64;
+    let contents = || {
+        m.files
+            .iter()
+            .map(|f| std::fs::read(stage.join(&f.path)).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = contents();
+    assert!(m.validate_staged(&stage).is_err());
+    assert!(!stage.join("replication.json").exists());
+    assert_eq!(contents(), before);
+}
+
+#[test]
+fn replication_preflight_configuration_history_surplus() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    drop(sparkles::store::Store::open(&root, Default::default()).unwrap());
+    let prep =
+        sparkles::access::Preparation::new(sparkles::task::Control::none(), 64 << 20).unwrap();
+    sparkles::migrate::activate_configuration_history(&root, false, &prep).unwrap();
+    let store = sparkles::store::Store::open(&root, Default::default()).unwrap();
+    let cap = store.streaming_replication_capture("history").unwrap();
+    let m = capture_manifest(&cap, "history".into(), "test".into(), 0, None).unwrap();
+    let stage = tmp.path().join("stage");
+    cap.write_to(&stage).unwrap();
+    m.validate_staged(&stage).unwrap();
+    let lineage = m
+        .files
+        .iter()
+        .find_map(|f| f.path.strip_suffix("/coverage.json"))
+        .unwrap();
+    let mut rejected = Vec::new();
+    for path in [
+        "evidence-history/unexpected.json".to_owned(),
+        format!("{lineage}/generations/{}.json", "a".repeat(64)),
+    ] {
+        let file = stage.join(&path);
+        std::fs::write(&file, b"extra").unwrap();
+        let mut declared = m.clone();
+        declared.files.push(CaptureFileEntry {
+            path,
+            kind: "immutable".into(),
+            size: 5,
+        });
+        rejected.push(declared.validate_staged(&stage).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"extra");
+        std::fs::remove_file(file).unwrap();
+    }
+
+    // An imported source may carry prefixes only if its descriptor lists them.
+    let clone = tmp.path().join("clone");
+    store.clone_to(&clone, &Default::default()).unwrap();
+    let imported = sparkles::store::Store::open(&clone, Default::default()).unwrap();
+    let cap = imported.streaming_replication_capture("imported").unwrap();
+    let mut m = capture_manifest(&cap, "imported".into(), "test".into(), 0, None).unwrap();
+    let stage = tmp.path().join("imported");
+    cap.write_to(&stage).unwrap();
+    m.validate_staged(&stage).unwrap();
+    let source = m
+        .files
+        .iter()
+        .find_map(|f| f.path.strip_suffix("/source/dataset.json"))
+        .unwrap();
+    let path = format!("{source}/source/prefixes.json");
+    assert!(!stage.join(&path).exists());
+    std::fs::write(stage.join(&path), b"{}").unwrap();
+    m.files.push(CaptureFileEntry {
+        path,
+        kind: "immutable".into(),
+        size: 2,
+    });
+    rejected.push(m.validate_staged(&stage).is_err());
+    assert_eq!(rejected, [true; 3]);
+}
