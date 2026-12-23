@@ -6680,6 +6680,80 @@ fn reifier_scan_limited<'ctx>(
     Ok((out, complete, reader.probed))
 }
 
+// Short IRI-only triple keys use single-byte lengths. Resolve the three
+// canonical keys directly, avoiding the boxed RDF triple, component clones
+// and key re-encoding. Leave arbitrary varints, literals, blank nodes and
+// damaged framing to the general controlled decoder.
+fn iri_triple(ctx: &Ctx, key: &[u8]) -> Option<[Id; 3]> {
+    let mut rest = key.strip_prefix(b"(")?;
+    let mut parts = [&[][..]; 3];
+    for part in &mut parts {
+        let (&len, tail) = rest.split_first()?;
+        if len >= 128 {
+            return None;
+        }
+        (*part, rest) = tail.split_at_checked(usize::from(len))?;
+        if !crate::id::is_key_iri(part) || std::str::from_utf8(part).is_err() {
+            return None;
+        }
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    // Only use existing store ids. A component unique to a quoted triple
+    // may need a query-local id, allocated on the ordinary path.
+    let [s, p, o] = parts.map(|part| ctx.snap.lookup_key(part));
+    Some([s?, p?, o?])
+}
+
+// Decode one page of base terms by vocabulary block. Sorting the dense
+// ranks allows one front-code walk per block, even if scan order differs
+// from vocabulary order. Scatter back before any query-local interning.
+fn iri_page(ctx: &Ctx, ids: &[Id], out: &mut [Option<[Id; 3]>]) -> Result<()> {
+    const BLOCK: usize = 256;
+    ids.par_chunks(BLOCK)
+        .zip(out.par_chunks_mut(BLOCK))
+        .try_for_each(|(ids, out)| {
+            ctx.check()?;
+            let vocab = &ctx.snap.generation.vocab;
+            let mut order = [(0u64, 0usize); BLOCK];
+            let mut count = 0;
+            for (i, &id) in ids.iter().enumerate() {
+                if id.tag() == crate::id::Tag::Vocab {
+                    order[count] = (vocab.rank_or_end(id).0, i);
+                    count += 1;
+                }
+            }
+            let order = &mut order[..count];
+            order.sort_unstable();
+            let mut ranks = [0u64; BLOCK];
+            let mut n = 0;
+            for &(rank, _) in order.iter() {
+                if n == 0 || ranks[n - 1] != rank {
+                    ranks[n] = rank;
+                    n += 1;
+                }
+            }
+            let credit = ctx.charge(0)?;
+            let mut pos = 0;
+            vocab.get_sorted_checked_in(
+                &ranks[..n],
+                &mut Vec::new(),
+                false,
+                |cap| credit.resize((cap as u64).saturating_mul(2)),
+                |rank, key| {
+                    ctx.check()?;
+                    let hit = iri_triple(ctx, key);
+                    while pos < count && order[pos].0 == rank {
+                        out[order[pos].1] = hit;
+                        pos += 1;
+                    }
+                    Ok(())
+                },
+            )
+        })
+}
+
 /// Decompose RDF 1.2 triple terms: rows whose `t` is not a triple term, or whose
 /// components do not match the constants / already bound variables, are dropped.
 fn unpack(
@@ -6693,24 +6767,56 @@ fn unpack(
     let mut out = Table::new(vars.to_vec());
     let map: Vec<Option<usize>> = vars.iter().map(|v| input.col_of(*v)).collect();
     let mut row = vec![Id::UNDEF; vars.len()];
+    let key_credit = ctx.charge(0)?;
+    const PAGE: usize = 2048;
+    let buffered = input.len() >= 256 && ctx.mem_limit == u64::MAX && ctx.grant().is_none();
+    let slots = if buffered { input.len().min(PAGE) } else { 0 };
+    let _page_credit = ctx.charge((slots * size_of::<Option<[Id; 3]>>()) as u64)?;
+    let mut page = vec![None; slots];
+    let mut scratch = Vec::new();
     for i in 0..input.len() {
         if i % 4096 == 0 {
             ctx.check()?;
         }
         let Some(tc) = tc else { break };
-        let decode = ctx.charge(0)?;
-        let Some(oxrdf::Term::Triple(tr)) = ctx.term_checked_into(input.cols[tc][i], &decode)?
-        else {
-            continue;
+        let id = input.cols[tc][i];
+        let short = if buffered {
+            if i.is_multiple_of(PAGE) {
+                let ids = &input.cols[tc][i..input.len().min(i + PAGE)];
+                page.fill(None);
+                iri_page(ctx, ids, &mut page[..ids.len()])?;
+            }
+            page[i % PAGE]
+        } else if id.tag() == crate::id::Tag::Vocab {
+            let vocab = &ctx.snap.generation.vocab;
+            vocab
+                .get_with_shared_prefix_controlled_in(
+                    vocab.rank_or_end(id).0,
+                    &mut scratch,
+                    |old, need| key_credit.resize((old as u64).saturating_add(need as u64)),
+                    |cap| key_credit.resize(cap as u64),
+                    |_| ctx.check(),
+                    |_, key| Ok(iri_triple(ctx, key)),
+                )?
+                .flatten()
+        } else {
+            None
         };
-        let comps = [
-            ctx.intern_term(&tr.subject.clone().into()),
-            ctx.intern_term(&oxrdf::Term::NamedNode(tr.predicate.clone())),
-            ctx.intern_term(&tr.object),
-        ];
-        drop(tr);
-        drop(decode);
-        ctx.check()?;
+        let comps = if let Some(parts) = short {
+            parts
+        } else {
+            let decode = ctx.charge(0)?;
+            let Some(oxrdf::Term::Triple(tr)) = ctx.term_checked_into(id, &decode)? else {
+                continue;
+            };
+            let comps = [
+                ctx.try_intern_term(&tr.subject.into())?,
+                ctx.try_intern_term(&oxrdf::Term::NamedNode(tr.predicate))?,
+                ctx.try_intern_term(&tr.object)?,
+            ];
+            ctx.check()?;
+            comps
+        };
         for (j, m) in map.iter().enumerate() {
             row[j] = m.map_or(Id::UNDEF, |c| input.cols[c][i]);
         }

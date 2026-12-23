@@ -4489,20 +4489,22 @@ impl<'a> Planner<'a> {
         })
     }
 
-    fn unpack(&self, input: Node, u: UnpackItem) -> Node {
+    fn unpack(&self, input: Node, u: UnpackItem) -> Result<Node> {
         let parts = u.parts.map(|p| match p {
             PT::C(id) => PathEnd::Const(id),
             PT::V(v) => PathEnd::Var(v),
         });
-        let desc = format!(
-            "{} = <<( {} )>>",
-            self.pt_str(&PT::V(u.t)),
-            u.parts
-                .iter()
-                .map(|p| self.pt_str(p))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+        let desc = self.triple_term_desc(PT::V(u.t), "=", u.parts)?;
+        self.admit_payload(|layout| {
+            // The child keeps its original payload. The wrapper owns the
+            // child slot and copies the metadata before adding up to three
+            // new component variables.
+            let width = input.vars.len().saturating_add(3).max(4);
+            layout.slots::<Node>(1)?;
+            layout.slots::<VarId>(width.saturating_mul(4))?;
+            layout.slots::<VarId>(input.sorted.len())?;
+            layout.map::<VarId, f64>(input.dist.capacity().saturating_add(3))
+        })?;
         let mut n = Node::unary(Kind::Unpack { t: u.t, parts }, input, desc);
         for p in u.parts {
             if let PT::V(v) = p
@@ -4514,7 +4516,7 @@ impl<'a> Planner<'a> {
             }
         }
         n.est *= 0.9;
-        n
+        Ok(n)
     }
 
     /// Fuse eligible `(reifier, rdf:reifies, <<( s p o )>>)` triple patterns in a single
@@ -4717,7 +4719,7 @@ impl<'a> Planner<'a> {
                 layout.slots::<VarId>(var_len * 2)?;
                 layout.map::<VarId, f64>(var_len)
             })?;
-            let desc = self.reifier_scan_desc(t.t[0], u.parts)?;
+            let desc = self.triple_term_desc(t.t[0], "rdf:reifies", u.parts)?;
 
             let materialize_iri = |pt: PT| -> Result<Option<Arc<str>>> {
                 let PT::C(id) = pt else {
@@ -4773,11 +4775,11 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    fn reifier_scan_desc(&self, reifier: PT, parts: [PT; 3]) -> Result<String> {
+    fn triple_term_desc(&self, reifier: PT, op: &str, parts: [PT; 3]) -> Result<String> {
         let mut active = self.branch_payload.borrow_mut();
         let Some(held) = active.as_mut() else {
             return Ok(format!(
-                "{} rdf:reifies <<( {} {} {} )>>",
+                "{} {op} <<( {} {} {} )>>",
                 self.pt_str(&reifier),
                 self.pt_str(&parts[0]),
                 self.pt_str(&parts[1]),
@@ -4787,7 +4789,9 @@ impl<'a> Planner<'a> {
         let preparation = held.preparation().clone();
         let mut text = PreparationText::new(&preparation)?;
         self.write_checked_plan_term(&mut text, &preparation, reifier)?;
-        text.push_str(" rdf:reifies <<( ")?;
+        text.push_str(" ")?;
+        text.push_str(op)?;
+        text.push_str(" <<( ")?;
         self.write_checked_plan_term(&mut text, &preparation, parts[0])?;
         text.push_str(" ")?;
         self.write_checked_plan_term(&mut text, &preparation, parts[1])?;
@@ -5813,7 +5817,28 @@ impl<'a> Planner<'a> {
             Vec::new()
         };
         for t in triples.iter() {
-            let (options, credit) = self.scan_options(t)?.into_parts();
+            let (mut options, credit) = self.scan_options(t)?.into_parts();
+            // The private variable for a triple term is bound by its producing
+            // scan. Expose shared components before partitioning the BGP into
+            // connected components. Otherwise an asserted fact and its
+            // annotations can form a Cartesian product before Unpack tests
+            // equality. Keep unshared terms late so selective joins still
+            // reduce decoding work. Nested terms become eligible in turn.
+            while let Some(i) = unpacks.iter().position(|u| {
+                options.first().is_some_and(|n| n.vars.contains(&u.t))
+                    && u.parts.iter().any(|p| {
+                        matches!(p, PT::V(_))
+                            && triples
+                                .iter()
+                                .any(|other| !std::ptr::eq(t, other) && other.t.contains(p))
+                    })
+            }) {
+                let u = unpacks.remove(i);
+                for option in &mut options {
+                    let scan = std::mem::replace(option, Node::empty(Vec::new()));
+                    *option = self.unpack(scan, u.clone())?;
+                }
+            }
             if let Some(credit) = credit {
                 scan_storage
                     .as_mut()
@@ -5965,7 +5990,7 @@ impl<'a> Planner<'a> {
         // decompose triple terms once their variable is bound (outer before nested)
         while let Some(i) = unpacks.iter().position(|u| result.vars.contains(&u.t)) {
             let u = unpacks.remove(i);
-            result = self.unpack(result, u);
+            result = self.unpack(result, u)?;
             result = self.place_retained(result, &mut filters, true)?;
         }
         for d in dependent {
@@ -11543,6 +11568,109 @@ mod reifier_checked_planning_tests {
     use crate::store::{Store, StoreOptions};
     use crate::task::Control;
     use oxrdf::NamedNode;
+
+    // Match scripts/bench-scale/scale_rdfstar.py, including SplitMix64 seed 42.
+    fn combined_base_and_qual(n: usize, rounds: usize) -> std::time::Duration {
+        use std::fmt::Write;
+        const PREFIX: &str = "PREFIX wd: <http://www.wikidata.org/entity/>
+PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+PREFIX pq: <http://www.wikidata.org/prop/qualifier/>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+";
+        let mut state = 42u64;
+        let mut draw = |bound: u64| {
+            state = state.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            (z ^ (z >> 31)) % bound
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let mut data = format!("{PREFIX}INSERT DATA {{\n");
+        for i in 0..n {
+            let fact = format!("wd:Q{} wdt:P108 wd:Q{}", 10000 + i, 100 + i % 50);
+            let start = 1995 + draw(28);
+            let end = start + 1 + draw(10);
+            let role =
+                ["engineer", "researcher", "manager", "director", "analyst"][draw(5) as usize];
+            let src = 9001 + draw(5);
+            writeln!(
+                data,
+                r#"{fact} .
+_:r{i} rdf:reifies <<( {fact} )>> ;
+  pq:P580 {start} ; pq:P582 {end} ; pq:P3831 "{role}" ; prov:wasDerivedFrom wd:Q{src} ."#
+            )
+            .unwrap();
+        }
+        data.push('}');
+        let opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+        update(&store, &data, &opts).unwrap();
+        store.compact().unwrap();
+        let q = format!(
+            "{PREFIX}
+SELECT ?person ?org ?role ?src WHERE {{
+  ?person wdt:P108 ?org .
+  ?r rdf:reifies <<( ?person wdt:P108 ?org )>> ;
+     pq:P3831 ?role ;
+     prov:wasDerivedFrom ?src .
+}}
+ORDER BY ASC(?person) ASC(?org) ASC(?role) ASC(?src)
+LIMIT 500"
+        );
+        let mut samples = Vec::new();
+        for _ in 0..rounds {
+            let start = std::time::Instant::now();
+            let result = crate::sparql::query(store.snapshot(), &q, &opts).unwrap();
+            samples.push(start.elapsed());
+            if rounds > 1 && samples.len() == rounds {
+                fn timings(info: &crate::sparql::exec::PlanInfo) {
+                    eprintln!(
+                        "{} rows={} ms={:.3}",
+                        info.operator, info.actual_rows, info.time_ms
+                    );
+                    for child in &info.children {
+                        timings(child);
+                    }
+                }
+                timings(result.plan());
+            }
+            fn check(info: &crate::sparql::exec::PlanInfo, n: usize) {
+                assert!(info.actual_rows <= n as i64, "{info:?}");
+                for child in &info.children {
+                    check(child, n);
+                }
+            }
+            check(result.plan(), n);
+            let rows = result.rows().unwrap();
+            assert_eq!(rows.len(), n.min(500));
+            for (i, row) in rows.into_iter().enumerate() {
+                assert_eq!(
+                    row.values()[0].as_ref().unwrap().to_string(),
+                    format!("<http://www.wikidata.org/entity/Q{}>", 10000 + i)
+                );
+            }
+        }
+        samples.sort_unstable();
+        samples[rounds / 2]
+    }
+
+    #[test]
+    fn reifier_combined_join_has_linear_intermediates() {
+        combined_base_and_qual(64, 1);
+    }
+
+    #[test]
+    #[ignore = "timing gate for a quiet optimized build"]
+    fn reifier_combined_5000_latency() {
+        let median = combined_base_and_qual(5000, 11);
+        eprintln!("combined base and qualifier median {median:?}");
+        assert!(median < std::time::Duration::from_millis(10));
+    }
 
     #[test]
     fn checked_reifier_fusion_admits_before_allocating_and_avoids_copy_when_rejected() {
