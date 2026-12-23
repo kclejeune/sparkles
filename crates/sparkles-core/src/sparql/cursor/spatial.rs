@@ -751,7 +751,7 @@ impl SpatialKnn {
         use crate::sparql::plan::PathEnd;
 
         const RUNS_SHOWN: usize = 4;
-        const ERROR_BATCH: usize = 4096;
+        use crate::geo::knn::{ERROR_BATCH, offer_nearest};
 
         let Kind::SpatialKnn(spec) = &self.node.kind else {
             unreachable!("a spatial knn node")
@@ -807,7 +807,7 @@ impl SpatialKnn {
             self.finished = true;
             return Ok(None);
         };
-        let batch_target = spec.k.saturating_mul(2).max(64);
+        let batch_target = crate::geo::knn::batch_target(spec.k);
 
         loop {
             ctx.check()?;
@@ -840,19 +840,14 @@ impl SpatialKnn {
                             && let Some(d) = key
                             && need > 0
                         {
-                            if st.best.len() < need {
-                                if st.best.len() == st.best.capacity() {
-                                    let next_best = st.best.capacity().saturating_mul(2).max(8);
-                                    let add = next_best.saturating_sub(st.best.capacity()) as u64
-                                        * size_of::<DistKey>() as u64;
-                                    let projected = st.retained_bytes().saturating_add(add);
-                                    st.charge.resize(projected)?;
-                                }
-                                st.best.push(DistKey(d));
-                            } else if st.best.peek().is_some_and(|m| d < m.0) {
-                                st.best.pop();
-                                st.best.push(DistKey(d));
+                            if st.best.len() < need && st.best.len() == st.best.capacity() {
+                                let next_best = st.best.capacity().saturating_mul(2).max(8);
+                                let add = next_best.saturating_sub(st.best.capacity()) as u64
+                                    * size_of::<DistKey>() as u64;
+                                let projected = st.retained_bytes().saturating_add(add);
+                                st.charge.resize(projected)?;
                             }
+                            offer_nearest(&mut st.best, need, d);
                         }
                     }
                     st.update_charge()?;

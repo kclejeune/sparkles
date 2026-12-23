@@ -52,7 +52,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Template runs kept for EXPLAIN.
 const RUNS_SHOWN: usize = 4;
 /// Rows whose distance is an error handed to the template at once.
-const ERROR_BATCH: usize = 4096;
+pub(crate) const ERROR_BATCH: usize = 4096;
+
+pub(crate) fn batch_target(k: usize) -> usize {
+    k.saturating_mul(2).max(64)
+}
+
+/// Both drivers reserve any heap growth before offering a distance.
+/// Equal distances remain eligible for the template's remaining keys.
+pub(crate) fn offer_nearest(best: &mut BinaryHeap<Key>, need: usize, distance: f64) {
+    if best.len() < need {
+        best.push(Key(distance));
+    } else if best.peek().is_some_and(|m| distance < m.0) {
+        best.pop();
+        best.push(Key(distance));
+    }
+}
 
 /// A distance ordered for the heap of the nearest keys (`total_cmp`).
 #[derive(Clone, Copy, PartialEq)]
@@ -246,18 +261,13 @@ pub(crate) fn spatial_knn_materialized<'ctx>(
     let need = spec.k.saturating_sub(errors);
     if need > 0 {
         let can_prune_top_k = spec.can_prune_top_k(ctx);
-        let batch = spec.k.saturating_mul(2).max(64);
+        let batch = batch_target(spec.k);
         let mut pending: Vec<[Id; 3]> = Vec::new();
         // the `need` smallest keys so far (the largest on top)
         let mut best: BinaryHeap<Key> = BinaryHeap::new();
         let take = |keys: Vec<Option<f64>>, best: &mut BinaryHeap<Key>| {
             for k in keys.into_iter().flatten() {
-                if best.len() < need {
-                    best.push(Key(k));
-                } else if best.peek().is_some_and(|m| k < m.0) {
-                    best.pop();
-                    best.push(Key(k));
-                }
+                offer_nearest(best, need, k);
             }
         };
         let graph = shape.graph_filter(&spec.scan);

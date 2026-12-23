@@ -145,6 +145,34 @@ fn assert_parity_checked(
     if expect_non_empty {
         assert!(!expected.is_empty(), "fixture returned 0 rows for `{body}`");
     }
+    // Exercise the paid whole drain separately from row-by-row decoding.
+    // Decode after the cursor is gone, including a single adopted batch.
+    for batch_rows in [3, 4096] {
+        let cur = select_cursor(
+            snap.clone(),
+            &q,
+            &opts,
+            &CursorOptions {
+                batch_rows,
+                fallback: FallbackPolicy::RejectMaterialization,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!cur.plan().has_materialization());
+        let paid = cur.collect().unwrap();
+        assert_eq!(paid.variables(), eager.variables());
+        let got = bag(paid
+            .rows()
+            .unwrap()
+            .iter()
+            .map(|r| r.values().to_vec())
+            .collect());
+        assert_eq!(
+            got, expected,
+            "paid spatial drain at {batch_rows} for {body}"
+        );
+    }
     for batch_rows in [1, 2, 3, 4096] {
         let (got, plan, work_stream) = drain_strict(snap, &q, &opts, batch_rows);
         assert_eq!(
