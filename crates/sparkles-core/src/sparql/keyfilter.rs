@@ -3249,6 +3249,14 @@ mod tests {
             let str_v = || call(Function::Str, vec![Expr::Var(v)]);
             let cases: Vec<(Vec<Expr>, bool)> = vec![
                 (
+                    vec![call(Function::Regex, vec![str_v(), lit("^STRAẞE")])],
+                    false,
+                ),
+                (
+                    vec![call(Function::Contains, vec![str_v(), lit("İstanbul")])],
+                    false,
+                ),
+                (
                     vec![call(Function::Contains, vec![Expr::Var(v), lit("Quantum")])],
                     true,
                 ),

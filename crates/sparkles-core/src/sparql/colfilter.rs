@@ -1849,6 +1849,21 @@ mod tests {
     }
 
     #[test]
+    fn mixed_chunk_boundaries_preserve_scalar_errors() {
+        let (_s, ctx) = make_ctx();
+        let x = ctx.var("x");
+        let mut values = vec![Id::from_f64(1.0).unwrap(); 4 * CHUNK_LEN + 1];
+        values[CHUNK_LEN - 1] = Id::from_f64(-0.0).unwrap();
+        values[CHUNK_LEN] = Id::from_f64(f64::NAN).unwrap();
+        values[3 * CHUNK_LEN] = Id::UNDEF;
+        let t = table_from_cols(vec![x], vec![values]);
+        for f in ["?x = 0.0e0", "?x > 0.0e0", "!(?x < 0.0e0)"] {
+            let (used, fast, fallback) = assert_matches_scalar(&ctx, &t, &parse_filter(&ctx, f), f);
+            assert!(used && fast > 0 && fallback > 0, "{f}: {fast}/{fallback}");
+        }
+    }
+
+    #[test]
     fn doubles_clean_and_special_ieee_values() {
         let (_s, ctx) = make_ctx();
         let vx = ctx.var("x");

@@ -1171,6 +1171,73 @@ mod construct_id_dedup_tests {
     }
 
     #[test]
+    fn describe_dedup_and_truncation_span_resource_batches() {
+        use crate::sparql::describe::{DescribeMode, StoredHandler};
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                b"<urn:a> <urn:p> 1, 2 . <urn:b> <urn:p> 3, 4 .".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let handler = Arc::new(
+            StoredHandler::new(
+                "query:copy".into(),
+                crate::sparql::parse_query(
+                    "CONSTRUCT { ?resource <urn:copy> ?o } WHERE { ?resource <urn:p> ?o }",
+                    None,
+                    &[],
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let q = "DESCRIBE ?s WHERE { VALUES ?s { <urn:a> <urn:b> <urn:a> } }";
+        for mode in DescribeMode::ALL
+            .into_iter()
+            .chain([DescribeMode::parse("query:copy").unwrap()])
+        {
+            for limit in [None, Some(3)] {
+                let mut opts = QueryOptions {
+                    no_cache: true,
+                    ..Default::default()
+                };
+                if matches!(mode, DescribeMode::Query(_)) {
+                    opts.describe_handler = Some(handler.clone());
+                }
+                opts.describe.mode = mode.clone();
+                opts.describe.max_triples = limit;
+                let eager = query(store.snapshot(), q, &opts).unwrap();
+                let expected = eager
+                    .triples()
+                    .iter()
+                    .cloned()
+                    .map(|t| t.in_graph(GraphName::DefaultGraph))
+                    .collect::<HashSet<_>>();
+                assert_eq!(expected.len(), limit.unwrap_or(4) as usize);
+                assert_eq!(eager.describe_truncated, limit.is_some());
+                for batch_rows in [1, 3] {
+                    let options = CursorOptions {
+                        batch_rows,
+                        ..Default::default()
+                    };
+                    let mut cursor = graph_cursor(store.snapshot(), q, &opts, &options).unwrap();
+                    let mut got = HashSet::new();
+                    while let Some(batch) = cursor.next_batch().unwrap() {
+                        for quad in batch.quads() {
+                            assert!(got.insert(quad.clone()), "duplicate {quad}");
+                        }
+                    }
+                    assert_eq!(got, expected);
+                    assert_eq!(cursor.describe_truncated(), eager.describe_truncated);
+                    assert_eq!(cursor.status(), CursorStatus::Complete);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn construct_differential_triples_quads_invalid_and_local_terms() {
         let store = Store::in_memory(StoreOptions::default());
         let mut trig = String::new();

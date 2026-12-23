@@ -10584,3 +10584,131 @@ fn distinct_bind_and_sort_agree_across_demands() {
         }
     }
 }
+
+#[test]
+fn path_endpoints_match_an_independent_traversal() {
+    let s = store(0);
+    let edges = [(0, 1), (1, 2), (2, 0), (1, 3), (2, 3), (3, 3)];
+    let mut triples = String::from("<urn:n4> <urn:other> <urn:n4> .\n");
+    for (a, b) in edges {
+        triples.push_str(&format!("<urn:n{a}> <urn:p> <urn:n{b}> .\n"));
+    }
+    let data = format!("{triples} GRAPH <urn:g> {{ {triples} }}");
+    s.load(&[Source::from_bytes(data.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+    s.compact().unwrap();
+    let term = |i| {
+        Some(Term::NamedNode(
+            oxrdf::NamedNode::new(format!("urn:n{i}")).unwrap(),
+        ))
+    };
+    for inverse in [false, true] {
+        for zero in [false, true] {
+            let path = format!(
+                "{}<urn:p>{}",
+                if inverse { "^" } else { "" },
+                if zero { "*" } else { "+" }
+            );
+            let endpoints = |seed| {
+                let mut seen = BTreeSet::new();
+                if zero {
+                    seen.insert(seed);
+                }
+                let mut todo = vec![seed];
+                while let Some(node) = todo.pop() {
+                    for (a, b) in edges {
+                        let (from, to) = if inverse { (b, a) } else { (a, b) };
+                        if node == from && seen.insert(to) {
+                            todo.push(to);
+                        }
+                    }
+                }
+                seen
+            };
+            for (seeds, pattern) in [
+                ((0..5).collect::<Vec<_>>(), format!("?a {path} ?b")),
+                (
+                    vec![0, 0, 4],
+                    format!("VALUES ?a {{ <urn:n0> <urn:n0> <urn:n4> }} ?a {path} ?b"),
+                ),
+                (
+                    (0..5).collect(),
+                    format!("GRAPH <urn:g> {{ ?a {path} ?b }}"),
+                ),
+            ] {
+                let q = format!("SELECT ?a ?b WHERE {{ {pattern} }} ORDER BY ?a ?b");
+                let mut expected = Vec::new();
+                for seed in seeds {
+                    for end in endpoints(seed) {
+                        expected.push(vec![term(seed), term(end)]);
+                    }
+                }
+                assert_eq!(
+                    bag(compare_demands(&s, &q, &QueryOptions::default())),
+                    bag(expected),
+                    "{q}"
+                );
+            }
+            for seed in [0, 3, 4] {
+                let q = format!("SELECT ?b WHERE {{ <urn:n{seed}> {path} ?b }} ORDER BY ?b");
+                let expected = endpoints(seed)
+                    .into_iter()
+                    .map(|i| vec![term(i)])
+                    .collect::<Rows>();
+                assert_eq!(
+                    compare_demands(&s, &q, &QueryOptions::default()),
+                    expected,
+                    "{q}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn paid_whole_morsels_preserve_work_warnings_and_grants() {
+    use sparkles_core::sparql::pool::QueryPool;
+    let s = store(63);
+    for q in [
+        "SELECT DISTINCT ?y WHERE { ?s <urn:p> ?x BIND(FLOOR(?x / 3) AS ?y) } ORDER BY ?y",
+        "SELECT DISTINCT ?s ?a ?b ?c ?d ?e WHERE { ?s <urn:p> ?a VALUES (?b ?c ?d ?e) { (1 2 3 UNDEF) (1 2 3 UNDEF) } } ORDER BY ?s",
+        "SELECT ?s ?x ?y WHERE { ?s <urn:p> ?x OPTIONAL { ?s <urn:p> ?y FILTER (1 / ?y > 0) } } ORDER BY ?s",
+        "SELECT ?s WHERE { ?s <urn:p> ?x MINUS { VALUES ?other { 1 2 UNDEF } } } ORDER BY ?s",
+    ] {
+        let whole = query(s.snapshot(), q, &QueryOptions::default()).unwrap();
+        let mut work = None;
+        for (threads, batch_rows, batch_bytes) in [(1, 1, 256), (3, 17, 80), (1, 4096, 65536)] {
+            let pool = QueryPool::new(32 << 20);
+            let opts = QueryOptions {
+                no_cache: true,
+                pool: Some(pool.clone()),
+                ..Default::default()
+            };
+            let options = CursorOptions {
+                batch_bytes,
+                ..options(batch_rows)
+            };
+            let paid = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    let cursor = select_cursor(s.snapshot(), q, &opts, &options).unwrap();
+                    assert!(!cursor.plan().has_materialization());
+                    assert_eq!(cursor.stats().rows_produced, 0);
+                    cursor.collect().unwrap()
+                });
+            assert_eq!(paid.variables(), whole.variables());
+            assert_eq!(paid.application_rows(), whole.application_rows(), "{q}");
+            assert_eq!(paid.plan().warnings, whole.plan().warnings);
+            assert_eq!(
+                paid.rows_produced,
+                *work.get_or_insert(paid.rows_produced),
+                "{q}"
+            );
+            assert!(pool.granted() > 0);
+            drop(paid);
+            assert_eq!(pool.granted(), 0, "{q}");
+        }
+    }
+}
