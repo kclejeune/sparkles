@@ -10836,9 +10836,15 @@ fn lexical_cross_resumes_without_caching_filtered_pairs_as_a_product() {
     let want = eager(s.snapshot(), q, &opts).1;
     assert_eq!(want.len(), 60);
     demand_note(&s, q, &opts, &want, "lexical candidates", false);
-    opts.max_rows_produced = Some(500);
-    assert_eq!(eager(s.snapshot(), q, &opts).1, want);
-    demand_note(&s, q, &opts, &want, "lexical candidates", true);
+    // The product alone fits 900 rows. The two input scans cost another
+    // 60, leaving too little work for an unfiltered cross.
+    for limit in [900, 959, 500] {
+        opts.max_rows_produced = Some(limit);
+        let result = query(s.snapshot(), q, &opts).unwrap();
+        assert_eq!(result.application_rows(), want);
+        assert!(format!("{:?}", result.plan()).contains("string equality candidates"));
+        demand_note(&s, q, &opts, &want, "lexical candidates", true);
+    }
     let body = "{ ?s <urn:l> ?a . ?t <urn:r> ?b FILTER (?a = ?b) }";
     let limited = format!("SELECT ?s ?t WHERE {body} LIMIT 1");
     let first = eager(s.snapshot(), &limited, &QueryOptions::default()).1;
@@ -10949,11 +10955,11 @@ fn counted_bind_checks_input_and_charges_only_produced_rows() {
     use sparkles_core::sparql::pool::QueryPool;
     use std::sync::atomic::AtomicU64;
     let s = store(0);
-    let values = "-1 1 ".repeat(600);
-    let q = format!(
-        "SELECT ?k (COUNT(*) AS ?n) WHERE {{ VALUES ?x {{ {values} }} BIND(ABS(?x) AS ?k) }} GROUP BY ?k"
-    );
-    let run = |stream, max_rows, limit| {
+    let run = |stream, max_rows, limit, values: &str| {
+        let values = values.repeat(600);
+        let q = format!(
+            "SELECT ?k (COUNT(*) AS ?n) WHERE {{ VALUES ?x {{ {values} }} BIND(ABS(?x) AS ?k) }} GROUP BY ?k"
+        );
         let work = Arc::new(AtomicU64::new(0));
         let pool = QueryPool::new(4 << 20);
         let opts = QueryOptions {
@@ -10964,23 +10970,29 @@ fn counted_bind_checks_input_and_charges_only_produced_rows() {
             pool: Some(pool.clone()),
             ..Default::default()
         };
+        let mut emitted = 0;
         let result = if stream {
             select_cursor(s.snapshot(), &q, &opts, &options(1)).and_then(|mut cur| {
                 let mut rows = Vec::new();
                 while let Some(b) = cur.next_batch()? {
+                    emitted += b.len();
                     rows.push(b.row(0)?.values().to_vec());
                 }
                 Ok(rows)
             })
         } else {
-            query(s.snapshot(), &q, &opts).map(|r| r.application_rows())
+            query(s.snapshot(), &q, &opts).map(|r| {
+                let rows = r.application_rows();
+                emitted = rows.len();
+                rows
+            })
         };
         assert_eq!(pool.granted(), 0);
         let result = result.map_err(|e| match e {
             Error::BudgetExceeded(b) => (b.kind, b.limit, b.requested),
             e => panic!("{e}"),
         });
-        (result, work.load(Ordering::Relaxed))
+        (result, emitted, work.load(Ordering::Relaxed))
     };
     for (max_rows, limit) in [
         (Some(3), 2),
@@ -10990,15 +11002,27 @@ fn counted_bind_checks_input_and_charges_only_produced_rows() {
         (None, 1201),
         (None, 1202),
         (None, 1203),
+        (None, 1204),
+        (None, 1205),
+        (None, 1206),
         (None, 2399),
         (None, 2400),
         (None, 2401),
         (None, 3000),
     ] {
-        assert_eq!(
-            run(true, max_rows, limit),
-            run(false, max_rows, limit),
-            "{max_rows:?} / {limit}"
-        );
+        for values in ["-1 1 ", "-1 2 "] {
+            let expected = run(false, max_rows, limit, values);
+            if values == "-1 2 " && limit == 1203 {
+                assert_eq!(
+                    expected,
+                    (Err((BudgetKind::RowsProduced, 1203, 1204)), 0, 1202)
+                );
+            }
+            assert_eq!(
+                run(true, max_rows, limit, values),
+                expected,
+                "{max_rows:?} / {limit} / {values}"
+            );
+        }
     }
 }

@@ -77,7 +77,8 @@ pub(super) struct Group {
     pub(super) grouping: Grouping,
     pub(super) unfinished: Vec<(usize, usize)>,
     pub(super) counted_bind: bool,
-    counts: Option<PendingBuffer>,
+    // Retain the complete cardinality even after the last batch leaves the buffer.
+    counts: Option<(usize, PendingBuffer)>,
     loaded: bool,
     /// The input's variables, which spilled rows keep.
     input: Vec<VarId>,
@@ -88,14 +89,20 @@ pub(super) struct Group {
     pub(super) passes: usize,
 }
 
-/// Only projections and simple aliases preserve a counted result unchanged.
-pub(super) fn counted_output(mut op: &Operator) -> bool {
+/// Projections and simple aliases preserve the complete counted result.
+pub(super) fn counted_output(mut op: &Operator) -> Option<usize> {
     use crate::sparql::expr::Expr;
-    while matches!(&op.state, State::Unary(n) if matches!(n.kind, Kind::Project(_) | Kind::Extend(_, Expr::Var(_))))
-    {
-        op = &op.children[0];
+    loop {
+        match &op.state {
+            State::Group(g) => return g.counts.as_ref().map(|(rows, _)| *rows),
+            State::Unary(n)
+                if matches!(n.kind, Kind::Project(_) | Kind::Extend(_, Expr::Var(_))) =>
+            {
+                op = &op.children[0];
+            }
+            _ => return None,
+        }
     }
-    matches!(&op.state, State::Group(g) if g.counts.is_some())
 }
 
 impl Group {
@@ -189,8 +196,9 @@ impl Group {
                 .push_str(" [groups counted once per distinct BIND input]");
         }
         let mut pending = PendingBuffer::default();
+        let rows = out.table.len;
         pending.set(out);
-        self.counts = Some(pending);
+        self.counts = Some((rows, pending));
         Ok(())
     }
 
@@ -256,7 +264,7 @@ impl Group {
         if std::mem::take(&mut self.counted_bind) {
             self.try_counts(ctx, child, vars)?;
         }
-        if let Some(counts) = &mut self.counts {
+        if let Some((_, counts)) = &mut self.counts {
             return counts.take_batch(ctx, cap);
         }
         loop {

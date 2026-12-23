@@ -3905,8 +3905,8 @@ struct Operator {
     bind_reuse: Option<Box<bind::Reuse>>,
     /// Whether the operator and those below it released what they hold for reading.
     released: bool,
-    /// Whether the operator's rows stay out of the produced-row count, because an eager
-    /// operator that runs this tree counts them as its own.
+    /// An enclosing eager operator accounts for these rows, or a counted
+    /// result has already paid for every batch at the first pull.
     uncounted: bool,
     /// A count consumes multiplicities, which are never produced rows.
     /// A cached answer has also already accounted for its rows.
@@ -4562,12 +4562,16 @@ impl Operator {
             && let Some(keys) = exec::string_cross_hint(&node)
         {
             let cross = &node.children[0];
-            let product = cross.children[0].est * cross.children[1].est;
+            let left = cross.children[0].est;
+            let right = cross.children[1].est;
+            let product = left * right;
             let bound = ctx
                 .max_rows
                 .min(ctx.rows_within_budget(cross.vars.len() + 1));
             let remaining = ctx.max_rows_produced.saturating_sub(ctx.rows_produced());
-            ((product > bound as f64 || product > remaining as f64)
+            // Eager checks the product after producing both inputs. Here
+            // neither scan has run, so include their work in the estimate.
+            ((product > bound as f64 || left + right + product > remaining as f64)
                 && exec::plain_cross_input(ctx, &cross.children[0])?
                 && exec::plain_cross_input(ctx, &cross.children[1])?)
             .then_some(keys)
@@ -5836,7 +5840,20 @@ impl Operator {
                             | State::Expand(_)
                     )
                 {
-                    ctx.produced(b.table.len)?;
+                    // The whole tally exists before its first pull. Admit the group,
+                    // then each alias and projection in full, as eager execution
+                    // does. A later page must neither pay again nor reveal a
+                    // prefix before a higher operator's work refusal.
+                    if ctx.max_rows_produced != u64::MAX
+                        && self.rows == b.table.len
+                        && let Some(total) = group::counted_output(self)
+                    {
+                        ctx.check_output_rows(total)?;
+                        ctx.produced(total)?;
+                        self.uncounted = true;
+                    } else {
+                        ctx.produced(b.table.len)?;
+                    }
                 }
                 // a fallback counts the rows it emitted; `materializedRows` holds its table
                 self.info.actual_rows = self.rows.min(i64::MAX as usize) as i64;
@@ -6450,17 +6467,6 @@ impl Operator {
                     let Some(mut b) = self.children[0].next(ctx, input_options, demand)? else {
                         return Ok(None);
                     };
-                    // A counted group has already admitted its output. Its
-                    // aliases and projection each produce that same batch.
-                    // As in eager execution, a refused output is never work.
-                    if ctx.max_rows_produced != u64::MAX
-                        && !self.uncounted
-                        && !self.skip_row_accounting
-                        && matches!(node.kind, Kind::Project(_) | Kind::Extend(_, Expr::Var(_)))
-                        && group::counted_output(&self.children[0])
-                    {
-                        ctx.check_output_rows(b.table.len)?;
-                    }
                     if let Kind::Project(vars) = &node.kind {
                         b.project(vars)?;
                         self.done = self.children[0].done;
