@@ -2740,6 +2740,7 @@ fn o4_r2_union_retry_after_right_probe_refusal_matches_fresh() {
     );
     let mut c = circuit(&s, &q);
     assert!(!c.root.has_recompute());
+    let old_snap = s.snapshot();
     let before = result(&c);
     let applied = c.applied;
     let published = c.version.clone().unwrap();
@@ -2755,12 +2756,20 @@ fn o4_r2_union_retry_after_right_probe_refusal_matches_fresh() {
     assert_eq!(c.applied, applied);
     assert!(Arc::ptr_eq(&published, c.version.as_ref().unwrap()));
     assert_eq!(result(&c), before);
+    // A partially advanced circuit must refuse checkpointing until it rebuilds.
+    assert!(matches!(
+        c.encode(&old_snap),
+        Err(sparkles_core::Error::Corrupt(_))
+    ));
 
     c.set_local_limit(None);
     let retry = c.advance(&delta, &Control::none()).unwrap();
     assert_eq!(result(&c), result(&circuit(&s, &q)));
     assert!(matches!(retry, Advance::Reset(diff) if diff.len() == 1 && diff[0].1 == 1));
     assert_eq!(c.applied, s.snapshot().commit);
+    // Once rebuilt, checkpointing succeeds again.
+    let encoded = c.encode(&s.snapshot()).expect("encode after rebuild");
+    assert!(!encoded.is_empty());
     // The retried left branch must also have exactly one copy to retract.
     upd(&s, &format!("{PREFIX}DELETE DATA {{ :new :age 42 }}")).unwrap();
     step(&s, &mut c);

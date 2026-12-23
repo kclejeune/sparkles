@@ -2047,6 +2047,11 @@ impl Circuit {
         &self,
         snap: &Snapshot,
     ) -> Result<(Vec<u8>, super::budget::ScratchLease)> {
+        if self.rebuild_pending {
+            return Err(Error::Corrupt(
+                "cannot checkpoint an incremental view pending rebuild after a failed pass".into(),
+            ));
+        }
         let mut w = Writer::with_admission(snap, &self.terms, self.scratch_lease());
         w.zset(&self.result)?;
         self.root.save(&mut w)?;
