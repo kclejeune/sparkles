@@ -144,6 +144,9 @@ pub struct Window {
     stale: bool,
     /// a kept key is not totally ordered: each changing pass rebuilds the rows
     partial: bool,
+    /// A full input scan established total ordering beyond the kept rows.
+    /// Existing checkpoints only describe the prefix.
+    prefix_ready: bool,
     serial: u64,
     /// the moves of the latest pass, when `positions` is set
     pub moves: Option<Moves>,
@@ -167,6 +170,7 @@ impl Window {
             total: 0,
             stale: false,
             partial: false,
+            prefix_ready: false,
             serial: 0,
             moves: None,
             refills: 0,
@@ -526,6 +530,10 @@ impl Window {
     /// total, a consistent state, and the runtime then fails the view, which a rebuild
     /// starts again from `init`.
     fn fill(&mut self, p: &mut Pass, rows: Changes, keep: bool) -> Result<()> {
+        self.fill_rows(p, rows, keep, false)
+    }
+
+    fn fill_rows(&mut self, p: &mut Pass, rows: Changes, keep: bool, prefix: bool) -> Result<()> {
         p.check_control()?;
         let cap = usize::try_from(self.cap()).unwrap_or(usize::MAX);
         let width = self.inner.schema.len();
@@ -593,6 +601,16 @@ impl Window {
             }
         }
         drop(index);
+        if prefix {
+            // The maintained delta already removed every lost copy. A LIMIT
+            // can cut through any tied run, including copies of a survivor.
+            // Keep its identity and at least its remaining weight. Every
+            // omitted row orders no earlier than the last row in the prefix.
+            total = self.total;
+            for (n, entry) in counts.iter_mut().zip(&self.kept) {
+                *n = (*n).max(entry.w);
+            }
+        }
         #[cfg(test)]
         RECONCILED.with(|c| c.set(c.get().max(counts.len())));
         // the sort's positions and slots, and the empty input's state
@@ -627,6 +645,7 @@ impl Window {
         }
         self.total = total;
         self.partial = partial;
+        self.prefix_ready = !partial;
         self.trim();
         let next_state = self.build_bytes(p)?;
         p.commit_window_state(next_state, base_state)?;
@@ -678,7 +697,7 @@ impl Window {
             match at {
                 Some(i) => {
                     let retained = counts[i].min(self.kept[i].w);
-                    extra[i] = extra[i].saturating_add(full - retained);
+                    extra[i] = extra[i].saturating_add((full - retained).max(0));
                 }
                 None => {
                     let next_cap = sparkles_budget::sizes::vec_grown(
@@ -752,6 +771,83 @@ impl Window {
     fn per_row(&self) -> u64 {
         (std::mem::size_of::<Entry>() + self.keys.len() * std::mem::size_of::<SortKey>()) as u64
             + row_bytes(self.inner.schema.len())
+    }
+
+    /// Ask for the whole ordered prefix including OFFSET and the reserve.
+    /// ORDER BY runs before projection so a projected duplicate still
+    /// contributes one position per match. Only a stateless scan can reuse
+    /// the maintained total without reinitializing any child operators.
+    fn refill_prefix(&self, p: &mut Pass) -> Result<Option<Changes>> {
+        use spargebra::algebra::{Expression, GraphPattern as G, OrderExpression};
+        use spargebra::term::{NamedNodePattern, TermPattern};
+        let super::Op::Project(project) = &self.inner.op else {
+            return Ok(None);
+        };
+        let Some(bgp) = project.inner.as_bgp() else {
+            return Ok(None);
+        };
+        let G::Bgp { patterns } = &bgp.source else {
+            return Ok(None);
+        };
+        let [triple] = patterns.as_slice() else {
+            return Ok(None);
+        };
+        let (TermPattern::Variable(s), NamedNodePattern::NamedNode(pred), TermPattern::Variable(o)) =
+            (&triple.subject, &triple.predicate, &triple.object)
+        else {
+            return Ok(None);
+        };
+        if !self.prefix_ready
+            || !p.prov.is_none()
+            || p.inference.is_some()
+            || p.new.union_default_graph
+            || project.cols.iter().any(Option::is_none)
+            || self.keys.is_empty()
+        {
+            return Ok(None);
+        }
+        let Ok(length) = usize::try_from(self.cap()) else {
+            return Ok(None);
+        };
+        // Both this algebra and evaluate's SELECT wrapper overlap. The
+        // query engine charges its own TopK through the child grant.
+        let name = |col: usize| &p.vars[self.inner.schema[col] as usize];
+        let bytes = self.keys.iter().fold(
+            4 * std::mem::size_of::<G>()
+                + std::mem::size_of_val(triple)
+                + s.as_str().len()
+                + o.as_str().len()
+                + pred.as_str().len(),
+            |sum, &(col, _)| {
+                sum.saturating_add(std::mem::size_of::<OrderExpression>() + name(col).len())
+            },
+        );
+        let mut plan = p.scratch_lease();
+        let projection = self.inner.schema.iter().fold(0usize, |sum, &col| {
+            sum.saturating_add(std::mem::size_of::<oxrdf::Variable>() + p.vars[col as usize].len())
+        });
+        plan.try_reserve(bytes.saturating_mul(2).saturating_add(projection) as u64)?;
+        let expression = self
+            .keys
+            .iter()
+            .map(|&(col, asc)| {
+                let e = Expression::Variable(oxrdf::Variable::new_unchecked(name(col).clone()));
+                if asc {
+                    OrderExpression::Asc(e)
+                } else {
+                    OrderExpression::Desc(e)
+                }
+            })
+            .collect();
+        let ordered = G::Slice {
+            inner: Box::new(G::OrderBy {
+                inner: Box::new(bgp.source.clone()),
+                expression,
+            }),
+            start: 0,
+            length: Some(length),
+        };
+        p.evaluate(&ordered, &self.inner.schema, None).map(Some)
     }
 
     fn inner_init(&mut self, p: &mut Pass) -> Result<Changes> {
@@ -893,9 +989,12 @@ impl Window {
             // the reserve ran out: the input's own operators give its rows again
             self.refills += 1;
             let rmark = p.output_lease_mark();
-            let rows = self.inner_init(p)?;
+            let (rows, prefix) = match self.refill_prefix(p)? {
+                Some(rows) => (rows, true),
+                None => (self.inner_init(p)?, false),
+            };
             let r_leases = p.take_output_leases_since(rmark);
-            self.fill(p, rows, true)?;
+            self.fill_rows(p, rows, true, prefix)?;
             drop(r_leases);
         }
         self.diff(p, old_lease, old)
@@ -1005,6 +1104,7 @@ impl Window {
         self.total = 0;
         self.stale = false;
         self.partial = false;
+        self.prefix_ready = false;
         self.moves = None;
     }
 
@@ -1061,6 +1161,7 @@ impl Window {
         self.held = held;
         self.total = total;
         self.stale = true;
+        self.prefix_ready = held == total;
         self.moves = None;
         Ok(())
     }

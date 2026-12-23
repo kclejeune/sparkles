@@ -1222,3 +1222,74 @@ fn cache_admission_accounts_for_graph_iri_metadata_and_shacl_blocked() {
     assert!(!roomy_cache.has_shacl_entry());
     assert_eq!(pool.domain_stats().retained_reserved, 0);
 }
+
+#[test]
+fn cold_proof_checkpoint_recovers_exactness_and_rejects_corruption() {
+    use crate::{Extras, Incremental, Profile, ReasonOptions, materialize_incremental};
+    use sparkles_core::sparql::update::update;
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(dir.path(), Default::default()).unwrap();
+    let store = open();
+    let edit = |s: &Store, body: &str| {
+        update(
+            s,
+            &format!("PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> {body}"),
+            &Default::default(),
+        )
+        .unwrap();
+    };
+    edit(
+        &store,
+        "INSERT DATA { <urn:i> a <urn:A>, <urn:B> . <urn:A> rdfs:subClassOf <urn:C> . <urn:B> rdfs:subClassOf <urn:C> . <urn:C> rdfs:subClassOf <urn:D> . <urn:D> rdfs:subClassOf <urn:C> }",
+    );
+    let run = |s: &Store, since, max| {
+        let cache = Cache::default();
+        let r = materialize_incremental(
+            s,
+            &Profile::RdfsSimple,
+            &Extras::default(),
+            Incremental {
+                since,
+                cache: Some(&cache),
+            },
+            &ReasonOptions {
+                witnesses: Some(max),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (
+            r.receipt.unwrap().commit.seq,
+            r.witnesses.unwrap().built,
+            cache,
+        )
+    };
+    let target = oxrdf::Triple::new(
+        oxrdf::NamedNode::new_unchecked("urn:i"),
+        rdf::TYPE.into_owned(),
+        oxrdf::NamedNode::new_unchecked("urn:D"),
+    );
+    let (seq, built, cache) = run(&store, None, 1);
+    assert!(built && cache.witnesses(&target).unwrap().annotation.truncated);
+    let path = dir.path().join(crate::witness::persist::FILE);
+    assert!(path.exists());
+    drop((cache, store));
+    let store = open();
+    edit(&store, "DELETE DATA { <urn:i> a <urn:B> }");
+    let (mut seq, built, cache) = run(&store, Some(seq), 1);
+    assert!(!built);
+    let recovered = cache.witnesses(&target).unwrap().annotation;
+    assert!(!recovered.truncated);
+    assert_eq!(recovered.witnesses.len(), 1);
+    drop(cache);
+    for pos in [8, 12, 90, 100, 105] {
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[pos] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let (next, built, cache) = run(&store, Some(seq), 1);
+        assert!(built);
+        assert_eq!(cache.witnesses(&target).unwrap().annotation, recovered);
+        seq = next;
+    }
+    assert!(run(&store, Some(seq), 2).1);
+}

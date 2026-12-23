@@ -360,6 +360,9 @@ impl Runtime {
             if !d.complete || d.snapshot.commit != applied {
                 return None;
             }
+            if let Some(delta) = st.circuit.resume_bgp(&d, &self.control()) {
+                return Some(delta);
+            }
             let old = d.old().ok()?;
             let mut c = st.fresh(st.circuit.inference.clone()).ok()?;
             c.set_runtime_pool(self.pool.clone(), self.circuit_parent());
@@ -549,7 +552,9 @@ mod resume_unwind_tests {
             Some(pool.clone()),
         );
         rt.set_host(Arc::new(OpenHost));
-        let q = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
+        // Keep this on the fallback path. A bare BGP now replays the delta
+        // directly and never allocates the temporary circuit under test.
+        let q = "SELECT ?s ?o WHERE { ?s <urn:p> ?o FILTER(isIRI(?s)) }";
         let live1 = rt.live(&store, q, None, &LiveOptions::default()).unwrap();
 
         // Advance past `c1` and clear history so resuming after `c1` takes the fallback

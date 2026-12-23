@@ -1440,9 +1440,20 @@ pub(crate) fn previous(
     }
     budget.check()?;
     let closure = reconstruct(snap, terms, &changes, &generalized, run_ids, budget)?;
+    let witnesses = witnesses.and_then(|max| {
+        crate::witness::persist::Scope {
+            store,
+            snap,
+            commit: since,
+            rules: digest,
+            inputs,
+        }
+        .load(root, max, budget, opts.cancel.as_deref())
+        .ok()
+    });
     Ok(Previous {
         closure,
-        witnesses: None,
+        witnesses,
         generalized,
         changes,
         source: "store",
@@ -2150,6 +2161,20 @@ pub(crate) fn keep(
         .graph
         .try_reserve_rows((live / 64).max(1024), (live / 16).max(4096))?;
     budget.check_peak()?;
+    if saved.is_some()
+        && let (Some(root), Some(w)) = (store.root(), witnesses.as_ref())
+    {
+        let scope = crate::witness::persist::Scope {
+            store,
+            snap: &snap,
+            commit: snap.commit,
+            rules: digest,
+            inputs,
+        };
+        if let Err(error) = scope.save(root, w) {
+            tracing::debug!("skipping optional proof checkpoint: {error}");
+        }
+    }
     // Drop any obsolete kept entry before migrating onto the cache's retained budget so
     // replacing a closure does not incur a 2x retained-pool peak or leave a stale entry
     // pinned when the new closure does not fit.
@@ -2604,7 +2629,12 @@ pub(crate) fn save(
 /// Remove the saved state (the inferred graph was cleared).
 pub(crate) fn remove_saved(store: &Store) {
     if let Some(root) = store.root() {
-        for f in [SAVED_META, SAVED_BIN, SAVED_LOG] {
+        for f in [
+            SAVED_META,
+            SAVED_BIN,
+            SAVED_LOG,
+            crate::witness::persist::FILE,
+        ] {
             let _ = std::fs::remove_file(root.join(f));
         }
     }

@@ -997,13 +997,15 @@ impl ShexEngine {
             }
         };
         // the results before the write at the region's nodes, from the head's typing
-        let Some(before_map) = incremental::associations(
+        let mut selectors = members.take_selectors();
+        let Some(before_map) = incremental::indexed_associations(
             &m.map,
             &c.view,
             Some(pre_data),
             members.nodes(),
             walk,
             output.budget(),
+            &mut selectors,
         )?
         else {
             return Ok(Propagation::Budget);
@@ -1194,16 +1196,18 @@ impl ShexEngine {
             let term = incremental::decode(&output, id)?;
             nodes.push((id, term), |bytes| output.budget().reserve(bytes))?;
         }
+        let mut selectors = None;
         let mut run = |snap: &Arc<Snapshot>,
                        st: &Option<(ValidateOptions, DataGraph)>|
          -> sparkles_core::Result<Option<ResultMap>> {
-            let Some(map) = incremental::associations(
+            let Some(map) = incremental::indexed_associations(
                 &m.map,
                 &c.view,
                 st.as_ref().map(|s| &s.1),
                 nodes.values.iter().map(|(id, term)| (*id, term.as_term())),
                 &mut walk,
                 output.budget(),
+                &mut selectors,
             )?
             else {
                 return Ok(None);

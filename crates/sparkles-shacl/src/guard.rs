@@ -637,7 +637,7 @@ impl ShaclEngine {
         &self,
         c: &Candidate<'_>,
         loaded: &Loaded,
-        exact: &Exact,
+        exact: Exact,
         changes: &[[Id; 3]],
         t0: Instant,
         deadline: Instant,
@@ -739,8 +739,17 @@ impl ShaclEngine {
         let post_runs = run(
             post.as_mut(),
             selected
-                .iter()
-                .map(|(&si, (s, _))| (si, s.clone()))
+                .iter_mut()
+                .map(|(&si, (s, _))| {
+                    // With no before results only the selection kind is
+                    // needed later. Move the focus lists into the engine.
+                    let sel = if empty && let Sel::Nodes(nodes) = s {
+                        Sel::Nodes(std::mem::take(nodes))
+                    } else {
+                        s.clone()
+                    };
+                    (si, sel)
+                })
                 .collect(),
             None,
         )?;
@@ -759,7 +768,7 @@ impl ShaclEngine {
         };
         let mut before_runs = pre_runs.iter();
         let mut counts = exact.counts;
-        let mut per_shape = exact.per_shape.clone();
+        let mut per_shape = exact.per_shape;
         let mut focus = 0u64;
         for ((si, (sel, stored)), run) in selected.into_iter().zip(&post_runs) {
             let after = counts_of(&run.results);
@@ -801,7 +810,7 @@ impl ShaclEngine {
                 commit: c.base.commit + 1,
                 counts,
                 per_shape,
-                focus: exact.focus.clone(),
+                focus: exact.focus,
             },
         }))
     }
@@ -869,7 +878,7 @@ impl ShaclEngine {
             changes.push([s, p, o]);
         }
         drop(selected);
-        match self.incremental(c, loaded, &exact, &changes, t0, deadline)? {
+        match self.incremental(c, loaded, exact, &changes, t0, deadline)? {
             Ok(checked) => Ok(checked),
             Err(f) => full(f),
         }

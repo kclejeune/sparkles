@@ -544,7 +544,7 @@ type FocusEntry = ((bool, Id, Option<Id>), u32, bool);
 /// merges with focus selectors and absent terms in original map order.
 /// No speculative dictionary IDs cross a candidate boundary.
 #[derive(Default)]
-struct Selectors {
+pub(super) struct Selectors {
     fixed: AdmittedVec<(Id, u32)>,
     other: AdmittedVec<u32>,
     focus: AdmittedVec<FocusEntry>,
@@ -622,7 +622,6 @@ impl Selectors {
     ) -> sparkles_core::Result<bool> {
         let entries = &mut self.focus.values;
         let hits = &mut self.hits;
-        hits.values.clear();
         let check = walk.check;
         for (subject, perm) in [(true, Perm::Spo), (false, Perm::Osp)] {
             if entries.is_empty()
@@ -719,7 +718,8 @@ impl Selectors {
 
 /// The associations of `map` at `nodes` (ids and terms of the state after the write)
 /// in the state `data` reads (`None`: no data graph).
-pub(super) fn associations<'a>(
+#[cfg(test)]
+fn associations<'a>(
     map: &'a ShapeMap,
     view: &Snapshot,
     data: Option<&DataGraph>,
@@ -727,16 +727,33 @@ pub(super) fn associations<'a>(
     walk: &mut Walk<'_>,
     budget: &OutputBudget,
 ) -> sparkles_core::Result<Option<AdmittedMap>> {
+    indexed_associations(map, view, data, nodes, walk, budget, &mut None)
+}
+
+/// Both sides use the candidate vocabulary. Reuse only the selector
+/// index and recompute incident matches in each graph independently.
+pub(super) fn indexed_associations<'a>(
+    map: &'a ShapeMap,
+    view: &Snapshot,
+    data: Option<&DataGraph>,
+    nodes: impl IntoIterator<Item = (Id, &'a Term)>,
+    walk: &mut Walk<'_>,
+    budget: &OutputBudget,
+    index: &mut Option<Selectors>,
+) -> sparkles_core::Result<Option<AdmittedMap>> {
     let mut out = AdmittedMap::new(budget)?;
     let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
     let mut here = AdmittedVec::default();
-    let mut selectors = Selectors::new(map, view, walk, budget)?;
+    if index.is_none() {
+        *index = Some(Selectors::new(map, view, walk, budget)?);
+    }
+    let selectors = index.as_mut().unwrap();
     for (id, term) in nodes {
         (walk.check)()?;
         here.values.clear();
         if !node_associations(
             map,
-            &mut selectors,
+            selectors,
             view,
             data,
             (id, term),
@@ -787,6 +804,7 @@ fn node_associations(
         }
     };
     let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
+    selectors.hits.values.clear();
     if !selectors.focus.values.is_empty()
         && let Some(data) = data
         && !selectors.incident(id, data, walk, budget)?
@@ -908,6 +926,10 @@ impl<'a> Region<'a> {
         #[cfg(test)]
         observe_cached(self.cached());
         Ok(true)
+    }
+
+    pub fn take_selectors(&mut self) -> Option<Selectors> {
+        self.selectors.take()
     }
 
     /// The decoded members in id order.

@@ -153,6 +153,27 @@ fn merge_defaults(gp: &mut GraphPattern, extra: &[String]) -> bool {
     }
 }
 
+// A default BGP and its linear wrappers use no arrangements. Keep explicit
+// datasets, graph scopes, hidden blank slots and correlated probes on their
+// existing paths. The pass resolves the extra graph IDs again on each edit.
+fn default_bgp(pattern: &GraphPattern) -> bool {
+    use spargebra::{algebra::GraphPattern as G, term::TermPattern};
+    match pattern {
+        G::Project { inner, .. } => default_bgp(inner),
+        G::Filter { inner, expr } => !crate::compile::has_exists(expr) && default_bgp(inner),
+        G::Bgp { patterns } => {
+            !patterns.is_empty()
+                && patterns.iter().all(|t| {
+                    !matches!(t.subject, TermPattern::BlankNode(_))
+                        && !matches!(t.object, TermPattern::BlankNode(_))
+                })
+        }
+        _ => false,
+    }
+}
+
+pub(crate) const MERGE_LIMIT: usize = 8;
+
 /// The same RDFS algebra as an ordinary read, compiled against the snapshot
 /// that initializes the circuit. Unsupported leaves keep the exact engine path.
 pub(crate) fn inferred_plan(
@@ -160,7 +181,8 @@ pub(crate) fn inferred_plan(
     inf: &Inference,
     snap: &Snapshot,
     control: &sparkles_core::task::Control,
-) -> Result<Option<crate::Compiled>> {
+    unannotated: bool,
+) -> Result<Option<(crate::Compiled, bool)>> {
     use spargebra::Query;
     if snap.union_default_graph || query.dataset().is_some() {
         return Ok(None);
@@ -172,6 +194,17 @@ pub(crate) fn inferred_plan(
         | Query::Ask { pattern, .. } => pattern,
         Query::Describe { .. } => return Ok(None),
     };
+    if unannotated
+        && inf.rdfs.is_none()
+        && (1..=MERGE_LIMIT).contains(&inf.default_graph_extra.len())
+        && default_bgp(pattern)
+        && let Ok(mut plan) = crate::compile(query, None)
+        && plan.root.is_stateless()
+    {
+        control.check()?;
+        plan.footprint = inf.data_footprint(pattern, false, snap)?;
+        return Ok(Some((plan, true)));
+    }
     if let Some(rdfs) = &inf.rdfs {
         let schema = rdfs.schema_controlled(snap, &mut || control.check())?;
         *pattern = rewrite(pattern, &schema);
@@ -183,5 +216,5 @@ pub(crate) fn inferred_plan(
     let Ok(plan) = crate::compile(&q, None) else {
         return Ok(None);
     };
-    Ok((!plan.root.has_recompute()).then_some(plan))
+    Ok((!plan.root.has_recompute()).then_some((plan, false)))
 }

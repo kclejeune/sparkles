@@ -883,3 +883,29 @@ fn an_unmoved_window_publishes_its_previous_table() {
         "a pinned reader"
     );
 }
+
+#[test]
+fn refill_keeps_partial_copies_across_offset_and_later_deletions() {
+    let s = Store::in_memory(StoreOptions::default());
+    let batch = |from: u32, to: u32| {
+        (from..to)
+            .map(|i| triple(i, if i < 350 { 1 } else { 2 }))
+            .collect::<Vec<_>>()
+            .join(" . ")
+    };
+    upd(&s, &format!("INSERT DATA {{ {} }}", batch(0, 400)));
+    let mut c = circuit(
+        &s,
+        "SELECT ?v WHERE { ?s :v ?v } ORDER BY ?v LIMIT 10 OFFSET 5",
+    );
+    upd(&s, &format!("DELETE DATA {{ {} }}", batch(0, 104)));
+    step(&s, &mut c);
+    assert_eq!(window_op(&c).refills, 1);
+    assert_eq!(window(&c), ["1"; 10]);
+    upd(&s, &format!("DELETE DATA {{ {} }}", batch(104, 341)));
+    step(&s, &mut c);
+    assert_eq!(
+        window(&c),
+        ["1", "1", "1", "1", "2", "2", "2", "2", "2", "2"]
+    );
+}

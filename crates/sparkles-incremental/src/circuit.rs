@@ -320,6 +320,7 @@ pub struct Circuit {
     pub inference: Option<Arc<Inference>>,
     pub(crate) inferred_query: Option<Arc<spargebra::Query>>,
     pub(crate) inferred_plan: bool,
+    pub(crate) merged_bgp: bool,
     /// how the circuit's aggregates treat errors (`None`: the snapshot's reading); a
     /// runtime sets the dataset's
     pub aggregate_errors: Option<sparkles_core::sparql::AggregateErrors>,
@@ -580,6 +581,7 @@ impl Circuit {
             inference: None,
             inferred_query: None,
             inferred_plan: false,
+            merged_bgp: false,
             aggregate_errors: None,
             pattern: c.pattern,
             dataset: c.dataset,
@@ -1581,7 +1583,17 @@ impl Circuit {
         p.budget = Some(budget_handle);
         p.pool = pool;
         p.base = self.base.clone();
-        if !self.inferred_plan {
+        if self.merged_bgp {
+            let mut ids = [Id::UNDEF; crate::inference::MERGE_LIMIT];
+            for (slot, graph) in ids
+                .iter_mut()
+                .zip(&self.inference.as_ref().unwrap().default_graph_extra)
+            {
+                *slot = p.new.lookup_iri(graph).unwrap_or(Id::UNDEF);
+            }
+            p.merged_graphs = Some(ids);
+        }
+        if !self.inferred_plan || self.merged_bgp {
             p.inference = self.inference.clone();
         }
         if let Some(m) = self.aggregate_errors {
@@ -1779,10 +1791,12 @@ impl Circuit {
     /// its state. Recovery only uses a schema at the checkpoint's own commit.
     pub(crate) fn prepare_inference(&mut self, snap: &Snapshot, control: &Control) -> Result<()> {
         if let (Some(query), Some(inf)) = (&self.inferred_query, &self.inference) {
-            let plan = crate::inference::inferred_plan(query, inf, snap, control)?;
+            let plan =
+                crate::inference::inferred_plan(query, inf, snap, control, self.prov.is_none())?;
+            self.merged_bgp = plan.as_ref().is_some_and(|(_, merged)| *merged);
             self.inferred_plan = plan.is_some();
             let plan = match plan {
-                Some(plan) => plan,
+                Some((plan, _)) => plan,
                 None => crate::compile(query, Some(inf.reason()))?,
             };
             let planned = Self::new(plan, self.access.clone());
@@ -2755,6 +2769,90 @@ impl Circuit {
         let stats = p.stats;
         drop(p);
         self.finish_delta_pass(res, snap, stats, remapped)
+    }
+
+    /// Resume an unrestricted subscriber from the cell's immutable BGP
+    /// plan. A single pattern needs no joins against the old snapshot.
+    /// The cell's frontier, term dictionary and result stay untouched.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn resume_bgp(
+        &self,
+        d: &DeltaSet,
+        control: &Control,
+    ) -> Option<(Vec<(Vec<Option<Term>>, i64)>, super::budget::ScratchLease)> {
+        let snap = self.snap.as_ref()?;
+        if !d.complete
+            || d.snapshot.commit != self.applied
+            || snap.commit != self.applied
+            || !Arc::ptr_eq(&snap.generation, &d.snapshot.generation)
+            || d.snapshot.union_default_graph
+            || snap.union_default_graph
+            || self.inference.is_some()
+            || self.access.is_some()
+            || self.dataset.is_some()
+            || self.evidence_mask.is_some()
+            || !self.prov.is_none()
+            || self.kind != Kind::Select
+        {
+            return None;
+        }
+        let (bgp, cols) = match &self.root.op {
+            Op::Project(project) => (project.inner.as_bgp()?, Some(project.cols.as_slice())),
+            Op::Bgp(bgp) => (&**bgp, None),
+            _ => return None,
+        };
+        // Keep the replay bounded. A wider plan uses the old-snapshot
+        // fallback, as does a delta with too many derivations to sort.
+        let changed = d.added.len().saturating_add(d.removed.len());
+        if bgp.pats.len() != 1 || changed > crate::live::QUEUE_ROWS.min(4096) {
+            return None;
+        }
+        let mut scratch = self.scratch_lease();
+        // One resolved pattern, four binding slots, the output lease
+        // vector and the previous output buffer during geometric growth.
+        let overlap = changed * std::mem::size_of::<(Row, i64)>();
+        scratch.try_reserve((1024 + overlap) as u64).ok()?;
+        let vis = Vis::new(None, snap);
+        let mut terms = Terms::default();
+        let mut pass = Pass::new(
+            d.snapshot.clone(),
+            None,
+            &d.added,
+            &d.removed,
+            &mut terms,
+            &vis,
+            None,
+            control,
+            &self.vars,
+        );
+        pass.budget = Some(self.budget.handle());
+        pass.max_memory_bytes = self.max_memory_bytes;
+        let mut rows = bgp.delta_rows(&mut pass).ok()?;
+        let cmp = |a: &Row, b: &Row| match cols {
+            Some(cols) => cols
+                .iter()
+                .flatten()
+                .map(|&i| a[i])
+                .cmp(cols.iter().flatten().map(|&i| b[i])),
+            None => a.cmp(b),
+        };
+        rows.sort_unstable_by(|a, b| cmp(&a.0, &b.0));
+        let mut lease = self.scratch_lease();
+        let slot = std::mem::size_of::<(Vec<Option<Term>>, i64)>();
+        lease.try_reserve((rows.len() * slot) as u64).ok()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for group in rows.chunk_by(|a, b| cmp(&a.0, &b.0).is_eq()) {
+            control.check().ok()?;
+            let weight = group.iter().map(|r| r.1).sum::<i64>();
+            if weight != 0 {
+                out.push((
+                    self.decode_row_budgeted(snap, cols, &group[0].0, &mut lease)
+                        .ok()?,
+                    weight,
+                ));
+            }
+        }
+        Some((out, lease))
     }
 
     #[allow(clippy::type_complexity)]

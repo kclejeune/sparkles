@@ -439,3 +439,40 @@ fn dependency_fix_region_holds_credit_until_drop_and_releases_on_refusal() {
     drop(output);
     assert_eq!(pool.granted(), 0);
 }
+
+#[test]
+fn reused_selector_index_drops_incident_hits_between_graphs() {
+    let (_, snap, _) = fixture("ex:a ex:p ex:hub .");
+    let graph = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+    let a = id(&snap, "a");
+    let term = snap.term(a).unwrap();
+    let map = ShapeMap(vec![
+        Association {
+            node: NodeSelector::Focus {
+                subject: None,
+                predicate: oxrdf::NamedNode::new_unchecked("http://ex.org/p"),
+                object: None,
+                focus_is_subject: true,
+            },
+            shape: crate::ShapeLabel::Start,
+        };
+        17
+    ]);
+    let output = crate::shapemap::output_root(&snap, &Default::default(), None).unwrap();
+    let mut index = None;
+    for (data, expected) in [(Some(&graph), 1), (None, 0), (Some(&graph), 1)] {
+        let mut walk = Walk::new(10, 100, &|| Ok(()));
+        let found = indexed_associations(
+            &map,
+            &snap,
+            data,
+            [(a, &term)],
+            &mut walk,
+            output.budget(),
+            &mut index,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.map.0.len(), expected);
+    }
+}

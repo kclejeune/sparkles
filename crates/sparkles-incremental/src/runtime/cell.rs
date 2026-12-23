@@ -219,7 +219,9 @@ impl Slot {
         h.update([u8::from(union_default_graph)]);
         if let Some(i) = &self.circuit.inference {
             h.update(i.key().as_bytes());
-            if self.circuit.inferred_plan {
+            if self.circuit.merged_bgp {
+                h.update(b"\0merged-bgp-v1\0");
+            } else if self.circuit.inferred_plan {
                 h.update(b"\0compiled-inference-v1\0");
             }
         }

@@ -211,6 +211,7 @@ pub struct Pass<'a> {
     pub base: Option<oxiri::Iri<String>>,
     /// the dataset's inference, which evaluations read with
     pub inference: Option<Arc<super::inference::Inference>>,
+    pub(crate) merged_graphs: Option<[Id; super::inference::MERGE_LIMIT]>,
     /// how the circuit's aggregates treat errors, the dataset's reading
     pub aggregate_errors: sparkles_core::sparql::AggregateErrors,
     /// the annotation the circuit keeps (spec F13 §5)
@@ -322,6 +323,7 @@ impl<'a> Pass<'a> {
             output_leases: Vec::new(),
             base: None,
             inference: None,
+            merged_graphs: None,
             aggregate_errors,
             prov: super::prov::Provenance::None,
             facts: None,
@@ -653,7 +655,10 @@ impl<'a> Pass<'a> {
         mut f: impl FnMut([Id; 4], bool) -> Result<bool>,
     ) -> Result<()> {
         let snap = self.snap(w);
-        let (perm, prefix) = scan_prefix(s, p, o, g);
+        // A merge needs triple-major order even for an entirely unbound
+        // pattern. A GSPO prefix would omit its other graphs.
+        let merged = matches!(g, GraphSel::Default) && self.merged_graphs.is_some();
+        let (perm, prefix) = scan_prefix(s, p, o, if merged { GraphSel::Named } else { g });
         let mut stop = false;
         let mut each = |q: [Id; 4]| -> Result<bool> {
             self.tick()?;
@@ -667,6 +672,7 @@ impl<'a> Pass<'a> {
             }
             let g_ok = match g {
                 GraphSel::Exact(x) => q[3] == x,
+                GraphSel::Default if merged => self.union_member(q[3]),
                 GraphSel::Default => q[3] == Id::DEFAULT_GRAPH,
                 GraphSel::Named => q[3] != Id::DEFAULT_GRAPH,
             };
@@ -700,6 +706,21 @@ impl<'a> Pass<'a> {
         )
     }
 
+    pub(crate) fn union_selection(&self) -> GraphSel {
+        if self.merged_graphs.is_some() {
+            GraphSel::Default
+        } else {
+            GraphSel::Named
+        }
+    }
+
+    fn union_member(&self, graph: Id) -> bool {
+        match &self.merged_graphs {
+            Some(ids) => graph == Id::DEFAULT_GRAPH || ids.contains(&graph),
+            None => graph != Id::DEFAULT_GRAPH,
+        }
+    }
+
     /// Whether snapshot `w` holds a visible quad `(s, p, o)` in a named graph: the
     /// triple is in the union default graph.
     pub fn in_union(&self, w: Which, t: [Id; 3]) -> Result<bool> {
@@ -709,7 +730,7 @@ impl<'a> Pass<'a> {
             Some(t[0]),
             Some(t[1]),
             Some(t[2]),
-            GraphSel::Named,
+            self.union_selection(),
             &mut |_| {
                 found = true;
                 Ok(false)
@@ -733,7 +754,7 @@ impl<'a> Pass<'a> {
             let mut out = Vec::new();
             for q in self.added.iter().chain(self.removed.iter()) {
                 self.tick()?;
-                if q[3] == Id::DEFAULT_GRAPH {
+                if !self.union_member(q[3]) {
                     continue;
                 }
                 let t = [q[0], q[1], q[2]];

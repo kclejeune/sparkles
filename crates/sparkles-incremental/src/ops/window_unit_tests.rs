@@ -756,3 +756,27 @@ fn skipped_pass_releases_admitted_window_moves() {
         Some(remaining + move_bytes)
     );
 }
+
+#[test]
+fn bounded_prefix_preserves_tied_survivors_and_total() {
+    let s = Store::in_memory(StoreOptions::default());
+    upd(&s, &format!("INSERT DATA {{ {} }}", ints(0, 500, |_| 1)));
+    let mut c = circuit(
+        &s,
+        "SELECT ?s WHERE { ?s :v ?v } ORDER BY ?v LIMIT 10 OFFSET 5",
+    );
+    with_pass(&mut c, &Control::none(), None, |w, p| {
+        w.kept.truncate(7);
+        w.held = 7;
+        let survivors = w.kept.iter().map(|e| e.serial).collect::<Vec<_>>();
+        let rows = w.refill_prefix(p).unwrap().unwrap();
+        assert_eq!(rows.len(), 115);
+        w.fill_rows(p, rows, true, true).unwrap();
+        assert_eq!((w.held, w.total), (115, 500));
+        assert_eq!(
+            w.kept.iter().take(7).map(|e| e.serial).collect::<Vec<_>>(),
+            survivors
+        );
+        assert!(w.kept.iter().all(|e| e.w == 1));
+    });
+}

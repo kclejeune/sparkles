@@ -175,7 +175,7 @@ impl Bgp {
             Slot::Var(v) => R::Var(*v),
             Slot::Const(t) => p.constant(t).map_or(R::Never, R::Id),
         };
-        let union = p.new.union_default_graph;
+        let union = p.new.union_default_graph || p.merged_graphs.is_some();
         self.pats
             .iter()
             .map(|pt| RPat {
@@ -279,6 +279,11 @@ impl Bgp {
         f: &mut dyn FnMut([Id; 4]) -> Result<()>,
     ) -> Result<()> {
         let (s, pr, o, g) = bounds;
+        let g = if matches!(rp.g, RG::Union) {
+            p.union_selection()
+        } else {
+            g
+        };
         let mut best: Option<[Id; 4]> = None;
         p.scan(w, s, pr, o, g, &mut |q| {
             if !matches!(rp.g, RG::Union) {
@@ -686,6 +691,10 @@ impl Bgp {
     }
 
     pub fn delta(&mut self, p: &mut Pass) -> Result<Changes> {
+        self.delta_rows(p)
+    }
+
+    pub(crate) fn delta_rows(&self, p: &mut Pass) -> Result<Changes> {
         let mut out = Changes::new();
         if p.added.is_empty() && p.removed.is_empty() {
             return Ok(out);

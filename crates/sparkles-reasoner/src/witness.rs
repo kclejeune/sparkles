@@ -81,6 +81,9 @@ use std::time::Instant;
 
 pub use sparkles_incremental::prov::{DEFAULT_MAX_WITNESSES, MAX_WITNESSES_LIMIT};
 
+#[path = "witness_persist.rs"]
+pub(crate) mod persist;
+
 type Table<K, V> = hashbrown::HashMap<K, V, FxBuildHasher>;
 
 /// Rule instances read per fact before the fact is truncated.
@@ -211,6 +214,8 @@ struct Node {
 struct Proofs {
     keys: Vec<FactKey>,
     words: Vec<u32>,
+    // Count spans with multiplicity for the repacking threshold.
+    logical_words: usize,
 }
 
 impl Proofs {
@@ -315,6 +320,8 @@ pub struct Witnesses {
     nodes: Vec<Node>,
     proofs: Option<Arc<Proofs>>,
     packed_words: usize,
+    /// Avoid rewriting a verified checkpoint on a no-op reopen.
+    loaded_commit: Option<u64>,
     index: Table<Triple, u32>,
     free: Vec<u32>,
     /// per input quad: the nodes whose kept witnesses may contain it (a superset)
@@ -1136,6 +1143,7 @@ impl Witnesses {
             nodes: Vec::new(),
             proofs: None,
             packed_words: 0,
+            loaded_commit: None,
             index: Table::default(),
             free: Vec::new(),
             rev: Table::default(),
@@ -1164,21 +1172,40 @@ impl Witnesses {
         if self
             .proofs
             .as_ref()
-            .is_some_and(|p| self.packed_words >= p.words.len().div_ceil(2))
+            .is_some_and(|p| self.packed_words >= p.logical_words.div_ceil(2))
             || self.rev.len() > u32::MAX as usize
         {
             return;
         }
+        // Intern equal grounded support lists using a fixed-size direct
+        // mapped index. Collisions can only lose a sharing opportunity.
+        // Replay the same probes while packing, before freeing any lists.
+        let mut recent = [u32::MAX; 1024];
+        let alias = |recent: &mut [u32; 1024], nodes: &[Node], i: usize| {
+            use std::hash::BuildHasher;
+            let n = &nodes[i];
+            if n.w.is_empty() || n.span[1] != 0 {
+                return None;
+            }
+            let slot = FxBuildHasher.hash_one(&n.w) as usize % recent.len();
+            let prev = std::mem::replace(&mut recent[slot], i as u32);
+            (prev != u32::MAX && nodes[prev as usize].w == n.w).then_some(prev as usize)
+        };
         let mut words = self.packed_words;
-        for n in &self.nodes {
+        let mut logical_words = words;
+        for (i, n) in self.nodes.iter().enumerate() {
+            let shared = alias(&mut recent, &self.nodes, i).is_some();
             for w in &n.w {
                 if w.atoms().iter().any(|a| !matches!(a, Atom::Fact(_))) {
                     return;
                 }
-                words = words.saturating_add(1 + w.len());
+                logical_words = logical_words.saturating_add(1 + w.len());
+                if !shared {
+                    words = words.saturating_add(1 + w.len());
+                }
             }
         }
-        if words == 0 || words > u32::MAX as usize {
+        if words == 0 || logical_words > u32::MAX as usize {
             return;
         }
         let bytes = size_of::<Proofs>()
@@ -1199,7 +1226,13 @@ impl Witnesses {
         keys.extend(self.rev.keys().copied());
         keys.sort_unstable();
         let mut data = Vec::with_capacity(words);
-        for n in &mut self.nodes {
+        recent.fill(u32::MAX);
+        for i in 0..self.nodes.len() {
+            if let Some(previous) = alias(&mut recent, &self.nodes, i) {
+                self.nodes[i].span = self.nodes[previous].span;
+                continue;
+            }
+            let n = &mut self.nodes[i];
             let start = data.len();
             let count = n.w.len() + n.span[2] as usize;
             for ids in n.packed(&self.proofs) {
@@ -1216,12 +1249,18 @@ impl Witnesses {
                     data.push(keys.binary_search(k).expect("indexed proof key") as u32);
                 }
             }
-            n.w = Vec::new();
             n.span = [start as u32, (data.len() - start) as u32, count as u32];
         }
+        for n in &mut self.nodes {
+            n.w = Vec::new();
+        }
         debug_assert_eq!(data.len(), words);
-        self.proofs = Some(Arc::new(Proofs { keys, words: data }));
-        self.packed_words = words;
+        self.proofs = Some(Arc::new(Proofs {
+            keys,
+            words: data,
+            logical_words,
+        }));
+        self.packed_words = logical_words;
         self.node_bytes = self.nodes.len() * size_of::<Node>();
         self.held.absorb(charge);
         self.held.shrink(retired);
@@ -1316,6 +1355,7 @@ impl Witnesses {
             nodes,
             proofs: self.proofs.clone(),
             packed_words: self.packed_words,
+            loaded_commit: self.loaded_commit,
             index: self.index.clone(),
             free: self.free.clone(),
             rev,
@@ -2410,6 +2450,8 @@ fn packed_proofs_preserve_order_and_isolate_rollback() {
     let totals = w.totals;
     w.pack();
     assert!(w.heap_bytes() < old);
+    assert_eq!(w.proofs.as_ref().unwrap().words.len(), 5);
+    assert_eq!(w.packed_words, 64 * 5);
     let t = [0, 2, 3];
     let expected = w.ann(&t).unwrap().report(8);
     assert_eq!(expected.witnesses, supports);

@@ -2613,3 +2613,41 @@ fn count_bgp_build_and_delta_agree_with_the_fresh_bag() {
         }
     }
 }
+
+#[test]
+fn merged_default_bgp_is_stateless_across_graph_moves() {
+    let s = store();
+    let inf = super::Inference::new(None, vec![INFERRED.into(), "urn:extra".into()]).unwrap();
+    let q = "SELECT ?x WHERE { ?x :knows ?y . ?y :age ?age }";
+    let parsed = sparql::parse_query(&format!("{PREFIX}{q}"), None, &[]).unwrap();
+    let mut c = Circuit::new(compile(&parsed, Some(inf.reason())).unwrap(), None);
+    c.inferred_query = Some(Arc::new(parsed));
+    c.inference = Some(Arc::new(inf.clone()));
+    c.build(s.snapshot(), &Control::none()).unwrap();
+    assert!(c.merged_bgp && c.root.is_stateless());
+    for edit in [
+        "INSERT DATA { GRAPH <urn:extra> { :a :knows :b, :c . :d :age 4 } GRAPH <urn:x-sparkles:inferred> { :a :knows :d . :c :age 50 } }",
+        "DELETE DATA { :a :knows :b . :c :age 50 }",
+        "DELETE DATA { GRAPH <urn:extra> { :a :knows :c } } ; INSERT DATA { GRAPH <urn:x-sparkles:inferred> { :a :knows :c } }",
+        "DELETE DATA { GRAPH <urn:extra> { :d :age 4 } }",
+        "INSERT DATA { GRAPH <urn:unrelated> { :a :knows :a } }",
+    ] {
+        upd(&s, &format!("{PREFIX}{edit}")).unwrap();
+        step(&s, &mut c);
+        assert_eq!(result(&c), inferred_oracle(&s, q, &c, &inf), "{edit}");
+    }
+}
+
+#[test]
+fn resumed_projected_bgp_nets_copies_without_mutating_the_cell() {
+    let s = store();
+    let start = s.snapshot().commit;
+    upd(&s, &format!("{PREFIX}DELETE DATA {{ :b :age 40 }} ; INSERT DATA {{ :d :age 40 . :f :age 30 . :g :age 30 }}")).unwrap();
+    let c = circuit(&s, "SELECT ?age WHERE { ?x :age ?age }");
+    let before = result(&c);
+    let d = DeltaSet::read(&s, start, &Control::none());
+    let (delta, _lease) = c.resume_bgp(&d, &Control::none()).unwrap();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].1, 2);
+    assert_eq!(result(&c), before);
+}
