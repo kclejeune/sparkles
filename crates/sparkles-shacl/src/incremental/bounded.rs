@@ -79,6 +79,7 @@ fn push(out: &mut Vec<Id>, seen: &mut FxHashSet<Id>, n: Id, work: &mut Work<'_>)
 
 /// Unlike `CPath::eval`, this never materializes an entire high-degree predicate
 /// step before the caller can enforce its allowance.
+#[cfg(test)]
 pub(crate) fn eval(
     path: &CPath,
     data: &DataGraph,
@@ -290,6 +291,39 @@ pub(crate) fn project(
         push(&mut out, &mut seen, n, work)
     })?;
     Ok(out)
+}
+
+/// Walk rdf:type/rdfs:subClassOf* with one visited set shared by all direct
+/// types. Diamonds and cycles only expand a class once per membership check.
+pub(super) fn class_member(
+    data: &DataGraph,
+    focus: Id,
+    class: Id,
+    work: &mut Work<'_>,
+) -> Result<bool> {
+    let mut seen = FxHashSet::default();
+    let mut stack = Vec::new();
+    let mut node = focus;
+    let mut predicate = data.rdf_type;
+    loop {
+        work.charge()?;
+        project_visit(
+            data,
+            Perm::Spo,
+            &[node.0, predicate.0],
+            &[2],
+            work,
+            &mut |v, work| push(&mut stack, &mut seen, v, work),
+        )?;
+        if seen.contains(&class) {
+            return Ok(true);
+        }
+        let Some(next) = stack.pop() else {
+            return Ok(false);
+        };
+        node = next;
+        predicate = data.sub_class_of;
+    }
 }
 
 pub(crate) fn instances_visit<'a>(
@@ -567,6 +601,28 @@ mod tests {
         data.snap
             .lookup_iri(&format!("http://ex.org/{name}"))
             .unwrap()
+    }
+
+    #[test]
+    fn class_membership_shares_the_cyclic_frontier_across_direct_types() {
+        let opts = ValidateOptions::default();
+        let graph = data(
+            "@prefix ex: <http://ex.org/> .
+            @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+            ex:a a ex:b, ex:c . ex:b rdfs:subClassOf ex:d .
+            ex:c rdfs:subClassOf ex:d . ex:d rdfs:subClassOf ex:b .",
+            &opts,
+        );
+        let a = id(&graph, "a");
+        let mut work = Work::new(&opts, 12);
+        assert!(!class_member(&graph, a, a, &mut work).unwrap());
+        for class in ["b", "c", "d"] {
+            assert!(class_member(&graph, a, id(&graph, class), &mut Work::new(&opts, 12)).unwrap());
+        }
+        assert!(matches!(
+            class_member(&graph, a, a, &mut Work::new(&opts, 11)),
+            Err(Error::BudgetExceeded(_))
+        ));
     }
 
     #[test]

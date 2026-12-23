@@ -9,6 +9,7 @@ use crate::validate::{Cx, Engine};
 use sparkles_core::error::{Error, Result};
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::index::Perm;
+use std::rc::Rc;
 
 /// Admit graph-free expression producers before invoking the existing evaluator.
 /// Shared subexpressions count each time, so doubling expressions cannot evade it.
@@ -135,11 +136,13 @@ pub(super) fn local_filter(
     Ok(())
 }
 
+type ExpressionCache = std::collections::BTreeMap<(ShapeId, ExprId), Rc<Vec<Id>>>;
+
 pub(super) struct Targets<'a, 'b> {
     pub(super) data: &'a DataGraph,
     pub(super) engine: &'b Engine<'a>,
     filters: std::cell::RefCell<rustc_hash::FxHashSet<ShapeId>>,
-    expressions: std::cell::RefCell<std::collections::BTreeMap<(ShapeId, ExprId), Vec<Id>>>,
+    expressions: std::cell::RefCell<ExpressionCache>,
 }
 
 impl<'a, 'b> Targets<'a, 'b> {
@@ -157,9 +160,9 @@ impl<'a, 'b> Targets<'a, 'b> {
         e: ExprId,
         shape: ShapeId,
         work: &mut Work<'_>,
-    ) -> anyhow::Result<Vec<Id>> {
+    ) -> anyhow::Result<Rc<Vec<Id>>> {
         if let Some(nodes) = self.expressions.borrow().get(&(shape, e)) {
-            for _ in nodes {
+            for _ in nodes.iter() {
                 work.charge()?;
             }
             return Ok(nodes.clone());
@@ -172,6 +175,7 @@ impl<'a, 'b> Targets<'a, 'b> {
         for _ in &nodes {
             work.charge()?;
         }
+        let nodes = Rc::new(nodes);
         self.expressions
             .borrow_mut()
             .insert((shape, e), nodes.clone());
@@ -233,14 +237,7 @@ impl<'a, 'b> Targets<'a, 'b> {
             let hit = match *target {
                 Target::Node(t) => focus == self.engine.id(t),
                 Target::Class(c) => {
-                    let path = super::CPath::Seq(vec![
-                        super::CPath::Pred(self.data.rdf_type),
-                        super::CPath::ZeroOrMore(Box::new(super::CPath::Pred(
-                            self.data.sub_class_of,
-                        ))),
-                    ]);
-                    bounded::eval(&path, self.data, focus, false, work)?
-                        .contains(&self.engine.id(c))
+                    bounded::class_member(self.data, focus, self.engine.id(c), work)?
                 }
                 Target::SubjectsOf(p) => {
                     bounded::exists(self.data, Perm::Spo, &[focus.0, self.engine.id(p).0], work)?
@@ -296,7 +293,7 @@ impl<'a, 'b> Targets<'a, 'b> {
                     emit,
                 )?,
                 Target::Expr(e) => {
-                    for n in self.expression(e, shape, work)? {
+                    for &n in self.expression(e, shape, work)?.iter() {
                         emit(n, work)?;
                     }
                 }

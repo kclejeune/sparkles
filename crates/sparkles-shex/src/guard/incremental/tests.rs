@@ -102,14 +102,16 @@ fn i15_conservative_discovery_covers_deleted_forward_and_inverse_arcs() {
     let pre = DataGraph::new(base, None, &[], &[]).unwrap();
     let post = DataGraph::new(view.clone(), None, &[], &[]).unwrap();
     let find = |states| {
-        Walk::new(3, 2, &|| Ok(()))
-            .affected(
+        let mut walk = Walk::new(3, 2, &|| Ok(()));
+        assert!(
+            walk.affected(
                 &plan.resolve(&view, &|| Ok(())).unwrap(),
                 states,
                 vec![id(&view, "hub")],
             )
             .unwrap()
-            .unwrap()
+        );
+        walk.admitted().iter().copied().collect::<Vec<_>>()
     };
     assert_eq!(find([Some(&post), None]), vec![id(&view, "hub")]);
     let mut expected = ["hub", "reader", "inverse"].map(|n| id(&view, n));
@@ -151,9 +153,9 @@ fn hub_insertions_and_deletions_charge_each_state_but_admit_each_reader_once() {
             let region = walk
                 .affected(&resolved, [Some(&post), Some(&pre)], vec![hub])
                 .unwrap();
-            assert_eq!(region.is_some(), complete, "{change} {n} {e}");
-            if let Some(region) = region {
-                assert_eq!(region.len(), nodes);
+            assert_eq!(region, complete, "{change} {n} {e}");
+            if region {
+                assert_eq!(walk.admitted().len(), nodes);
                 assert_eq!(walk.edges_left, 0);
             }
         }

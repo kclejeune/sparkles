@@ -320,22 +320,15 @@ impl<'a> Walk<'a> {
         r: &Resolved,
         states: [Option<&DataGraph>; 2],
         seeds: Vec<Id>,
-    ) -> sparkles_core::Result<Option<Vec<Id>>> {
+    ) -> sparkles_core::Result<bool> {
         for &node in &seeds {
             (self.check)()?;
             if self.admit(node).is_none() {
-                return Ok(None);
+                return Ok(false);
             }
         }
-        if !self.expand(r, states, seeds, |_| {})? {
-            return Ok(None);
-        }
-        let mut nodes = Vec::with_capacity(self.seen.len());
-        for &node in &self.seen {
-            (self.check)()?;
-            nodes.push(node);
-        }
-        Ok(Some(nodes))
+        // Keep the region in its sorted set. The caller decodes it directly.
+        self.expand(r, states, seeds, |_| {})
     }
 
     pub fn take_pair(&mut self) -> bool {

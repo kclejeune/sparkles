@@ -1183,7 +1183,7 @@ impl ShexEngine {
             [post.as_ref().map(|s| &s.1), pre.as_ref().map(|s| &s.1)],
             direct,
         )?;
-        let Some(affected) = affected else {
+        if !affected {
             return full("budget");
         };
         let Some((vo, _)) = &post else {
@@ -1191,7 +1191,7 @@ impl ShexEngine {
         };
         let output = crate::shapemap::output_root(&c.view, vo, vo.deadline)?;
         let mut nodes = crate::typing::AdmittedVec::default();
-        for id in affected {
+        for &id in walk.admitted() {
             check()?;
             let term = incremental::decode(&output, id)?;
             nodes.push((id, term), |bytes| output.budget().reserve(bytes))?;
