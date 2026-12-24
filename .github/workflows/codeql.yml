@@ -6,8 +6,13 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    - cron: '25 4 * * 2'
+    - cron: '25 4 * * *'
   workflow_dispatch:
+
+# A newer push replaces the analysis of an older one. The daily run has its own group.
+concurrency:
+  group: codeql-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -17,10 +22,13 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
-        language: [actions, c-cpp, javascript-typescript, python, rust]
+        # The Rust analysis takes about two hours. Pushes to main leave it to the daily run,
+        # while pull requests, the daily run and manual runs analyze every language.
+        language: ${{ fromJSON(github.event_name == 'push' && '["actions", "c-cpp", "javascript-typescript", "python"]' || '["actions", "c-cpp", "javascript-typescript", "python", "rust"]') }}
 
     steps:
       - uses: actions/checkout@v5
