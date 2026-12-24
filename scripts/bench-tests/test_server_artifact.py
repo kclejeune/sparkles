@@ -743,7 +743,7 @@ class ReleasePreflight(unittest.TestCase):
                        for p in paths)
 
         for name in ("mise.toml", "Cargo.toml", "rust-toolchain.toml", "LICENSE", "THIRD_PARTY_LICENSES.md",
-                     "THIRD_PARTY_LICENSES-UI.md", "Dockerfile", "deploy/helm/sparkles/Chart.yaml",
+                     "THIRD_PARTY_LICENSES-UI.md", "Dockerfile", "deploy/helm/sparkles/Chart.yaml", "flake.lock",
                      "scripts/server-artifact.py", "scripts/server_preflight.py",
                      ".github/workflows/server-artifacts.yml", ".github/workflows/release.yml"):
             self.assertTrue(starts(name), name)
