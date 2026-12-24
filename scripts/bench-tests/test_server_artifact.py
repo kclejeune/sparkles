@@ -727,6 +727,30 @@ class ReleasePreflight(unittest.TestCase):
                          "vars.SERVER_PUBLISH", "needs: [preflight, candidates]"):
             self.assertIn(required, release)
 
+    def test_candidates_build_daily_and_for_packaging_files_only(self):
+        workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
+        triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
+        self.assertRegex(triggers, r"schedule:\n    - cron: '\d+ \d+ \* \* \*'\n")
+        # pull requests share the list that pushes to main use
+        self.assertIn("  pull_request:\n    paths: *paths\n", triggers)
+        paths = re.findall(r"^      - '([^']+)'$", triggers.split("paths: &paths\n", 1)[1]
+                           .split("  pull_request:\n", 1)[0], re.M)
+        self.assertFalse([p for p in paths if "?" in p or "[" in p or p.startswith("!")])
+
+        def starts(name):
+            # GitHub's `*` stops at a slash and `**` does not
+            return any(re.fullmatch(re.escape(p).replace(r"\*\*", ".*").replace(r"\*", "[^/]*"), name)
+                       for p in paths)
+
+        for name in ("mise.toml", "Cargo.toml", "rust-toolchain.toml", "LICENSE", "THIRD_PARTY_LICENSES.md",
+                     "THIRD_PARTY_LICENSES-UI.md", "Dockerfile", "deploy/helm/sparkles/Chart.yaml",
+                     "scripts/server-artifact.py", "scripts/server_preflight.py",
+                     ".github/workflows/server-artifacts.yml", ".github/workflows/release.yml"):
+            self.assertTrue(starts(name), name)
+        for name in ("crates/sparkles-core/src/lib.rs", "crates/sparkles-server/Cargo.toml", "Cargo.lock",
+                     "ui/src/app.html", "vendor/x/src/lib.rs", "docs/openapi.json", "docs/ROADMAP.md"):
+            self.assertFalse(starts(name), name)
+
     def test_release_refuses_version_drift_and_missing_notes(self):
         for relative in ("Cargo.toml", "deploy/helm/sparkles/Chart.yaml", "jvm/gradle.properties",
                          "crates/sparkles-ffi/Cargo.toml", "crates/sparkles-py/Cargo.toml",
