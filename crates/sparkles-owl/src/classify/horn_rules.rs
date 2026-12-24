@@ -538,6 +538,19 @@ impl<'a, S: Sink> Scratch<'a, S> {
         true
     }
 
+    fn try_vec<T>(&mut self, capacity: usize) -> Result<Vec<T>, ()> {
+        let bytes = capacity
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| self.out.speculative_overflow())?;
+        if !self.admit(bytes) {
+            return Err(());
+        }
+        let mut v = Vec::new();
+        v.try_reserve_exact(capacity)
+            .map_err(|_| self.out.speculative_overflow())?;
+        Ok(v)
+    }
+
     fn insert_fillers(
         &mut self,
         map: &mut FxHashMap<Role, Vec<Ex>>,
@@ -570,6 +583,15 @@ impl<'a, S: Sink> Scratch<'a, S> {
         }
         self.bytes += (v.capacity() - old) * size_of::<T>();
         true
+    }
+
+    fn release_vec<T>(&mut self, v: Vec<T>) {
+        let bytes = v.capacity() * size_of::<T>();
+        drop(v);
+        if bytes != 0 {
+            self.bytes -= bytes;
+            self.out.release_data(bytes);
+        }
     }
 }
 
@@ -2089,10 +2111,6 @@ impl Witnesses<'_> {
             return Err(());
         }
         let mut scratch = Scratch::new(out);
-        let count = self.prefix.len() + self.tail.len();
-        if !scratch.admit(count.saturating_mul(size_of::<(usize, Ex, usize)>() + size_of::<Ex>())) {
-            return Err(());
-        }
         // Rank only matching, uncovered links. The first sixteen live
         // on the stack, even if other roles have many more links.
         let mut local = [(0, 0, 0); 16];
@@ -2121,9 +2139,7 @@ impl Witnesses<'_> {
                 local[len] = (rank, n, i);
             } else {
                 if spill.is_empty() {
-                    spill
-                        .try_reserve_exact(count)
-                        .map_err(|_| scratch.out.speculative_overflow())?;
+                    spill = scratch.try_vec(self.prefix.len() + self.tail.len())?;
                     spill.extend_from_slice(&local);
                 }
                 spill.push((rank, n, i));
@@ -2167,6 +2183,7 @@ impl Witnesses<'_> {
                     return Err(());
                 }
             }
+            scratch.release_vec(todo);
         }
         // For sparse atomic batches index only the queried facts. The ranked
         // vector stays intact so every decision still has exactly the same
@@ -2188,18 +2205,16 @@ impl Witnesses<'_> {
                 }
             }
         }
-        // Use the already admitted kept vector as the sorted key array.
         // Coverage bits describe these keys, independently of link order.
-        let mut kept = Vec::new();
+        let mut keys = Vec::new();
         let mut covered = [0u64; KEYS / 64];
         if indexed {
-            kept.try_reserve_exact(ranked.len())
-                .map_err(|_| scratch.out.speculative_overflow())?;
+            keys = scratch.try_vec(ranked.len())?;
             for &(_, n, _) in ranked.iter() {
                 proof_step(work, scratch.out)?;
-                kept.push(n);
+                keys.push(n);
             }
-            sort_expression_ids(&mut kept, &mut |_| proof_step(work, scratch.out))?;
+            sort_expression_ids(&mut keys, &mut |_| proof_step(work, scratch.out))?;
         }
         let mut any = false;
         let mut kept_me = false;
@@ -2214,7 +2229,7 @@ impl Witnesses<'_> {
                 continue;
             }
             if indexed {
-                let j = kept.binary_search(&n).unwrap();
+                let j = keys.binary_search(&n).unwrap();
                 // me ranks first, even when it is itself a conjunction.
                 if (kept_me && self.holds(n, |x| self.subs.contains(&x)))
                     || (n == TOP && kept_other)
@@ -2229,7 +2244,7 @@ impl Witnesses<'_> {
                     covered[j / 64] |= 1 << (j % 64);
                     for e in scratch.out.proven(n).unwrap_or_default() {
                         proof_step(work, scratch.out)?;
-                        if let Ok(j) = kept.binary_search(e) {
+                        if let Ok(j) = keys.binary_search(e) {
                             covered[j / 64] |= 1 << (j % 64);
                         }
                     }
@@ -5527,6 +5542,128 @@ mod tests {
         }
         assert!(out.reserved > 0);
         assert_eq!(out.reserved, out.released);
+    }
+
+    #[derive(Default)]
+    struct WitnessBudget {
+        remaining: usize,
+        requests: Vec<usize>,
+        overflow: bool,
+    }
+
+    impl Sink for WitnessBudget {
+        fn send(&mut self, _: Ex, _: Concl) {}
+        fn me(&mut self, _: Concl) {}
+        fn admit_data(&mut self, bytes: usize) -> bool {
+            self.requests.push(bytes);
+            let Some(left) = self.remaining.checked_sub(bytes) else {
+                return false;
+            };
+            self.remaining = left;
+            true
+        }
+        fn release_data(&mut self, bytes: usize) {
+            self.remaining += bytes;
+        }
+        fn speculative_overflow(&mut self) {
+            self.overflow = true;
+        }
+    }
+
+    fn select_with_budget(
+        matching: usize,
+        other_roles: Role,
+        budget: usize,
+    ) -> (Result<bool, ()>, Vec<usize>) {
+        select_with_fillers_and_budget(matching, other_roles, false, budget)
+    }
+
+    fn select_with_fillers_and_budget(
+        matching: usize,
+        other_roles: Role,
+        with_filler: bool,
+        budget: usize,
+    ) -> (Result<bool, ()>, Vec<usize>) {
+        let (ix, cs) = index(matching);
+        let mut links = Small::default();
+        for r in 1..=other_roles {
+            links.insert((r, cs[0]));
+        }
+        for &c in &cs {
+            links.insert((0, c));
+        }
+        let (prefix, tail) = links.list.split_at(other_roles as usize);
+        let batch = Witnesses {
+            ix: &ix,
+            subs: &Default::default(),
+            links: &links,
+            prefix,
+            tail,
+        };
+        let mut out = WitnessBudget {
+            remaining: budget,
+            ..Default::default()
+        };
+        let mut flags = vec![0; links.list.len()];
+        let mut flush = FlushSends::new(TOP, &mut out);
+        let fillers = if with_filler { &cs[..1] } else { &[] };
+        let result = batch.select(0, fillers, &mut flags, &mut flush.sends, &mut 0, flush.out);
+        drop(flush);
+        assert_eq!(out.remaining, budget);
+        assert!(!out.overflow);
+        (result, out.requests)
+    }
+
+    #[test]
+    fn witness_selection_releases_closure_stack_before_index_keys() {
+        let spill = 64 * size_of::<(usize, Ex, usize)>();
+        let keys = 64 * size_of::<Ex>();
+        let (res, reqs) = select_with_fillers_and_budget(64, 0, true, spill + keys);
+        assert_eq!(res, Ok(false));
+        assert_eq!(reqs.first(), Some(&spill));
+        assert_eq!(reqs.last(), Some(&keys));
+        assert!(reqs.len() >= 3);
+    }
+
+    #[test]
+    fn witness_selection_charges_only_the_pairwise_spill_after_sixteen() {
+        let spill = 17 * size_of::<(usize, Ex, usize)>();
+        assert_eq!(select_with_budget(16, 0, 0), (Ok(false), vec![]));
+        assert_eq!(select_with_budget(17, 0, spill - 1), (Err(()), vec![spill]));
+        assert_eq!(select_with_budget(17, 0, spill), (Ok(false), vec![spill]));
+    }
+
+    #[test]
+    fn witness_selection_ignores_unrelated_roles_on_a_zero_budget() {
+        assert_eq!(select_with_budget(1, 99_999, 0), (Ok(false), vec![]));
+    }
+
+    #[test]
+    fn witness_selection_charges_index_keys_only_for_ranked_links() {
+        let spill = (64 + 9) * size_of::<(usize, Ex, usize)>();
+        let keys = 64 * size_of::<Ex>();
+        assert_eq!(
+            select_with_budget(64, 9, spill + keys - 1),
+            (Err(()), vec![spill, keys])
+        );
+        assert_eq!(
+            select_with_budget(64, 9, spill + keys),
+            (Ok(false), vec![spill, keys])
+        );
+    }
+
+    #[test]
+    fn witness_buffer_releases_admission_when_reservation_fails() {
+        // The byte count fits usize but exceeds Vec's allocation limit.
+        let bytes = isize::MAX as usize + 1;
+        let mut out = WitnessBudget {
+            remaining: bytes,
+            ..Default::default()
+        };
+        assert!(Scratch::new(&mut out).try_vec::<u8>(bytes).is_err());
+        assert!(out.overflow);
+        assert_eq!(out.requests, [bytes]);
+        assert_eq!(out.remaining, bytes);
     }
 
     #[test]
