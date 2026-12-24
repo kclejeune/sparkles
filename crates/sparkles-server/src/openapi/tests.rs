@@ -488,6 +488,295 @@ fn notification_settings_schema_matches_the_configuration() {
     }
 }
 
+/// What `v` breaks in schema `s`, by the keywords the `notifications` schemas use. A
+/// keyword that this check does not know fails the test, so that a new bound is checked
+/// too.
+fn schema_errors(schemas: &J, s: &J, v: &J, at: &str, out: &mut Vec<String>) {
+    let matches = |p: &J, t: &str| regex::Regex::new(p.as_str().unwrap()).unwrap().is_match(t);
+    let count = |n: &J| n.as_u64().unwrap() as usize;
+    for (k, want) in s.as_object().unwrap() {
+        let ok = match k.as_str() {
+            "$ref" => {
+                let name = want.as_str().unwrap().rsplit('/').next().unwrap();
+                schema_errors(schemas, &schemas[name], v, at, out);
+                true
+            }
+            "type" => match want.as_str().unwrap() {
+                "object" => v.is_object(),
+                "array" => v.is_array(),
+                "string" => v.is_string(),
+                "boolean" => v.is_boolean(),
+                "integer" => v.is_i64() || v.is_u64(),
+                "number" => v.is_number(),
+                t => panic!("{at}: type {t}"),
+            },
+            "enum" => want.as_array().unwrap().contains(v),
+            "required" => want
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| v.get(m.as_str().unwrap()).is_some()),
+            "properties" => {
+                for (m, ps) in want.as_object().unwrap() {
+                    if let Some(x) = v.get(m) {
+                        schema_errors(schemas, ps, x, &format!("{at}.{m}"), out);
+                    }
+                }
+                true
+            }
+            "additionalProperties" => {
+                let known = |m: &str| s["properties"].get(m).is_some();
+                let mut ok = true;
+                for (m, x) in v.as_object().into_iter().flatten() {
+                    match want {
+                        _ if known(m) => {}
+                        J::Bool(b) => ok &= *b,
+                        _ => schema_errors(schemas, want, x, &format!("{at}.{m}"), out),
+                    }
+                }
+                ok
+            }
+            "propertyNames" => v
+                .as_object()
+                .is_none_or(|o| o.keys().all(|m| matches(&want["pattern"], m))),
+            "maxProperties" => v.as_object().is_none_or(|o| o.len() <= count(want)),
+            "items" => {
+                for (i, x) in v.as_array().into_iter().flatten().enumerate() {
+                    schema_errors(schemas, want, x, &format!("{at}[{i}]"), out);
+                }
+                true
+            }
+            "maxItems" => v.as_array().is_none_or(|a| a.len() <= count(want)),
+            "minLength" => v.as_str().is_none_or(|t| t.chars().count() >= count(want)),
+            "maxLength" => v.as_str().is_none_or(|t| t.chars().count() <= count(want)),
+            "pattern" => v.as_str().is_none_or(|t| matches(want, t)),
+            "minimum" => v.as_f64().is_none_or(|n| n >= want.as_f64().unwrap()),
+            "exclusiveMinimum" => v.as_f64().is_none_or(|n| n > want.as_f64().unwrap()),
+            "maximum" => v.as_f64().is_none_or(|n| n <= want.as_f64().unwrap()),
+            // annotations
+            "title" | "description" | "default" | "format" | "externalDocs" => true,
+            k if k.starts_with("x-sparkles-") => true,
+            k => panic!("{at}: this test does not check the keyword {k}"),
+        };
+        if !ok {
+            out.push(format!("{at}: {k}"));
+        }
+    }
+}
+
+/// The schema of the `notifications` kind agrees with the server's validation on the
+/// bounds it can express, at both sides of each boundary, and never refuses a value that
+/// the server takes.
+#[test]
+fn notification_settings_schema_agrees_with_the_servers_validation() {
+    let doc = doc();
+    let schemas = &doc["components"]["schemas"];
+    let schema = |v: &J| {
+        let mut out = Vec::new();
+        schema_errors(schemas, &schemas["NotificationsSettings"], v, "$", &mut out);
+        out
+    };
+    let server = |v: &J| {
+        crate::notify::config::parse(v)
+            .and_then(|s| s.validate())
+            .err()
+    };
+    // both take the value, or both refuse it
+    let same = |v: J, ok: bool| {
+        let (a, b) = (server(&v), schema(&v));
+        assert_eq!(a.is_none(), ok, "the server on {v}: {a:?}");
+        assert_eq!(b.is_empty(), ok, "the schema on {v}: {b:?}");
+    };
+    // the server refuses the value and the schema cannot say so
+    let server_only = |v: J| {
+        assert!(server(&v).is_some(), "the server takes {v}");
+        assert_eq!(schema(&v), Vec::<String>::new(), "{v}");
+    };
+    same(json!({}), true);
+    same(crate::notify::config::defaults(), true);
+
+    let repeat = |d: &str| json!({ "repeatEvery": d });
+    for d in [
+        "1m",
+        "60s",
+        "60.0s",
+        "90s",
+        "12h",
+        "1d",
+        "2w",
+        "1y",
+        "0.5d",
+        ".5d",
+        "1.d",
+        "00.50d",
+        "010d",
+        "+1d",
+        "1e3s",
+        "1E3s",
+        "1e+3s",
+        "864e-1h",
+        "0.001e6s",
+        " 1d ",
+        "1 d",
+        "\t1\u{a0}d\n",
+        "\u{85}1d",
+        "1e300d",
+    ] {
+        same(repeat(d), true);
+    }
+    for d in [
+        "",
+        " ",
+        "0s",
+        "0d",
+        "00d",
+        "0.0h",
+        ".0d",
+        "0.d",
+        "0e5d",
+        "+0d",
+        "-1d",
+        "-0s",
+        "d",
+        ".d",
+        "1",
+        "1.5",
+        "1ms",
+        "1M",
+        "1D",
+        "1mo",
+        "1d2h",
+        "1 2d",
+        "1,5d",
+        "1_000s",
+        "0x10s",
+        "e3d",
+        "1ed",
+        "1e+d",
+        "1e1.5d",
+        "++1d",
+        "+ 1d",
+        "1..5d",
+        "infd",
+        "infinityd",
+        "nand",
+        "NaNs",
+        "١d",
+    ] {
+        same(repeat(d), false);
+    }
+    // the shortest interval of 1m and the range of a number are the server's to check
+    for d in [
+        "59s", "59.999s", "0.5m", "0.0001h", "1e-3m", "1e400d", "1e-400d",
+    ] {
+        server_only(repeat(d));
+    }
+
+    let channels = |c: J| json!({ "channels": { "c": c } });
+    let ntfy = |tags: J| channels(json!({ "type": "ntfy", "topic": "t", "tags": tags }));
+    let numbered = |n: usize| (0..n).map(|i| format!("t{i}")).collect::<Vec<_>>();
+    same(ntfy(json!([])), true);
+    same(ntfy(json!(numbered(10))), true);
+    same(ntfy(json!(numbered(11))), false);
+    for (tag, ok) in [
+        ("warning".to_string(), true),
+        ("two words".into(), true),
+        ("é".into(), true),
+        ("x".repeat(64), true),
+        ("x".repeat(65), false),
+        (String::new(), false),
+        ("a,b".into(), false),
+        (",".into(), false),
+        ("a\nb".into(), false),
+        ("a\n".into(), false),
+        ("\u{0}".into(), false),
+        ("\u{7f}".into(), false),
+        ("\u{9f}".into(), false),
+        ("\u{a0}".into(), true),
+    ] {
+        same(ntfy(json!([tag])), ok);
+    }
+    // the server counts the bytes of a tag, and a schema counts characters
+    server_only(ntfy(json!(["é".repeat(33)])));
+
+    let email =
+        |to: J| channels(json!({ "type": "email", "host": "h", "from": "a@b.c", "to": to }));
+    let mailboxes = |n: usize| (0..n).map(|i| format!("u{i}@x.org")).collect::<Vec<_>>();
+    same(email(json!(mailboxes(1))), true);
+    same(email(json!(mailboxes(20))), true);
+    same(email(json!(mailboxes(21))), false);
+    let label = "d".repeat(63);
+    let domain = format!("{label}.{label}.{label}");
+    let mut addresses = vec![
+        ("ops@example.org".to_string(), true),
+        ("ops@localhost".into(), true),
+        ("a+b.c_d-e/f=g@x-y.org".into(), true),
+        ("!#$%&'*+-/=?^_`{|}~@x.org".into(), true),
+        (format!("{}@x.org", "l".repeat(64)), true),
+        (format!("{}@x.org", "l".repeat(65)), false),
+        // 254 and 255 characters
+        (format!("{}@{domain}", "l".repeat(62)), true),
+        (format!("{}@{domain}", "l".repeat(63)), false),
+        ("".into(), false),
+        ("ops".into(), false),
+        ("@x.org".into(), false),
+        ("ops@".into(), false),
+        ("ops@@x.org".into(), false),
+        ("ops@x@y.org".into(), false),
+        ("ops@.org".into(), false),
+        ("ops@x.".into(), false),
+        ("ops@x..org".into(), false),
+        ("ops@x_y.org".into(), false),
+        ("ops@é.org".into(), false),
+        ("ops@x.org\n".into(), false),
+        (" ops@x.org".into(), false),
+    ];
+    // every ASCII character in the local part and in the domain
+    for c in (0u8..128).map(char::from) {
+        for a in [format!("a{c}b@x.org"), format!("a@x{c}y.org")] {
+            let ok = crate::notify::config::check_address(&a).is_ok();
+            addresses.push((a, ok));
+        }
+    }
+    for (a, ok) in addresses {
+        same(email(json!([a])), ok);
+        same(
+            channels(json!({ "type": "email", "host": "h", "from": a, "to": ["d@e.f"] })),
+            ok,
+        );
+    }
+    // that a channel without recipients carries watches is a rule over two members
+    server_only(email(json!([])));
+    same(
+        channels(json!({
+            "type": "email", "host": "h", "from": "a@b.c", "to": [], "watchers": true
+        })),
+        true,
+    );
+
+    let hook = json!({ "type": "webhook", "url": "https://x.example/h" });
+    let many = |n: usize| {
+        let m: serde_json::Map<String, J> =
+            (0..n).map(|i| (format!("c{i}"), hook.clone())).collect();
+        json!({ "channels": m })
+    };
+    same(many(32), true);
+    same(many(33), false);
+    for (name, ok) in [
+        ("a".to_string(), true),
+        ("_a.b-c".into(), true),
+        ("n".repeat(128), true),
+        ("n".repeat(129), false),
+        (String::new(), false),
+        (".a".into(), false),
+        ("-a".into(), false),
+        ("a b".into(), false),
+        ("é".into(), false),
+    ] {
+        same(json!({ "channels": { name: hook } }), ok);
+    }
+}
+
 #[test]
 fn entailment_contracts_preserve_distinct_explanation_requests_and_typed_supports() {
     let doc = doc();

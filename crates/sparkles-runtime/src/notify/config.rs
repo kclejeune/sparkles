@@ -38,7 +38,10 @@ pub const DELIVERY_MEMBERS: &[&str] = &["attempts", "backoffSecs", "maxBackoffSe
 const SECRET_MEMBERS: &[&str] = &["token", "urlSecret", "signingSecret", "password"];
 
 /// The most recipients of an email channel.
-const MAX_RECIPIENTS: usize = 20;
+pub const MAX_RECIPIENTS: usize = 20;
+
+/// The most tags of an ntfy channel.
+pub const MAX_TAGS: usize = 10;
 
 /// The ntfy server a channel uses without `server`.
 pub const NTFY_SH: &str = "https://ntfy.sh";
@@ -609,7 +612,7 @@ impl NotifySettings {
                     if n.priority.is_some_and(|p| !(1..=5).contains(&p)) {
                         return Err(at("priority: a number from 1 to 5".into()));
                     }
-                    if n.tags.len() > 10
+                    if n.tags.len() > MAX_TAGS
                         || n.tags.iter().any(|t| {
                             t.is_empty()
                                 || t.len() > 64
@@ -617,9 +620,9 @@ impl NotifySettings {
                                 || t.chars().any(char::is_control)
                         })
                     {
-                        return Err(at(
-                            "tags: at most 10 tags of 1 to 64 characters without commas".into(),
-                        ));
+                        return Err(at(format!(
+                            "tags: at most {MAX_TAGS} tags of 1 to 64 characters without commas"
+                        )));
                     }
                 }
             }

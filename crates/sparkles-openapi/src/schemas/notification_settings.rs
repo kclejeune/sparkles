@@ -6,6 +6,24 @@
 
 use super::*;
 
+/// The durations that the server's parser takes and that are above zero: an optional `+`,
+/// a decimal number with an optional exponent, and one unit, with white space around the
+/// number and the unit. The two alternatives of the number are a whole part with a digit
+/// other than 0, and a whole part of zeros or none with such a digit after the point. A
+/// pattern cannot express the shortest interval of one minute, which the server checks.
+const DURATION: &str = r"^[\s\u0085]*\+?(0*[1-9][0-9]*(\.[0-9]*)?|0*\.0*[1-9][0-9]*)([eE][+-]?[0-9]+)?[\s\u0085]*[smhdwy][\s\u0085]*$";
+
+/// A mail address as the server checks it: printable ASCII with one `@`, a local part of
+/// at most 64 characters, and a domain of letters, digits and `-` between dots.
+const ADDRESS: &str = r"^[!#-'*+\-./0-9=?A-Z^-~]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$";
+
+/// An ntfy tag: no comma, which separates tags, and no control character.
+const TAG: &str = r"^[^,\u0000-\u001f\u007f-\u009f]+$";
+
+fn address() -> J {
+    string().max_len(254).pattern(ADDRESS)
+}
+
 fn titled(v: J, title: &str, description: &str) -> J {
     v.title(title).desc(description)
 }
@@ -77,14 +95,14 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J), notify: &crate::NotifySpec) 
         "topic": types(titled(string(), "Topic", "The topic to publish to, 1 to 64 letters, digits, - and _. Anyone who guesses a topic on a public server can read it, so use a token with a reserved topic or a server of your own.").pattern("^[A-Za-z0-9_-]{1,64}$"), NTFY),
         "token": types(unset(secret_ref("Access token", "A secret that holds an ntfy access token, sent as a bearer token.", "The secret that holds the token."), "no token"), NTFY),
         "priority": types(unset(bounded(titled(int(), "Priority", "The ntfy priority from 1 to 5."), 1.0, 5.0), "4 for warnings, 5 for critical events, else 3"), NTFY),
-        "tags": types(titled(array(str_len(1, 64)), "Tags", "Tags added to the event type's own tag, at most 10 of 1 to 64 characters without commas."), NTFY),
+        "tags": types(titled(array(str_len(1, 64).pattern(TAG)).max_items(notify.max_tags), "Tags", "Tags added to the event type's own tag, at most 10 of 1 to 64 characters without commas."), NTFY),
         "host": types(titled(string(), "Host", "The SMTP server's host name or IP address. It passes the outbound policy's host check."), EMAIL),
         "port": types(unset(bounded(titled(int(), "Port", "The SMTP server's port."), 1.0, 65535.0), "587 with STARTTLS, 465 with TLS"), EMAIL),
         "tls": types(titled(string_enum(&["starttls", "tls"]), "TLS", "STARTTLS on the submission port, or TLS from the first byte. A connection without TLS is refused.").default_val("starttls"), EMAIL),
         "username": types(unset(titled(string(), "User name", "The SASL PLAIN user name. It needs a password."), "no authentication"), EMAIL),
         "password": types(unset(secret_ref("Password", "A secret that holds the SMTP password, sent with SASL PLAIN. It needs a user name.", "The secret that holds the password."), "no authentication"), EMAIL),
-        "from": types(titled(string(), "From", "The sender's mail address."), EMAIL),
-        "to": types(titled(array(string().min_len(1)), "To", "The recipients' mail addresses for the events the routes send, at most 20. A channel that carries watches may have none, and the routes cannot then name it."), EMAIL),
+        "from": types(titled(address(), "From", "The sender's mail address."), EMAIL),
+        "to": types(titled(array(address()).max_items(notify.max_recipients), "To", "The recipients' mail addresses for the events the routes send, at most 20. A channel that carries watches may have none, and the routes cannot then name it."), EMAIL),
         "watchers": types(titled(boolean(), "Watchers", "The channel also mails the owners of watches on entities, each at the address that the auth configuration or the identity provider verified, never through the routes.").default_val(false), EMAIL),
     };
     put(
@@ -127,9 +145,10 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J), notify: &crate::NotifySpec) 
             "enabled": titled(boolean(), "Enabled", "Deliver events to the channels the routes name. A test send works either way.").default_val(false),
             "server": unset(titled(string(), "Server name", "The server's name in each notification.").max_len(200), "the host name"),
             "baseUrl": unset(titled(uri(), "Base URL", "The URL the web UI is reached at, which makes the links in notifications absolute."), "relative links"),
-            "repeatEvery": titled(string(), "Repeat every", "The shortest time between two notifications about one lasting condition, as a duration of at least 1m such as 12h or 1d.").pattern("^[0-9]+(\\.[0-9]+)?[smhdwy]$").default_val("1d"),
+            "repeatEvery": titled(string(), "Repeat every", "The shortest time between two notifications about one lasting condition, as a duration of at least 1m such as 12h or 1d.").pattern(DURATION).default_val("1d"),
             "channels": map_of(sref("NotificationChannelSettings"))
                 .title("Channels")
+                .max_props(notify.max_channels)
                 .desc("Channels by name, at most 32. Names can contain only letters, digits and the characters _ - .")
                 .extra("propertyNames", json!({ "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$" })),
             "routes": map_of(titled(strings(), "Channels", "The channels this route sends to."))

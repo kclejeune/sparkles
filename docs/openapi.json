@@ -23372,6 +23372,8 @@
         "properties": {
           "from": {
             "description": "The sender's mail address.",
+            "maxLength": 254,
+            "pattern": "^[!#-'*+\\-./0-9=?A-Z^-~]{1,64}@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*$",
             "title": "From",
             "type": "string",
             "x-sparkles-kinds": [
@@ -23467,8 +23469,10 @@
             "items": {
               "maxLength": 64,
               "minLength": 1,
+              "pattern": "^[^,\\u0000-\\u001f\\u007f-\\u009f]+$",
               "type": "string"
             },
+            "maxItems": 10,
             "title": "Tags",
             "type": "array",
             "x-sparkles-kinds": [
@@ -23491,9 +23495,11 @@
           "to": {
             "description": "The recipients' mail addresses for the events the routes send, at most 20. A channel that carries watches may have none, and the routes cannot then name it.",
             "items": {
-              "minLength": 1,
+              "maxLength": 254,
+              "pattern": "^[!#-'*+\\-./0-9=?A-Z^-~]{1,64}@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*$",
               "type": "string"
             },
+            "maxItems": 20,
             "title": "To",
             "type": "array",
             "x-sparkles-kinds": [
@@ -23886,6 +23892,7 @@
               "$ref": "#/components/schemas/NotificationChannelSettings"
             },
             "description": "Channels by name, at most 32. Names can contain only letters, digits and the characters _ - .",
+            "maxProperties": 32,
             "propertyNames": {
               "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
             },
@@ -23950,7 +23957,7 @@
           "repeatEvery": {
             "default": "1d",
             "description": "The shortest time between two notifications about one lasting condition, as a duration of at least 1m such as 12h or 1d.",
-            "pattern": "^[0-9]+(\\.[0-9]+)?[smhdwy]$",
+            "pattern": "^[\\s\\u0085]*\\+?(0*[1-9][0-9]*(\\.[0-9]*)?|0*\\.0*[1-9][0-9]*)([eE][+-]?[0-9]+)?[\\s\\u0085]*[smhdwy][\\s\\u0085]*$",
             "title": "Repeat every",
             "type": "string"
           },

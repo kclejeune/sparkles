@@ -41,6 +41,10 @@ pub struct NotifySpec {
     pub ntfy_sh: &'static str,
     pub members: &'static [&'static str],
     pub watch_members: &'static [&'static str],
+    /// the most channels, recipients of an email channel and tags of an ntfy channel
+    pub max_channels: usize,
+    pub max_recipients: usize,
+    pub max_tags: usize,
 }
 
 /// Server-provided metadata needed to build the OpenAPI document.
