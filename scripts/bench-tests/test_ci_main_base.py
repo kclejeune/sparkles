@@ -20,11 +20,18 @@ def jobs(changes="success", checks="success", api="success"):
             {"name": "Checks", "conclusion": checks, "steps": [{"name": base.API_STEP, "conclusion": api}]}]
 
 
-def fake_api(runs):
-    """RUNS are (number, sha, conclusion, jobs), served newest first in pages as GitHub does."""
+def fake_api(runs, history=()):
+    """RUNS are (number, sha, conclusion, jobs), served newest first in pages as GitHub does.
+    HISTORY lists the commits of main, oldest first."""
     listed = sorted(runs, reverse=True, key=lambda r: r[0])
 
     def api(path):
+        if "/compare/" in path:
+            old, new = path.split("/compare/")[1].split("?")[0].split("...")
+            if old not in history or new not in history:
+                return {"status": "diverged"}
+            distance = history.index(new) - history.index(old)
+            return {"status": "ahead" if distance > 0 else "behind" if distance else "identical"}
         if "/workflows/ci.yml/runs?" in path:
             assert "branch=main&event=push&status=completed" in path
             size, page = (int(re.search(rf"\b{k}=(\d+)", path)[1]) for k in ("per_page", "page"))
@@ -36,8 +43,8 @@ def fake_api(runs):
 
 
 class FindBase(unittest.TestCase):
-    def find(self, runs, number=9, accepted=""):
-        return base.find_base(fake_api(runs), "o/r", number, accepted)
+    def find(self, runs, number=9, accepted="", history=(), head="head"):
+        return base.find_base(fake_api(runs, [*history, "head"]), "o/r", number, head, accepted)
 
     def test_a_replaced_run_is_not_the_base(self):
         self.assertEqual(self.find([(8, "b", "cancelled", []), (7, "a", "success", jobs())]), ("a", False))
@@ -70,18 +77,35 @@ class FindBase(unittest.TestCase):
     def test_an_accepted_commit_serves_until_a_newer_run_passes(self):
         rejected = jobs(checks="failure", api="failure")
         runs = [(5, "a", "success", jobs()), (6, "release", "failure", rejected)]
-        self.assertEqual(self.find(runs), ("a", False))
-        self.assertEqual(self.find(runs, accepted="release"), ("release", True))
-        self.assertEqual(self.find([*runs, (7, "c", "cancelled", [])], accepted="release"), ("release", True))
-        self.assertEqual(self.find([*runs, (7, "c", "success", jobs())], accepted="release"), ("c", False))
-        self.assertEqual(self.find([], accepted="first"), ("first", True))
+        history = ("a", "release", "c")
+        self.assertEqual(self.find(runs, history=history), ("a", False))
+        self.assertEqual(self.find(runs, accepted="release", history=history), ("release", True))
+        self.assertEqual(self.find([*runs, (7, "c", "cancelled", [])], accepted="release", history=history), ("release", True))
+        self.assertEqual(self.find([*runs, (7, "c", "success", jobs())], accepted="release", history=history), ("c", False))
+        self.assertEqual(self.find([], accepted="a", history=history), ("a", True))
+        # A passing run of the accepted commit itself needs no acceptance.
+        self.assertEqual(self.find(runs, accepted="a", history=history), ("a", False))
+
+    def test_an_accepted_commit_needs_no_run_of_its_own(self):
+        # One push carried the reviewed release commit and the tip C, whose run was rejected.
+        runs = [(5, "a", "success", jobs()), (6, "c", "failure", jobs(checks="failure", api="failure"))]
+        history = ("a", "release", "c")
+        self.assertEqual(self.find(runs, accepted="release", history=history), ("release", True))
+        # The rerun of that push compares with it too.
+        self.assertEqual(self.find(runs, 6, "release", history, head="c"), ("release", True))
+
+    def test_an_accepted_commit_that_the_head_lacks_is_ignored_or_refused(self):
+        runs = [(5, "a", "success", jobs())]
+        self.assertEqual(self.find(runs, accepted="later", history=("a", "b", "later"), head="b"), ("a", False))
+        with self.assertRaisesRegex(SystemExit, "not in the history"):
+            self.find(runs, accepted="elsewhere", history=("a", "b"))
 
 
 class Command(unittest.TestCase):
-    def run_main(self, *args, answer='{"workflow_runs": []}'):
+    def run_main(self, *args, answer='{"workflow_runs": [], "status": "ahead"}'):
         with tempfile.TemporaryDirectory() as tmp:
             gh = Path(tmp, "gh"); gh.write_text(f"#!/bin/sh\necho '{answer}'\n"); gh.chmod(0o755)
-            return subprocess.run([sys.executable, str(ROOT / "scripts/ci-main-base.py"), "--repo", "o/r", "--run-number", "9", *args],
+            return subprocess.run([sys.executable, str(ROOT / "scripts/ci-main-base.py"), "--repo", "o/r", "--run-number", "9", "--head", "b" * 40, *args],
                                   env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}, capture_output=True, text=True)
 
     def test_no_base_fails_closed(self):
@@ -117,7 +141,7 @@ class ReplacedPush(unittest.TestCase):
         a = push("README.md")
         b = push("crates/x/src/lib.rs", "docs/api-compatibility.toml")
         c = push("README.md")
-        found, _ = base.find_base(fake_api([(2, b, "cancelled", []), (1, a, "success", jobs())]), "o/r", 3)
+        found, _ = base.find_base(fake_api([(2, b, "cancelled", []), (1, a, "success", jobs())]), "o/r", 3, c)
         changed = git("diff", "--name-only", found, c).splitlines()
         self.assertIn("crates/x/src/lib.rs", changed)
         self.assertIn("docs/api-compatibility.toml", changed)
@@ -134,6 +158,7 @@ class Workflow(unittest.TestCase):
         checks = checks.split("\n  clippy:\n", 1)[0]
         self.assertIn("scripts/ci-main-base.py", changes)
         self.assertIn("actions: read", changes)
+        self.assertIn('--head "$GITHUB_SHA"', changes)
         self.assertIn("base: ${{ steps.base.outputs.base }}", changes.split("dorny/paths-filter", 1)[1])
         self.assertIn("steps.base.outputs.accepted == 'true' ||", changes)
         self.assertIn("ACCEPTED: ${{ vars.CI_MAIN_ACCEPTED_BASE }}", changes)
