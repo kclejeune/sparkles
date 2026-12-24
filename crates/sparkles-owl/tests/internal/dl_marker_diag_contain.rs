@@ -78,8 +78,8 @@ fn parallel_saturation_applies_the_test_arm_on_helpers() {
 
 #[test]
 fn a_tautological_return_product_is_owed_nothing() {
-    use crate::classify::dl_rules::{TestArm, set_test_arm};
-    set_test_arm(Some(TestArm {
+    use crate::classify::dl_rules::{TestArm, TestArmGuard};
+    let _arm = TestArmGuard::install(Some(TestArm {
         select_ground: false,
         ground_body_cut: false,
         sel_partners_x: false,
@@ -119,7 +119,11 @@ fn a_tautological_return_product_is_owed_nothing() {
                     marker_mode,
                     repair,
                     check_rooted_over: false,
-                    always_check_deficits: true,
+                    // The stepped schedule isolates the tautological product.
+                    // Parallel schedules can expose other returns that the
+                    // repair-off control does not deliver. Both repair modes
+                    // still owe zero deficits on every schedule.
+                    always_check_deficits: dl_steps,
                 },
                 "CASE taxonomy mismatch vs HermiT oracle",
             );

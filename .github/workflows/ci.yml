@@ -18,6 +18,7 @@
 #   clippy       Clippy with warnings as errors on the workspace, the formatter's
 #                WebAssembly build and the three binding crates
 #   build        the workspace's tests built once into nextest archives
+#   windows-storage  storage, catalog and backup tests on Windows
 #   doctests     the workspace's doctests, which nextest does not run
 #   test         the archive's tests in shards, with the W3C SPARQL and RDF, SHACL,
 #                ShEx and JSON-LD suites fetched at pinned commits
@@ -485,6 +486,39 @@ jobs:
           path: ${{ runner.temp }}/server
           retention-days: 1
           compression-level: 0
+      - name: Disk and memory on build failure
+        if: failure()
+        run: |
+          df -h
+          free -h
+
+  windows-storage:
+    name: Windows storage
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with: { cache: false, rustflags: "" }
+      - uses: jdx/mr-boxington-action@v1.7.3
+        with:
+          backend: local
+          version: 1.29.1
+          cache-links: false
+      - name: Storage and catalog tests
+        run: |
+          mbx test --locked -p sparkles-core --lib -- store:: disk::
+          mbx test --locked -p sparkles --lib catalog::
+          mbx test --locked -p sparkles-backup --lib
 
   # nextest does not run doctests. They build the workspace's libraries again, from the
   # test build's dependency cache, in parallel with the test build.
@@ -605,6 +639,20 @@ jobs:
           esac
           cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst" \
             --workspace-remap . --extract-to . --profile ci "${select[@]}"
+      - name: Summarize tests that passed on retry
+        if: ${{ !cancelled() }}
+        run: |
+          report=target/nextest/ci/junit.xml
+          if [ -f "$report" ]; then
+            python3 scripts/nextest-slow.py "$report" "$RUNNER_TEMP/slow-tests.txt"
+            if [ -s "$RUNNER_TEMP/flaky-tests.txt" ]; then
+              {
+                echo '### Tests that passed on retry'
+                echo
+                sed 's/^/    /' "$RUNNER_TEMP/flaky-tests.txt"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
       - name: Disk space after the tests
         if: ${{ always() }}
         run: *free-disk-report

@@ -2282,19 +2282,19 @@ impl Store {
                     parking_lot::Condvar::new(),
                 ));
                 let state_cb = state.clone();
-                let hook: Arc<dyn Fn(Instant) + Send + Sync> =
-                    Arc::new(move |deadline: Instant| {
-                        if streaming_full::current_perm() == Some(Perm::Pos)
-                            && deadline.saturating_duration_since(Instant::now())
-                                > Duration::from_secs(3)
-                        {
-                            let mut st = state_cb.0.lock();
-                            if st.armed {
-                                st.entered_deadline = Some(deadline);
-                                state_cb.1.notify_all();
-                            }
-                        }
-                    });
+                // Pace only the armed Pos worker. At the test's one byte per
+                // second, even the vocabulary would stall the handshake.
+                let hook: Arc<dyn Fn(Instant) -> bool + Send + Sync> = Arc::new(move |deadline| {
+                    if streaming_full::current_perm() != Some(Perm::Pos) {
+                        return false;
+                    }
+                    let mut st = state_cb.0.lock();
+                    if st.armed {
+                        st.entered_deadline = Some(deadline);
+                        state_cb.1.notify_all();
+                    }
+                    st.armed
+                });
                 (Some(state), Some(hook))
             } else {
                 (None, None)
@@ -2528,7 +2528,7 @@ impl Store {
         o: &CompactOptions,
         dir: &Path,
         peer_stop: Option<Arc<AtomicBool>>,
-        on_pacing_enter: Option<Arc<dyn Fn(Instant) + Send + Sync>>,
+        on_pacing_enter: Option<Arc<dyn Fn(Instant) -> bool + Send + Sync>>,
     ) -> crate::builder::InterruptFn {
         let cancel = o.cancel.clone();
         let reserve = self
@@ -2560,8 +2560,8 @@ impl Store {
                 while start.elapsed() < due {
                     if !notified {
                         notified = true;
-                        if let Some(hook) = &on_pacing_enter {
-                            hook(deadline);
+                        if on_pacing_enter.as_ref().is_some_and(|hook| !hook(deadline)) {
+                            return Ok(());
                         }
                     }
                     if stop() {
@@ -6183,7 +6183,10 @@ mod tests {
             },
             dir.path(),
             None,
-            Some(Arc::new(move |_| flag.store(true, Ordering::Release))),
+            Some(Arc::new(move |_| {
+                flag.store(true, Ordering::Release);
+                true
+            })),
         );
         let path = dir.path().join("discarded");
         let mut out = crate::disk::WritebackFile::output(dir.path(), File::create(&path).unwrap());
@@ -6214,6 +6217,7 @@ mod tests {
                 std::thread::sleep(
                     deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
                 );
+                true
             })),
         );
         interrupt().unwrap();
@@ -6242,6 +6246,7 @@ mod tests {
             Some(peer_stop.clone()),
             Some(Arc::new(move |_| {
                 let _ = entered_tx.send(());
+                true
             })),
         );
         let (done_tx, done_rx) = std::sync::mpsc::channel();

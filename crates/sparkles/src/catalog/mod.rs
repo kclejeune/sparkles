@@ -3179,6 +3179,7 @@ fn move_delete_to_trash(
     // The registry and removal of the original name are durable.
     let synchronized_as_trash = match delete_fail_point(DELETE_TRASH_RENAME)
         .and_then(|()| staged.rename(databases, &intent.trash_name()))
+        .and_then(|()| staged.ensure_locked(intent.id))
         .and_then(|()| delete_fail_point(DELETE_TRASH_SYNC))
         .and_then(|()| databases.sync())
     {

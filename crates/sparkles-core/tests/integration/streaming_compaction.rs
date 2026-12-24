@@ -1162,11 +1162,8 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
         },
     )
     .unwrap();
-    // 18,000 quads over only 270 short IRIs with incompressible 48-bit inline integer objects:
-    // - Inline integers consume zero vocabulary entries, so `vocab.*` stays tiny (~5.5 KiB,
-    //   <0.6s at 10 KiB/s during Step 2).
-    // - Random 48-bit object ids defeat LZ4 compression so `spo.dat` flushes >= 80 KiB in Step 4,
-    //   giving a natural pacing duration >= 8s that strictly exceeds the 3s wake-up deadline.
+    // Incompressible inline integers make spo.dat large enough to keep
+    // Pos paced for hours at one byte per second, even on a busy runner.
     let mut nt = String::with_capacity(18_000 * 88);
     let mut rng = 0x9e37_79b9_7f4a_7c15u64;
     for i in 0..150usize {
@@ -1209,7 +1206,7 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
     //    hits `check_stop()?`, recording the exact pacing `Instant` deadline and waking `Pso`.
     // 3. `Pso` observes `streaming-full-pos-pacing-enter` (receiving the original pacing
     //    deadline), records `err_fired_at`, sets `peer_stop`, and returns the injected I/O error;
-    //    we assert `pacing_deadline - err_fired_at > 3s` and `wake_elapsed < 3s`.
+    //    we assert `pacing_deadline - err_fired_at > 30s` and `wake_elapsed < 3s`.
     store.set_failpoint(
         "streaming-full-after-spo-finish",
         Some(Arc::new({
@@ -1259,7 +1256,7 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
         .compact_with(&CompactOptions {
             partial: Some(PartialMode::Off),
             threads: Some(4),
-            io_bytes_per_sec: Some(10_000),
+            io_bytes_per_sec: Some(1),
             ..Default::default()
         })
         .unwrap_err();
@@ -1285,8 +1282,8 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
         "Pos timed out waiting for Spo peer to finish spo.dat"
     );
     assert!(
-        remaining_at_inject > Duration::from_secs(3),
-        "expected >3s remaining on original Pos pacing deadline at PSO injection, got {remaining_at_inject:?}"
+        remaining_at_inject > Duration::from_secs(30),
+        "expected >30s remaining on original Pos pacing deadline at PSO injection, got {remaining_at_inject:?}"
     );
     assert!(fired.load(Ordering::SeqCst));
     assert!(

@@ -289,7 +289,7 @@ impl AppState {
         Ok(Some(lease))
     }
 
-    fn sweep_branches(&self, main: &Arc<Dataset>, now: Instant, idle: Duration) {
+    fn sweep_branches(&self, main: &Arc<Dataset>, now: Instant, idle: Duration) -> bool {
         // Internal operations can open a member without routing a request.
         // Keep a resident handle across lookup so this cannot wake cold data.
         if let Some(set) = main.store.branch_set() {
@@ -300,6 +300,7 @@ impl AppState {
                 }
             }
         }
+        let mut refused = false;
         let names: Vec<_> = main.branches.lock().keys().cloned().collect();
         for name in names {
             let Some(branch) = main.branches.lock().get(&name).cloned() else {
@@ -324,11 +325,41 @@ impl AppState {
             {
                 continue;
             }
-            cache.remove(&name);
-            drop(cache);
+            // The library requires the last facade lease.
             drop(branch);
-            main.dataset.unload_branch(&name, id, open_id);
+            let branch = cache.remove(&name).expect("checked above");
+            let mut route = match Arc::try_unwrap(branch) {
+                Ok(route) => route,
+                Err(branch) => {
+                    cache.insert(name, branch);
+                    continue;
+                }
+            };
+            // Store disposal can call a guard that looks up a sibling route.
+            drop(cache);
+            drop(route.dataset);
+            if !main.dataset.unload_branch(&name, id, open_id) {
+                refused = true;
+                let cached = main.dataset.cached_branch(&name);
+                let mut cache = main.branches.lock();
+                if cache.contains_key(&name) || main.store.branch_id_of(&name).ok() != Some(id) {
+                    continue;
+                }
+                if let Ok(Some(dataset)) = cached
+                    && dataset.state().open_id == open_id
+                    && dataset.store().branch_id() == id
+                {
+                    route.dataset = dataset;
+                    cache.insert(name, Arc::new(route));
+                } else {
+                    // A store-level veto can follow a successful facade close.
+                    // Rebuild through normal admission outside the routing lock.
+                    drop(cache);
+                    let _ = self.branch_dataset_by_id(main, &name, id);
+                }
+            }
         }
+        !refused && main.branches.lock().is_empty()
     }
 
     pub(crate) fn sweep_idle(&self, now: Instant) {
@@ -347,10 +378,9 @@ impl AppState {
             {
                 continue;
             }
-            self.sweep_branches(&ds, now, idle);
-            if Arc::strong_count(&ds) != 2
+            if !self.sweep_branches(&ds, now, idle)
+                || Arc::strong_count(&ds) != 2
                 || self.compaction.pending(&ds)
-                || !ds.branches.lock().is_empty()
                 || ds.dataset.idle_pinned()
             {
                 self.residency.last.lock().insert(open_id, now);
@@ -659,6 +689,133 @@ branches = ["main"]
             .unwrap();
         assert_ne!(lease.main.open_id, open);
         assert_ne!(lease.member.as_ref().unwrap().open_id, id);
+    }
+
+    #[tokio::test]
+    async fn first_idle_sweep_closes_fresh_branch_and_parent() {
+        let dir = seed();
+        let st = start(state(dir.path(), Default::default()));
+        let p = Principal::local();
+        for round in 0..20 {
+            let lease = st
+                .admit("ds", Some("dev"), &p)
+                .await
+                .ok()
+                .flatten()
+                .unwrap();
+            drop(lease);
+            st.sweep_idle(Instant::now() + Duration::from_secs(60));
+            assert!(st.catalog.idle_epoch("ds").is_some(), "round {round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_close_callback_can_look_up_a_sibling() {
+        use sparkles::guard::{Candidate, CommitGuard, ValidationSummary};
+
+        struct OnClose(Box<dyn Fn() + Send + Sync>);
+        impl CommitGuard for OnClose {
+            fn check(&self, _: &Candidate<'_>) -> sparkles::Result<ValidationSummary> {
+                unreachable!("no writes after guard installation")
+            }
+            fn describe(&self) -> String {
+                "look up a sibling on close".into()
+            }
+            fn close(&self, _: &sparkles::commit::CommitInfo, _: &sparkles::store::Snapshot) {
+                (self.0)();
+            }
+        }
+
+        let dir = seed();
+        let st = start(state(dir.path(), Default::default()));
+        let lease = st
+            .admit("ds", Some("dev"), &Principal::local())
+            .await
+            .ok()
+            .flatten()
+            .unwrap();
+        let id = lease
+            .main
+            .dataset
+            .create_branch("other", &Default::default())
+            .unwrap()
+            .id;
+        let sibling = st.branch_dataset_by_id(&lease.main, "other", id).unwrap();
+        let state = Arc::downgrade(&st);
+        let parent = Arc::downgrade(&lease.main);
+        let (seen, lookup) = std::sync::mpsc::channel();
+        let guard = OnClose(Box::new(move || {
+            let main = parent.upgrade().unwrap();
+            let other = state
+                .upgrade()
+                .unwrap()
+                .branch_dataset_by_id(&main, "other", id)
+                .unwrap();
+            seen.send(other.open_id).unwrap();
+        }));
+        lease
+            .member
+            .as_ref()
+            .unwrap()
+            .store
+            .set_guard(Some(Arc::new(guard)));
+        drop(lease);
+
+        // Bound the synchronous sweep even if the callback blocks on the routing mutex.
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = st.clone();
+        let sweep = std::thread::spawn(move || {
+            worker.sweep_idle(Instant::now() + Duration::from_secs(60));
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(15))
+            .expect("branch close deadlocked");
+        sweep.join().unwrap();
+        assert_eq!(lookup.try_recv().unwrap(), sibling.open_id);
+        assert!(!st.get("ds").unwrap().branches.lock().contains_key("dev"));
+    }
+
+    #[tokio::test]
+    async fn refused_branch_unload_keeps_the_route_and_parent() {
+        let dir = seed();
+        let st = start(state(dir.path(), Default::default()));
+        let lease = st
+            .admit("ds", Some("dev"), &Principal::local())
+            .await
+            .ok()
+            .flatten()
+            .unwrap();
+        let parent = Arc::downgrade(&lease.main);
+        let branch = lease.member.as_ref().unwrap().dataset.clone();
+        let store = lease.main.store.branch("dev").unwrap().shared().unwrap();
+        drop(lease);
+        st.sweep_idle(Instant::now() + Duration::from_secs(60));
+        let main = parent
+            .upgrade()
+            .expect("library lease must keep the parent route");
+        assert_eq!(main.branches.lock()["dev"].open_id, branch.state().open_id);
+        drop((main, branch));
+
+        // A bare store handle can veto the final close after the facade is gone.
+        st.sweep_idle(Instant::now() + Duration::from_secs(120));
+        let main = parent
+            .upgrade()
+            .expect("store lease must keep the parent route");
+        assert_eq!(
+            main.branches.lock()["dev"].store.branch_id(),
+            store.branch_id()
+        );
+        drop((main, store));
+        let lease = st
+            .admit("ds", Some("dev"), &Principal::local())
+            .await
+            .ok()
+            .flatten()
+            .unwrap();
+        drop(lease);
+        st.sweep_idle(Instant::now() + Duration::from_secs(180));
+        assert!(st.catalog.idle_epoch("ds").is_some());
     }
 
     #[tokio::test]

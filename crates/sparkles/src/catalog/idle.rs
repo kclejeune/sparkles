@@ -101,7 +101,7 @@ impl Catalog {
             || entry.kind != DatasetKind::Persistent
             || entry.dataset.state().open_id != open_id
             || entry.dataset.in_use()
-            || entry.dataset.idle_pinned()
+            || entry.dataset.idle_pinned_paused()
         {
             return Ok(false);
         }
@@ -251,30 +251,38 @@ mod tests {
         }
     }
 
+    #[cfg(any(unix, windows))]
+    fn format6_readers(partial: bool) -> (tempfile::TempDir, Catalog, crate::dataset::QuadIter) {
+        let (dir, catalog, epoch) = deferred();
+        catalog.wake_registered("ds", epoch, |_| Ok(())).unwrap();
+        let ds = catalog.get("ds").unwrap();
+        let open = ds.state().open_id;
+        ds.update("INSERT DATA { <urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> }")
+            .unwrap();
+        ds.store()
+            .compact_with(&crate::store::CompactOptions {
+                format6: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut iter = ds.quads(None, None, None, None);
+        if partial {
+            iter.next().unwrap().unwrap();
+        }
+        ds.update("INSERT DATA { <urn:u> <urn:p> <urn:o> }")
+            .unwrap();
+        drop(ds);
+        assert!(!catalog.unload_idle("ds", open, |_, _| panic!()).unwrap());
+        (dir, catalog, iter)
+    }
+
+    // Unix permits a directory rename with open mappings. NTFS refuses it.
+    #[cfg(unix)]
     #[test]
     fn format6_quad_iterators_and_detached_snapshots_survive_catalog_moves() {
         for partial in [false, true] {
-            let (_dir, catalog, epoch) = deferred();
-            catalog.wake_registered("ds", epoch, |_| Ok(())).unwrap();
-            let ds = catalog.get("ds").unwrap();
-            let open = ds.state().open_id;
-            ds.update("INSERT DATA { <urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> }")
-                .unwrap();
-            ds.store()
-                .compact_with(&crate::store::CompactOptions {
-                    format6: true,
-                    ..Default::default()
-                })
-                .unwrap();
-            let mut iter = ds.quads(None, None, None, None);
-            if partial {
-                iter.next().unwrap().unwrap();
-            }
+            let (_dir, catalog, iter) = format6_readers(partial);
             let retained = iter.snapshot().clone();
-            ds.update("INSERT DATA { <urn:u> <urn:p> <urn:o> }")
-                .unwrap();
-            drop(ds);
-            assert!(!catalog.unload_idle("ds", open, |_, _| panic!()).unwrap());
             let moved = catalog.rename("ds", "moved").unwrap();
             assert_eq!(
                 iter.collect::<Result<Vec<_>>>().unwrap().len(),
@@ -290,6 +298,48 @@ mod tests {
                     .len(),
                 2
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn format6_readers_survive_rename_rollback_until_mappings_close() {
+        for partial in [false, true] {
+            let (_dir, catalog, iter) = format6_readers(partial);
+            let retained = iter.snapshot().clone();
+            let original = catalog.get("ds").unwrap();
+            let id = original.dataset_id();
+            let open = original.state().open_id;
+            drop(original);
+            assert!(matches!(catalog.rename("ds", "moved"), Err(Error::Io(_))));
+            assert!(catalog.get("moved").is_none());
+            let ds = catalog.get("ds").unwrap();
+            assert_eq!(ds.dataset_id(), id);
+            assert_ne!(ds.state().open_id, open);
+            assert_eq!(
+                ds.quads(None, None, None, None)
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap()
+                    .len(),
+                3
+            );
+            drop(ds);
+            assert_eq!(
+                iter.collect::<Result<Vec<_>>>().unwrap().len(),
+                if partial { 1 } else { 2 }
+            );
+            assert_eq!(
+                retained
+                    .perm(crate::index::Perm::Pos)
+                    .decode_block(0)
+                    .unwrap()
+                    .len(),
+                2
+            );
+            drop(retained);
+            catalog.rename("ds", "moved").unwrap();
+            assert!(catalog.get("ds").is_none());
+            assert!(catalog.get("moved").is_some());
         }
     }
 

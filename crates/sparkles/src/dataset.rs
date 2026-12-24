@@ -1061,10 +1061,20 @@ impl Dataset {
         collect(&self.inner, until, &mut out).then_some(out)
     }
 
-    /// The paused views worker owns one commit receiver. Every other
-    /// receiver and every live view subscription is an independent pin.
+    /// A worker round holds its own snapshot. Let it finish before
+    /// attributing that snapshot to a reader and resetting the idle timer.
     #[doc(hidden)]
     pub fn idle_pinned(&self) -> bool {
+        let until = std::time::Instant::now() + crate::catalog::WORKER_WAIT;
+        let Some(_pause) = self.inner.views.pause_worker(until) else {
+            return true;
+        };
+        self.idle_pinned_paused()
+    }
+
+    /// The paused views worker owns one commit receiver. Every other
+    /// receiver and every live view subscription is an independent pin.
+    pub(crate) fn idle_pinned_paused(&self) -> bool {
         let worker = self.inner.views_worker.get().is_some_and(|worker| {
             worker
                 .0

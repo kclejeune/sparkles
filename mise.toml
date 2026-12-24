@@ -594,6 +594,10 @@ fi
 ''',
 ]
 
+[tasks."test:flaky-guard"]
+description = "Run the residency and OWL marker diagnostics ten times without retries"
+run = "mbx nextest run -p sparkles-runtime -p sparkles-owl --lib --retries 0 --stress-count 10 -E 'test(state::residency::tests::) | test(dl_marker_diag_contain::)'"
+
 [tasks."test:timing-cohort"]
 description = "The host-timing test group, which asserts wall-clock bounds and which the batch gate leaves out, alone and one test at a time, checked against the dedicated worker's thresholds (scripts/test-timing-cohort.sh)"
 depends = ["ui:build"]

@@ -2559,7 +2559,7 @@ fn branch_reentrancy_subprocess(test: &str, scenario: &str) {
     use std::time::{Duration, Instant};
     let root = tempfile::tempdir().unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
+        .args(["--exact", test])
         .env("SPARKLES_BRANCH_REENTRANCY", scenario)
         .env("SPARKLES_BRANCH_REENTRANCY_ROOT", root.path())
         .spawn()

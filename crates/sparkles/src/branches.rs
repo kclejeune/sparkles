@@ -160,7 +160,7 @@ impl Dataset {
         if !std::sync::Arc::ptr_eq(&ds.state().views, &views)
             || ds.state().open_id != open_id
             || ds.store().branch_id() != id
-            || ds.idle_pinned()
+            || ds.idle_pinned_paused()
             || self.store().branch_id_of(name).ok() != Some(id)
         {
             return false;

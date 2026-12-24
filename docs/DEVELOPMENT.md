@@ -187,6 +187,7 @@ mise run office:fuzz    # fuzz the Office ingestion converter (needs nightly; no
 mise run test           # all Rust tests with cargo-nextest, then doctests (test:cargo runs plain mbx test)
 mise run test:bench-scripts # Python CI/gate/benchmark script tests and crash-harness tests (in ci)
 mise run test:timing-cohort # wall-clock-sensitive host-timing tests on a dedicated idle worker
+mise run test:flaky-guard   # repeat the residency and OWL marker diagnostics ten times without retries
 mise run test:partitioned   # nextest tests built once and run in shares across machines
 mise run ui:wasm        # formatter WebAssembly module for the UI (optional)
 mise run ui:dev         # UI dev server proxying $SPARKLES_API (default http://localhost:3030)
@@ -1395,6 +1396,7 @@ manual **compatibility-features** input.
 | Checks | Formatting of the Rust, UI, JavaScript and shell sources, shellcheck, the cited doc paths, the benchmark scripts' tests, the license notices, the generated TypeScript client against `docs/openapi.json`, the API compatibility inventory and checker fixtures, and the UI's build, type check and unit tests. It compiles small tooling fixtures and leaves the workspace crates unbuilt. |
 | Clippy | Clippy with warnings as errors on the workspace, on the formatter's wasm32 build and on the three binding crates with and without their default features. |
 | Build tests | `mbx nextest archive --locked --workspace` builds the workspace test targets and the debug `sparkles` binary directly in one Cargo graph and uploads three artifacts: the whole archive, a small archive of the binaries in `HEAVY_1`, `HEAVY_2` and `TIMING_BINARIES`, and the debug server binary. `scripts/ci-free-disk.sh` removes unused preinstalled toolchains from GitHub's runner when it has less than 60 GiB free and reports the least free disk the job reached. |
+| Windows storage | The store, disk, catalog and backup library tests run on `windows-2025`. |
 | Doctests | The workspace's doctests, which nextest does not run. They build in parallel with the test archive, so the test jobs do not wait for them. |
 | Test | Two heavy shards run the binaries with the slowest tests from the small archive. The `timing` shard runs the `timing` group of `.config/nextest.toml`, which needs a machine to itself. Six more shards split the other tests by count, and the `SPARKLES_TEST_SLICES` variable changes how many. |
 | Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
@@ -1429,6 +1431,9 @@ The transcript import integration test reserves all test slots while it runs in 
 shard. It sends a 5 MiB transcript through the real server, whose query deadline stays
 at 30 seconds. Other tests resume after it finishes.
 
+Each test shard lists tests that passed on retry in its job summary. A failed test build
+reports disk and memory use.
+
 The test jobs fetch the W3C SPARQL and RDF suites, the SHACL and ShEx suites that Jena
 vendors and Oxigraph's JSON-LD documents with `scripts/fetch-test-suites.sh`, so the
 conformance tests run in CI as they do on a machine with the sibling checkouts. Raising
@@ -1437,8 +1442,8 @@ the pinned commits in that script may need updates to the known-failure lists.
 A change only to the UI, the JavaScript packages, the README or the specs runs the checks
 job alone, which a first job decides with `dorny/paths-filter`. Changes only to the
 benchmark records, the images, the Kotlin sources or the binding workflows do not start
-`ci.yml`. In all five workflows, main runs use distinct concurrency groups so a newer
-push preserves both running and queued checks. Pull request updates cancel earlier
+`ci.yml`. CI and the binding workflows keep both running and queued checks on `main`
+when a newer push arrives. Pull request updates cancel earlier
 checks, while binding release tags remain protected from cancellation. A manual run
 with **all-platforms** checked also runs Clippy and the tests on Linux arm64
 and macOS. The macOS nextest and doctest shells lower both core-dump limits to zero
@@ -1446,7 +1451,8 @@ before running encrypted library tests. This preparation applies only to those t
 processes. The native key-policy test runs before that preparation to exercise the
 unprepared host policy. The engine's shared state goes through snapshot swaps, locks and channels, and
 its relaxed atomics are counters and flags, so the risk of a fault that only arm64's
-weaker memory ordering or macOS would show is low, and pushes test Linux x86_64 only.
+weaker memory ordering or macOS would show is low. Pushes run the full Linux x86_64
+suite and the Windows storage tests.
 
 The binding workflows, `python-wheels.yml`, `node-packages.yml` and `jvm-bindings.yml`,
 run on pushes to `main` and pull requests that touch the binding or a crate it builds on,
@@ -1690,8 +1696,9 @@ musl builds. Hosted publication and installation evidence remains outstanding.
 ### Server artifact candidates
 
 The read-only `server-artifacts.yml` workflow runs on demand, weekly and for
-packaging changes. Its seven archives cover GNU and static musl on x86_64 and arm64
-Linux, Intel and Apple silicon macOS, and Windows x64. The manylinux x86_64 job
+packaging changes. New pushes to `main` cancel superseded candidate builds. Tag and
+manual runs each have a separate concurrency group. The seven archives cover GNU
+and static musl on x86_64 and arm64 Linux, Intel and Apple silicon macOS, and Windows x64. The manylinux x86_64 job
 builds the UI and formatter Wasm once. Native builders package the same UI, generate
 documentation and separate debug symbols. The collector rejects missing targets,
 wrong executable architectures, mismatched commits or lockfiles and invalid checksums.
