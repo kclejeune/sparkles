@@ -1444,9 +1444,13 @@ job alone, which a first job decides with `dorny/paths-filter`. Changes only to 
 benchmark records, the images, the Kotlin sources or the binding workflows do not start
 `ci.yml`. On `main` a running CI check finishes and a newer push replaces the one queued
 behind it, while the binding workflows keep both running and queued checks. The run of that
-push compares with the last push whose run reached the checks, which `scripts/ci-main-base.py`
-finds, so the Rust jobs and the API inventory check also cover the replaced pushes. A manual
-run on `main` replaces nothing. Pull request updates cancel earlier checks, while binding release tags remain protected from cancellation. A manual run
+push compares with the last push whose run passed the API inventory check, which
+`scripts/ci-main-base.py` finds, so the Rust jobs and the inventory check also cover the
+replaced pushes. The run fails when no such push exists. The repository variable
+`CI_MAIN_ACCEPTED_BASE` names a reviewed commit to compare with instead, for a repository
+without a passing run or after a release baseline update, which the check rejects by design.
+Later pushes ignore the variable once a newer run passes. A manual run on `main` replaces
+nothing. Pull request updates cancel earlier checks, while binding release tags remain protected from cancellation. A manual run
 with **all-platforms** checked also runs Clippy and the tests on Linux arm64
 and macOS. The macOS nextest and doctest shells lower both core-dump limits to zero
 before running encrypted library tests. This preparation applies only to those test
