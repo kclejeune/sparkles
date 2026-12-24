@@ -1958,12 +1958,74 @@ fn sort_core(core: &mut Vec<Ex>, work: &mut usize, out: &impl Sink) -> bool {
     true
 }
 
+#[inline]
 fn proves(out: &impl Sink, a: Ex, b: Ex) -> bool {
     a == b
         || b == TOP
-        || out
-            .proven(a)
-            .is_some_and(|row| row.binary_search(&b).is_ok())
+        || out.proven(a).is_some_and(|row| {
+            !row.is_empty()
+                && b >= row[0]
+                && b <= row[row.len() - 1]
+                && row.binary_search(&b).is_ok()
+        })
+}
+
+/// Most common filler closures fit in a few dozen entries. A full
+/// bucket sends new keys to the ordinary admitted set. No deletion
+/// occurs, so a key in overflow always has a full bucket.
+struct Common {
+    buckets: [[Ex; 4]; 64],
+    overflow: FxHashSet<Ex>,
+}
+
+impl Common {
+    fn new() -> Self {
+        Self {
+            buckets: [[Ex::MAX; 4]; 64],
+            overflow: FxHashSet::default(),
+        }
+    }
+
+    fn bucket(e: Ex) -> usize {
+        (e.wrapping_mul(0x9e37_79b9) >> 26) as usize
+    }
+
+    fn contains(&self, e: Ex) -> bool {
+        (e != Ex::MAX && self.buckets[Self::bucket(e)].contains(&e)) || self.overflow.contains(&e)
+    }
+
+    fn insert(&mut self, e: Ex, scratch: &mut Scratch<'_, impl Sink>) -> Result<bool, ()> {
+        if e != Ex::MAX {
+            let bucket = &mut self.buckets[Self::bucket(e)];
+            if bucket.contains(&e) {
+                return Ok(false);
+            }
+            if let Some(slot) = bucket.iter_mut().find(|slot| **slot == Ex::MAX) {
+                *slot = e;
+                return Ok(true);
+            }
+        }
+        let set = &mut self.overflow;
+        if set.len() == set.capacity() {
+            use super::dl_clause::{hash_table_bytes, next_hash_table_bytes};
+            if set.contains(&e) {
+                return Ok(false);
+            }
+            let old = hash_table_bytes(set.capacity(), size_of::<Ex>());
+            let Some(next) = next_hash_table_bytes(set.capacity(), size_of::<Ex>()) else {
+                scratch.out.speculative_overflow();
+                return Err(());
+            };
+            if !scratch.admit(next) {
+                return Err(());
+            }
+            set.try_reserve(1)
+                .map_err(|_| scratch.out.speculative_overflow())?;
+            scratch.out.release_data(old);
+            scratch.bytes -= old;
+        }
+        Ok(set.insert(e))
+    }
 }
 
 impl Witnesses<'_> {
@@ -2031,7 +2093,11 @@ impl Witnesses<'_> {
         if !scratch.admit(count.saturating_mul(size_of::<(usize, Ex, usize)>() + size_of::<Ex>())) {
             return Err(());
         }
-        let mut ranked = Vec::with_capacity(count);
+        // Rank only matching, uncovered links. The first sixteen live
+        // on the stack, even if other roles have many more links.
+        let mut local = [(0, 0, 0); 16];
+        let mut spill = Vec::new();
+        let mut len = 0;
         for (i, &(s, n)) in self.prefix.iter().chain(self.tail).enumerate() {
             proof_step(work, scratch.out)?;
             if r != s {
@@ -2051,15 +2117,31 @@ impl Witnesses<'_> {
             } else {
                 scratch.out.proven(n).map_or(0, <[Ex]>::len)
             };
-            ranked.push((rank, n, i));
+            if len < local.len() {
+                local[len] = (rank, n, i);
+            } else {
+                if spill.is_empty() {
+                    spill
+                        .try_reserve_exact(count)
+                        .map_err(|_| scratch.out.speculative_overflow())?;
+                    spill.extend_from_slice(&local);
+                }
+                spill.push((rank, n, i));
+            }
+            len += 1;
         }
+        let ranked = if spill.is_empty() {
+            &mut local[..len]
+        } else {
+            spill.as_mut_slice()
+        };
         // A retained witness can cover later entries, never the converse.
         // This also breaks cycles between equivalent fillers.
-        super::dl_rules::sort_polled(&mut ranked, &mut |_| proof_step(work, scratch.out))?;
+        super::dl_rules::sort_polled(ranked, &mut |_| proof_step(work, scratch.out))?;
         // The eager extension also proves every told consequence of
         // the common fillers. Deferred states may be absent until a
         // late profile change, so only use this closure in eager runs.
-        let mut common = FxHashSet::default();
+        let mut common = Common::new();
         if ranked.len() > 1 && defer(self.ix).is_none() {
             let mut todo = Vec::new();
             for &f in fs {
@@ -2070,25 +2152,9 @@ impl Witnesses<'_> {
             }
             while let Some(e) = todo.pop() {
                 proof_step(work, scratch.out)?;
-                if common.contains(&e) {
+                if !common.insert(e, &mut scratch)? {
                     continue;
                 }
-                if common.len() == common.capacity() {
-                    use super::dl_clause::{hash_table_bytes, next_hash_table_bytes};
-                    let old = hash_table_bytes(common.capacity(), size_of::<Ex>());
-                    let Some(next) = next_hash_table_bytes(common.capacity(), size_of::<Ex>())
-                    else {
-                        scratch.out.speculative_overflow();
-                        return Err(());
-                    };
-                    if !scratch.admit(next) {
-                        return Err(());
-                    }
-                    common.reserve(1);
-                    scratch.out.release_data(old);
-                    scratch.bytes -= old;
-                }
-                common.insert(e);
                 for &t in self.ix.told_of(self.ix.head(e)) {
                     proof_step(work, scratch.out)?;
                     if !scratch.push(&mut todo, t) {
@@ -2110,7 +2176,7 @@ impl Witnesses<'_> {
         const KEYS: usize = 4096;
         let mut indexed = (64..=KEYS).contains(&ranked.len()) && defer(self.ix).is_none();
         if indexed {
-            for &(rank, n, _) in &ranked {
+            for &(rank, n, _) in ranked.iter() {
                 proof_step(work, scratch.out)?;
                 if n != me
                     && (rank > 32
@@ -2124,10 +2190,12 @@ impl Witnesses<'_> {
         }
         // Use the already admitted kept vector as the sorted key array.
         // Coverage bits describe these keys, independently of link order.
-        let mut kept = Vec::with_capacity(count);
+        let mut kept = Vec::new();
         let mut covered = [0u64; KEYS / 64];
         if indexed {
-            for &(_, n, _) in &ranked {
+            kept.try_reserve_exact(ranked.len())
+                .map_err(|_| scratch.out.speculative_overflow())?;
+            for &(_, n, _) in ranked.iter() {
                 proof_step(work, scratch.out)?;
                 kept.push(n);
             }
@@ -2136,9 +2204,13 @@ impl Witnesses<'_> {
         let mut any = false;
         let mut kept_me = false;
         let mut kept_other = false;
-        'next: for (_, n, i) in ranked.into_iter().rev() {
+        // In pairwise mode compact the retained witnesses into the
+        // consumed suffix. Read it backwards to preserve proof order.
+        let mut start = ranked.len();
+        'next: for pos in (0..ranked.len()).rev() {
+            let (_, n, i) = ranked[pos];
             proof_step(work, scratch.out)?;
-            if any && self.holds(n, |x| common.contains(&x) || proves(scratch.out, TOP, x)) {
+            if any && self.holds(n, |x| common.contains(x) || proves(scratch.out, TOP, x)) {
                 continue;
             }
             if indexed {
@@ -2163,7 +2235,7 @@ impl Witnesses<'_> {
                     }
                 }
             } else {
-                for &a in &kept {
+                for &(_, a, _) in ranked[start..].iter().rev() {
                     proof_step(work, scratch.out)?;
                     if self.holds(n, |x| {
                         if a == me {
@@ -2175,7 +2247,8 @@ impl Witnesses<'_> {
                         continue 'next;
                     }
                 }
-                kept.push(n);
+                start -= 1;
+                ranked[start] = ranked[pos];
             }
             any = true;
             for &f in fs {
@@ -2972,7 +3045,11 @@ fn preadmit_vec_push<T, S: Sink>(v: &mut Vec<T>, item: T, out: &mut S) -> bool {
         if !out.admit_data(overlap) {
             return false;
         }
-        v.reserve_exact(next_cap - old_cap);
+        if v.try_reserve_exact(next_cap - old_cap).is_err() {
+            out.release_data(overlap);
+            out.speculative_overflow();
+            return false;
+        }
         let new_cap = v.capacity();
         let kept = new_cap.saturating_sub(old_cap) * std::mem::size_of::<T>();
         if kept > overlap {
@@ -5433,6 +5510,26 @@ mod tests {
     }
 
     #[test]
+    fn common_fillers_preserve_membership_across_bucket_overflow() {
+        let mut out = Checks::new(usize::MAX);
+        {
+            let mut scratch = Scratch::new(&mut out);
+            let mut common = Common::new();
+            for e in (0..1024).chain([Ex::MAX]) {
+                assert!(!common.contains(e));
+                assert!(common.insert(e, &mut scratch).unwrap());
+            }
+            for e in (0..1024).chain([Ex::MAX]) {
+                assert!(common.contains(e));
+                assert!(!common.insert(e, &mut scratch).unwrap());
+            }
+            assert!(!common.contains(1024));
+        }
+        assert!(out.reserved > 0);
+        assert_eq!(out.reserved, out.released);
+    }
+
+    #[test]
     fn witness_selection_stops_at_the_first_32_links_and_releases_its_batch() {
         let (ix, cs) = index(300);
         let mut links = Small::default();
@@ -5767,6 +5864,14 @@ mod tests {
             }
         }
         p.0[TOP as usize] = vec![cs[1]];
+        for a in [TOP, cs[0], cs[17], 1023] {
+            for b in 0..1024 {
+                assert_eq!(
+                    proves(&p, a, b),
+                    a == b || b == TOP || p.0[a as usize].contains(&b)
+                );
+            }
+        }
         for n in (8..=65).chain([127, 128, 129, 191, 192, 193, 255, 256]) {
             let mut fs: Vec<_> = cs.iter().step_by(3).take(n).copied().collect();
             let mut want = Vec::new();

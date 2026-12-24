@@ -940,7 +940,7 @@ pub(super) fn build_with_retained(
                 return;
             }
             let e = classes[i].1;
-            let (b, s) = k.named_subsumers(e).unwrap_or((false, vec![e]));
+            let (b, s) = k.named_subsumers(e).unwrap_or_else(|| (false, vec![e]));
             let mut v: Vec<u32> = s
                 .into_iter()
                 .map(|x| pos[x as usize])
@@ -1733,10 +1733,10 @@ fn direct_parents(
         .map(|&b| key[b as usize])
         .filter(|&g| g != NONE && g != r)
         .collect();
-    cands.sort_unstable();
+    // The representative breaks ties and puts duplicates next to one
+    // another in the same pass that orders lower nodes first.
+    cands.sort_unstable_by_key(|&g| (std::cmp::Reverse(subs[g as usize].1.len()), g));
     cands.dedup();
-    // more subsumers first, so that lower nodes tend to come first
-    cands.sort_by_key(|&g| std::cmp::Reverse(subs[g as usize].1.len()));
     let mut direct: Vec<u32> = Vec::new();
     for &g in &cands {
         if direct.iter().any(|&d| has(d, g)) {
@@ -2546,10 +2546,8 @@ pub(super) fn build_from_rows(
                     cands.push(g);
                 }
             }
-            cands.sort_unstable();
-            cands.dedup();
-            // Zero-allocation in-place sort by descending subsumer count.
             cands.sort_unstable_by_key(|&g| (std::cmp::Reverse(subs[g as usize].1.len()), g));
+            cands.dedup();
             direct.clear();
             for &g in &cands {
                 if direct.iter().any(|&d| has(d, g)) {
