@@ -29,6 +29,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 
 pub(super) mod named;
+mod reconstruct;
 
 const PROJ_PREFIX: &str = "urn:sparkles:defproj:";
 
@@ -1411,6 +1412,9 @@ struct ProjectedDef<'a> {
 
 /// Full cold projection plan over borrowed input rows.
 struct Plan<'a> {
+    /// Borrow the input IRIs so the same ID map survives planning and all probes.
+    class_id: FxHashMap<&'a str, u32>,
+    class_id_bytes: usize,
     /// Sorted, deduplicated original ordinary classes (excluding `owl:Thing`/`owl:Nothing`).
     all_classes: Vec<Class>,
     /// Sorted, deduplicated original named individuals.
@@ -1679,11 +1683,13 @@ fn build_plan<'a>(
         admit(meter.grow(c.as_str().len()), limits)?;
         admit(meter.push(&mut all_classes, c.clone()), limits)?;
     }
-    let (mut class_id, _class_map_bytes): (FxHashMap<&str, u32>, usize) =
+    let (mut class_id, class_id_bytes): (FxHashMap<&'a str, u32>, usize) =
         hash_map_with_cap_admitted(meter, n_classes, limits)?;
-    for (i, c) in all_classes.iter().enumerate() {
+    let refs_bytes = vec_bytes(&class_refs);
+    for (i, c) in class_refs.into_iter().enumerate() {
         class_id.insert(c.as_str(), i as u32);
     }
+    meter.free(refs_bytes);
 
     // Step 2: Check whether all ABox assertions can be detached with an explicit certificate.
     let (detached, detached_mask) = if has_anonymous {
@@ -2052,8 +2058,9 @@ fn build_plan<'a>(
         }
     }
 
-    drop((class_id, detached_mask));
+    drop(detached_mask);
     let kept_bytes = vec_bytes(&all_classes)
+        .saturating_add(class_id_bytes)
         .saturating_add(all_classes.iter().map(|c| c.as_str().len()).sum::<usize>())
         .saturating_add(vec_bytes(&all_individuals))
         .saturating_add(
@@ -2090,6 +2097,8 @@ fn build_plan<'a>(
     scope.settle(0, kept_bytes);
 
     Ok(Some(Plan {
+        class_id,
+        class_id_bytes,
         all_classes,
         all_individuals,
         all_object_properties,
@@ -3793,6 +3802,7 @@ fn run_target_batches(
                 return Ok(false);
             }
             agg.absorb(&stats);
+            let dense = reconstruct::dense(&batch_tax, class_id, false, meter, limits)?;
             for (i, &t) in batch.iter().enumerate() {
                 if i.is_multiple_of(POLL_STEP) {
                     poll(limits)?;
@@ -3805,39 +3815,48 @@ fn run_target_batches(
                     target_is_top[t as usize] = true;
                 } else if node != taxonomy::BOTTOM_NODE {
                     let col = &mut target_core_cols[t as usize];
-                    for c in &batch_tax.node(node).classes {
-                        if let Some(&cid) = class_id.get(c.as_str())
-                            && !meter.push(col, cid)
-                        {
+                    if let Some(index) = &dense {
+                        let ids = index.column(node);
+                        if !meter.reserve(col, ids.len()) {
                             return Ok(false);
                         }
-                    }
-                    let Some(descs) = walk_descendants_checked(&batch_tax, node, meter, limits)?
-                    else {
-                        return Ok(false);
-                    };
-                    let descs_bytes = vec_bytes(&descs);
-                    let mut ok = true;
-                    'desc_loop: for (di, &desc) in descs.iter().enumerate() {
-                        if di.is_multiple_of(POLL_STEP) {
-                            poll(limits)?;
-                        }
-                        for c in &batch_tax.node(desc).classes {
+                        col.extend_from_slice(ids);
+                    } else {
+                        for c in &batch_tax.node(node).classes {
                             if let Some(&cid) = class_id.get(c.as_str())
                                 && !meter.push(col, cid)
                             {
-                                ok = false;
-                                break 'desc_loop;
+                                return Ok(false);
                             }
                         }
+                        let Some(descs) =
+                            walk_descendants_checked(&batch_tax, node, meter, limits)?
+                        else {
+                            return Ok(false);
+                        };
+                        let descs_bytes = vec_bytes(&descs);
+                        let mut ok = true;
+                        'desc_loop: for (di, &desc) in descs.iter().enumerate() {
+                            if di.is_multiple_of(POLL_STEP) {
+                                poll(limits)?;
+                            }
+                            for c in &batch_tax.node(desc).classes {
+                                if let Some(&cid) = class_id.get(c.as_str())
+                                    && !meter.push(col, cid)
+                                {
+                                    ok = false;
+                                    break 'desc_loop;
+                                }
+                            }
+                        }
+                        drop(descs);
+                        meter.free(descs_bytes);
+                        if !ok {
+                            return Ok(false);
+                        }
+                        col.sort_unstable();
+                        col.dedup();
                     }
-                    drop(descs);
-                    meter.free(descs_bytes);
-                    if !ok {
-                        return Ok(false);
-                    }
-                    col.sort_unstable();
-                    col.dedup();
                 }
                 if track_inds && let Some(desc) = batch_sat.describe(&rt) {
                     let icol = &mut target_ind_cols[t as usize];
@@ -4597,7 +4616,16 @@ pub(super) fn classify(
             .is_some_and(|total| session.accept(total))
     };
     let meter = Meter::new(Some(&accept));
-    let out = classify_with_meter(sat, rows, changes, session, retained, &meter);
+    let out = classify_with_meter(
+        sat,
+        rows,
+        changes,
+        session,
+        retained,
+        &meter,
+        #[cfg(test)]
+        None,
+    );
     debug_assert_eq!(
         meter.mark(),
         0,
@@ -4613,6 +4641,7 @@ fn classify_with_meter(
     session: &Session<'_>,
     retained: usize,
     meter: &Meter<'_>,
+    #[cfg(test)] force_joint: Option<&std::cell::Cell<bool>>,
 ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
     let limits = session.limits;
     let start = Instant::now();
@@ -4623,14 +4652,11 @@ fn classify_with_meter(
     };
     let planning_elapsed = start.elapsed();
 
-    // Build lookup maps for original classes and individuals.
+    // Reuse the class IDs assigned by the planner.
     let n_classes = plan.all_classes.len();
     let n_inds = plan.all_individuals.len();
-    let (mut class_id, class_id_bytes): (FxHashMap<&str, u32>, usize) =
-        hash_map_with_cap_admitted(meter, n_classes, limits)?;
-    for (i, c) in plan.all_classes.iter().enumerate() {
-        class_id.insert(c.as_str(), i as u32);
-    }
+    let class_id = plan.class_id;
+    let class_id_bytes = plan.class_id_bytes;
     let (mut ind_id, _ind_id_bytes): (FxHashMap<&str, u32>, usize) =
         hash_map_with_cap_admitted(meter, n_inds, limits)?;
     for (i, ind) in plan.all_individuals.iter().enumerate() {
@@ -4688,10 +4714,13 @@ fn classify_with_meter(
     // retained core extends by giving each proxy exactly its expression.
     // Thus the four requested relations in this one bound are exact.
     // Keep the ordinary component planner on a declined or over-budget run.
+    let large_core = plan.core_rows.len() >= 100_000;
+    #[cfg(test)]
+    let large_core = large_core || force_joint.is_some();
     let joint = if !target_proxies.is_empty()
         && !source_proxies.is_empty()
         && (plan.detached.is_some() || plan.all_individuals.is_empty())
-        && plan.core_rows.len() >= 100_000
+        && large_core
         && limits.charge.is_none()
         && limits.cancelled.is_none()
         && limits.deadline.is_none()
@@ -4750,10 +4779,14 @@ fn classify_with_meter(
         None
     };
     let joined = joint.is_some();
+    #[cfg(test)]
+    if let Some(used) = force_joint {
+        used.set(joined);
+    }
     // Step 3a: Classify the core ontology (including synthetic declarations for any
     // non-projected class that occurred only in removed projected or detached axioms).
     let LiveComponent {
-        sat: core_sat,
+        sat: mut core_sat,
         consistent: core_consistent,
         tax: core_tax,
         stats: core_stats,
@@ -4784,6 +4817,7 @@ fn classify_with_meter(
 
     // If the core is inconsistent, the whole ontology is inconsistent.
     if !core_consistent {
+        saturate::retire_contexts(&mut core_sat, limits);
         drop((core_sat, core_tax, core_guard));
         let Some((tax, _tax_bytes)) =
             build_taxonomy_with_session(session, retained, meter, |stop, budget| {
@@ -4846,6 +4880,7 @@ fn classify_with_meter(
         let det = plan
             .detached
             .expect("plan has either projected defs or detached assertions");
+        saturate::retire_contexts(&mut core_sat, limits);
         drop(core_sat);
         core_guard.shrink(core_tax.estimated_bytes());
         let split_answer = Box::new(SplitAnswer {
@@ -4912,6 +4947,7 @@ fn classify_with_meter(
             core_unsat[cid as usize] = true;
         }
     }
+    let mut dense = reconstruct::dense(&core_tax, &class_id, true, meter, limits)?;
     for (node_idx, node) in core_tax.nodes().iter().enumerate() {
         if node_idx == taxonomy::TOP_NODE || node_idx == taxonomy::BOTTOM_NODE {
             continue;
@@ -4919,39 +4955,50 @@ fn classify_with_meter(
         if node_idx.is_multiple_of(POLL_STEP) {
             poll(limits)?;
         }
-        let mut sub_cids = TrackedU32Vec::new(meter);
-        for c in &node.classes {
-            if let Some(&cid) = class_id.get(c.as_str()) {
-                sub_cids.push(cid, limits)?;
-            }
+        if !track_inds
+            && let Some((cid, col)) = dense.as_mut().and_then(|index| index.take_single(node_idx))
+        {
+            core_class_sub_col[cid] = col;
+            continue;
         }
-        let Some(descs) = walk_descendants_checked(&core_tax, node_idx, meter, limits)? else {
-            return Ok(None);
-        };
-        let descs_bytes = vec_bytes(&descs);
-        let mut desc_err: Option<Error> = None;
-        'core_desc: for (di, &desc) in descs.iter().enumerate() {
-            if di.is_multiple_of(POLL_STEP)
-                && let Err(e) = poll(limits)
-            {
-                desc_err = Some(e);
-                break;
-            }
-            for c in &core_tax.node(desc).classes {
-                if let Some(&cid) = class_id.get(c.as_str())
-                    && let Err(e) = sub_cids.push(cid, limits)
-                {
-                    desc_err = Some(e);
-                    break 'core_desc;
+        let mut sub_cids = TrackedU32Vec::new(meter);
+        let subclasses = if let Some(index) = &dense {
+            index.column(node_idx)
+        } else {
+            for c in &node.classes {
+                if let Some(&cid) = class_id.get(c.as_str()) {
+                    sub_cids.push(cid, limits)?;
                 }
             }
-        }
-        drop(descs);
-        meter.free(descs_bytes);
-        if let Some(e) = desc_err {
-            return Err(e);
-        }
-        sub_cids.sort_dedup();
+            let Some(descs) = walk_descendants_checked(&core_tax, node_idx, meter, limits)? else {
+                return Ok(None);
+            };
+            let descs_bytes = vec_bytes(&descs);
+            let mut desc_err: Option<Error> = None;
+            'core_desc: for (di, &desc) in descs.iter().enumerate() {
+                if di.is_multiple_of(POLL_STEP)
+                    && let Err(e) = poll(limits)
+                {
+                    desc_err = Some(e);
+                    break;
+                }
+                for c in &core_tax.node(desc).classes {
+                    if let Some(&cid) = class_id.get(c.as_str())
+                        && let Err(e) = sub_cids.push(cid, limits)
+                    {
+                        desc_err = Some(e);
+                        break 'core_desc;
+                    }
+                }
+            }
+            drop(descs);
+            meter.free(descs_bytes);
+            if let Some(e) = desc_err {
+                return Err(e);
+            }
+            sub_cids.sort_dedup();
+            &sub_cids.vec
+        };
         let mut node_inds = TrackedU32Vec::new(meter);
         if track_inds && let Some(d) = node.classes.first().and_then(|c| core_sat.describe(c)) {
             for ind in &d.instances {
@@ -4961,27 +5008,41 @@ fn classify_with_meter(
             }
             node_inds.sort_dedup();
         }
-        for c in &node.classes {
-            if let Some(&cid) = class_id.get(c.as_str()) {
+        let mut store = |cid: u32| -> Result<(), Error> {
+            extend_slice_admitted(
+                meter,
+                &mut core_class_sub_col[cid as usize],
+                subclasses,
+                limits,
+            )?;
+            if track_inds {
                 extend_slice_admitted(
                     meter,
-                    &mut core_class_sub_col[cid as usize],
-                    &sub_cids.vec,
+                    &mut core_class_ind_col[cid as usize],
+                    &node_inds.vec,
                     limits,
                 )?;
-                if track_inds {
-                    extend_slice_admitted(
-                        meter,
-                        &mut core_class_ind_col[cid as usize],
-                        &node_inds.vec,
-                        limits,
-                    )?;
+            }
+            Ok(())
+        };
+        if let Some(index) = &dense {
+            for &cid in index.classes(node_idx) {
+                store(cid)?;
+            }
+        } else {
+            for c in &node.classes {
+                if let Some(&cid) = class_id.get(c.as_str()) {
+                    store(cid)?;
                 }
             }
         }
     }
     // The probe batches can use the proved common superclasses of
     // disjuncts immediately. Keep only that taxonomy, never its contexts.
+    if !joined {
+        drop(dense.take());
+    }
+    saturate::retire_contexts(&mut core_sat, limits);
     drop(core_sat);
     if joined || agg.bounds_certified {
         core_guard.shrink(core_tax.estimated_bytes());
@@ -5011,6 +5072,15 @@ fn classify_with_meter(
             if node == taxonomy::TOP_NODE {
                 target_is_top[t as usize] = true;
             } else if node != taxonomy::BOTTOM_NODE {
+                if let Some(index) = &dense {
+                    extend_slice_admitted(
+                        meter,
+                        &mut target_core_cols[t as usize],
+                        index.column(node),
+                        limits,
+                    )?;
+                    continue;
+                }
                 let Some(descs) = walk_descendants_checked(tax, node, meter, limits)? else {
                     return Ok(None);
                 };
@@ -5078,6 +5148,21 @@ fn classify_with_meter(
                 .chain(&ancs)
                 .chain(std::iter::once(&taxonomy::TOP_NODE))
             {
+                if let Some(index) = &dense {
+                    extend_slice_admitted(
+                        meter,
+                        &mut source_core_subs[i],
+                        index.classes(x),
+                        limits,
+                    )?;
+                    extend_slice_admitted(
+                        meter,
+                        &mut source_target_hits[i],
+                        index.targets(x),
+                        limits,
+                    )?;
+                    continue;
+                }
                 for c in &tax.node(x).classes {
                     if let Some(&cid) = class_id.get(c.as_str()) {
                         admit(meter.push(&mut source_core_subs[i], cid), limits)?;
@@ -5111,7 +5196,7 @@ fn classify_with_meter(
         }
     }
 
-    drop((agg.core.take(), core_guard));
+    drop((dense, agg.core.take(), core_guard));
 
     // Step 4c + Step 5: Assemble exact columns, intersect target intersections, scatter rows,
     // intersect source unions, and build the single final taxonomy over the original signature.
@@ -5212,87 +5297,117 @@ fn classify_with_meter(
 
     // Build full inverted columns for every core class (combining core subclasses, mirrored
     // projected classes, and satisfiable source proxies that reached that core class).
-    let mut core_full_col: Vec<Vec<u32>> =
-        vec_filled_admitted(meter, n_classes, Vec::new(), limits)?;
-    for cid in 0..n_classes {
-        if cid.is_multiple_of(POLL_STEP) {
-            poll(limits)?;
-        }
-        if plan.proj_pos[cid].is_some() || core_is_top[cid] || core_unsat[cid] {
-            continue;
-        }
-        let col = &mut core_full_col[cid];
-        for &sub_cid in &core_class_sub_col[cid] {
-            admit(meter.push(col, sub_cid), limits)?;
-            extend_slice_admitted(meter, col, &core_mirror_slots[sub_cid as usize], limits)?;
-        }
-    }
-    for (sid, reached) in source_core_subs.iter().enumerate() {
-        if sid.is_multiple_of(POLL_STEP) {
-            poll(limits)?;
-        }
-        if source_unsat[sid] || source_proxy_slot[sid].is_empty() {
-            continue;
-        }
-        for &cid in reached {
-            if !core_is_top[cid as usize] && !core_unsat[cid as usize] {
-                extend_slice_admitted(
-                    meter,
-                    &mut core_full_col[cid as usize],
-                    &source_proxy_slot[sid],
-                    limits,
-                )?;
+    let core_full_col = if let Some(cols) = reconstruct::columns(
+        &core_class_sub_col,
+        &core_mirror_slots,
+        &source_core_subs,
+        &source_proxy_slot,
+        &source_unsat,
+        |cid| plan.proj_pos[cid].is_some() || core_is_top[cid] || core_unsat[cid],
+        meter,
+        limits,
+    )? {
+        cols
+    } else {
+        let mut core_full_col: Vec<Vec<u32>> =
+            vec_filled_admitted(meter, n_classes, Vec::new(), limits)?;
+        for cid in 0..n_classes {
+            if cid.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            if plan.proj_pos[cid].is_some() || core_is_top[cid] || core_unsat[cid] {
+                continue;
+            }
+            let col = &mut core_full_col[cid];
+            for &sub_cid in &core_class_sub_col[cid] {
+                admit(meter.push(col, sub_cid), limits)?;
+                extend_slice_admitted(meter, col, &core_mirror_slots[sub_cid as usize], limits)?;
             }
         }
-    }
-    for col in &mut core_full_col {
-        if !col.is_empty() {
-            col.sort_unstable();
-            col.dedup();
+        for (sid, reached) in source_core_subs.iter().enumerate() {
+            if sid.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            if source_unsat[sid] || source_proxy_slot[sid].is_empty() {
+                continue;
+            }
+            for &cid in reached {
+                if !core_is_top[cid as usize] && !core_unsat[cid as usize] {
+                    extend_slice_admitted(
+                        meter,
+                        &mut core_full_col[cid as usize],
+                        &source_proxy_slot[sid],
+                        limits,
+                    )?;
+                }
+            }
         }
-    }
+        for col in &mut core_full_col {
+            if !col.is_empty() {
+                col.sort_unstable();
+                col.dedup();
+            }
+        }
+
+        core_full_col
+    };
 
     // Build full inverted columns for every target proxy (combining core subclasses, mirrored
     // projected classes, and satisfiable source proxies that hit that target proxy).
-    let mut target_proxy_full_col: Vec<Vec<u32>> =
-        vec_filled_admitted(meter, n_targets, Vec::new(), limits)?;
-    for &t in &target_proxies {
-        if (t as usize).is_multiple_of(POLL_STEP) {
-            poll(limits)?;
-        }
-        if target_is_top[t as usize] {
-            continue;
-        }
-        let col = &mut target_proxy_full_col[t as usize];
-        for &sub_cid in &target_core_cols[t as usize] {
-            admit(meter.push(col, sub_cid), limits)?;
-            extend_slice_admitted(meter, col, &core_mirror_slots[sub_cid as usize], limits)?;
-        }
-    }
-    for (sid, hits) in source_target_hits.iter().enumerate() {
-        if sid.is_multiple_of(POLL_STEP) {
-            poll(limits)?;
-        }
-        if source_unsat[sid] || source_proxy_slot[sid].is_empty() {
-            continue;
-        }
-        for &t in hits {
-            if !target_is_top[t as usize] {
-                extend_slice_admitted(
-                    meter,
-                    &mut target_proxy_full_col[t as usize],
-                    &source_proxy_slot[sid],
-                    limits,
-                )?;
+    let mut target_proxy_full_col = if let Some(cols) = reconstruct::columns(
+        &target_core_cols,
+        &core_mirror_slots,
+        &source_target_hits,
+        &source_proxy_slot,
+        &source_unsat,
+        |t| target_is_top[t],
+        meter,
+        limits,
+    )? {
+        cols
+    } else {
+        let mut target_proxy_full_col: Vec<Vec<u32>> =
+            vec_filled_admitted(meter, n_targets, Vec::new(), limits)?;
+        for &t in &target_proxies {
+            if (t as usize).is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            if target_is_top[t as usize] {
+                continue;
+            }
+            let col = &mut target_proxy_full_col[t as usize];
+            for &sub_cid in &target_core_cols[t as usize] {
+                admit(meter.push(col, sub_cid), limits)?;
+                extend_slice_admitted(meter, col, &core_mirror_slots[sub_cid as usize], limits)?;
             }
         }
-    }
-    for col in &mut target_proxy_full_col {
-        if !col.is_empty() {
-            col.sort_unstable();
-            col.dedup();
+        for (sid, hits) in source_target_hits.iter().enumerate() {
+            if sid.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            if source_unsat[sid] || source_proxy_slot[sid].is_empty() {
+                continue;
+            }
+            for &t in hits {
+                if !target_is_top[t as usize] {
+                    extend_slice_admitted(
+                        meter,
+                        &mut target_proxy_full_col[t as usize],
+                        &source_proxy_slot[sid],
+                        limits,
+                    )?;
+                }
+            }
         }
-    }
+        for col in &mut target_proxy_full_col {
+            if !col.is_empty() {
+                col.sort_unstable();
+                col.dedup();
+            }
+        }
+
+        target_proxy_full_col
+    };
 
     // Evaluate all `TargetDag` nodes bottom-up: `(is_top, col)` (plus `ind_col` if tracking inds).
     let mut resolved_top = vec_filled_admitted(meter, n_targets, false, limits)?;
@@ -5304,6 +5419,32 @@ fn classify_with_meter(
         Vec::new()
     };
 
+    let mut level = reconstruct::targets(
+        &target_dag,
+        (&core_is_top, &core_full_col),
+        (&target_is_top, &target_proxy_full_col),
+        meter,
+        limits,
+    );
+    let mut instances = if track_inds && level.is_some() {
+        reconstruct::targets(
+            &target_dag,
+            (&core_is_top, &core_class_ind_col),
+            (&target_is_top, &target_ind_cols),
+            meter,
+            limits,
+        )
+    } else {
+        None
+    };
+    if track_inds
+        && instances.is_none()
+        && let Some(unused) = level.take()
+    {
+        let bytes = unused.rows.iter().map(|(_, row)| vec_bytes(row)).sum();
+        drop(unused);
+        meter.free(bytes);
+    }
     for (t, key) in target_dag.nodes.iter().enumerate() {
         if t.is_multiple_of(POLL_STEP) {
             poll(limits)?;
@@ -5342,6 +5483,13 @@ fn classify_with_meter(
                 }
             }
             TargetKey::Inter(kids) => {
+                if let Some(output) = &mut level {
+                    (resolved_top[t], resolved_col[t]) = std::mem::take(&mut output.rows[t]);
+                    if let Some(instances) = &mut instances {
+                        resolved_ind_col[t] = std::mem::take(&mut instances.rows[t].1);
+                    }
+                    continue;
+                }
                 // Intersect child columns without extra probe runs, starting with the smallest!
                 let mut ordered = TrackedU32Vec::new(meter);
                 for &k in kids {
@@ -5409,6 +5557,7 @@ fn classify_with_meter(
         }
     }
 
+    drop((level, instances));
     // Scatter every original class `b`'s column into `subs[slot]` (and `top` when `is_top`).
     let mut top: Vec<u32> = Vec::new();
     let mut class_ind_col: Vec<Vec<u32>> = if track_inds {
@@ -5482,95 +5631,113 @@ fn classify_with_meter(
         row.dedup();
     }
 
-    // Map every named class `cid` to its source node's row for source-union intersection.
-    // Note: `top_level_union_defs` is already in bottom-up topological order!
-    let (mut union_source_class, _usc_bytes): (FxHashMap<u32, u32>, usize) =
-        hash_map_with_cap_admitted(meter, top_level_union_defs.len(), limits)?;
-    for &pos in &top_level_union_defs {
-        let cid = plan.projected[pos].class_idx;
-        let sid = source_dag.proj_source[pos];
-        union_source_class.entry(sid).or_insert(cid);
-    }
-    let mut sat_slots: Vec<usize> = Vec::new();
-    for (i, &pos) in top_level_union_defs.iter().enumerate() {
-        if i.is_multiple_of(POLL_STEP) {
-            poll(limits)?;
+    if let Some(output) = reconstruct::unions(
+        &source_dag,
+        &top_level_union_defs,
+        &source_unsat,
+        &source_proxy_slot,
+        &subs,
+        &extra_subs,
+        meter,
+        limits,
+    ) {
+        for (&pos, row) in top_level_union_defs.iter().zip(output.rows) {
+            let dest = &mut subs[plan.projected[pos].class_idx as usize];
+            let bytes = vec_bytes(&dest.1);
+            *dest = row;
+            meter.free(bytes);
         }
-        let cid = plan.projected[pos].class_idx;
-        let sid = source_dag.proj_source[pos];
-        let SourceKey::Union(kids) = &source_dag.nodes[sid as usize] else {
-            unreachable!();
-        };
-        sat_slots.clear();
-        let mut any_top = false;
-        for &ch in kids {
-            match &source_dag.nodes[ch as usize] {
-                SourceKey::Bottom => {}
-                SourceKey::Top => {
-                    any_top = true;
-                }
-                SourceKey::CoreClass(core_cid) => {
-                    let s = *core_cid as usize;
-                    if !subs[s].0 {
-                        admit(meter.push(&mut sat_slots, s), limits)?;
+    } else {
+        // Map every named class `cid` to its source node's row for source-union intersection.
+        // Note: `top_level_union_defs` is already in bottom-up topological order!
+        let (mut union_source_class, _usc_bytes): (FxHashMap<u32, u32>, usize) =
+            hash_map_with_cap_admitted(meter, top_level_union_defs.len(), limits)?;
+        for &pos in &top_level_union_defs {
+            let cid = plan.projected[pos].class_idx;
+            let sid = source_dag.proj_source[pos];
+            union_source_class.entry(sid).or_insert(cid);
+        }
+        let mut sat_slots: Vec<usize> = Vec::new();
+        for (i, &pos) in top_level_union_defs.iter().enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            let cid = plan.projected[pos].class_idx;
+            let sid = source_dag.proj_source[pos];
+            let SourceKey::Union(kids) = &source_dag.nodes[sid as usize] else {
+                unreachable!();
+            };
+            sat_slots.clear();
+            let mut any_top = false;
+            for &ch in kids {
+                match &source_dag.nodes[ch as usize] {
+                    SourceKey::Bottom => {}
+                    SourceKey::Top => {
+                        any_top = true;
                     }
-                }
-                SourceKey::Union(_) if !source_dag.needs_proxy[ch as usize] => {
-                    if let Some(&rep_cid) = union_source_class.get(&ch) {
-                        let s = rep_cid as usize;
+                    SourceKey::CoreClass(core_cid) => {
+                        let s = *core_cid as usize;
                         if !subs[s].0 {
                             admit(meter.push(&mut sat_slots, s), limits)?;
                         }
                     }
-                }
-                _ => {
-                    if !source_unsat[ch as usize] {
-                        let slot = source_proxy_slot[ch as usize][0] as usize;
-                        if slot < n_classes {
-                            if !subs[slot].0 {
+                    SourceKey::Union(_) if !source_dag.needs_proxy[ch as usize] => {
+                        if let Some(&rep_cid) = union_source_class.get(&ch) {
+                            let s = rep_cid as usize;
+                            if !subs[s].0 {
+                                admit(meter.push(&mut sat_slots, s), limits)?;
+                            }
+                        }
+                    }
+                    _ => {
+                        if !source_unsat[ch as usize] {
+                            let slot = source_proxy_slot[ch as usize][0] as usize;
+                            if slot < n_classes {
+                                if !subs[slot].0 {
+                                    admit(meter.push(&mut sat_slots, slot), limits)?;
+                                }
+                            } else {
                                 admit(meter.push(&mut sat_slots, slot), limits)?;
                             }
-                        } else {
-                            admit(meter.push(&mut sat_slots, slot), limits)?;
                         }
                     }
                 }
             }
-        }
-        if any_top {
-            let mut row = Vec::new();
-            extend_slice_admitted(meter, &mut row, &top, limits)?;
-            let old_bytes = vec_bytes(&subs[cid as usize].1);
-            subs[cid as usize] = (false, row);
-            meter.free(old_bytes);
-        } else if sat_slots.is_empty() {
-            let old_bytes = vec_bytes(&subs[cid as usize].1);
-            subs[cid as usize] = (true, Vec::new());
-            meter.free(old_bytes);
-        } else {
-            let slot_slice = |slot: usize| -> &[u32] {
-                if slot < n_classes {
-                    subs[slot].1.as_slice()
-                } else {
-                    extra_subs[slot - n_classes].as_slice()
-                }
-            };
-            sat_slots.sort_by_key(|&slot| slot_slice(slot).len());
-            let mut cur: Vec<u32> = Vec::new();
-            extend_slice_admitted(meter, &mut cur, slot_slice(sat_slots[0]), limits)?;
-            for &slot in &sat_slots[1..] {
-                if cur.is_empty() {
-                    break;
-                }
-                let old_bytes = vec_bytes(&cur);
-                let next = intersect_sorted_admitted(&cur, slot_slice(slot), meter, limits)?;
-                drop(cur);
+            if any_top {
+                let mut row = Vec::new();
+                extend_slice_admitted(meter, &mut row, &top, limits)?;
+                let old_bytes = vec_bytes(&subs[cid as usize].1);
+                subs[cid as usize] = (false, row);
                 meter.free(old_bytes);
-                cur = next;
+            } else if sat_slots.is_empty() {
+                let old_bytes = vec_bytes(&subs[cid as usize].1);
+                subs[cid as usize] = (true, Vec::new());
+                meter.free(old_bytes);
+            } else {
+                let slot_slice = |slot: usize| -> &[u32] {
+                    if slot < n_classes {
+                        subs[slot].1.as_slice()
+                    } else {
+                        extra_subs[slot - n_classes].as_slice()
+                    }
+                };
+                sat_slots.sort_by_key(|&slot| slot_slice(slot).len());
+                let mut cur: Vec<u32> = Vec::new();
+                extend_slice_admitted(meter, &mut cur, slot_slice(sat_slots[0]), limits)?;
+                for &slot in &sat_slots[1..] {
+                    if cur.is_empty() {
+                        break;
+                    }
+                    let old_bytes = vec_bytes(&cur);
+                    let next = intersect_sorted_admitted(&cur, slot_slice(slot), meter, limits)?;
+                    drop(cur);
+                    meter.free(old_bytes);
+                    cur = next;
+                }
+                let old_bytes = vec_bytes(&subs[cid as usize].1);
+                subs[cid as usize] = (false, cur);
+                meter.free(old_bytes);
             }
-            let old_bytes = vec_bytes(&subs[cid as usize].1);
-            subs[cid as usize] = (false, cur);
-            meter.free(old_bytes);
         }
     }
 
@@ -5578,8 +5745,6 @@ fn classify_with_meter(
     // exact surviving bytes so row closure and taxonomy build share a tight, accurate ledger.
     let _ = (target_dag.owned_bytes(), source_dag.owned_bytes());
     drop((
-        sat_slots,
-        union_source_class,
         top_level_union_defs,
         core_full_col,
         target_proxy_full_col,
@@ -5669,9 +5834,15 @@ fn classify_with_meter(
     // Step 5: Close rows AND build the single final Taxonomy over the original signature under
     // ONE continuous memory ledger so live charges from `close_rows_admitted` (expanded `subs`
     // rows + `closed_top`) carry straight into `build_from_rows` with no reset.
+    // A successful sparse close has already charged the replacement rows and
+    // closed top on the same meter that seeds the taxonomy budget.
+    let closed = reconstruct::close(&mut subs, &top, meter, limits);
     let Some((tax, tax_bytes)) =
         build_taxonomy_with_session(session, retained, meter, |stop, budget| {
-            let closed_top = taxonomy::close_rows_admitted(&mut subs, &top, stop, budget)?;
+            let closed_top = match closed {
+                Some(row) => row,
+                None => taxonomy::close_rows_admitted(&mut subs, &top, stop, budget)?,
+            };
             let built = taxonomy::build_from_rows(
                 &plan.all_classes,
                 &subs,
@@ -6055,6 +6226,133 @@ mod tests {
         }
 
         (proj_sat, proj_out)
+    }
+
+    #[test]
+    fn joint_and_separate_probes_reconstruct_identical_rows() {
+        let body = r#"
+            SubClassOf(:P ObjectUnionOf(:Q :R))
+            SubClassOf(:Q :S)
+            SubClassOf(:R :S)
+            EquivalentClasses(:A :Alias)
+            SubClassOf(:A :B)
+            SubClassOf(:B :C)
+            SubClassOf(:C :B)
+            SubClassOf(:X ObjectSomeValuesFrom(:r :A))
+            SubClassOf(:D owl:Nothing)
+            SubClassOf(:E owl:Nothing)
+            SubClassOf(owl:Thing :T)
+            EquivalentClasses(:TopCopy ObjectUnionOf(:T owl:Thing))
+            EquivalentClasses(:Mirror ObjectIntersectionOf(:A owl:Thing))
+            EquivalentClasses(:Empty ObjectUnionOf(:D :E))
+            EquivalentClasses(:Mix ObjectUnionOf(:A :D))
+            EquivalentClasses(:Ex ObjectSomeValuesFrom(:r :Alias))
+            EquivalentClasses(:Both ObjectIntersectionOf(:Ex :B))
+            EquivalentClasses(:Extra ObjectUnionOf(ObjectSomeValuesFrom(:r :C) :A))
+            EquivalentClasses(:Nested ObjectUnionOf(:Mix :Extra))
+            EquivalentClasses(:WithTop ObjectIntersectionOf(:A :T))
+        "#;
+        for assertion in ["", "ClassAssertion(:A :i) ClassAssertion(:X :j)"] {
+            let doc = ofn_read::parse(&format!(
+                "Prefix(:=<urn:test:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>) Ontology({body} {assertion})"
+            )).unwrap();
+            let rows: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+            let mut baseline = Saturation::new();
+            let direct = baseline.classify(&rows, None, &base_limits(1)).unwrap();
+            let mut expected = None;
+            for (threads, joint) in [(1, false), (4, false), (1, true), (4, true)] {
+                if joint && !assertion.is_empty() {
+                    continue;
+                }
+                let cap = 2usize << 30;
+                let limits = Limits {
+                    max_memory: Some(cap),
+                    horn_memory: Some(cap),
+                    ..proj_limits(threads)
+                };
+                let session = Session {
+                    limits: &limits,
+                    admitted: &std::sync::Arc::new(AtomicUsize::new(0)),
+                    held: 0,
+                    peak: std::cell::Cell::new(0),
+                    defer: std::cell::Cell::new(false),
+                };
+                let mut sat = Saturation::new();
+                let retained = sat.pre_plan_live_bytes_poll(0, &limits).unwrap();
+                let accept = |n| session.accept(retained + n);
+                let meter = Meter::new(Some(&accept));
+                let used_joint = std::cell::Cell::new(false);
+                let (ok, tax, stats) = classify_with_meter(
+                    &mut sat,
+                    &rows,
+                    None,
+                    &session,
+                    retained,
+                    &meter,
+                    joint.then_some(&used_joint),
+                )
+                .unwrap()
+                .expect("projection");
+                assert_eq!(used_joint.get(), joint);
+                assert_eq!(meter.mark(), 0);
+                assert!(stats.peak_memory <= cap);
+                assert!(ok && direct.consistent);
+                assert_eq!(tax, direct.taxonomy);
+                assert_eq!(sat.realization(), baseline.realization());
+                let split = sat.split_answer.as_ref().unwrap();
+                // Include every equivalence member and both edge directions in
+                // node order, as well as the order of every instance column.
+                let bytes = format!(
+                    "{:?}{:?}{:?}",
+                    tax.nodes(),
+                    split.individuals,
+                    split.node_insts
+                )
+                .into_bytes();
+                assert_eq!(expected.get_or_insert_with(|| bytes.clone()), &bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_closure_matches_tarjan_and_rolls_back_refusals() {
+        let limits = proj_limits(4);
+        let original = vec![
+            (false, vec![1, 2]),
+            (false, vec![0, 3]),
+            (false, vec![4]),
+            (false, vec![4]),
+            (true, vec![]),
+            (false, vec![6]),
+            (false, vec![5]),
+            (false, vec![]),
+        ];
+        let live =
+            |rows: &[(bool, Vec<u32>)]| rows.iter().map(|(_, row)| vec_bytes(row)).sum::<usize>();
+        for top in [&[][..], &[5][..], &[0, 1][..]] {
+            let mut expected = original.clone();
+            let closed =
+                taxonomy::close_rows_admitted(&mut expected, top, &|| false, &|_| Ok(())).unwrap();
+            let mut actual = original.clone();
+            let meter = Meter::new_with_live(None, live(&actual));
+            let got = reconstruct::close(&mut actual, top, &meter, &limits).unwrap();
+            assert_eq!((actual.as_slice(), &got), (expected.as_slice(), &closed));
+            assert_eq!(meter.mark(), live(&actual) + vec_bytes(&got));
+            let cap = meter.peak() - 1;
+            let mut retry = original.clone();
+            let accept = |n| n <= cap;
+            let meter = Meter::new_with_live(Some(&accept), live(&retry));
+            assert!(reconstruct::close(&mut retry, top, &meter, &limits).is_none());
+            assert_eq!(retry, original);
+            assert_eq!(meter.mark(), live(&retry));
+        }
+
+        let mut wide = vec![(false, Vec::new()); 4100];
+        wide[0].1 = (0..4100).collect();
+        let meter = Meter::new_with_live(None, live(&wide));
+        assert!(reconstruct::close(&mut wide, &[], &meter, &limits).is_none());
+        assert_eq!(wide[0].1.len(), 4100);
+        assert_eq!(meter.mark(), live(&wide));
     }
 
     #[test]
@@ -6985,12 +7283,7 @@ Ontology(
             .expect("plan")
             .expect("projected plan");
         let plan_peak = probe_meter.peak();
-        let (mut cid_map, _cid_bytes): (FxHashMap<&str, u32>, usize) =
-            hash_map_with_cap_admitted(&probe_meter, plan.all_classes.len(), &proj_limits(1))
-                .expect("cid_map");
-        for (i, c) in plan.all_classes.iter().enumerate() {
-            cid_map.insert(c.as_str(), i as u32);
-        }
+        let cid_map = plan.class_id;
         let mut tdag = TargetDag::new(&probe_meter, &proj_limits(1)).expect("tdag");
         let mut sdag = SourceDag::new(&probe_meter, &proj_limits(1)).expect("sdag");
         let mut dag_ops = 0usize;

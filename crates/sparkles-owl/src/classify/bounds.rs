@@ -1761,6 +1761,19 @@ struct Live<'m> {
     held: Held<'m>,
 }
 
+impl Live<'_> {
+    /// Field drop order releases the residual saturation before its charge.
+    fn retire(mut self, limits: &Limits) {
+        saturate::retire_contexts(&mut self.sat, limits);
+    }
+}
+
+fn retire_lower(saved: Option<(Live<'_>, Stats, usize)>, limits: &Limits) {
+    if let Some((low, _, _)) = saved {
+        low.retire(limits);
+    }
+}
+
 /// A retained graph is optional. On refusal discard only the failed
 /// attempt's scratch and the graph. Work already spent and the session's
 /// paid high water survive the retry. The caller must not publish a
@@ -1785,7 +1798,7 @@ fn retry_without_lower<T>(
         s.meter.settle(mark, 0, 0);
         let (low, _, _) = saved.take().unwrap();
         released.set(low.held.bytes);
-        drop(low);
+        low.retire(s.limits);
         poll(s.limits)?;
         return run();
     }
@@ -1944,6 +1957,9 @@ fn component_sat_outcome(
     sat.horn_base = None;
     sat.split_sources = 0;
     sat.no_counting = false;
+    if !matches!(answer, Ok(Some(_))) {
+        saturate::retire_contexts(&mut sat, session.limits);
+    }
     match answer {
         Ok(Some((ok, stats))) => Ok(ComponentSatOutcome::Done(sat, ok, stats)),
         Ok(None) => Ok(ComponentSatOutcome::Declined),
@@ -1976,6 +1992,9 @@ fn component_outcome(
     sat.horn_base = None;
     sat.settling = false;
     sat.no_counting = false;
+    if !matches!(answer, Ok(Some(_))) {
+        saturate::retire_contexts(&mut sat, session.limits);
+    }
     match answer {
         Ok(Some((ok, tax, stats))) => Ok(ComponentOutcome::Done(sat, ok, tax, stats)),
         Ok(None) => Ok(ComponentOutcome::Declined(std::mem::take(
@@ -6590,15 +6609,16 @@ fn classify_inner(
         };
         let mut answer = run(sources, runs);
         if sources != 0
-            && let Ok(ComponentSatOutcome::Done(sat, true, _)) = &answer
+            && let Ok(ComponentSatOutcome::Done(sat, true, _)) = &mut answer
             && !split_top_ready(sat, limits)?
         {
+            saturate::retire_contexts(sat, limits);
             drop(answer);
             answer = run(0, runs);
         }
         drop(refs);
         meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
-        let (sat, ok, stats) = match answer? {
+        let (mut sat, ok, stats) = match answer? {
             ComponentSatOutcome::Done(sat, ok, stats) => (sat, ok, stats),
             ComponentSatOutcome::Declined => return Ok(RunSatOutcome::Declined),
             ComponentSatOutcome::Memory => return Ok(RunSatOutcome::Memory),
@@ -6614,6 +6634,10 @@ fn classify_inner(
             meter: s.meter,
             bytes: state,
         };
+        // Both split and guarded attempts discard an inconsistent upper.
+        if !ok {
+            saturate::retire_contexts(&mut sat, limits);
+        }
         Ok(RunSatOutcome::Done(Live { sat, held }, ok))
     };
     let run_on = |first: &[&K],
@@ -6847,7 +6871,8 @@ fn classify_inner(
         // alone, with the names of the ones it left out, leaves no axiom out, and an
         // inconsistent run of it is the answer.
         meter.free(heap(&lower) + vec_bytes(&lower));
-        drop((low, low_tax, low_stats, lower));
+        low.retire(limits);
+        drop((low_tax, low_stats, lower));
         let mut left: Vec<&K> = Vec::new();
         for e in &sat.excluded {
             if !s.spend(1)? {
@@ -6945,7 +6970,7 @@ fn classify_inner(
         Some((low, low_stats, low_with))
     } else {
         let released = low.held.bytes;
-        drop((low, low_stats));
+        low.retire(limits);
         released_lower.set(released);
         None
     };
@@ -6962,7 +6987,7 @@ fn classify_inner(
         && nameless.is_empty()
         && let Some(extra) = retry.prepare(&mut saved_low, || covered::prove(&triggers, &base, &low_tax, &low_rows, &s))?
     {
-        drop(saved_low);
+        retire_lower(saved_low, limits);
         let bytes = low_tax
             .estimated_bytes()
             .saturating_add(first_closure_bytes)
@@ -7057,7 +7082,7 @@ fn classify_inner(
             match early_ans {
                 Some(tableau::FullAnswer::Inconsistent(tests)) => {
                     effort.tableau = tests;
-                    drop(saved_low);
+                    retire_lower(saved_low, limits);
                     meter.free(
                         low_tax
                             .estimated_bytes()
@@ -7111,7 +7136,7 @@ fn classify_inner(
                         drop((low_rows, low_types));
                         return finish(sat, answer, true, low_tax, stats, with);
                     }
-                    drop(saved_low);
+                    retire_lower(saved_low, limits);
                     drop((low_tax, low_rows, low_types));
                     let Some((answer, true, tax, stats, with)) =
                         run_on(accepted, &lower, &proved, true, &mut effort.runs)?
@@ -7281,7 +7306,7 @@ fn classify_inner(
         else {
             return Ok(None);
         };
-        drop(up);
+        up.retire(limits);
         let Some(rows) = retry.prepare(&mut saved_low, || closure(&tax, false, &s))? else {
             return Ok(None);
         };
@@ -7464,7 +7489,10 @@ fn classify_inner(
                     r => r?,
                 }
             }
-            _ => None,
+            other => {
+                retire_lower(other, limits);
+                None
+            }
         };
         let next = match continued {
             Some(ran) => Some(ran),
@@ -7516,7 +7544,7 @@ fn classify_inner(
         {
             Some((next, stats, with))
         } else {
-            drop(next);
+            next.retire(limits);
             None
         };
         let Some(rows) = retry.prepare(&mut saved_low, || closure(&tax, false, &s))? else {
@@ -7575,7 +7603,7 @@ fn classify_inner(
     {
         let (low, _, _) = saved_low.take().unwrap();
         let bytes = low.held.bytes;
-        drop(low);
+        low.retire(limits);
         released_lower.set(bytes);
     }
     meter.free(vec_bytes(&open));
@@ -8195,6 +8223,7 @@ fn classify_inner(
                         || !split_top_ready(&up.sat, limits)?
                         || up.sat.is_bottom(index::TOP))
                 {
+                    up.retire(limits);
                     return Ok(SplitRun::Stop);
                 }
                 // the bound proves the ontology consistent from a model with an element
@@ -8207,6 +8236,7 @@ fn classify_inner(
                             || (private.is_some() && cap.count == 0 && !started(&up.sat, e))
                     })
                 {
+                    up.retire(limits);
                     return Ok(SplitRun::Ran {
                         width,
                         folded: false,
@@ -8229,7 +8259,7 @@ fn classify_inner(
                     None,
                     &s,
                 )?;
-                drop(up);
+                up.retire(limits);
                 let Some(this_unsat) = this_unsat else {
                     return Ok(SplitRun::Stop);
                 };
@@ -9415,6 +9445,7 @@ fn classify_inner(
                         .met_class_ex(&guarded::probe(crate::vocab::OWL_THING))
                         .is_some_and(|e| up.sat.is_bottom(e))
                     {
+                        up.retire(limits);
                         return Ok(BoundRun::Rejected);
                     }
                     let before_count = cap.count;
@@ -9431,7 +9462,7 @@ fn classify_inner(
                         direct_low_ref,
                         &s,
                     )?;
-                    drop(up);
+                    up.retire(limits);
                     if folded.is_none() {
                         return Ok(BoundRun::Stop);
                     }
@@ -11823,7 +11854,7 @@ fn classify_inner(
         if !guardable || roles.is_none() {
             return Ok(None);
         }
-        drop(saved_low.take());
+        retire_lower(saved_low.take(), limits);
         split_round(&mut cap, &mut effort.runs)?;
         if cap.broken || cap.count == 0 || cap.apart() {
             return Ok(None);
@@ -12153,7 +12184,7 @@ fn classify_inner(
                     effort.tableau = tests;
                     effort.guarded = cap.guarded;
                     cap.free(&meter);
-                    drop(saved_low);
+                    retire_lower(saved_low, limits);
                     meter.free(
                         low_tax
                             .estimated_bytes()
@@ -12386,7 +12417,7 @@ fn classify_inner(
         drop((cap, low_rows, low_types));
         return finish(sat, answer, true, low_tax, stats, with);
     }
-    drop(saved_low);
+    retire_lower(saved_low, limits);
     drop((cap, low_tax, low_rows, low_types));
 
     let Some((answer, true, tax, stats, with)) =

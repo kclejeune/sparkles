@@ -1312,6 +1312,89 @@ pub struct Ctx {
 /// The contexts, by root expression.
 pub type Contexts = Vec<OnceLock<Box<Ctx>>>;
 
+/// Drain only a disposable run after its readers have joined. Keep the index,
+/// dictionaries, proofs and the owner's admission live across every pool barrier.
+/// A segment can contain half the dynamic contexts, so split its slots too.
+pub(super) fn retire_contexts(sat: &mut super::Saturation, limits: &super::Limits) {
+    const MIN: usize = 4096;
+
+    fn drain<T: Send>(slots: &mut [T], threads: usize, take: impl Fn(&mut T) + Sync) {
+        let workers = threads.min(slots.len() / MIN);
+        if workers < 2 {
+            return; // The owner's ordinary drop handles small tables.
+        }
+        let size = slots.len().div_ceil(workers);
+        super::helpers::scope(|scope| {
+            let mut parts = slots.chunks_mut(size);
+            let local = parts.next().unwrap();
+            for part in parts {
+                let take = &take;
+                scope.spawn(move || part.iter_mut().for_each(take));
+            }
+            local.iter_mut().for_each(&take);
+        });
+    }
+
+    if limits.threads == 1
+        || limits.charge.is_some()
+        || limits.cancelled.is_some()
+        || limits.deadline.is_some()
+        || limits.dl_work.is_some()
+        || limits.dl_attempt_work.is_some()
+        || limits.dl_attempt_width.is_some()
+    {
+        return;
+    }
+    let threads = super::threads_of(limits);
+    drain(&mut sat.ctx, threads, |cell| drop(cell.take()));
+    if let Some(dynamic) = &mut sat.dynamic {
+        for segment in &mut dynamic.segs {
+            if let Some(slots) = segment.get_mut() {
+                drain(slots, threads, |slot| {
+                    drop(slot.ctx.take());
+                    drop(slot.core.take());
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn retirement_joins_before_return_and_leaves_small_tables_alone() {
+    let mut sat = super::Saturation::new();
+    sat.ctx.resize_with(8192, OnceLock::new);
+    let dynamic = Dynamic::new(8192);
+    let slots = dynamic.segs[3].get_or_init(|| (0..8192).map(|_| Slot::default()).collect());
+    for i in [0, 4095, 4096, 8191] {
+        sat.ctx[i].get_or_init(Box::default);
+        slots[i].ctx.get_or_init(Box::default);
+        slots[i].core.get_or_init(|| Box::new([TOP]));
+    }
+    dynamic.segs[0].get_or_init(|| Box::new([Slot::default()]))[0]
+        .ctx
+        .get_or_init(Box::default);
+    sat.dynamic = Some(dynamic);
+    let mut limits = super::Limits {
+        threads: 4,
+        charge: Some(std::sync::Arc::new(|_| panic!("unexpected charge"))),
+        ..Default::default()
+    };
+    retire_contexts(&mut sat, &limits);
+    assert!(sat.ctx[4096].get().is_some());
+    limits.charge = None;
+    retire_contexts(&mut sat, &limits);
+    assert!(sat.ctx.iter().all(|s| s.get().is_none()));
+    let segs = &sat.dynamic.as_ref().unwrap().segs;
+    assert!(
+        segs[3]
+            .get()
+            .unwrap()
+            .iter()
+            .all(|s| s.ctx.get().is_none() && s.core.get().is_none())
+    );
+    assert!(segs[0].get().unwrap()[0].ctx.get().is_some());
+}
+
 /// Why a saturation stopped before its end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
