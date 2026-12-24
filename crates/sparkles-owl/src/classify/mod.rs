@@ -16620,6 +16620,7 @@ impl Saturation {
             spent: self.module_work.clone(),
         };
         let dl_run = &mut observed.run;
+        let mut shifted_storage = None;
         let dynamic = if reuse {
             match self.dynamic.take() {
                 Some(mut d) => {
@@ -16697,16 +16698,33 @@ impl Saturation {
                         normalized_peak = normalized_peak.max(rebase_held);
                         #[cfg(test)]
                         admission_test::hit(admission_test::Point::RebaseShift);
-                        for slot in &mut self.ctx {
-                            tick(1)?;
-                            if let Some(c) = slot.get_mut() {
-                                c.st.get_mut().shift_contexts(from, delta, &mut tick)?;
+                        // DL shifts may overlap a replacement table. Keep their
+                        // single-table scratch bound and all polling hooks serial.
+                        if self.horn_lower
+                            && old_ix.as_ref().is_some_and(diff_horn::supported)
+                            && limits.deadline.is_none()
+                            && limits.cancelled.is_none()
+                            && limits.charge.is_none()
+                            && rebase_scratch == 0
+                        {
+                            shifted_storage = Some(saturate::context_storage(
+                                &self.ctx,
+                                Some(&d),
+                                threads,
+                                Some((from, delta)),
+                            )?);
+                        } else {
+                            for slot in &mut self.ctx {
+                                tick(1)?;
+                                if let Some(c) = slot.get_mut() {
+                                    c.st.get_mut().shift_contexts(from, delta, &mut tick)?;
+                                }
                             }
-                        }
-                        for i in 0..d.len() as Ex {
-                            tick(1)?;
-                            if let Some(c) = d.get_ctx(from + i) {
-                                c.st.lock().shift_contexts(from, delta, &mut tick)?;
+                            for i in 0..d.len() as Ex {
+                                tick(1)?;
+                                if let Some(c) = d.get_ctx(from + i) {
+                                    c.st.lock().shift_contexts(from, delta, &mut tick)?;
+                                }
                             }
                         }
                         if keep_el_state && !self.el_deps.is_empty() {
@@ -16773,6 +16791,7 @@ impl Saturation {
             }
         }
         if let Some(scratch) = premises {
+            shifted_storage = None;
             stats.incremental = true;
             // the invalidation's bit sets, one bit for each expression and each context,
             // beside the kept contexts, the index and the normalized axioms
@@ -16815,9 +16834,14 @@ impl Saturation {
             .saturating_add(ax.individuals.len())
             .saturating_add(ix.nominals.len())
             .saturating_add(usize::from(rooted.is_some()));
+        // Nothing between root allocation and diff seeding mutates the
+        // contexts. Invalidation, when present, must be counted afresh.
+        let root_storage = match shifted_storage {
+            Some(bytes) => bytes,
+            None => saturate::context_storage(&self.ctx, dynamic.as_ref(), threads, None)?,
+        };
         let live = growth_tables
-            .saturating_add(self.context_bytes())
-            .saturating_add(dynamic.as_ref().map_or(0, |d| d.retained_bytes()))
+            .saturating_add(root_storage)
             .saturating_add(dl_run.as_ref().map_or(0, |d| d.bytes()));
         let mut budget = diff_el::DiffBudget::new(limits, live, normalized_peak);
         budget.check_peak(root_count.saturating_mul(size_of::<Ex>()))?;
@@ -16921,8 +16945,7 @@ impl Saturation {
                 + rebuilt_ax_bytes
                 + roots.capacity() * 4
                 + self.last_roots.capacity() * 4
-                + self.context_bytes()
-                + d.retained_bytes()
+                + root_storage
                 + old_ix_bytes
                 + self.el_deps.bytes()
                 + self.chain_ranged_bytes()
@@ -17539,7 +17562,10 @@ impl Saturation {
             + rebuilt_ax_bytes
             + roots.capacity() * 4
             + diff_seeds_bytes
-            + self.context_bytes()
+            // Seeding can change states. Count those again but leave the
+            // dynamic dictionary to the saturation's own ledger.
+            + (saturate::context_storage(&self.ctx, dynamic.as_ref(), threads, None)?
+                - dynamic.as_ref().map_or(0, saturate::Dynamic::bytes))
             + kept_worlds_in_totals
             + if el_indiv_reuse {
                 kept_el_deps_in_totals
@@ -17548,12 +17574,7 @@ impl Saturation {
                     .saturating_add(universal_in_totals)
             } else {
                 0
-            }
-            // the states of the conjunctions' contexts kept from the last run, whose
-            // table counts at the end of the saturation
-            + dynamic
-                .as_ref()
-                .map_or(0, |d| d.retained_bytes() - d.bytes());
+            };
         let cancelled = limits.cancelled.clone();
         let cancel_fn = cancelled
             .as_deref()
@@ -22314,12 +22335,16 @@ impl Saturation {
             norm_src = None;
             self.retained_norm = None;
         }
-        let norm_base = self
-            .retained_bytes(held_bytes, 0, retained_world_bytes)
-            .saturating_add(incomplete_bytes)
-            .saturating_add(root_bytes)
-            .saturating_add(pending.saturating_mul(std::mem::size_of::<saturate::Concl>()));
-        self.keep_norm(norm_src, axioms, norm_base, &mut totals, limits)?;
+        // With neither a source nor a retained normalization keep_norm
+        // is a no-op. Avoid a second walk of the entire saturation.
+        if norm_src.is_some() || self.retained_norm.is_some() {
+            let norm_base = self
+                .retained_bytes(held_bytes, 0, retained_world_bytes)
+                .saturating_add(incomplete_bytes)
+                .saturating_add(root_bytes)
+                .saturating_add(pending.saturating_mul(std::mem::size_of::<saturate::Concl>()));
+            self.keep_norm(norm_src, axioms, norm_base, &mut totals, limits)?;
+        }
         // the index keeps the counts that a patch reads only beside the normalized
         // axioms that the patch starts from (roadmap item 1365)
         if self.retained_norm.is_none()
@@ -22328,7 +22353,7 @@ impl Saturation {
             ix.counts = None;
         }
         let retained_without_roots = self
-            .retained_bytes(held_bytes, 0, retained_world_bytes)
+            .retained_bytes_parallel(held_bytes, 0, retained_world_bytes, threads)
             .saturating_add(incomplete_bytes);
         let retained = retained_without_roots.saturating_add(root_bytes);
         let pending_bytes = pending.saturating_mul(std::mem::size_of::<saturate::Concl>());
@@ -23460,6 +23485,16 @@ impl Saturation {
     }
 
     fn retained_bytes(&self, held_bytes: usize, root_bytes: usize, world_bytes: usize) -> usize {
+        self.retained_bytes_parallel(held_bytes, root_bytes, world_bytes, 1)
+    }
+
+    fn retained_bytes_parallel(
+        &self,
+        held_bytes: usize,
+        root_bytes: usize,
+        world_bytes: usize,
+        threads: usize,
+    ) -> usize {
         if let Some(split) = &self.split_answer {
             return held_bytes
                 .saturating_add(split.owned_bytes())
@@ -23475,8 +23510,8 @@ impl Saturation {
         self.index_bytes(self.index.as_ref().expect("completed index"))
             + held_bytes
             + root_bytes
-            + self.context_bytes()
-            + self.dynamic.as_ref().map_or(0, |d| d.retained_bytes())
+            + saturate::context_storage(&self.ctx, self.dynamic.as_ref(), threads, None)
+                .expect("a read-only context scan cannot fail")
             + self
                 .dl_run
                 .as_ref()

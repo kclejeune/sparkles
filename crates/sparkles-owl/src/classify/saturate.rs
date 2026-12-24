@@ -329,7 +329,7 @@ impl<T: Copy + Eq + std::hash::Hash> Small<T> {
     pub fn map_poll(
         &mut self,
         f: impl Fn(T) -> T,
-        tick: &mut dyn FnMut(usize) -> Result<(), super::Error>,
+        tick: &mut impl FnMut(usize) -> Result<(), super::Error>,
     ) -> Result<(), super::Error> {
         for x in &mut self.list {
             *x = f(*x);
@@ -337,8 +337,13 @@ impl<T: Copy + Eq + std::hash::Hash> Small<T> {
         }
         if let Some(set) = self.set.take() {
             drop(set);
-            let mut mapped: FxHashSet<T> =
-                FxHashSet::with_capacity_and_hasher(self.list.len(), Default::default());
+            let mut mapped = FxHashSet::default();
+            mapped
+                .try_reserve(self.list.len())
+                .map_err(|_| super::Error::Memory {
+                    limit: usize::MAX,
+                    used: usize::MAX,
+                })?;
             for &x in &self.list {
                 mapped.insert(x);
                 tick(1)?;
@@ -1117,12 +1122,12 @@ impl State {
         &mut self,
         from: Ex,
         delta: Ex,
-        tick: &mut dyn FnMut(usize) -> Result<(), super::Error>,
+        tick: &mut impl FnMut(usize) -> Result<(), super::Error>,
     ) -> Result<(), super::Error> {
         fn any_poll<T>(
             list: &[T],
             pred: impl Fn(&T) -> bool,
-            tick: &mut dyn FnMut(usize) -> Result<(), super::Error>,
+            tick: &mut impl FnMut(usize) -> Result<(), super::Error>,
         ) -> Result<bool, super::Error> {
             for x in list {
                 tick(1)?;
@@ -1312,6 +1317,65 @@ pub struct Ctx {
 /// The contexts, by root expression.
 pub type Contexts = Vec<OnceLock<Box<Ctx>>>;
 
+/// Read a quiescent snapshot. Static boxes are charged here, whereas
+/// Dynamic::bytes already includes space for every dynamic context.
+/// The optional shift is only for a disposable Horn continuation with
+/// no DL tables or caller hooks. Each context is owned by one range.
+/// Count it after shifting since rebuilding sets can change capacities.
+pub(super) fn context_storage(
+    ctx: &Contexts,
+    dynamic: Option<&Dynamic>,
+    threads: usize,
+    shift: Option<(Ex, Ex)>,
+) -> Result<usize, super::Error> {
+    let n = ctx.len() + dynamic.map_or(0, Dynamic::len);
+    let workers = if dynamic.is_some() {
+        threads.min(n / 4096).clamp(1, super::index::MAX_TILES)
+    } else {
+        1
+    };
+    let chunk = n.div_ceil(workers);
+    let measure = |part: usize| {
+        let start = part * chunk;
+        let end = n.min(start + chunk);
+        let mut bytes = 0usize;
+        let visit = |c: &Ctx| {
+            let mut state = c.st.lock();
+            if let Some((from, delta)) = shift {
+                debug_assert!(state.extra.as_ref().is_none_or(|x| x.dl.is_none()));
+                state.shift_contexts(from, delta, &mut |_| Ok(()))?;
+            }
+            Ok::<_, super::Error>(state.bytes())
+        };
+        for slot in &ctx[start.min(ctx.len())..end.min(ctx.len())] {
+            if let Some(c) = slot.get() {
+                bytes += size_of::<Ctx>() + visit(c)?;
+            }
+        }
+        if let Some(d) = dynamic {
+            for i in start.saturating_sub(ctx.len())..end.saturating_sub(ctx.len()) {
+                if let Some(c) = d.get_ctx(d.base() + i as Ex) {
+                    bytes += visit(c)?;
+                }
+            }
+        }
+        Ok::<_, super::Error>(bytes)
+    };
+    let mut total =
+        ctx.capacity() * size_of::<OnceLock<Box<Ctx>>>() + dynamic.map_or(0, Dynamic::bytes);
+    if workers == 1 {
+        return Ok(total + measure(0)?);
+    }
+    let mut results = [const { Ok(0usize) }; super::index::MAX_TILES];
+    super::index::frozen_chunks(&mut results[..workers], workers, |part, slot| {
+        slot[0] = measure(part);
+    });
+    for part in results.into_iter().take(workers) {
+        total += part?;
+    }
+    Ok(total)
+}
+
 /// Drain only a disposable run after its readers have joined. Keep the index,
 /// dictionaries, proofs and the owner's admission live across every pool barrier.
 /// A segment can contain half the dynamic contexts, so split its slots too.
@@ -1356,6 +1420,58 @@ pub(super) fn retire_contexts(sat: &mut super::Saturation, limits: &super::Limit
                 });
             }
         }
+    }
+}
+
+#[test]
+fn shifted_storage_matches_the_independent_retained_walk() {
+    let mut sat = super::Saturation::new();
+    let from = 8192;
+    let delta = 57;
+    sat.ctx.resize_with((from + delta) as usize, OnceLock::new);
+    let mut d = Dynamic::new(from);
+    let first = d.intern(&[2, 3]);
+    let untouched = d.intern(&[2, 4]);
+    for i in 0..8192 {
+        d.intern(&[5, 6 + i]);
+    }
+    let last = d.base() + d.len() as Ex - 1;
+    let middle = sat.ctx[4100].get_or_init(Box::default);
+    for c in [&**middle, d.ctx(first), d.ctx(last)] {
+        let mut state = c.st.lock();
+        state.fwd.insert((1, from - 1));
+        for e in first..first + 40 {
+            state.fwd.insert((1, e));
+        }
+        state.extra().horn.succ.insert((2, last));
+    }
+    let before = sat.context_bytes() + d.retained_bytes();
+    for threads in [1, 2, 4, 8] {
+        assert_eq!(
+            context_storage(&sat.ctx, Some(&d), threads, None).unwrap(),
+            before
+        );
+    }
+    let measured = context_storage(&sat.ctx, Some(&d), 4, Some((from, delta))).unwrap();
+    d.rebase(from + delta, &mut |_| Ok(())).unwrap();
+    assert_eq!(measured, sat.context_bytes() + d.retained_bytes());
+    assert!(d.get_ctx(untouched + delta).is_none());
+    for c in [&**middle, d.ctx(first + delta), d.ctx(last + delta)] {
+        let state = c.st.lock();
+        assert!(state.fwd.contains(&(1, from - 1)));
+        assert!(!state.fwd.contains(&(1, first)));
+        for e in first..first + 40 {
+            assert!(state.fwd.contains(&(1, e + delta)));
+        }
+        assert!(
+            state
+                .extra
+                .as_ref()
+                .unwrap()
+                .horn
+                .succ
+                .contains(&(2, last + delta))
+        );
     }
 }
 

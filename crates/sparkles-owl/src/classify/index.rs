@@ -5540,7 +5540,7 @@ fn assign_group_spans(
 
 /// No worker calls the interner, the assembly work counter or a caller hook.
 /// Keep the polling path for deadlines and cancellable builds.
-const MAX_TILES: usize = 16;
+pub(super) const MAX_TILES: usize = 16;
 const TILE_MIN: usize = if cfg!(test) { 128 } else { 16_384 };
 
 fn table_workers(limits: Option<&super::Limits>, len: usize) -> usize {
@@ -5595,7 +5595,11 @@ fn frozen_scope<F: FnOnce() + Send>(dispatch: impl FnOnce(&mut dyn FnMut(F))) {
     });
 }
 
-fn frozen_chunks<T: Send>(items: &mut [T], workers: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+pub(super) fn frozen_chunks<T: Send>(
+    items: &mut [T],
+    workers: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
     let size = items.len().div_ceil(workers);
     frozen_scope(|submit| {
         for (i, chunk) in items.chunks_mut(size).enumerate() {
