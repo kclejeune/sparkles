@@ -43,7 +43,7 @@ percent-encoding.workspace = true
 url.workspace = true
 regex.workspace = true
 form_urlencoded.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["std"] }
 httpdate.workspace = true
 base64.workspace = true
 rayon.workspace = true

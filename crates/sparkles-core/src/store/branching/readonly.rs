@@ -685,9 +685,9 @@ impl Store {
             ));
         }
         let set = self.owned_set()?;
-        let _opening = limit.read_lock(&set.opening)?;
         let gate = set.member_gate(id);
         let _member = limit.lock(&gate)?;
+        let _opening = limit.read_lock(&set.opening)?;
         if let Some(store) = limit.lock(&set.stores)?.get(&id).cloned() {
             return Ok(OriginRead::Resident(store));
         }

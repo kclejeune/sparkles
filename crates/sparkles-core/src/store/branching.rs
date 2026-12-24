@@ -968,6 +968,8 @@ pub struct BranchSet {
     /// Retirement and publication exclude opens. Recovery of distinct UUIDs
     /// may proceed concurrently, but each member has only one opener.
     pub(super) opening: parking_lot::RwLock<()>,
+    /// Take the member gate before `opening`. A reopen waiting for Store::drop
+    /// must not hold a read lock that blocks a writer ahead of a close callback.
     member_gates: Mutex<HashMap<uuid::Uuid, Weak<Mutex<()>>>>,
     /// merge records by the id of the branch that made the merge commit
     merges: parking_lot::RwLock<HashMap<uuid::Uuid, Vec<MergeRec>>>,
@@ -1473,9 +1475,9 @@ impl BranchSet {
         if let Some(s) = self.stores.lock().get(&id) {
             return Ok(s.clone());
         }
-        let _opening = self.opening.read();
         let gate = self.member_gate(id);
         let _member = gate.lock();
+        let _opening = self.opening.read();
         if let Some(s) = self.stores.lock().get(&id) {
             return Ok(s.clone());
         }
@@ -1657,11 +1659,11 @@ impl BranchSet {
         let Some(_use) = self.me.enter() else {
             return false;
         };
-        let Some(_opening) = self.opening.try_read() else {
-            return false;
-        };
         let gate = self.member_gate(id);
         let Some(_member) = gate.try_lock() else {
+            return false;
+        };
+        let Some(opening) = self.opening.try_read() else {
             return false;
         };
         // Keep I/O out of the shared branch table and resident cache.
@@ -1700,6 +1702,9 @@ impl BranchSet {
         let store = stores.remove(&id);
         drop(stores);
         drop(table);
+        // A close guard may open a cold sibling and need another read lock
+        // behind a queued writer. Only this UUID stays fenced through drop.
+        drop(opening);
         drop(store);
         true
     }
@@ -5121,6 +5126,9 @@ impl Store {
             gone.iter().filter_map(|id| stores.remove(id)).collect()
         };
         for id in &gone {
+            // An unload may have removed the store but still be closing its
+            // files. Wait outside `opening` before reclaiming the directory.
+            drop(set.member_gate(*id).lock());
             set.merges.write().remove(id);
             set.broken.lock().remove(id);
         }
@@ -6710,6 +6718,54 @@ mod source_tests {
         child.dump_nquads(&mut nq).unwrap();
         let dumped = String::from_utf8(nq).unwrap();
         assert!(dumped.contains("parent-o") && dumped.contains("child-s"));
+    }
+
+    #[test]
+    fn unload_member_keeps_only_the_member_gate_during_close() {
+        struct OpenSibling {
+            set: Weak<BranchSet>,
+            closing: uuid::Uuid,
+            sibling: uuid::Uuid,
+        }
+
+        impl crate::guard::CommitGuard for OpenSibling {
+            fn check(
+                &self,
+                _: &crate::guard::Candidate<'_>,
+            ) -> Result<crate::guard::ValidationSummary> {
+                unreachable!("no writes during unload")
+            }
+
+            fn describe(&self) -> String {
+                "open a cold sibling on close".into()
+            }
+
+            fn close(&self, _: &CommitInfo, _: &Snapshot) {
+                let set = self.set.upgrade().unwrap();
+                assert!(set.member_gate(self.closing).try_lock().is_none());
+                // A queued writer must be able to run before the sibling takes a read lock.
+                assert!(set.opening.try_write().is_some());
+                set.open_store(self.sibling).unwrap();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let main = Store::open(dir.path(), Default::default()).unwrap();
+        let closing = main.create_branch("left", &Default::default()).unwrap().id;
+        let sibling = main.create_branch("right", &Default::default()).unwrap().id;
+        drop(main);
+        let main = Store::open(dir.path(), Default::default()).unwrap();
+        let set = main.branch_set().unwrap();
+        assert!(!set.stores.lock().contains_key(&sibling));
+        set.open_store(closing)
+            .unwrap()
+            .set_guard(Some(Arc::new(OpenSibling {
+                set: Arc::downgrade(&set),
+                closing,
+                sibling,
+            })));
+        assert!(set.unload_member(closing));
+        assert!(set.stores.lock().contains_key(&sibling));
     }
 
     #[test]

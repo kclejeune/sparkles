@@ -6,11 +6,12 @@ use crate::http::{ApiError, err_code, unavailable_error};
 use axum::body::{Body, Bytes};
 use axum::http::StatusCode;
 use axum::response::Response;
+use futures_util::{FutureExt, future::Shared};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -22,7 +23,7 @@ enum Key {
 type Opened = Result<Arc<Dataset>, (StatusCode, serde_json::Value)>;
 
 struct Flight {
-    result: watch::Receiver<Option<Opened>>,
+    result: Shared<oneshot::Receiver<Opened>>,
     retry: Option<Instant>,
 }
 
@@ -98,7 +99,7 @@ impl AppState {
         key: Key,
         open: impl FnOnce(&Arc<Self>) -> Result<Arc<Dataset>, ApiError> + Send + 'static,
     ) -> Result<Arc<Dataset>, ApiError> {
-        let mut rx = {
+        let rx = {
             let mut flights = self.residency.flights.lock();
             let now = Instant::now();
             flights.retain(|_, f| f.retry.is_none_or(|until| now < until));
@@ -106,7 +107,10 @@ impl AppState {
                 f.result.clone()
             } else {
                 let permit = self.workers.enter().ok_or_else(retry)?;
-                let (tx, rx) = watch::channel(None);
+                // Only waiters may retain a successful open. A watch sender can
+                // wake receivers on close before it drops the stored dataset.
+                let (tx, rx) = oneshot::channel();
+                let rx = rx.shared();
                 flights.insert(
                     key,
                     Flight {
@@ -130,28 +134,15 @@ impl AppState {
                         flights.remove(&key);
                     }
                     drop(flights);
-                    tx.send_replace(Some(result));
-                    drop(tx);
+                    let _ = tx.send(result);
                     drop(_permit);
                 });
                 rx
             }
         };
-        let out = {
-            let result = rx.wait_for(Option::is_some).await.map_err(|_| retry())?;
-            result
-                .as_ref()
-                .expect("settled")
-                .clone()
-                .map_err(|(s, v)| ApiError(s, v))
-        };
-        if out.is_ok() {
-            // Wait until the worker drops `tx` so the watch channel's stored
-            // `Arc<Dataset>` does not outlive `flight()` and defer idle eviction.
-            let _ = rx.changed().await;
-        }
-        drop(rx);
-        out
+        rx.await
+            .map_err(|_| retry())?
+            .map_err(|(s, v)| ApiError(s, v))
     }
 
     async fn admit_main(
