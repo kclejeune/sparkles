@@ -277,6 +277,7 @@
             "forms",
             "evidence",
             "index",
+            "backup",
             "models",
             "notifications",
             "connections"
@@ -4110,6 +4111,29 @@
         "required": [
           "datasets"
         ],
+        "type": "object"
+      },
+      "BackupSettings": {
+        "additionalProperties": false,
+        "description": "When a failing backup repository is reported for the dataset.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#notifications"
+        },
+        "properties": {
+          "refresh": {
+            "additionalProperties": false,
+            "description": "The background refresh of backup repositories.",
+            "properties": {
+              "notifyAfterFailures": {
+                "description": "The consecutive failed background refreshes of a repository that an enabled policy backs the dataset up into after which `repository.refresh.failed` is sent. Without it none is sent.",
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        },
         "type": "object"
       },
       "BackupSummary": {
@@ -32103,7 +32127,8 @@
               "forms",
               "evidence",
               "index",
-              "gate"
+              "gate",
+              "backup"
             ],
             "type": "string"
           },
@@ -69990,7 +70015,7 @@
               }
             }
           },
-          "description": "Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`.",
+          "description": "Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`, and the `backup` kind `BackupSettings`.",
           "required": true
         },
         "responses": {
@@ -70092,7 +70117,7 @@
               }
             }
           },
-          "description": "Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`.",
+          "description": "Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`, and the `backup` kind `BackupSettings`.",
           "required": true
         },
         "responses": {

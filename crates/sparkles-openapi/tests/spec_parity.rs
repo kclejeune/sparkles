@@ -18,6 +18,7 @@ const SETTING_KINDS: &[&str] = &[
     "forms",
     "evidence",
     "index",
+    "backup",
     "models",
     "notifications",
     "connections",

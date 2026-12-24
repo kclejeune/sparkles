@@ -5,7 +5,8 @@
 //! providers whose daily token budget is spent. [`backup_run`] reports the end of a
 //! backup policy run, and the other `backup_*` functions the other backup failures: a
 //! backup started by hand, a policy run that stops or cannot start, a verification, a
-//! GC and a policy that is overdue.
+//! GC and a policy that is overdue. [`repository_refresh_failed`] reports a repository
+//! whose background refresh keeps failing, for each dataset that asks for it.
 
 use super::{Condition, Event, Raised, Severity, clear, raise, settings};
 use crate::state::AppState;
@@ -43,6 +44,10 @@ pub fn check(st: &Arc<AppState>, now: DateTime<Utc>) {
         scratch_expiring(st, &ds.name, now);
     }
     model_budgets(st, now);
+    #[cfg(feature = "backup")]
+    if let Some(b) = &st.backup {
+        b.refreshes.sweep(st, b);
+    }
 }
 
 pub fn delta(days: f64) -> TimeDelta {
@@ -706,4 +711,92 @@ pub fn backup_policies_present(st: &AppState, policies: &[&str]) {
                 .is_some_and(|name| !name.starts_with("manual/") && !policies.contains(&name))
         })
     });
+}
+
+/// The prefix of the keys of `repository.refresh.failed`, before `{repository}/{dataset}`.
+/// A repository's name has no `/`.
+#[cfg(feature = "backup")]
+const REFRESH_KEY: &str = "repository.refresh.failed/";
+
+/// Consecutive failed refreshes of a repository, for one dataset.
+#[cfg(feature = "backup")]
+pub struct RefreshFailure<'a> {
+    pub repository: &'a str,
+    pub dataset: &'a str,
+    /// why the last one failed
+    pub error: &'a str,
+    pub failures: u32,
+    /// the dataset's `backup.refresh.notifyAfterFailures`
+    pub notify_after: u32,
+    /// when the first of them failed
+    pub since: DateTime<Utc>,
+}
+
+/// `repository.refresh.failed` for a dataset whose `notifyAfterFailures` is reached: held
+/// back for `repeatEvery` and cleared by [`repository_refreshed`].
+#[cfg(feature = "backup")]
+pub fn repository_refresh_failed(
+    st: &Arc<AppState>,
+    f: &RefreshFailure,
+    now: DateTime<Utc>,
+) -> Raised {
+    let RefreshFailure {
+        repository,
+        dataset,
+        error,
+        failures,
+        ..
+    } = f;
+    let ev = Event {
+        kind: "repository.refresh.failed",
+        dataset: Some(dataset.to_string()),
+        severity: Severity::Warning,
+        title: format!("Backup repository {repository} cannot be refreshed"),
+        summary: format!(
+            "The last {} of repository {repository}, which holds backups of /{dataset}, failed: {error}",
+            if *failures == 1 {
+                "refresh".to_string()
+            } else {
+                format!("{failures} refreshes")
+            }
+        ),
+        link: Some("/ui/backups".into()),
+        data: json!({
+            "repository": repository,
+            "error": error,
+            "consecutiveFailures": failures,
+            "notifyAfterFailures": f.notify_after,
+            "since": super::rfc3339(f.since),
+        }),
+    };
+    let repeat = settings(st).repeat();
+    raise(
+        st,
+        ev,
+        Some(Condition {
+            key: format!("{REFRESH_KEY}{repository}/{dataset}"),
+            repeat: Some(repeat),
+        }),
+        now,
+    )
+}
+
+/// A refresh of `repository` succeeded: its conditions clear for every dataset.
+#[cfg(feature = "backup")]
+pub fn repository_refreshed(st: &AppState, repository: &str) {
+    let prefix = format!("{REFRESH_KEY}{repository}/");
+    super::clear_where(st, |k| k.starts_with(&prefix));
+}
+
+/// The active conditions of `repository.refresh.failed`: key, repository and dataset.
+#[cfg(feature = "backup")]
+pub fn refresh_conditions(st: &AppState) -> Vec<(String, String, String)> {
+    super::active_with_prefix(st, REFRESH_KEY)
+        .into_iter()
+        .filter_map(|key| {
+            let (repository, dataset) = key.strip_prefix(REFRESH_KEY)?.split_once('/')?;
+            let (repository, dataset) = (repository.to_string(), dataset.to_string());
+            Some((key, repository, dataset))
+        })
+        .collect()
 }

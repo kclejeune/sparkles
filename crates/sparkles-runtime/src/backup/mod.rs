@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod ops;
 pub mod policies;
 pub mod recover;
+pub mod refresh;
 pub mod registry;
 pub mod scheduler;
 pub mod swap;
@@ -90,6 +91,8 @@ pub struct BackupState {
     /// object requests by repository name, of every repository handle opened here
     /// (`sparkles_backup_object_requests_total`)
     pub requests: Mutex<BTreeMap<String, Arc<RequestStats>>>,
+    /// the consecutive failures of the background refreshes
+    pub refreshes: refresh::Refreshes,
 }
 
 impl BackupState {
@@ -137,6 +140,7 @@ impl BackupState {
             server_id: server_id(data_dir),
             policies,
             requests: Mutex::new(BTreeMap::new()),
+            refreshes: refresh::Refreshes::default(),
         })
     }
 
@@ -499,43 +503,86 @@ impl BackupState {
     }
 
     /// Re-read what is known about repository `name`: reachability, totals (`stats`)
-    /// and the last GC (`gc/last.json`). Problems are recorded, not returned.
-    pub async fn refresh(&self, name: &str) {
-        let Ok(repo) = self.open_repo(name).await else {
-            return;
+    /// and the last GC (`gc/last.json`). Problems are recorded, not returned, and
+    /// consecutive ones raise `repository.refresh.failed` (spec C21).
+    pub async fn refresh(self: &Arc<Self>, name: &str) {
+        let ticket = self.refreshes.start();
+        let outcome = self.read_status(name).await;
+        let (b, name) = (self.clone(), name.to_string());
+        // raising an event writes the notifier's state
+        let _ = tokio::task::spawn_blocking(move || {
+            b.refreshes
+                .finish(&b, &name, ticket, outcome, b.policies.now());
+        })
+        .await;
+    }
+
+    /// One refresh of the registry entry `name`, and how it ended.
+    #[doc(hidden)]
+    pub async fn read_status(&self, name: &str) -> refresh::Outcome {
+        use refresh::Outcome;
+        let Some(generation) = self.registry.repos.read().get(name).map(|e| e.generation()) else {
+            return Outcome::Void;
+        };
+        let repo = match self.open_repo(name).await {
+            Ok(repo) => repo,
+            Err(e) if e.code() == Code::Cancelled || !self.current_generation(name, generation) => {
+                return Outcome::Void;
+            }
+            Err(e) => return Outcome::Failed(e.message().to_string()),
         };
         let stats = repo.stats().await;
         let last_gc = repo.last_gc().await;
-        self.registry.update(name, |e| {
+        let outcome = self.registry.update(name, |e| {
             // An admitted old handle may finish; its statistics cannot overwrite a reload.
             if !e
                 .opened
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &repo))
             {
-                return;
+                return Outcome::Void;
             }
+            // Backend details of an encrypted repository stay out of status and events.
+            let encrypted = e.encryption().is_some();
+            let problem = |err: &BackupError, fixed: &str| {
+                if err.code() == Code::Cancelled {
+                    Outcome::Void
+                } else if encrypted {
+                    Outcome::Failed(fixed.to_string())
+                } else {
+                    Outcome::Failed(err.message().to_string())
+                }
+            };
+            let mut outcome = Outcome::Refreshed;
             match stats {
                 Ok(s) => e.stats = Some(s),
-                Err(err) if err.code() == Code::RepositoryUnavailable => {
-                    e.mark_unreachable(if e.encryption().is_some() {
-                        "encrypted repository statistics are unavailable"
-                    } else {
-                        err.message()
-                    })
-                }
                 Err(err) => {
-                    tracing::debug!(target: "sparkles::backup", "statistics of {name}: {err}")
+                    let fixed = "encrypted repository statistics are unavailable";
+                    outcome = problem(&err, fixed);
+                    if err.code() == Code::RepositoryUnavailable {
+                        e.mark_unreachable(if encrypted { fixed } else { err.message() });
+                    } else {
+                        tracing::debug!(target: "sparkles::backup", "statistics of {name}: {err}");
+                    }
                 }
             }
             match last_gc {
                 Ok(Some(g)) => e.last_gc = Some(g),
                 Ok(None) => {}
                 Err(err) => {
+                    if outcome == Outcome::Refreshed {
+                        outcome = problem(
+                            &err,
+                            "the last GC of the encrypted repository is unavailable",
+                        );
+                    }
                     tracing::debug!(target: "sparkles::backup", "last GC of {name}: {err}")
                 }
             }
+            outcome
         });
+        // `None`: the repository was removed meanwhile
+        outcome.unwrap_or(Outcome::Void)
     }
 
     /// [`refresh`](Self::refresh) in the background (a no-op before [`start`]).
@@ -985,6 +1032,7 @@ pub fn start_managed(st: &Arc<AppState>, h: &Handle) {
     let Some(b) = &st.backup else { return };
     let _ = b.handle.set(h.clone());
     *b.outbound.write() = st.outbound.clone();
+    b.refreshes.report_to(st);
     tracing::debug!(target: "sparkles::backup", max_tasks = b.max_tasks, "backup tasks enabled");
     let names: Vec<String> = b.registry.repos.read().keys().cloned().collect();
     for name in names {

@@ -16,6 +16,7 @@
 //! ([`server`]). The runtime values of model secrets live in `<dataDir>/secrets`
 //! ([`secrets`]).
 
+pub mod backup;
 pub mod connections;
 pub mod evidence;
 pub mod forms;
@@ -206,8 +207,21 @@ pub static FORMS: Kind = Kind {
     check: check_as::<forms::FormSettings>,
 };
 
+/// When a failing backup repository is reported for the dataset (spec C21).
+pub static BACKUP: Kind = Kind {
+    name: "backup",
+    scope: Scope::Dataset,
+    file: backup::BACKUP_FILE,
+    members: backup::MEMBERS,
+    removable: &[],
+    shared: false,
+    defaults: defaults_of::<backup::BackupSettings>,
+    normalize: normalize_as::<backup::BackupSettings>,
+    check: check_as::<backup::BackupSettings>,
+};
+
 /// Every dataset-wide kind, in the order the answers list them.
-pub static KINDS: [&Kind; 11] = [
+pub static KINDS: [&Kind; 12] = [
     &gate::GATE,
     &ASSISTANT,
     &MEMORY,
@@ -219,6 +233,7 @@ pub static KINDS: [&Kind; 11] = [
     &FORMS,
     &EVIDENCE,
     &index::INDEX,
+    &BACKUP,
 ];
 
 /// The server-wide `notifications` kind (spec C21 §5): channels, routes and delivery,

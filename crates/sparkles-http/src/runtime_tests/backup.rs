@@ -2613,6 +2613,160 @@ async fn a_failed_manual_backup_notifies() {
     condition(&s.st, &key, false).await;
 }
 
+/// A server whose repository `gone` lies under a file, so that it cannot be opened until
+/// the file `block` is removed, with a policy that backs `ds` and `wiki` up into it.
+async fn failing_repository() -> (Srv, tempfile::TempDir, PathBuf) {
+    let outside = tempfile::tempdir().unwrap();
+    let block = outside.path().join("block");
+    std::fs::write(&block, b"x").unwrap();
+    let s = server(Opts {
+        repos: vec![fs_repo("gone", block.join("repo").to_str().unwrap())],
+        notify: true,
+        ..Default::default()
+    });
+    s.b().refreshes.report_to(&s.st);
+    let r = post(
+        &s.app,
+        "/$/backup-policies",
+        json!({"name": "p", "repository": "gone", "schedule": "0 3 * * *",
+               "datasets": ["ds", "wiki"]}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    (s, outside, block)
+}
+
+async fn notify_after(s: &Srv, ds: &str, n: J) {
+    let r = call(
+        &s.app,
+        "PATCH",
+        &format!("/$/settings/{ds}/backup"),
+        None,
+        json!({"refresh": {"notifyAfterFailures": n}}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+fn refresh_events(st: &AppState) -> Vec<String> {
+    sparkles_runtime::notify::active_keys(st)
+        .into_iter()
+        .filter(|k| k.starts_with("repository.refresh.failed/"))
+        .collect()
+}
+
+/// A repository whose background refresh fails `backup.refresh.notifyAfterFailures` times
+/// in a row raises `repository.refresh.failed` for each dataset that sets it, which a
+/// refresh that succeeds clears (spec C21).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repository_that_cannot_be_refreshed_notifies() {
+    let (s, _outside, block) = failing_repository().await;
+    // `wiki` sets nothing and no policy selects `secret`
+    notify_after(&s, "ds", json!(3)).await;
+    notify_after(&s, "secret", json!(1)).await;
+    let none: [&str; 0] = [];
+    for _ in 0..2 {
+        s.b().refresh("gone").await;
+        assert_eq!(refresh_events(&s.st), none);
+    }
+    s.b().refresh("gone").await;
+    assert_eq!(refresh_events(&s.st), ["repository.refresh.failed/gone/ds"]);
+    let sent = notified(&s.st, "repository.refresh.failed", 1).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    // held back for `repeatEvery`
+    s.b().refresh("gone").await;
+    let status = sparkles_runtime::notify::status_json(&s.st);
+    let active = status["active"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["key"] == "repository.refresh.failed/gone/ds")
+        .cloned()
+        .unwrap();
+    assert_eq!(active["count"], 1, "{active}");
+    assert_eq!(active["dataset"], "ds", "{active}");
+    // the location is back: the refresh creates the repository, and the count starts over
+    std::fs::remove_file(&block).unwrap();
+    s.b().refresh("gone").await;
+    assert_eq!(refresh_events(&s.st), none);
+    assert!(s.b().registry.repos.read()["gone"].status.reachable);
+}
+
+/// The outcomes of overlapping and void refreshes, the repeat, and the conditions that
+/// the minute's check clears (spec C21).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_failures_are_counted_in_order_and_swept() {
+    use refresh::Outcome;
+    let (s, _outside, _block) = failing_repository().await;
+    notify_after(&s, "ds", json!(2)).await;
+    notify_after(&s, "wiki", json!(3)).await;
+    let b = s.b();
+    let t0 = chrono::Utc::now();
+    let at = |h: i64| t0 + chrono::TimeDelta::hours(h);
+    let failed = || Outcome::Failed("no route to host".into());
+    let end = |ticket: u64, o: Outcome, h: i64| b.refreshes.finish(&b, "gone", ticket, o, at(h));
+    let none: [&str; 0] = [];
+    let ds = "repository.refresh.failed/gone/ds";
+    let wiki = "repository.refresh.failed/gone/wiki";
+    let count = |key: &str| {
+        sparkles_runtime::notify::status_json(&s.st)["active"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["key"] == key)
+            .map(|a| a["count"].as_u64().unwrap())
+    };
+    end(1, failed(), 0);
+    // a refresh that was overtaken or cancelled counts neither way
+    end(2, Outcome::Void, 0);
+    assert_eq!(refresh_events(&s.st), none);
+    end(5, failed(), 0);
+    assert_eq!(refresh_events(&s.st), [ds]);
+    // one that started before the last one counted changes nothing
+    end(3, Outcome::Refreshed, 0);
+    end(4, failed(), 0);
+    assert_eq!(refresh_events(&s.st), [ds]);
+    end(6, failed(), 1);
+    assert_eq!(refresh_events(&s.st), [ds, wiki]);
+    assert_eq!(count(ds), Some(1), "held back within repeatEvery");
+    end(7, failed(), 24);
+    assert_eq!((count(ds), count(wiki)), (Some(2), Some(1)));
+    // the check keeps what still holds, and clears a dataset without the setting
+    let check = |h: i64| sparkles_runtime::notify::events::check(&s.st, at(h));
+    check(24);
+    assert_eq!(refresh_events(&s.st), [ds, wiki]);
+    notify_after(&s, "wiki", J::Null).await;
+    check(24);
+    assert_eq!(refresh_events(&s.st), [ds]);
+    // a success starts the count again
+    end(8, Outcome::Refreshed, 25);
+    assert_eq!(refresh_events(&s.st), none);
+    end(9, failed(), 25);
+    assert_eq!(refresh_events(&s.st), none);
+    end(10, failed(), 25);
+    assert_eq!(refresh_events(&s.st), [ds]);
+    // a disabled policy backs nothing up
+    let policy = |enabled: bool| {
+        json!({"repository": "gone", "schedule": "0 3 * * *", "datasets": ["ds"],
+               "enabled": enabled})
+    };
+    let put = |enabled: bool| call(&s.app, "PUT", "/$/backup-policies/p", None, policy(enabled));
+    assert_eq!(put(false).await.status, StatusCode::OK);
+    check(25);
+    assert_eq!(refresh_events(&s.st), none);
+    end(11, failed(), 26);
+    assert_eq!(refresh_events(&s.st), none);
+    assert_eq!(put(true).await.status, StatusCode::OK);
+    end(12, failed(), 26);
+    assert_eq!(refresh_events(&s.st), [ds]);
+    // a repository that is gone takes its conditions and its count with it
+    b.registry.repos.write().remove("gone");
+    check(26);
+    assert_eq!(refresh_events(&s.st), none);
+    end(13, failed(), 27);
+    assert_eq!(refresh_events(&s.st), none);
+}
+
 /// A verification that finds a backup in error raises `backup.verify.failed` for the
 /// repository. A clean verification at a lower level does not clear it, one at the
 /// same level of the damaged backup does, and so does deleting the backup.

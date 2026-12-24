@@ -1055,6 +1055,8 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("paths.json", 1),
     ds("forms.json", 1),
     ds("gate.json", 1),
+    // when a failing backup repository is reported for the dataset (spec C21)
+    ds("backup.json", 1),
     // Git ref sync remotes and webhooks (`sparkles-runtime`'s `git_sync`, F25 Phase 3)
     named(ds("git-sync.json", 1), "formatVersion"),
     // the import map of the ontology editor (spec U12, import resolution)

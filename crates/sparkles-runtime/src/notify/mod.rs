@@ -625,6 +625,17 @@ pub fn clear_where(st: &AppState, cleared: impl Fn(&str) -> bool) {
     }
 }
 
+/// The keys of the active conditions that start with `prefix`.
+#[cfg(feature = "backup")]
+fn active_with_prefix(st: &AppState, prefix: &str) -> Vec<String> {
+    let mut g = st.notifier.shared.inner.lock();
+    g.active(st)
+        .keys()
+        .filter(|k| k.starts_with(prefix))
+        .cloned()
+        .collect()
+}
+
 /// Whether the condition `key` is active.
 #[cfg(any(test, feature = "failpoints"))]
 pub fn is_active(st: &AppState, key: &str) -> bool {

@@ -957,6 +957,14 @@ fn temporal_select_describes_the_request_and_stream_frames() {
     }
     let kinds = &doc["components"]["schemas"]["SettingsKind"]["properties"]["kind"]["enum"];
     assert!(kinds.as_array().unwrap().contains(&json!("temporal")));
+    assert!(kinds.as_array().unwrap().contains(&json!("backup")));
+    let after = &doc["components"]["schemas"]["BackupSettings"]["properties"]["refresh"]["properties"]
+        ["notifyAfterFailures"];
+    assert_eq!(after["minimum"], 1);
+    assert_eq!(
+        after["maximum"],
+        sparkles_runtime::settings::backup::MAX_NOTIFY_AFTER_FAILURES
+    );
 }
 
 #[test]

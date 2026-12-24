@@ -468,5 +468,6 @@ export const EVENT_TYPES = [
   'backup.overdue',
   'memory.review.pending',
   'models.budget.exceeded',
+  'repository.refresh.failed',
   '*',
 ] as const;

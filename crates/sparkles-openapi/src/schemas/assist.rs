@@ -1019,7 +1019,7 @@ fn settings(put: &mut dyn FnMut(&str, J)) {
     let source = string_enum(&["default", "declared", "runtime", "locked"]);
     put_obj! { put, "SettingsKind", "One settings kind of a dataset with its layers and sources.", "settings" => {
         *"dataset": string(),
-        *"kind": string_enum(&["assistant", "memory", "ingest", "prefixes", "graphrag", "temporal", "paths", "forms", "evidence", "index", "gate"]),
+        *"kind": string_enum(&["assistant", "memory", "ingest", "prefixes", "graphrag", "temporal", "paths", "forms", "evidence", "index", "gate", "backup"]),
         *"effective": any_object("The effective object: the built-in defaults, the declared values and the runtime layer merged, with the locked fields from the settings file."),
         "base": sref("IndexSettings") => "The index settings inherited from the selected generation, server invocation and declared settings before runtime overrides.",
         *"declared": any_object("The settings file's `defaults` and dataset entry for this kind, merged."),
@@ -1042,6 +1042,11 @@ fn settings(put: &mut dyn FnMut(&str, J)) {
         "maxResults": int().min(1).default_val(100000),
         "maxReportBytes": int().min(1).default_val(16777216),
         "gateReportBytes": int_range(1,67108864).default_val(67108864),
+    }};
+    put_closed! { put, "BackupSettings", "When a failing backup repository is reported for the dataset.", "notifications" => {
+        "refresh": closed_schema! {
+            "notifyAfterFailures": int_range(1, 1000) => "The consecutive failed background refreshes of a repository that an enabled policy backs the dataset up into after which `repository.refresh.failed` is sent. Without it none is sent.",
+        } => "The background refresh of backup repositories.",
     }};
     put_closed! { put, "IndexSettings", "Vocabulary and predicate pattern settings for future generation builds. Null clears the runtime override in a write.", "index-settings" => {
         "vocabCodec": or_null(string_enum(&["front", "fsst"])),

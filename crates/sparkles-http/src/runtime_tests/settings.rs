@@ -798,6 +798,59 @@ async fn path_finder_defaults_are_a_dataset_setting() {
     assert!(v.to_string().contains("not an absolute IRI"), "{v}");
 }
 
+/// The `backup` kind (C21 §5.4): the failures after which a repository is reported,
+/// declared for every dataset, changed at runtime, kept in `backup.json` and checked.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_refresh_threshold_is_a_dataset_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("settings.json");
+    std::fs::write(
+        &f,
+        json!({
+            "defaults": {"backup": {"refresh": {"notifyAfterFailures": 5}}},
+            "datasets": {"fixed": {"locked": ["backup.refresh.notifyAfterFailures"]}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let st = state(&dir.path().join("data"), Some(&f));
+    st.create("wiki", DbType::Persistent).unwrap();
+    st.create("fixed", DbType::Persistent).unwrap();
+    let app = crate::router(st.clone());
+    let (s, v, _) = send(&app, req("GET", "/$/settings/wiki/backup", None)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["effective"],
+        json!({"refresh": {"notifyAfterFailures": 5}})
+    );
+    assert_eq!(v["sources"]["refresh.notifyAfterFailures"], "declared");
+    let patch = |ds: &str, n: Value| {
+        req(
+            "PATCH",
+            &format!("/$/settings/{ds}/backup"),
+            Some(json!({"refresh": {"notifyAfterFailures": n}})),
+        )
+    };
+    let (s, v, _) = send(&app, patch("wiki", json!(2))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["effective"]["refresh"]["notifyAfterFailures"], 2);
+    let ds = st.get("wiki").unwrap();
+    let file: Value = serde_json::from_slice(
+        &std::fs::read(ds.store.root().unwrap().join("backup.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        file,
+        json!({"format": 1, "refresh": {"notifyAfterFailures": 2}})
+    );
+    for bad in [json!(0), json!(1001), json!(1.5), json!("3")] {
+        let (s, v, _) = send(&app, patch("wiki", bad.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    let (s, v, _) = send(&app, patch("fixed", json!(2))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+}
+
 /// `memory.scratchBranches.ttl` (item 57): declared or changed at runtime, validated,
 /// and kept in `memory.json`, whose format member is 2 only while the file holds it.
 #[tokio::test(flavor = "multi_thread")]

@@ -640,7 +640,7 @@ pub(super) fn assist(p: &mut Paths) {
         index_branch(o)
             .json_inline_body(
                 true,
-                "Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`.",
+                "Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`, and the `backup` kind `BackupSettings`.",
                 any_obj().open_obj(),
             )
             .hdr_str("If-Match", "The `etag` of the runtime layer the change is based on.")

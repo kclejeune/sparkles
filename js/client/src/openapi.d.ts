@@ -6081,6 +6081,14 @@ export interface components {
             /** @description If supplied, this must match the repository in the path. */
             repository?: string;
         };
+        /** @description When a failing backup repository is reported for the dataset. */
+        BackupSettings: {
+            /** @description The background refresh of backup repositories. */
+            refresh?: {
+                /** @description The consecutive failed background refreshes of a repository that an enabled policy backs the dataset up into after which `repository.refresh.failed` is sent. Without it none is sent. */
+                notifyAfterFailures?: number;
+            };
+        };
         /** @description A backup as listings give it. */
         BackupSummary: {
             addedBytes: number;
@@ -14552,7 +14560,7 @@ export interface components {
             /** @description The entity tag of the runtime layer, as in the `ETag` header. */
             etag: string;
             /** @enum {string} */
-            kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "temporal" | "paths" | "forms" | "evidence" | "index" | "gate";
+            kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "temporal" | "paths" | "forms" | "evidence" | "index" | "gate" | "backup";
             /** @description The fields the settings file locks. */
             locked: string[];
             /** @description Locked fields whose runtime value is kept in the file but ignored. */
@@ -16706,7 +16714,7 @@ export interface components {
         /** @description The absolute term IRI, percent-encoded twice. */
         iri: string;
         /** @description The dataset or server-wide settings kind. */
-        kind: "gate" | "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "temporal" | "paths" | "forms" | "evidence" | "index" | "models" | "notifications" | "connections";
+        kind: "gate" | "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "temporal" | "paths" | "forms" | "evidence" | "index" | "backup" | "models" | "notifications" | "connections";
         /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
         licensePolicy: "enforce";
         /** @description The page size. */
@@ -30021,7 +30029,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`. */
+        /** @description Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`, and the `backup` kind `BackupSettings`. */
         requestBody: {
             content: {
                 "application/json": {
@@ -30110,7 +30118,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`. */
+        /** @description Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`, and the `backup` kind `BackupSettings`. */
         requestBody: {
             content: {
                 "application/json": {
