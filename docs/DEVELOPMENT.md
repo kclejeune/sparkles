@@ -1400,6 +1400,7 @@ manual **compatibility-features** input.
 | Doctests | The workspace's doctests, which nextest does not run. They build in parallel with the test archive, so the test jobs do not wait for them. |
 | Test | Each part has its own shards, which start as soon as that part's archive is ready and split its tests by count. The `timing` job runs the `timing` group of `.config/nextest.toml`, which needs a machine to itself. |
 | Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
+| CI result | Fails the run when a job that had to run was skipped, failed or was cancelled, since GitHub counts a skipped job as a success. When a change cannot affect the Rust jobs, it expects them to be skipped. |
 | Features | A manual run with **compatibility-features** checked runs six jobs through `scripts/test-features.sh`, compiling and testing the split server crates (`sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`, `sparkles-http`, `sparkles-server` and, when MCP features are selected, `sparkles-mcp` and `sparkles-assist`) with the default features off and one feature set each. They build apart from the archive and restore the test build's cache. |
 
 The unit tests of `sparkles-core` and of `sparkles-owl` each compile as one crate for minutes
@@ -1421,9 +1422,9 @@ mapper the job's swap is a zram device instead. Under memory pressure the kernel
 on that snapshot, and each write waited on the snapshot's copy pool, which apparently
 needs memory to finish its copies. Every task that touched the root then waited in the
 same place, and the VM stopped until the job's limit ended it without a log. `scripts/ci-memory.sh` prints the runner's memory, swap,
-load and largest compilers every 30 seconds while the commands run, and they stop at 38
+load and largest compilers every 30 seconds while the commands run, and they stop at 52
 minutes and list the processes left. A run that stalls the runner therefore fails inside
-its build step and keeps its log, instead of reaching the job's 45-minute limit with no
+its build step and keeps its log, instead of reaching the job's 60-minute limit with no
 log.
 
 The transcript import integration test reserves all test slots while it runs in its
@@ -1553,8 +1554,9 @@ outputs to the 3 GiB of `MBX_GC_MAX_SIZE`. The link cache is off, since it would
 store.
 
 Pull requests, fork pull requests and runs on other branches restore both caches from
-`main` and save neither. The test build's target entry is about 0.8 GB and Clippy's about 0.6 GB.
-Each commit adds a test store of 0.3 to 0.7 GB and a Clippy store of 0.2 to 0.9 GB. Each
+`main` and save neither. The test build's three target entries take about
+1.4 GB together and Clippy's about 0.6 GB. Each commit adds about 1.2 GB of test stores and a
+Clippy store of 0.2 to 1.0 GB. Each
 workflow that saves these caches ends with a `prune-caches` job on `main`, which runs
 `scripts/gha-cache-prune.py` after the saving jobs. The script keeps the newest store and
 the newest rust-cache entry of each job kind and platform and deletes the older ones.
@@ -1578,16 +1580,17 @@ store. `MBX_GC_MAX_SIZE` is 2 GiB for the bindings. The server candidate build s
 Each main push adds a store of about 0.6 GB for the wheel, 0.55 GB for the addon and 0.5 GB
 for the natives, and the addon's and the natives' target entries are about 0.9 and 0.6 GB.
 With `ci.yml`'s entries and the workflows' small tool caches, the newest set takes about
-7 GB of the 10 GB limit, which leaves room for the entries of one push before its
-`prune-caches` jobs run.
+8.5 GB of the 10 GB limit. A push that saves every store can therefore pass the limit until its
+`prune-caches` jobs run, and GitHub then evicts the entries that were used longest ago.
 
 Native build commands and shell build scripts call `mbx` directly. Maturin and napi builds
 use the supported Cargo shim because those tools invoke Cargo themselves. CI keeps its
 tested Boxington version pinned, including checksum-verified container downloads. Other
 client versions may miss cache entries or lack features used by these build scripts.
 
-The **Build tests** job holds the target lease while `mbx nextest archive` builds the test
-targets, writes its archives under `RUNNER_TEMP` and packages the debug `sparkles` binary.
+Each **Build tests** job holds the target lease while `mbx nextest archive` builds its part's
+test targets and writes the archives under `RUNNER_TEMP`. The `rest` job also packages the
+debug `sparkles` binary.
 Recompression and artifact upload read that archive outside the target directory, so
 collection after the command cannot remove the upload.
 

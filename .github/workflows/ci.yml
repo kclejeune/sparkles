@@ -112,7 +112,8 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      rust: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' }}
+      # The filter's own answer, so that the result job can tell a missing one from false.
+      rust: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.rust }}
     steps:
       - uses: actions/checkout@v5
       - uses: dorny/paths-filter@v3
@@ -341,8 +342,8 @@ jobs:
       # a file on a device-mapper snapshot can hang the VM. The test build sets 2. Splitting
       # the server across `sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`,
       # `sparkles-http`, `sparkles-mcp`, `sparkles-assist` and `sparkles-server` broke up the monolithic
-      # compile, though the `--lib` pass still compiles ordinary upstream libraries alongside
-      # library `cfg(test)` harnesses so `sparkles-runtime`, `sparkles-http`, `sparkles-mcp` and `sparkles-assist`
+      # compile, though ordinary upstream libraries still compile alongside the libraries'
+      # `cfg(test)` harnesses, so `sparkles-runtime`, `sparkles-http`, `sparkles-mcp` and `sparkles-assist`
       # compiles can overlap.
       # A large swap lets overlapping compiles thrash for the whole job limit instead of
       # ending sooner with an out-of-memory kill and its log, while the archive step's RSS
@@ -849,6 +850,27 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = macOS ]; then ulimit -c 0; fi
           mbx test --locked --workspace --doc
+
+  # GitHub counts a skipped job as a success. This job fails the run when a job that had to
+  # run was skipped, failed or was cancelled.
+  result:
+    name: CI result
+    needs: [changes, checks, clippy, build-core, build-owl, build-rest, windows-storage, doctests, test-core, test-owl, test-rest, test-timing, jena-clients]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci-result.py
+          sparse-checkout-cone-mode: false
+      - name: Check every job's result
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-result.py
 
   # Each push to main saves new caches under keys that end in the commit's SHA or a lock
   # hash, and the earlier entries would stay until GitHub's 10 GB repository limit evicts
