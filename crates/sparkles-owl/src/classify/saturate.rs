@@ -2048,179 +2048,9 @@ impl Run<'_> {
     fn freeze_proofs(&self) -> Option<SuccessorProofs> {
         self.freeze_proofs_inner(false)
     }
-
-    fn freeze_proofs_inner(&self, optional: bool) -> Option<SuccessorProofs> {
-        let mut steps = 0usize;
-        let mut tick = |_: usize| {
-            steps = steps.wrapping_add(1);
-            if steps.is_multiple_of(32) && !self.proof_poll() {
-                Err(())
-            } else {
-                Ok(())
-            }
-        };
-        let mut len = 0usize;
-        for (i, slot) in self.ctx.iter().enumerate() {
-            tick(1).ok()?;
-            if !matches!(self.ix.head(i as Ex).node, Node::Nominal(_))
-                && let Some(c) = slot.get()
-            {
-                len = len.saturating_add(c.st.lock().subs.len());
-            }
-        }
-        let slots = self.ctx.len() + 1;
-        let base = slots
-            .saturating_mul(size_of::<usize>())
-            .saturating_add(len.saturating_mul(size_of::<Ex>()));
-        let available = self.bounds.max_memory.map_or(usize::MAX, |cap| {
-            // The committed balance includes the initial base memory.
-            let held = self.memory.load(Ordering::Relaxed);
-            let queued = self.queued.load(Ordering::Relaxed);
-            cap.saturating_sub(self.estimate_memory(held, queued).unwrap_or(usize::MAX))
-        });
-        if optional && available <= base.saturating_mul(4) {
-            return Some(SuccessorProofs::default());
-        }
-        // Unstarted automaton states have no frozen context. Follow their
-        // told edges and conjunctions, ending at any already saturated row.
-        // Count first so the immutable proof table needs a single admission.
-        let n = self.ctx.len();
-        let scratch_bytes = n.saturating_mul(size_of::<Ex>() + size_of::<usize>());
-        let mut expand = self
-            .ix
-            .horn
-            .as_ref()
-            .is_some_and(|h| h.has_fresh_subsumptions() && h.defer.is_none())
-            && available.saturating_sub(base) > scratch_bytes.saturating_mul(4);
-        let mut scratch = ReservationDebit {
-            run: self,
-            bytes: 0,
-        };
-        let mut seen = Vec::new();
-        let mut stack = Vec::new();
-        if expand {
-            let (debited, ok) = self.check_debit(0, scratch_bytes, 0);
-            if debited {
-                scratch.bytes = scratch_bytes;
-            }
-            if !ok {
-                return None;
-            }
-            seen = Vec::with_capacity(n);
-            stack = Vec::with_capacity(n);
-            for _ in 0..n {
-                tick(1).ok()?;
-                seen.push(0usize);
-            }
-        }
-        let mut stamp = 0usize;
-        let mut visit = |root: Ex,
-                         tick: &mut dyn FnMut(usize) -> Result<(), ()>,
-                         emit: &mut dyn FnMut(Ex)|
-         -> Result<(), ()> {
-            stamp += 1;
-            seen[root as usize] = stamp;
-            stack.push(root);
-            while let Some(x) = stack.pop() {
-                tick(1)?;
-                if let Some(c) = self.ctx[x as usize].get() {
-                    for &e in &c.st.lock().subs {
-                        tick(1)?;
-                        if (e as usize) < n
-                            && seen[e as usize] != stamp
-                            && matches!(self.ix.head(e).node, Node::Fresh(_) | Node::Class(_))
-                        {
-                            seen[e as usize] = stamp;
-                            emit(e);
-                        }
-                    }
-                    continue;
-                }
-                let head = self.ix.head(x);
-                let parts = match head.node {
-                    Node::Conj(a, b) => Some([a, b]),
-                    _ => None,
-                };
-                for e in self
-                    .ix
-                    .told_of(head)
-                    .iter()
-                    .copied()
-                    .chain(parts.into_iter().flatten())
-                {
-                    tick(1)?;
-                    if (e as usize) >= n || seen[e as usize] == stamp {
-                        continue;
-                    }
-                    match self.ix.head(e).node {
-                        Node::Fresh(_) | Node::Class(_) => emit(e),
-                        Node::Conj(..) => (),
-                        _ => continue,
-                    }
-                    seen[e as usize] = stamp;
-                    stack.push(e);
-                }
-            }
-            Ok(())
-        };
-        if expand {
-            let cap = (available.saturating_sub(base).saturating_sub(scratch_bytes)
-                / 8
-                / size_of::<Ex>())
-            .min(16_000_000);
-            let mut extra = 0;
-            for (i, slot) in self.ctx.iter().enumerate() {
-                tick(1).ok()?;
-                if slot.get().is_none() && matches!(self.ix.head(i as Ex).node, Node::Fresh(_)) {
-                    visit(i as Ex, &mut tick, &mut |_| extra += 1).ok()?;
-                    if extra > cap {
-                        expand = false;
-                        break;
-                    }
-                }
-            }
-            if expand {
-                len = len.saturating_add(extra);
-            }
-        }
-        let bytes = slots
-            .saturating_mul(size_of::<usize>())
-            .saturating_add(len.saturating_mul(size_of::<Ex>()));
-        let (debited, ok) = self.check_debit(0, bytes, 0);
-        let mut held = ReservationDebit {
-            run: self,
-            bytes: if debited { bytes } else { 0 },
-        };
-        if !ok {
-            return None;
-        }
-        let mut proofs = SuccessorProofs {
-            at: Vec::with_capacity(slots),
-            labels: Vec::with_capacity(len),
-        };
-        for (i, slot) in self.ctx.iter().enumerate() {
-            tick(1).ok()?;
-            let start = proofs.labels.len();
-            proofs.at.push(start);
-            if !matches!(self.ix.head(i as Ex).node, Node::Nominal(_))
-                && let Some(c) = slot.get()
-            {
-                let st = c.st.lock();
-                for &e in st.subs.iter() {
-                    tick(1).ok()?;
-                    proofs.labels.push(e);
-                }
-                drop(st);
-            } else if expand && matches!(self.ix.head(i as Ex).node, Node::Fresh(_)) {
-                visit(i as Ex, &mut tick, &mut |e| proofs.labels.push(e)).ok()?;
-            }
-            sort_expression_ids(&mut proofs.labels[start..], &mut tick).ok()?;
-        }
-        proofs.at.push(proofs.labels.len());
-        held.bytes = 0;
-        Some(proofs)
-    }
 }
+
+mod freeze;
 
 struct Run<'a> {
     assembly_work: Option<&'a AtomicUsize>,
@@ -2269,6 +2099,9 @@ struct Run<'a> {
     serialized_admission: bool,
     /// per-worker pre-admitted memory slab on multi-threaded Horn/EL runs (0 disables caching)
     credit_slab: usize,
+    /// The initial live estimate includes the deferred profile index.
+    /// Polls need the ledger again if unadmitted dynamic bytes change.
+    initial_dynamic: usize,
     /// single-serialized memory/queue/paid ledger for bounded, pooled, and Tier D runs
     admission: Mutex<MemLedger>,
     applied: AtomicUsize,
@@ -3242,7 +3075,16 @@ pub fn saturate_counted_tracked(
         };
         #[cfg(not(test))]
         let slab = WORKER_CREDIT_SLAB;
-        slab
+        // A wider Horn run amortizes refills over more allocations. Bound the
+        // sum of speculative slabs by both global headroom and a fraction
+        // of the starting footprint so small runs do not inflate their peak.
+        if ix.horn.is_some() && bounds.dynamic.is_some() {
+            slab.saturating_mul(bounds.threads / 2)
+                .min(WORKER_CREDIT_MAX)
+                .min(WORKER_CREDIT_HEADROOM.min(bounds.base_memory / 32) / bounds.threads)
+        } else {
+            slab
+        }
     } else {
         0
     };
@@ -3288,6 +3130,13 @@ pub fn saturate_counted_tracked(
         track_admitted_peak,
         serialized_admission,
         credit_slab,
+        initial_dynamic: if credit_slab != 0
+            && init_live.is_some_and(|u| bounds.max_memory.is_none_or(|m| u <= m))
+        {
+            bounds.dynamic.map_or(0, Dynamic::unadmitted_bytes)
+        } else {
+            0
+        },
         admission: Mutex::new(MemLedger {
             committed: bounds.base_memory,
             queued: bounds.base_queued as isize,
@@ -4230,19 +4079,25 @@ impl<'r, 'a> Out<'r, 'a> {
         // Apply the same headroom rule as a new slab reservation.
         if self.outbox.use_credit_slab
             && self.run.bounds.max_memory.is_none_or(|limit| {
+                let held = self.run.memory.load(Ordering::Relaxed);
+                let queued = self.run.queued.load(Ordering::Relaxed);
                 self.run
-                    .memory
-                    .load(Ordering::Relaxed)
-                    .checked_add(WORKER_CREDIT_HEADROOM)
+                    .estimate_memory(held, queued)
+                    .and_then(|used| used.checked_add(WORKER_CREDIT_HEADROOM))
                     .is_some_and(|used| used <= limit)
             })
             && let Some(next) = self.outbox.local_credit.checked_add(bytes)
         {
-            if next <= WORKER_CREDIT_MAX {
+            let max = if self.run.horn && self.run.dynamic.is_some() {
+                self.run.credit_slab
+            } else {
+                WORKER_CREDIT_MAX
+            };
+            if next <= max {
                 self.outbox.local_credit = next;
                 return;
             }
-            let keep = self.run.credit_slab.min(WORKER_CREDIT_MAX);
+            let keep = self.run.credit_slab.min(max);
             self.outbox.local_credit = keep;
             self.run.credit(next - keep);
             return;
@@ -4788,7 +4643,7 @@ impl Sink for Out<'_, '_> {
                 .run
                 .bounds
                 .dynamic
-                .is_none_or(|d| d.unadmitted_bytes.load(Ordering::Relaxed) == 0)
+                .is_none_or(|d| d.unadmitted_bytes() == self.run.initial_dynamic)
         {
             if self.run.stopped() {
                 return false;
@@ -5739,15 +5594,20 @@ impl<'a> Run<'a> {
         }
     }
 
+    fn transfer_permit(&self) -> Option<Ex> {
+        let e = self.pop_permit()?;
+        let old = self.pending.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(old >= 2);
+        Some(e)
+    }
+
     /// Transfer the current credit to the next task, or retire and wait. Only the
     /// last busy worker can freeze a generation. It replaces 1 with k in one store.
     fn next_settled(&self) -> Option<(Ex, Activation)> {
         if self.stopped() {
             return None;
         }
-        if let Some(e) = self.pop_permit() {
-            let old = self.pending.fetch_sub(1, Ordering::SeqCst);
-            debug_assert!(old >= 2);
+        if let Some(e) = self.transfer_permit() {
             return Some((e, Activation::Permit));
         }
         let mut q = loop {
@@ -5835,7 +5695,18 @@ impl<'a> Run<'a> {
             owned: false,
             partial: self.bounds.partial,
         };
-        if !self.check(0, 0, 0) {
+        // A permit moves existing work. With a live worker lease and no
+        // unaccounted dynamic growth, there is no memory change to serialize.
+        let ok = if self.credit_slab != 0
+            && self
+                .dynamic
+                .is_none_or(|d| d.unadmitted_bytes() == self.initial_dynamic)
+        {
+            self.proof_poll()
+        } else {
+            self.check(0, 0, 0)
+        };
+        if !ok {
             return false;
         }
         guard.owned = self.mark(ctx);
@@ -6733,6 +6604,21 @@ impl<'a> Run<'a> {
                 // the messages the worker holds go out before it looks for more work
                 self.deliver(outbox, &mut mine);
                 continue;
+            } else if activation == Activation::Settle
+                && outbox.use_credit_slab
+                && tally.stored <= outbox.local_credit / CONCLUSION_BYTES
+                && tally.queued == 0
+                && !self.stopped()
+                && let Some(e) = self.transfer_permit()
+            {
+                // Transfer directly to another permit only when all growth
+                // fits the worker's lease. A signed queue change or a refill
+                // must reach the ledger before detaching the next permit.
+                round = 0;
+                outbox.local_credit -= tally.stored * CONCLUSION_BYTES;
+                tally.stored = 0;
+                activation = Activation::Permit;
+                e
             } else {
                 // no roots are left: what the worker counted goes to the totals before
                 // it waits for the others
@@ -8058,7 +7944,8 @@ impl<'a> Run<'a> {
                 return (false, false);
             };
             st.props.reserve_exact(cap - st.props.len());
-            debit.bytes = old * size_of::<(Role, Ex)>();
+            debit.bytes = 0;
+            out.refund_local(old * size_of::<(Role, Ex)>());
         }
         let mut debit = if grows {
             let (growth, overlap) = st.subs.projected_growth_bytes(1);
@@ -8103,7 +7990,8 @@ impl<'a> Run<'a> {
         };
         let stored = apply_rules_owned::<_, R>(self.ix, me, st, Concl::Sub(d), out, None, covered);
         if stored && let Some((debit, overlap)) = &mut debit {
-            debit.bytes = *overlap;
+            debit.bytes = 0;
+            out.refund_local(*overlap);
         }
         let label_only = (matches!(
             head.node,
@@ -9099,6 +8987,7 @@ pub(super) fn test_concurrent_commit_dl_no_double_count() -> (bool, usize, usize
         track_admitted_peak: false,
         serialized_admission: true,
         credit_slab: 0,
+        initial_dynamic: 0,
         admission: Mutex::new(MemLedger {
             committed: base,
             queued: 0,
@@ -9960,6 +9849,7 @@ mod horn_accounting_tests {
             track_admitted_peak: false,
             serialized_admission,
             credit_slab: 0,
+            initial_dynamic: 0,
             admission: Mutex::new(MemLedger {
                 committed: bounds.base_memory,
                 queued: 1,
@@ -11929,6 +11819,209 @@ mod horn_accounting_tests {
         }
     }
 
+    // Use the same guard as the worker loop, including its unwind path.
+    fn with_worker_credit<T>(r: &Run<'_>, f: impl FnOnce(&mut Out<'_, '_>) -> T) -> T {
+        let mut outbox = Outbox {
+            use_credit_slab: r.credit_slab != 0,
+            ..Default::default()
+        };
+        let retirement = OutboxRetirement {
+            run: r,
+            outbox: &mut outbox,
+            tally: &mut Tally::default(),
+            marks: &mut Marks::default(),
+        };
+        let mut out = Out {
+            run: r,
+            me: TOP,
+            local: &mut Vec::new(),
+            woke: &mut VecDeque::new(),
+            outbox: &mut *retirement.outbox,
+            marks: &mut *retirement.marks,
+            pending: false,
+            sent: 0,
+            work: 0,
+            kept: 0,
+            wake_split: false,
+            already_panicking: false,
+            meter: Default::default(),
+        };
+        f(&mut out)
+    }
+
+    #[test]
+    fn worker_credit_exact_limit_and_retirement() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let f = fixture();
+        let ctx = Contexts::new();
+        const LIMIT: usize = 64 << 20;
+        for mode in 0..5 {
+            let cancelled = AtomicBool::new(false);
+            let cancel = || cancelled.load(Ordering::Relaxed);
+            let b = Bounds {
+                threads: 8,
+                base_memory: BASE,
+                max_memory: Some(LIMIT),
+                cancelled: Some(&cancel),
+                ..bounds(false)
+            };
+            let mut r = run(&f.ix, &ctx, &b);
+            r.credit_slab = WORKER_CREDIT_SLAB;
+            let left = LIMIT - BASE - QUEUE_BYTES;
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                with_worker_credit(&r, |out| {
+                    assert!(out.reserve_data(1));
+                    assert_eq!(out.outbox.local_credit, WORKER_CREDIT_SLAB - 1);
+                    let held = r.memory.load(Ordering::Relaxed);
+                    for _ in 0..1024 {
+                        assert!(out.reserve_data(31));
+                        out.release_data(31);
+                    }
+                    assert_eq!(r.memory.load(Ordering::Relaxed), held);
+                    match mode {
+                        0 => (),
+                        1 => assert!(out.reserve_data(left - 1)),
+                        2 => assert!(!out.reserve_data(left)),
+                        3 => {
+                            cancelled.store(true, Ordering::Relaxed);
+                            assert!(!out.reserve_data(1));
+                        }
+                        _ => panic!("worker unwind"),
+                    }
+                })
+            }));
+            assert_eq!(result.is_err(), mode == 4);
+            assert_eq!(
+                r.stop.load(Ordering::Relaxed),
+                match mode {
+                    2 => STOP_MEMORY,
+                    3 | 4 => STOP_CANCEL,
+                    _ => STOP_NONE,
+                }
+            );
+            let ledger = r.admission.lock();
+            assert_eq!(ledger.committed, BASE + if mode == 1 { left } else { 1 });
+            assert_eq!(ledger.committed, r.memory.load(Ordering::Relaxed));
+            assert!(ledger.committed_peak <= LIMIT);
+        }
+    }
+
+    #[test]
+    fn worker_credit_rechecks_dynamic_growth_and_pool_refusal() {
+        let f = fixture();
+        let ctx = Contexts::new();
+        let dynamic = Dynamic::with_profiles(f.size as Ex);
+        let initial = dynamic.unadmitted_bytes();
+        let b = Bounds {
+            dynamic: Some(&dynamic),
+            max_memory: Some(initial + QUEUE_BYTES),
+            ..bounds(false)
+        };
+        let mut r = run(&f.ix, &ctx, &b);
+        r.dynamic = Some(&dynamic);
+        r.initial_dynamic = initial;
+        r.credit_slab = WORKER_CREDIT_SLAB;
+        with_worker_credit(&r, |out| {
+            assert!(out.go_on());
+            dynamic.unadmitted_bytes.fetch_add(1, Ordering::Relaxed);
+            assert!(!out.go_on());
+        });
+        assert_eq!(r.stop.load(Ordering::Relaxed), STOP_MEMORY);
+
+        let calls = AtomicUsize::new(0);
+        let refuse = |_: usize| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        let b = Bounds {
+            charge: Some(&refuse),
+            ..bounds(false)
+        };
+        let r = run(&f.ix, &ctx, &b);
+        assert!(r.freeze_proofs().is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(r.stop.load(Ordering::Relaxed), STOP_MEMORY);
+        assert_eq!(r.memory.load(Ordering::Relaxed), 0);
+        assert_eq!(r.admission.lock().paid, 0);
+    }
+
+    #[test]
+    fn worker_credit_concurrent_refills_share_one_ceiling() {
+        let f = fixture();
+        let ctx = Contexts::new();
+        let threads = 16;
+        let limit = WORKER_CREDIT_MIN_CAP;
+        let b = Bounds {
+            threads,
+            max_memory: Some(limit),
+            ..bounds(false)
+        };
+        let mut r = run(&f.ix, &ctx, &b);
+        r.credit_slab = WORKER_CREDIT_SLAB;
+        let start = std::sync::Barrier::new(threads);
+        let accepted = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    with_worker_credit(&r, |out| {
+                        start.wait();
+                        while out.reserve_data(1024) {
+                            accepted.fetch_add(1024, Ordering::Relaxed);
+                            assert!(r.memory.load(Ordering::Relaxed) <= limit - QUEUE_BYTES);
+                        }
+                    })
+                });
+            }
+        });
+        assert_eq!(r.stop.load(Ordering::Relaxed), STOP_MEMORY);
+        let ledger = r.admission.lock();
+        assert!(ledger.committed_peak <= limit);
+        assert_eq!(ledger.committed, accepted.load(Ordering::Relaxed));
+        assert_eq!(ledger.committed, r.memory.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn worker_credit_refunds_leave_room_for_peers_at_the_live_limit() {
+        let f = fixture();
+        let ctx = Contexts::new();
+        const LIMIT: usize = 64 << 20;
+        const OVERLAP: usize = 32 << 10;
+        const REQUEST: usize = 16 << 10;
+        for queued in [(9 << 20) / QUEUE_BYTES, 1] {
+            // Either the queue or inherited dynamic storage fills the gap
+            // between committed bytes and the cap. The fixture starts at one
+            // queued message, and both workers keep their leases until drop.
+            let dynamic = Dynamic::new(f.size as Ex);
+            let inherited = (9 << 20) - queued * QUEUE_BYTES;
+            dynamic.unadmitted_bytes.store(inherited, Ordering::Relaxed);
+            let b = Bounds {
+                base_memory: 55 << 20,
+                max_memory: Some(LIMIT),
+                dynamic: Some(&dynamic),
+                ..bounds(false)
+            };
+            let mut r = run(&f.ix, &ctx, &b);
+            r.dynamic = Some(&dynamic);
+            r.credit_slab = WORKER_CREDIT_SLAB;
+            r.adjust_queued(queued as isize - 1);
+            assert!(r.check_initial_memory());
+            with_worker_credit(&r, |owner| {
+                owner.refund_local(OVERLAP);
+                with_worker_credit(&r, |peer| {
+                    assert!(
+                        peer.reserve_data(REQUEST),
+                        "queued={queued}, inherited={inherited}"
+                    );
+                });
+                assert_eq!(owner.outbox.local_credit, 0);
+            });
+            assert_eq!(r.stop.load(Ordering::Relaxed), STOP_NONE);
+            let ledger = r.admission.lock();
+            assert_eq!(ledger.committed, b.base_memory - OVERLAP + REQUEST);
+            assert_eq!(ledger.committed_peak, LIMIT);
+        }
+    }
+
     #[test]
     fn local_refunds_respect_the_slab_headroom_boundary() {
         let f = fixture();
@@ -11939,7 +12032,7 @@ mod horn_accounting_tests {
         ] {
             let b = Bounds {
                 base_memory: 1024,
-                max_memory: Some(1024 + headroom),
+                max_memory: Some(1024 + QUEUE_BYTES + headroom),
                 ..bounds(false)
             };
             let run = &run(&f.ix, &ctx, &b);
@@ -12220,6 +12313,97 @@ mod horn_accounting_tests {
             assert_eq!(st.subs.bytes(), retained);
             assert_eq!(run.peak.load(Ordering::Relaxed), initial + table);
             assert_eq!(run.stopped(), refused);
+        }
+    }
+
+    #[test]
+    fn parallel_proof_freeze_matches_serial_and_refunds_on_stop() {
+        let mut it = Interner::new();
+        let class = it.class(&Class::new("urn:proof:class"));
+        let roots: Vec<_> = (1..=32773).map(|i| it.node(Node::Fresh(i))).collect();
+        let ax = Axioms {
+            subs: roots.iter().map(|&e| (e, class)).collect(),
+            horn: Some(Box::new(HornAx::default())),
+            ..Axioms::default()
+        };
+        let mut ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let ctx: Contexts = (0..it.len()).map(|_| OnceLock::new()).collect();
+        let b = bounds(false);
+        let r = run(&ix, &ctx, &b);
+        for &root in roots.iter().step_by(3).chain([&class]) {
+            let mut st = r.get(root).st.lock();
+            for &e in roots[..19].iter().rev() {
+                st.subs.insert(e);
+            }
+        }
+        ix.horn = horn_fixture().ix.horn;
+        let flags = &mut ix.horn.as_mut().unwrap().flags;
+        flags.resize(ctx.len(), 0);
+        flags[TOP as usize] |= HornIx::FRESH_SUB;
+        let b = Bounds {
+            threads: 1,
+            ..bounds(false)
+        };
+        let reference = run(&ix, &ctx, &b).freeze_proofs().unwrap();
+        assert_eq!(reference.row(roots[0]), &roots[..19]);
+        assert!(reference.row(roots[1]).contains(&class));
+        assert!(!reference.row(roots[1]).contains(&roots[1]));
+        for threads in [4, 8] {
+            let b = Bounds {
+                threads,
+                max_memory: Some(64 << 20),
+                ..bounds(false)
+            };
+            let r = run(&ix, &ctx, &b);
+            let p = r.freeze_proofs().unwrap();
+            assert_eq!(reference.at, p.at);
+            assert_eq!(reference.labels, p.labels);
+            assert_eq!(r.memory.load(Ordering::Relaxed), p.bytes());
+            assert!(r.admission.lock().committed_peak <= 64 << 20);
+        }
+
+        ix.horn.as_mut().unwrap().flags[TOP as usize] &= !HornIx::FRESH_SUB;
+        let exact = run(&ix, &ctx, &b).freeze_proofs().unwrap().bytes() + QUEUE_BYTES;
+        for threads in [1, 4, 8] {
+            for refuse in [false, true] {
+                let limit = exact - usize::from(refuse);
+                let b = Bounds {
+                    threads,
+                    max_memory: Some(limit),
+                    ..bounds(false)
+                };
+                let r = run(&ix, &ctx, &b);
+                let p = r.freeze_proofs();
+                assert_eq!(p.is_none(), refuse);
+                assert_eq!(
+                    r.memory.load(Ordering::Relaxed),
+                    p.as_ref().map_or(0, SuccessorProofs::bytes)
+                );
+                assert!(r.admission.lock().committed_peak <= limit);
+                assert_eq!(r.peak.load(Ordering::Relaxed), exact);
+            }
+        }
+        for timeout in [false, true] {
+            let calls = AtomicUsize::new(0);
+            // Pass the count phase and the admission poll before cancelling.
+            let cancel = || calls.fetch_add(1, Ordering::Relaxed) > ctx.len() / 32 + 32;
+            let b = Bounds {
+                threads: 8,
+                max_memory: Some(exact),
+                deadline: timeout.then(Instant::now),
+                cancelled: Some(&cancel),
+                ..bounds(false)
+            };
+            let r = run(&ix, &ctx, &b);
+            assert!(r.freeze_proofs().is_none());
+            assert_eq!(
+                r.stop.load(Ordering::Relaxed),
+                if timeout { STOP_TIMEOUT } else { STOP_CANCEL }
+            );
+            assert_eq!(r.memory.load(Ordering::Relaxed), 0);
+            if !timeout {
+                assert_eq!(r.peak.load(Ordering::Relaxed), exact);
+            }
         }
     }
 
