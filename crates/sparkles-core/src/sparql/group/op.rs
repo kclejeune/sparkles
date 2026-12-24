@@ -29,7 +29,7 @@ use super::acc::{
 use super::deferred::{Deferred, subtotal};
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
-use crate::sparql::charged::{Charged, Rows as GroupKeys};
+use crate::sparql::charged::{Charged, IdBuildHasher, Rows as GroupKeys};
 use crate::sparql::ctx::{Charge, Ctx, RetainedCharge};
 use crate::sparql::exec::{
     AggState, DirectScratch, ScratchAdmit, SumAcc, SumAdmit, stat_aggregate,
@@ -163,7 +163,7 @@ pub(super) enum Source {
 
 /// Groups found by their keys, in order of first appearance.
 pub(super) enum Index {
-    One(FxHashMap<Id, u32>),
+    One(std::collections::HashMap<Id, u32, IdBuildHasher>),
     Many(FxHashMap<Box<[Id]>, u32>),
 }
 

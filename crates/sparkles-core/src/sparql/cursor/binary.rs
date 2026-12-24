@@ -13,7 +13,7 @@ use super::joinspill::JoinSpill;
 use super::{Buffer, CursorOptions, Operator, merge};
 use crate::error::{Error, Result};
 use crate::id::Id;
-use crate::sparql::charged::Charged;
+use crate::sparql::charged::{Charged, IdBuildHasher};
 use crate::sparql::ctx::{Ctx, OwnedCharge, RetainedCharge};
 use crate::sparql::expr::Expr;
 use crate::sparql::indexjoin::{self, OptionalProbeSpec};
@@ -29,7 +29,7 @@ pub(super) use crate::sparql::join::hash::{
 };
 
 /// The distinct build keys of a count by key set, charged by their allocation.
-type KeySet = Charged<hashbrown::HashSet<u64, rustc_hash::FxBuildHasher>, OwnedCharge>;
+type KeySet = Charged<hashbrown::HashSet<u64, IdBuildHasher>, OwnedCharge>;
 
 /// Probe keys looked up between checks for cancellation in a count by key set.
 const PROBE_CHUNK: usize = 1024;

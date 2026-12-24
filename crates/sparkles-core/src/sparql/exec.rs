@@ -1,5 +1,6 @@
 //! Physical operator execution (column-at-a-time, fully materialized results).
 
+use super::charged::IdBuildHasher;
 use super::ctx::{Charge, Ctx, OwnedCharge};
 use super::exists::Warmup;
 use super::expr::{Expr, Row, Val, ebv, eval};
@@ -8011,7 +8012,8 @@ const KEYSET_PIECE: usize = 1 << 15;
 pub(super) fn keyset_half_count(ctx: &Ctx, lk: &[Id], rk: &[Id], anti: bool) -> Result<u64> {
     debug_assert!(!rk.is_empty() && rk.iter().all(|k| !k.is_undef()));
     let _held = ctx.charge(super::join::hash::map_bytes(rk.len(), 8))?;
-    let mut set: FxHashSet<u64> = FxHashSet::with_capacity_and_hasher(rk.len(), Default::default());
+    let mut set =
+        std::collections::HashSet::with_capacity_and_hasher(rk.len(), IdBuildHasher::default());
     for (i, k) in rk.iter().enumerate() {
         if i.is_multiple_of(4096) {
             ctx.check()?;
@@ -13326,7 +13328,7 @@ impl<'a> Growth<'a> {
     }
 }
 
-type PathVisited = hashbrown::HashSet<u64, rustc_hash::FxBuildHasher>;
+type PathVisited = hashbrown::HashSet<u64, IdBuildHasher>;
 
 fn path_set_growth_bound(set: &PathVisited) -> u64 {
     path_set_bytes(set.capacity().saturating_add(1).max(16))

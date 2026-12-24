@@ -66,6 +66,31 @@ use rustc_hash::FxBuildHasher;
 use std::hash::BuildHasher;
 use std::ops::Deref;
 
+/// Hash tables keyed by a single term ID keep the full word for equality.
+/// Format 6 grid labels have many trailing zeros. FxHash multiplies the word
+/// and rotates it left by 26 on 64-bit hosts, so a shift of 38 or more leaves
+/// all seven hashbrown tag bits zero. Fold high bits down before multiplying.
+pub(super) type IdBuildHasher = std::hash::BuildHasherDefault<IdHasher>;
+
+#[derive(Default)]
+pub(super) struct IdHasher(rustc_hash::FxHasher);
+
+impl std::hash::Hasher for IdHasher {
+    #[inline]
+    fn write_u64(&mut self, word: u64) {
+        self.0.write_u64(word ^ (word >> 32));
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.write(bytes);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.finish()
+    }
+}
+
 /// The account a [`Charged`] holds its bytes on. An operator keeps the account type it
 /// already uses, so moving it onto charged buffers does not move it between accounts.
 pub(super) trait Account {
@@ -569,7 +594,7 @@ impl Storage for Rows {
 #[inline]
 fn row_hash(ids: &[Id], width: usize, r: u32) -> u64 {
     let r = r as usize;
-    FxBuildHasher.hash_one(&ids[r * width..(r + 1) * width])
+    Rows::hash(&ids[r * width..(r + 1) * width])
 }
 
 impl Rows {
@@ -612,7 +637,10 @@ impl Rows {
     /// The hash of a row of `width` IDs.
     #[inline]
     pub(super) fn hash(key: &[Id]) -> u64 {
-        FxBuildHasher.hash_one(key)
+        match key {
+            [id] => IdBuildHasher::default().hash_one(id),
+            _ => FxBuildHasher.hash_one(key),
+        }
     }
 
     /// Whether the set holds `key`, whose hash is `hash`.
@@ -1124,6 +1152,27 @@ mod tests {
             assert!(exact < full);
             grow(at(exact), true).unwrap();
             grow(at(exact - 1), true).unwrap_err();
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn format6_single_ids_distribute_table_tags() {
+        use std::hash::BuildHasher;
+
+        // The top seven bits let hashbrown rule out unrelated keys in a bucket group.
+        for shift in [0, 38, 42, 47] {
+            let mut tags = [false; 128];
+            for n in 1..=4096 {
+                let id = Id::new(crate::id::Tag::Vocab, n << shift);
+                let hash = IdBuildHasher::default().hash_one(id.0);
+                assert_eq!(hash, Rows::hash(&[id]));
+                tags[(hash >> 57) as usize] = true;
+            }
+            assert!(
+                tags.into_iter().filter(|t| *t).count() > 100,
+                "shift {shift}"
+            );
         }
     }
 

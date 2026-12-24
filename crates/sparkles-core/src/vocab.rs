@@ -1274,16 +1274,26 @@ impl Vocab {
         }
     }
 
-    /// A strictly increasing slice between two occupied Format 5 ids contains
-    /// only singleton runs of valid ranks. Format 6 labels can have holes.
+    /// A strictly increasing slice of occupied vocabulary IDs has only singleton runs.
+    /// Full Format 6 builds use a one-based grid. Even between valid endpoints, every
+    /// label must be aligned. Leave exceptional partitions to the per-run lookup.
     pub(crate) fn distinct_dense_ranks(&self, ids: &[u64]) -> Option<Vec<u64>> {
-        if self.labels.is_some() {
-            return None;
-        }
+        let shift = match &self.labels {
+            None => None,
+            Some(labels) if labels.parts.is_none() => labels.shift,
+            Some(_) => return None,
+        };
         self.rank(Id(*ids.first()?))?;
         self.rank(Id(*ids.last()?))?;
         if !ids.windows(2).all(|w| w[0] < w[1]) {
             return None;
+        }
+        if let Some(g) = shift {
+            let mask = (1u64 << g) - 1;
+            if ids.iter().fold(0, |bits, id| bits | id) & mask != 0 {
+                return None;
+            }
+            return Some(ids.iter().map(|&id| (Id(id).payload() >> g) - 1).collect());
         }
         Some(ids.iter().map(|&id| Id(id).payload()).collect())
     }
@@ -2102,7 +2112,8 @@ impl Vocab {
     /// [`Vocab::get_sorted_checked`] with an optional raw-block prefilter. Before
     /// decoding a front-coded block with at least 3 wanted keys, `block_may_match(block, raw)`
     /// is called on the raw bytes of the block; returning `Ok(false)` skips decoding the
-    /// entire block.
+    /// entire block. Block numbers are local to each partition. Partitioned FSST
+    /// blocks bypass the filter because their symbol tables can differ.
     pub(crate) fn get_sorted_checked_filtered<E>(
         &self,
         ids: &[u64],
@@ -2160,8 +2171,8 @@ impl Vocab {
         read_ahead: bool,
     ) -> std::result::Result<(), E> {
         if !self.parts.is_empty() {
-            // A partition may have its own FSST tables, so a filter compiled
-            // for one table cannot reject another partition's raw blocks.
+            // A partitioned vocabulary has no global FSST tables. Its raw-byte
+            // filter applies only to the plain front-coded children.
             let mut f = f;
             let mut rest = ids;
             while let Some(&id) = rest.first().filter(|id| **id < self.len) {
@@ -2174,6 +2185,15 @@ impl Vocab {
                 let mask = rest[..count]
                     .iter()
                     .fold(0u32, |m, x| m | (1 << (x - first)));
+                rest = &rest[count..];
+                if FILTER_BLOCKS && child.fsst.is_none() && mask.count_ones() >= 3 {
+                    let Some(bytes) = child.block_raw_bytes_at::<true>(b) else {
+                        return scratch.bad_block(());
+                    };
+                    if !block_may_match(b, bytes)? {
+                        continue;
+                    }
+                }
                 child.decode_block_dispatch::<true, _, E>(
                     b,
                     mask,
@@ -2184,7 +2204,6 @@ impl Vocab {
                         Ok(true)
                     },
                 )?;
-                rest = &rest[count..];
             }
             return Ok(());
         }
@@ -4352,6 +4371,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn format6_distinct_dense_ranks_check_the_entire_grid() {
+        for shift in [0, 1, 38, 57] {
+            let mut vocab = Vocab::empty();
+            vocab.len = 7;
+            vocab.labels = Some(VocabIds {
+                len: vocab.len,
+                shift: Some(shift),
+                parts: None,
+            });
+            let [a, b, c] = [0, 3, 6].map(|r| vocab.id_for_rank(VocabRank(r)).0);
+            assert_eq!(vocab.distinct_dense_ranks(&[a, b, c]), Some(vec![0, 3, 6]));
+            assert_eq!(vocab.distinct_dense_ranks(&[b]), Some(vec![3]));
+            for ids in [
+                &[][..],
+                &[a, a, c],
+                &[a, c, b],
+                &[Id::new(Tag::Vocab, 0).0, a],
+                &[a, c + (1 << shift)],
+                &[a, Id::delta(0).0],
+            ] {
+                assert_eq!(vocab.distinct_dense_ranks(ids), None);
+            }
+            if shift != 0 {
+                // Valid endpoints do not prove that the middle label is occupied.
+                assert_eq!(vocab.distinct_dense_ranks(&[a, b + 1, c]), None);
+            }
+        }
+    }
+
+    #[test]
     fn vocab_rank_round_trip_rejects_other_tags_and_the_end() {
         let dir = tempfile::tempdir().unwrap();
         let mut writer = VocabWriter::create(dir.path()).unwrap();
@@ -5418,6 +5467,50 @@ mod tests {
             w.push(k).unwrap();
         }
         w.finish().unwrap();
+    }
+
+    #[test]
+    fn partitioned_prefilter_skips_plain_blocks_and_preserves_global_ranks() {
+        let mut v = Vocab::empty();
+        let dirs = [false, true, false].map(|fsst| {
+            let dir = tempfile::tempdir().unwrap();
+            let keys: Vec<_> = (0..FC_BLOCK + 3)
+                .map(|i| format!("<urn:{:03}", v.len + i as u64).into_bytes())
+                .collect();
+            write_codec(dir.path(), &keys, fsst);
+            v.parts.push(partition::Part {
+                base: v.len,
+                last: keys.last().unwrap().clone(),
+                vocab: Vocab::open(dir.path()).unwrap(),
+            });
+            v.len += keys.len() as u64;
+            dir
+        });
+        let mut checked = Vec::new();
+        let mut decoded = Vec::new();
+        let ranks: Vec<_> = (0..v.len).collect();
+        v.get_sorted_checked_filtered(
+            &ranks,
+            |b, _| {
+                checked.push(b);
+                Ok::<_, ()>(b != 0)
+            },
+            |_| Ok(()),
+            |rank, key| {
+                assert_eq!(key, format!("<urn:{rank:03}").as_bytes());
+                decoded.push(rank);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(checked, [0, 1, 0, 1]);
+        let block = FC_BLOCK as u64;
+        let end = (block + 3) * 2;
+        assert_eq!(
+            decoded,
+            (block..end).chain(end + block..v.len).collect::<Vec<_>>()
+        );
+        drop(dirs);
     }
 
     /// The checked rebuild works in a buffer taken from its caller. The caller gets the
