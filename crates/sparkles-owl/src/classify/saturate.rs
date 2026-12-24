@@ -8184,7 +8184,9 @@ impl<'a> Run<'a> {
         out: &mut Out<'_, '_>,
         work: &mut usize,
     ) -> (bool, bool) {
-        if st.bottom {
+        // The receiver owns this row. A held label has already fired its
+        // rules, so reject it before reading its head or propagation list.
+        if st.bottom || st.subs.contains(&d) {
             return (false, false);
         }
         let grows = match &st.subs {
@@ -8206,9 +8208,6 @@ impl<'a> Run<'a> {
             len + usize::from(inverse)
         };
         let extend = extra != 0 && st.props.spare() < extra;
-        if (grows || extend) && st.subs.contains(&d) {
-            return (false, false);
-        }
         if extend {
             let old = st.props.capacity();
             let cap = old
@@ -8266,7 +8265,10 @@ impl<'a> Run<'a> {
             false
         };
         let stored = apply_rules_owned::<_, R>(self.ix, me, st, Concl::Sub(d), out, None, covered);
-        if stored && let Some((debit, overlap)) = &mut debit {
+        if !stored {
+            return (false, false);
+        }
+        if let Some((debit, overlap)) = &mut debit {
             debit.bytes = 0;
             out.refund_local(*overlap);
         }
@@ -8281,7 +8283,7 @@ impl<'a> Run<'a> {
                 .horn
                 .as_ref()
                 .is_some_and(|hi| hi.is(d, HornIx::FILLER));
-        (stored, label_only)
+        (true, label_only)
     }
 
     #[cold]
