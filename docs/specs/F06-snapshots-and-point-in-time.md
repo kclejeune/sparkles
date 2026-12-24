@@ -1818,9 +1818,13 @@ binds is joined as a leaf, as before. `history_log.rs` covers subjects from a tr
 pattern, predicates, objects and graphs from `VALUES`, ranges per solution, the limit
 per lookup, unbound values and the errors.
 
-**Not built.** Full-text search at pins (§11.6) and pin rebasing remain deferred, as do
-periods per quad and
-point-in-time reads rebuilt from the change log.
+**Later v1 additions.** Full-text search at pins (`text: true` snapshots), pin rebasing,
+snapshot text-index restore from history-enabled backups, and concurrent indexed snapshot
+builds have landed (`commands/snapshot.rs`, `history.rs`, `text_pins.rs`).
+
+**Not built (Wave G).** Per-quad periods (`hist:periods`), point-in-time reads rebuilt
+from the change log (`reconstructableFromLog`), per-graph change feeds, and settings
+history (`settings-log.jsonl`) remain deferred to Wave G under item 52.
 
 **Later additions (2026-10-03).** The MCP read tools take `at` and read past states as
 `?at=` does, and the MCP tool `list_changes` runs the history query of

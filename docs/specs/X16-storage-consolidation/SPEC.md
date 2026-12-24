@@ -1172,3 +1172,32 @@ stream validated records under bounded scratch (`6da4536a6`), change capture app
 identical limits to cached and replayed deltas (`192707058`), and per-volume unwritten
 bytes are reserved across spill, storage and backup writers (`86f59057e`, `c2fdd8059`,
 `8971be02d`).
+
+### Format 6 partitioned vocabularies, BP128 columns, virtual GSPO and Format 7 LSM runs (Readers 15, 18–20)
+
+- **Format 6 partitioned vocabularies (Reader 15, `1f2f6da42`).** Opt-in Format 6 splits
+  the vocabulary into sorted key-range partitions with per-range generation segments and
+  partial compaction without full rebuilds when new terms arrive, while Format 5 stays the
+  default writer pending quiet Intel timing confirmations. Direct Format 6 full builds
+  also share cgroup-aware CPU budgets, parallel stdin parsing, 16-byte narrow sort keys
+  for default-graph builds and shared validated block directories (`1360aa82d`,
+  `f2849a5e7`, `96f87c633`, `b1c167dee`).
+- **BP128 column compression (`bp128-columns`, Reader 18, `2bd4fca86`, `67ff15f52`).**
+  Format 6 column frames negotiate versioned `BP01` packing per range across generation
+  publication, compaction and linking. Writers validate reused frames in bounded buffers,
+  share header and frame checks with offline verification, and raise `minimumReader` to 18
+  whenever packed ranges survive a rewrite or link.
+- **Format 6 virtual GSPO (`default-gspo-v1`, Reader 19, `d70dabb37`).** Under
+  `SPARKLES_FORMAT6_DEFAULT_GSPO=1`, default-graph-only Format 6 builds omit physical GSPO
+  ranges and project GSPO directly from SPO frames, raising `minimumReader` to 19. Mixed
+  graph folds rebuild all seven orders physically, and replication manifests carry the
+  captured dataset reader, index format and feature list.
+- **Format 7 immutable LSM runs and single-copy delta (`delta-runs-v1`, Reader 20,
+  `f6037bff1`, `785384da9`, `04114d8a8`, `94120da6b`).** On Unix, `SPARKLES_FORMAT7_LSM=1`
+  opts into Format 7 generations backed by immutable delta runs and a single-copy mutable
+  `Delta` storing one canonical quad per edit with contiguous 32-bit row numbers. Partial
+  compaction links the local seed and writes net edits into a new run, merging the two
+  oldest runs before adding a fifth and cancelling opposite edits. Generation publication,
+  backups, archive import and replication negotiate Reader 20 and `delta-runs-v1`, while
+  mixed-graph folds, cold or tier-bound seeds and budget overflows fall back to full
+  rebuilds.

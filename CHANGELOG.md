@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Storage formats, Core Horn, Windows and workspace hygiene
+
+- **Opt-in Format 6 and Format 7 storage formats (`W3-O1b`, Readers 18–20).** Added
+  versioned `BP01` BP128 column compression (`bp128-columns`, Reader 18) with bounded
+  frame validation across generation publication and compaction, opt-in Format 6 virtual
+  GSPO for default-graph-only stores (`default-gspo-v1`, Reader 19), and Unix-only opt-in
+  Format 7 immutable LSM delta runs with single-copy canonical `Delta` storage
+  (`delta-runs-v1`, Reader 20), alongside compaction key admission, directory metadata
+  charging, cold recipe scratch bounds and front-coded key pre-reservation.
+- **Core Horn classification (Rounds 1–2).** Added `u32` positional role-shape masks for
+  mixed R3/R4 holder blocks, parallel definition projection reconstruction and saturation
+  teardown with exact-length fallible intersection vectors, parallel physical index
+  posting builds, budgeted live-role bitmaps with inline spawn fallback, stagnant-tail
+  early settlement, compact private marking, an integer locality cursor, small-remainder
+  handoff before root-alternate rebuilds, parallel Horn continuation rebasing with frozen
+  context accounting, and in-place ranked witness compaction with reserve-only buffer
+  charging.
+- **Windows portability, residency unload and CI.** Fixed Windows delete-lock handling,
+  retired-generation directory reclamation, pager/compaction/bulk retry semantics,
+  caller-visible disk reserve checks and branch residency unload races, and wired the
+  `windows-storage` storage, catalog and backup job into `.github/workflows/ci.yml`.
+- **Pre-`0.1.0` binding and workspace hygiene.** Reused shared export publish and close
+  helpers across bindings, mirrored lints, consolidated workspace dependency pins, added
+  crate repository metadata, pruned unused dependencies, removed the legacy incremental
+  shim and cleaned up `ReasonOptions` docs and `Debug` formatting.
+
 ### Performance recovery
 
 - **Perf Recovery #1 (`271186f95`).** Settled spill frame credit before `ORDER BY`

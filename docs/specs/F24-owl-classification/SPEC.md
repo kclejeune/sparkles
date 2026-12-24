@@ -13542,3 +13542,27 @@ refusal (`c236acc6f`), and the forge OWL 2 DL benchmark record was refreshed for
 Pre-v1 simplification S3 removed eight undocumented classifier runtime environment
 variable toggles and tightened `Limits` defaults so classification behaviour is
 controlled solely through explicit options and budgets.
+
+### Core Horn memory, parallelism and projection improvements (Rounds 1–2)
+
+Two rounds of Core Horn saturation and projection work (`7b769a067`, `8f4d5b704..0a6309747`,
+`bbbd169b6..4df54f5e9`) lowered classification heap use and parallelized projection and
+index-building work without altering taxonomies or strict completeness semantics:
+
+- **Role-shape masks and parallel projection (`7b769a067`, `8f4d5b704`, `8272f0d57`,
+  `c30452243`).** Mixed R3/R4 holder blocks pack positional role-shape masks into `u32`
+  words. Definition projection reconstruction and saturation teardown run in parallel over
+  exact-length intersection vectors with fallible reservations and guarded payload
+  admission.
+- **Parallel index posting builds and budgeted bitmaps (`16bebb37a`, `43c5b3923`).**
+  Physical index posting builds run in parallel while avoiding redundant successor scans,
+  and live-role bitmaps charge against the classifier budget with inline fallback when
+  scoped worker spawning fails.
+- **Settlement, marking and locality cursor (`d37ce1d9f`, `2cc34853f`, `0a6309747`).**
+  Stagnant-tail early settlement, compact private marking and an integer locality cursor
+  reduce saturation scratch and clear stall flags on progress with fallible reservations.
+  Small private class remainders hand off before root-alternate rebuilds.
+- **Parallel Horn rebasing and witness compaction (`bbbd169b6`, `e1ee4dbf8`, `4df54f5e9`).**
+  Horn continuation rebasing tracks frozen contexts across parallel passes, ranked
+  witnesses compact in place with single parent-candidate sorting, and witness buffers
+  charge the classifier budget only when reserved.

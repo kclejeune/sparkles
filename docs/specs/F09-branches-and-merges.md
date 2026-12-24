@@ -1872,8 +1872,10 @@ regressions cover these cases.
   The parity table now maps the `relinkBranch` operation to the surface key
   `branches.relink`, with names in all three bindings, in place of the library-only key
   `dataset.relink_branch`.
-* **CLI.** `sparkles branch relink` stays offline. It still refuses `--server`, since a
-  server's own relink route serves that case.
+* **CLI.** `sparkles branch relink --server URL --dataset DS` sends
+  `POST /$/branches/{ds}/{name}/relink` with `Prefer: respond-async`, follows the
+  cancellable `relink` task with task progress and prints the `RelinkResult` in text or
+  JSON form alongside the offline `--loc` mode.
 
 The router tests cover relinking at once and as a task, a relinked branch that keeps
 its id, head and data and takes writes afterwards, the refusals for `main`, a missing
@@ -1937,41 +1939,25 @@ leaves the existing value unchanged, as
 **Remote relink from the CLI, cross-server clones and archive transfer** (item 45,
 Tier 5, [ROADMAP](../ROADMAP.md)).
 
-* **`sparkles branch relink --server`.** The subcommand takes a required `--loc` and
-  refuses a server (`crates/sparkles-server/src/cli/commands/branch.rs`), although
-  `POST /$/branches/{ds}/{name}/relink` exists. With `--server URL --dataset DS`, it
-  sends that request with `Prefer: respond-async`, follows the `relink` task with the
-  CLI's usual task progress, and prints the `RelinkResult` in the same text and JSON
-  forms as the offline report. `--loc` and `--server` exclude each other. The CLI's
-  saved login and `--token` apply as for other remote commands. Acceptance: relinking
-  a branch over HTTP after `main` compacts prints the same id, head and quad count as
-  the offline command does on a copy of the database.
-* **Cross-server clones.** §2.11 designs Phase 3: `GET /$/export/{ds}?branch=&at=`
-  streaming a JSON header, the quads as RDF Thrift with stored blank-node labels and a
-  trailer with the count and SHA-256, and `POST /$/datasets/{ds}/clone` with a
-  `remote` source that reads it through the outbound policy and a named credential.
-  None of it is built (the status block and §2.11's Phase 1 note that backups are the
-  way across servers today). The design stands as written; the one addition is that
-  the export runs as a task on the source with the clone's deadline, and a cut stream
-  (no trailer, or a mismatched hash) leaves no dataset on the destination, as a failed
-  local clone leaves none.
-* **Archive transfer.** For servers that cannot reach each other, the same stream is a
-  file: `sparkles export --server URL --dataset DS [--branch B] [--at REF] -o
-  ds.spkx` writes the export response as it arrives, `sparkles export --loc DB …`
-  writes it offline, and `POST /$/datasets/{ds}/clone` takes the file as the body
-  (`Content-Type: application/vnd.sparkles.export`) or `sparkles clone --from-archive
-  ds.spkx --to DIR`, in place of `--loc`, builds a database directory from it. The trailer's hash is checked before the new
-  dataset is published. Since the stream does not depend on the index format, an
-  archive also moves a dataset between Sparkles versions whose formats differ, using
-  the implemented on-disk format registry and compatibility policy of
-  [X12](X12-release-engineering.md#outcome). Item 60's remaining API stability policy
-  is not a prerequisite for archive transfer. Unknown required configuration or
-  archive versions still need a clean refusal before publication.
+* **`sparkles branch relink --server` (landed).** `crates/sparkles-server/src/cli/commands/branch.rs`
+  supports `--server URL --dataset DS` (mutually exclusive with `--loc`) using saved login
+  and `--token`, dispatches `POST /$/branches/{ds}/{name}/relink` with
+  `Prefer: respond-async`, follows the `relink` task with progress and prints the
+  `RelinkResult` in text and JSON forms.
+* **Cross-server clones and archive transfer (landed; qualification open).**
+  `GET /$/export/{ds}?branch=&at=` streams the version-one archive (JSON header,
+  length-delimited RDF Thrift blocks with stored blank-node labels, quad count and SHA-256
+  trailer), `sparkles export` writes archives from `--server` or `--loc`,
+  `sparkles clone --from-archive ds.spkx --to DIR` builds an offline database directory,
+  and `POST /$/datasets/{ds}/clone` accepts both `remote` sources and archive request
+  bodies as cancellable tasks (`store/clone/archive.rs`, `datasets.rs`). Trailers, hash
+  digests and unknown required versions are checked before destination publication so
+  interrupted, corrupt or cancelled transfers publish no dataset.
 
-Acceptance: a clone of `dev` at `commit:57` from server A to server B through `remote`,
-and through an archive file, gives a dataset whose quads, blank-node labels, prefixes
-and configuration equal A's at that commit, with `forkedFrom` naming A's dataset,
-branch and seq.
+Remaining qualification under item 45 compares a clone of a chosen branch and commit from
+server A to server B through `remote` and through an archive file against offline
+operations, verifying quads, stored blank-node labels, prefixes, configuration,
+`forkedFrom` lineage and failure handling across servers.
 
 #### Git sync and remotes workstream
 
