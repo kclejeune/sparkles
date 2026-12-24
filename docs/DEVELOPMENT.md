@@ -1444,8 +1444,8 @@ the pinned commits in that script may need updates to the known-failure lists.
 A change only to the UI, the JavaScript packages, the README or the specs runs the checks
 job alone, which a first job decides with `dorny/paths-filter`. Changes only to the
 benchmark records, the images, the Kotlin sources or the binding workflows do not start
-`ci.yml`. CI and the binding workflows keep both running and queued checks on `main`
-when a newer push arrives. Pull request updates cancel earlier
+`ci.yml`. On `main` a running CI check finishes and a newer push replaces the one queued
+behind it, while the binding workflows keep both running and queued checks. Pull request updates cancel earlier
 checks, while binding release tags remain protected from cancellation. A manual run
 with **all-platforms** checked also runs Clippy and the tests on Linux arm64
 and macOS. The macOS nextest and doctest shells lower both core-dump limits to zero
