@@ -143,7 +143,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ACCEPTED: ${{ vars.CI_MAIN_ACCEPTED_BASE }}
-        run: python3 scripts/ci-main-base.py --repo "$GITHUB_REPOSITORY" --run-number "$GITHUB_RUN_NUMBER" --accepted "$ACCEPTED" >> "$GITHUB_OUTPUT"
+        run: python3 scripts/ci-main-base.py --repo "$GITHUB_REPOSITORY" --run-number "$GITHUB_RUN_NUMBER" --head "$GITHUB_SHA" --accepted "$ACCEPTED" >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@v3
         id: filter
         with:

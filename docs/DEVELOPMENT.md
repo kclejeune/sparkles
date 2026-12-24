@@ -1451,7 +1451,8 @@ push compares with the last push whose run passed the API inventory check, which
 replaced pushes. The run fails when no such push exists. The repository variable
 `CI_MAIN_ACCEPTED_BASE` names a reviewed commit to compare with instead, for a repository
 without a passing run or after a release baseline update, which the check rejects by design.
-Later pushes ignore the variable once a newer run passes. A manual run on `main` replaces
+That commit must be on `main` and needs no run of its own. Later pushes ignore the variable
+once a newer run passes. A manual run on `main` replaces
 nothing. Pull request updates cancel earlier checks, while binding release tags remain protected from cancellation. A manual run
 with **all-platforms** checked also runs Clippy and the tests on Linux arm64
 and macOS. The macOS nextest and doctest shells lower both core-dump limits to zero
