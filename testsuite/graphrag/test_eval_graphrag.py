@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -55,6 +56,36 @@ RUN = {
 }
 
 
+def split_run():
+    run = copy.deepcopy(RUN)
+    account = {k: run.pop(k) for k in harness.WALLET}
+    run.update(
+        providers={
+            name: dict(account, ledger=f"/abs/{name}/ledger.jsonl")
+            for name in ("anthropic", "openai", "gemini")
+        },
+        buildModel="gemini-4-hydrogen",
+        answerModel="gpt-6-luna",
+        judgeModel="claude-opus-5-6",
+        generatorModel="claude-sonnet-5-6",
+        dataset={
+            "files": [
+                "testsuite/ask/packs/" + name
+                for name in (
+                    "multi-domain-bridges.trig",
+                    "agent-context.trig",
+                    "software-sbom.ttl",
+                    "bio-kg.ttl",
+                    "cyber-cti.trig",
+                    "ecommerce-stress.ttl",
+                )
+            ],
+            "localQuestionsFile": "testsuite/ask/packs/multi-domain-combined.json",
+        },
+    )
+    return run
+
+
 class RunFile(unittest.TestCase):
     def load(self, run):
         with tempfile.TemporaryDirectory() as d:
@@ -64,6 +95,76 @@ class RunFile(unittest.TestCase):
 
     def test_a_complete_run_file_loads(self):
         self.assertEqual(self.load(RUN)["judgeModel"], "claude-opus-5-5")
+
+    def test_split_roles_and_controls(self):
+        self.assertEqual(self.load(RUN)["buildModel"], RUN["answerModel"])
+        run = self.load(split_run())
+        local, chunks = harness.evaluation_data(run)
+        self.assertEqual(len(local), 20)
+        self.assertTrue(all(q["kind"] == "answerable" for q in local))
+        self.assertEqual(chunks, [])
+        run["dataset"] = {"files": "testsuite/ask/packs/bio-kg.ttl"}
+        self.assertEqual(harness.evaluation_data(run), ([], []))
+
+    def test_wallets_match_the_model_families(self):
+        for name in ("gemini", "openai"):
+            run = split_run()
+            run["providers"][name]["localCapNanodollars"] = 50 * 10**9
+            self.load(run)
+            run["providers"][name]["carryover"] = {"name": "pilot", "nanodollars": 1}
+            with self.assertRaises(Invalid):
+                self.load(run)
+        run = split_run()
+        run["providers"]["openai"]["ledger"] = "/abs/gemini/other.jsonl"
+        with self.assertRaises(Invalid):
+            self.load(run)
+        with self.assertRaises(Invalid):
+            self.load(dict(RUN, answerModel="gpt-6-luna"))
+        with self.assertRaises(Invalid):
+            self.load(dict(RUN, dataset={"files": []}))
+
+    def test_missing_estimate_cannot_admit_a_build(self):
+        h = harness.Harness.__new__(harness.Harness)
+        h.graphrag = lambda *args, **kwargs: (None, {})
+        with self.assertRaisesRegex(Invalid, "estimate"):
+            h.build("db")
+
+    def test_admission_adds_roles_only_within_one_provider(self):
+        h = harness.Harness.__new__(harness.Harness)
+        h.run = dict(split_run(), projectionMargin=1)
+        h.proxies = {
+            k: SimpleNamespace(ledger=SimpleNamespace(cap=10, spent=lambda: 2))
+            for k in h.run["providers"]
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            h.out = pathlib.Path(directory)
+            costs = {"buildModel": 8, "answerModel": 5, "judgeModel": 4}
+            h.admit_evaluation(costs)
+            h.run["buildModel"] = h.run["answerModel"]
+            with self.assertRaisesRegex(harness.Stop, "openai"):
+                h.admit_evaluation(costs)
+
+    def test_only_role_models_and_loopback_tokens_reach_children(self):
+        run = self.load(split_run())
+        proxies = {}
+        for name, api in harness.px.APIS.items():
+            models = [run[k] for k in harness.MODEL_FIELDS if run[k] in api.models]
+            proxy = harness.px.Proxy(
+                SimpleNamespace(provider=name), None, "raw-test-key", models, api=api
+            )
+            proxy.server_port = 1234
+            proxies[name] = proxy
+        with tempfile.TemporaryDirectory() as directory:
+            h = harness.Harness(run, proxies, pathlib.Path(directory))
+            config = json.loads(h.config.read_text())["models"]
+            self.assertNotIn("raw-test-key", str((config, h.env, h.model_args)))
+            self.assertEqual(set(config["providers"]), {"gemini", "openai"})
+            self.assertNotIn(proxies["anthropic"].token, h.env.values())
+            for role, providers in config["roles"].items():
+                name = "gemini" if role == "community" else "openai"
+                self.assertEqual(providers[0]["provider"], name)
+                self.assertEqual(config["providers"][name]["allowedModels"], [providers[0]["model"]])
+                self.assertIn(proxies[name].token, h.env.values())
 
     def test_refusals(self):
         for change in (
@@ -100,7 +201,7 @@ class Data(unittest.TestCase):
             "prefixes": {"res": "http://example.org/resource/", "ex": "http://example.org/ontology#"},
             "documents": [
                 {
-                    "entities": [{"key": "_:new", "label": "New \"one\"", "types": ["ex:Project"]}],
+                    "entities": [{"key": "_:new", "label": 'New "one"', "types": ["ex:Project"]}],
                     "facts": [{"s": "res:A", "p": "ex:contributesTo", "o": "_:new"}],
                 }
             ],
@@ -125,13 +226,75 @@ class Data(unittest.TestCase):
 
 
 class Statistics(unittest.TestCase):
+    def test_unclassified_is_a_miss_for_recall(self):
+        cases = [
+            {"label": label, "got": got}
+            for label, got in [
+                ("local", "local"),
+                ("global", "global"),
+                ("local", "global"),
+                ("local", "unclassified"),
+            ]
+        ]
+        scores = harness.routing_scores(cases)
+        self.assertEqual(scores["global"], {"precision": 0.5, "recall": 1})
+        self.assertEqual(scores["local"], {"precision": 1, "recall": 1 / 3})
+        self.assertIsNone(harness.routing_scores([])["global"]["precision"])
+
+    def test_grounding_requires_distinct_verified_communities_and_complete_support(self):
+        a, b = ({"community": k, "found": True} for k in ("a", "b"))
+        check = {"verdicts": ["yes"], "allFound": [True], "facts": [a, a, b], "complete": True}
+        scores = harness.grounding_scores(
+            [
+                check,
+                dict(check, facts=[a, a, dict(b, found=False)], allFound=[False]),
+                dict(check, facts=[], verdicts=[], allFound=[], complete=False, claims=2),
+            ]
+        )
+        self.assertEqual(scores["crossCommunityCoverage"], 1 / 3)
+        self.assertEqual(scores["claimSupportRate"], 1 / 4)
+        self.assertIsNone(harness.grounding_scores([])["claimSupportRate"])
+
+    def test_chat_and_messages_cache_usage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "replies.jsonl"
+            usage = {
+                "gpt-6-luna": {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 20}},
+                "gemini-4-neon": {"prompt_tokens": 100},
+                "claude-sonnet-5-6": {
+                    "input_tokens": 50,
+                    "cache_creation_input_tokens": 30,
+                    "cache_read_input_tokens": 20,
+                },
+            }
+            path.write_text(
+                "".join(
+                    json.dumps({"request": {"model": model}, "reply": {"usage": u}}) + "\n"
+                    for model, u in usage.items()
+                )
+            )
+            scores = harness.cache_stats(path)
+            self.assertEqual(scores["claude-sonnet-5-6"], scores["gpt-6-luna"])
+            self.assertEqual(scores["gpt-6-luna"]["readShare"], 0.2)
+            self.assertEqual(scores["gemini-4-neon"]["hits"], 0)
+
     def test_markers_are_stripped(self):
-        self.assertEqual(es.strip_markers("Work is on storage [2] and caching [1, 3]."), "Work is on storage and caching.")
+        self.assertEqual(
+            es.strip_markers("Work is on storage [2] and caching [1, 3]."),
+            "Work is on storage and caching.",
+        )
 
     def test_both_orders_count_from_the_first_answer(self):
         # Question 1: X wins as A and as B. Question 2: X wins as A, loses as B.
         scores = es.judge_scores(
-            [("q1", True, "A"), ("q1", False, "B"), ("q2", True, "A"), ("q2", False, "A"), ("q3", True, "tie"), ("q3", False, "tie")]
+            [
+                ("q1", True, "A"),
+                ("q1", False, "B"),
+                ("q2", True, "A"),
+                ("q2", False, "A"),
+                ("q3", True, "tie"),
+                ("q3", False, "tie"),
+            ]
         )
         self.assertEqual(scores, {"q1": 1.0, "q2": 0.5, "q3": 0.5})
 
@@ -150,10 +313,27 @@ class Statistics(unittest.TestCase):
             es.stable_sample(list(reversed(items)), lambda x: x["id"], 3),
         )
 
+    def test_fake_uses_the_entity_and_reports_in_the_prompt(self):
+        report = {
+            "type": "object",
+            "properties": {
+                "rating": {"type": "integer"},
+                "findings": {"type": "array", "items": {"type": "object"}},
+            },
+        }
+        reply = es.fake_answer(report, "E1 <a>\nE2 <b>\nFacts:\n[1] <b> <p> <c>")
+        self.assertEqual(reply["findings"][0]["entities"], [2])
+        mapping = {
+            "type": "object",
+            "properties": {
+                "points": {"type": "array", "items": {"type": "object"}},
+            },
+        }
+        reply = es.fake_answer(mapping, [{"text": "F3.1 Text.\nF4.1 Text."}])
+        self.assertEqual(reply["points"][0]["findings"], ["F3.1", "F4.1"])
+
     def test_fill_follows_the_schema(self):
-        self.assertEqual(
-            es.fill(harness.judge_schema())["comprehensiveness"]["winner"], "A"
-        )
+        self.assertEqual(es.fill(harness.judge_schema())["comprehensiveness"]["winner"], "A")
         value = es.fill(
             {
                 "type": "object",
@@ -212,7 +392,12 @@ class Answers(unittest.TestCase):
                 {"n": 2, "findings": ["r#f2"]},
             ],
             "reports": [
-                {"findings": [{"iri": "r#f1", "cites": ["<<( <a> <b> <c> )>>"]}, {"iri": "r#f2", "cites": []}]}
+                {
+                    "findings": [
+                        {"iri": "r#f1", "cites": ["<<( <a> <b> <c> )>>"]},
+                        {"iri": "r#f2", "cites": []},
+                    ]
+                }
             ],
         }
         self.assertEqual(harness.cited_points(out)["unlinked"], 1)
@@ -249,45 +434,79 @@ class ByteBound(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("SPARKLES_BINARY"), "set SPARKLES_BINARY to a release binary")
 class DryRun(unittest.TestCase):
-    def test_every_phase_runs_against_the_fake(self):
-        import hashlib
-
+    def run_fake(self, config):
         binary = os.environ["SPARKLES_BINARY"]
         with tempfile.TemporaryDirectory() as d:
             questions = pathlib.Path(d) / "q.json"
             questions.write_text(
-                json.dumps({"questions": [{"id": "g1", "kind": "global", "question": "What are the main areas of work?"}]})
+                json.dumps(
+                    {
+                        "questions": [
+                            {
+                                "id": "g1",
+                                "kind": "global",
+                                "question": "What are the main areas of work?",
+                            }
+                        ]
+                    }
+                )
             )
             run = dict(
-                copy.deepcopy(RUN),
+                copy.deepcopy(config),
                 binary=binary,
-                binarySha256=hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest(),
+                binarySha256=harness.digest(binary),
                 questions=str(questions),
                 localQuestions=2,
-                phases=["acceptance", "generate", "evaluate"],
                 priorNanodollars={k: 1_000_000 for k in harness.PRIORS},
             )
             path = pathlib.Path(d) / "run.json"
             path.write_text(json.dumps(run))
             p = subprocess.run(
-                [sys.executable, "-I", str(ROOT / "scripts/eval-graphrag"), "--run", str(path), "--dry-run"],
+                [
+                    sys.executable,
+                    "-I",
+                    str(ROOT / "scripts/eval-graphrag"),
+                    "--run",
+                    str(path),
+                    "--dry-run",
+                ],
                 capture_output=True,
+                check=False,
                 text=True,
                 timeout=900,
                 cwd=d,
             )
             self.assertEqual(p.returncode, 0, p.stderr)
             summary = json.loads(pathlib.Path(p.stdout.split("summary in ")[1].strip()).read_text())
-            examples = summary["phases"]["acceptance"]["examples"]
-            for name in ("A1", "A3", "A4", "A6", "A7", "A8"):
-                self.assertTrue(examples[name]["pass"], (name, examples[name]))
-            ev = summary["phases"]["evaluate"]
-            self.assertEqual(ev["questions"], 1)
-            self.assertEqual(ev["levelsUsed"]["global-coarse"], [0])
-            self.assertEqual(ev["classification"]["unclassified"], 0)
-            self.assertTrue(ev["citations"]["global-fine"]["citedFacts"] > 0)
-            self.assertEqual(len(ev["winRates"]), 6)
-            self.assertEqual(summary["ledger"]["unresolvedNanodollars"], 0)
+            return summary
+
+    def test_three_providers_and_mixed_graphs(self):
+        summary = self.run_fake(dict(split_run(), phases=["generate", "evaluate"]))
+        self.assertEqual(set(summary["ledgers"]), {"openai", "gemini", "anthropic"})
+        for ledger in summary["ledgers"].values():
+            self.assertGreater(ledger["requests"], 1)
+            self.assertEqual(ledger["unresolvedNanodollars"], 0)
+        ev = summary["phases"]["evaluate"]
+        self.assertEqual(len(ev["winRates"]), 3)
+        self.assertEqual(ev["localQuestions"], 2)
+        self.assertNotIn("text", ev["latencySeconds"])
+        self.assertEqual(ev["citations"]["global-fine"]["crossCommunityCoverage"], 1)
+        self.assertEqual(ev["citations"]["global-fine"]["claimSupportRate"], 1)
+        self.assertTrue(all(b["detail"]["failed"] == 0 for b in ev["builds"].values()))
+        self.assertGreater(summary["byteBound"]["requests"], 0)
+
+    def test_every_phase_runs_against_the_fake(self):
+        summary = self.run_fake(dict(RUN, phases=["acceptance", "generate", "evaluate"]))
+        examples = summary["phases"]["acceptance"]["examples"]
+        for name in ("A1", "A3", "A4", "A6", "A7", "A8"):
+            self.assertTrue(examples[name]["pass"], (name, examples[name]))
+        ev = summary["phases"]["evaluate"]
+        self.assertEqual(ev["questions"], 1)
+        self.assertEqual(ev["levelsUsed"]["global-coarse"], [0])
+        self.assertEqual(ev["classification"]["unclassified"], 0)
+        self.assertTrue(ev["citations"]["global-fine"]["citedFacts"] > 0)
+        self.assertEqual(len(ev["winRates"]), 6)
+        self.assertEqual(summary["ledger"]["unresolvedNanodollars"], 0)
 
 
 if __name__ == "__main__":

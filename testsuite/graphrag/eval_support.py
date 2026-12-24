@@ -57,14 +57,10 @@ def two_clusters(size=4, extra=0):
         for i in range(size):
             out.append(f'<http://example.org/{c}{i}> {label} "{c} person {i}" .')
             for j in range(i + 1, size):
-                out.append(
-                    f"<http://example.org/{c}{i}> {knows} <http://example.org/{c}{j}> ."
-                )
+                out.append(f"<http://example.org/{c}{i}> {knows} <http://example.org/{c}{j}> .")
     out.append(f"<http://example.org/x0> {knows} <http://example.org/y0> .")
     for n in range(extra):
-        out.append(
-            f'<http://example.org/x0> <http://example.org/note> "note {n}" .'
-        )
+        out.append(f'<http://example.org/x0> <http://example.org/note> "note {n}" .')
     return "\n".join(out) + "\n"
 
 
@@ -160,9 +156,7 @@ def fill(schema, name=None):
         items = schema.get("items", {"type": "string"})
         return [fill(items, name) for _ in range(max(1, schema.get("minItems", 1)))]
     if kind == "string":
-        return {"reports": "R1", "findings": "F1.1", "query": ""}.get(
-            name, "A fixture sentence [1]."
-        )
+        return {"reports": "R1", "findings": "F1.1", "query": ""}.get(name, "A fixture sentence [1].")
     if kind == "integer":
         value = {"score": 50, "rating": 5}.get(name, 1)
         return max(value, schema.get("minimum", value))
@@ -173,8 +167,30 @@ def fill(schema, name=None):
     return None
 
 
+def fake_answer(schema, message):
+    """Use labels present in the batch so fake reports and maps pass citation checks."""
+    value = fill(schema)
+    if isinstance(message, list):
+        message = "".join(block["text"] for block in message)
+    if "rating" in value:
+        # E1 need not be the subject of the first numbered fact. A child report
+        # starts with the first child's entities in finding order.
+        first = re.search(r"^\[1\] (\S+)", message, re.MULTILINE)
+        if first:
+            for n, term in re.findall(r"^E(\d+) (\S+)", message, re.MULTILINE):
+                if term == first[1]:
+                    value["findings"][0]["entities"] = [int(n)]
+                    break
+    if "points" in value:
+        reports = re.findall(r"^F(\d+)\.1 ", message, re.MULTILINE)[:2]
+        value["points"][0].update(
+            reports=[f"R{n}" for n in reports], findings=[f"F{n}.1" for n in reports]
+        )
+    return value
+
+
 class SchemaFake:
-    """A local stand-in for the Messages API that answers every request with an
+    """A local stand-in for Messages and Chat Completions that answers every request with an
     instance of the request's JSON schema. It reads no key and costs nothing."""
 
     def __init__(self):
@@ -188,7 +204,13 @@ class SchemaFake:
 
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers.get("content-length", "0")))
-                if self.headers.get("x-api-key") != FAKE_KEY:
+                chat = self.path.endswith("/chat/completions")
+                valid = (
+                    self.headers.get("Authorization") == "Bearer " + FAKE_KEY
+                    if chat
+                    else self.headers.get("x-api-key") == FAKE_KEY
+                )
+                if not valid:
                     self.send_response(401)
                     self.end_headers()
                     return
@@ -197,11 +219,30 @@ class SchemaFake:
                 body = json.loads(raw)
                 schema = (
                     ((body.get("output_config") or {}).get("format") or {}).get("schema")
+                    or ((body.get("response_format") or {}).get("json_schema") or {}).get("schema")
                     or {"type": "object", "properties": {"text": {"type": "string"}}}
                 )
                 with owner.lock:
                     owner.calls.append({"model": body["model"], "bytes": len(raw)})
-                content = fill(schema)
+                content = fake_answer(schema, body["messages"][-1]["content"])
+                if chat:
+                    tokens = max(1, len(raw) // 4)
+                    return self.reply(
+                        {
+                            "model": body["model"],
+                            "choices": [
+                                {
+                                    "message": {"role": "assistant", "content": json.dumps(content)},
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                            "usage": {
+                                "prompt_tokens": tokens,
+                                "completion_tokens": 40,
+                                "total_tokens": tokens + 40,
+                            },
+                        }
+                    )
                 self.reply(
                     {
                         "id": "fake",
