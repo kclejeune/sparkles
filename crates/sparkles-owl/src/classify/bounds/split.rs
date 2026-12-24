@@ -4663,7 +4663,7 @@ pub(super) fn marked_inputs<'a>(
     s: &Scratch<'_>,
 ) -> Result<Option<Marked<'a>>, Error> {
     let mark = s.meter.mark();
-    let result = marked_inputs_inner(base, picked, slots, plain, root_alt, s);
+    let result = marked_inputs_inner(base, picked, slots, plain, root_alt, None, s);
     if !matches!(result, Ok(Some(_))) {
         s.meter.settle(mark, 0, 0);
     }
@@ -4676,6 +4676,7 @@ fn marked_inputs_inner<'a>(
     slots: &Slots,
     plain: &Plain<'_>,
     root_alt: Option<&RootAlt>,
+    mut witnesses: Option<(std::ops::Range<usize>, Marked<'a>)>,
     s: &Scratch<'_>,
 ) -> Result<Option<Marked<'a>>, Error> {
     let mut scan = super::TerminologyScan {
@@ -4755,8 +4756,30 @@ fn marked_inputs_inner<'a>(
             _ => Some(true),
         }
     };
-    for ax in base.iter().copied().chain(picked.iter()) {
+    let mut input = base.iter().copied().chain(picked.iter()).enumerate();
+    while let Some((i, ax)) = input.next() {
         scan.step()?;
+        if witnesses
+            .as_ref()
+            .is_some_and(|(range, _)| i == range.start)
+        {
+            let (range, rows) = witnesses.take().unwrap();
+            let buffers = vec_bytes(&rows.kept) + vec_bytes(&rows.owned);
+            for _ in 1..range.len() {
+                scan.step()?;
+                input.next();
+            }
+            for row in rows.kept {
+                scan.step()?;
+                s.push(&mut kept, row)?;
+            }
+            for row in rows.owned {
+                scan.step()?;
+                s.push(&mut owned, row)?;
+            }
+            s.meter.free(buffers);
+            continue;
+        }
         let mut left = EXPR_NODES;
         match ax_needs_mark(ax, &mut left) {
             None => return Ok(None),
@@ -5381,6 +5404,54 @@ fn marked_part<'a>(
         types,
         nameless,
         part_nodes,
+        None,
+        s,
+    );
+    if !matches!(result, Ok(Some(_))) {
+        s.meter.settle(mark, 0, 0);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn marked_bound<'a>(
+    base: &[&'a K],
+    picked: &'a [K],
+    slots: &Slots,
+    plain: &Plain<'_>,
+    root_alt: Option<&RootAlt>,
+    individuals: &[&NamedIndividual],
+    types: &[u64],
+    nameless: &[&Individual],
+    templates: Option<&'a private_abox::Templates<'_>>,
+    storage: &'a mut Vec<K>,
+    s: &Scratch<'_>,
+) -> Result<Option<Marked<'a>>, Error> {
+    let Some(w) = templates else {
+        return marked(
+            base,
+            picked,
+            slots,
+            plain,
+            root_alt,
+            individuals,
+            types,
+            nameless,
+            s,
+        );
+    };
+    let mark = s.meter.mark();
+    let result = marked_part_inner(
+        base,
+        picked,
+        slots,
+        plain,
+        root_alt,
+        individuals,
+        types,
+        nameless,
+        None,
+        Some((w, storage)),
         s,
     );
     if !matches!(result, Ok(Some(_))) {
@@ -5400,10 +5471,20 @@ fn marked_part_inner<'a>(
     types: &[u64],
     nameless: &[&Individual],
     part_nodes: Option<bool>,
+    templates: Option<(&'a private_abox::Templates<'_>, &'a mut Vec<K>)>,
     s: &Scratch<'_>,
 ) -> Result<Option<Marked<'a>>, Error> {
     let root_alt = root_alt.filter(|ra| ra.alt_zones.iter().any(|&b| b));
-    let Some(Marked { kept, mut owned }) = marked_inputs(base, picked, slots, plain, root_alt, s)?
+    let witnesses = if let Some((w, storage)) = templates {
+        let Some(rows) = w.expand(storage, slots, plain, root_alt, s)? else {
+            return Ok(None);
+        };
+        Some((w.start..w.start + w.len(), rows))
+    } else {
+        None
+    };
+    let Some(Marked { kept, mut owned }) =
+        marked_inputs_inner(base, picked, slots, plain, root_alt, witnesses, s)?
     else {
         return Ok(None);
     };
@@ -5658,6 +5739,13 @@ fn marked_part_inner<'a>(
         }
     }
     // an individual without a name stands for some element, which takes every mark
+    let mut mark_hold = Held::new(s.meter);
+    let all = if nameless.is_empty() {
+        Vec::new()
+    } else {
+        mark_hold.grow(MARK_BYTES + size_of::<C>(), s)?;
+        plain.all()
+    };
     for &i in nameless {
         if !s.spend(1)? {
             return Ok(None);
@@ -5667,8 +5755,8 @@ fn marked_part_inner<'a>(
             dl_reduce::ind_retained_bytes(i).saturating_add(MARK_BYTES + size_of::<C>()),
             s,
         )?;
-        for mark in plain.all() {
-            keep(&mut owned, K::ClassAssertion(mark, i.clone()), s)?;
+        for mark in &all {
+            keep(&mut owned, K::ClassAssertion(mark.clone(), i.clone()), s)?;
         }
     }
     Ok(Some(Marked { kept, owned }))

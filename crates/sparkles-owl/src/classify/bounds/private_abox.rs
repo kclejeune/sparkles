@@ -106,8 +106,48 @@ pub(crate) fn classify(
     Ok(None)
 }
 
+type Pair<'a> = (&'a ObjectProperty, &'a Class);
+
+/// Insertion IDs are local to the scan. Rank the distinct typed pairs
+/// once, so sorting requirements preserves the original lexical order.
+#[derive(Default)]
+struct Pairs<'a> {
+    ids: FxHashMap<Pair<'a>, u32>,
+    keys: Vec<Pair<'a>>,
+}
+
+impl<'a> Pairs<'a> {
+    fn id(&mut self, key: Pair<'a>, tmp: &mut Held<'_>, s: &Scratch<'_>) -> Result<u32, ScanStop> {
+        if let Some(&id) = self.ids.get(&key) {
+            return Ok(id);
+        }
+        let id = tmp.map_entry(&mut self.ids, key, s)?;
+        *id = u32::try_from(self.keys.len()).map_err(|_| ScanStop::Over)?;
+        tmp.push_vec(&mut self.keys, key, s)?;
+        Ok(*id)
+    }
+
+    fn rank(&mut self, tmp: &mut Held<'_>, s: &Scratch<'_>) -> Result<Vec<u32>, ScanStop> {
+        dl_rules::sort_polled(&mut self.keys, &mut |_| s.scan_step())?;
+        let mut ranks = Vec::new();
+        tmp.reserve_vec(&mut ranks, self.keys.len(), s)?;
+        for _ in &self.keys {
+            s.scan_step()?;
+            ranks.push(0);
+        }
+        for (i, key) in self.keys.iter().enumerate() {
+            s.scan_step()?;
+            ranks[self.ids[key] as usize] = i as u32;
+        }
+        Ok(ranks)
+    }
+}
+
 pub(super) struct Plan<'a> {
-    requirements: Vec<Requirement<'a>>,
+    sources: Vec<(&'a Class, usize)>,
+    inner: Vec<Pair<'a>>,
+    requirements: Vec<u32>,
+    removed: Vec<u64>,
     pub(super) subjects: Vec<&'a NamedIndividual>,
     pub(super) roles: Vec<ObjectProperty>,
     pub(super) declarations: Vec<K>,
@@ -120,11 +160,19 @@ impl<'a> Plan<'a> {
         let mut scratch = Held::new(s.meter);
         let mut subjects = Vec::new();
         let mut private = FxHashSet::default();
-        let mut requirements = Vec::new();
+        let mut tuples = Vec::new();
+        let mut sources = Pairs::default();
+        let mut inner = Pairs::default();
         let mut outer = FxHashSet::default();
         let mut missing = FxHashSet::default();
         let mut properties = FxHashSet::default();
-        for &ax in rows {
+        let mut removed = Vec::new();
+        s.reserve(&mut removed, rows.len().div_ceil(64))?;
+        for _ in 0..rows.len().div_ceil(64) {
+            s.scan_step()?;
+            removed.push(0u64);
+        }
+        for (i, &ax) in rows.iter().enumerate() {
             s.scan_step()?;
             if let Some(q) = requirement(ax) {
                 if [q.outer, q.inner].iter().any(|p| {
@@ -139,24 +187,54 @@ impl<'a> Plan<'a> {
                     return Err(ScanStop::Over);
                 }
                 scratch.insert_set(&mut outer, q.outer.as_str(), s)?;
-                scratch.insert_set(&mut missing, q.source, s)?;
-                scratch.insert_set(&mut missing, q.goal, s)?;
+                removed[i / 64] |= 1 << (i % 64);
                 if !scratch.insert_set(&mut private, q.subject.as_str(), s)? {
                     return Err(ScanStop::Over);
                 }
                 s.push(&mut subjects, q.subject)?;
-                s.push(&mut requirements, q)?;
+                let group = sources.id((q.outer, q.source), &mut scratch, s)?;
+                let pair = inner.id((q.inner, q.goal), &mut scratch, s)?;
+                scratch.push_vec(&mut tuples, (group, pair, q.subject), s)?;
             }
         }
         settlement::sort_unique(&mut subjects, s)?;
-        if subjects.len() != requirements.len() || subjects.is_empty() {
+        if subjects.len() != tuples.len() || subjects.is_empty() {
             return Err(ScanStop::Over);
+        }
+        // The second pass sees the complete private and outer sets. Check
+        // every candidate entity, sharing the checks for repeated pairs.
+        let reserved = |iri: &str| {
+            iri.starts_with(dl_reduce::PREFIX)
+                || guarded::ours(iri)
+                || iri.starts_with(index::ANONYMOUS)
+        };
+        for n in &subjects {
+            s.scan_step()?;
+            if reserved(n.as_str()) || outer.contains(n.as_str()) {
+                return Err(ScanStop::Over);
+            }
+        }
+        for (is_inner, pairs) in [(false, &sources), (true, &inner)] {
+            for &(p, c) in &pairs.keys {
+                s.scan_step()?;
+                if reserved(c.as_str())
+                    || reserved(p.as_str())
+                    || private.contains(c.as_str())
+                    || private.contains(p.as_str())
+                    || outer.contains(c.as_str())
+                    || (is_inner && outer.contains(p.as_str()))
+                {
+                    return Err(ScanStop::Over);
+                }
+                scratch.insert_set(&mut properties, p, s)?;
+                scratch.insert_set(&mut missing, c, s)?;
+            }
         }
         // No anonymous input or reserved names: anonymous labels generated
         // below are fresh even in the normalizer's internal name space.
-        for &ax in rows {
+        for (i, &ax) in rows.iter().enumerate() {
             s.scan_step()?;
-            if !logical(ax) {
+            if !logical(ax) || removed[i / 64] & (1 << (i % 64)) != 0 {
                 continue;
             }
             if matches!(
@@ -168,15 +246,16 @@ impl<'a> Plan<'a> {
             ) {
                 return Err(ScanStop::Over);
             }
-            let candidate = requirement(ax);
+            if matches!(ax, K::Declaration(Entity::NamedIndividual(n)) if private.contains(n.as_str()))
+            {
+                removed[i / 64] |= 1 << (i % 64);
+            }
             let declaration = matches!(ax, K::Declaration(_));
             let tautology = matches!(ax, K::SubObjectPropertyOf(_, p) if top(p));
             crate::model::visit_axiom_structure(ax, &mut |e| {
                 s.scan_step()?;
                 if let Some(iri) = e.iri_str()
-                    && (iri.starts_with(dl_reduce::PREFIX)
-                        || guarded::ours(iri)
-                        || iri.starts_with(index::ANONYMOUS)
+                    && (reserved(iri)
                         || (outer.contains(iri) && !matches!(e, EntityRef::ObjectProperty(_)))
                         || (!matches!(e, EntityRef::NamedIndividual(_)) && private.contains(iri)))
                 {
@@ -187,20 +266,19 @@ impl<'a> Plan<'a> {
                     | EntityRef::DataProperty(_)
                     | EntityRef::Datatype(_) => return Err(ScanStop::Over),
                     EntityRef::NamedIndividual(n)
-                        if !declaration && candidate.is_none() && private.contains(n.as_str()) =>
+                        if !declaration && private.contains(n.as_str()) =>
                     {
                         return Err(ScanStop::Over);
                     }
                     EntityRef::ObjectProperty(p) if !declaration => {
                         scratch.insert_set(&mut properties, p, s)?;
                         if (p.as_str() == vocab::OWL_TOP_OBJECT_PROPERTY && !tautology)
-                            || (outer.contains(p.as_str())
-                                && candidate.is_none_or(|q| q.outer != p || q.inner == p))
+                            || outer.contains(p.as_str())
                         {
                             return Err(ScanStop::Over);
                         }
                     }
-                    EntityRef::Class(c) if candidate.is_none() => {
+                    EntityRef::Class(c) => {
                         missing.remove(c);
                     }
                     _ => {}
@@ -222,70 +300,135 @@ impl<'a> Plan<'a> {
             s.push(&mut roles, p.clone())?;
         }
         dl_rules::sort_polled(&mut roles, &mut |_| s.scan_step())?;
-        dl_rules::sort_polled(&mut requirements, &mut |_| s.scan_step())?;
-        let mut groups = 0;
-        let mut kept = 0;
-        let mut from = 0;
-        // A global clash does not identify a bad group. On one bounded
-        // rebuild, restore pairs to K and split larger groups into single
-        // witnesses. Recheck the entire new W before using any answer.
-        if trial.retry && requirements.len() > RETRY_ROWS {
+        if trial.retry && tuples.len() > RETRY_ROWS {
             return Err(ScanStop::Over);
         }
-        while from < requirements.len() {
+        let group_ranks = sources.rank(&mut scratch, s)?;
+        let pair_ranks = inner.rank(&mut scratch, s)?;
+        for (group, pair, _) in &mut tuples {
             s.scan_step()?;
-            let first = requirements[from];
+            *group = group_ranks[*group as usize];
+            *pair = pair_ranks[*pair as usize];
+        }
+        dl_rules::sort_polled(&mut tuples, &mut |_| s.scan_step())?;
+        let mut groups = Vec::new();
+        let mut requirements = Vec::new();
+        s.reserve(&mut requirements, tuples.len())?;
+        // Retry restores pairs to K and gives every other requirement
+        // its own witness. The original isolation check still covers all.
+        if trial.retry {
+            subjects.clear();
+        }
+        let mut from = 0;
+        while from < tuples.len() {
+            s.scan_step()?;
+            let group = tuples[from].0;
             let mut end = from + 1;
-            while end < requirements.len() && first.same_group(requirements[end]) {
+            while end < tuples.len() && group == tuples[end].0 {
                 s.scan_step()?;
                 end += 1;
             }
             if !trial.retry || end - from != 2 {
-                groups += if trial.retry { end - from } else { 1 };
-                for i in from..end {
+                for &(_, pair, subject) in &tuples[from..end] {
                     s.scan_step()?;
-                    requirements[kept] = requirements[i];
-                    kept += 1;
+                    requirements.push(pair);
+                    if trial.retry {
+                        subjects.push(subject);
+                        s.push(
+                            &mut groups,
+                            (sources.keys[group as usize].1, requirements.len()),
+                        )?;
+                    }
+                }
+                if !trial.retry {
+                    s.push(
+                        &mut groups,
+                        (sources.keys[group as usize].1, requirements.len()),
+                    )?;
                 }
             }
             from = end;
         }
-        if kept == 0 || (!trial.retry && groups == kept) || groups > u32::MAX as usize {
+        if requirements.is_empty()
+            || (!trial.retry && groups.len() == requirements.len())
+            || groups.len() > u32::MAX as usize
+        {
             return Err(ScanStop::Over);
         }
-        requirements.truncate(kept);
         if trial.retry {
-            subjects.clear();
-            for q in &requirements {
-                s.scan_step()?;
-                subjects.push(q.subject);
-            }
             settlement::sort_unique(&mut subjects, s)?;
+            for (i, &ax) in rows.iter().enumerate() {
+                s.scan_step()?;
+                if let K::ClassAssertion(_, Individual::Named(n))
+                | K::Declaration(Entity::NamedIndividual(n)) = ax
+                    && subjects.binary_search(&n).is_err()
+                {
+                    removed[i / 64] &= !(1 << (i % 64));
+                }
+            }
         }
+        scratch.bytes -= vec_bytes(&inner.keys);
         Ok(Self {
             requirements,
+            groups: groups.len(),
+            sources: groups,
+            inner: inner.keys,
+            removed,
             subjects,
             roles,
             declarations,
-            groups,
             retry: trial.retry,
         })
+    }
+
+    pub(super) fn repeats(&self) -> bool {
+        !self.retry && self.inner.len() < self.requirements.len()
     }
 
     pub(super) fn can_retry(&self) -> bool {
         !self.retry && self.requirements.len() <= RETRY_ROWS
     }
 
-    pub(super) fn removes(&self, k: &K) -> bool {
-        match k {
-            K::ClassAssertion(_, Individual::Named(n))
-            | K::Declaration(Entity::NamedIndividual(n)) => self.subjects.binary_search(&n).is_ok(),
-            _ => false,
-        }
+    pub(super) fn removes(&self, i: usize) -> bool {
+        self.removed[i / 64] & (1 << (i % 64)) != 0
     }
 
-    // Eliminate the private Q by asserting its direct consequences on
-    // the same fresh anonymous witness. No synthetic taxonomy IDs exist.
+    // The planning scans read the expressions of class assertions, never
+    // their subjects. Give them the full sequence, borrowing one restriction
+    // per pair. Only expand() may supply these assertions to a component.
+    pub(super) fn templates(
+        &self,
+        start: usize,
+        s: &Scratch<'_>,
+    ) -> Result<Templates<'_>, ScanStop> {
+        let mut sources = Vec::new();
+        let mut inner = Vec::new();
+        s.reserve(&mut sources, self.sources.len())?;
+        s.reserve(&mut inner, self.inner.len())?;
+        for (i, &(source, _)) in self.sources.iter().enumerate() {
+            s.scan_step()?;
+            s.grow(u32::MAX.ilog10() as usize + 1 + source.as_str().len())?;
+            sources.push(K::ClassAssertion(
+                C::Class(source.clone()),
+                Individual::anonymous((i + 1).to_string()),
+            ));
+        }
+        for &(role, goal) in &self.inner {
+            s.scan_step()?;
+            s.grow(size_of::<C>() + role.as_str().len() + goal.as_str().len())?;
+            inner.push(K::ClassAssertion(
+                C::ObjectSomeValuesFrom(Property(role.clone()), Box::new(C::Class(goal.clone()))),
+                Individual::anonymous(String::new()),
+            ));
+        }
+        Ok(Templates {
+            start,
+            sources,
+            inner,
+            plan: self,
+        })
+    }
+
     pub(super) fn witnesses(&self, s: &Scratch<'_>) -> Result<Vec<K>, ScanStop> {
         let mut out = Vec::new();
         let n = self
@@ -294,41 +437,158 @@ impl<'a> Plan<'a> {
             .ok_or(ScanStop::Over)?;
         const LABEL: usize = u32::MAX.ilog10() as usize + 1;
         s.reserve(&mut out, n)?;
-        let mut prev = None;
-        let mut group = 0u32;
-        for &q in &self.requirements {
+        let mut tmp = Held::new(s.meter);
+        tmp.grow(LABEL, s)?;
+        let mut from = 0;
+        for (i, &(source, end)) in self.sources.iter().enumerate() {
             s.scan_step()?;
-            if self.retry || prev.is_none_or(|p| !q.same_group(p)) {
-                group += 1;
-                s.grow(LABEL)?;
-                s.grow(q.source.as_str().len())?;
+            s.grow(LABEL + source.as_str().len())?;
+            let witness = Individual::anonymous((i + 1).to_string());
+            out.push(K::ClassAssertion(C::Class(source.clone()), witness.clone()));
+            for &pair in &self.requirements[from..end] {
+                s.scan_step()?;
+                let (inner, goal) = self.inner[pair as usize];
+                s.grow(LABEL + size_of::<C>() + inner.as_str().len() + goal.as_str().len())?;
                 out.push(K::ClassAssertion(
-                    C::Class(q.source.clone()),
-                    Individual::anonymous(group.to_string()),
+                    C::ObjectSomeValuesFrom(
+                        Property(inner.clone()),
+                        Box::new(C::Class(goal.clone())),
+                    ),
+                    witness.clone(),
                 ));
             }
-            prev = Some(q);
-            s.grow(LABEL + size_of::<C>())?;
-            s.grow(q.inner.as_str().len())?;
-            s.grow(q.goal.as_str().len())?;
-            out.push(K::ClassAssertion(
-                C::ObjectSomeValuesFrom(
-                    Property(q.inner.clone()),
-                    Box::new(C::Class(q.goal.clone())),
-                ),
-                Individual::anonymous(group.to_string()),
-            ));
-        }
-        if out.len() != n || group as usize != self.groups {
-            return Err(ScanStop::Over);
+            from = end;
         }
         Ok(out)
     }
 }
 
-impl Requirement<'_> {
-    fn same_group(self, other: Self) -> bool {
-        self.outer == other.outer && self.source == other.source
+pub(super) struct Templates<'a> {
+    pub(super) start: usize,
+    sources: Vec<K>,
+    inner: Vec<K>,
+    plan: &'a Plan<'a>,
+}
+
+impl Templates<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.sources.len() + self.plan.requirements.len()
+    }
+
+    pub(super) fn append<'a>(
+        &'a self,
+        held: &mut Vec<&'a K>,
+        names: &mut Vec<&'a Individual>,
+        s: &Scratch<'_>,
+    ) -> Result<(), ScanStop> {
+        let mut from = 0;
+        for (i, &(_, end)) in self.plan.sources.iter().enumerate() {
+            s.scan_step()?;
+            let K::ClassAssertion(_, name) = &self.sources[i] else {
+                unreachable!()
+            };
+            names.push(name);
+            held.push(&self.sources[i]);
+            for &pair in &self.plan.requirements[from..end] {
+                s.scan_step()?;
+                held.push(&self.inner[pair as usize]);
+            }
+            from = end;
+        }
+        Ok(())
+    }
+
+    /// A positive assertion has no holder. Its rewrite depends on this
+    /// mark configuration and the inner pair alone. Recompute on every
+    /// alternate and materialize just the final expression per witness.
+    pub(super) fn expand<'a>(
+        &'a self,
+        storage: &'a mut Vec<K>,
+        slots: &split::Slots,
+        plain: &split::Plain<'_>,
+        alt: Option<&split::RootAlt>,
+        s: &Scratch<'_>,
+    ) -> Result<Option<split::Marked<'a>>, Error> {
+        let mut tmp = Held::new(s.meter);
+        let mut marked = Vec::new();
+        tmp.reserve_vec(&mut marked, self.inner.len(), s)?;
+        for ax in &self.inner {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            let before = s.meter.mark();
+            let Some(mut row) = split::marked_inputs(&[ax], &[], slots, plain, alt, s)? else {
+                return Ok(None);
+            };
+            let changed = row.owned.pop();
+            tmp.bytes += s.meter.mark() - before;
+            let buffers = vec_bytes(&row.kept) + vec_bytes(&row.owned);
+            drop(row);
+            tmp.release(buffers);
+            marked.push(changed);
+        }
+        let mut owned = Vec::new();
+        let mut kept = Vec::new();
+        let mut changed = 0;
+        for &pair in &self.plan.requirements {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            changed += usize::from(marked[pair as usize].is_some());
+        }
+        s.reserve(&mut owned, changed)?;
+        s.reserve(storage, self.plan.requirements.len() - changed)?;
+        s.reserve(&mut kept, self.len() - changed)?;
+        let mut from = 0;
+        for (i, &(_, end)) in self.plan.sources.iter().enumerate() {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            let K::ClassAssertion(_, name) = &self.sources[i] else {
+                unreachable!()
+            };
+            for &pair in &self.plan.requirements[from..end] {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                let j = pair as usize;
+                let template = marked[j].as_ref().unwrap_or(&self.inner[j]);
+                let K::ClassAssertion(expr, _) = template else {
+                    return Ok(None);
+                };
+                let bytes =
+                    dl_reduce::axiom_retained_heap_bytes(template).saturating_add(match name {
+                        Individual::Anonymous(label) => label.label().len(),
+                        Individual::Named(_) => unreachable!(),
+                    });
+                s.grow(bytes)?;
+                let dest = if marked[j].is_some() {
+                    &mut owned
+                } else {
+                    &mut *storage
+                };
+                dest.push(K::ClassAssertion(expr.clone(), name.clone()));
+            }
+            from = end;
+        }
+        let mut unchanged = storage.iter();
+        from = 0;
+        for (i, &(_, end)) in self.plan.sources.iter().enumerate() {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            kept.push(&self.sources[i]);
+            for &pair in &self.plan.requirements[from..end] {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                if marked[pair as usize].is_none() {
+                    kept.push(unchanged.next().unwrap());
+                }
+            }
+            from = end;
+        }
+        Ok(Some(split::Marked { kept, owned }))
     }
 }
 
@@ -412,6 +672,82 @@ mod tests {
             last = Some(effort);
         }
         last.unwrap()
+    }
+
+    #[test]
+    fn shared_restrictions_keep_lexical_group_order_and_witness_marks() {
+        let body = format!("{PAIR}
+            ClassAssertion(ObjectSomeValuesFrom(:p ObjectIntersectionOf(:B ObjectSomeValuesFrom(:r :G))) :b)
+            ClassAssertion(ObjectSomeValuesFrom(:p ObjectIntersectionOf(:A ObjectSomeValuesFrom(:r :G))) :c)
+            Declaration(NamedIndividual(:b))");
+        let input = ontology(&body);
+        let rows: Vec<_> = input.iter().rev().map(|ax| &ax.kind).collect();
+        let limits = Limits::default();
+        let s = Scratch {
+            meter: &Meter::new(None),
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let plan = Plan::build(&rows, &Trial::default(), &s).unwrap();
+        assert_eq!((plan.groups, plan.inner.len()), (2, 2));
+        assert!((0..rows.len()).all(|i| plan.removes(i)));
+        let full = plan.witnesses(&s).unwrap();
+        let w = plan.templates(0, &s).unwrap();
+        let mut held = Vec::with_capacity(w.len());
+        let mut names = Vec::with_capacity(plan.groups);
+        w.append(&mut held, &mut names, &s).unwrap();
+        assert_eq!(
+            names,
+            [&Individual::anonymous("1"), &Individual::anonymous("2")]
+        );
+        let full_rows: Vec<_> = full.iter().collect();
+        for core in [
+            "Declaration(Class(:G)) Declaration(Class(:H))",
+            "SubClassOf(:X ObjectExactCardinality(2 :r :G))",
+        ] {
+            let ax = ontology(core);
+            let trigger: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+            let tax = cold(&trigger, &limits).0.taxonomy;
+            let closed = closure(&tax, false, &s).unwrap().unwrap();
+            let slots = split::slots(&trigger, &s).unwrap().unwrap();
+            let plain = split::plain(
+                &slots,
+                &[],
+                &held,
+                held.len(),
+                &trigger,
+                &tax,
+                &closed,
+                &[],
+                &[],
+                &s,
+            )
+            .unwrap()
+            .unwrap();
+            let expected =
+                split::marked(&full_rows, &[], &slots, &plain, None, &[], &[], &names, &s)
+                    .unwrap()
+                    .unwrap();
+            let mut storage = Vec::new();
+            let actual = split::marked_bound(
+                &held,
+                &[],
+                &slots,
+                &plain,
+                None,
+                &[],
+                &[],
+                &names,
+                Some(&w),
+                &mut storage,
+                &s,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(actual.kept, expected.kept);
+            assert_eq!(actual.owned, expected.owned);
+        }
+        compare(&body);
     }
 
     #[test]

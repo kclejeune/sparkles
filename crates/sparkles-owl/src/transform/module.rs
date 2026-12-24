@@ -3137,8 +3137,12 @@ fn ill_literal(k: &AxiomKind) -> bool {
 }
 
 /// The split cache supplies a single signature across both sets of postings.
-pub(crate) fn split_local(k: &AxiomKind, has: &dyn Fn(&str) -> bool) -> bool {
-    bottom_local_with(k, &Sig(has), Lits::of(k))
+pub(crate) fn split_local(k: &AxiomKind, top: bool, has: &dyn Fn(&str) -> bool) -> bool {
+    if top {
+        top_local_with(k, &Sig(has), Lits::of(k))
+    } else {
+        bottom_local_with(k, &Sig(has), Lits::of(k))
+    }
 }
 
 /// Whether the axiom is bottom-local for the signature: a tautology once every entity

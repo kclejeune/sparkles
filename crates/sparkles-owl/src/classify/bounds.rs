@@ -4286,6 +4286,10 @@ impl Cap {
         self.extra_types.as_ref().is_none_or(|v| !v.is_empty())
     }
 
+    fn small_private_remainder(&self) -> bool {
+        !self.broken && !self.apart() && matches!(self.open_work(), (0, 1.., 1..=16, 0))
+    }
+
     fn has_open(&self) -> bool {
         self.count != 0 && (self.open_rows.unsat != 0 || self.open_rows.satisfiable != 0)
     }
@@ -4989,6 +4993,14 @@ fn open_split_module_cached<'a, 'b: 'a, 'm>(
                 }
             }
         }
+        match bottom::star(&rows, &seeds, s) {
+            Ok(sm) => return Ok(Some((sm, names))),
+            Err(ScanStop::Caller(Error::Memory { .. })) => (),
+            Err(ScanStop::Caller(e)) => return Err(e),
+            Err(ScanStop::Over) => return Ok(None),
+        }
+        // If the dense index was refused, retain the existing metered
+        // extraction and its bottom-only fallback.
         let stopped = OnceCell::new();
         let stop = || record_stop(s.limits, &stopped);
         match crate::transform::star_module_iris_refs(&rows, &seeds, &stop, s.meter) {
@@ -6296,7 +6308,7 @@ fn classify_inner(
         scan.step()?;
         if !logical(ax)
             || eliminated_datatypes.contains(&i)
-            || private.as_ref().is_some_and(|p| p.removes(ax))
+            || private.as_ref().is_some_and(|p| p.removes(i))
         {
             continue;
         }
@@ -7688,49 +7700,77 @@ fn classify_inner(
             // W includes every witness *before* computing the marks, even
             // on a cache rebuild. Anonymous witnesses receive all marks
             // and are projected away by fold_sat's named traversal.
-            let witnesses;
             let mut anonymous = Vec::new();
-            let nameless = if let Some(plan) = &private {
+            let mut held = Vec::new();
+            let templates = if let Some(plan) = &private
+                && cache
+                && plain_roles
+                && only_enumerations
+                && plan.repeats()
+            {
+                retry_uncached.set(true);
+                let Some(w) = ScanStop::finish(plan.templates(base.len(), &s))? else {
+                    return Ok(None);
+                };
+                Some(w)
+            } else {
+                None
+            };
+            let witnesses = if let Some(plan) = &private
+                && templates.is_none()
+            {
                 let Some(made) = ScanStop::finish(plan.witnesses(&s))? else {
                     return Ok(None);
                 };
-                witnesses = made;
-                s.reserve(&mut anonymous, plan.groups)?;
-                for k in &witnesses {
-                    if !s.spend(1)? {
-                        return Ok(None);
-                    }
-                    if let K::ClassAssertion(C::Class(_), w) = k {
-                        anonymous.push(w);
-                    }
-                }
-                &anonymous
+                made
             } else {
-                witnesses = Vec::new();
-                &nameless
+                Vec::new()
             };
-            let mut held = Vec::new();
             let Some(total) = base
                 .len()
-                .checked_add(witnesses.len())
+                .checked_add(templates.as_ref().map_or(witnesses.len(), |w| w.len()))
                 .and_then(|n| n.checked_add(lower.len()))
             else {
                 return Ok(None);
             };
-            if private.is_some() {
+            let nameless = if let Some(plan) = &private {
                 s.reserve(&mut held, total)?;
-                for k in base.iter().copied().chain(&witnesses).chain(&lower) {
+                s.reserve(&mut anonymous, plan.groups)?;
+                for &k in &base {
                     if !s.spend(1)? {
                         return Ok(None);
                     }
                     held.push(k);
                 }
+                if let Some(w) = &templates {
+                    if ScanStop::finish(w.append(&mut held, &mut anonymous, &s))?.is_none() {
+                        return Ok(None);
+                    }
+                } else {
+                    for k in &witnesses {
+                        if !s.spend(1)? {
+                            return Ok(None);
+                        }
+                        if let K::ClassAssertion(C::Class(_), w) = k {
+                            anonymous.push(w);
+                        }
+                        held.push(k);
+                    }
+                }
+                for k in &lower {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    held.push(k);
+                }
+                &anonymous
             } else {
                 s.grow(total * size_of::<&K>())?;
                 held = Vec::with_capacity(total);
                 held.extend(base.iter().copied());
                 held.extend(lower.iter());
-            }
+                &nameless
+            };
             let Some(mut plain) = split::plain(
                 &slots,
                 &heads,
@@ -7758,7 +7798,7 @@ fn classify_inner(
             // Preparation can decline its optional grant and still succeed.
             // Only an admitted recipe table can free space on a second pass.
             let grouped = meter.mark() > before_groups;
-            retry_uncached.set(grouped);
+            retry_uncached.set(grouped || templates.is_some());
             // a guarded union takes a disjunct by an order that each bound moves
             let orders = if split::covers(&heads) {
                 split::COVERS
@@ -7787,12 +7827,13 @@ fn classify_inner(
                 && held.len() >= 150_000
                 && low_tax.nodes().len() >= 1024;
             let partitioned = local && individuals.len() >= 1024;
+            let mut pre_assertions = Vec::new();
             let pre_base_marked = if local
                 && !partitioned
                 && limits.max_memory.is_none_or(|m| beside(&meter) <= m / 2)
             {
                 let start_mark = meter.mark();
-                match split::marked(
+                match split::marked_bound(
                     &held,
                     &[],
                     &slots,
@@ -7801,10 +7842,13 @@ fn classify_inner(
                     &individuals,
                     &low_types,
                     nameless,
+                    templates.as_ref(),
+                    &mut pre_assertions,
                     &s,
                 ) {
                     Ok(Some(bm)) => Some(bm),
                     Ok(None) | Err(Error::Memory { .. }) => {
+                        drop(pre_assertions);
                         meter.settle(start_mark, 0, 0);
                         None
                     }
@@ -7833,6 +7877,7 @@ fn classify_inner(
                 },
                 Stop,
             }
+            let mut stalled_rotation = false;
             let mut run_split = |pick: usize,
                                  variant_pick: usize,
                                  shun: Option<&[u64]>,
@@ -7842,6 +7887,17 @@ fn classify_inner(
                                  cap: &mut Cap,
                                  runs: &mut usize|
              -> Result<SplitRun, Error> {
+                // A root alternate rebuilds the marked private upper. Once a
+                // global rotation has stalled, finish the cheaper rotations
+                // but hand a small class-only remainder to exact settlement
+                // before that rebuild. No question is removed from the cap.
+                if private.is_some()
+                    && root_alt_mode.is_some()
+                    && stalled_rotation
+                    && cap.small_private_remainder()
+                {
+                    return Ok(SplitRun::Stop);
+                }
                 if large_ontology
                     && cap.extra_types.is_some()
                     && small_mixed_remainder(cap.split, cap.open_work())
@@ -7871,7 +7927,9 @@ fn classify_inner(
                 }
                 // Arm the retry before building even the first pick buffer.
                 // Disarm it below before the cap can change.
-                retry_uncached.set(grouped || partitioned || pre_base_marked.is_some());
+                retry_uncached.set(
+                    grouped || partitioned || pre_base_marked.is_some() || templates.is_some(),
+                );
                 let mut alt_held = Held::new(&meter);
                 let mut alt_zones = Vec::new();
                 if root_alt_mode.is_some() {
@@ -8149,7 +8207,8 @@ fn classify_inner(
                             Err(e) => return Err(e),
                         }
                     }
-                    let Some(marked) = split::marked(
+                    let mut assertions = Vec::new();
+                    let Some(marked) = split::marked_bound(
                         &held,
                         &owned,
                         &slots,
@@ -8158,6 +8217,8 @@ fn classify_inner(
                         &individuals,
                         &low_types,
                         nameless,
+                        templates.as_ref(),
+                        &mut assertions,
                         &s,
                     )?
                     else {
@@ -8190,6 +8251,7 @@ fn classify_inner(
                         heap(&marked.owned) + vec_bytes(&marked.owned) + vec_bytes(&marked.kept),
                     );
                     drop(marked);
+                    meter.free(heap(&assertions) + vec_bytes(&assertions));
                     break (outcome, classes_only);
                 };
                 meter.free(owned_after_heap + owned_before_vec);
@@ -8267,13 +8329,16 @@ fn classify_inner(
                     return Ok(SplitRun::Stop);
                 }
                 cap.split += 1;
-                retry_uncached.set(grouped || partitioned || pre_base_marked.is_some());
+                retry_uncached.set(
+                    grouped || partitioned || pre_base_marked.is_some() || templates.is_some(),
+                );
                 let after_work = cap.open_work();
                 let shrunk = before_count == 0
                     || after_work.0 < before_work.0
                     || after_work.1 < before_work.1
                     || after_work.2 < before_work.2
                     || after_work.3 < before_work.3;
+                stalled_rotation |= global_rot.is_some() && !shrunk;
                 Ok(SplitRun::Ran {
                     width,
                     folded: true,

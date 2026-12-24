@@ -7647,6 +7647,33 @@ fn medium_lower_requires_headroom_and_an_unbounded_schedule() {
 }
 
 #[test]
+fn private_handoff_requires_a_complete_small_class_ledger() {
+    let s = Scratch {
+        meter: &Meter::new(None),
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let mut cap = Cap::new(1, &s).unwrap();
+    cap.open_rows.satisfiable = 1;
+    cap.open_rows.pairs = 16;
+    assert!(!cap.small_private_remainder());
+    cap.count = 1;
+    assert!(!cap.small_private_remainder());
+    cap.extra_types = Some(vec![1]);
+    assert!(!cap.small_private_remainder());
+    cap.extra_types = Some(Vec::new());
+    assert!(cap.small_private_remainder());
+    cap.open_rows.unsat = 1;
+    assert!(!cap.small_private_remainder());
+    cap.open_rows.unsat = 0;
+    cap.open_rows.pairs = 17;
+    assert!(!cap.small_private_remainder());
+    cap.open_rows.pairs = 1;
+    cap.broken = true;
+    assert!(!cap.small_private_remainder());
+}
+
+#[test]
 fn counted_class_handoff_waits_for_targeted_choices_and_settled_types() {
     let small = (0, 3, 3, 0);
     assert!(small_class_remainder(4, small, false, false));
@@ -7681,6 +7708,56 @@ fn earlier_guard_handoff_counts_both_types_and_subsumptions() {
     assert!(!small_guard_remainder(true, (0, 1, 2048, 1)));
     assert!(!small_guard_remainder(true, (0, 1, usize::MAX, 1)));
 }
+#[test]
+fn split_cursor_reseeds_punned_names_and_recomputes_star() {
+    let base = ontology(
+        "Declaration(Class(:Alias)) Declaration(ObjectProperty(:Alias))
+         Declaration(Class(:Only)) SubClassOf(:A ObjectSomeValuesFrom(:Alias :B))
+         SubClassOf(:Alias :C) SubClassOf(:C owl:Thing)
+         SubClassOf(owl:Nothing :Never) SubClassOf(owl:Thing :Top)
+         SubClassOf(:G ObjectSomeValuesFrom(ObjectInverseOf(:role) :A))
+         SubClassOf(ObjectIntersectionOf(:A :B) :F)
+         SubClassOf(ObjectIntersectionOf(:A ObjectSomeValuesFrom(:Alias :B))
+                    ObjectSomeValuesFrom(:Alias ObjectIntersectionOf(:B :G)))
+         SubClassOf(:Never ObjectSomeValuesFrom(owl:bottomObjectProperty :B))
+         EquivalentClasses(:E ObjectSomeValuesFrom(:role :Top))",
+    );
+    let picked = ontology(
+        r#"SubClassOf(:B :G) SubClassOf(:F :Target)
+           SubClassOf(:Missing DataHasValue(:p "bad"^^<http://www.w3.org/2001/XMLSchema#integer>))
+           Declaration(Class(:Target)) Declaration(Class(:Top))"#,
+    );
+    let fixed: Vec<_> = base.iter().map(|a| &a.kind).collect();
+    let delta: Vec<_> = picked.iter().map(|a| &a.kind).collect();
+    let all: Vec<_> = fixed.iter().chain(&delta).copied().collect();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let ix = bottom::Index::build(&fixed, &s).unwrap();
+    let live = meter.mark();
+    for seed in ["A", "Only", "G", "Alias", "Missing", "Target", "A"] {
+        let name = class(seed);
+        let seeds = [name.as_str()];
+        let mut generated = MeteredAxioms::new(&meter);
+        let actual = bottom::extract(&ix, &delta, &seeds, None, &mut generated, &s).unwrap();
+        let expected = crate::transform::bottom_module_iris_refs(&all, &seeds, &|| false, &meter)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*actual, &*HeldVec::new(&meter, expected), "{seed}");
+        for rows in [&*actual, all.as_slice()] {
+            let expected = crate::transform::star_module_iris_refs(rows, &seeds, &|| false, &meter)
+                .unwrap()
+                .unwrap();
+            let dense = bottom::star(rows, &seeds, &s).unwrap();
+            assert_eq!(&*dense, &*HeldVec::new(&meter, expected), "{seed}");
+        }
+    }
+    assert_eq!(meter.mark(), live);
+}
+
 #[test]
 fn joint_bottom_follows_cross_index_names_and_refuses_without_leaking() {
     let base = ontology(
