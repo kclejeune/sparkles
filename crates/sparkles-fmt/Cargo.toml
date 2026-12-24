@@ -4,6 +4,7 @@ description = "Opinionated, comment-preserving formatter for SPARQL, Turtle, Tri
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 # No server dependency, and no std-only dependency where it is cheap to avoid one, so the
 # library builds for wasm32-unknown-unknown (crates/sparkles-fmt-wasm).

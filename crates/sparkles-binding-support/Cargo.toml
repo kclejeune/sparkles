@@ -1,21 +1,24 @@
 [package]
 name = "sparkles-binding-support"
 description = "Internal shared helpers for the Sparkles language bindings"
-version = "0.1.0"
-edition = "2024"
-license = "Apache-2.0"
-repository = "https://github.com/kclejeune/sparkles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 publish = false
 
 [dependencies]
-sparkles = { path = "../sparkles", features = ["zstd", "brotli", "inline-scans"] }
-oxrdf = { version = "0.3", features = ["rdfc-10", "rdf-12"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tempfile = "3"
+sparkles = { workspace = true, features = ["zstd", "brotli", "inline-scans"] }
+oxrdf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.3", default-features = false }
+nix.workspace = true
 
 [dev-dependencies]
-oxrdfio = { version = "0.2", features = ["rdf-12"] }
+oxrdfio.workspace = true
+
+[lints]
+workspace = true

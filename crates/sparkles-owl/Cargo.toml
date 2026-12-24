@@ -1,9 +1,10 @@
 [package]
 name = "sparkles-owl"
-description = "The OWL 2 axiom model for Sparkles: the structural specification, the mapping to and from RDF graphs, and the OWL 2 EL, QL, RL and DL profile checks"
+description = "The OWL 2 EL, Horn-SHIQ and bounded-DL classifier and profile checks for Sparkles (structural specification and forward writer live in sparkles-ontology)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 sparkles-ontology.workspace = true

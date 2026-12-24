@@ -4,6 +4,7 @@ description = "Fuseki-compatible SPARQL server and CLI for the Sparkles RDF data
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "sparkles_server"
@@ -32,7 +33,6 @@ spargebra.workspace = true
 # `rset`, and the result tables of `rsparql`
 sparesults.workspace = true
 oxiri.workspace = true
-oxilangtag.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -52,59 +52,43 @@ tempfile.workspace = true
 percent-encoding.workspace = true
 url.workspace = true
 flate2.workspace = true
-zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"], optional = true }
+zip = { workspace = true, optional = true }
 regex.workspace = true
 mime_guess.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true
-httpdate.workspace = true
 base64.workspace = true
 sparkles-alloc = { workspace = true, optional = true }
 rayon.workspace = true
-ipnet.workspace = true
-arc-swap.workspace = true
 chrono.workspace = true
-http-body.workspace = true
 http-body-util.workspace = true
-opentelemetry = { workspace = true, optional = true }
-opentelemetry_sdk = { workspace = true, optional = true }
-opentelemetry-otlp = { workspace = true, optional = true }
-opentelemetry-appender-tracing = { workspace = true, optional = true }
-tracing-opentelemetry = { workspace = true, optional = true }
-sha1.workspace = true
 uuid.workspace = true
 sha2.workspace = true
-quick-xml.workspace = true
-rustls.workspace = true
-rustls-platform-verifier.workspace = true
-tokio-rustls = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
-zeroize = { version = "1", optional = true }
+zeroize = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 rpassword = { workspace = true, optional = true }
 sparkles-client = { workspace = true, optional = true }
 sparkles-backup = { workspace = true, optional = true }
 sparkles-fmt = { workspace = true, optional = true }
-sparkles-graphql = { workspace = true, optional = true }
 sparkles-modelstore.workspace = true
 sparkles-embed = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-nix = { version = "0.31.3", default-features = false }
+nix.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 sparkles = { workspace = true, features = ["failpoints"] }
 sparkles-runtime = { workspace = true, features = ["failpoints"] }
 sparkles-http = { workspace = true, features = ["test-support"] }
-argon2 = "0.6"
+argon2.workspace = true
 jsonwebtoken.workspace = true
 tower.workspace = true
 reqwest = { workspace = true, features = ["http2"] }
-opentelemetry_sdk = { workspace = true, features = ["testing"] }
-aws-lc-rs = "1"
+aws-lc-rs.workspace = true
 sparkles-fmt = { workspace = true, features = ["fault-injection"] }
 sparkles-office = { workspace = true, features = ["fixtures"] }
 sparkles-client = { workspace = true, features = ["blocking"] }
@@ -150,7 +134,7 @@ auth = [
     "dep:sparkles-client",
 ]
 # native TLS: `serve --tls-cert FILE --tls-key FILE`
-tls = ["dep:tokio-rustls", "sparkles-runtime/tls", "sparkles-http/tls"]
+tls = ["sparkles-runtime/tls", "sparkles-http/tls"]
 # Model Context Protocol server for LLM agents (`sparkles mcp` on stdio, `serve --mcp`)
 mcp = ["dep:sparkles-mcp", "dep:sparkles-assist", "sparkles-runtime/mcp", "sparkles-http/mcp"]
 # `sparkles memory`: import coding agents' memory and instruction files, sync them, and
@@ -186,7 +170,7 @@ fmt = [
     "sparkles-assist?/fmt",
 ]
 # the read-only GraphQL adapter: `/{ds}/graphql`, `/$/graphql/{ds}`, `sparkles graphql`
-graphql = ["dep:sparkles-graphql", "sparkles/graphql", "sparkles-runtime/graphql", "sparkles-http/graphql", "sparkles-mcp?/graphql", "sparkles-assist?/graphql"]
+graphql = ["sparkles/graphql", "sparkles-runtime/graphql", "sparkles-http/graphql", "sparkles-mcp?/graphql", "sparkles-assist?/graphql"]
 # mimalloc as the global allocator (faster joins than glibc malloc under concurrency);
 # without it, glibc's malloc_trim releases idle heap memory instead
 mimalloc = ["dep:sparkles-alloc", "sparkles-runtime/mimalloc", "sparkles-http/mimalloc"]
@@ -197,11 +181,6 @@ otel = [
     "sparkles-http/otel",
     "sparkles-mcp?/otel",
     "sparkles-assist?/otel",
-    "dep:opentelemetry",
-    "dep:opentelemetry_sdk",
-    "dep:opentelemetry-otlp",
-    "dep:opentelemetry-appender-tracing",
-    "dep:tracing-opentelemetry",
 ]
 
 [lints]

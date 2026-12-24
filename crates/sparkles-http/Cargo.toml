@@ -4,6 +4,7 @@ description = "HTTP server router, middleware, SPARQL Protocol, Graph Store Prot
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "sparkles_http"
@@ -66,7 +67,7 @@ jsonwebtoken.workspace = true
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-subscriber.workspace = true
-aws-lc-rs = "1"
+aws-lc-rs.workspace = true
 sparkles-fmt = { workspace = true, features = ["fault-injection"] }
 sparkles-client = { workspace = true, features = ["blocking"] }
 rustls.workspace = true

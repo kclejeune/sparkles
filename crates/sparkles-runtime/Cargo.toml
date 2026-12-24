@@ -4,6 +4,7 @@ description = "Core HTTP/SPARQL server runtime, authentication, replication, bac
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "sparkles_runtime"
@@ -63,10 +64,10 @@ rustls.workspace = true
 rustls-platform-verifier.workspace = true
 tokio-rustls = { workspace = true, optional = true }
 subtle = { version = "2.6", optional = true }
-getrandom = { version = "0.4", optional = true }
-argon2 = { version = "0.6", optional = true }
+getrandom = { workspace = true, optional = true }
+argon2 = { workspace = true, optional = true }
 toml.workspace = true
-zeroize = { version = "1", optional = true }
+zeroize = { workspace = true, optional = true }
 jsonwebtoken = { workspace = true, optional = true }
 reqwest.workspace = true
 rpassword = { workspace = true, optional = true }
@@ -80,7 +81,7 @@ sparkles = { workspace = true, features = ["failpoints"] }
 tower.workspace = true
 reqwest = { workspace = true, features = ["http2"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
-aws-lc-rs = "1"
+aws-lc-rs.workspace = true
 
 [features]
 default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "backup", "backup-encryption", "fmt", "tls", "graphql", "embed-local", "mapping-sqlite", "mapping-parquet"]

@@ -4,6 +4,7 @@ description = "Forward-chaining RDFS / OWL 2 RL / Jena-rules materialization for
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [features]
 # The plan probe, a diagnostic that times every atom order of each rule plan

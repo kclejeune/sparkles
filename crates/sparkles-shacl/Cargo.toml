@@ -4,6 +4,7 @@ description = "SHACL Core / SHACL-SPARQL validation for Sparkles"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 sparkles-budget.workspace = true

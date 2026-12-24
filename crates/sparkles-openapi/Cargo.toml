@@ -4,6 +4,7 @@ description = "OpenAPI 3.1 specification builder, schemas, and YAML emitter for 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 http = "1"

@@ -130,7 +130,15 @@ opentelemetry-appender-tracing = { version = "0.33", default-features = false }
 tracing-opentelemetry = { version = "0.34", default-features = false }
 bytes = "1"
 async-trait = "0.1"
-base64 = "0.23"
+base64 = "=0.23.1"
+aws-lc-rs = "=1.18.1"
+zeroize = "=1.9.0"
+argon2 = "=0.6.0"
+getrandom = "=0.4.3"
+tantivy = { version = "0.26.2", default-features = false, features = ["mmap", "stemmer", "stopwords", "lz4-compression"] }
+icu_segmenter = { version = "2.2", default-features = false, features = ["compiled_data"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
+nix = { version = "0.31.3", default-features = false }
 quick-xml = "0.37"
 quick_cache = "0.7.0"
 ipnet = "2"

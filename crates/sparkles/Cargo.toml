@@ -4,6 +4,7 @@ description = "High-performance RDF/SPARQL database (Jena-compatible, QLever-sty
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 sparkles-budget.workspace = true
@@ -39,7 +40,7 @@ sparkles-reasoner = { workspace = true, optional = true }
 sparkles-owl = { workspace = true, optional = true }
 # the typo-tolerant entity search of the ontology (feature `ontology`): the term automata
 # the full-text index uses for fuzzy terms, and the inline lists of its postings
-icu_segmenter = { version = "2.2", default-features = false, features = ["compiled_data"], optional = true }
+icu_segmenter = { workspace = true, optional = true }
 levenshtein_automata = { workspace = true, optional = true }
 smallvec = { workspace = true, optional = true }
 sparkles-shacl = { workspace = true, optional = true }
@@ -52,7 +53,7 @@ tokio = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 chrono.workspace = true
 croner.workspace = true
-zeroize = { version = "=1.9.0", optional = true }
+zeroize = { workspace = true, optional = true }
 
 [[example]]
 name = "entity_search_bench"

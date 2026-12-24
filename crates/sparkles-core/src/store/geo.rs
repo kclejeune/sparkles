@@ -1520,7 +1520,9 @@ ex:G1 { ex:p4 geo:hasGeometry ex:g4 . ex:g4 geo:asWKT "POINT(3 3)"^^geo:wktLiter
         );
         let q = crate::geo::Geom::from_geometry(
             crate::geo::crs::CrsRef::Known(crate::geo::crs::CRS84),
-            georust::Geometry::Point(georust::Point::new(2.0, 2.0)),
+            sparkles_geometry::georust::Geometry::Point(sparkles_geometry::georust::Point::new(
+                2.0, 2.0,
+            )),
         );
         for snap in [ds.snapshot(), unindexed(&ds.snapshot())] {
             let ctx = Ctx::new(snap.clone());

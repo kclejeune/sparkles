@@ -4,6 +4,7 @@ description = "R2RML, RML, YARRRML, CSVW, and CONSTRUCT-template mapping engine 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 sparkles-core.workspace = true

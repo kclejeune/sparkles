@@ -4,8 +4,9 @@ description = "The mimalloc global allocator of the Sparkles server and language
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
-# No workspace dependencies, so the bindings' own workspaces can take this crate by path.
+# No [workspace.dependencies] entries, so the bindings' own workspaces can take this crate by path.
 [dependencies]
 libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 

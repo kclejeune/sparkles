@@ -4,6 +4,7 @@ description = "The SHACL Compact Syntax (SHACLC): reader, writer and lossless le
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 # Only the RDF term types, so the formatter (crates/sparkles-fmt) can use the reader as its
 # reference parser and still build for wasm32-unknown-unknown. The validator re-exports

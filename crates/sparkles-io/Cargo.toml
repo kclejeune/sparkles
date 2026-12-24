@@ -4,6 +4,7 @@ description = "RDF/SPARQL syntax registry, compression codecs, nesting guards, J
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 sparkles-ontology.workspace = true

@@ -4,6 +4,7 @@ description = "GeoSPARQL geometry representation, WKT/GeoJSON/GML/KML codecs, CR
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 oxiri.workspace = true

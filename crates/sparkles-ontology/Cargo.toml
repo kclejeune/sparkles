@@ -4,6 +4,7 @@ description = "The OWL 2 structural axiom model, vocabulary, validation, functio
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 oxilangtag.workspace = true
