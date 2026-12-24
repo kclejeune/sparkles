@@ -3031,7 +3031,7 @@ fn interrupted_windows_retirement_requires_an_unpublished_matching_commit() {
     }
 }
 
-fn stage_foreign_retirement(root: &Path) -> (String, Vec<u8>) {
+fn stage_foreign_generation(root: &Path, record_name: &str) -> (String, Vec<u8>) {
     let store = Store::open(root, Default::default()).unwrap();
     churn(&store, 0);
     let mut record = store.head_commit();
@@ -3040,7 +3040,7 @@ fn stage_foreign_retirement(root: &Path) -> (String, Vec<u8>) {
     let dir = root.join(&name);
     std::fs::create_dir(&dir).unwrap();
     let bytes = commit::gen_commit_bytes(uuid::Uuid::new_v4(), "compaction", &record);
-    std::fs::write(dir.join("commit.json.deleting"), &bytes).unwrap();
+    std::fs::write(dir.join(record_name), &bytes).unwrap();
     std::fs::write(dir.join("payload"), b"foreign").unwrap();
     (name, bytes)
 }
@@ -3049,7 +3049,7 @@ fn stage_foreign_retirement(root: &Path) -> (String, Vec<u8>) {
 fn windows_retirement_reopen_keeps_foreign_data_when_reusing_the_number() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let (name, bytes) = stage_foreign_retirement(root);
+    let (name, bytes) = stage_foreign_generation(root, "commit.json.deleting");
     let reopened = Store::open(root, Default::default()).unwrap();
     let aside = set_aside(root);
     assert_eq!(aside.len(), 1);
@@ -3066,13 +3066,19 @@ fn windows_retirement_reopen_keeps_foreign_data_when_reusing_the_number() {
 
 #[test]
 fn windows_retirement_blocked_set_aside_prevents_compaction_and_bulk_reuse() {
+    for record_name in ["commit.json.deleting", "commit.json"] {
+        check_blocked_set_aside(record_name);
+    }
+}
+
+fn check_blocked_set_aside(record_name: &str) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let (name, bytes) = stage_foreign_retirement(root);
+    let (name, bytes) = stage_foreign_generation(root, record_name);
     let dir = root.join(&name);
     let before = current(root);
-    // A directory cannot replace a file. Exercise the real rename failure
-    // without relying on the test user's privileges or host sharing rules.
+    // An occupied set-aside name must survive even on systems where a
+    // directory rename can replace a file.
     let blocker = root.join(format!("{name}{}42", crate::history::SET_ASIDE));
     std::fs::write(&blocker, b"occupied").unwrap();
     crate::history::NEXT_SET_ASIDE_MS.set(Some(42));
@@ -3092,10 +3098,8 @@ fn windows_retirement_blocked_set_aside_prevents_compaction_and_bulk_reuse() {
             "{error}"
         );
         assert_eq!(current(root), before);
-        assert_eq!(
-            std::fs::read(dir.join("commit.json.deleting")).unwrap(),
-            bytes
-        );
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"occupied");
+        assert_eq!(std::fs::read(dir.join(record_name)).unwrap(), bytes);
         assert_eq!(std::fs::read(dir.join("payload")).unwrap(), b"foreign");
     };
     check(store.compact().unwrap_err());

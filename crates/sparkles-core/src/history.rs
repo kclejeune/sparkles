@@ -2598,7 +2598,11 @@ fn settle_newer_generations_except(
                 #[cfg(test)]
                 let ms = NEXT_SET_ASIDE_MS.take().unwrap_or(ms);
                 let aside = format!("{name}{SET_ASIDE}{ms}");
-                let moved = std::fs::rename(&dir, root.join(&aside))
+                #[cfg(windows)]
+                let moved = crate::fsutil::windows::set_aside_generation(root, &name, &aside);
+                #[cfg(not(windows))]
+                let moved = std::fs::rename(&dir, root.join(&aside));
+                let moved = moved
                     .map_err(crate::error::Error::from)
                     .and_then(|_| crate::store::sync_dir(root));
                 match moved {

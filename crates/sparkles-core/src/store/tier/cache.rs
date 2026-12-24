@@ -1,4 +1,4 @@
-//! The directory descriptor holds the exclusive lock until the last store,
+//! The cache stays exclusively locked until the last store,
 //! snapshot or in-flight fill releases this backend.
 use super::*;
 
@@ -15,6 +15,8 @@ pub struct SegmentTier {
     pub(super) id: Uuid,
     root: PathBuf,
     _lock: File,
+    #[cfg(windows)]
+    _legacy_lock: File,
     capacity: u64,
     cache: Mutex<Cache>,
 }
@@ -60,22 +62,24 @@ impl SegmentTier {
             lock.try_lock().map_err(|e| Error::Io(e.into()))?;
             lock
         };
-        // Windows cannot byte-lock a directory. Hold write access to the
-        // directory itself without sharing it with another cache opener.
+        // Older Windows openers request FILE_ADD_FILE but share only reads.
+        // Keep the same access for the cache lifetime to exclude them in
+        // either opening order. Share writes so child renames can proceed.
         #[cfg(windows)]
-        let lock = {
+        let legacy_lock = {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{
-                FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ,
+                FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
             };
             File::options()
                 .access_mode(FILE_ADD_FILE)
-                .share_mode(FILE_SHARE_READ)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(&root)?
         };
         let marker = root.join("cache.json");
-        if fs::read_dir(&root)?.next().is_none() {
+        let fresh = fs::read_dir(&root)?.next().is_none();
+        if fresh {
             let bytes = serde_json::to_vec(&Marker {
                 format: formats::SEGMENT_CACHE.writes,
                 backend: id,
@@ -85,8 +89,26 @@ impl SegmentTier {
             if let Some(parent) = root.parent() {
                 super::super::sync_dir(parent)?;
             }
-        } else {
-            let m: Marker = decode(&formats::SEGMENT_CACHE, &record(&marker)?)?;
+        }
+        // Current Windows openers can share the directory handle. Only the
+        // exclusive marker owner may clean up or fill the cache. Concurrent
+        // initializers cannot replace the marker (install uses persist_noclobber).
+        #[cfg(windows)]
+        let (lock, bytes) = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            open_record(
+                &marker,
+                File::options()
+                    .read(true)
+                    .share_mode(0)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
+            )?
+        };
+        if !fresh || cfg!(windows) {
+            #[cfg(not(windows))]
+            let bytes = record(&marker)?;
+            let m: Marker = decode(&formats::SEGMENT_CACHE, &bytes)?;
             if m.backend != id {
                 return Err(bad("segment cache backend mismatch"));
             }
@@ -104,6 +126,8 @@ impl SegmentTier {
             id,
             root,
             _lock: lock,
+            #[cfg(windows)]
+            _legacy_lock: legacy_lock,
             capacity,
             cache: Mutex::default(),
         }))
@@ -322,6 +346,39 @@ mod tests {
         });
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn legacy_directory_lock_excludes_marker_owner_in_both_orders() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let backend = Arc::new(Mock(Uuid::new_v4(), AtomicUsize::new(0)));
+        let open = || SegmentTier::open(root.path(), backend.clone(), 128);
+        let legacy = || {
+            File::options()
+                .access_mode(FILE_ADD_FILE)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(root.path())
+        };
+        drop(open().unwrap());
+        let owner = legacy().unwrap();
+        let download = root.path().join(".tier-active.tmp");
+        fs::write(&download, b"in flight").unwrap();
+        assert!(open().is_err());
+        assert_eq!(fs::read(&download).unwrap(), b"in flight");
+        drop(owner);
+
+        let owner = open().unwrap();
+        assert!(!download.exists());
+        assert!(legacy().is_err());
+        drop(owner);
+        drop(legacy().unwrap());
+    }
+
     #[test]
     fn restart_rechecks_existing_bytes_and_rejects_foreign_roots_before_cleanup() {
         let root = tempfile::tempdir().unwrap();
@@ -353,8 +410,10 @@ mod tests {
         let name = format!("{}-{}.dat", proof.dat.sha256, proof.dat.bytes);
         fs::write(root.path().join(name), vec![0; DATA.len()]).unwrap();
         let cache = open(128).unwrap();
-        assert!(open(128).is_err(), "a live cache owns its directory");
         assert!(!orphan.exists());
+        fs::write(&orphan, b"in flight").unwrap();
+        assert!(open(128).is_err(), "a live cache owns its directory");
+        assert_eq!(fs::read(&orphan).unwrap(), b"in flight");
         {
             let _local = LocalOnly::enter();
             assert!(cache.with_file(&proof, false, |_| Ok(())).is_err());
@@ -374,5 +433,8 @@ mod tests {
             DATA
         );
         assert_eq!(backend.1.load(SeqCst), 1);
+        drop(cache);
+        let _reopened = open(128).unwrap();
+        assert!(!orphan.exists());
     }
 }

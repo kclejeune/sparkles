@@ -56,13 +56,18 @@ fn decode<T: serde::de::DeserializeOwned>(kind: &formats::FileKind, bytes: &[u8]
 }
 
 fn record(path: &Path) -> Result<Vec<u8>> {
+    Ok(open_record(path, File::options().read(true))?.1)
+}
+
+fn open_record(path: &Path, options: &fs::OpenOptions) -> Result<(File, Vec<u8>)> {
     let md = path.symlink_metadata()?;
     if !md.is_file() || md.len() > LIMIT {
         return Err(bad("tier record type or length"));
     }
+    let file = options.open(path)?;
     let mut buf = Vec::new();
-    File::open(path)?.take(LIMIT + 1).read_to_end(&mut buf)?;
-    Ok(buf)
+    (&file).take(LIMIT + 1).read_to_end(&mut buf)?;
+    Ok((file, buf))
 }
 
 fn install(path: &Path, bytes: &[u8]) -> Result<()> {

@@ -1547,14 +1547,13 @@ impl Store {
                         .max(self.compaction.reserved.load(Ordering::Relaxed))
                         .checked_add(if reserve_pin { 2 } else { 1 })
                         .ok_or_else(|| Error::invalid("generation number overflow"))?;
-                    self.compaction.reserved.store(n, Ordering::Relaxed);
                     let name = format!("gen-{n:04}");
                     let dir = root.join(&name);
-                    #[cfg(any(windows, test))]
-                    crate::fsutil::windows::require_unmarked(&dir)?;
-                    if dir.exists() {
-                        std::fs::remove_dir_all(&dir)?;
-                    }
+                    // Open may have failed to set aside a foreign generation.
+                    // Claim the name before reserving it or arming Run's cleanup.
+                    std::fs::create_dir(&dir)?;
+                    run.dir = Some(dir.clone());
+                    self.compaction.reserved.store(n, Ordering::Relaxed);
                     (dir, name, None)
                 }
                 None => {
@@ -1600,12 +1599,8 @@ impl Store {
         let build = (relink.is_none()).then(|| self.build_options(&snap0.generation));
         if self.root.is_some() {
             self.check_branch_writable()?;
-            run.dir = Some(dir.clone());
             self.quota.exclude(self.dataset_id(), Some(&dir));
-            // Marks the directory as this dataset's unfinished build. Earlier releases
-            // remove a marked directory at open, and this one removes every
-            // generation newer than CURRENT (see `history::remove_newer_generations`).
-            std::fs::create_dir_all(&dir)?;
+            // Identify this dataset's unfinished build for open-time settlement.
             std::fs::write(dir.join(BUILDING_FILE), self.dataset_id().to_string())?;
         }
         self.failpoint("compact-started");

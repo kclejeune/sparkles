@@ -11795,9 +11795,8 @@ impl Store {
             let (wal, wal_size) = persistent_wal.expect("persistent bulk prepared wal");
             if let Err(f) = self.switch_generation(w, root, &gen_) {
                 w.poisoned |= tracked;
-                // Unless CURRENT may name the new generation, in which case the next open
-                // may bring the bulk commit back with its annotation and staged prefixes,
-                // both go.
+                // If CURRENT may name the candidate, recovery needs the generation,
+                // its annotation and its staged prefixes intact.
                 if !f.maybe_switched {
                     if self.clear_staged_prefixes().is_ok() {
                         if let Some(prep) = prepared_prefixes.as_mut() {
@@ -11809,6 +11808,13 @@ impl Store {
                     if !annotation.is_empty() && self.undo_annotation(head.seq).is_err() {
                         w.poisoned = true;
                     }
+                    // Release the candidate's handles before removing our build.
+                    // The next load or compaction will claim the same name.
+                    drop(prepared_prefixes);
+                    drop(fences);
+                    drop(wal);
+                    drop(gen_);
+                    cleanup_dir(&dir);
                 }
                 return Err(SparqlLoadError::Store(f.error));
             }
@@ -11989,9 +11995,6 @@ impl Store {
                     })?;
                 let name = format!("gen-{n:04}");
                 let dir = root.join(&name);
-                #[cfg(any(windows, test))]
-                crate::fsutil::windows::require_unmarked(&dir)
-                    .map_err(|e| SparqlLoadError::Store(e.into()))?;
                 (dir, name, None)
             }
             None => {
@@ -12050,6 +12053,7 @@ impl Store {
         let mut runs_over_cap = false;
         let mut parsed = 0;
         self.failpoint("bulk-before-build-dir");
+        let mut created_dir = false;
         let built = (|| -> std::result::Result<_, SparqlLoadError> {
             let mut builder = if let Some(root) = &self.root {
                 // Fence creation of the branch-local build directory against forced
@@ -12063,9 +12067,10 @@ impl Store {
                         &self.branch_name(),
                     )));
                 }
-                if dir.exists() {
-                    std::fs::remove_dir_all(&dir).map_err(|e| SparqlLoadError::Store(e.into()))?;
-                }
+                // A generation that open could not set aside is not ours.
+                // Only a successful claim permits cleanup on a later error.
+                std::fs::create_dir(&dir).map_err(|e| SparqlLoadError::Store(e.into()))?;
+                created_dir = true;
                 Builder::admitted(&dir, bopts, self.bulk_pool()).map_err(SparqlLoadError::Store)?
             } else {
                 Builder::admitted(&dir, bopts, self.bulk_pool()).map_err(SparqlLoadError::Store)?
@@ -12183,7 +12188,7 @@ impl Store {
             }),
             Err(e) => {
                 // the unfinished generation's space is freed now, not at the next rebuild
-                if self.root.is_some() {
+                if created_dir {
                     let _ = std::fs::remove_dir_all(&dir);
                 }
                 if let Err(closed) = self.check_branch_writable() {
@@ -18760,6 +18765,54 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
         let store = Store::open(&root, StoreOptions::default()).unwrap();
         assert_eq!(store.snapshot().len(), 5);
         assert!(store.prefixes().contains_key("ex"));
+    }
+
+    #[test]
+    fn bulk_load_retries_after_failed_bulk_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Default::default()).unwrap();
+        fail_bulk_switch(&store, dir.path());
+        assert_eq!(store.load_base(&[src()]).unwrap(), 5);
+        assert_eq!(store.snapshot().len(), 5);
+        assert_eq!(validate_current_generation(dir.path()).unwrap(), "gen-0002");
+    }
+
+    #[test]
+    fn compaction_retries_after_failed_bulk_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Default::default()).unwrap();
+        fail_bulk_switch(&store, dir.path());
+        store.compact().unwrap();
+        assert!(store.snapshot().is_empty());
+        assert_eq!(validate_current_generation(dir.path()).unwrap(), "gen-0002");
+    }
+
+    fn fail_bulk_switch(store: &Store, root: &Path) {
+        // An empty head takes the direct bulk path. The blocker is encountered
+        // at the switch, after the candidate and its commit record are ready.
+        let blocker = root.join("CURRENT.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let err = store.load_base(&[src()]).unwrap_err();
+        assert!(
+            matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{err}"
+        );
+        std::fs::remove_dir(blocker).unwrap();
+        assert!(store.snapshot().is_empty());
+    }
+
+    #[test]
+    fn failed_bulk_switch_keeps_candidate_when_current_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Default::default()).unwrap();
+        // After the switch error the writer cannot verify which generation
+        // is published. Recovery must still have both candidates.
+        std::fs::rename(dir.path().join("CURRENT"), dir.path().join("saved")).unwrap();
+        fail_bulk_switch(&store, dir.path());
+        assert!(store.writer.lock().poisoned);
+        for name in ["gen-0001", "gen-0002"] {
+            assert!(dir.path().join(name).join("commit.json").is_file());
+        }
     }
 
     #[test]

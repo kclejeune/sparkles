@@ -1542,6 +1542,18 @@ fn newest_page_skips_an_oversized_older_body_and_accounts_for_offset_growth() {
 
 #[test]
 fn deletion_during_a_pinned_read_reports_a_history_conflict() {
+    // Windows cannot move the entire directory while the writer holds
+    // the tail open. Branch retirement can still move individual files.
+    check_pinned_deletion(|_, log| {
+        let inner = log.inner.lock();
+        assert!(inner.segs[1].sealed);
+        inner.segs[1].path.clone().unwrap()
+    });
+    #[cfg(not(windows))]
+    check_pinned_deletion(|root, _| root.join(CHANGES_DIR));
+}
+
+fn check_pinned_deletion(deleted: impl FnOnce(&Path, &ChangeLog) -> PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), options()).unwrap();
     fill(&store);
@@ -1554,8 +1566,7 @@ fn deletion_during_a_pinned_read_reports_a_history_conflict() {
             .changes
             .is_empty()
     );
-    // Remove the log as a dataset deletion would while the store is live.
-    std::fs::rename(dir.path().join(CHANGES_DIR), dir.path().join("deleted")).unwrap();
+    std::fs::rename(deleted(dir.path(), log), dir.path().join("deleted")).unwrap();
     assert!(matches!(pages.next(4096, usize::MAX, &mut |_| Ok(())),
         Err(Error::Conflict(message)) if message.contains("deleted")));
 }

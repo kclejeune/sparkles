@@ -96,6 +96,32 @@ pub(crate) fn retire_branch(dir: &Path, doomed: &Path) -> io::Result<()> {
 // name identifies the unpublished source until the final file moves.
 const RETIRING: &str = "commit.json.deleting";
 
+/// A set-aside name may already hold unrelated data. Unlike fs::rename,
+/// never ask Windows to replace it, even if it is a regular file.
+#[cfg(windows)]
+pub(crate) fn set_aside_generation(root: &Path, name: &str, aside: &str) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    // Resolve only the parent, preserving long paths and moving the leaf itself.
+    let root = root.canonicalize()?;
+    let wide = |leaf: &str| -> Vec<u16> {
+        root.join(leaf)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect()
+    };
+    let from = wide(name);
+    let to = wide(aside);
+    // SAFETY: both generated paths are NUL-terminated and live for the call.
+    // Zero flags rule out both replacement and copy/delete fallback.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Move the generation's publication record first. Once that succeeds
 /// history must forget the generation even if cleanup later stalls. A
 /// reader must never find a valid commit over a partially drained tree.
@@ -120,9 +146,8 @@ pub(crate) fn retire_generation(dir: &Path, doomed: &Path) -> io::Result<()> {
     }
 }
 
-// An open handle may have prevented settlement from moving an
-// unattributed generation aside. Do not let the next build erase it.
-pub(crate) fn require_unmarked(dir: &Path) -> io::Result<()> {
+// Never replace an earlier retirement record when unpublishing a generation.
+fn require_unmarked(dir: &Path) -> io::Result<()> {
     match dir.join(RETIRING).symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
