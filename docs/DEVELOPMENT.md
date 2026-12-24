@@ -1395,22 +1395,21 @@ manual **compatibility-features** input.
 |---|---|
 | Checks | Formatting of the Rust, UI, JavaScript and shell sources, shellcheck, the cited doc paths, the benchmark scripts' tests, the license notices, the generated TypeScript client against `docs/openapi.json`, the API compatibility inventory and checker fixtures, and the UI's build, type check and unit tests. It compiles small tooling fixtures and leaves the workspace crates unbuilt. |
 | Clippy | Clippy with warnings as errors on the workspace, on the formatter's wasm32 build and on the three binding crates with and without their default features. |
-| Build tests | `mbx nextest archive --locked --workspace` builds the workspace test targets and the debug `sparkles` binary directly in one Cargo graph and uploads three artifacts: the whole archive, a small archive of the binaries in `HEAVY_1`, `HEAVY_2` and `TIMING_BINARIES`, and the debug server binary. `scripts/ci-free-disk.sh` removes unused preinstalled toolchains from GitHub's runner when it has less than 60 GiB free and reports the least free disk the job reached. |
+| Build tests | Three jobs build disjoint parts of the workspace's tests with `scripts/ci-test-archive.sh` and upload a nextest archive each. `core` is `sparkles-core`, `owl` is `sparkles-owl`, and `rest` is every other package, the debug server binary and a small archive for the timing job. `scripts/ci-free-disk.sh` removes unused preinstalled toolchains from GitHub's runner when it has less than 60 GiB free and reports the least free disk the job reached. |
 | Windows storage | The store, disk, catalog and backup library tests run on `windows-2025`. |
 | Doctests | The workspace's doctests, which nextest does not run. They build in parallel with the test archive, so the test jobs do not wait for them. |
-| Test | Two heavy shards run the binaries with the slowest tests from the small archive. The `timing` shard runs the `timing` group of `.config/nextest.toml`, which needs a machine to itself. Six more shards split the other tests by count, and the `SPARKLES_TEST_SLICES` variable changes how many. |
+| Test | Each part has its own shards, which start as soon as that part's archive is ready and split its tests by count. The `timing` job runs the `timing` group of `.config/nextest.toml`, which needs a machine to itself. |
 | Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
 | Features | A manual run with **compatibility-features** checked runs six jobs through `scripts/test-features.sh`, compiling and testing the split server crates (`sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`, `sparkles-http`, `sparkles-server` and, when MCP features are selected, `sparkles-mcp` and `sparkles-assist`) with the default features off and one feature set each. They build apart from the archive and restore the test build's cache. |
 
-The Build tests job invokes `mbx nextest archive --locked --workspace` directly rather than
-running a separate `--lib --no-run` pre-pass. Splitting the server into `sparkles-openapi`,
-`sparkles-lsp`, `sparkles-runtime`, `sparkles-http`, `sparkles-mcp`, `sparkles-assist` and
-`sparkles-server` broke up the old monolithic server compilation, and removing the `--lib`
-barrier lets Cargo overlap small integration-test compiles with the long `sparkles-core`
-unit-test tail. The second archive command selects the heavy and timing binaries under the
-same packages, features and profile, reusing the compiled targets before packaging the thin
-`sparkles` binary. The job adds only 2 GiB of swap, where the Doctests job adds
-16 GiB, because a large swap lets overlapping compiles thrash for the whole job limit
+The unit tests of `sparkles-core` and of `sparkles-owl` each compile as one crate for minutes
+and use most of a runner's memory, so in one job they compile one after the other. The three
+parts compile them at the same time on separate runners. `rest` excludes exactly the packages
+of the other two parts, so a new package joins it without a change to the workflow. Built
+alone, `sparkles-core` would lose the features that other packages enable on it, so the script
+reads its workspace feature set from `mbx tree` and passes it to the build. Each part keeps its
+own caches, and the doctests and the feature jobs restore those of `rest`. Each build job
+adds only 2 GiB of swap, where the Doctests job adds 16 GiB, because a large swap lets overlapping compiles thrash for the whole job limit
 instead of ending in an out-of-memory kill with a log. GitHub's image may enable swap of
 its own, so the step prints the runner's memory and swap to record the total, and
 `scripts/ci-memory.sh` tracks RSS across the split graph to guide job-limit or staging
@@ -1484,8 +1483,6 @@ request, for a binding release tag and for a manual run with **github-hosted** c
 Short jobs such as Changes, Jena clients and the installed server smoke tests always run on
 GitHub's runners, as do arm64, macOS and every publishing job. The workflows treat each
 value as an opaque label, so any provider that registers runners for the repository works.
-`SPARKLES_TEST_SLICES` sets how many shards split the tests outside the heavy and timing
-shards, from 1 to 16, and defaults to 6.
 
 The test binaries find the server binary, the UI and their fixtures by paths fixed when
 they compile. When the build and a test shard run on runners with different checkout
@@ -1518,9 +1515,7 @@ day limit fails. To set it up, the owner of the repository runs these steps.
 3. Set `SPARKLES_RUNNER_LARGE` to `boat-xlarge` for server artifact candidates. It has
    16 vCPU and 32 GiB. Other jobs that use this variable can also use `boat-large`,
    with 8 vCPU and 16 GiB. Set these values under Settings, Secrets and variables,
-   Actions, Variables. `SPARKLES_RUNNER` can also be set to `boat` or `boat-large`. With
-   `SPARKLES_RUNNER` at `boat-large`, `SPARKLES_TEST_SLICES` at 2 gives about the same
-   shard times as four 4-vCPU shards with two fewer jobs.
+   Actions, Variables. `SPARKLES_RUNNER` can also be set to `boat` or `boat-large`.
 
 Fork pull requests never reach Boat, because every label expression falls back
 to `ubuntu-24.04` unless the pull request's head repository is this one.
@@ -1541,8 +1536,8 @@ compiles every workspace crate again. The rust-cache key holds the job kind, the
 version, the root workspace's lock file and manifests and the Cargo, Rust and Boxington
 environment variables. The cleanup before a save keeps the root workspace's dependencies,
 so the binding crates' own dependencies come from the object store below instead. Clippy
-keeps one cache for each platform. Build tests keeps another, which the doctests and the
-manual feature jobs restore without saving. The manual arm64 and macOS test jobs keep a
+keeps one cache for each platform. Each Build tests part keeps another, and the doctests and
+the manual feature jobs restore that of `rest` without saving. The manual arm64 and macOS test jobs keep a
 cache for their own platform. A run saves only on `main` and only when no entry has its
 exact key, so a new entry appears when the lock file, the manifests or the toolchain
 change. `MBX_BUILD_SCRIPT_EXECUTION` is 0, because Boxington's build-script launchers
