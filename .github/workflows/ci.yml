@@ -73,8 +73,9 @@ permissions:
 
 # On main a running check finishes, and only the newest push waits behind it, so a burst of
 # pushes tests its last commit rather than every one. That run compares with the last push
-# whose run reached the checks (scripts/ci-main-base.py), so it covers the replaced ones. A
-# manual run on main has a group of its own. Pull request updates supersede earlier checks.
+# whose run passed the API inventory check (scripts/ci-main-base.py), so it covers the
+# replaced ones. A manual run on main has a group of its own. Pull request updates
+# supersede earlier checks.
 concurrency:
   group: ci-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_id || 'latest' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -117,7 +118,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      rust: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.base.outputs.base == '') || steps.filter.outputs.rust == 'true' }}
+      rust: ${{ github.event_name == 'workflow_dispatch' || steps.base.outputs.accepted == 'true' || steps.filter.outputs.rust == 'true' }}
       base: ${{ steps.base.outputs.base }}
       shards: ${{ steps.shards.outputs.shards }}
     steps:
@@ -141,7 +142,8 @@ jobs:
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-main-base.py --repo "$GITHUB_REPOSITORY" --run-number "$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          ACCEPTED: ${{ vars.CI_MAIN_ACCEPTED_BASE }}
+        run: python3 scripts/ci-main-base.py --repo "$GITHUB_REPOSITORY" --run-number "$GITHUB_RUN_NUMBER" --accepted "$ACCEPTED" >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -192,7 +194,7 @@ jobs:
       - name: API compatibility inventory and fixtures
         if: ${{ !cancelled() }}
         env:
-          API_BASE_REF: ${{ github.event.pull_request.base.sha || needs.changes.outputs.base || github.event.before }}
+          API_BASE_REF: ${{ github.event.pull_request.base.sha || needs.changes.outputs.base }}
         run: |
           # BEGIN API EVENT BASE FETCH
           if [ -n "$API_BASE_REF" ]; then
