@@ -26,8 +26,8 @@ case $part in
   core)
     # Alone, sparkles-core builds with fewer features than beside the packages that use it.
     # The build takes the features the workspace gives it, so the same tests compile.
-    features=$(mbx tree --locked --workspace -e normal,build,dev --prefix none -f '{p}|{f}' \
-      | sed -n 's/^sparkles-core v[^|]*|\([^ ]*\).*/\1/p' | sort -u)
+    features=$(mbx tree --locked --workspace -e normal,build,dev --prefix none -f '{p}|{f}' |
+      sed -n 's/^sparkles-core v[^|]*|\([^ ]*\).*/\1/p' | sort -u)
     if [ -z "$features" ] || [ "$(wc -l <<< "$features")" -ne 1 ]; then
       echo "expected one feature set for sparkles-core in the workspace, got: '$features'" >&2
       exit 1
