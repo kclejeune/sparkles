@@ -81,13 +81,52 @@ Non-goals:
 | `notification.test` | server | A server administrator asks for a test | Never deduplicated |
 | `backup.verify.failed` | server | A verification fails or finds a damaged backup | At most every `repeatEvery` per repository, until the damaged backups and failed verifications are resolved (Outcome) |
 | `backup.gc.failed` | server | A GC fails or a policy cannot start one | At most every `repeatEvery` per repository, until a GC that deletes succeeds |
-| `backup.overdue` | server | An enabled policy missed two scheduled instants since its last success | At most every `repeatEvery` per policy, until it succeeds |
+| `backup.overdue` | server | An enabled policy missed two scheduled instants since its last success, or since it was enabled when it has no success yet | At most every `repeatEvery` per policy, until it succeeds |
+| `repository.refresh.failed` | dataset | The background refresh of a backup repository that an enabled policy backs the dataset up into fails `backup.refresh.notifyAfterFailures` consecutive times | At most every `repeatEvery` per repository and dataset, until a refresh of the repository succeeds |
 | `entity.changed` | dataset | A batch window of a watch owner's matches in a dataset closes ([U12](U12-ontology-workbench/SPEC.md#watches)) | Never deduplicated. It goes only to the owner, through email channels with `watchers`, and no route carries it |
 
 An open review branch is a branch whose name the memory inbox treats as review work
 (`ingest.`, `review.`, `consolidation.` and `proposals.` branches) and that has commits
 of its own that `main` does not have. Its age is the time since the branch was created.
 This is what a scheduled consolidation waits for when it reports `pending-review`.
+
+**`backup.overdue`.** The missed instants are counted from an anchor. The anchor is the
+policy's last success when it has one, and otherwise the time from which the policy has
+been enabled on its present schedule. The event fires when no run of the policy is going
+on and the time is past the second scheduled instant after the anchor. An instant counts
+whether its run failed, was skipped or never started, so a new policy whose runs are all
+skipped for a full task queue is reported.
+
+- The enabled time is set when the policy is created enabled, when it is enabled again,
+  and when its schedule or time zone changes. A disabled policy has none and is never
+  overdue. A policy that the server sees for the first time, such as one from the backup
+  config file or from a release that did not record the time, counts from that moment.
+- The enabled time is kept with the scheduler's state in `policy-state.json`, so a
+  restart does not start the count again.
+- The condition clears when the policy succeeds, is disabled or removed, or is otherwise
+  no longer past the second instant.
+
+**`repository.refresh.failed`.** The server reads each backup repository's marker, totals
+and last GC in the background, at the start, after a reload of the backup configuration,
+after the operations that change the repository and when its page is read. One such read
+is a refresh.
+
+- A refresh fails when the repository cannot be opened or when its totals or its last GC
+  cannot be read. A refresh that a change of the repository's configuration overtakes, or
+  that is cancelled, counts neither as a failure nor as a success. Refreshes may overlap,
+  and one that started before another whose result is already counted is ignored.
+- The failures of a repository are counted in the process. A success sets the count to
+  zero, and a restart does too.
+- A repository concerns a dataset when an enabled backup policy selects the dataset and
+  names the repository. At each failed refresh the event is raised for every such dataset
+  whose `backup.refresh.notifyAfterFailures` (§5.4) is at most the count. A dataset
+  without the setting sends none, which is the default.
+- The key is `repository.refresh.failed/{repository}/{dataset}`, and the interval is the
+  `repeatEvery` of the kind. A success clears the keys of the repository. The minute's
+  check clears the key of a dataset that the repository no longer concerns or that no
+  longer has the setting.
+- The event does not start refreshes of its own, so a repeat comes with the first failed
+  refresh after the interval.
 
 Failed maintenance tasks, failed embeddings and replication lag are candidates for
 later event types. Each new type needs a name, a scope, a trigger and a repeat rule in
@@ -277,6 +316,16 @@ is the shortest time between two notifications about the same dataset and defaul
 the `repeatEvery` of the `notifications` kind. Both are durations such as `12h` or `2d`,
 at least one hour. Like every dataset setting, both can be declared in the settings file
 for every dataset or one, and locked there.
+
+The dataset kind `backup` holds the threshold of `repository.refresh.failed`.
+
+```json
+{ "refresh": { "notifyAfterFailures": 3 } }
+```
+
+`notifyAfterFailures` is a whole number from 1 to 1000. Without it the dataset sends no
+such event. The event is sent once per dataset, so a value in the settings file's
+`defaults` sends one for each dataset that a policy backs up into the failing repository.
 
 ## 6. Delivery
 
