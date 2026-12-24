@@ -2867,6 +2867,16 @@ fn post_commit_reconciliation_cancels_during_cold_changelog_index_read() {
     assert!(held.contains(&proposed.hold.unwrap()));
 }
 
+// Post-commit reconciliation uses a nonblocking log read. Flush the proposal
+// before the sweep so the background writer cannot hold the log lock during it.
+fn flush_before_reconciliation(origin: &Dataset) {
+    origin.store().change_log().unwrap().set_background(false);
+    origin.store().set_failpoint(
+        "evidence-committed",
+        Some(Arc::new(|store| store.flush_change_log().unwrap())),
+    );
+}
+
 #[test]
 fn post_commit_reconciliation_cancels_during_large_changelog_record_read() {
     use sparkles::store::{ChangeLogReadEvent, StoreOptions, set_changelog_read_observer};
@@ -2891,6 +2901,7 @@ fn post_commit_reconciliation_cancels_during_large_changelog_record_read() {
     .unwrap();
     let origin = catalog.create("origin", &Default::default()).unwrap();
     let target = catalog.create("target", &Default::default()).unwrap();
+    flush_before_reconciliation(&origin);
     configured(&origin);
     let fact = with_fact(&target);
     let foreign_orphan = uuid::Uuid::from_u128(1);
@@ -3026,6 +3037,7 @@ fn post_commit_reconciliation_stops_during_warm_candidate_traversal() {
         .unwrap();
         let origin = catalog.create("origin", &Default::default()).unwrap();
         let target = catalog.create("target", &Default::default()).unwrap();
+        flush_before_reconciliation(&origin);
         configured(&origin);
         let fact = with_fact(&target);
         let foreign_sparse = uuid::Uuid::from_u128(1);
@@ -3191,6 +3203,7 @@ fn post_commit_reconciliation_stops_during_warm_candidate_traversal() {
     .unwrap();
     let origin = catalog.create("origin", &Default::default()).unwrap();
     let target = catalog.create("target", &Default::default()).unwrap();
+    flush_before_reconciliation(&origin);
     configured(&origin);
     let fact = with_fact(&target);
     let foreign_missing = uuid::Uuid::from_u128(10);
