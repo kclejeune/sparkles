@@ -99,10 +99,31 @@ def bm25(chunk_list, query, k=8, k1=1.2, b=0.75):
     return [chunk_list[i] for _, i in sorted(scores)[:k]]
 
 
+def marker_spans(text):
+    """Scan bracket pairs like Ask's prompts::markers. Each holds one trimmed u64."""
+    end = 0
+    while (start := text.find("[", end)) >= 0:
+        close = text.find("]", start + 1)
+        if close < 0:
+            break
+        end = close + 1
+        number = text[start + 1 : close].strip()
+        if not re.fullmatch(r"\+?[0-9]+", number):
+            continue
+        digits = number.removeprefix("+").lstrip("0") or "0"
+        if len(digits) <= 20 and int(digits) < 2**64:
+            yield start, end, int(digits)
+
+
 def strip_markers(text):
-    """An answer without its citation markers, such as [2] or [1, 3], so the judge
-    compares what the answers say and not how each mode cites."""
-    return re.sub(r"\s*\[\d+(?:\s*,\s*\d+)*\]", "", text or "").strip()
+    """Remove the citation markers before comparing answers."""
+    text = text or ""
+    parts, start = [], 0
+    for left, right, _ in marker_spans(text):
+        parts.append(text[start:left].rstrip())
+        start = right
+    parts.append(text[start:])
+    return "".join(parts).strip()
 
 
 def judge_scores(verdicts):

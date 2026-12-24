@@ -169,6 +169,18 @@ def load_run(path):
         raise Invalid("positive integers required")
     run.setdefault("buildModel", run.get("answerModel"))
     run["providers"] = wallets(run)
+    # With no reasoning effort the CLI sends max_tokens. Both chat proxies
+    # require max_completion_tokens even when preflight itself succeeds.
+    if run["providers"].keys() & {"openai", "gemini"} and run.get("effort") not in (
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    ):
+        raise Invalid("OpenAI and Gemini runs require a valid reasoning effort")
     for key in WALLET:
         run.pop(key, None)
     if run["judgeModel"] == run["answerModel"]:
@@ -466,33 +478,38 @@ def answered_locally(out):
     )
 
 
-MARKER = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
-
-
 def claims(text):
-    """The sentences of an answer with the point numbers each one cites. A marker after
-    the closing punctuation belongs to the sentence before it."""
+    """Associate markers after closing punctuation with the preceding sentence."""
     out = []
-
-    def numbers(markers):
-        return [int(n) for g in MARKER.findall(markers) for n in re.split(r"\s*,\s*", g)]
-
     for part in re.split(r"(?<=[.!?])\s+", (text or "").strip()):
-        lead = re.match(r"(?:\[\d+(?:\s*,\s*\d+)*\]\s*)+", part)
-        if lead and out:
-            out[-1]["points"] += numbers(lead.group())
-            part = part[lead.end() :]
-        if not part.strip():
-            continue
-        sentence = re.sub(r"\s+([.!?,;:])", r"\1", MARKER.sub("", part)).strip()
-        out.append({"sentence": sentence, "points": numbers(part)})
+        points = []
+        start = 0
+        for left, right, n in es.marker_spans(part):
+            if out and not part[start:left].strip():
+                target = out[-1]["points"]
+                start = right
+            else:
+                target = points
+            if n not in target:
+                target.append(n)
+        sentence = es.strip_markers(part[start:])
+        if sentence:
+            out.append({"sentence": sentence, "points": points})
     return out
+
+
+def cited_point_index(out):
+    """Ask returns all kept points, including points the summary never cited."""
+    citations = {
+        n for n in (out.get("summary") or {}).get("citations") or [] if type(n) is int and n > 0
+    }
+    return {p["n"]: p for p in out.get("points") or [] if p.get("n") in citations}
 
 
 def cited_points(out):
     """Whether every marker of a global answer resolves to a point, every such point
     to findings, and every finding to citations."""
-    points = {p.get("n"): p for p in out.get("points") or []}
+    points = cited_point_index(out)
     finds = {f.get("iri"): f for r in out.get("reports") or [] for f in r.get("findings") or []}
     marks = [n for c in claims((out.get("summary") or {}).get("text")) for n in c["points"]]
     unlinked = [
@@ -506,7 +523,7 @@ def cited_points(out):
         "mode": out.get("mode"),
         "markers": len(marks),
         "unlinked": len(unlinked),
-        "points": len(points),
+        "points": len(out.get("points") or []),
         "reports": len(out.get("reports") or []),
     }
 
@@ -1043,7 +1060,7 @@ def citation_check(h, db, question, out):
     and the facts those findings cite, resolved through child findings. Returns the
     verdicts, the cited facts with whether each exists, and whether the judge gave
     exactly one verdict per claim."""
-    points = {p.get("n"): p for p in out.get("points") or []}
+    points = cited_point_index(out)
     finds = {f.get("iri"): f for r in out.get("reports") or [] for f in r.get("findings") or []}
     items, facts = [], []
     for c in claims((out.get("summary") or {}).get("text")):

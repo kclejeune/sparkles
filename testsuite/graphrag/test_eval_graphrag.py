@@ -70,15 +70,15 @@ def split_run():
         generatorModel="claude-sonnet-5-6",
         dataset={
             "files": [
-                "testsuite/ask/packs/" + name
-                for name in (
-                    "multi-domain-bridges.trig",
-                    "agent-context.trig",
-                    "software-sbom.ttl",
-                    "bio-kg.ttl",
-                    "cyber-cti.trig",
-                    "ecommerce-stress.ttl",
-                )
+                "testsuite/memory/agent-memory/ontology/v1/ops-memory.ttl",
+                "testsuite/memory/agent-memory/data/entities.ttl",
+                "testsuite/memory/agent-memory/data/claims-dataset.trig",
+                "testsuite/ask/packs/agent-context.trig",
+                "testsuite/ask/packs/software-sbom.ttl",
+                "testsuite/ask/packs/bio-kg.ttl",
+                "testsuite/ask/packs/cyber-cti.trig",
+                "testsuite/ask/packs/ecommerce-stress.ttl",
+                "testsuite/ask/packs/multi-domain-bridges.trig",
             ],
             "localQuestionsFile": "testsuite/ask/packs/multi-domain-combined.json",
         },
@@ -105,6 +105,23 @@ class RunFile(unittest.TestCase):
         self.assertEqual(chunks, [])
         run["dataset"] = {"files": "testsuite/ask/packs/bio-kg.ttl"}
         self.assertEqual(harness.evaluation_data(run), ([], []))
+
+    def test_combined_pack_uses_every_declared_graph(self):
+        dataset = split_run()["dataset"]
+        pack = ROOT / dataset["localQuestionsFile"]
+        declared = [(pack.parent / path).resolve() for path in json.loads(pack.read_text())["data"]]
+        self.assertCountEqual([ROOT / path for path in dataset["files"]], declared)
+        guide = (HERE / "README.md").read_text().split("## Other datasets", 1)[1]
+        example = json.loads(guide.split("```json", 1)[1].split("```", 1)[0])
+        self.assertEqual(example["dataset"], dataset)
+
+    def test_chat_models_require_an_effort_before_preflight(self):
+        for answer, judge in (("gpt-6-luna", "gpt-6.1-terra"), ("gemini-4-neon", "gemini-4-hydrogen")):
+            run = dict(RUN, answerModel=answer, judgeModel=judge, generatorModel=judge)
+            self.load(run)
+            with self.subTest(answer=answer), self.assertRaisesRegex(Invalid, "effort"):
+                self.load(dict(run, effort=None))
+        self.assertIsNone(self.load(dict(RUN, effort=None))["effort"])
 
     def test_wallets_match_the_model_families(self):
         for name in ("gemini", "openai"):
@@ -280,7 +297,7 @@ class Statistics(unittest.TestCase):
 
     def test_markers_are_stripped(self):
         self.assertEqual(
-            es.strip_markers("Work is on storage [2] and caching [1, 3]."),
+            es.strip_markers("Work is on storage [2] and caching [ 1 ] [ 3 ]."),
             "Work is on storage and caching.",
         )
 
@@ -350,13 +367,39 @@ class Statistics(unittest.TestCase):
 class Answers(unittest.TestCase):
     def test_a_marker_after_the_full_stop_belongs_to_the_sentence_before(self):
         self.assertEqual(
-            harness.claims("Storage builds. [1] Research builds [2, 3]. No marker here."),
+            harness.claims("Storage builds. [ 1 ] Research builds [ 2 ] [ 3 ]. No marker here."),
             [
                 {"sentence": "Storage builds.", "points": [1]},
                 {"sentence": "Research builds.", "points": [2, 3]},
                 {"sentence": "No marker here.", "points": []},
             ],
         )
+
+    def test_coverage_requires_ask_markers_and_summary_citations(self):
+        h = SimpleNamespace(
+            run=RUN,
+            evidence={
+                ("db", iri): [{"fact": iri, "found": True, "community": iri}] for iri in ("a", "b")
+            },
+            call=lambda *args, **kwargs: {"claims": [{"n": 1, "supported": "yes"}]},
+        )
+        out = {
+            "points": [{"n": 1, "findings": ["a"]}, {"n": 2, "findings": ["b"]}],
+            "reports": [{"findings": [{"iri": iri, "cites": ["fact"]} for iri in ("a", "b")]}],
+        }
+        for text, citations, count, unlinked, covered in (
+            ("Two groups. [ 1 ] [ 2 ]", [1, 2], 2, 0, 1),
+            ("Two groups [1, 2].", [1, 2], 0, 0, 0),
+            ("Two groups [ 1 ] [ 2 ].", [1], 2, 1, 0),
+        ):
+            with self.subTest(text=text):
+                out["summary"] = {"text": text, "citations": citations}
+                links = harness.cited_points(out)
+                self.assertEqual((links["markers"], links["unlinked"]), (count, unlinked))
+                checked = harness.citation_check(h, "db", "question", out)
+                scores = harness.grounding_scores([checked])
+                self.assertEqual(scores["crossCommunityCoverage"], covered)
+                self.assertEqual(scores["claimSupportRate"], covered)
 
     def test_an_ask_that_chose_no_scope_is_unclassified(self):
         def mode(**kw):

@@ -61,14 +61,17 @@ fn call(
     provider: &str,
     a: &BuildAdmission,
 ) -> Result<crate::models::Answer, crate::models::Failure> {
+    let pair = pair(provider);
+    let prompt = Prompt::plain("system text", "user text");
     m.call_prompt(
         Some(Role::Community),
-        &pair(provider),
-        &Prompt::plain("system text", "user text"),
+        &pair,
+        &prompt,
         &schema(),
         Instant::now() + Duration::from_secs(10),
         CallOptions {
             admission: Some(a),
+            prompt_cache_key: crate::ask::shared_cache_key(m, &pair, "org", &prompt),
             ..Default::default()
         },
     )
@@ -542,6 +545,35 @@ fn an_outbound_refusal_keeps_the_reservation() {
     let f = call(&m, "p", &a).unwrap_err();
     assert_eq!(f.error.code(), "outbound-refused", "{:?}", f.error);
     assert_eq!(l.build_used(), 100 + u64::from(MAX_OUT));
+}
+
+#[test]
+fn openai_cache_writes_fit_the_exact_reservation() {
+    let mock = MockModel::start(|_, _| {
+        let mut reply = mock::openai(r#"{"query":"ASK {}"}"#);
+        reply["usage"] = json!({
+            "prompt_tokens": 100, "completion_tokens": MAX_OUT,
+            "prompt_tokens_details": {"cache_write_tokens": 100}
+        });
+        (200, reply)
+    });
+    let m = models(json!({ "p": { "kind": "openai", "endpoint": mock.url(),
+        "headers": { "X-Sparkles-Upstream": "api.openai.com" } } }));
+    let mut tokenizers = Tokenizers::default();
+    tokenizers.insert("p", "m1", Arc::new(Fixed));
+    let price = 125 + u64::from(MAX_OUT);
+    let l = ledger(price, price);
+    let a = BuildAdmission::new(l.clone(), tokenizers.clone(), &budget(false));
+    call(&m, "p", &a).unwrap();
+    assert_eq!(a.bounds()[0].source, Source::ExactLocal);
+    assert!(mock.requests()[0].body["prompt_cache_key"].is_string());
+    assert_eq!(l.anomaly(), None);
+    assert_eq!(l.build_used(), price);
+
+    let tight = BuildAdmission::new(ledger(price - 1, price), tokenizers, &budget(false));
+    let refused = call(&m, "p", &tight).unwrap_err();
+    assert_eq!(refused.error.code(), "budget-exceeded");
+    assert_eq!(mock.requests().len(), 1);
 }
 
 /// A prompt whose prefixes go to the provider's cache reserves its bound at the price of

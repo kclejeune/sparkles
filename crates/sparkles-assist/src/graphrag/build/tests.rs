@@ -1006,9 +1006,14 @@ async fn the_estimate_counts_the_cache_write_price() {
             cancel: Arc::new(AtomicBool::new(false)),
             limits: Default::default(),
         };
-        let estimate = |caching: Value| {
+        let estimate = |kind: &str, caching: Value| {
+            let headers = if kind == "openai" {
+                json!({"X-Sparkles-Upstream": "api.openai.com"})
+            } else {
+                json!({})
+            };
             let cfg = json!({
-                "providers": { "p": { "kind": "anthropic", "endpoint": url,
+                "providers": { "p": { "kind": kind, "endpoint": url, "headers": headers,
                     "allowedModels": ["m"], "structuredOutput": "json-schema",
                     "promptCaching": caching } },
                 "roles": { "community": [{ "provider": "p", "model": "m" }] }
@@ -1026,8 +1031,8 @@ async fn the_estimate_counts_the_cache_write_price() {
             let plans = r.plan(&prep, &BuildState::default());
             r.estimate(&models, &pairs, &prep, &plans)
         };
-        let plain = estimate(json!({ "enabled": false }));
-        let hour = estimate(json!({ "ttl": "1h" }));
+        let plain = estimate("anthropic", json!({ "enabled": false }));
+        let hour = estimate("anthropic", json!({ "ttl": "1h" }));
         let n = |v: &Value, k: &str| v[k].as_u64().unwrap();
         let out = n(&plain, "outputLimit") * n(&plain, "requests");
         assert!(n(&plain, "requests") > 0, "{plain}");
@@ -1036,9 +1041,13 @@ async fn the_estimate_counts_the_cache_write_price() {
             2 * (n(&plain, "tokens") - out) + out,
             "{hour} {plain}"
         );
-        let five = estimate(json!({}));
+        let five = estimate("anthropic", json!({}));
         assert!(n(&five, "tokens") > n(&plain, "tokens"), "{five}");
         assert!(n(&five, "tokens") < n(&hour, "tokens"), "{five}");
+        let openai = estimate("openai", json!({}));
+        let disabled = estimate("openai", json!({ "enabled": false }));
+        assert_eq!(openai["tokens"], five["tokens"]);
+        assert_eq!(disabled["tokens"], plain["tokens"]);
     })
     .await
     .unwrap();

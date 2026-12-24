@@ -19,15 +19,20 @@
 //! build admits no further attempt.
 
 use super::settings::{Budget, ByteBound};
-use crate::models::CallError;
-use crate::models::Kind;
 use crate::models::admission::{Admission, Attempt, Settle, Ticket, Usage};
+use crate::models::{CacheTtl, CallError, Kind};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// OpenAI reports writes for keyed prompts in the same price class as
+/// Anthropic's five-minute writes. This only selects a budget multiplier.
+pub(super) fn cache_write_tier(ttl: Option<CacheTtl>, keyed: bool) -> Option<CacheTtl> {
+    ttl.or(keyed.then_some(CacheTtl::FiveMinutes))
+}
 
 /// The byte bound of a request: its serialized length in bytes times the kind's
 /// multiplier, plus the framing allowance for each message and the system text, and the
@@ -507,7 +512,8 @@ impl Admission for BuildAdmission {
             live()?;
         }
         // a cached prefix can be charged a cache write for every input token
-        let tokens = crate::models::admission::input_budget_bound(bound.tokens, a.cache_ttl)
+        let tier = cache_write_tier(a.cache_ttl, a.body.get("prompt_cache_key").is_some());
+        let tokens = crate::models::admission::input_budget_bound(bound.tokens, tier)
             .checked_add(output)
             .ok_or_else(|| {
                 CallError::Admission(

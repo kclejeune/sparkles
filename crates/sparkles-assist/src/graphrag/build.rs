@@ -14,7 +14,7 @@
 //! compares the facts a leaf's report was written from, as recorded digests, with the
 //! facts it reads now, rather than reading the change feed (§5).
 
-use super::budget::{BuildAdmission, Ledger, Tokenizers, checked_byte_bound};
+use super::budget::{BuildAdmission, Ledger, Tokenizers, cache_write_tier, checked_byte_bound};
 use super::evidence::{Evidence, EvidenceCheck, Limits, RunPolicy, TripleKey};
 use super::guard::{CaptureInput, Footprint, capture};
 use super::hierarchy;
@@ -3233,18 +3233,17 @@ impl Run<'_> {
         let schema = report::schema();
         let system = system_text(&self.settings.language);
         let pair = &pairs[0];
-        let kind = models
-            .provider(&pair.provider)
-            .map_or("openai", |p| p.kind.as_str());
+        let provider = models.provider(&pair.provider);
+        let kind = provider.map_or("openai", |p| p.kind.as_str());
         // the output limit the request will carry: the pair's own, else the model's
         let out = pair
             .max_output_tokens
             .or_else(|| models.resolved(pair).map(|r| r.max_output_tokens))
             .map_or(0, u64::from);
         let bb = self.settings.budget.byte_bound_of(kind);
-        // the community role marks its system text for the provider's cache, so each
-        // attempt reserves its input at the write price of the provider's TTL (§3.5)
-        let ttl = models.provider(&pair.provider).and_then(|p| p.cache_ttl());
+        // Community prompts mark the system text and send a routing key when accepted.
+        let tier = provider
+            .and_then(|p| cache_write_tier(p.cache_ttl(), p.accepts_prompt_cache_key(&pair.model)));
         let fixed = system.len() + schema.schema.to_string().len() + ENVELOPE_BYTES;
         let mut tokens = 0u64;
         let mut requests = 0usize;
@@ -3271,7 +3270,7 @@ impl Run<'_> {
             if !n.leaf() {
                 input = input.saturating_add(out.saturating_mul(n.children.len() as u64));
             }
-            let t = crate::models::admission::input_budget_bound(input, ttl).saturating_add(out);
+            let t = crate::models::admission::input_budget_bound(input, tier).saturating_add(out);
             tokens = tokens.saturating_add(t);
         }
         json!({

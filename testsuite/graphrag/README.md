@@ -38,13 +38,16 @@ and directness, without citation markers, and the report gives each pair's win r
 is swapped. The phase also measures the classification of §7.1 on the global questions and
 a fixed sample of answerable local questions in `auto` mode, where an Ask that never chose a
 scope, because it stopped at a mention clarification before the draft or at an error, counts as
-unclassified. A clarification that the draft asks keeps the scope the draft chose. It checks the citations of every global answer. Each
-sentence takes the markers that follow it, the findings of its points are resolved through
-child findings to the facts they cite, every cited fact is looked up in the projection,
-and the judge rates each claim against that evidence, with a missing fact marked as not in
-the data. A claim is valid when the judge finds it supported and every fact behind it
-exists. A reply that does not give exactly
-one verdict per claim is asked once more and otherwise counted as incomplete. The phase
+unclassified. A clarification that the draft asks keeps the scope the draft chose.
+
+The harness checks the citations of every global answer. A sentence takes the
+markers that follow it. Each marker must name one point in
+`summary.citations`. Ask accepts `[ 1 ] [ 2 ]` and ignores comma lists such as `[1, 2]`.
+The harness resolves each point through child findings to its facts and checks each
+fact against the projection. The judge rates the claim against that evidence, with
+missing facts marked as absent. A claim is valid when the judge finds it supported
+and every fact behind it exists. A reply that does not give exactly one verdict per
+claim is asked once more and otherwise counted as incomplete. The phase
 also records latency and build tokens, and it refuses a questions file without a global
 question before any paid request. The demo graph is
 `testsuite/ask/org.ttl` with the gold facts of the labelled sample folded in, as if the
@@ -114,7 +117,9 @@ Each ledger lives in a separate directory. One billion nanodollars equals one US
 }
 ```
 
-Only providers used by selected phases run preflight. The harness reads
+Runs that include OpenAI or Gemini require a non-null `effort`, such as `"medium"`.
+The harness checks this before preflight. Only providers used by selected phases
+run preflight. The harness reads
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` for those providers.
 Child processes receive only short-lived loopback tokens. The harness sums the
 projected costs of roles sharing a provider before checking its remaining balance.
@@ -133,12 +138,15 @@ For example, the following fragment combines Ask packs.
 {
   "dataset": {
     "files": [
-      "testsuite/ask/packs/multi-domain-bridges.trig",
+      "testsuite/memory/agent-memory/ontology/v1/ops-memory.ttl",
+      "testsuite/memory/agent-memory/data/entities.ttl",
+      "testsuite/memory/agent-memory/data/claims-dataset.trig",
+      "testsuite/ask/packs/agent-context.trig",
+      "testsuite/ask/packs/software-sbom.ttl",
       "testsuite/ask/packs/bio-kg.ttl",
       "testsuite/ask/packs/cyber-cti.trig",
-      "testsuite/ask/packs/software-sbom.ttl",
       "testsuite/ask/packs/ecommerce-stress.ttl",
-      "testsuite/ask/packs/agent-context.trig"
+      "testsuite/ask/packs/multi-domain-bridges.trig"
     ],
     "localQuestionsFile": "testsuite/ask/packs/multi-domain-combined.json"
   },

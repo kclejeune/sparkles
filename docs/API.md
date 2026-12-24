@@ -16739,10 +16739,11 @@ For Claude Opus 5.5 and Sonnet 5.5 the default read estimate uses 0.05 times the
 input price and for Claude Fable 5.1 it uses 0.025 times. On their respective
 endpoints GPT-6.1 Terra and Sol, GPT-6.2 Sol, Gemini 4 Hydrogen and Neon and Gemini
 Helium use 0.05 times. Token budgets still count a read at 0.1. Sparkles subtracts
-OpenAI's `prompt_tokens_details.cached_tokens` from the inclusive prompt count
-before charging uncached input.
-A GraphRAG build reserves a cached attempt's input at the write price, so a cap holds
-however the provider splits the prompt between the classes.
+OpenAI's `prompt_tokens_details.cached_tokens` and `cache_write_tokens` from the
+inclusive prompt count before charging uncached input. A GraphRAG build estimates
+and reserves the entire input at the write price for each cached attempt. OpenAI
+requests with a `prompt_cache_key` reserve 1.25 tokens per input token. The
+output limit is added once at its usual rate.
 
 **Sampling parameters.** `temperature` is sent to an `anthropic` provider only when the
 configuration sets it. Claude Opus 5.5 refuses any `temperature` with `400`, Sonnet 5.5
