@@ -6392,6 +6392,28 @@ mod tests {
             .is_none()
         );
         assert_eq!(retry.live(), live);
+
+        // Allocation failure after meter admission must fall back cleanly and
+        // refund both scratch and payload charges.
+        let _alloc_lock = reconstruct::FAIL_LEVEL_ALLOC_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        reconstruct::IN_ALLOC_FAIL_TEST.with(|f| f.set(true));
+        for nth in [1usize, 2, 3, 7, 12] {
+            let alloc_fail = Meter::new_with_live(Some(&accept), live);
+            reconstruct::FAIL_LEVEL_ALLOC.store(nth, std::sync::atomic::Ordering::Release);
+            let res = reconstruct::targets(
+                &dag,
+                (&[false; 2 * GROUP], &cols),
+                (&[], &[]),
+                &alloc_fail,
+                &limits,
+            );
+            reconstruct::FAIL_LEVEL_ALLOC.store(0, std::sync::atomic::Ordering::Release);
+            assert!(res.is_none(), "nth={nth} must fall back on alloc failure");
+            assert_eq!(alloc_fail.live(), live, "nth={nth} must refund all charges");
+        }
+        reconstruct::IN_ALLOC_FAIL_TEST.with(|f| f.set(false));
     }
 
     #[test]

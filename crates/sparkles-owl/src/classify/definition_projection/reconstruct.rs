@@ -490,6 +490,42 @@ fn intersection<'r>(
     Some(count)
 }
 
+#[cfg(test)]
+pub(super) static FAIL_LEVEL_ALLOC: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(super) static FAIL_LEVEL_ALLOC_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+#[cfg(test)]
+thread_local! {
+    pub(super) static IN_ALLOC_FAIL_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn try_vec_exact<T>(cap: usize) -> Option<Vec<T>> {
+    #[cfg(test)]
+    {
+        let mut cur = FAIL_LEVEL_ALLOC.load(std::sync::atomic::Ordering::Acquire);
+        while cur != 0 {
+            match FAIL_LEVEL_ALLOC.compare_exchange_weak(
+                cur,
+                cur - 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if cur == 1 {
+                        return None;
+                    }
+                    break;
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(cap).ok()?;
+    Some(vec)
+}
+
 fn level<'a, 'm, 'r>(
     n: usize,
     kids: impl Fn(usize) -> &'r [u32] + Sync,
@@ -497,12 +533,22 @@ fn level<'a, 'm, 'r>(
     meter: &'a Meter<'m>,
     limits: &Limits,
 ) -> Option<Level<'a, 'm>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(test)]
+    let _alloc_test_guard = (!IN_ALLOC_FAIL_TEST.with(std::cell::Cell::get)).then(|| {
+        FAIL_LEVEL_ALLOC_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    });
+
     let threads = workers(limits, n);
     if threads == 1 {
         return None;
     }
     let headers = MeterGuard::admit(meter, n.checked_mul(size_of::<(bool, Vec<u32>)>())?)?;
-    let mut rows = vec![(false, Vec::new()); n];
+    let mut rows = try_vec_exact(n)?;
+    rows.resize_with(n, || (false, Vec::new()));
     let operands = |i| kids(i).iter().copied().filter_map(&input);
     // Both passes read the same sealed inputs. Charge one cursor per child
     // per worker, then admit only the IDs that survive the intersection.
@@ -512,36 +558,59 @@ fn level<'a, 'm, 'r>(
         .checked_mul(size_of::<&[u32]>())?;
     let size_bytes = n.checked_mul(size_of::<Option<usize>>())?;
     let _scratch = MeterGuard::admit(meter, cursor_bytes.checked_add(size_bytes)?)?;
-    let mut sizes = vec![None; n];
+    let mut sizes = try_vec_exact(n)?;
+    sizes.resize(n, None);
+    let failed = AtomicBool::new(false);
     chunks(&mut sizes, threads, |at, part| {
-        let mut cursors = Vec::with_capacity(arity);
+        let Some(mut cursors) = try_vec_exact(arity) else {
+            failed.store(true, Ordering::Release);
+            return;
+        };
         for (i, size) in part.iter_mut().enumerate() {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
             *size = intersection(operands(at + i), &mut cursors, |_| {});
         }
     });
+    if failed.load(Ordering::Acquire) {
+        return None;
+    }
     let bytes = sizes
         .iter()
         .flatten()
         .copied()
         .try_fold(0usize, usize::checked_add)?
         .checked_mul(size_of::<u32>())?;
-    if !meter.grow(bytes) {
-        return None;
-    }
+    let payload = MeterGuard::admit(meter, bytes)?;
     chunks(&mut rows, threads, |at, part| {
-        let mut cursors = Vec::with_capacity(arity);
+        let Some(mut cursors) = try_vec_exact(arity) else {
+            failed.store(true, Ordering::Release);
+            return;
+        };
         for (i, (neutral, row)) in part.iter_mut().enumerate() {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
             let Some(size) = sizes[at + i] else {
                 *neutral = true;
                 continue;
             };
             if size != 0 {
-                *row = Vec::with_capacity(size);
-                intersection(operands(at + i), &mut cursors, |x| row.push(x));
-                debug_assert_eq!(row.len(), size);
+                let Some(mut out) = try_vec_exact(size) else {
+                    failed.store(true, Ordering::Release);
+                    return;
+                };
+                intersection(operands(at + i), &mut cursors, |x| out.push(x));
+                debug_assert_eq!(out.len(), size);
+                *row = out;
             }
         }
     });
+    if failed.load(Ordering::Acquire) {
+        return None;
+    }
+    std::mem::forget(payload);
     Some(Level {
         rows,
         _headers: headers,
