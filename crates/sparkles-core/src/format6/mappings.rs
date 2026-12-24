@@ -212,6 +212,10 @@ pub(crate) fn acquire(path: &Path, descriptor: &File, warm: bool) -> Result<Arc<
 #[derive(Default)]
 pub(crate) struct Metadata(u64);
 impl Metadata {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0
+    }
+
     pub(crate) fn reserve(&mut self, bytes: u64) -> Result<()> {
         let mut pool = POOL.lock();
         if bytes > pool.heap - pool.reserved {

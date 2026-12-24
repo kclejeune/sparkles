@@ -38,7 +38,9 @@ builds and compaction. The setting also selects a mutable delta with one
 canonical quad per edit and contiguous 32-bit row numbers in each order.
 Scans project rows in batches. Borrowing a key slice can retain a projected
 copy of that leaf. Old snapshots keep their rows alive until their last
-reference disappears.
+reference disappears. Permission masks and metered overlays copy the
+leaves they edit into private storage. This can use more memory during a
+request and lets the snapshot release the temporary storage with the request.
 
 Format 7 requires dataset reader 20 and the `delta-runs-v1` feature, even
 when the seed has no runs. A partial compaction links the local seed and
@@ -46,13 +48,16 @@ writes the net changes in a new immutable run. Each insertion must add an
 absent quad and each deletion must remove a present one. Before adding a
 fifth run the writer merges the two oldest runs and cancels opposite edits
 of the same quad. History charges linked files once and excludes files
-already held by the current generation.
+already held by the current generation. Before an automatic compaction,
+the history check assumes the candidate may need independent copies of
+all members. This can defer a flush that would fit with hard links.
 
 The first named write to a virtual base stays in the delta until a full
-compaction builds physical GSPO. A cold or tier-bound seed also takes the
-full build path. Generations with runs stay local. A run budget overflow,
+compaction builds physical GSPO. A cold, tier-bound or linked seed also
+takes the full build path. Generations with runs stay local. A run budget overflow,
 an exhausted vocabulary gap or a binding build memory limit selects a full
-build. The reader opens existing Format 7 datasets without the setting.
+build. A partitioned full build needs at least 128 MiB for its builder
+plan. The reader opens existing Format 7 datasets without the setting.
 Disabling the writer keeps the dataset reader floor in place.
 
 Every stored permutation requires a segment directory, even when it has no

@@ -85,7 +85,7 @@ pub(super) struct Ranges {
     perm: Perm,
     directory: Arc<BlockDirectory>,
     members: Vec<Member>,
-    _metadata: crate::format6::mappings::Metadata,
+    pub(super) metadata: crate::format6::mappings::Metadata,
     retired: std::sync::OnceLock<Vec<Option<Arc<Mmap>>>>,
 }
 
@@ -493,7 +493,7 @@ impl PermIndex {
             perm,
             directory,
             members,
-            _metadata: metadata,
+            metadata,
             retired: Default::default(),
         });
         if !ranges.members.is_empty() {

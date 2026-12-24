@@ -794,17 +794,8 @@ impl Delta {
     /// Like [`insert_quad`](Self::insert_quad), adding to `meter` the bytes of every
     /// `KeySet` node copied or created across the seven permutations.
     fn insert_quad_metered(&mut self, q: &[Id; 4], meter: &mut u64) -> bool {
-        if *crate::format6::runs::WRITE {
-            let (added, new_s, new_o) = keyset::insert_quad(&mut self.ins, q, meter);
-            if added {
-                *meter = meter.saturating_add(self.predicates.mutation_cow_bound(&q[1].0, false));
-                let e = self.predicates.get_or_insert_with(q[1].0, Default::default);
-                e.count += 1;
-                e.distinct_subjects += new_s as u64;
-                e.distinct_objects += new_o as u64;
-            }
-            return added;
-        }
+        // Admitted overlays edit private leaves. They cannot extend a
+        // snapshot's arena beyond the lifetime of their reservation.
         let (mut new_s, mut new_o, mut added) = (false, false, false);
         for perm in Perm::ALL {
             let k = perm.to_key(q);
@@ -5066,7 +5057,27 @@ impl Store {
         // any file on disk.
         // Each branch checks its own CURRENT before performing recovery.
         // A damaged branch can still be isolated from the main dataset.
-        crate::format6::runs::preflight(root)?;
+        if root.join("CURRENT").try_exists()? {
+            let dir = root.join(validate_current_generation(root)?);
+            let base = match link::read_link(&dir)? {
+                Some(file) if ctx.is_some() => {
+                    let dataset = link::dataset_root_of(root)?;
+                    let mut control = crate::budgeted::Unlimited;
+                    let first = &file.segments[0];
+                    let base = cold::segment_dir(first, &dataset, &mut control)?.value;
+                    cold::check_segment_identity(first, &base, &mut control)?;
+                    if link::read_link(&base)?.is_some() {
+                        return Err(Error::Corrupt(
+                            "linked first segment is not a physical base".into(),
+                        ));
+                    }
+                    base
+                }
+                Some(_) => return Err(Error::Corrupt("linked generation outside a branch".into())),
+                None => dir,
+            };
+            crate::format6::runs::preflight(root, &base)?;
+        }
         preflight_staged_prefixes(root)?;
         // Validate `replication.json` version BEFORE modifying any file on disk, clean up
         // incomplete `.seed-*` staging directories, and finish any interrupted promotion
@@ -12636,12 +12647,17 @@ pub(crate) fn dir_size(p: &Path) -> u64 {
 }
 
 fn dir_size_skipping(p: &Path, skip: &impl Fn(&Path) -> bool) -> u64 {
+    directory_bytes(p, skip, false)
+}
+
+fn directory_bytes(p: &Path, skip: &impl Fn(&Path) -> bool, writes_only: bool) -> u64 {
     // Count shared inodes once per walk. Each generation still reports its
     // complete logical closure when walked on its own.
     fn walk(
         p: &Path,
         skip: &impl Fn(&Path) -> bool,
         seen: &mut std::collections::HashSet<(u64, u64)>,
+        writes_only: bool,
     ) -> u64 {
         let Ok(rd) = std::fs::read_dir(p) else {
             return 0;
@@ -12653,14 +12669,14 @@ fn dir_size_skipping(p: &Path, skip: &impl Fn(&Path) -> bool) -> u64 {
                     if skip(&path) {
                         0
                     } else {
-                        walk(&path, skip, seen)
+                        walk(&path, skip, seen, writes_only)
                     }
                 }
                 Ok(m) => {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::MetadataExt;
-                        if m.nlink() > 1 && !seen.insert((m.dev(), m.ino())) {
+                        if m.nlink() > 1 && (writes_only || !seen.insert((m.dev(), m.ino()))) {
                             return 0;
                         }
                     }
@@ -12670,7 +12686,7 @@ fn dir_size_skipping(p: &Path, skip: &impl Fn(&Path) -> bool) -> u64 {
             })
             .sum()
     }
-    walk(p, skip, &mut Default::default())
+    walk(p, skip, &mut Default::default(), writes_only)
 }
 
 /// [`crate::fsutil::write_atomic`] with the store's error type.
@@ -12715,6 +12731,11 @@ pub(crate) fn apply_with<C: crate::budgeted::Control>(
     limit: &C,
     held: u64,
 ) -> Result<()> {
+    // Bounded replay can start from a cached delta. Its admission covers
+    // private path copies, never growth of a shared canonical row pool.
+    if C::ACCOUNTS && *crate::format6::runs::WRITE {
+        return apply_metered(generation, delta, q, insert, in_base, limit, held, &mut 0);
+    }
     // The invariants above determine the only set this operation can change, so the
     // opposite set is left alone. The inserted quads' writes keep their statistics.
     let spo = Perm::Spo.index();
@@ -12829,9 +12850,6 @@ fn apply_metered<C: crate::budgeted::Control>(
             for p in Perm::ALL {
                 delta.del[p.index()].remove_metered(&p.to_key(q), meter);
             }
-        }
-        (false, true) if *crate::format6::runs::WRITE => {
-            keyset::insert_quad(&mut delta.del, q, meter);
         }
         (false, true) => {
             for p in Perm::ALL {

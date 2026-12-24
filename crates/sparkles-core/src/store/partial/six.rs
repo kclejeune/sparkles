@@ -578,7 +578,7 @@ pub(in crate::store) fn compact(
         && g.linked().is_none()
         && store.tier_binding.is_none()
         && !snap.has_cold_ranges();
-    if !layered && old.layout.is_some() {
+    if !layered && (*crate::format6::runs::WRITE || old.layout.is_some()) {
         return Ok(Err("immutable runs require a full fold".into()));
     }
     let layout = layered.then(|| {

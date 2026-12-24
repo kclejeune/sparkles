@@ -834,6 +834,14 @@ pub(crate) fn decode_column(bytes: &[u8], rows: usize) -> Result<Col> {
     Ok(Col::new(col))
 }
 
+thread_local! {
+    static RAW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+#[cfg(all(test, unix))]
+pub(crate) fn raw_capacity() -> usize {
+    RAW.with(|v| v.borrow().capacity())
+}
+
 /// Decode a tagged BP01 frame or a size-prefixed legacy LZ4 frame into all
 /// of `out`, with the checks of [`decode_column`].
 pub(crate) fn decode_frame_into(bytes: &[u8], out: &mut [u64]) -> Result<()> {
@@ -844,9 +852,6 @@ pub(crate) fn decode_frame_into(bytes: &[u8], out: &mut [u64]) -> Result<()> {
     // column made every cold block decode fault in new pages, which was a tenth of a
     // cold point lookup. A thread keeps at most one column's varints, BLOCK_ROWS * 10
     // bytes and usually far less.
-    thread_local! {
-        static RAW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     // A store operation in another thread-local destructor can outlive RAW.
     RAW.try_with(|raw| decode_frame_with_scratch(bytes, out, &mut raw.borrow_mut()))
         .unwrap_or_else(|_| decode_frame_with_scratch(bytes, out, &mut Vec::new()))
@@ -1609,17 +1614,26 @@ impl PermIndex {
     pub(crate) fn validate_run_ids(
         &self,
         labels: &crate::vocab::VocabIds,
+        virtual_gspo: bool,
         vocab: Option<&Arc<crate::vocab::Vocab>>,
         check: impl Fn() -> Result<()>,
     ) -> Result<()> {
         if let Some(v) = &self.layer {
-            v.validate_ids(labels, vocab, check)?;
+            v.validate_ids(labels, virtual_gspo, vocab, check)?;
         }
         Ok(())
     }
     pub(crate) fn resident_bytes(&self) -> u64 {
         let s = &self.segs;
+        if let Some(view) = &self.layer {
+            // The retained recipe bound includes logical blocks and the
+            // synthetic segment table. The counters are admitted separately.
+            return view
+                .resident_bytes()
+                .saturating_add(s.hinted.len() as u64 * 8 + s.sparse_reads.len() as u64);
+        }
         self.blocks.capacity() as u64 * std::mem::size_of::<BlockMeta>() as u64
+            + self.ranges.as_ref().map_or(0, |r| r.metadata.bytes())
             + 128
             + s.start.capacity() as u64 * std::mem::size_of::<usize>() as u64
             + s.hinted.len() as u64 * 8
@@ -1644,11 +1658,19 @@ impl PermIndex {
     /// Open the permutation in `dir`. Every index format this build reads is segmented,
     /// so the permutation needs its `.seg` file.
     pub fn open(dir: &Path, perm: Perm) -> Result<PermIndex> {
-        if dir.join("meta.json").try_exists()?
-            && let Some(d) = crate::builder::read_index_meta(dir, None)?.directory
-        {
+        if dir.join("meta.json").try_exists()? {
+            let meta = crate::builder::read_index_meta(dir, None)?;
+            let Some(d) = &meta.directory else {
+                return Self::open_with(dir, perm, &mut crate::budgeted::Unlimited);
+            };
             d.verify(dir, false, || Ok(()))?;
-            return Self::open_ranges(dir, perm, &d, &mut crate::budgeted::Unlimited);
+            let mut control = crate::budgeted::Unlimited;
+            let index = Self::open_ranges(dir, perm, d, &mut control)?;
+            if index.layer.is_some() {
+                let vocab = crate::vocab::Vocab::open_partitioned(dir, d, &mut control)?.value;
+                index.validate_run_ids(&vocab.ids(), meta.virtual_gspo(), None, || Ok(()))?;
+            }
+            return Ok(index);
         }
         Self::open_with(dir, perm, &mut crate::budgeted::Unlimited)
     }
@@ -3309,9 +3331,11 @@ impl PermIndex {
                 *output = cached;
                 continue;
             }
-            if self.layer.is_some() {
+            if let Some(view) = &self.layer {
                 let _local = cache.local_only.then(crate::store::tier::LocalOnly::enter);
-                *output = self.decode_segment(b, column, segment, false)?;
+                *output = view
+                    .segment_with(b, column, segment, &mut scratch, &limit, workspace)
+                    .map_err(|error| preparation.sanitize(error))?;
                 continue;
             }
             let mapping = {
@@ -3635,9 +3659,16 @@ impl PermIndex {
                 cache
                     .misses
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if self.layer.is_some() {
+                if let Some(view) = &self.layer {
                     let _local = cache.local_only.then(crate::store::tier::LocalOnly::enter);
-                    *output = self.decode_segment(b, column, segment, false)?;
+                    *output = view.segment_with(
+                        b,
+                        column,
+                        segment,
+                        &mut scratch,
+                        limit,
+                        held.saturating_add(workspace),
+                    )?;
                     continue;
                 }
                 let mapping = {

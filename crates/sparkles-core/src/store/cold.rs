@@ -10,7 +10,9 @@ use std::{fs::File, io::Read, path::Path};
 
 mod linked;
 mod value;
-pub(super) use linked::{head_vocabulary_controlled, open_link_vocabulary, segment_dir};
+pub(super) use linked::{
+    check_segment_identity, head_vocabulary_controlled, open_link_vocabulary, segment_dir,
+};
 
 const CHUNK: usize = 64 << 10;
 // The input stays live while Serde owns its scratch and decoded containers. Metadata
@@ -678,7 +680,12 @@ impl super::Generation {
                 None => crate::index::PermIndex::open_with(dir, perm, control)?,
             });
             if perm == Perm::Spo {
-                perms[0].validate_run_ids(&vocab.ids(), Some(&vocab), || control.check(0))?;
+                perms[0].validate_run_ids(
+                    &vocab.ids(),
+                    meta.virtual_gspo(),
+                    Some(&vocab),
+                    || control.check(0),
+                )?;
             }
         }
         // Pattern opening maps immutable data and decodes at most two fixed table

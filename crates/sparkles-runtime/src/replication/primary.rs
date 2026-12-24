@@ -1366,7 +1366,14 @@ fn capture_manifest(
 #[test]
 fn replication_manifest_tracks_packed_capture() {
     let Ok(profile) = std::env::var("SPARKLES_CAPTURE_TEST_PROFILE") else {
-        for profile in ["physical", "virtual", "runs"] {
+        let profiles = [
+            "physical",
+            "virtual",
+            #[cfg(unix)]
+            "runs",
+        ];
+        assert_eq!(profiles.contains(&"runs"), cfg!(unix));
+        for profile in profiles {
             assert!(
                 std::process::Command::new(std::env::current_exe().unwrap())
                     .arg("replication_manifest_tracks_packed_capture")

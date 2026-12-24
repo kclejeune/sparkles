@@ -1,7 +1,7 @@
 //! Format 7. A run holds canonical SPOG transitions and six sorted u32
 //! projections. Cuts are local to this seed, independent of the WAL sequence.
 use super::*;
-use crate::id::{Id, Tag};
+use crate::id::Id;
 use memmap2::Mmap;
 use std::{
     io::{BufWriter, Write},
@@ -53,16 +53,9 @@ pub(crate) struct Run {
 
 /// Reject unknown nested versions before replication cleanup or WAL repair.
 /// A linked generation may have only a link descriptor in its local directory.
-pub(crate) fn preflight(root: &Path) -> Result<()> {
+pub(crate) fn preflight(root: &Path, dir: &Path) -> Result<()> {
     use std::io::Read;
-    if !root.join("CURRENT").try_exists()? {
-        return Ok(());
-    }
-    let dir = root.join(crate::store::validate_current_generation(root)?);
     let path = dir.join("meta.json");
-    if !path.try_exists()? {
-        return Ok(());
-    }
     let info = path.symlink_metadata()?;
     if !info.is_file() || info.len() > LIMIT {
         return Err(bad("invalid meta.json"));
@@ -228,7 +221,7 @@ pub(crate) fn vocabulary(dir: &Path, d: &Directory) -> Result<Arc<crate::vocab::
 }
 
 pub(crate) struct Mapped {
-    pub validated: parking_lot::Mutex<Weak<crate::vocab::Vocab>>,
+    pub validated: parking_lot::Mutex<(Weak<crate::vocab::Vocab>, bool)>,
     pub uid: u64,
     pub descriptor: Run,
     seed: Uuid,
@@ -293,11 +286,10 @@ impl Mapped {
                     return Err(bad("run projection order"));
                 }
                 if perm == Perm::Spo {
-                    if key
-                        .iter()
-                        .any(|&x| matches!(Id(x).tag(), Tag::Undef | Tag::Local | Tag::Delta))
-                    {
-                        return Err(bad("nonpersistent run id"));
+                    for (pos, word) in key.into_iter().enumerate() {
+                        if let Some(reason) = crate::check::id_problem(Id(word), pos, None, None) {
+                            return Err(bad(&reason));
+                        }
                     }
                     match view.data[HEADER + i * ROW + 32] {
                         0 => (),

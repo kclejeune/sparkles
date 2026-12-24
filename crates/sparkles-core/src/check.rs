@@ -767,6 +767,9 @@ pub(crate) fn id_problem(
         return Some(format!("unknown id tag {raw_tag}"));
     }
     let tag = id.tag();
+    if tag == Tag::BNode && id.payload() & Id::LOCAL_BNODE_BIT != 0 {
+        return Some("query-local blank node in persistent data".into());
+    }
     let ok_kind = match pos {
         0 => matches!(tag, Tag::Vocab | Tag::Delta | Tag::BNode),
         1 => matches!(tag, Tag::Vocab | Tag::Delta),
@@ -1100,7 +1103,12 @@ impl Checker<'_> {
                 &mut crate::budgeted::Unlimited,
             )?;
             if perm == Perm::Spo {
-                index.validate_run_ids(self.labels.as_ref().unwrap(), None, || Ok(()))?;
+                index.validate_run_ids(
+                    self.labels.as_ref().unwrap(),
+                    self.meta.as_ref().unwrap().virtual_gspo(),
+                    None,
+                    || Ok(()),
+                )?;
             }
             let mut digest = (0u64, 0u64);
             let virtual_graph = perm == Perm::Gspo

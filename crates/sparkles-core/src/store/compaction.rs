@@ -37,6 +37,12 @@ const MAX_ROUNDS: usize = 16;
 /// Builder temporary files per quad, for the free-space estimate.
 const TEMP_BYTES_PER_QUAD: u64 = 32;
 
+fn paced_bytes(meter: &crate::disk::WriteMeter, dir: &Path) -> u64 {
+    meter
+        .written()
+        .max(super::directory_bytes(dir, &|_| false, true))
+}
+
 /// The disk a rebuild that writes `quads` quads needs at its peak, estimated from a
 /// generation of `bytes` bytes that holds `generation_quads` quads: that generation scaled
 /// to the quads written, plus the builder's temporary files (spec C13 §4.7).
@@ -1248,7 +1254,9 @@ impl Store {
                 ..g.base
             };
             let entry = crate::history::GenEntry {
-                shared: Default::default(),
+                // No links are guaranteed before the build. A full fold or a
+                // copy fallback can leave every old member in history alone.
+                shared: std::sync::OnceLock::from(Vec::new()),
                 name: format!("gen-{next:04}"),
                 dir: g.dir.clone(),
                 base,
@@ -2432,7 +2440,26 @@ impl Store {
         bopts: crate::builder::BuildOptions,
         interrupt: crate::builder::InterruptFn,
     ) -> Result<IndexMeta> {
-        if o.max_memory_bytes.is_some() || self.private_memory.is_some() {
+        // Partitioned output uses the bulk builder's bounded phase plan.
+        // Reserve the smallest plan on private stores before allocating it.
+        let mut bopts = bopts;
+        let mut private_grant = None;
+        if o.format6 {
+            if let Some(limit) = o.max_memory_bytes {
+                bopts.memory_budget = Some(bopts.memory_budget.map_or(limit, |n| n.min(limit)));
+            }
+            if let Some(private) = &self.private_memory {
+                let bytes = bopts.memory_budget.unwrap_or(u64::MAX).min(128 << 20);
+                bopts.memory_budget = Some(bytes);
+                private_grant = Some(
+                    private
+                        .lock()
+                        .parent()
+                        .reserve(bytes)
+                        .map_err(crate::access::preparation::parent_error)?,
+                );
+            }
+        } else if o.max_memory_bytes.is_some() || self.private_memory.is_some() {
             let limit = o.max_memory_bytes.unwrap_or_else(|| {
                 self.private_memory
                     .as_ref()
@@ -2464,6 +2491,7 @@ impl Store {
         } else {
             builder.finish()?
         };
+        drop(private_grant);
         interrupt()?;
         Ok(meta)
     }
@@ -2525,7 +2553,7 @@ impl Store {
                 // The counter survives removal of temporary output and a
                 // fallback rebuild. Include unmetered sidecars without charging
                 // the same data files twice.
-                let written = meter.written().max(dir_size(&dir));
+                let written = paced_bytes(meter, &dir);
                 let due = Duration::from_secs_f64(written as f64 / *rate as f64);
                 let deadline = start + due;
                 let mut notified = false;
@@ -6607,4 +6635,19 @@ mod tests {
             Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory
         ));
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn format7_pacing_counts_copies_but_not_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = tmp.path().join("seed");
+    std::fs::write(&seed, [0; 8192]).unwrap();
+    let dir = tmp.path().join("candidate");
+    std::fs::create_dir(&dir).unwrap();
+    let meter = crate::disk::WriteMeter::start(&dir);
+    std::fs::hard_link(&seed, dir.join("link")).unwrap();
+    std::fs::copy(&seed, dir.join("copy")).unwrap();
+    std::fs::write(dir.join("new"), [0; 128]).unwrap();
+    assert_eq!(paced_bytes(&meter, &dir), 8192 + 128);
 }

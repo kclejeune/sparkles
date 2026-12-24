@@ -1269,3 +1269,310 @@ fn format7_segment_and_block_boundaries() {
     drop(store);
     assert_eq!(checked(&root).snapshot().len(), 32770);
 }
+
+#[cfg(unix)]
+mod format7_regressions {
+    use super::*;
+    use crate::history::{HistoryOptions, ReadLimit, Retention};
+    use crate::index::{BlockCache, PermIndex};
+    use crate::store::CompactOptions;
+
+    fn run(test: impl FnOnce(&Path, Store)) {
+        if !*crate::format6::runs::WRITE {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap();
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name])
+                    .env("SPARKLES_FORMAT7_LSM", "1")
+                    .env("SPARKLES_FORMAT6_BP128", "0")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = Store::open(root, Default::default()).unwrap();
+        load(&store, "<urn:s> <urn:p> 0,1,2 .");
+        upd(&store, "INSERT DATA { <urn:s> <urn:p> 3 }");
+        assert_eq!(
+            store.compact_with(&Default::default()).unwrap().mode,
+            "partial"
+        );
+        assert!(store.snapshot().generation.meta.virtual_gspo());
+        test(root, store);
+    }
+
+    #[test]
+    fn full_fold_respects_history_byte_cap() {
+        run(|root, store| {
+            // Keep a second link to each member even after history GC.
+            let other = tempfile::tempdir().unwrap();
+            let copy = other.path().join("linked-copy");
+            store
+                .clone_to(
+                    &copy,
+                    &CloneOptions {
+                        mode: CloneMode::Link,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            upd(
+                &store,
+                "INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 4 } }",
+            );
+            let dir = root.join(&store.snapshot().generation.name);
+            let bytes = dir_size(&dir);
+            store
+                .set_retention(Retention {
+                    keep_commits: Some(2),
+                    max_bytes: Some(bytes - 1),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(store.compaction_blocker(false).unwrap().reason, "history");
+        });
+    }
+
+    #[test]
+    fn binding_fold_honors_limit_and_reader_floor() {
+        run(|root, store| {
+            upd(&store, "DELETE DATA { <urn:s> <urn:p> 1 }");
+            let expected = dump(&store);
+            let fold = |bytes| {
+                store.compact_with(&CompactOptions {
+                    max_memory_bytes: Some(bytes),
+                    ..Default::default()
+                })
+            };
+            assert!(matches!(fold(1), Err(Error::BudgetExceeded(_))));
+            assert_eq!(fold(256 << 20).unwrap().mode, "full");
+            assert!(store.snapshot().generation.meta.directory.is_some());
+            assert!(
+                commit::read_dataset_versions(root)
+                    .unwrap()
+                    .unwrap()
+                    .minimum_reader
+                    >= 20
+            );
+            drop(store);
+            assert_eq!(dump(&checked(root)), expected);
+        });
+    }
+
+    #[test]
+    fn linked_floor_precedes_wal_recovery() {
+        run(|root, store| {
+            store.create_branch("dev", &Default::default()).unwrap();
+            let dev = store.branch("dev").unwrap();
+            let branch = dev.root().unwrap().to_owned();
+            let dir = branch.join(&dev.snapshot().generation.name);
+            assert!(!dir.join("meta.json").exists());
+            let wal = dir.join("wal.log");
+            drop(dev);
+            drop(store);
+            let dataset = branch.join("dataset.json");
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&dataset).unwrap()).unwrap();
+            json["minimumReader"] = 19.into();
+            std::fs::write(&dataset, serde_json::to_vec(&json).unwrap()).unwrap();
+            let mut tail = std::fs::read(&wal).unwrap();
+            tail.extend_from_slice(&[1, 2, 3]);
+            std::fs::write(&wal, &tail).unwrap();
+            let main = Store::open(root, Default::default()).unwrap();
+            assert!(main.branch("dev").is_err());
+            assert_eq!(std::fs::read(wal).unwrap(), tail);
+        });
+    }
+
+    #[test]
+    fn linked_run_header_precedes_writable_open() {
+        run(|root, store| {
+            store.create_branch("dev", &Default::default()).unwrap();
+            let dev = store.branch("dev").unwrap();
+            let branch = dev.root().unwrap().to_owned();
+            let dir = branch.join(&dev.snapshot().generation.name);
+            let snap = store.snapshot();
+            let run = &snap
+                .generation
+                .meta
+                .directory
+                .as_ref()
+                .unwrap()
+                .layout
+                .as_ref()
+                .unwrap()
+                .runs[0];
+            let path = root.join(&snap.generation.name).join(run.name());
+            drop(snap);
+            drop(dev);
+            store
+                .compact_with(&CompactOptions {
+                    partial: Some(crate::store::PartialMode::Off),
+                    ..Default::default()
+                })
+                .unwrap();
+            drop(store);
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[8] = 2;
+            std::fs::write(&path, bytes).unwrap();
+            let wal = dir.join("wal.log");
+            let mut tail = std::fs::read(&wal).unwrap();
+            tail.extend_from_slice(&[1, 2, 3]);
+            std::fs::write(&wal, &tail).unwrap();
+            let vocab = dir.join("delta.vocab");
+            std::fs::remove_file(&vocab).unwrap();
+            let main = Store::open(root, Default::default()).unwrap();
+            assert!(main.branch("dev").is_err());
+            assert_eq!(std::fs::read(wal).unwrap(), tail);
+            assert!(!vocab.exists());
+        });
+    }
+
+    fn corrupt_run(pos: usize, id: Id) {
+        run(|root, store| {
+            let dir = root.join(&store.snapshot().generation.name);
+            drop(store);
+            let mut meta = crate::builder::read_index_meta(&dir, None).unwrap();
+            let run = &mut meta
+                .directory
+                .as_mut()
+                .unwrap()
+                .layout
+                .as_mut()
+                .unwrap()
+                .runs[0];
+            assert_eq!(run.len(), 1);
+            let path = dir.join(run.name());
+            let mut bytes = std::fs::read(&path).unwrap();
+            let at = 72 + pos * 8;
+            bytes[at..at + 8].copy_from_slice(&id.0.to_le_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            run.file = crate::format6::File::read(&path, || Ok(())).unwrap();
+            std::fs::write(dir.join("meta.json"), meta.encoded().unwrap()).unwrap();
+            if pos == 3 {
+                // Warm the mapping with the less restrictive physical policy.
+                let d = meta.directory.as_ref().unwrap();
+                let index =
+                    PermIndex::open_ranges(&dir, Perm::Spo, d, &mut crate::budgeted::Unlimited)
+                        .unwrap();
+                let vocab = crate::format6::runs::vocabulary(&dir, d).unwrap();
+                index
+                    .validate_run_ids(&vocab.ids(), false, Some(&vocab), || Ok(()))
+                    .unwrap();
+                assert!(
+                    index
+                        .validate_run_ids(&vocab.ids(), true, Some(&vocab), || Ok(()))
+                        .is_err()
+                );
+            }
+            for p in Perm::ALL {
+                assert!(
+                    matches!(PermIndex::open(&dir, p), Err(Error::Corrupt(_))),
+                    "{p:?}"
+                );
+            }
+            assert!(Store::open(root, Default::default()).is_err());
+            let report = crate::check::check(root, &crate::check::CheckOptions { quick: true });
+            assert!(report.is_err() || report.unwrap().errors > 0);
+        });
+    }
+
+    #[test]
+    fn local_blank_nodes_are_never_persistent() {
+        corrupt_run(0, Id::bnode(Id::LOCAL_BNODE_BIT | 42));
+        for pos in 0..4 {
+            let id = Id::bnode(Id::LOCAL_BNODE_BIT | 42);
+            assert!(crate::check::id_problem(id, pos, None, None).is_some());
+        }
+    }
+
+    #[test]
+    fn public_permutations_reject_dangling_and_misplaced_ids() {
+        corrupt_run(2, Id::new(crate::id::Tag::Vocab, 1));
+        corrupt_run(1, Id::bnode(1));
+    }
+
+    #[test]
+    fn virtual_gspo_rejects_named_edits() {
+        corrupt_run(3, Id::bnode(1));
+    }
+
+    #[test]
+    fn warm_history_charges_recipes() {
+        run(|root, store| {
+            let values = (4..2004)
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            upd(
+                &store,
+                &format!("INSERT DATA {{ <urn:s> <urn:p> {values} }}"),
+            );
+            assert_eq!(
+                store.compact_with(&Default::default()).unwrap().mode,
+                "partial"
+            );
+            let name = store.snapshot().generation.name.clone();
+            let at = crate::history::At::Commit(store.head_commit().seq);
+            store
+                .set_retention(Retention {
+                    keep_commits: Some(4),
+                    ..Default::default()
+                })
+                .unwrap();
+            upd(&store, "INSERT DATA { <urn:s> <urn:p> 2004 }");
+            store.compact_with(&Default::default()).unwrap();
+            drop(store);
+            let store = Store::open(root, Default::default()).unwrap();
+            let opts = HistoryOptions::default();
+            let (warm, _) = store.snapshot_at(&at, &opts).unwrap();
+            assert_eq!(warm.generation.name, name);
+            assert!(matches!(
+                store.snapshot_at_limited(&at, &opts, 1 << 20),
+                Err(Error::BudgetExceeded(_))
+            ));
+            assert!(warm.generation.perm(Perm::Spo).resident_bytes() >= 2001 * 128);
+        });
+    }
+
+    #[test]
+    fn controlled_reads_leave_thread_scratch_empty() {
+        run(|_, store| {
+            let snap = store.snapshot();
+            let index = snap.generation.perm(Perm::Spo);
+            let key = index.blocks[0].first;
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let prep =
+                            crate::access::Preparation::new(crate::task::Control::none(), 16 << 20)
+                                .unwrap();
+                        assert!(
+                            index
+                                .contains_prepared(&BlockCache::new(0), &key, &prep)
+                                .unwrap()
+                        );
+                        assert_eq!(crate::index::raw_capacity(), 0);
+                        let opts = HistoryOptions::default();
+                        let limit = ReadLimit {
+                            options: &opts,
+                            memory: Some(16 << 20),
+                            held: 0,
+                        };
+                        assert!(
+                            index
+                                .contains_with(&BlockCache::new(0), &key, &limit, 0)
+                                .unwrap()
+                        );
+                        assert_eq!(crate::index::raw_capacity(), 0);
+                    })
+                    .join()
+                    .unwrap();
+            });
+        });
+    }
+}

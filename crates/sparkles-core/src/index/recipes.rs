@@ -44,23 +44,30 @@ pub(super) struct View {
     seed: PermIndex,
     runs: Vec<Arc<Mapped>>,
     outputs: Vec<Output>,
-    _charge: Metadata,
+    charge: Metadata,
 }
 
 impl View {
+    pub(super) fn resident_bytes(&self) -> u64 {
+        self.charge
+            .bytes()
+            .saturating_add(self.seed.resident_bytes())
+    }
+
     pub(super) fn validate_ids(
         &self,
         labels: &crate::vocab::VocabIds,
+        virtual_gspo: bool,
         vocab: Option<&Arc<crate::vocab::Vocab>>,
         check: impl Fn() -> Result<()>,
     ) -> Result<()> {
         for run in &self.runs {
             if let Some(v) = vocab
-                && run
-                    .validated
-                    .lock()
-                    .upgrade()
-                    .is_some_and(|prior| Arc::ptr_eq(&prior, v))
+                && {
+                    let (prior, default_only) = &*run.validated.lock();
+                    (!virtual_gspo || *default_only)
+                        && prior.upgrade().is_some_and(|p| Arc::ptr_eq(&p, v))
+                }
             {
                 continue;
             }
@@ -69,6 +76,9 @@ impl View {
                     check()?;
                 }
                 for (pos, word) in run.key(Perm::Spo, row as u32).into_iter().enumerate() {
+                    if virtual_gspo && pos == 3 && word != Id::DEFAULT_GRAPH.0 {
+                        return Err(bad("named graph in virtual GSPO run"));
+                    }
                     if let Some(reason) =
                         crate::check::id_problem(Id(word), pos, Some(labels), None)
                     {
@@ -77,7 +87,7 @@ impl View {
                 }
             }
             if let Some(v) = vocab {
-                *run.validated.lock() = Arc::downgrade(v);
+                *run.validated.lock() = (Arc::downgrade(v), virtual_gspo);
             }
         }
         Ok(())
@@ -98,13 +108,54 @@ impl View {
         segment: Option<usize>,
         hint: bool,
     ) -> Result<Col> {
+        self.splice(
+            b,
+            c,
+            segment,
+            || Ok(()),
+            |block, part| match part {
+                Some(s) => self.seed.decode_segment(block, c, s, hint),
+                None => self.seed.decode_col_hinted(block, c, hint),
+            },
+        )
+    }
+
+    pub(super) fn segment_with<C: crate::budgeted::Control>(
+        &self,
+        b: usize,
+        c: usize,
+        segment: usize,
+        scratch: &mut Vec<u8>,
+        limit: &C,
+        admitted: u64,
+    ) -> Result<Col> {
+        let check = || limit.check(admitted);
+        let seed = &self.seed;
+        self.splice(b, c, Some(segment), check, |block, part| {
+            check()?;
+            let s = part.expect("segment decode");
+            let mapping = seed.mapping(block)?;
+            let frame = seed.bounded_frame(&mapping, block, c, s, check)?;
+            let (start, end) = seed.segment_rows(block, s);
+            let col = decode_point_column_with(frame, end - start, scratch, limit, admitted)?;
+            crate::ioacct::column_decoded(seed.perm, end - start, frame.len());
+            seed.restore_column(col)
+        })
+    }
+
+    fn splice(
+        &self,
+        b: usize,
+        c: usize,
+        segment: Option<usize>,
+        check: impl Fn() -> Result<()>,
+        mut decode: impl FnMut(usize, Option<usize>) -> Result<Col>,
+    ) -> Result<Col> {
+        check()?;
         let output = &self.outputs[b];
         let seed = &self.seed;
         let Some(plan) = &output.plan else {
-            return match segment {
-                Some(s) => seed.decode_segment(output.seed, c, s, hint),
-                None => seed.decode_col_hinted(output.seed, c, hint),
-            };
+            return decode(output.seed, segment);
         };
         let width = seed.segs.seg_rows;
         let (start, end) = match segment {
@@ -117,6 +168,9 @@ impl View {
         let mut i = plan.spans.partition_point(|p| p.start as usize <= at) - 1;
         let mut decoded: Option<(usize, Col)> = None;
         while at < end {
+            if i.is_multiple_of(256) {
+                check()?;
+            }
             let span = &plan.spans[i];
             let to = plan
                 .spans
@@ -127,7 +181,7 @@ impl View {
                 while at < to {
                     let s = from / width;
                     if decoded.as_ref().is_none_or(|(old, _)| *old != s) {
-                        decoded = Some((s, seed.decode_segment(output.seed, c, s, hint)?));
+                        decoded = Some((s, decode(output.seed, Some(s))?));
                     }
                     let n = (to - at).min(width - from % width);
                     out.extend_from_slice(
@@ -142,6 +196,7 @@ impl View {
             }
             i += 1;
         }
+        check()?;
         Ok(out.into())
     }
 }
@@ -378,7 +433,7 @@ pub(super) fn open<C: BudgetControl>(
             seed,
             runs,
             outputs,
-            _charge: charge,
+            charge,
         })),
     })
 }

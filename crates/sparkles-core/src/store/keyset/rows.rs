@@ -244,7 +244,7 @@ impl Leaf {
                 arena.at_mut(r.id).refs += 1;
                 Some(r.id)
             } else {
-                arena.put(Perm::Spo.to_key(&d.perm.to_quad(&k)), meter)
+                None
             };
             if let Some(id) = id {
                 d.projected.take();
@@ -252,9 +252,13 @@ impl Leaf {
                 return;
             }
             drop(arena);
-            // The public set has no size limit. An exhausted u32 arena
-            // falls back to ordinary leaf storage without narrowing.
-            *self = Self::Direct(with_room(self.as_slice(), LEAF_CAP));
+            // A standalone edit (including a permission mask) has no
+            // canonical row. Copy only this leaf and never allocate pages
+            // or directory capacity in the snapshot's shared arena.
+            let mut keys = Vec::with_capacity(LEAF_CAP + 1);
+            meter.add((keys.capacity() * size_of::<Key>()) as u64);
+            d.with(|key| keys.extend((0..d.ids.len()).map(key)));
+            *self = Self::Direct(keys);
         }
         if let Self::Direct(v) = self {
             v.insert(i, k);
@@ -386,4 +390,27 @@ fn format7_single_copy_delta() {
     for (d, r) in dense.iter().zip(&direct) {
         assert!(d.iter().eq(r.iter()));
     }
+}
+
+#[test]
+fn format7_temporary_permutations_do_not_grow_the_snapshot_arena() {
+    let mut deleted: [KeySet; 7] = Default::default();
+    super::insert_quad(&mut deleted, &[crate::id::Id(1); 4], &mut ());
+    let Some(Node::Leaf(Leaf::Dense(d))) = deleted[0].root.as_deref() else {
+        panic!()
+    };
+    let size = || {
+        let a = d.pool.read();
+        (a.pages.len(), a.pages.capacity())
+    };
+    let original = size();
+    let mut temporary = deleted.clone();
+    let mut meter = 0;
+    for i in 2..1024 {
+        for set in &mut temporary {
+            assert!(set.insert_metered([i; 4], &mut meter));
+        }
+    }
+    drop(temporary);
+    assert_eq!(size(), original);
 }

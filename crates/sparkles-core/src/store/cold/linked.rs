@@ -38,6 +38,27 @@ pub(in crate::store) fn segment_dir<C: BudgetControl>(
     })
 }
 
+pub(in crate::store) fn check_segment_identity<C: BudgetControl>(
+    segment: &link::Segment,
+    dir: &Path,
+    control: &mut C,
+) -> Result<()> {
+    let identity = crate::commit::read_gen_commit_with(dir, control)?
+        .ok_or_else(|| Error::Corrupt("a linked segment has no generation identity".into()))?;
+    if identity.value.dataset_id != segment.branch_id
+        || identity.value.commit.seq != segment.base_seq
+        || segment.end_seq < segment.base_seq
+        || !segment.wal_end.is_multiple_of(WAL_REC as u64)
+    {
+        return Err(Error::Corrupt(
+            "a linked segment disagrees with its physical generation".into(),
+        ));
+    }
+    drop(identity.value);
+    control.release(identity.charge);
+    Ok(())
+}
+
 pub(in crate::store) struct OpenedVocabulary {
     pub(in crate::store) base: Loaded<PathBuf>,
     pub(in crate::store) vocab: Loaded<DeltaVocab>,
@@ -63,19 +84,7 @@ pub(in crate::store) fn open_link_vocabulary<C: BudgetControl>(
     for segment in &file.segments {
         control.check(0)?;
         let source = segment_dir(segment, dataset_root, control)?;
-        let identity = crate::commit::read_gen_commit_with(&source.value, control)?
-            .ok_or_else(|| Error::Corrupt("a linked segment has no generation identity".into()))?;
-        if identity.value.dataset_id != segment.branch_id
-            || identity.value.commit.seq != segment.base_seq
-            || segment.end_seq < segment.base_seq
-            || !segment.wal_end.is_multiple_of(WAL_REC as u64)
-        {
-            return Err(Error::Corrupt(
-                "a linked segment disagrees with its physical generation".into(),
-            ));
-        }
-        drop(identity.value);
-        control.release(identity.charge);
+        check_segment_identity(segment, &source.value, control)?;
         let need = prefix.len() + 1;
         control.reserve(&mut prefix, need)?;
         // The selected path and its extension can coexist during PathBuf growth.

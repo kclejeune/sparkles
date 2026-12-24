@@ -878,3 +878,59 @@ fn format7_cold_seed_folds_without_runs() {
     drop(store);
     assert_eq!(Store::open(&root, opts(&tier)).unwrap().snapshot().len(), 4);
 }
+
+#[cfg(unix)]
+#[test]
+fn format7_existing_format6_tier_and_link_fold() {
+    let name = "format7_existing_format6_tier_and_link_fold";
+    if let Some(root) = std::env::var_os("SPARKLES_LEGACY_SEED") {
+        let store = Store::open(Path::new(&root), Default::default()).unwrap();
+        update(
+            &store,
+            "INSERT DATA { <urn:s> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact_with(&compact()).unwrap();
+        assert_eq!(store.snapshot().generation.meta.format_version, 6);
+        store.create_branch("dev", &Default::default()).unwrap();
+        return;
+    }
+    if std::env::var("SPARKLES_FORMAT7_LSM").as_deref() != Ok("1") {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(name)
+                .env("SPARKLES_FORMAT7_LSM", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(name)
+            .env("SPARKLES_LEGACY_SEED", &root)
+            .env("SPARKLES_FORMAT7_LSM", "0")
+            .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "0")
+            .status()
+            .unwrap()
+            .success()
+    );
+    {
+        let store = Store::open(&root, Default::default()).unwrap();
+        let dev = store.branch("dev").unwrap();
+        assert!(dev.snapshot().generation.linked().is_some());
+        assert_eq!(dev.compact_with(&compact()).unwrap().mode, "full");
+        assert_eq!(dev.snapshot().generation.meta.format_version, 7);
+    }
+    let tier = SegmentTier::open(&tmp.path().join("cache"), Backend::new(&root), 1 << 20).unwrap();
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    assert_eq!(store.snapshot().generation.meta.format_version, 6);
+    assert!(store.tier_current().unwrap() > 0);
+    assert!(!files(&current(&root), "tier").is_empty());
+    assert_eq!(store.compact_with(&compact()).unwrap().mode, "full");
+    assert_eq!(store.snapshot().generation.meta.format_version, 7);
+}
