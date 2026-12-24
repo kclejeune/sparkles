@@ -971,6 +971,9 @@ pub struct BranchSet {
     /// Take the member gate before `opening`. A reopen waiting for Store::drop
     /// must not hold a read lock that blocks a writer ahead of a close callback.
     member_gates: Mutex<HashMap<uuid::Uuid, Weak<Mutex<()>>>>,
+    /// UUID and thread token of the one member closing in this family.
+    /// Close callbacks can open siblings, so two unloads must never overlap.
+    unloading: Mutex<Option<(uuid::Uuid, u64)>>,
     /// merge records by the id of the branch that made the merge commit
     merges: parking_lot::RwLock<HashMap<uuid::Uuid, Vec<MergeRec>>>,
     /// listed branches whose directory is missing or unreadable
@@ -1092,6 +1095,7 @@ impl BranchSet {
             openings: Default::default(),
             opening: Default::default(),
             member_gates: Default::default(),
+            unloading: Default::default(),
             merges: Default::default(),
             broken: Default::default(),
             rename_epochs: Default::default(),
@@ -1242,6 +1246,7 @@ impl BranchSet {
             openings: Default::default(),
             opening: Default::default(),
             member_gates: Default::default(),
+            unloading: Default::default(),
             merges: Default::default(),
             broken: Mutex::new(broken),
             rename_epochs: Default::default(),
@@ -1653,7 +1658,33 @@ impl BranchSet {
     /// Keep the member gate through Store::drop and the file lock release.
     #[doc(hidden)]
     pub fn unload_member(&self, id: uuid::Uuid) -> bool {
+        self.unload_member_with(id, || true)
+    }
+
+    /// Reserve the family before detaching the facade. A competing unload
+    /// leaves both caches intact, even when called from a close callback.
+    #[doc(hidden)]
+    pub fn unload_member_with(&self, id: uuid::Uuid, close_facade: impl FnOnce() -> bool) -> bool {
         if self.memory {
+            return false;
+        }
+        struct Reservation<'a>(&'a BranchSet);
+        impl Drop for Reservation<'_> {
+            fn drop(&mut self) {
+                *self.0.unloading.lock() = None;
+            }
+        }
+        let _reservation = {
+            let Some(mut active) = self.unloading.try_lock() else {
+                return false;
+            };
+            if active.is_some() {
+                return false;
+            }
+            *active = Some((id, current_thread_token()));
+            Reservation(self)
+        };
+        if !close_facade() {
             return false;
         }
         let Some(_use) = self.me.enter() else {
@@ -4831,7 +4862,17 @@ impl Store {
                 ),
             ));
         }
-        self.check_branch_writer(&set, e.id)?;
+        // Store::drop has already left the resident map, so the writer check
+        // alone cannot see a close callback waiting on its own member gate.
+        let check_delete = |id| {
+            if *set.unloading.lock() == Some((id, current_thread_token())) {
+                return Err(Error::Conflict(
+                    "branch deletion would wait for its own close callback".into(),
+                ));
+            }
+            self.check_branch_writer(&set, id)
+        };
+        check_delete(e.id)?;
         let checked = if only_if_unadvanced {
             if set.broken.lock().contains(&e.id) {
                 return Err(branch::conflict(
@@ -4949,6 +4990,27 @@ impl Store {
             ));
         }
         let retire = !live_children.is_empty();
+        // Check every gate the deletion will drain before releasing any durable holds.
+        let mut next = t.clone();
+        next.branches.retain(|b| b.id != e.id);
+        if retire {
+            // A retired branch is deleted read-only history for its children; clear its
+            // active scratch/handoff/queue mark so stale handoffs are never retained.
+            let mut retired_entry = e.clone();
+            retired_entry.scratch = None;
+            next.retired.push(retired_entry);
+        } else {
+            next.deleted.push(Tombstone {
+                name: e.name.clone(),
+                id: e.id,
+                ordinal: e.ordinal,
+                from: e.from,
+            });
+        }
+        let pruned = next.prune_retired();
+        for id in &pruned {
+            check_delete(*id)?;
+        }
         let records = match &*holds {
             crate::holds::HoldsState::Ready(r) => r,
             crate::holds::HoldsState::Unavailable(reason) => {
@@ -4982,26 +5044,6 @@ impl Store {
             self.persist_holds(&kept)?;
             self.failpoint("branch-delete-holds-released");
             self.install_holds(&mut holds, kept, &touched);
-        }
-        let mut next = t.clone();
-        next.branches.retain(|b| b.id != e.id);
-        if retire {
-            // A retired branch is deleted read-only history for its children; clear its
-            // active scratch/handoff/queue mark so stale handoffs are never retained.
-            let mut retired_entry = e.clone();
-            retired_entry.scratch = None;
-            next.retired.push(retired_entry);
-        } else {
-            next.deleted.push(Tombstone {
-                name: e.name.clone(),
-                id: e.id,
-                ordinal: e.ordinal,
-                from: e.from,
-            });
-        }
-        let pruned = next.prune_retired();
-        for id in &pruned {
-            self.check_branch_writer(&set, *id)?;
         }
         // Acquire the per-branch publish fence for the target branch and any pruned
         // retired branches (in deterministic UUID order) so no durable commit or
@@ -6746,6 +6788,7 @@ mod source_tests {
                 // A queued writer must be able to run before the sibling takes a read lock.
                 assert!(set.opening.try_write().is_some());
                 set.open_store(self.sibling).unwrap();
+                assert!(!set.unload_member(self.sibling));
             }
         }
 

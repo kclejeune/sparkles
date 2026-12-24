@@ -930,6 +930,111 @@ mod callback_management {
     }
 
     #[test]
+    fn concurrent_branch_unloads_refuse_before_removing_the_sibling_facade() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        let ds = cat.create("source", &Default::default()).unwrap();
+        let left = ds.create_branch("left", &Default::default()).unwrap().id;
+        let right = ds.create_branch("right", &Default::default()).unwrap().id;
+        let a = ds.branch("left").unwrap();
+        let b = ds.branch("right").unwrap();
+        let a_open = a.state().open_id;
+        let b_open = b.state().open_id;
+        install(&b, &cat, |cat| {
+            cat.get("source").unwrap().branch("left").unwrap();
+        });
+        install(&a, &cat, move |cat| {
+            // The second close would wait for this callback to release left.
+            let owner = cat.get("source").unwrap();
+            let other = std::thread::spawn(move || owner.unload_branch("right", right, b_open));
+            assert!(!other.join().unwrap());
+            let sibling = cat.get("source").unwrap().branch("right").unwrap();
+            assert_eq!(sibling.state().open_id, b_open);
+        });
+        drop((a, b));
+        bounded(move || {
+            assert!(ds.unload_branch("left", left, a_open));
+            assert!(ds.unload_branch("right", right, b_open));
+            assert_ne!(
+                ds.cached_branch("left").unwrap().unwrap().state().open_id,
+                a_open
+            );
+        });
+    }
+
+    #[test]
+    fn branch_close_cannot_delete_its_own_store() {
+        closing_branch_delete(false);
+    }
+
+    #[test]
+    fn branch_close_cannot_prune_its_own_store() {
+        closing_branch_delete(true);
+    }
+
+    fn closing_branch_delete(prune: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        let ds = cat.create("source", &Default::default()).unwrap();
+        let id = ds.create_branch("parent", &Default::default()).unwrap().id;
+        if prune {
+            ds.create_branch(
+                "child",
+                &crate::branch::BranchOptions {
+                    from: "parent".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        // The parent can unload only while the child is cold.
+        drop((ds, cat));
+        let target = if prune { "child" } else { "parent" };
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        let ds = cat.get("source").unwrap();
+        let target_id = ds.store().branch_id_of(target).unwrap();
+        let parent = ds.branch("parent").unwrap();
+        let open = parent.state().open_id;
+        let seen = Seen::default();
+        let result = seen.clone();
+        install(&parent, &cat, move |cat| {
+            if prune {
+                // Another thread retires the closing parent. Deleting the last
+                // child on this thread would now prune that same parent.
+                let owner = cat.get("source").unwrap();
+                std::thread::spawn(move || {
+                    owner
+                        .store()
+                        .delete_branch_with(
+                            "parent",
+                            &crate::branch::DeleteOptions {
+                                force: true,
+                                reparent: true,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                })
+                .join()
+                .unwrap();
+            }
+            *result.lock() = Some(
+                cat.get("source")
+                    .unwrap()
+                    .store()
+                    .delete_branch(target, true),
+            );
+        });
+        drop(parent);
+        bounded(move || {
+            assert!(ds.unload_branch("parent", id, open));
+            assert!(matches!(seen.lock().take(), Some(Err(Error::Conflict(_)))));
+            assert_eq!(ds.store().branch_id_of(target).unwrap(), target_id);
+            ds.store().delete_branch(target, true).unwrap();
+        });
+    }
+
+    #[test]
     fn delete_refuses_management_from_its_close_callback() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::open(dir.path(), Default::default()).unwrap();

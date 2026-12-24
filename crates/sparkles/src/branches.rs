@@ -128,6 +128,12 @@ impl Dataset {
         let Some(_opening) = gate.try_lock() else {
             return false;
         };
+        self.store().branch_set().is_some_and(|set| {
+            set.unload_member_with(id, || self.close_branch_facade(name, id, open_id))
+        })
+    }
+
+    fn close_branch_facade(&self, name: &str, id: uuid::Uuid, open_id: u64) -> bool {
         let views = {
             let Some(branches) = self.state().branches.try_lock() else {
                 return false;
@@ -181,9 +187,7 @@ impl Dataset {
         if let Some(worker) = worker {
             worker.join();
         }
-        self.store()
-            .branch_set()
-            .is_some_and(|set| set.unload_member(id))
+        true
     }
 
     fn cache_branch(
