@@ -1707,7 +1707,7 @@ musl builds. Hosted publication and installation evidence remains outstanding.
 ### Server artifact candidates
 
 The read-only `server-artifacts.yml` workflow runs on demand, daily and for
-changes to the packaging files. Engine, UI and lock file changes wait for the daily run.
+changes to the packaging files. Engine and UI changes and those to the Cargo and pnpm lock files wait for the daily run.
 New pushes to `main` cancel superseded candidate builds of earlier pushes. Tag and
 manual runs each have a separate concurrency group. The seven archives cover GNU
 and static musl on x86_64 and arm64 Linux, Intel and Apple silicon macOS, and Windows x64. The manylinux x86_64 job
