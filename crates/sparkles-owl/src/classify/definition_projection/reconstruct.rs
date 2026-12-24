@@ -459,6 +459,37 @@ pub(super) struct Level<'a, 'm> {
     _headers: MeterGuard<'a, 'm>,
 }
 
+// Scan the shortest sorted operand and advance each other slice only
+// forwards. A worker reuses its cursors across rows, independent of how
+// many IDs the operands contain. None means all operands were neutral.
+fn intersection<'r>(
+    operands: impl Iterator<Item = &'r [u32]>,
+    cursors: &mut Vec<&'r [u32]>,
+    mut emit: impl FnMut(u32),
+) -> Option<usize> {
+    cursors.clear();
+    cursors.extend(operands);
+    let (index, _) = cursors.iter().enumerate().min_by_key(|(_, r)| r.len())?;
+    let first = cursors.swap_remove(index);
+    let mut count = 0;
+    'candidate: for &x in first {
+        for other in &mut *cursors {
+            while other.first().is_some_and(|&y| y < x) {
+                *other = &other[1..];
+            }
+            let Some(&y) = other.first() else {
+                break 'candidate;
+            };
+            if y != x {
+                continue 'candidate;
+            }
+        }
+        emit(x);
+        count += 1;
+    }
+    Some(count)
+}
+
 fn level<'a, 'm, 'r>(
     n: usize,
     kids: impl Fn(usize) -> &'r [u32] + Sync,
@@ -473,36 +504,41 @@ fn level<'a, 'm, 'r>(
     let headers = MeterGuard::admit(meter, n.checked_mul(size_of::<(bool, Vec<u32>)>())?)?;
     let mut rows = vec![(false, Vec::new()); n];
     let operands = |i| kids(i).iter().copied().filter_map(&input);
-    let smallest = |i| operands(i).min_by_key(|r| r.len());
-    let bytes = (0..n)
-        .filter_map(smallest)
-        .map(|r| r.len())
+    // Both passes read the same sealed inputs. Charge one cursor per child
+    // per worker, then admit only the IDs that survive the intersection.
+    let arity = (0..n).map(|i| kids(i).len()).max()?;
+    let cursor_bytes = arity
+        .checked_mul(threads)?
+        .checked_mul(size_of::<&[u32]>())?;
+    let size_bytes = n.checked_mul(size_of::<Option<usize>>())?;
+    let _scratch = MeterGuard::admit(meter, cursor_bytes.checked_add(size_bytes)?)?;
+    let mut sizes = vec![None; n];
+    chunks(&mut sizes, threads, |at, part| {
+        let mut cursors = Vec::with_capacity(arity);
+        for (i, size) in part.iter_mut().enumerate() {
+            *size = intersection(operands(at + i), &mut cursors, |_| {});
+        }
+    });
+    let bytes = sizes
+        .iter()
+        .flatten()
+        .copied()
         .try_fold(0usize, usize::checked_add)?
         .checked_mul(size_of::<u32>())?;
     if !meter.grow(bytes) {
         return None;
     }
     chunks(&mut rows, threads, |at, part| {
+        let mut cursors = Vec::with_capacity(arity);
         for (i, (neutral, row)) in part.iter_mut().enumerate() {
-            let Some(first) = smallest(at + i) else {
+            let Some(size) = sizes[at + i] else {
                 *neutral = true;
                 continue;
             };
-            *row = first.to_vec();
-            for other in operands(at + i) {
-                if row.is_empty() {
-                    break;
-                }
-                if std::ptr::eq(first, other) {
-                    continue;
-                }
-                let mut j = 0;
-                row.retain(|&x| {
-                    while j < other.len() && other[j] < x {
-                        j += 1;
-                    }
-                    other.get(j) == Some(&x)
-                });
+            if size != 0 {
+                *row = Vec::with_capacity(size);
+                intersection(operands(at + i), &mut cursors, |x| row.push(x));
+                debug_assert_eq!(row.len(), size);
             }
         }
     });

@@ -6315,6 +6315,86 @@ mod tests {
     }
 
     #[test]
+    fn sparse_target_intersections_match_serial_under_a_tight_cap() {
+        const GROUP: usize = 32;
+        const WIDTH: usize = 8192;
+        // Each pair shares only its last ID, and only for matching parity.
+        let cols: Vec<Vec<u32>> = (0..2 * GROUP)
+            .map(|i| {
+                let side = usize::from(i >= GROUP);
+                (0..WIDTH - 1)
+                    .map(|x| (2 * x + side) as u32)
+                    .chain([(2 * WIDTH + i % 2) as u32])
+                    .collect()
+            })
+            .collect();
+        let serial = Meter::new(None);
+        let serial_limits = proj_limits(1);
+        let mut dag = TargetDag::new(&serial, &serial_limits).unwrap();
+        let start = dag.nodes.len();
+        dag.nodes
+            .extend((0..cols.len() as u32).map(TargetKey::CoreClass));
+        let first = dag.nodes.len();
+        let mut expected = Vec::new();
+        for (a, left) in cols.iter().take(GROUP).enumerate() {
+            for (b, right) in cols.iter().enumerate().skip(GROUP) {
+                dag.nodes.push(TargetKey::Inter(vec![
+                    (start + a) as u32,
+                    (start + b) as u32,
+                ]));
+                let row = intersect_sorted_admitted(left, right, &serial, &serial_limits).unwrap();
+                expected.push((false, row));
+            }
+        }
+        assert_eq!(
+            expected.iter().filter(|(_, r)| r.is_empty()).count(),
+            GROUP * GROUP / 2
+        );
+
+        let live = vec_bytes(&cols) + cols.iter().map(vec_bytes).sum::<usize>();
+        let cap = live + 64 * 1024;
+        let limits = Limits {
+            max_memory: Some(cap),
+            ..proj_limits(4)
+        };
+        let accept = |n| n <= cap;
+        let meter = Meter::new_with_live(Some(&accept), live);
+        let output = reconstruct::targets(
+            &dag,
+            (&[false; 2 * GROUP], &cols),
+            (&[], &[]),
+            &meter,
+            &limits,
+        )
+        .expect("compact intersections must fit without serial fallback");
+        let rows = &output.rows[first..];
+        assert_eq!(
+            format!("{rows:?}").as_bytes(),
+            format!("{expected:?}").as_bytes()
+        );
+        let payload = rows.iter().map(|(_, row)| vec_bytes(row)).sum::<usize>();
+        assert_eq!(payload, GROUP * GROUP / 2 * size_of::<u32>());
+        assert_eq!(meter.live(), live + vec_bytes(&output.rows) + payload);
+        assert!(meter.peak() <= cap);
+        let cloned = GROUP * GROUP * WIDTH * size_of::<u32>();
+        assert!(meter.peak() - live < cloned / 100);
+
+        let short = |n| n < meter.peak();
+        let retry = Meter::new_with_live(Some(&short), live);
+        assert!(
+            reconstruct::targets(
+                &dag,
+                (&[false; 2 * GROUP], &cols),
+                (&[], &[]),
+                &retry,
+                &limits,
+            )
+            .is_none()
+        );
+        assert_eq!(retry.live(), live);
+    }
+
+    #[test]
     fn sparse_closure_matches_tarjan_and_rolls_back_refusals() {
         let limits = proj_limits(4);
         let original = vec![
