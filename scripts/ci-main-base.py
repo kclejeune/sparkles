@@ -21,9 +21,9 @@ commit.
 repository variable CI_MAIN_ACCEPTED_BASE. It serves a repository without a passing run, and
 an inventory change that the check rejects by design, such as a new release baseline. The
 commit needs no run of its own, since a push can carry several commits. It is the base when it
-is HEAD or an ancestor of it and newer than the commit that the search found, so a newer
-passing run takes over from it. A commit that HEAD does not contain yet, as in a rerun of an
-older push, is ignored, and one on another line of history is an error. The output then also
+is HEAD or an ancestor of it, and newer than the commit that the search found, so a newer
+passing run takes over from it. A commit of main that HEAD does not contain yet, as in a
+rerun of an older push, is ignored, and one that main does not contain is an error. The output then also
 holds `accepted=true`, and the workflow runs the Rust jobs whatever changed, since nothing
 shows that they ran for that commit.
 """
@@ -35,6 +35,8 @@ import sys
 import time
 
 ENDED = ("success", "failure")
+# Where a head stands from a commit that its history contains.
+CONTAINS = ("ahead", "identical")
 API_STEP = "API compatibility inventory and fixtures"
 PER_PAGE = 100
 
@@ -90,11 +92,13 @@ def find_base(api, repo, run_number, head, accepted=""):
     found = passing_base(api, repo, run_number)
     if not accepted:
         return found, False
-    at = position(api, repo, accepted, head)
-    if at == "diverged":
-        raise SystemExit(f"ci-main-base: CI_MAIN_ACCEPTED_BASE names {accepted}, which is not in the history of {head}. "
-                         "Correct the variable or remove it")
-    if at == "behind" or found and position(api, repo, found, accepted) in ("identical", "behind"):
+    if position(api, repo, accepted, head) not in CONTAINS:
+        # A later commit of main waits for its turn, while one that main lacks is a mistake.
+        if position(api, repo, accepted, "main") not in CONTAINS:
+            raise SystemExit(f"ci-main-base: CI_MAIN_ACCEPTED_BASE names {accepted}, which is not in the history of "
+                             "main. Correct the variable or remove it")
+        return found, False
+    if found and position(api, repo, found, accepted) in ("identical", "behind"):
         return found, False
     return accepted, True
 

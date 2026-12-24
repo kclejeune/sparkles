@@ -20,17 +20,19 @@ def jobs(changes="success", checks="success", api="success"):
             {"name": "Checks", "conclusion": checks, "steps": [{"name": base.API_STEP, "conclusion": api}]}]
 
 
-def fake_api(runs, history=()):
+def fake_api(runs, history=(), branch=()):
     """RUNS are (number, sha, conclusion, jobs), served newest first in pages as GitHub does.
-    HISTORY lists the commits of main, oldest first."""
+    HISTORY lists the commits of main, oldest first, and BRANCH those of a branch from its tip."""
     listed = sorted(runs, reverse=True, key=lambda r: r[0])
 
     def api(path):
         if "/compare/" in path:
             old, new = path.split("/compare/")[1].split("?")[0].split("...")
-            if old not in history or new not in history:
+            line = [*history, *branch]
+            old, new = (history[-1] if c == "main" else c for c in (old, new))
+            if old not in line or new not in line:
                 return {"status": "diverged"}
-            distance = history.index(new) - history.index(old)
+            distance = line.index(new) - line.index(old)
             return {"status": "ahead" if distance > 0 else "behind" if distance else "identical"}
         if "/workflows/ci.yml/runs?" in path:
             assert "branch=main&event=push&status=completed" in path
@@ -43,8 +45,8 @@ def fake_api(runs, history=()):
 
 
 class FindBase(unittest.TestCase):
-    def find(self, runs, number=9, accepted="", history=(), head="head"):
-        return base.find_base(fake_api(runs, [*history, "head"]), "o/r", number, head, accepted)
+    def find(self, runs, number=9, accepted="", history=(), head="head", branch=()):
+        return base.find_base(fake_api(runs, [*history, "head"], branch), "o/r", number, head, accepted)
 
     def test_a_replaced_run_is_not_the_base(self):
         self.assertEqual(self.find([(8, "b", "cancelled", []), (7, "a", "success", jobs())]), ("a", False))
@@ -97,8 +99,12 @@ class FindBase(unittest.TestCase):
     def test_an_accepted_commit_that_the_head_lacks_is_ignored_or_refused(self):
         runs = [(5, "a", "success", jobs())]
         self.assertEqual(self.find(runs, accepted="later", history=("a", "b", "later"), head="b"), ("a", False))
-        with self.assertRaisesRegex(SystemExit, "not in the history"):
+        with self.assertRaisesRegex(SystemExit, "not in the history of main"):
             self.find(runs, accepted="elsewhere", history=("a", "b"))
+        # A branch from the head is ahead of it, as a later commit of main is.
+        for head in ("b", "head"):
+            with self.subTest(head=head), self.assertRaisesRegex(SystemExit, "not in the history of main"):
+                self.find(runs, accepted="feature", history=("a", "b"), head=head, branch=("feature",))
 
 
 class Command(unittest.TestCase):
