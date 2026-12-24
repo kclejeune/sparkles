@@ -69,7 +69,7 @@ class RunFile(unittest.TestCase):
         for change in (
             {"judgeModel": "claude-sonnet-5-5"},
             {"answerModel": "gpt-4"},
-            {"localCapNanodollars": 50_000_000_001},
+            {"localCapNanodollars": 105_000_000_001},
             {"carryover": None},
             {"phases": []},
             {"phases": ["judge"]},

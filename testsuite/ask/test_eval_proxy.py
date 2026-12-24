@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE / "eval_support"))
 import proxy as px
 from evaluator import Invalid, leaf_environment
 
-HAIKU, SONNET, OPUS = px.MODELS
+HAIKU, SONNET, OPUS, SONNET_56, OPUS_56 = px.MODELS
 KEY = "sk-ant-FAKE-KEY-FOR-TESTS"
 REPLY = {
     "id": "msg_x",
@@ -480,9 +480,9 @@ class Rates(unittest.TestCase):
     def test_the_rate_table_is_pinned(self):
         # Anthropic's model and pricing documentation of October 2026, in nanodollars
         # per token: input, 5 minute write, 1 hour write, cache read, output.
-        self.assertEqual(px.MODELS, (HAIKU, SONNET, OPUS))
+        self.assertEqual(px.MODELS, (HAIKU, SONNET, OPUS, SONNET_56, OPUS_56))
         self.assertEqual(
-            px.MODELS, ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")
+            px.MODELS, ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-sonnet-5-6", "claude-opus-5-6")
         )
         self.assertEqual(px.LONG_CONTEXT, 100000)
         self.assertEqual(
@@ -491,6 +491,8 @@ class Rates(unittest.TestCase):
                 HAIKU: ((100, 125, 200, 10, 500), (500, 625, 1000, 50, 2500)),
                 SONNET: ((2000, 2500, 4000, 100, 10000),) * 2,
                 OPUS: ((4000, 5000, 8000, 200, 20000),) * 2,
+                SONNET_56: ((2000, 2500, 4000, 100, 10000),) * 2,
+                OPUS_56: ((4000, 5000, 8000, 200, 20000),) * 2,
             },
         )
 
@@ -1251,7 +1253,7 @@ class OpenAI(Base):
         )
         self.assertEqual(
             px.HARD_CAPS,
-            {"anthropic": 105 * 10**9, "openai": 50 * 10**9, "gemini": 40 * 10**9},
+            {"anthropic": 105 * 10**9, "openai": 50 * 10**9, "gemini": 50 * 10**9},
         )
 
     def test_cost_splits_reads_writes_and_long_context(self):

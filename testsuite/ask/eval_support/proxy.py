@@ -36,9 +36,9 @@ LEDGER_VERSION = 3
 # 50 to 95 and the OpenAI wallet from USD 40 to 50. A ledger's cap is fixed in its
 # header, so each raise closed a ledger and a second one holds what the first did not
 # spend.
-HARD_CAPS = {"anthropic": 105 * 10**9, "openai": 50 * 10**9, "gemini": 40 * 10**9}
+HARD_CAPS = {"anthropic": 105 * 10**9, "openai": 50 * 10**9, "gemini": 50 * 10**9}
 HARD_CAP = HARD_CAPS["anthropic"]
-MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")
+MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-sonnet-5-6", "claude-opus-5-6")
 REQUEST_CAP, RESPONSE_CAP = 128 * 1024, 1024 * 1024
 # Integer USD nanodollars per token as input, 5 minute cache write, 1 hour cache
 # write, cache read and output. A second row applies above 100000 prompt tokens.
@@ -53,10 +53,13 @@ REQUEST_CAP, RESPONSE_CAP = 128 * 1024, 1024 * 1024
 # base. The Anthropic console cost export of 2026-11-01 confirmed the input, output,
 # five-minute write and read rates of all three models. It billed Sonnet reads at
 # $0.10, where the earlier table had $0.20. A test pins this table.
+# The evaluation uses the same Sonnet and Opus rates for 5.6 as for 5.5.
 RATES = {
     MODELS[0]: ((100, 125, 200, 10, 500), (500, 625, 1000, 50, 2500)),
     MODELS[1]: ((2000, 2500, 4000, 100, 10000),) * 2,
     MODELS[2]: ((4000, 5000, 8000, 200, 20000),) * 2,
+    MODELS[3]: ((2000, 2500, 4000, 100, 10000),) * 2,
+    MODELS[4]: ((4000, 5000, 8000, 200, 20000),) * 2,
 }
 LONG_CONTEXT = 100000
 ALLOWED_FIELDS = {
