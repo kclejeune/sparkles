@@ -7647,6 +7647,35 @@ fn medium_lower_requires_headroom_and_an_unbounded_schedule() {
 }
 
 #[test]
+fn private_handoff_keeps_pending_alternate_after_renewed_progress() {
+    let s = Scratch {
+        meter: &Meter::new(None),
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let mut cap = Cap::new(1, &s).unwrap();
+    cap.count = 1;
+    cap.extra_types = Some(Vec::new());
+    cap.open_rows.satisfiable = 1;
+    for global in [false, true] {
+        let mut rotations = RotationProgress::default();
+        cap.open_rows.pairs = 17;
+        rotations.fold(true, false);
+        assert!(!rotations.handoff(&cap));
+
+        // A later fold brings the ledger into settlement range. The
+        // pending root alternate still gets a turn on this smaller ledger.
+        cap.open_rows.pairs = 16;
+        rotations.fold(global, true);
+        assert!(!rotations.handoff(&cap));
+        rotations.fold(false, false);
+        assert!(!rotations.handoff(&cap));
+        rotations.fold(true, false);
+        assert!(rotations.handoff(&cap));
+    }
+}
+
+#[test]
 fn private_handoff_requires_a_complete_small_class_ledger() {
     let s = Scratch {
         meter: &Meter::new(None),

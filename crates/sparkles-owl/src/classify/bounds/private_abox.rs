@@ -463,6 +463,20 @@ impl<'a> Plan<'a> {
     }
 }
 
+/// Unchanged assertions borrowed by the marked bound. Record their charge
+/// during expansion so a pick can release it without walking them again.
+#[derive(Default)]
+pub(super) struct Assertions {
+    rows: Vec<K>,
+    heap: usize,
+}
+
+impl Assertions {
+    pub(super) fn bytes(&self) -> usize {
+        self.heap.saturating_add(vec_bytes(&self.rows))
+    }
+}
+
 pub(super) struct Templates<'a> {
     pub(super) start: usize,
     sources: Vec<K>,
@@ -503,7 +517,7 @@ impl Templates<'_> {
     /// alternate and materialize just the final expression per witness.
     pub(super) fn expand<'a>(
         &'a self,
-        storage: &'a mut Vec<K>,
+        storage: &'a mut Assertions,
         slots: &split::Slots,
         plain: &split::Plain<'_>,
         alt: Option<&split::RootAlt>,
@@ -537,7 +551,7 @@ impl Templates<'_> {
             changed += usize::from(marked[pair as usize].is_some());
         }
         s.reserve(&mut owned, changed)?;
-        s.reserve(storage, self.plan.requirements.len() - changed)?;
+        s.reserve(&mut storage.rows, self.plan.requirements.len() - changed)?;
         s.reserve(&mut kept, self.len() - changed)?;
         let mut from = 0;
         for (i, &(_, end)) in self.plan.sources.iter().enumerate() {
@@ -565,13 +579,14 @@ impl Templates<'_> {
                 let dest = if marked[j].is_some() {
                     &mut owned
                 } else {
-                    &mut *storage
+                    storage.heap = storage.heap.saturating_add(bytes);
+                    &mut storage.rows
                 };
                 dest.push(K::ClassAssertion(expr.clone(), name.clone()));
             }
             from = end;
         }
-        let mut unchanged = storage.iter();
+        let mut unchanged = storage.rows.iter();
         from = 0;
         for (i, &(_, end)) in self.plan.sources.iter().enumerate() {
             if !s.spend(1)? {
@@ -701,9 +716,11 @@ mod tests {
             [&Individual::anonymous("1"), &Individual::anonymous("2")]
         );
         let full_rows: Vec<_> = full.iter().collect();
+        let unrelated = "SubClassOf(:X ObjectExactCardinality(2 :u :G))";
         for core in [
             "Declaration(Class(:G)) Declaration(Class(:H))",
             "SubClassOf(:X ObjectExactCardinality(2 :r :G))",
+            unrelated,
         ] {
             let ax = ontology(core);
             let trigger: Vec<_> = ax.iter().map(|a| &a.kind).collect();
@@ -728,7 +745,8 @@ mod tests {
                 split::marked(&full_rows, &[], &slots, &plain, None, &[], &[], &names, &s)
                     .unwrap()
                     .unwrap();
-            let mut storage = Vec::new();
+            let mut storage = Assertions::default();
+            let before = s.meter.mark();
             let actual = split::marked_bound(
                 &held,
                 &[],
@@ -746,6 +764,15 @@ mod tests {
             .unwrap();
             assert_eq!(actual.kept, expected.kept);
             assert_eq!(actual.owned, expected.owned);
+            let marked_bytes =
+                heap(&actual.owned) + vec_bytes(&actual.owned) + vec_bytes(&actual.kept);
+            drop(actual);
+            if core == unrelated {
+                assert_eq!(storage.rows.len(), plan.requirements.len());
+            }
+            assert_eq!(storage.heap, heap(&storage.rows));
+            s.meter.free(marked_bytes + storage.bytes());
+            assert_eq!(s.meter.mark(), before);
         }
         compare(&body);
     }

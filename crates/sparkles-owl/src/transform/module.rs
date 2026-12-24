@@ -1173,6 +1173,25 @@ impl<'m> Meter<'m> {
         true
     }
 
+    /// A failed reservation leaves the original buffer live. Restore the
+    /// exact charge even if the estimate saturated during admission.
+    fn try_regrow(
+        &self,
+        old: usize,
+        new: usize,
+        reserve: impl FnOnce() -> Result<(), std::collections::TryReserveError>,
+    ) -> bool {
+        let before = self.mark();
+        if !self.regrow(old, new) {
+            return false;
+        }
+        if reserve().is_err() {
+            self.live.set(before);
+            return false;
+        }
+        true
+    }
+
     /// Inserts `val` into `set`, admitting hash-table backing slots and reallocation overlap
     /// before growing. Returns `None` on refusal without mutating `set`.
     pub(crate) fn hash_set_insert<T: Eq + std::hash::Hash>(
@@ -1188,10 +1207,9 @@ impl<'m> Meter<'m> {
             let cap = set.capacity();
             let old = crate::classify::hash_table_size(cap, entry);
             let new = crate::classify::next_hash_table_bytes(cap, entry).unwrap_or(usize::MAX);
-            if !self.regrow(old, new) {
+            if !self.try_regrow(old, new, || set.try_reserve(1)) {
                 return None;
             }
-            set.reserve(1);
             let actual = crate::classify::hash_table_size(set.capacity(), entry);
             if actual < new {
                 self.free(new - actual);
@@ -1215,10 +1233,9 @@ impl<'m> Meter<'m> {
             let cap = map.capacity();
             let old = crate::classify::hash_table_size(cap, entry);
             let new = crate::classify::next_hash_table_bytes(cap, entry).unwrap_or(usize::MAX);
-            if !self.regrow(old, new) {
+            if !self.try_regrow(old, new, || map.try_reserve(1)) {
                 return None;
             }
-            map.reserve(1);
             let actual = crate::classify::hash_table_size(map.capacity(), entry);
             if actual < new {
                 self.free(new - actual);
@@ -1242,10 +1259,9 @@ impl<'m> Meter<'m> {
             let cap = map.capacity();
             let old = crate::classify::hash_table_size(cap, entry);
             let new = crate::classify::next_hash_table_bytes(cap, entry).unwrap_or(usize::MAX);
-            if !self.regrow(old, new) {
+            if !self.try_regrow(old, new, || map.try_reserve(1)) {
                 return false;
             }
-            map.reserve(1);
             let actual = crate::classify::hash_table_size(map.capacity(), entry);
             if actual < new {
                 self.free(new - actual);
@@ -1263,14 +1279,8 @@ impl<'m> Meter<'m> {
 
     /// Pushes `x` onto `v`, admitting the growth of a full vector before it reallocates.
     pub(crate) fn push<T>(&self, v: &mut Vec<T>, x: T) -> bool {
-        if v.len() == v.capacity() {
-            let size = std::mem::size_of::<T>();
-            let old = v.capacity();
-            let new = next_cap(old, size);
-            if !self.regrow(old.saturating_mul(size), new.saturating_mul(size)) {
-                return false;
-            }
-            v.reserve_exact(new - v.len());
+        if v.len() == v.capacity() && !self.reserve(v, 1) {
+            return false;
         }
         v.push(x);
         true
@@ -1287,10 +1297,11 @@ impl<'m> Meter<'m> {
             let old_cap = v.capacity();
             let new_cap = need.max(next_cap(old_cap, size));
             let new_bytes = new_cap.saturating_mul(size);
-            if !self.regrow(old_cap.saturating_mul(size), new_bytes) {
+            if !self.try_regrow(old_cap.saturating_mul(size), new_bytes, || {
+                v.try_reserve_exact(new_cap - v.len())
+            }) {
                 return false;
             }
-            v.reserve_exact(new_cap - v.len());
             let actual_bytes = v.capacity().saturating_mul(size);
             if actual_bytes > new_bytes && !self.grow(actual_bytes - new_bytes) {
                 return false;
@@ -1302,20 +1313,8 @@ impl<'m> Meter<'m> {
     /// Resizes `v` to `new_len` filled with `val`, admitting conservative growth and
     /// reallocation overlap before allocating when `new_len > v.capacity()`.
     pub(crate) fn resize_vec<T: Clone>(&self, v: &mut Vec<T>, new_len: usize, val: T) -> bool {
-        if new_len > v.capacity() {
-            let size = std::mem::size_of::<T>();
-            let old_cap = v.capacity();
-            let new_cap = new_len.max(next_cap(old_cap, size));
-            let old_bytes = old_cap.saturating_mul(size);
-            let new_bytes = new_cap.saturating_mul(size);
-            if !self.regrow(old_bytes, new_bytes) {
-                return false;
-            }
-            v.reserve_exact(new_cap - v.len());
-            let actual_bytes = v.capacity().saturating_mul(size);
-            if actual_bytes > new_bytes && !self.grow(actual_bytes - new_bytes) {
-                return false;
-            }
+        if new_len > v.capacity() && !self.reserve(v, new_len - v.len()) {
+            return false;
         }
         v.resize(new_len, val);
         true

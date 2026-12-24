@@ -5424,7 +5424,7 @@ pub(super) fn marked_bound<'a>(
     types: &[u64],
     nameless: &[&Individual],
     templates: Option<&'a private_abox::Templates<'_>>,
-    storage: &'a mut Vec<K>,
+    storage: &'a mut private_abox::Assertions,
     s: &Scratch<'_>,
 ) -> Result<Option<Marked<'a>>, Error> {
     let Some(w) = templates else {
@@ -5471,7 +5471,10 @@ fn marked_part_inner<'a>(
     types: &[u64],
     nameless: &[&Individual],
     part_nodes: Option<bool>,
-    templates: Option<(&'a private_abox::Templates<'_>, &'a mut Vec<K>)>,
+    templates: Option<(
+        &'a private_abox::Templates<'_>,
+        &'a mut private_abox::Assertions,
+    )>,
     s: &Scratch<'_>,
 ) -> Result<Option<Marked<'a>>, Error> {
     let root_alt = root_alt.filter(|ra| ra.alt_zones.iter().any(|&b| b));

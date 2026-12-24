@@ -724,3 +724,31 @@ fn seed_sort_and_dedup_stop_and_restore_admission() {
     index.free(&meter);
     assert_eq!(meter.live(), 0);
 }
+
+#[test]
+fn failed_reservation_restores_live_charge_and_buffer() {
+    let meter = Meter::new_with_live(None, 17);
+    let mut rows = Vec::new();
+    assert!(meter.push(&mut rows, 42u32));
+    let before = meter.live();
+    let capacity = rows.capacity();
+    // Exceed the allocator's layout limit without overflowing the element count.
+    assert!(!meter.reserve(&mut rows, isize::MAX as usize / size_of::<u32>()));
+    assert_eq!(meter.live(), before);
+    assert_eq!(rows.capacity(), capacity);
+    assert_eq!(rows, [42]);
+}
+
+#[test]
+fn failed_table_reservation_restores_the_previous_charge() {
+    let meter = Meter::new_with_live(None, 17);
+    let mut ids = FxHashMap::default();
+    *meter.hash_map_entry(&mut ids, "a").unwrap() = 1u32;
+    let before = meter.live();
+    let old = before - 17;
+    let capacity = ids.capacity();
+    assert!(!meter.try_regrow(old, usize::MAX, || ids.try_reserve(usize::MAX)));
+    assert_eq!(meter.live(), before);
+    assert_eq!(ids.capacity(), capacity);
+    assert_eq!(ids["a"], 1);
+}

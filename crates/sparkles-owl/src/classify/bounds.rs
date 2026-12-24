@@ -3559,6 +3559,25 @@ struct OpenRows {
     pairs: usize,
 }
 
+#[derive(Default)]
+struct RotationProgress {
+    stalled: bool,
+}
+
+impl RotationProgress {
+    fn fold(&mut self, global_rotation: bool, shrunk: bool) {
+        if shrunk {
+            self.stalled = false;
+        } else if global_rotation {
+            self.stalled = true;
+        }
+    }
+
+    fn handoff(&self, cap: &Cap) -> bool {
+        self.stalled && cap.small_private_remainder()
+    }
+}
+
 impl Cap {
     fn new(nodes: usize, s: &Scratch<'_>) -> Result<Self, Error> {
         let bytes = nodes.saturating_mul(size_of::<Option<Vec<u32>>>());
@@ -7827,7 +7846,7 @@ fn classify_inner(
                 && held.len() >= 150_000
                 && low_tax.nodes().len() >= 1024;
             let partitioned = local && individuals.len() >= 1024;
-            let mut pre_assertions = Vec::new();
+            let mut pre_assertions = private_abox::Assertions::default();
             let pre_base_marked = if local
                 && !partitioned
                 && limits.max_memory.is_none_or(|m| beside(&meter) <= m / 2)
@@ -7877,7 +7896,7 @@ fn classify_inner(
                 },
                 Stop,
             }
-            let mut stalled_rotation = false;
+            let mut rotations = RotationProgress::default();
             let mut run_split = |pick: usize,
                                  variant_pick: usize,
                                  shun: Option<&[u64]>,
@@ -7887,15 +7906,10 @@ fn classify_inner(
                                  cap: &mut Cap,
                                  runs: &mut usize|
              -> Result<SplitRun, Error> {
-                // A root alternate rebuilds the marked private upper. Once a
-                // global rotation has stalled, finish the cheaper rotations
-                // but hand a small class-only remainder to exact settlement
-                // before that rebuild. No question is removed from the cap.
-                if private.is_some()
-                    && root_alt_mode.is_some()
-                    && stalled_rotation
-                    && cap.small_private_remainder()
-                {
+                // A root alternate rebuilds the marked private upper. Hand a
+                // small class-only remainder to exact settlement only if a
+                // global rotation stalled since the last productive fold.
+                if private.is_some() && root_alt_mode.is_some() && rotations.handoff(cap) {
                     return Ok(SplitRun::Stop);
                 }
                 if large_ontology
@@ -8207,7 +8221,7 @@ fn classify_inner(
                             Err(e) => return Err(e),
                         }
                     }
-                    let mut assertions = Vec::new();
+                    let mut assertions = private_abox::Assertions::default();
                     let Some(marked) = split::marked_bound(
                         &held,
                         &owned,
@@ -8251,7 +8265,7 @@ fn classify_inner(
                         heap(&marked.owned) + vec_bytes(&marked.owned) + vec_bytes(&marked.kept),
                     );
                     drop(marked);
-                    meter.free(heap(&assertions) + vec_bytes(&assertions));
+                    meter.free(assertions.bytes());
                     break (outcome, classes_only);
                 };
                 meter.free(owned_after_heap + owned_before_vec);
@@ -8338,7 +8352,7 @@ fn classify_inner(
                     || after_work.1 < before_work.1
                     || after_work.2 < before_work.2
                     || after_work.3 < before_work.3;
-                stalled_rotation |= global_rot.is_some() && !shrunk;
+                rotations.fold(global_rot.is_some(), shrunk);
                 Ok(SplitRun::Ran {
                     width,
                     folded: true,
