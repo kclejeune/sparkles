@@ -68,6 +68,9 @@ impl Dataset {
         } else {
             None
         };
+        if let Some(set) = self.store().branch_set() {
+            set.check_member_wait(expected_id)?;
+        }
         let gate = self.branch_gate(expected_id);
         let _opening = gate.lock();
         if let Some(ds) = self.cached_branch_by_id(name, expected_id) {

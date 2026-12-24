@@ -963,6 +963,57 @@ mod callback_management {
     }
 
     #[test]
+    fn branch_close_refuses_child_delete_that_reopens_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        let ds = cat.create("source", &Default::default()).unwrap();
+        let id = ds.create_branch("parent", &Default::default()).unwrap().id;
+        let child = ds
+            .create_branch(
+                "child",
+                &crate::branch::BranchOptions {
+                    from: "parent".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .id;
+        ds.branch("child")
+            .unwrap()
+            .update("INSERT DATA { <urn:s> <urn:p> 1 }")
+            .unwrap();
+        drop((ds, cat));
+
+        // Leave the advanced child cold. Its unmerged-head check needs the parent.
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        let ds = cat.get("source").unwrap();
+        let parent = ds.branch("parent").unwrap();
+        let open = parent.state().open_id;
+        let seen = Seen::default();
+        let result = seen.clone();
+        install(&parent, &cat, move |cat| {
+            let owner = cat.get("source").unwrap();
+            *result.lock() = Some(owner.store().delete_branch("child", false));
+            assert!(matches!(owner.branch("parent"), Err(Error::Conflict(_))));
+            let options = crate::guard::WriteOptions {
+                deadline: Some(std::time::Instant::now() + Duration::from_secs(5)),
+                ..Default::default()
+            };
+            assert!(matches!(
+                owner.store().branch_until("parent", &options),
+                Err(Error::Conflict(_))
+            ));
+        });
+        drop(parent);
+        bounded(move || {
+            assert!(ds.unload_branch("parent", id, open));
+            assert!(matches!(seen.lock().take(), Some(Err(Error::Conflict(_)))));
+            assert_eq!(ds.store().branch_id_of("child").unwrap(), child);
+            ds.store().branch("parent").unwrap();
+        });
+    }
+
+    #[test]
     fn branch_close_cannot_delete_its_own_store() {
         closing_branch_delete(false);
     }

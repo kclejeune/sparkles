@@ -521,7 +521,7 @@ jobs:
       - name: Storage, catalog and backup tests
         run: |
           mbx nextest run --locked -p sparkles-core -p sparkles -p sparkles-backup --lib \
-            -E 'package(sparkles-backup) | (package(sparkles-core) & (test(/^store::/) | test(/^disk::/))) | (package(sparkles) & test(/^catalog::/))'
+            -E 'package(sparkles-backup) | (package(sparkles-core) & (test(~store::) | test(~disk::))) | (package(sparkles) & test(~catalog::))'
 
   # nextest does not run doctests. They build the workspace's libraries again, from the
   # test build's dependency cache, in parallel with the test build.

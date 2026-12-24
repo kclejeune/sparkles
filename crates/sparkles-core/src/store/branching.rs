@@ -1444,6 +1444,26 @@ impl BranchSet {
         !self.stores.lock().is_empty()
     }
 
+    /// A close callback owns the member gates even after the store leaves
+    /// the resident map. Check before waiting on either the facade or core.
+    #[doc(hidden)]
+    pub fn check_member_wait(&self, id: uuid::Uuid) -> Result<()> {
+        self.check_member_wait_with(id, &crate::budgeted::Unlimited)
+    }
+
+    fn check_member_wait_with(
+        &self,
+        id: uuid::Uuid,
+        limit: &impl crate::budgeted::Control,
+    ) -> Result<()> {
+        if *limit.lock(&self.unloading)? == Some((id, current_thread_token())) {
+            return Err(Error::Conflict(
+                "branch operation would wait for its own close callback".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn member_gate(&self, id: uuid::Uuid) -> Arc<Mutex<()>> {
         let mut gates = self.member_gates.lock();
         gates.retain(|_, gate| gate.strong_count() != 0);
@@ -1480,6 +1500,7 @@ impl BranchSet {
         if let Some(s) = self.stores.lock().get(&id) {
             return Ok(s.clone());
         }
+        self.check_member_wait(id)?;
         let gate = self.member_gate(id);
         let _member = gate.lock();
         let _opening = self.opening.read();
@@ -1610,6 +1631,8 @@ impl BranchSet {
         if let Some(s) = crate::budgeted::Control::lock(o, &self.stores)?.get(&id) {
             return Ok(s.clone());
         }
+        // The cold-open helper cannot identify the caller's close callback.
+        self.check_member_wait_with(id, o)?;
         let opening = crate::budgeted::Control::read_lock(o, &self.opening)?;
         if let Some(s) = crate::budgeted::Control::lock(o, &self.stores)?.get(&id) {
             return Ok(s.clone());
@@ -4862,14 +4885,8 @@ impl Store {
                 ),
             ));
         }
-        // Store::drop has already left the resident map, so the writer check
-        // alone cannot see a close callback waiting on its own member gate.
         let check_delete = |id| {
-            if *set.unloading.lock() == Some((id, current_thread_token())) {
-                return Err(Error::Conflict(
-                    "branch deletion would wait for its own close callback".into(),
-                ));
-            }
+            set.check_member_wait(id)?;
             self.check_branch_writer(&set, id)
         };
         check_delete(e.id)?;
@@ -6765,7 +6782,7 @@ mod source_tests {
     #[test]
     fn unload_member_keeps_only_the_member_gate_during_close() {
         struct OpenSibling {
-            set: Weak<BranchSet>,
+            main: Weak<Store>,
             closing: uuid::Uuid,
             sibling: uuid::Uuid,
         }
@@ -6783,8 +6800,21 @@ mod source_tests {
             }
 
             fn close(&self, _: &CommitInfo, _: &Snapshot) {
-                let set = self.set.upgrade().unwrap();
+                let main = self.main.upgrade().unwrap();
+                let set = main.branch_set().unwrap();
                 assert!(set.member_gate(self.closing).try_lock().is_none());
+                let limit = crate::history::ReadLimit {
+                    options: &crate::history::HistoryOptions {
+                        deadline: Some(Instant::now() + std::time::Duration::from_secs(5)),
+                        cancel: None,
+                    },
+                    memory: None,
+                    held: 0,
+                };
+                assert!(matches!(
+                    main.readonly_branch_snapshot_limited(self.closing, &At::Commit(0), &limit),
+                    Err(Error::Conflict(_))
+                ));
                 // A queued writer must be able to run before the sibling takes a read lock.
                 assert!(set.opening.try_write().is_some());
                 set.open_store(self.sibling).unwrap();
@@ -6797,13 +6827,13 @@ mod source_tests {
         let closing = main.create_branch("left", &Default::default()).unwrap().id;
         let sibling = main.create_branch("right", &Default::default()).unwrap().id;
         drop(main);
-        let main = Store::open(dir.path(), Default::default()).unwrap();
+        let main = Arc::new(Store::open(dir.path(), Default::default()).unwrap());
         let set = main.branch_set().unwrap();
         assert!(!set.stores.lock().contains_key(&sibling));
         set.open_store(closing)
             .unwrap()
             .set_guard(Some(Arc::new(OpenSibling {
-                set: Arc::downgrade(&set),
+                main: Arc::downgrade(&main),
                 closing,
                 sibling,
             })));

@@ -685,6 +685,7 @@ impl Store {
             ));
         }
         let set = self.owned_set()?;
+        set.check_member_wait_with(id, limit)?;
         let gate = set.member_gate(id);
         let _member = limit.lock(&gate)?;
         let _opening = limit.read_lock(&set.opening)?;
