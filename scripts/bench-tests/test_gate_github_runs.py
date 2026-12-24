@@ -39,6 +39,16 @@ class GithubRuns(unittest.TestCase):
         self.assertFalse(bad)
         self.assertEqual(lines, ["  CI: cancelled on 01234567"])
 
+    def test_a_push_that_passes_does_not_hide_a_failed_scheduled_run(self):
+        daily = run(1, "CodeQL", "failure", "2026-11-01T04:25:00Z")
+        push = run(2, "CodeQL", "success", "2026-11-01T09:00:00Z")
+        lines, bad = gr.summarize([push, daily, *gr.scheduled([daily])], {1: ["Analyze (rust)"]})
+        self.assertTrue(bad)
+        self.assertEqual(lines, [
+            "  CodeQL: success on 01234567",
+            "  CodeQL (scheduled): failure on 01234567 (Analyze (rust)) https://example.invalid/1",
+        ])
+
 
 def history(*conclusions, workflow="CI", start=10):
     """Finished runs of WORKFLOW, oldest first, one per conclusion, numbered from START."""
@@ -56,6 +66,26 @@ class Streaks(unittest.TestCase):
 
     def record(self, d, name):
         return json.loads((gr.Path(d) / "drafts" / name).with_suffix(".json").read_text())
+
+    def test_scheduled_failures_form_a_streak_across_passing_pushes(self):
+        days = history("failure", "success", "failure", "success", workflow="CodeQL")
+        daily = [r for r in days if r["conclusion"] == "failure"]
+        calls = []
+
+        def more(name, limit, event=None):
+            calls.append(event)
+            return gr.scheduled(daily) if event == "schedule" else days
+
+        with tempfile.TemporaryDirectory() as d:
+            lines = self.follow(d, days + gr.scheduled(daily), more=more)
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn("CodeQL (scheduled): failed 2 times in a row", lines[0])
+            self.assertEqual(self.follow(d, days + gr.scheduled(daily), more=more), [])
+        self.assertEqual(calls, [])
+        filler = gr.scheduled(history(*["failure"] * 20, workflow="CodeQL", start=100))
+        with tempfile.TemporaryDirectory() as d:
+            self.follow(d, filler, more=more)
+        self.assertEqual(calls, ["schedule"])
 
     def test_the_second_failure_in_a_row_opens_one_draft(self):
         all_runs = history("success", "failure", "cancelled", "failure", "failure")
@@ -243,6 +273,9 @@ class ReportStatus(unittest.TestCase):
                 workflow = args[args.index("--workflow") + 1]
                 self.assertIn(workflow, ("42", "43"))
                 limit = int(args[args.index("--limit") + 1])
+                if "--event" in args:
+                    self.assertEqual(args[args.index("--event") + 1], "schedule")
+                    return "[]"
                 if workflow == "43":
                     return "[]"
                 return json.dumps([

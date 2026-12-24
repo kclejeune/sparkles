@@ -1355,7 +1355,9 @@ ran. The batch gate does not run the check.
 The other GitHub workflows run on GitHub and not in either gate. Among them are the wheel
 tests on several CPython versions and the CI test shards.
 `scripts/gate/github-runs.py` prints the newest finished run of each workflow on `main`
-with the failed jobs of a failed run. `gate.sh` prints it before it starts and warns when
+with the failed jobs of a failed run. A workflow with scheduled runs gets a second line for
+those, so a push that skips CodeQL's Rust analysis does not hide a daily run in which it
+failed. `gate.sh` prints the report before it starts and warns when
 a run failed, and `GATE_GITHUB_RUNS=0` skips it. The nightly gate writes it to
 `github-runs.txt` beside its log and copies it to `GITHUB-FAILED` while a run failed. A
 failed run only warns and never changes either gate's exit status. A batch that fixes a

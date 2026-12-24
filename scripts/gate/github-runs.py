@@ -14,6 +14,9 @@ takes, for each active workflow, its newest finished run on the branch, from a p
 manual dispatch, whatever commit that run tested. It prints one line for each, with the commit and the failed jobs of a failed run,
 and exits 0 when none failed, 1 when one failed and 2 when `gh` cannot list the runs. A
 cancelled run is not a failure, and a run still in progress is left for the next report.
+A workflow with scheduled runs gets a second line for those alone, because a daily run can
+cover more than a push does, such as CodeQL's Rust analysis, and a push that passes would
+otherwise hide its failure.
 
 It also follows failure streaks. Each report works out, from each workflow's history on
 the branch, the failed runs since its newest run that neither failed nor was cancelled,
@@ -85,7 +88,13 @@ def order(run):
 def workflow_key(run):
     """A workflow's stable identity: its database ID when gh reports one, else its name."""
     wid = run.get("workflowDatabaseId")
-    return f"id:{wid}" if wid is not None else f"name:{run['workflowName']}"
+    key = f"id:{wid}" if wid is not None else f"name:{run['workflowName']}"
+    return key + ":schedule" if run.get("scheduled") else key
+
+
+def scheduled(runs):
+    """RUNS as the separate history of a workflow's scheduled runs."""
+    return [{**r, "workflowName": f"{r['workflowName']} (scheduled)", "scheduled": True} for r in runs]
 
 
 def draft_row(repo, branch, workflow, failed, jobs):
@@ -121,7 +130,8 @@ def follow_streaks(repo, branch, runs, state_dir, more=None, jobs=None):
     Each report works the streak out again from GitHub's history, so a run that finished
     late or a rerun that changed a result is counted as it now stands. When the fetched
     runs show no run that ended the streak, MORE(workflow ID or name, limit) fetches further
-    back, up to HISTORY_MAX runs. Each draft has a record beside it with its repository,
+    back, up to HISTORY_MAX runs. For a history of scheduled runs it is called with
+    event="schedule" as well. Each draft has a record beside it with its repository,
     branch, workflow and the IDs of the streak's failed runs, which each report extends.
     A streak whose failed runs meet a record's is that record's streak, so a streak opens
     one draft however its first run appears. JOBS(run ID) names a failed run's failed
@@ -148,6 +158,7 @@ def follow_streaks(repo, branch, runs, state_dir, more=None, jobs=None):
             latest = max(mine, key=order)
             name = latest["workflowName"]
             workflow = latest.get("workflowDatabaseId") or name
+            only = {"event": "schedule"} if latest.get("scheduled") else {}
             failed, bounded = current_streak(mine)
             # A window shorter than the fetch limit holds the whole history.
             limit = len(mine)
@@ -157,7 +168,7 @@ def follow_streaks(repo, branch, runs, state_dir, more=None, jobs=None):
             while not bounded and full and limit < HISTORY_MAX and more is not None:
                 limit = min(HISTORY_MAX, limit * 4)
                 try:
-                    longer = [r for r in more(workflow, limit) if workflow_key(r) == key and r["status"] == "completed"]
+                    longer = [r for r in more(workflow, limit, **only) if workflow_key(r) == key and r["status"] == "completed"]
                 except Exception as e:  # noqa: BLE001 - the follower never fails the report
                     lines.append(f"  {name}: could not fetch older runs ({e}); counting the fetched runs only")
                     break
@@ -219,11 +230,13 @@ def main():
     args = ap.parse_args()
     fields = "databaseId,workflowName,workflowDatabaseId,status,conclusion,createdAt,headSha,url"
 
-    def run_list(workflow, limit):
-        return json.loads(gh(
+    def run_list(workflow, limit, event=None):
+        runs = json.loads(gh(
             "run", "list", "--repo", args.repo, "--workflow", str(workflow), "--branch", args.branch,
             "--status", "completed", "--limit", str(limit), "--json", fields,
+            *(["--event", event] if event else []),
         ))
+        return scheduled(runs) if event == "schedule" else runs
 
     def failed_jobs_of(run_id):
         view = json.loads(gh("run", "view", "--repo", args.repo, str(run_id), "--json", "jobs"))
@@ -238,7 +251,8 @@ def main():
         for wf in workflows:
             if wf["state"] != "active":
                 continue
-            runs += run_list(wf["id"], 1 if args.no_streaks else HISTORY)
+            limit = 1 if args.no_streaks else HISTORY
+            runs += run_list(wf["id"], limit) + run_list(wf["id"], limit, event="schedule")
         failed_jobs = {}
         for run in latest_runs(runs):
             if run["conclusion"] in FAILED:
