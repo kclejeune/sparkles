@@ -252,6 +252,19 @@ case $host in
     # shellcheck disable=SC2016
     memory_max='${GATE_MEMORY_MAX:-13G}'
     cargo_jobs=6
+    # A job that names a cap of 10 GiB or less may run beside another such job.
+    case ${REMOTE_CI_MEMORY_GIB:-} in
+      '') ;;
+      [1-9] | 10)
+        small_gib=$REMOTE_CI_MEMORY_GIB
+        memory_max=${small_gib}G
+        cargo_jobs=4
+        ;;
+      *)
+        echo "remote-ci.sh: REMOTE_CI_MEMORY_GIB must be a whole number from 1 to 10" >&2
+        exit 2
+        ;;
+    esac
     # The job runs its check in a child cgroup, so that a stop ends every process of it.
     delegate='-p Delegate=yes'
     ;;
@@ -294,6 +307,7 @@ systemd-run --user --unit gate-$name --collect -q \"\${forward[@]}\" \\
   -p MemoryMax=$memory_max -p MemorySwapMax=2G -p OOMPolicy=continue -p RuntimeMaxSec=\$rt -p TimeoutStopSec=60 -p UMask=0022 $delegate \\
   --setenv=HOME=\"\$HOME\" --setenv=USER=\"\$USER\" --setenv=PATH=\"\$p\" --setenv=SPARKLES_REMOTE_EXECUTOR=$executor \\
   --setenv=CARGO_BUILD_JOBS=$cargo_jobs --setenv=CARGO_INCREMENTAL=0 \\
+  ${small_gib:+--setenv=SMALL_GIB=$small_gib} \\
   --setenv=NEED_GIB=${REMOTE_CI_MIN_FREE_GIB:-85} --setenv=RUN_FLOOR_GIB=${REMOTE_CI_RUN_FLOOR_GIB:-4} --setenv=WATCH_SECONDS=${REMOTE_CI_WATCH_SECONDS:-30} \\
   --setenv=NAME=$name --setenv=FULL=$full --setenv=BASE=$bfull --setenv=MODE=$mode --setenv=END=$end --setenv=RUN_ID=$run_id --setenv=CMD_B64=$(printf '%s' "$cmd" | base64 -w0) \\
   /bin/bash \"\$o/ci-job.sh\"

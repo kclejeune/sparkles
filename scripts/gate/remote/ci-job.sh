@@ -110,9 +110,49 @@ if [ -x "$G/bin/disk_clean.py" ] || [ -f "$G/bin/disk_clean.py" ]; then
   python3 -I "$G/bin/disk_clean.py" --if-above 90 --deadline-seconds 240 --log "$G/disk-clean.jsonl" > "$out/disk-clean-start.json" 2>&1 || true
 fi
 exec 9> "$G/.lock"
+# A small job (SMALL_GIB, from REMOTE_CI_MEMORY_GIB) shares the heavy lock with other small
+# jobs, as many as fit in the host's memory and at most two. Every other holder of the lock,
+# such as a gate or a timing run, takes it exclusively, so no small job runs beside one. The
+# exclusive jobs of this script hold the turn lock while they wait, and a small job passes
+# through it first, so a stream of small jobs cannot keep an exclusive one waiting.
+# shellcheck disable=SC2329 # called by take_small
+small_slots() {
+  awk -v gib="$1" '/^MemTotal/ { n = int(($2 / 1048576 - 4) / gib); print (n < 1 ? 1 : n > 2 ? 2 : n) }' /proc/meminfo
+}
+# take_small SECONDS: share the heavy lock and hold one of the small slots.
+# shellcheck disable=SC2329 # called through $take
+take_small() {
+  local until=$(($(date +%s) + $1)) slots i
+  slots=$(small_slots "$SMALL_GIB")
+  exec 5>> "$G/.lock-turn"
+  flock -s -w "$1" 5 || return 1
+  exec 5>&-
+  while :; do
+    for ((i = 1; i <= slots; i++)); do
+      exec 4>> "$G/.lock-small-$i"
+      if flock -n 4; then
+        i=$((until - $(date +%s)))
+        [ "$i" -gt 0 ] && flock -s -w "$i" 9
+        return
+      fi
+      exec 4>&-
+    done
+    [ "$(date +%s)" -lt "$until" ] || return 1
+    sleep 2
+  done
+}
+# take_exclusive SECONDS: hold the heavy lock alone, keeping new small jobs back meanwhile.
+# shellcheck disable=SC2329 # called through $take
+take_exclusive() {
+  exec 5>> "$G/.lock-turn"
+  flock -w "$1" 5 && flock -w "$1" 9 || return 1
+  exec 5>&-
+}
 log "waiting for the heavy lock"
 w=$(until_end 120)
-if [ "$w" -le 0 ] || ! flock -w "$w" 9; then
+take=take_exclusive
+[ -z "${SMALL_GIB:-}" ] || take=take_small
+if [ "$w" -le 0 ] || ! "$take" "$w"; then
   log "the heavy lock did not come free before the job's end"
   finish 3
 fi
