@@ -513,8 +513,6 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: windows-2025
     timeout-minutes: 90
-    env:
-      CARGO_BUILD_JOBS: "2"
     defaults:
       run:
         shell: bash
@@ -524,6 +522,15 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with: { cache: false, rustflags: "" }
+      # The dependencies take a quarter of the build, and the sparkles-core tests compile
+      # again whenever that crate changes. So this job keeps the dependencies and no store.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          cache-bin: false
+          env-vars: *rust-cache-env
+          shared-key: windows-storage
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: jdx/mr-boxington-action@v1.7.3
         with:
           backend: local
@@ -851,7 +858,7 @@ jobs:
   # this job keeps the newest entry of each family and deletes the others.
   prune-caches:
     name: Prune superseded caches
-    needs: [clippy, build, other-platforms]
+    needs: [clippy, build, windows-storage, other-platforms]
     if: ${{ always() && github.ref == 'refs/heads/main' && (needs.clippy.result != 'skipped' || needs.build.result != 'skipped' || needs.other-platforms.result != 'skipped') }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
@@ -867,4 +874,4 @@ jobs:
       - name: Delete superseded cache entries
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/gha-cache-prune.py mbx-store-clippy- v0-rust-clippy- mbx-store-tests- v0-rust-tests-
+        run: python3 scripts/gha-cache-prune.py mbx-store-clippy- v0-rust-clippy- mbx-store-tests- v0-rust-tests- v0-rust-windows-storage-
