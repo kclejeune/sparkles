@@ -487,8 +487,9 @@ type PolicyRun = {
   A backup that a restore or verify task on this server is using is kept until the next
   evaluation. Failed runs produce no manifests, so they never count toward `minCount`.
 * **State and history.** `<data>/backup/policies.json` holds API policies.
-  `<data>/backup/policy-state.json` holds `lastScheduledFor`, `lastSuccess` and
-  `consecutiveFailures`. `<data>/backup/runs.json` is a ring of the last 1000
+  `<data>/backup/policy-state.json` holds `lastScheduledFor`, `lastSuccess`,
+  `consecutiveFailures` and, for an enabled policy, `enabled` with the time and schedule
+  from which [C21](../C21-outbound-notifications.md) counts missed runs. `<data>/backup/runs.json` is a ring of the last 1000
   `PolicyRun`s. All are written with `write_file_atomic`.
 * **Alerting.** The metrics are
   `sparkles_backup_policy_last_success_timestamp_seconds`, `…_consecutive_failures` and

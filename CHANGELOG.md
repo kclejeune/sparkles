@@ -114,6 +114,16 @@
 - **`SERVICE` arithmetic.** The query text sent to a remote endpoint keeps the grouping of
   arithmetic, so `(?v + 1) * 2` is no longer sent as `?v + 1 * 2`.
 
+### Notifications
+
+- **Schema bounds and the last two events (`785`, spec C21).** The OpenAPI schema of the
+  `notifications` settings bounds tags, recipients, addresses and channels as the server
+  does, and its `repeatEvery` pattern agrees with the server's duration parser. A backup
+  policy without a success raises `backup.overdue` once it is past two scheduled
+  instants since it was enabled. The new event `repository.refresh.failed` reports a
+  backup repository whose background refresh keeps failing, for each dataset that sets
+  `refresh.notifyAfterFailures` in the new `backup` settings kind.
+
 ### Performance recovery
 
 - **Perf Recovery #1 (`271186f95`).** Settled spill frame credit before `ORDER BY`
@@ -4607,6 +4617,9 @@ for callers who can see the version.
 The API checks protect the current HTTP and CLI contracts alongside the
 earlier development baseline. They also check Rust facade exports, library
 operation mappings and mapped Python, Node and JVM signatures.
+
+The dataset settings routes can return the settings kind `backup`. Clients that match a
+closed set of kinds must accept it.
 
 DESCRIBE status can return `query:NAME` for a registered handler. Clients that
 match a closed set of modes must accept those names. The Rust `DescribeMode`

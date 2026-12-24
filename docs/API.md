@@ -8350,7 +8350,8 @@ principal: `repository_added`, `repository_changed`, `repository_removed`,
 `<data>/backup/` holds these files:
 
 * `repositories.json` and `policies.json`, the entries created through the API
-* `policy-state.json`, when each policy last ran and succeeded
+* `policy-state.json`, when each policy last ran and succeeded, and since when
+  it has been enabled
 * `runs.json`, the run history
 * `verify.json`, each backup's last verification on this server (`verified`)
 * `cache/<repository id>/`, a manifest cache
@@ -17145,7 +17146,8 @@ figures of the runs and reviews since the server started.
 ### Settings
 
 A dataset's `assistant`, `memory`, `ingest`, `prefixes`, `graphrag`, `paths`, `forms`,
-[`temporal`](#temporal-select), [`evidence`](#evidence-settings), [`gate`](#required-gate-suites) and [`index`](#index-settings) settings are settings kinds.
+[`temporal`](#temporal-select), [`evidence`](#evidence-settings), [`gate`](#required-gate-suites),
+[`index`](#index-settings) and [`backup`](#notifications) settings are settings kinds.
 The effective value of a kind is computed from four layers, and a later layer overrides
 an earlier one.
 
@@ -17153,8 +17155,9 @@ an earlier one.
 2. The `defaults` of the settings file of `serve --settings`.
 3. The settings file's entry for the dataset, by name.
 4. The runtime layer, which holds the fields changed through the API. It is kept in the
-   dataset's file (`assistant.json`, `memory.json`, `paths.json`, `forms.json`, or the
-   settings members of `ingest.json`), or in the process for an in-memory dataset.
+   dataset's file (`assistant.json`, `memory.json`, `paths.json`, `forms.json`,
+   `backup.json`, or the settings members of `ingest.json`), or in the process for an
+   in-memory dataset.
 
 Layers merge as in RFC 7396. Objects merge member by member, and arrays and scalars
 replace the earlier value. A field is a path of members written with dots, such as
@@ -17536,7 +17539,7 @@ defaults, the settings file's `server.notifications` object and the runtime laye
 | `enabled` | Whether events are delivered. `false` by default. A test send works either way. |
 | `server` | The server's name in each notification. The host name by default. |
 | `baseUrl` | The URL of the server, which makes the links of notifications absolute. Without it a link is a path under `/ui`. |
-| `repeatEvery` | The shortest time between two notifications about one lasting condition, at least `1m`. `1d` by default. |
+| `repeatEvery` | The shortest time between two notifications about one lasting condition. It is a number and one of the units `s`, `m`, `h`, `d`, `w` and `y`, at least `1m`. `1d` by default. |
 | `channels` | Channels by name, at most 32. A name has the form of a secret's name. |
 | `routes` | Event types to channel names. A key is an event type, a prefix such as `backup.*`, or `*`. An event goes to the union of the channels of every key that matches it. |
 | `delivery` | `attempts` from 1 to 10 with the first included, `backoffSecs` before the second attempt and doubled for each later one, `maxBackoffSecs`, and `timeoutSecs` per attempt, at most the outbound policy's timeout. |
@@ -17549,8 +17552,9 @@ The signature is `v1,` and the Base64 HMAC-SHA256 of `{id}.{timestamp}.{body}`, 
 the Base64-decoded key after `whsec_` or else the secret's bytes.
 
 An `ntfy` channel has `server` (`https://ntfy.sh` by default), `topic`, an optional
-`token` secret sent as a bearer token, `priority` from 1 to 5 and `tags`. The server
-publishes `{topic, title, message, priority, tags, click}` to the root of `server`.
+`token` secret sent as a bearer token, `priority` from 1 to 5 and at most 10 `tags` of up to
+64 bytes without commas or control characters. The server publishes
+`{topic, title, message, priority, tags, click}` to the root of `server`.
 Without `priority`, the event's severity gives 3, 4 or 5.
 
 An `email` channel has `host`, `port`, `tls`, `username`, `password`, `from` and `to`.
@@ -17613,7 +17617,8 @@ server-wide events, and new members may appear in later versions.
 | `backup.failed` | A backup policy run ends `failed` or `partial`, ends `ok` with a failed retention, stops on an error, or cannot start when it is due, or a backup started by hand fails. Repeats at most every `repeatEvery` per policy, or per repository and dataset for a backup started by hand. A policy's condition clears when a run of it succeeds in full, and a backup started by hand clears when any backup of the dataset into the repository succeeds. | For a policy run, `policy`, `run`, `result`, `repository`, `failedDatasets` with `dataset` and `reason`, `consecutiveFailures`, and `retentionError` when retention failed. For a run that stopped or did not start, `policy`, `repository`, `stage` (`run` or `start`) and `error`. For a backup started by hand, `trigger: "manual"`, `dataset`, `repository` and `error`. |
 | `backup.verify.failed` | A verification fails or finds a backup in error. Repeats at most every `repeatEvery` per repository. It clears once every damaged backup has passed a verification at the same or a higher level or has been deleted, and every failed verification has been followed by one of the same scope that succeeded at the same or a higher level. | `repository`, `level`, `backups` in error, and `error` when the verification itself failed |
 | `backup.gc.failed` | A GC of a repository fails, or a policy cannot start its GC after retention. Repeats at most every `repeatEvery` per repository, until a GC of the repository that deletes succeeds. A dry run clears nothing. | `repository`, `stage` (`run` or `start`) and `error` |
-| `backup.overdue` | An enabled policy has missed two scheduled instants since its last success and no run of it is going on. Repeats at most every `repeatEvery` per policy, until the policy succeeds. A policy that has never succeeded is reported by its failures instead. | `policy`, `repository`, `lastSuccess`, `missedSince` |
+| `backup.overdue` | An enabled policy is past two scheduled instants since its last success, or since it was enabled on its present schedule when it has no success, and no run of it is going on. Repeats at most every `repeatEvery` per policy, until the policy succeeds. | `policy`, `repository`, `missedSince`, and `lastSuccess` or `enabledSince` |
+| `repository.refresh.failed` | The background refresh of a repository that an enabled policy backs the dataset up into has failed `backup.refresh.notifyAfterFailures` consecutive times. Repeats at most every `repeatEvery` per repository and dataset, until a refresh of the repository succeeds. | `repository`, `error`, `consecutiveFailures`, `notifyAfterFailures`, and `since`, when the first of the failures ended |
 | `models.budget.exceeded` | A provider's tokens counted today reach its `budget.tokensPerDay`. Once per provider and day. | `provider`, `tokensPerDay`, `usedToday` |
 | `notification.test` | A test send. | `channel` |
 
@@ -17625,12 +17630,29 @@ with commits that `main` does not have. A dataset sends no memory review event w
 { "review": { "notifyAfter": "2d", "repeatEvery": "1d" } }
 ```
 
-Both durations are at least `1h`. The server checks the memory review and budget
+Both durations are at least `1h`. A dataset sends no repository refresh event without
+`notifyAfterFailures`, a whole number from 1 to 1000 in its `backup` settings:
+
+```json
+{ "refresh": { "notifyAfterFailures": 3 } }
+```
+
+The server refreshes what it knows of a repository when it starts, when the backup
+configuration is reloaded, after each backup into the repository whether it succeeds or
+fails, after a deletion or a GC, and when `GET /$/repositories/{repo}` reads it. It does
+not refresh on a timer, and a policy run over several datasets refreshes after each of
+them, so the count is of refreshes and not of policy runs. A refresh fails when the repository cannot be opened or its
+totals or last GC cannot be read. The count starts at zero after a success and after a
+restart. The event is sent for each dataset, so a value in the settings file's
+`defaults` sends one per dataset that the repository backs up.
+
+The server checks the memory review and budget
 conditions once a minute, sends a backup event when a backup, a policy run, a
 verification or a GC ends, and checks for overdue policies each time the backup
 scheduler runs. A cancelled backup, policy run, verification or GC sends nothing. The
-conditions of a policy that is removed are cleared. A damaged backup and a failed
-verification are also listed in `active` as conditions of their own, with keys such as
+conditions of a policy that is removed are cleared, and so is the refresh event of a
+dataset that no enabled policy backs up into the repository any more. A damaged backup
+and a failed verification are also listed in `active` as conditions of their own, with keys such as
 `backup.verify.failed/local/b1@data`, which send nothing and let the repository's
 condition clear when the last of them does. When a condition
 was notified less than its repeat interval ago, the event is held back and counted. The

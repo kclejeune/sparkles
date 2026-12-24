@@ -3401,8 +3401,19 @@ A backup policy that fails notifies once, then at most once per the kind's
 by hand that fails, a verification that finds a damaged backup and a GC that fails
 notify the same way, with the types `backup.failed`, `backup.verify.failed` and
 `backup.gc.failed`, and a policy that has missed two scheduled runs since its last
-success sends `backup.overdue`. The route `backup.*` sends all of them. A spent model
-budget notifies once per provider and day. Requests to the channels go through the
+success, or since it was enabled when it has none, sends `backup.overdue`. The route
+`backup.*` sends all of them. A spent model budget notifies once per provider and day.
+
+A dataset can also ask to hear about a backup repository that the server cannot read.
+The event `repository.refresh.failed` fires when the background refresh of a repository
+that a policy backs the dataset up into fails this many times in a row, and then at most
+once per `repeatEvery` until a refresh succeeds:
+
+```sh
+sparkles settings set org backup.refresh.notifyAfterFailures=3
+```
+
+Requests to the channels go through the
 outbound policy, so a channel on a private address needs `--outbound-allow-private`.
 A failed delivery is retried with backoff, five attempts by default.
 [API.md](API.md#notifications) lists every member, the events and their data, and the

@@ -126,7 +126,7 @@ every later extension or compatibility goal is built.
 | [C18](C18-natural-language-questions-and-ingest/README.md) | Ask, cited ingestion, query explanations and agent memory are available. Verified rewrites, grounding and evaluation have [remaining work](C18-natural-language-questions-and-ingest/SPEC.md#outcome). | implemented in part |
 | [C19](C19-layered-settings.md) | Layered dataset and server settings merging defaults, declared files and runtime overrides, with field locks, `/$/settings`, `sparkles settings`, UI controls and provider presets. | implemented |
 | [C20](C20-declared-prefixes.md) | Global and per-dataset declared prefixes managed via settings files, HTTP, CLI and UI, with locks, shadow warnings and editor/LSP completion. | implemented |
-| [C21](C21-outbound-notifications.md) | Signed webhooks, ntfy and email support retries, deduplication and server settings. Item 785 tracks remaining events and bounds. | implemented for adopted channels |
+| [C21](C21-outbound-notifications.md) | Signed webhooks, ntfy and email support retries, deduplication and server settings. | implemented for adopted channels |
 | [C22](C22-graph-rag-community-summaries.md) | Hierarchical Leiden community summaries written as cited RDF triples, refreshed within a token budget and used by Ask, recall and memory briefs. | implemented in part (Phases 1 and 3, parts of Phase 2) |
 | [C22b](C22b-report-configurations.md) | Named community-report configurations scoped by principal, projection and language with shared budget enforcement. | specified |
 | [C23](C23-batched-updates-and-triggers.md) | Resumable batched updates from SELECT results and commit triggers that run SPARQL updates or webhooks with ordering, recursion limits and a run log. | specified |

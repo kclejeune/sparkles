@@ -108,7 +108,8 @@ skipped for a full task queue is reported.
 
 **`repository.refresh.failed`.** The server reads each backup repository's marker, totals
 and last GC in the background, at the start, after a reload of the backup configuration,
-after the operations that change the repository and when its page is read. One such read
+after each backup into the repository whether it succeeds or fails, after the other
+operations that change the repository and when its page is read. One such read
 is a refresh.
 
 - A refresh fails when the repository cannot be opened or when its totals or its last GC
@@ -617,22 +618,19 @@ These points differ from the design or settle what it left open.
   that fails, and a GC after retention that a policy cannot start, send
   `backup.gc.failed`, keyed by repository and cleared by a GC that deletes and
   succeeds, since a dry run takes no exclusive lock and does not sweep. `backup.overdue` fires
-  for an enabled policy that has missed two scheduled instants since its last success
-  while no run of it is going on, which reads "twice its schedule's interval" as two
+  for an enabled policy that has missed two scheduled instants since its last success,
+  or since it was enabled when it has none, while no run of it is going on, which reads "twice its schedule's interval" as two
   scheduled instants so that a weekday schedule is not overdue over a weekend. It
   clears when the policy succeeds or is no longer overdue. The scheduler checks it at
   each step, at least once a minute, and clears the conditions of policies that are
-  gone. A policy that has never succeeded is reported by its failures, not as overdue,
-  so a new policy whose scheduled runs are all skipped for a full task queue sends
-  nothing. A cancelled operation sends nothing. The new failure events are `critical`,
+  gone. A cancelled operation sends nothing. The new failure events are `critical`,
   a retention failure in an `ok` run is a `warning` like a `partial` run, and
   `backup.overdue` is a `warning`. Raising an event saves the conditions file
   synchronously, on the task thread of the operation or on the scheduler's thread.
 - Some backup failures still send nothing. Requests that fail at once, such as a
   refused registration, a disk reserve that cannot be met or a full task queue, answer
   the caller instead. A failed restore sends nothing, since the person who asked for it
-  sees the failure. Startup recovery runs before the notifier, and the background
-  refresh of repository statistics, the saves of the policy state and run history, and
+  sees the failure. Startup recovery runs before the notifier, and the saves of the policy state and run history, and
   a failed SIGHUP reload are only logged. The CLI's offline `sparkles backup` commands
   run outside the server and send nothing.
 - `partial` is a `warning` and `failed` is `critical`.
@@ -728,6 +726,25 @@ These points differ from the design or settle what it left open.
   `--outbound-allow-private`, and check that the password appears in no answer.
 - The NixOS module needed no new option. Its option descriptions and the user docs show
   `settings.server.notifications` with a secret from sops-nix, and no VM test was added.
+
+- The schema of the kind carries the bounds on channels, recipients, addresses and tags
+  (item 785), and its `repeatEvery` pattern takes every spelling that the server's
+  duration parser takes and refuses a zero. A test compares the schema with the
+  server's validation at each bound. The server alone checks four things that the schema
+  does not express, so the schema never refuses a value that the server takes. They are
+  the minimum of `1m`, a number too large to represent, a tag of at most 64 characters
+  that is longer than 64 bytes, and the rules that join two members, such as an empty
+  `to` without `watchers`.
+- `backup.overdue` counts from the time a policy was enabled when it has no success
+  (item 785), as §3.1 says. The time is an additive member of `policy-state.json`. A
+  release that does not know it drops it, and the count then starts again.
+- `repository.refresh.failed` is raised by `backup/refresh.rs` in the runtime crate (item
+  785). Each refresh takes a ticket when it starts, and an outcome counts only when no
+  later refresh has counted. The event names the error of the last refresh, and for an
+  encrypted repository only the fixed text that its status shows. The server has no
+  periodic refresh, so the event depends on the refreshes that §3.1 lists.
+- The threshold is the dataset settings kind `backup` of §5.4, kept in `backup.json` at
+  format 1. It is a kind of its own because no existing dataset kind concerns backups.
 
 ### Roadmap follow-ups (2026-10-12)
 
