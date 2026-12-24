@@ -3559,25 +3559,6 @@ struct OpenRows {
     pairs: usize,
 }
 
-#[derive(Default)]
-struct RotationProgress {
-    stalled: bool,
-}
-
-impl RotationProgress {
-    fn fold(&mut self, global_rotation: bool, shrunk: bool) {
-        if shrunk {
-            self.stalled = false;
-        } else if global_rotation {
-            self.stalled = true;
-        }
-    }
-
-    fn handoff(&self, cap: &Cap) -> bool {
-        self.stalled && cap.small_private_remainder()
-    }
-}
-
 impl Cap {
     fn new(nodes: usize, s: &Scratch<'_>) -> Result<Self, Error> {
         let bytes = nodes.saturating_mul(size_of::<Option<Vec<u32>>>());
@@ -7896,7 +7877,6 @@ fn classify_inner(
                 },
                 Stop,
             }
-            let mut rotations = RotationProgress::default();
             let mut run_split = |pick: usize,
                                  variant_pick: usize,
                                  shun: Option<&[u64]>,
@@ -7906,10 +7886,10 @@ fn classify_inner(
                                  cap: &mut Cap,
                                  runs: &mut usize|
              -> Result<SplitRun, Error> {
-                // A root alternate rebuilds the marked private upper. Hand a
-                // small class-only remainder to exact settlement only if a
-                // global rotation stalled since the last productive fold.
-                if private.is_some() && root_alt_mode.is_some() && rotations.handoff(cap) {
+                // A root alternate can rebuild the entire marked private upper.
+                // Once only a few class pairs remain, check them on the original
+                // ontology even if the last split narrowed the bound.
+                if private.is_some() && root_alt_mode.is_some() && cap.small_private_remainder() {
                     return Ok(SplitRun::Stop);
                 }
                 if large_ontology
@@ -8352,7 +8332,6 @@ fn classify_inner(
                     || after_work.1 < before_work.1
                     || after_work.2 < before_work.2
                     || after_work.3 < before_work.3;
-                rotations.fold(global_rot.is_some(), shrunk);
                 Ok(SplitRun::Ran {
                     width,
                     folded: true,

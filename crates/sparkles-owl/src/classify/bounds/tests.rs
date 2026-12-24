@@ -7647,31 +7647,45 @@ fn medium_lower_requires_headroom_and_an_unbounded_schedule() {
 }
 
 #[test]
-fn private_handoff_keeps_pending_alternate_after_renewed_progress() {
-    let s = Scratch {
-        meter: &Meter::new(None),
-        limits: &Limits::default(),
-        work: Cell::new(0),
-    };
-    let mut cap = Cap::new(1, &s).unwrap();
-    cap.count = 1;
-    cap.extra_types = Some(Vec::new());
-    cap.open_rows.satisfiable = 1;
-    for global in [false, true] {
-        let mut rotations = RotationProgress::default();
-        cap.open_rows.pairs = 17;
-        rotations.fold(true, false);
-        assert!(!rotations.handoff(&cap));
+fn private_handoff_skips_root_alternates_at_sixteen_pairs() {
+    use std::fmt::Write;
 
-        // A later fold brings the ledger into settlement range. The
-        // pending root alternate still gets a turn on this smaller ledger.
-        cap.open_rows.pairs = 16;
-        rotations.fold(global, true);
-        assert!(!rotations.handoff(&cap));
-        rotations.fold(false, false);
-        assert!(!rotations.handoff(&cap));
-        rotations.fold(true, false);
-        assert!(rotations.handoff(&cap));
+    // Both choices for K imply X <= V through the existential. The second
+    // split removes the choice itself, leaving one pair for X and each leaf.
+    let mut body = String::from(
+        "SubClassOf(:X ObjectSomeValuesFrom(:s :K))
+         SubClassOf(:K ObjectUnionOf(:Y :Z))
+         SubClassOf(ObjectSomeValuesFrom(:s :Y) :V)
+         SubClassOf(ObjectSomeValuesFrom(:s :Z) :V)",
+    );
+    for i in 0..256 {
+        write!(
+            body,
+            " ClassAssertion(ObjectSomeValuesFrom(:p ObjectIntersectionOf(
+                :A ObjectSomeValuesFrom(:r :G))) :a{i})"
+        )
+        .unwrap();
+    }
+    for (pairs, splits) in [(16, 2), (17, 3)] {
+        let mut input = body.clone();
+        for i in 1..pairs {
+            write!(input, " SubClassOf(:Leaf{i} :X)").unwrap();
+        }
+        let axioms = ontology(&input);
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let (out, sat) = classify(
+            &rows,
+            &Limits {
+                bounds: true,
+                ..Limits::default()
+            },
+        );
+        assert!(out.complete && out.consistent && out.stats.bounds_certified && sat.projected);
+        assert!(out.taxonomy.is_subclass(&class("X"), &class("V")));
+        assert!(!out.taxonomy.is_subclass(&class("K"), &class("Y")));
+        assert!(!out.taxonomy.is_subclass(&class("K"), &class("Z")));
+        assert_eq!(out.stats.bounds_settled, pairs);
+        assert_eq!(out.stats.bounds_split, splits);
     }
 }
 
@@ -7697,7 +7711,10 @@ fn private_handoff_requires_a_complete_small_class_ledger() {
     cap.open_rows.unsat = 0;
     cap.open_rows.pairs = 17;
     assert!(!cap.small_private_remainder());
+    cap.open_rows.pairs = 0;
+    assert!(!cap.small_private_remainder());
     cap.open_rows.pairs = 1;
+    assert!(cap.small_private_remainder());
     cap.broken = true;
     assert!(!cap.small_private_remainder());
 }
