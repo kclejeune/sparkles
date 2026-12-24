@@ -308,7 +308,11 @@ pub fn build(p: &ProviderConfig, req: &ChatRequest) -> (String, Value) {
             {
                 body["prompt_cache_key"] = json!(key);
             }
-            if p.gemini_cache_opt_out(&req.model, req.role) {
+            if p.gemini_cache_opt_out(
+                &req.model,
+                req.role,
+                req.messages.iter().flat_map(|m| &m.parts).any(|p| p.cache),
+            ) {
                 body["extra_body"] = json!({"google": {"cache_control": {"mode": "off"}}});
             }
             // a reasoning model counts its reasoning in max_completion_tokens and

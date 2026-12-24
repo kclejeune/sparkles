@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 
 /// The system prompt of a request.
 fn system_of(r: &Received) -> String {
+    if let Some(system) = r.body.get("system") {
+        return mock::text_of(system);
+    }
     r.body["messages"][0]["content"]
         .as_str()
         .unwrap_or("")
@@ -56,7 +59,14 @@ fn handler(scope: &'static str) -> impl Fn(&Received, usize) -> (u16, Value) + S
         } else {
             answer(r)
         };
-        (200, mock::openai(&text))
+        (
+            200,
+            if r.body.get("system").is_some() {
+                mock::anthropic(&text)
+            } else {
+                mock::openai(&text)
+            },
+        )
     }
 }
 
@@ -82,19 +92,33 @@ fn built_models(
     summarize: Value,
     models: Value,
 ) -> Fixture {
+    built_provider(handler, summarize, models, "m", json!({}))
+}
+
+fn built_provider(
+    handler: impl Fn(&Received, usize) -> (u16, Value) + Send + Sync + 'static,
+    summarize: Value,
+    models: Value,
+    model: &str,
+    options: Value,
+) -> Fixture {
     let mock = MockModel::start(handler);
     let mut st = crate::configure_builder(crate::state::AppStateBuilder::standalone(
         Default::default(),
         Duration::from_secs(30),
     ))
     .build_standalone();
-    let pair = json!({ "provider": "p", "model": "m" });
-    let cfg = json!({
+    let pair = json!({ "provider": "p", "model": model });
+    let mut cfg = json!({
         "providers": { "p": { "kind": "openai", "endpoint": mock.url(), "requestTimeoutSecs": 5,
-                              "allowedModels": ["m", "m2"], "structuredOutput": "json-schema",
+                              "allowedModels": [model, "m2"], "structuredOutput": "json-schema",
                               "models": models } },
         "roles": { "community": [pair], "draft": [pair], "summarize": summarize }
     });
+    cfg["providers"]["p"]
+        .as_object_mut()
+        .unwrap()
+        .extend(options.as_object().unwrap().clone());
     st.models = arc_swap::ArcSwapOption::from_pointee(Models::new(
         ModelsConfig::parse(&cfg.to_string()).unwrap(),
         Default::default(),
@@ -242,6 +266,80 @@ async fn report_search_uses_the_index_over_summaries() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphrag_build_and_global_cache_controls() {
+    for (kind, upstream, model) in [
+        ("anthropic", "", "m"),
+        ("openai", "api.openai.com", "m"),
+        ("openai", "generativelanguage.googleapis.com", "gemini-test"),
+    ] {
+        for enabled in [true, false] {
+            let pair = json!({"provider":"p", "model":model});
+            let f = built_provider(
+                handler("global"),
+                json!([pair]),
+                json!({}),
+                model,
+                json!({
+                    "kind": kind,
+                    "headers": if upstream.is_empty() { json!({}) } else { json!({"X-Sparkles-Upstream":upstream}) },
+                    "promptCaching": {"enabled": enabled}
+                }),
+            );
+            let f = build(f).await;
+            tokio::task::spawn_blocking(move || {
+                let builds = f.mock.requests().len();
+                assert!(builds >= 2);
+                let (out, _) = ask_with(&f, AskMode::Global, false);
+                assert_eq!(out["mode"], "global", "{out}");
+                let requests = f.mock.requests();
+                assert_eq!(requests.len(), builds + 2);
+                for (i, request) in requests.iter().enumerate() {
+                    let body = &request.body;
+                    assert_eq!(
+                        body.get("prompt_cache_key").is_some(),
+                        enabled && upstream == "api.openai.com"
+                    );
+                    if upstream == "generativelanguage.googleapis.com" {
+                        assert_eq!(
+                            body["extra_body"]["google"]["cache_control"]["mode"] == "off",
+                            !enabled
+                        );
+                    }
+                    if kind == "anthropic" {
+                        assert_eq!(
+                            body["system"][0]["cache_control"]["type"] == "ephemeral",
+                            enabled
+                        );
+                        let content = &body["messages"][0]["content"];
+                        assert_eq!(
+                            content[0]["cache_control"]["type"] == "ephemeral",
+                            enabled && i >= builds
+                        );
+                        if enabled && i >= builds {
+                            assert!(
+                                content[0]["text"]
+                                    .as_str()
+                                    .unwrap()
+                                    .starts_with("Question: ")
+                            );
+                            assert!(content[1].get("cache_control").is_none());
+                        }
+                    }
+                }
+                if enabled && upstream == "api.openai.com" {
+                    let key = |i: usize| &requests[i].body["prompt_cache_key"];
+                    assert_eq!(key(0), key(1));
+                    assert_ne!(key(0), key(builds));
+                    assert_ne!(key(builds), key(builds + 1));
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
 }
 
 /// A6: a question the draft classifies as global is answered from the reports, and

@@ -9,9 +9,22 @@
 
 use super::{AskMode, Asking, prompts};
 use crate::mcp::errors::ToolError;
-use crate::models::{CallOptions, OutputSchema, Pair, Prompt, Role};
+use crate::models::{CallOptions, OutputSchema, Pair, Part, Prompt, Role};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Keep the question before the variable evidence. Only the system text
+/// contributes to OpenAI's routing key.
+fn global_prompt(system: &str, question: &str, evidence: String) -> Prompt {
+    Prompt {
+        system: vec![Part::cached(system)],
+        user: vec![
+            Part::cached(format!("Question: {}\n\n", prompts::data_block(question))),
+            Part::text(evidence),
+        ],
+        follow: None,
+    }
+}
 
 /// The most cluster members listed inline per identity line in the map prompt.
 const PROMPT_IDENTITY_MEMBERS: usize = 8;
@@ -919,10 +932,13 @@ impl Asking<'_, '_> {
                 .map(|i| blocks[*i].as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!(
-                "Question: {}\n\nCommunity reports:\n{}\n\nThe JSON object has the member points: a list of {{text, score (0 to 100), reports (labels such as R1), findings (labels such as F1.2)}}.",
-                prompts::data_block(&question),
-                prompts::data_block(&text)
+            global_prompt(
+                MAP_SYSTEM,
+                &question,
+                format!(
+                    "Community reports:\n{}\n\nThe JSON object has the member points: a list of {{text, score (0 to 100), reports (labels such as R1), findings (labels such as F1.2)}}.",
+                    prompts::data_block(&text)
+                ),
             )
         };
         let mut answers: Vec<Option<Value>> = vec![None; groups.len()];
@@ -954,6 +970,8 @@ impl Asking<'_, '_> {
                     .iter()
                     .map(|&gi| {
                         let user = prompt(&groups[gi]);
+                        let prompt_cache_key =
+                            super::shared_cache_key(models, &pair, &self.o.dataset, &user);
                         let pair = pair.clone();
                         let schema = &schema;
                         let cancel = &self.cancel;
@@ -967,13 +985,14 @@ impl Asking<'_, '_> {
                                 models.call_prompt(
                                     Some(Role::Summarize),
                                     &pair,
-                                    &Prompt::plain(MAP_SYSTEM, &user),
+                                    &user,
                                     schema,
                                     deadline,
                                     CallOptions {
                                         admission,
                                         cancel: Some(cancel),
                                         on_abandoned: Some(on_abandoned),
+                                        prompt_cache_key,
                                         ..Default::default()
                                     },
                                 ),
@@ -1059,11 +1078,7 @@ impl Asking<'_, '_> {
                 );
             }
             self.fenced = fenced;
-            let called = self.call(
-                Role::Summarize,
-                &Prompt::plain(MAP_SYSTEM, &prompt(&groups[gi])),
-                &schema,
-            );
+            let called = self.call(Role::Summarize, &prompt(&groups[gi]), &schema);
             self.fenced = false;
             match called {
                 Ok((v, _, _)) => answers[gi] = Some(v),
@@ -1229,17 +1244,16 @@ impl Asking<'_, '_> {
         for (i, p) in kept.iter().enumerate() {
             lines.push_str(&format!("[{}] (score {}) {}\n", i + 1, p.score, p.text));
         }
-        let user = format!(
-            "Question: {}\n\nPoints from the community reports, numbered from 1:\n{}\n\nThe JSON object has the members text (at most eight sentences with [n] point markers) and citations (the point numbers used).",
-            prompts::data_block(&question),
-            prompts::data_block(&lines)
+        let user = global_prompt(
+            REDUCE_SYSTEM,
+            &question,
+            format!(
+                "Points from the community reports, numbered from 1:\n{}\n\nThe JSON object has the members text (at most eight sentences with [n] point markers) and citations (the point numbers used).",
+                prompts::data_block(&lines)
+            ),
         );
         self.fenced = fenced;
-        let called = self.call(
-            Role::Summarize,
-            &Prompt::plain(REDUCE_SYSTEM, &user),
-            &reduce_schema(),
-        );
+        let called = self.call(Role::Summarize, &user, &reduce_schema());
         self.fenced = false;
         let (value, pair) = match called {
             Ok((v, _, p)) => (v, p),

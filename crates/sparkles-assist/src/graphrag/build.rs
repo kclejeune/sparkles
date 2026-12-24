@@ -3336,6 +3336,7 @@ impl Run<'_> {
         let schema = report::schema();
         let mut last = String::from("the community role has no provider and model");
         let mut dropped_once = false;
+        let prompt = Prompt::plain(system, &input.text);
         for pair in pairs {
             self.check().map_err(|_| Stop::Cancelled)?;
             let started = now_rfc3339();
@@ -3343,11 +3344,17 @@ impl Run<'_> {
             match models.call_prompt(
                 Some(Role::Community),
                 pair,
-                &Prompt::plain(system, &input.text),
+                &prompt,
                 &schema,
                 Instant::now() + CALL_DEADLINE,
                 CallOptions {
                     admission: Some(admission),
+                    prompt_cache_key: crate::ask::shared_cache_key(
+                        models,
+                        pair,
+                        &self.ds.name,
+                        &prompt,
+                    ),
                     ..Default::default()
                 },
             ) {

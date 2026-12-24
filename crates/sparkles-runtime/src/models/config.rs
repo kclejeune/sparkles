@@ -469,13 +469,16 @@ impl ProviderConfig {
     }
 
     /// Only Google's endpoint and its evaluation proxy accept this extension.
-    pub(super) fn gemini_cache_opt_out(&self, model: &str, role: Option<Role>) -> bool {
+    pub(super) fn gemini_cache_opt_out(
+        &self,
+        model: &str,
+        role: Option<Role>,
+        shared_prefix: bool,
+    ) -> bool {
         // Probes and single answers have no reusable follow-up. Extraction and
         // community batches can share prefixes just like drafts and repairs.
-        let one_off = matches!(
-            role,
-            None | Some(Role::Summarize | Role::Explain | Role::Optimize)
-        );
+        let one_off = matches!(role, None | Some(Role::Explain | Role::Optimize))
+            || (role == Some(Role::Summarize) && !shared_prefix);
         (one_off || self.prompt_caching.and_then(|c| c.enabled) == Some(false))
             && Self::is_gemini_model(model)
             && self.chat_upstream("generativelanguage.googleapis.com")

@@ -387,7 +387,7 @@ pub(super) fn draft_prompt(
 
 /// Route by dataset and the exact system text that OpenAI receives. No part
 /// of a user message, including the question or repair, contributes to the key.
-pub(super) fn draft_cache_key(dataset: &str, prompt: &Prompt) -> Option<String> {
+pub(crate) fn system_cache_key(dataset: &str, prompt: &Prompt) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
 
@@ -918,17 +918,17 @@ SELECT * WHERE {
             "instructions\n\nCommon dataset context:\n<data>\nstable\n</data>",
             "Who?",
         );
-        let key = draft_cache_key("a", &prompt);
+        let key = system_cache_key("a", &prompt);
         // SHA-256 of the two length-prefixed fields, truncated to 96 bits.
         assert_eq!(
             key.as_deref(),
             Some("sparkles-ask-0f091e294c9a1105ab6da13d")
         );
-        assert_ne!(key, draft_cache_key("b", &prompt));
+        assert_ne!(key, system_cache_key("b", &prompt));
         prompt.user.clear();
-        assert_eq!(key, draft_cache_key("a", &prompt));
+        assert_eq!(key, system_cache_key("a", &prompt));
         prompt.system.clear();
-        assert_eq!(draft_cache_key("a", &prompt), None);
+        assert_eq!(system_cache_key("a", &prompt), None);
     }
 
     #[test]

@@ -16674,7 +16674,9 @@ Anthropic's prompt cache, unless its `promptCaching` sets `enabled` to `false`. 
 call marks its system text. Ask also marks the end of the grounding that every question
 of the dataset shares, which is its common prefixes, classes and predicates, and the
 end of the question with its own grounding, which a repair of the same question reads
-back. Ingestion marks the vocabulary that every chunk of a document shares. A prefix
+back. A GraphRAG build marks its report instructions. Global maps and the
+reduce step also mark the question before the variable reports or points.
+Ingestion marks the vocabulary that every chunk of a document shares. A prefix
 shorter than the model's minimum, which is 512 tokens on Claude Opus 5.5, Sonnet 5.5
 and Haiku 5.5 and up to 4,096 on older models, is not cached and costs nothing extra.
 `promptCaching.ttl` is `5m` by default, and `1h` keeps a prefix for an hour at twice
@@ -16685,7 +16687,9 @@ message for drafts and repairs. The context stays inside an escaped `<data>`
 block marked as untrusted. The user messages carry the question, its evidence,
 clarifications and repairs. The `prompt_cache_key` contains a truncated SHA-256
 digest of the dataset name and the exact system message. Questions about the
-same dataset share the key while that message stays the same.
+same dataset share the key while that message stays the same. GraphRAG uses
+the same rule for community reports, global maps and reductions. Each step
+has its own system message.
 
 This layout and key apply by default to `https://api.openai.com` and the
 OpenAI evaluation proxy. Setting `promptCaching.enabled` to `false` keeps all
@@ -16708,8 +16712,9 @@ whether to reuse a prefix. Sparkles creates no explicit Gemini cache and holds
 no cache identifier between questions.
 
 On Google's endpoint and its evaluation proxy, Sparkles asks Gemini to skip
-implicit cache writes for summaries, explanations, optimizations and connectivity
-tests. Drafts and repairs allow writes by default. Setting `promptCaching.enabled`
+implicit cache writes for local row summaries, explanations, optimizations and
+connectivity tests. Drafts, repairs, community reports and global answers
+allow writes by default. Setting `promptCaching.enabled`
 to `false` skips writes for every Gemini request. The opt-out still allows
 cached reads. Requests with this Google option or an OpenAI routing key do
 not follow redirects.

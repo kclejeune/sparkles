@@ -546,6 +546,18 @@ struct Ground {
     prefixes: Map<String, Value>,
 }
 
+pub(crate) fn shared_cache_key(
+    models: &Models,
+    pair: &Pair,
+    dataset: &str,
+    prompt: &Prompt,
+) -> Option<String> {
+    models
+        .provider(&pair.provider)
+        .filter(|p| p.accepts_prompt_cache_key(&pair.model))
+        .and_then(|_| prompts::system_cache_key(dataset, prompt))
+}
+
 /// Delay rendering until the provider is known. A fallback may use different
 /// boundaries for the shared dataset, the question and the repair.
 #[derive(Clone, Copy)]
@@ -775,7 +787,16 @@ impl Asking<'_, '_> {
             let on_abandoned = self.abandoned_usage_cb(&pair);
             let rendered;
             let (prompt, turns, cache_key) = match input {
-                AskPrompt::Fixed(prompt) => (prompt, None, None),
+                AskPrompt::Fixed(prompt) => {
+                    // Global maps (including retries) and the reduce mark their question
+                    // prefix. A one-off local row summary has no shared user prefix.
+                    let key = if prompt.user.iter().any(|part| part.cache) {
+                        shared_cache_key(self.models, &pair, &self.o.dataset, prompt)
+                    } else {
+                        None
+                    };
+                    (prompt, None, key)
+                }
                 AskPrompt::Draft {
                     ground,
                     notes,
@@ -796,7 +817,7 @@ impl Asking<'_, '_> {
                         keyed,
                     );
                     let key = if keyed {
-                        prompts::draft_cache_key(&self.o.dataset, &rendered)
+                        prompts::system_cache_key(&self.o.dataset, &rendered)
                     } else {
                         None
                     };
