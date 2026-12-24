@@ -139,6 +139,10 @@ describe('algoOptions', () => {
       ['[] algo:node ?n ; ', ' ?c . ?s a ex:C }'],
       ['?s ex:p ?e . [] ', ' }'],
       ['?s ?p ?e . [] ', ' }'],
+      ['_:c algo:limit "5"^^xsd:integer. ?s foaf:knows ?e . _:c ', ' }'],
+      ['?始 foaf:knows ?終 . [] ', ' }'],
+      ['algo:mine foaf:knows ?e . [] ', ' }'],
+      ['[] ', ' ?n . algo:mine foaf:knows ?e . }'],
       ['[] algo:source ex:a.b. ?s ex:p ?e. [] ', ' }'],
       ['?s ex:p "x"@en, 1.5 ; ex:q _:b . [] ', ' }'],
       ['_:s ^ex:p/ex:q ?e . [] ', ' }'],
@@ -159,6 +163,7 @@ describe('algoOptions', () => {
       ['[ algo:direction algo:forward ; algo:limit +5 ; ', ' ?n ] }'],
       ['[] ', ' ex:p ; algo:score ?v }'],
       ['', ' ?n ; algo:score ?v }'],
+      ['algo:node ?n ; algo:predicate ex:p, ex:q ; ', ' }'],
     ]) {
       expect(at(call + before, undefined, after), before + after).toContain('predicate');
     }

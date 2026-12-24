@@ -150,8 +150,11 @@ export type AlgoOption = {
   detail: string;
 };
 
-/** What the next term is: a part of a triple, or an item of a list or path in parentheses. */
-type Slot = 'subject' | 'predicate' | 'object' | 'end' | 'item';
+/**
+ * What the next term is: a part of a triple, where `edge` is the object of a predicate outside
+ * the namespace, or an item of a list or path in parentheses.
+ */
+type Slot = 'subject' | 'predicate' | 'object' | 'edge' | 'end' | 'item';
 
 type Frame = {
   /** The algorithm whose block this is. */
@@ -169,11 +172,11 @@ type Frame = {
 // strings, IRIs, comments, variables, names, language tags and datatypes, numbers, words,
 // and single characters
 const TOKEN =
-  /"""(?:\\[\s\S]?|[^\\])*?(?:"""|$)|'''(?:\\[\s\S]?|[^\\])*?(?:'''|$)|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|<[^<>"{}|^`\\\s]*>|#[^\n]*|[?$][\wÀ-￿]+|(?:_|[A-Za-zÀ-￿][\w.\-À-￿]*)?:(?:[\wÀ-￿%\\-]|\.+(?=[\wÀ-￿%\\-]))*|@[A-Za-z][\w-]*|\^\^\s*(?:<[^<>\s]*>|[\w.-]*:[\w.-]*)|[+-]?(?:\d+\.\d*[eE][+-]?\d+|\d*\.\d+(?:[eE][+-]?\d+)?|\d+(?:[eE][+-]?\d+)?)|[A-Za-z_]\w*|\S/g;
+  /"""(?:\\[\s\S]?|[^\\])*?(?:"""|$)|'''(?:\\[\s\S]?|[^\\])*?(?:'''|$)|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|<[^<>"{}|^`\\\s]*>|#[^\n]*|[?$][\wÀ-￿]+|(?:_|[A-Za-zÀ-￿][\w.\-À-￿]*)?:(?:[\wÀ-￿%\\-]|\.+(?=[\wÀ-￿%\\-]))*|@[A-Za-z][\w-]*|\^\^\s*(?:<[^<>\s]*>|(?:[A-Za-zÀ-￿][\w.\-À-￿]*)?:(?:[\wÀ-￿%\\-]|\.+(?=[\wÀ-￿%\\-]))*)|[+-]?(?:\d+\.\d*[eE][+-]?\d+|\d*\.\d+(?:[eE][+-]?\d+)?|\d+(?:[eE][+-]?\d+)?)|[A-Za-z_]\w*|\S/g;
 
 // a token that is a term: a variable, literal, IRI or name, `a`, and neither a keyword nor
 // punctuation
-const TERM = /^(?:[?$]\w|["']|<.*>$|[+-]?\.?\d|(?:a|true|false)$|[^"'<?$]*:)/i;
+const TERM = /^(?:[?$][\wÀ-￿]|["']|<.*>$|[+-]?\.?\d|(?:a|true|false)$|[^"'<?$]*:)/i;
 
 /**
  * The `algo:` terms that fit between `before` and `after`, the query text around the name
@@ -203,13 +206,14 @@ export function algoOptions(
   /** Move on behind a term, whose local name is given when it is of the namespace. */
   const advance = (frame: Frame, name: string | null) => {
     const slot = frame.slots.pop()!;
-    // as in the engine, a triple with any other predicate is an edge of the pattern
-    if (slot === 'predicate' && name === null) frame.pattern = true;
+    // As in the engine, a triple with any other predicate is an edge of the pattern. It counts
+    // once it has its object, since `algo:node ?n ;` still lacks a subject.
+    if (slot === 'edge') frame.pattern = true;
     const next: Record<Slot, Slot> = {
-      // a parameter whose subject is still missing
-      subject: name === null ? 'predicate' : 'object',
-      predicate: 'object',
+      subject: 'predicate',
+      predicate: name === null ? 'edge' : 'object',
       object: 'end',
+      edge: 'end',
       end: 'end',
       item: 'item',
     };
@@ -280,6 +284,7 @@ export function algoOptions(
   // directly after any other term of the namespace, no term of it fits
   if (param !== null) return { options: [], vocabulary: false };
   // the rest of the block behind the parameter being typed, up to its closing brace
+  if (frame.slots.at(-1) === 'edge') frame.pattern = true;
   if (frame.slots.at(-1) !== 'item') frame.slots[frame.slots.length - 1] = 'object';
   const depth = frames.length;
   for (const [token] of after.matchAll(TOKEN)) {
