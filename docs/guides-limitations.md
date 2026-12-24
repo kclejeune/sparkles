@@ -48,11 +48,11 @@ This page consolidates the current technical and operational boundaries across a
 
 ## Search and AI
 
-- Entity search builds lazily in memory per branch without `at` or `inferences` support, splitting on spaces, punctuation, camel case, and digits.
+- Entity search warms persistent branches in memory, builds a private index on demand for historical `at` reads and `inferences=true` queries, and splits tokens on spaces, punctuation, camel case, and digits.
 - Thai segmentation uses ICU and can differ from Java's dictionary. Restricted BM25F searches build a private in-memory index.
 - Large common offsets can erase differences in half precision. Affected builds may retain full precision and use more memory.
 - Unbounded multi-target paths and cycle-closing Yen spurs run one-sided, and weight ratios above 2²⁸ can hide ties.
-- Weighted betweenness requires finite positive weights, write-back lacks deadline and queue ordering, the UI lacks algorithm completion, Sparkles omits openCypher, and native Graphalytics tests cover all six kernels (BFS, WCC, PageRank, CDLP, LCC, and SSSP) while full harness completion remains open.
+- Weighted betweenness requires finite positive weights, background write-back enforces deadlines, cancellation and arrival-order pool admission while the UI lacks algorithm completion, Sparkles omits openCypher, and native Graphalytics tests cover all six kernels (BFS, WCC, PageRank, CDLP, LCC, and SSSP) while full harness completion remains open.
 - `geo-epsg` covers part of EPSG. Datum shift grids must be supplied by the operator.
 - GeoSPARQL does not support GML solids, 3D constructions, exact curves, intersection-splitting line unions, or [Jena-compatible geometry mode](COMPARISON.md#geosparql).
 - Homonymous entities can collide in Ask; context chips seed entity linking when `groundAbout` is enabled, and pinned saved answers require unrestricted access when their backing reports or policy view cannot be verified.
@@ -75,7 +75,7 @@ This page consolidates the current technical and operational boundaries across a
 - The JVM binding runs Java functions in ARQ, failed algorithm write-backs can leave partial batches, and stored queries omit list parameters.
 - Python, Node.js, and JVM bindings expose views, live queries, stored updates, kept-classification selectors, durable job read/submit/cancel controls, and query-time reasoning settings; binding worker lease operations and parameterized plan reuse remain open.
 - [Direct Rust branch mutations](architecture-limitations.md#versioning-and-branches) detect conflicts on the calling thread only and may miss worker conflicts.
-- Fuseki assemblers cover single datasets, direct Graph Store naming is startup-only, and Sparkles omits JVM metrics alongside the unsupported query extensions listed in [COMPARISON.md](COMPARISON.md).
+- Fuseki assemblers cover single datasets and omit text, spatial, inference and `ja:data` assembler bodies, while per-dataset direct Graph Store naming and JVM metrics are available alongside the unsupported query extensions listed in [COMPARISON.md](COMPARISON.md).
 - Change feeds refuse data-dependent triple protections, and visible triples can still reference hidden IRIs.
 - GraphQL lacks mutations, subscriptions, persisted queries, and a UI page.
 - The resource catalog requires admin access and lacks automatic remote mirroring and Croissant export ([Git sync limits](architecture-limitations.md#versioning-and-branches)).

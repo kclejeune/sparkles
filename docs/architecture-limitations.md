@@ -9,6 +9,7 @@ This page consolidates the current storage, versioning, and execution boundaries
 ## Storage and durability
 
 - The largest measured dataset is English DBpedia at 1.24 billion triples. Stores outside the [first-release format cutoff](specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) require a dump and reload; run `sparkles migrate --check` before upgrading.
+- Persistent stores write Format 5 by default, while opt-in [Format 6 partitioned vocabularies, virtual GSPO, BP128 column compression and Unix-only Format 7 LSM runs](storage/README.md#storage-and-indexes) require explicit configuration and raise the dataset reader floor.
 - FSST vocabulary compression is off by default because string-heavy queries measure 4–12% slower, and `--prewarm` caps at 4 GiB.
 - Idle starts can delay first queries ([dense exports](specs/X07-cold-sparse-reads.md#dense-reads-at-101b), [warm lookups](specs/X07-cold-sparse-reads.md#phase-4-and-the-join-read)).
 - Small initial loads up to `min(bulk_threshold, 8192)` estimated quads stage through delta transactions rather than rebuilding indexes ([WAL latency](benchmarks/writes/RESULTS.md#durable-commit-latency), [spatial commits](benchmarks/writes/RESULTS.md#spatial-index-commit-cost)), and live index, vocabulary, and WAL files stay unencrypted on disk.

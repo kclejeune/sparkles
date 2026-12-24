@@ -86,7 +86,7 @@ The [storage guide](storage/README.md#storage-and-indexes) covers loading,
 [adaptive and embedded compaction](USAGE.md#automatic-compaction), ordered IRI tail extension, sparse vocabulary digest
 checks and Node.js compaction progress hooks. Opt-in
 [Format 6 partitioned vocabularies](specs/X16-storage-consolidation/README.md),
-[virtual GSPO for default graphs](storage/README.md#storage-and-indexes)
+[virtual GSPO for default graphs, BP128 column compression and Unix-only Format 7 LSM runs with single-copy deltas](storage/README.md#storage-and-indexes),
 and library-level [tiered hot and cold segments](specs/X17-tiered-segments/README.md)
 with lazy dataset opening and idle unloading extend the storage layer, while
 ordered small-write feeds with explicit backpressure are enabled via the
@@ -147,7 +147,9 @@ individual types across restarts, arbitrary-axiom justification links and
 submitter rechecks. The [report](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks)
 distinguishes coverage of accepted axioms from coverage of the whole input.
 Strict mode rejects incomplete results, and merge gates run `chk:UnsatisfiableClassesCheck`
-over the fail-closed terminology reader. Ontology reads support `imports=fetch`
+over the fail-closed terminology reader. [Core Horn bounds and definition projection](reasoning/optimizations.md#horn-bounds-and-module-fallback-for-dl)
+bound classification memory while parallelizing projection reconstruction, index
+posting builds and teardown. Ontology reads support `imports=fetch`
 across summary, check, entity, axiom, hierarchy and kept routes, and also read
 the OWL form of [OML models](reasoning/owl-classification.md#oml-and-opencaesar-models).
 

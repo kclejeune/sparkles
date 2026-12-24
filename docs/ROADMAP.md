@@ -24,88 +24,63 @@ in place of `ROADMAP.md`, while archived delivery-step sections live in the
 
 ## Delivery checks
 
-Pre-Wave D delivery checks are complete, and the Wave D core database and
-standards batches have landed while 24 remaining Wave D measurement gates stay open
-alongside the Wave E quiet Intel timing confirmations. Completed checks and
-landed waves are archived in the
-[changelog](../CHANGELOG.md#wave-d) and in the affected
-[specification outcomes](specs/README.md), and extension evaluations live in the
-[extension decision records](specs/EXTENSION-DECISIONS.md). Verified
+Remaining v1 checks focus on quiet Intel measurement gates across Waves D and E
+and release verification on hosted runners. Archived delivery history lives in
+the [changelog](../CHANGELOG.md) and in the affected
+[specification outcomes](specs/README.md), while extension evaluations live in
+the [extension decision records](specs/EXTENSION-DECISIONS.md). Verified
 improvements ship as they are ready.
 
 ### Test the limits
 
-Pre-Wave D scale checks are complete, with the quiet `forge` single-binary
-matrix and matched two-revision query gate, the quiet `atlas` write churn
-screen, spilled `ORDER BY` qualification, the three-pair `1193` and `1754`
-bisect and the closed directed-closure check archived in the
-[changelog](../CHANGELOG.md#test-the-limits) and the
-[benchmark reports](BENCHMARKS.md). The preserved measurement guidance for join planning (454) and bounded exchange
-(857) stays in [Test the limits](ROADMAP-DETAILS.md#test-the-limits).
+Scale measurement guidance for join planning (`454`) and bounded exchange
+(`857`) remains in [Test the limits](ROADMAP-DETAILS.md#test-the-limits), with
+completed scale measurements recorded in the [benchmark reports](BENCHMARKS.md).
 
 ## Delivery priorities
 
-Wave D core batches, all twelve Wave E implementation workstreams, Wave F
-implementation workstreams (`F1` through `F7` source/workflow work, `F8`
-functional replay and `F9` screenshot capture), pre-v1 simplification cleanups
-and the first query performance recovery have landed. Remaining v1 exit work
-covers quiet Intel timing confirmations across Waves D, E and `F4`/`F8`,
-hosted package and server publication (`58`, `59`), post-publication API checks
-(`60`), installed-artifact recovery and full Demo 2.4 (`452`), and narrow `F1`
-and `F2` follow-ups. When an earlier check already proves a requirement, carry
-that evidence forward and test only the gaps.
+Remaining v1 exit work covers quiet Intel timing confirmations across Waves D,
+E and `F4`/`F8`, hosted package and server publication (`58`, `59`),
+post-publication API compatibility checks (`60`), installed-artifact recovery
+and full Demo 2.4 (`452`), and narrow `F1` and `F2` follow-ups. Earlier checks
+carry their evidence forward so release verification tests only open gaps.
 
 ### Wave D. Core database and standards completeness
 
-Core Wave D batches have landed, delivering C25 evidence closure, C27
-valid-time projections and assessment expiry, C26 durable jobs scale and Git lease fencing, F05
-backup hardening and Object Lock recovery commands, F23 stratified maintenance
-and columnar derivation records, F13 live-query caps and snapshot containment,
-F21/F24 OWL read and classification budgets, F18 supported-inference
-protections and F22 maintained analyses over C26. D10 unified collected and
-streamed execution (`453`), charged merge spill writers (`1144`, `1192`),
-updated conditional merge and `EXISTS` key-set admission (`854`, `1197`) and
-balanced wide joins beyond subject stars (`84`). Twenty-four measurement gates
-remain open across `D2`–`D4` and `D6`–`D11` for the combined Wave D and E quiet
-Intel benchmark sweep.
+Twenty-four quiet Intel and write-screen measurement gates remain open across
+`D2`–`D4` and `D6`–`D11`, covering control-log idle overhead, adaptive
+compaction and cold-open checks, FastCDC backup upload measurements, reasoner
+maintenance and derivation-record parity, incremental view write screens,
+ontology scale and off-writer classification hold times, backup lock-hold
+confirmations, unified executor timing and demand reasoning latency.
 [Wave D workstreams](ROADMAP-DETAILS.md#wave-d-core-database-and-standards-completeness)
 
 ### Wave E. Competitive benchmarks and scale optimization
 
-All twelve implementation workstreams (`E1` through `E12`) have landed:
-memory-mapped binary planner statistics (`stats.bin`, Reader 17) and small-write
-feed hardening (`E1` Part 1), BM25F multi-field search, CJK/Thai/Fuseki
-analyzers, vector quantization and caching, GeoSPARQL datum grids and
-partial-grant disclosure (`E2`), Ask grounding, prompt-cache billing, GraphRAG
-global routing and MCP admin scope challenges (`E3`), C33 shape templates,
-composite agent tools, memory parity and Demo 2.1 replay (`E4`), C30 resource
-catalog resumable downloads, persistent manifests (Reader 14) and discovery
-licence gates (`E5`), C31 merge requests, preview verdicts, lint checks and
-gate suites (`E6`), F13 WebSocket live queries, parallel passes, branch and
-inferred views and provenance (`E7`), maintained SHACL-AF/SPIN rules, recursive
-incremental SHACL and F13 demand table maintenance (`E8`), persisted OWL
-property and individual entailments, frame justifications, `imports=fetch`,
-narrower head fallbacks, cold OWL mapping and Individuals paging (`E9` Part 1),
-F16 separate derived-fact layers and canonical `owl:sameAs` representatives
-(`E10`), X16 Format 6 (Reader 15), partial compaction, X17 library-level tiered
-hot/cold segments (Reader 16) and lazy open with idle unload (`E11`), and X15
-characteristic pairs, bounded key-probing, degree caps and factorized join
-estimation (`E12`).
+Storage and query scale work includes memory-mapped binary planner statistics
+(`stats.bin`, Reader 17), opt-in Format 6 partitioned vocabularies (Reader 15),
+`bp128-columns` (Reader 18), Format 6 virtual GSPO `default-gspo-v1` (Reader
+19), Unix-only opt-in Format 7 LSM runs and single-copy delta `delta-runs-v1`
+(Reader 20), and library-level tiered hot/cold segments (Reader 16) with lazy
+open and idle unload.
 
 Remaining Wave E exit work consists of quiet Intel timing confirmations across
-`E1` Part 2 (`700`, `996`, `40`, `88`, `91`, `1246`, `600`, `448`, `170` and
-core benchmark cells), `E5` (`1472`), `E9` Part 2 (`1605`, `1690`, `1621`,
-`736`), `E11` (`1490`, `847`, `1097` and Format 6 timing gates) and `E12` (X15
-query screens including large predicates and short WatDiv `F`/`C` queries).
+`E1` (`700`, `996`, `40`, `88`, `91`, `1246`, `600`, `448`, `170` and core
+benchmark cells), `E5` (`1472`), `E9` (`1605`, `1690`, `1621`, `736`), `E11`
+(`1490`, `847`, `1097` and Format 6 timing gates) and `E12` (X15 query screens
+including large predicates and short WatDiv `F`/`C` queries).
 [Wave E workstreams and targets](ROADMAP-DETAILS.md#wave-e-competitive-benchmarks-and-scale-optimization)
 
 ### Wave F. Bindings parity, web UI and operational completion
 
-Wave F implementation across bindings, MCP, server endpoints, Workbench and Web
-UI controls, container headroom, v1 API compatibility, release workflows,
-functional recovery replay and pinned UI screenshots has landed. Remaining v1
-exit work publishes candidate packages and server images on hosted runners
-(`58`, `59`), reruns multi-dataset recovery and Demos 2.1 and 2.4 against
+Remaining Wave F work closes narrow `F1` and `F2` follow-ups (worker and CLI
+analysis handles, CLI and C gate controls, Rust callback panic containment,
+sorted batch probes, Graphalytics harness completion, streaming `SERVICE` and
+mapping gaps, cross-server clone qualification, parallel `LATERAL`
+qualification, remaining write previews and in-memory clone validation and
+stored queries), verifies hosted package and server publications including the
+`windows-storage` CI job (`58`, `59`), completes post-publication compatibility
+checks (`60`), reruns multi-dataset recovery and Demos 2.1 and 2.4 against
 installed releases (`F8`), runs quiet Intel startup and ontology preview checks
 (`657`, `707`, `736`, Cell 12) and refreshes published benchmark tables after
 final Forge runs finish. The
