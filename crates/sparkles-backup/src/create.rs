@@ -585,6 +585,24 @@ impl Repository {
                 requires.push(crate::history::TEXT_FEATURE.into());
             }
         }
+        if index_format == 7
+            || (!retained.is_empty()
+                && files
+                    .iter()
+                    .filter(|f| f.path.ends_with("/meta.json"))
+                    .map(|f| {
+                        Source::read_file(f).and_then(|bytes| {
+                            Ok(
+                                sparkles_core::builder::index_meta_version(&bytes, "backup index")?
+                                    == 7,
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .contains(&true))
+        {
+            requires.push("delta-runs/1".into());
+        }
         let manifest = Manifest {
             members: Vec::new(),
             retained,
@@ -640,7 +658,7 @@ impl Repository {
             sparkles_core::formats::READABLE_INDEX_FORMATS,
             ctl,
         )?;
-        if manifest.index_format == 6 || !manifest.retained.is_empty() {
+        if matches!(manifest.index_format, 6 | 7) || !manifest.retained.is_empty() {
             let summaries = crate::history::captured_summaries(&files, || ctl.check())?;
             let mut inventory = crate::manifest::generation_files(&manifest, ctl)?;
             for generation in crate::manifest::index_generations(&manifest) {

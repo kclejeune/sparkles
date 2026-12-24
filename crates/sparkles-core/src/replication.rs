@@ -1835,10 +1835,24 @@ impl CaptureManifest {
             .index_features
             .iter()
             .any(|f| f == crate::builder::FEATURE_DEFAULT_GSPO)
-            && (self.index_format != crate::format6::VERSION
-                || self.minimum_reader < crate::format6::DEFAULT_GSPO_READER)
+            && (!matches!(
+                self.index_format,
+                crate::format6::VERSION | crate::format6::runs::VERSION
+            ) || self.minimum_reader < crate::format6::DEFAULT_GSPO_READER)
         {
             return Err(Error::Invalid("capture under-declares virtual GSPO".into()));
+        }
+        let layered = self.index_format == crate::format6::runs::VERSION;
+        if layered
+            != self
+                .index_features
+                .iter()
+                .any(|f| f == crate::format6::runs::FEATURE)
+            || (layered && self.minimum_reader < crate::format6::runs::READER)
+        {
+            return Err(Error::Invalid(
+                "capture under-declares immutable runs".into(),
+            ));
         }
         let packed = self
             .index_features
@@ -1848,8 +1862,10 @@ impl CaptureManifest {
             || (self.index_format == crate::format6::VERSION
                 && self.minimum_reader < crate::format6::READER)
             || (packed
-                && (self.index_format != crate::format6::VERSION
-                    || self.minimum_reader < crate::format6::BP128_READER))
+                && (!matches!(
+                    self.index_format,
+                    crate::format6::VERSION | crate::format6::runs::VERSION
+                ) || self.minimum_reader < crate::format6::BP128_READER))
         {
             return Err(Error::Invalid(
                 "capture under-declares its index requirements".into(),

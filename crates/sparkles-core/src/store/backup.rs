@@ -1667,7 +1667,10 @@ impl BackupCapture {
                 write_member(&pin.member(name)?)?;
             }
         }
-        if self.index_format == crate::format6::VERSION {
+        if matches!(
+            self.index_format,
+            crate::format6::VERSION | crate::format6::runs::VERSION
+        ) {
             let dir = tmp.path().join(&self.generation);
             if Self::partitioned_files(&dir, None, || Ok(()))?.is_none() {
                 return Err(Error::Corrupt("backup index format changed".into()));

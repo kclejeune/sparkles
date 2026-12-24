@@ -3019,11 +3019,13 @@ impl Store {
                 }
             } else if let Some(old_entry) = h.gens.get_mut(&old_gen_no) {
                 old_entry.end = old_head.seq;
+                old_entry.shared.take();
                 old_entry.bytes = dir_bytes(old_entry.dir.as_path());
             }
             h.gens.insert(
                 local_gen_no,
                 crate::history::GenEntry {
+                    shared: Default::default(),
                     name: local_gen_name.clone(),
                     dir: local_gen_dir.clone(),
                     base: remapped_base,
@@ -3570,6 +3572,18 @@ mod tests {
     }
 
     #[test]
+    fn format7_replica_adoption() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("format6_replica_adoption")
+                .env("SPARKLES_FORMAT7_LSM", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
     fn format6_virtual_replica_adoption() {
         if !*crate::format6::WRITE_DEFAULT_GSPO {
             assert!(
@@ -3606,6 +3620,26 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        let runs = *crate::format6::runs::WRITE;
+        if runs {
+            insert_test_quad(&primary, &make_quad("s", "q", "third"), None);
+            primary.compact_with(&Default::default()).unwrap();
+            assert_eq!(
+                primary
+                    .snapshot()
+                    .generation
+                    .meta
+                    .directory
+                    .as_ref()
+                    .unwrap()
+                    .layout
+                    .as_ref()
+                    .unwrap()
+                    .runs
+                    .len(),
+                1
+            );
+        }
         materialize_test_capture(&primary, &stage);
         let path = stage
             .join(&primary.snapshot().generation.name)
@@ -3623,10 +3657,13 @@ mod tests {
         assert!(replica.snapshot().is_empty());
         std::fs::write(dataset, bytes).unwrap();
         replica.adopt_generation(&stage).unwrap();
-        assert_eq!(replica.snapshot().generation.meta.format_version, 6);
+        assert_eq!(
+            replica.snapshot().generation.meta.format_version,
+            if runs { 7 } else { 6 }
+        );
         replica.snapshot().generation.stats.verify_sets().unwrap();
         assert_eq!(replica.snapshot().generation.stats.charsets.len(), 1);
-        assert_eq!(replica.snapshot().len(), 2);
+        assert_eq!(replica.snapshot().len(), if runs { 3 } else { 2 });
         for perm in crate::index::Perm::ALL {
             assert_eq!(
                 replica.snapshot().scan_keys(perm, &[]).unwrap(),
@@ -3639,7 +3676,9 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            if *crate::format6::WRITE_DEFAULT_GSPO {
+            if runs {
+                20
+            } else if *crate::format6::WRITE_DEFAULT_GSPO {
                 assert!(replica.snapshot().generation.meta.virtual_gspo());
                 19
             } else if primary

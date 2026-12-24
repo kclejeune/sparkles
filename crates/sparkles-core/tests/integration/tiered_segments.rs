@@ -833,3 +833,48 @@ fn reason_writer_workers_refuse_cold_reads_even_in_nested_joins() {
     assert_eq!(rows.len(), 3);
     assert!(backend.gets.load(SeqCst) > 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn format7_cold_seed_folds_without_runs() {
+    if std::env::var("SPARKLES_FORMAT7_LSM").as_deref() != Ok("1") {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("format7_cold_seed_folds_without_runs")
+                .env("SPARKLES_FORMAT7_LSM", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend, 1 << 20).unwrap();
+    let store = seed(&root, &tier);
+    assert!(!files(&current(&root), "tier").is_empty());
+    update(
+        &store,
+        "INSERT DATA { <urn:s> <urn:q> 42 }",
+        &Default::default(),
+    )
+    .unwrap();
+    let report = store.compact_with(&compact()).unwrap();
+    assert_eq!(report.mode, "full");
+    assert_eq!(store.snapshot().generation.meta.format_version, 7);
+    assert!(
+        !store
+            .snapshot()
+            .generation
+            .meta
+            .directory
+            .as_ref()
+            .unwrap()
+            .files()
+            .iter()
+            .any(|(n, _)| n.starts_with("run-"))
+    );
+    drop(store);
+    assert_eq!(Store::open(&root, opts(&tier)).unwrap().snapshot().len(), 4);
+}

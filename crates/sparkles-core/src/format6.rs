@@ -16,6 +16,7 @@ use uuid::Uuid;
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 pub(crate) mod mappings;
+pub(crate) mod runs;
 pub(crate) mod writer;
 pub const LIMIT: u64 = 64 << 20;
 pub const READER: u32 = 15;
@@ -34,7 +35,7 @@ pub(crate) fn bad(reason: &str) -> Error {
 
 // Consume even unrecognised extensions. Serde's IgnoredAny and Value both lose
 // evidence of duplicate names. MapAccess has already unescaped each name.
-pub(crate) struct Header(pub u32, bool);
+pub(crate) struct Header(pub u32, bool, bool);
 struct Unique;
 impl<'de> Visitor<'de> for Unique {
     type Value = Unique;
@@ -101,7 +102,7 @@ impl<'de> Deserialize<'de> for Header {
                     }
                 }
                 version
-                    .map(|v| Header(v, seen.contains("features")))
+                    .map(|v| Header(v, seen.contains("features"), seen.contains("layout")))
                     .ok_or_else(|| de::Error::custom("format_version is missing or not a u32"))
             }
         }
@@ -124,14 +125,31 @@ pub(crate) fn parse<C: BudgetControl>(
     if !h.value.1 {
         return Err(bad("features is missing"));
     }
+    if h.value.0 == runs::VERSION {
+        #[derive(Deserialize)]
+        struct Probe {
+            layout: LayoutVersion,
+        }
+        #[derive(Deserialize)]
+        struct LayoutVersion {
+            version: u32,
+        }
+        let probe = control.json::<Probe>(bytes, "Format 7 layout")?;
+        control.release(probe.charge);
+        runs::check_version(probe.value.layout.version)?;
+    }
     let mut loaded = control.json::<IndexMeta>(bytes, "meta.json")?;
     let meta = &mut loaded.value;
     crate::builder::check_features(label, &meta.features, by)?;
-    if meta.format_version == VERSION {
+    let layered = meta.format_version == runs::VERSION;
+    if layered != h.value.2 || layered != meta.has_feature(runs::FEATURE) {
+        return Err(bad("Format 7 requires layout and delta-runs-v1 together"));
+    }
+    if meta.format_version == VERSION || layered {
         let directory = meta
             .directory
             .as_ref()
-            .ok_or_else(|| bad("missing or invalid Format 6 directory"))?;
+            .ok_or_else(|| bad("missing or invalid partitioned directory"))?;
         directory.validate(meta)?;
     } else {
         if meta.has_feature(crate::builder::FEATURE_DEFAULT_GSPO) {
@@ -259,6 +277,8 @@ impl Permutations {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Directory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) layout: Option<runs::Layout>,
     #[serde(deserialize_with = "uuid")]
     pub build: Uuid,
     pub shift: u8,
@@ -333,7 +353,9 @@ impl Directory {
     }
 
     pub(crate) fn reader(&self) -> u32 {
-        if self.has_packed_ranges() {
+        if self.layout.is_some() {
+            runs::READER
+        } else if self.has_packed_ranges() {
             BP128_READER
         } else if self.stats_binary.is_some() {
             crate::builder::binary::READER
@@ -355,6 +377,11 @@ impl Directory {
         use crate::builder::{FEATURE_FSST_VOCAB, FEATURE_VOCAB_DIGEST};
         let virtual_gspo = m.has_feature(crate::builder::FEATURE_DEFAULT_GSPO);
         let packed = m.has_feature(crate::builder::FEATURE_BP128);
+        if self.layout.is_some() != (m.format_version == runs::VERSION)
+            || self.layout.is_some() != m.has_feature(runs::FEATURE)
+        {
+            return Err(bad("inconsistent run layout"));
+        }
         if self.shift > 59
             || m.terms >= 1 << 60
             || (m.terms == 0 && self.shift != 0)
@@ -366,6 +393,7 @@ impl Directory {
                 != 1 + usize::from(m.has_feature(FEATURE_FSST_VOCAB))
                     + usize::from(packed)
                     + usize::from(virtual_gspo)
+                    + usize::from(self.layout.is_some())
         {
             return Err(bad("shift, date or features"));
         }
@@ -390,6 +418,12 @@ impl Directory {
             }
             Ok(())
         };
+        if let Some(layout) = &self.layout {
+            layout.validate(m)?;
+            for run in &layout.runs {
+                claim(&run.owner, "run")?;
+            }
+        }
         let (mut terms, mut grid) = (0u64, 1u64);
         for (i, p) in self.partitions.iter().enumerate() {
             claim(&p.owner, "v")?;
@@ -455,7 +489,7 @@ impl Directory {
                     .checked_add(r.rows)
                     .ok_or_else(|| bad("row overflow"))?;
             }
-            if rows != m.quads {
+            if rows != self.layout.as_ref().map_or(m.quads, |l| l.seed_rows) {
                 return Err(bad("permutation row count"));
             }
         }
@@ -473,6 +507,9 @@ impl Directory {
     }
     pub fn files(&self) -> Vec<(String, &File)> {
         let mut files = vec![("stats.json".into(), &self.stats)];
+        if let Some(layout) = &self.layout {
+            files.extend(layout.runs.iter().map(|r| (r.name(), &r.file)));
+        }
         if let Some(f) = &self.stats_binary {
             files.push(("stats.bin".into(), f))
         }
@@ -539,7 +576,7 @@ impl Directory {
             let Some((kind, _)) = name.split_once('-') else {
                 continue;
             };
-            if (kind == "v" || Perm::ALL.iter().any(|p| p.name() == kind))
+            if (matches!(kind, "v" | "run") || Perm::ALL.iter().any(|p| p.name() == kind))
                 && !names.contains(name)
                 && !name.ends_with(".tmp")
             {

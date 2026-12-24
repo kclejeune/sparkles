@@ -559,6 +559,15 @@ fn crash_at_each_point(churn: fn(&Store, usize), mode: PartialMode, format6: boo
         }))
         .unwrap();
         s.load_base(&[nt(1500, 0)]).unwrap();
+        let runs = *crate::format6::runs::WRITE && mode == PartialMode::Always;
+        if runs {
+            // Both churn functions write named graphs. Make the initial fold
+            // build physical GSPO so that the crash points exercise a run.
+            upd(
+                &s,
+                "INSERT DATA { GRAPH <urn:s2> { <urn:s0> <urn:q> 999 } }",
+            );
+        }
         let options = CompactOptions {
             format6,
             ..Default::default()
@@ -610,6 +619,19 @@ fn crash_at_each_point(churn: fn(&Store, usize), mode: PartialMode, format6: boo
             "partial"
         };
         assert_eq!(r.mode, expected, "{point}: {r:?}");
+        if runs {
+            let snap = s.snapshot();
+            let layout = snap
+                .generation
+                .meta
+                .directory
+                .as_ref()
+                .unwrap()
+                .layout
+                .as_ref()
+                .unwrap();
+            assert_eq!(layout.runs.len(), 1, "{point}");
+        }
         assert_eq!(r.caught_up_commits, 100, "{point}");
         if point == "after" {
             *state.lock() = Some((s.head_commit().seq, dump(&s)));

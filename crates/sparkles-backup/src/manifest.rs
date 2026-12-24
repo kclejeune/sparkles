@@ -289,7 +289,15 @@ pub(crate) fn validate_controlled(
         }
         has_text |= crate::history::text_settings(&f.path);
     }
-    if m.index_format == 6 {
+    if (m.index_format == 7) != m.index_features.iter().any(|f| f == "delta-runs-v1")
+        || (m.index_format == 7 && !m.requires.iter().any(|f| f == "delta-runs/1"))
+    {
+        return bad(
+            "indexFormat",
+            "inconsistent Format 7 feature requirements".into(),
+        );
+    }
+    if matches!(m.index_format, 6 | 7) {
         for name in ["meta.json", "stats.json"] {
             let path = format!("{}/{name}", m.generation);
             if !seen.contains(path.as_str()) {
@@ -807,6 +815,9 @@ pub(crate) fn check_generation(
             || (meta.directory.is_some() && m.index_features != meta.features))
     {
         return Err(bad("index metadata differs from manifest"));
+    }
+    if meta.format_version == 7 && !m.requires.iter().any(|f| f == "delta-runs/1") {
+        return Err(bad("missing Format 7 backup requirement"));
     }
     let required = meta.required_reader(files.contains_key("stats.bin"));
     let Some(d) = meta.directory else {

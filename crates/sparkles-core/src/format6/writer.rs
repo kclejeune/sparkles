@@ -131,6 +131,7 @@ impl Build<'_> {
         let codec = partitions.first().map_or(VocabCodec::Front, |p| p.codec);
         let file = |name: &str| File::read(&self.dir.join(name), self.interrupt);
         let d = Directory {
+            layout: (*runs::WRITE).then(|| runs::Layout::seed(build, m.quads)),
             build,
             shift: self.shift,
             partitions,
@@ -163,7 +164,13 @@ impl Directory {
     /// Negotiate from the completed directory, including inherited BP01
     /// ranges. A standalone build has no live store to upgrade here.
     pub(crate) fn attach(self, meta: &mut IndexMeta) -> Result<()> {
-        meta.format_version = VERSION;
+        meta.features.retain(|s| s != runs::FEATURE);
+        meta.format_version = if self.layout.is_some() {
+            meta.features.push(runs::FEATURE.into());
+            runs::VERSION
+        } else {
+            VERSION
+        };
         self.set_codec_feature(meta);
         self.validate(meta)?;
         meta.directory = Some(Box::new(self));

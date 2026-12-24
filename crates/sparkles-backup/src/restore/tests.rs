@@ -1300,6 +1300,18 @@ async fn format6_lowered_backup_reader() {
 }
 
 #[test]
+fn format7_repository_roundtrip() {
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("format6_repository_roundtrip")
+            .env("SPARKLES_FORMAT7_LSM", "1")
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
 fn format6_virtual_repository_roundtrip() {
     assert!(
         std::process::Command::new(std::env::current_exe().unwrap())
@@ -1357,7 +1369,16 @@ async fn format6_repository_roundtrip() {
     .unwrap();
     drop(db);
     let m = repo.manifest("format6").await.unwrap();
-    assert_eq!(m.index_format, 6);
+    if floor == 20 {
+        assert_eq!(m.index_format, 7);
+        assert!(m.requires.iter().any(|f| f == "delta-runs/1"));
+        assert!(m.files.iter().any(|f| f.path.contains("/run-")));
+        let mut bad = m.clone();
+        bad.requires.retain(|f| f != "delta-runs/1");
+        assert!(crate::manifest::validate(&bad, 16 << 20, &[5, 6, 7]).is_err());
+    } else {
+        assert_eq!(m.index_format, 6);
+    }
     let report = repo
         .verify(
             &["full".into(), "format6".into()],
@@ -1406,8 +1427,9 @@ async fn format6_repository_roundtrip() {
     repo.restore("format6", &dest, &RestoreOptions::default())
         .await
         .unwrap();
-    if std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref()
-        == Some(std::ffi::OsStr::new("1"))
+    if floor == 20
+        || std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
     {
         assert!(m.index_features.iter().any(|f| f == "default-gspo-v1"));
         assert_eq!(
@@ -1415,7 +1437,7 @@ async fn format6_repository_roundtrip() {
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            19
+            floor
         );
     }
     assert_eq!(nquads(&root), nquads(&dest));

@@ -384,7 +384,7 @@ fn each_removed_form_is_refused_from_a_minimal_file() {
         let e = refusal(&root).to_string();
         assert!(e.contains(&format!("index version {format}")), "{e}");
         assert!(
-            e.contains("reads versions 5 and 6") && e.contains("sparkles dump"),
+            e.contains("reads versions 5, 6 and 7") && e.contains("sparkles dump"),
             "{e}"
         );
     }
@@ -960,7 +960,7 @@ fn a_newer_index_meta_in_a_new_shape_is_unsupported() {
     two_generation_database(&root);
     for p in &find_files(&root, "meta.json") {
         let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
-        v["format_version"] = 7.into();
+        v["format_version"] = 8.into();
         v.as_object_mut().unwrap().remove("created");
         v.as_object_mut().unwrap().remove("quads");
         std::fs::write(p, serde_json::to_vec(&v).unwrap()).unwrap();

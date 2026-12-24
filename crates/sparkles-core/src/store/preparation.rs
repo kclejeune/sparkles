@@ -184,12 +184,12 @@ impl Snapshot {
     ) -> std::result::Result<(), E> {
         let pi = perm.index();
         let (inserts, deletes) = (&self.delta.ins[pi], &self.delta.del[pi]);
-        let mut inserted = Delta::key_range(inserts, lo, hi).peekable();
-        let mut deleted = Delta::key_range(deletes, lo, hi).peekable();
+        let mut inserted = inserts.values(lo, hi).peekable();
+        let mut deleted = deletes.values(lo, hi).peekable();
         let seen = Cell::new(None);
         let mut visit = |key: &Key,
-                         inserted: &mut std::iter::Peekable<keyset::Iter<'a>>,
-                         deleted: &mut std::iter::Peekable<keyset::Iter<'a>>|
+                         inserted: &mut std::iter::Peekable<keyset::Values<'a>>,
+                         deleted: &mut std::iter::Peekable<keyset::Values<'a>>|
          -> std::result::Result<bool, E> {
             if !each(perm.to_quad(key))? {
                 return Ok(false);
@@ -202,10 +202,10 @@ impl Snapshot {
                 };
                 let lower = [next, 0, 0, 0];
                 if inserted.peek().is_some_and(|k| k[0] == first) {
-                    *inserted = Delta::key_range(inserts, lower, hi).peekable();
+                    *inserted = inserts.values(lower, hi).peekable();
                 }
                 if deleted.peek().is_some_and(|k| k[0] <= first) {
-                    *deleted = Delta::key_range(deletes, lower, hi).peekable();
+                    *deleted = deletes.values(lower, hi).peekable();
                 }
             }
             Ok(true)
@@ -234,10 +234,10 @@ impl Snapshot {
                         preparation.stage("scanning permission rows")?;
                     }
                     let base = block.key(row);
-                    while inserted.peek().is_some_and(|key| **key <= base) {
+                    while inserted.peek().is_some_and(|key| *key <= base) {
                         preparation.check()?;
                         let key = inserted.next().expect("peeked insertion");
-                        if !visit(key, &mut inserted, &mut deleted)? {
+                        if !visit(&key, &mut inserted, &mut deleted)? {
                             stop = true;
                             return Ok(false);
                         }
@@ -246,11 +246,11 @@ impl Snapshot {
                         continue;
                     }
                     // Deleted runs must poll even when no visible row is emitted.
-                    while deleted.peek().is_some_and(|key| **key < base) {
+                    while deleted.peek().is_some_and(|key| *key < base) {
                         preparation.check()?;
                         deleted.next();
                     }
-                    if deleted.peek().is_some_and(|key| **key == base) {
+                    if deleted.peek().is_some_and(|key| *key == base) {
                         deleted.next();
                     } else if !visit(&base, &mut inserted, &mut deleted)? {
                         stop = true;
@@ -268,7 +268,7 @@ impl Snapshot {
                 if work.is_multiple_of(1024) {
                     preparation.stage("scanning permission rows")?;
                 }
-                if !visit(key, &mut inserted, &mut deleted)? {
+                if !visit(&key, &mut inserted, &mut deleted)? {
                     break;
                 }
             }

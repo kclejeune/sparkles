@@ -954,6 +954,9 @@ pub(crate) enum LeaseKind {
 /// One generation directory that belongs to this dataset.
 #[derive(Clone, Debug)]
 pub(crate) struct GenEntry {
+    // Immutable member identities shared with other generations. The
+    // inventory is discarded when the head becomes a history generation.
+    pub shared: std::sync::OnceLock<Vec<((u64, u64), u64)>>,
     pub name: String,
     pub dir: PathBuf,
     /// the commit its base index holds
@@ -962,6 +965,34 @@ pub(crate) struct GenEntry {
     pub end: u64,
     /// the size of its directory, 0 for the current generation
     pub bytes: u64,
+}
+
+impl GenEntry {
+    pub(crate) fn additional_bytes(&self, seen: &mut std::collections::HashSet<(u64, u64)>) -> u64 {
+        let files = self.shared.get_or_init(|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::read_dir(&self.dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| crate::fsutil::entry_metadata(&e).ok())
+                    .filter(|md| md.is_file() && md.nlink() > 1)
+                    .map(|md| ((md.dev(), md.ino()), md.len()))
+                    .collect()
+            }
+            #[cfg(not(unix))]
+            Vec::new()
+        });
+        files.iter().fold(self.bytes, |n, &(id, bytes)| {
+            if seen.insert(id) {
+                n
+            } else {
+                n.saturating_sub(bytes)
+            }
+        })
+    }
 }
 
 /// A backup's, clone's or replication capture's hold on a generation directory: kept,
@@ -1456,7 +1487,23 @@ impl HistoryState {
         }
         // and at most `max_bytes` of disk, counting every kept generation
         if let Some(max) = self.retention.max_bytes {
-            let size = |no: &u32| self.gens.get(no).map_or(0, |g| g.bytes);
+            // Charge each inode to its last survivor in eviction order.
+            // The head already owns its members outside the history cap.
+            let mut seen = std::collections::HashSet::new();
+            if let Some(g) = self.gens.get(&current) {
+                g.additional_bytes(&mut seen);
+            }
+            let mut charges = BTreeMap::new();
+            for no in out
+                .keys()
+                .filter(|n| window_only.binary_search(n).is_err())
+                .chain(window_only[dropped..].iter().rev())
+            {
+                if let Some(g) = self.gens.get(no) {
+                    charges.insert(*no, g.additional_bytes(&mut seen));
+                }
+            }
+            let size = |no: &u32| charges.get(no).copied().unwrap_or(0);
             let pinned_text: u64 = self
                 .pins
                 .values()
@@ -2281,6 +2328,7 @@ pub fn retained_offline(
         h.gens.insert(
             no,
             GenEntry {
+                shared: Default::default(),
                 name,
                 dir,
                 base,
@@ -2360,6 +2408,7 @@ pub fn reconstructable_offline(root: &Path, dataset_id: uuid::Uuid) -> Result<Ve
         h.gens.insert(
             no,
             GenEntry {
+                shared: Default::default(),
                 dir,
                 name,
                 base,
@@ -2711,6 +2760,7 @@ mod tests {
             h.gens.insert(
                 no,
                 GenEntry {
+                    shared: Default::default(),
                     name: commit::generation_name(no),
                     dir: PathBuf::new(),
                     base: c(b),

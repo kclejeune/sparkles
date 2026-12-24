@@ -976,3 +976,296 @@ fn format6_default_gspo_closure_and_named_transition() {
     assert_eq!(dump(&store), mixed);
     assert_eq!(dump(&store.branch("linked").unwrap()), expected);
 }
+
+#[cfg(unix)]
+#[test]
+fn format7_sealed_runs_and_retention() {
+    use crate::store::{CompactOptions, PartialMode};
+    if !*crate::format6::runs::WRITE {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("format7_sealed_runs_and_retention")
+                .env("SPARKLES_FORMAT7_LSM", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("primary");
+    let store = Store::open(&root, Default::default()).unwrap();
+    let opts = CompactOptions {
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    };
+    load(&store, "<urn:s> <urn:p> 0,1,2 .");
+    let original = store.snapshot();
+    let seed = &original.generation;
+    assert_eq!(seed.meta.format_version, 7);
+    assert!(seed.meta.virtual_gspo());
+    let dir = seed.meta.directory.as_ref().unwrap();
+    let name = format!("{}.dat", dir.permutations.spo[0].owner.stem("spo"));
+    let source = inode(&root.join(&seed.name).join(&name));
+    let retention = crate::history::Retention {
+        keep_commits: Some(12),
+        ..Default::default()
+    };
+    store.set_retention(retention).unwrap();
+    for (i, change) in [
+        "DELETE DATA { <urn:s> <urn:p> 1 }",
+        "INSERT DATA { <urn:s> <urn:p> 1 }",
+        "INSERT DATA { <urn:s> <urn:p> 3 }",
+        "DELETE DATA { <urn:s> <urn:p> 0 }",
+        "INSERT DATA { <urn:s> <urn:p> 4 }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        upd(&store, change);
+        let before = store.snapshot();
+        let report = store.compact_with(&opts).unwrap();
+        assert_eq!(report.mode, "partial", "{report:?}");
+        let after = store.snapshot();
+        assert_eq!(after.delta.inserts() + after.delta.deletes(), 0);
+        let g = &after.generation;
+        assert_eq!(source, inode(&root.join(&g.name).join(&name)));
+        let layout = g.meta.directory.as_ref().unwrap().layout.as_ref().unwrap();
+        assert_eq!(layout.runs.len(), [1, 2, 3, 4, 3][i]);
+        assert_eq!(after.len(), [2, 3, 4, 3, 4][i]);
+        assert_eq!(g.stats.quads, after.len());
+        assert_eq!(g.stats.graphs, [(Id::DEFAULT_GRAPH.0, after.len())]);
+        for perm in Perm::ALL {
+            let want = before.scan_keys(perm, &[]).unwrap();
+            assert_eq!(after.scan_keys(perm, &[]).unwrap(), want);
+            let index = g.perm(perm);
+            let cache = crate::index::BlockCache::new(0);
+            for key in &want {
+                for n in 0..=4 {
+                    assert_eq!(
+                        index.count(&cache, &key[..n]).unwrap() as usize,
+                        want.iter().filter(|k| k[..n] == key[..n]).count()
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(original.len(), 3);
+    drop(original);
+    let h = store.history();
+    assert!(h.generations.len() >= 5);
+    let retained = store
+        .set_retention(crate::history::Retention {
+            max_bytes: Some(h.bytes),
+            ..retention
+        })
+        .unwrap();
+    assert_eq!(retained.generations.len(), h.generations.len());
+    let logical: u64 = h
+        .generations
+        .iter()
+        .filter(|g| !g.current)
+        .map(|g| dir_size(&root.join(&g.name)))
+        .sum();
+    assert!(logical > h.bytes);
+    let expected = dump(&store);
+    let copy = tmp.path().join("clone");
+    store.clone_to(&copy, &Default::default()).unwrap();
+    let backup = tmp.path().join("backup");
+    store
+        .backup_capture("runs")
+        .unwrap()
+        .write_to(&backup)
+        .unwrap();
+    drop(store);
+    for path in [&root, &copy, &backup] {
+        let value =
+            serde_json::from_slice(&std::fs::read(path.join("dataset.json")).unwrap()).unwrap();
+        assert!(matches!(
+            crate::commit::check_dataset_value_as(&value, 19),
+            Err(crate::Error::Unsupported(_))
+        ));
+        let reopened = checked(path);
+        assert_eq!(reopened.snapshot().generation.meta.format_version, 7);
+        assert_eq!(dump(&reopened), expected);
+    }
+    // Use the independent backup for refusal cases. Preserve the repairable
+    // tail even when the outer version is supported and the run is newer.
+    let dir = backup.join(crate::store::validate_current_generation(&backup).unwrap());
+    let file = dir.join("meta.json");
+    let meta = crate::builder::read_index_meta(&dir, None).unwrap();
+    let wal = dir.join("wal.log");
+    let mut tail = std::fs::read(&wal).unwrap();
+    tail.extend_from_slice(&[1, 2, 3]);
+    std::fs::write(&wal, &tail).unwrap();
+    let refuse = || {
+        assert!(matches!(
+            Store::open(&backup, Default::default()),
+            Err(crate::Error::Unsupported(_))
+        ));
+        assert_eq!(std::fs::read(&wal).unwrap(), tail);
+    };
+    let mut bad = meta.clone();
+    bad.directory
+        .as_mut()
+        .unwrap()
+        .layout
+        .as_mut()
+        .unwrap()
+        .version = 2;
+    std::fs::write(&file, bad.encoded().unwrap()).unwrap();
+    refuse();
+    std::fs::write(&file, meta.encoded().unwrap()).unwrap();
+    let mut d = meta.directory.unwrap();
+    let run = &mut d.layout.as_mut().unwrap().runs[0];
+    let path = dir.join(run.name());
+    let mut bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    bytes[8] = 2;
+    std::fs::write(&path, &bytes).unwrap();
+    refuse();
+    bytes[8] = 1;
+    // Recompute the digest after substituting a present seed key for
+    // the inserted one. All projections of this one-row run remain sorted.
+    let seed_key = checked(&root).snapshot().scan_keys(Perm::Spo, &[]).unwrap()[0];
+    for (i, word) in seed_key.into_iter().enumerate() {
+        bytes[72 + i * 8..80 + i * 8].copy_from_slice(&word.to_le_bytes());
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    run.file = crate::format6::File::read(&path, || Ok(())).unwrap();
+    let result =
+        crate::index::PermIndex::open_ranges(&dir, Perm::Spo, &d, &mut crate::budgeted::Unlimited);
+    assert!(
+        matches!(result,Err(crate::Error::Corrupt(s)) if s.contains("illegal run state transition"))
+    );
+    let store = checked(&root);
+    upd(
+        &store,
+        "INSERT DATA { GRAPH <urn:named> { <urn:s> <urn:p> 5 } }",
+    );
+    assert!(store.snapshot().generation.meta.virtual_gspo());
+    let mixed = dump(&store);
+    let report = store.compact_with(&opts).unwrap();
+    assert_eq!(report.mode, "full");
+    assert!(report.full_reason.unwrap().contains("physical GSPO"));
+    assert!(!store.snapshot().generation.meta.virtual_gspo());
+    assert_eq!(dump(&store), mixed);
+    let snap = store.snapshot();
+    assert!(
+        snap.generation
+            .meta
+            .directory
+            .as_ref()
+            .unwrap()
+            .layout
+            .as_ref()
+            .unwrap()
+            .runs
+            .is_empty()
+    );
+    drop(snap);
+    drop(store);
+    assert_eq!(dump(&checked(&root)), mixed);
+}
+
+#[cfg(unix)]
+#[test]
+fn format7_segment_and_block_boundaries() {
+    if !*crate::format6::runs::WRITE {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("format7_segment_and_block_boundaries")
+                .env("SPARKLES_FORMAT7_LSM", "1")
+                .env("SPARKLES_FORMAT6_BP128", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    use crate::index::BlockCache;
+    use std::fmt::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let store = Store::open(&root, Default::default()).unwrap();
+    let mut input = String::new();
+    for n in 0..32771 {
+        writeln!(input, "<urn:s> <urn:p> {} .", n * 2).unwrap();
+    }
+    load(&store, &input);
+    for change in [
+        "INSERT DATA { <urn:s> <urn:p> 1, 4095, 65533, 65537, 65543 }",
+        "DELETE DATA { <urn:s> <urn:p> 0, 1, 4096, 65534, 65536, 65540 }",
+    ] {
+        upd(&store, change);
+        let before = store.snapshot();
+        assert!(before.delta.predicates_consistent());
+        assert_eq!(
+            store.compact_with(&Default::default()).unwrap().mode,
+            "partial"
+        );
+        let after = store.snapshot();
+        assert!(
+            !after
+                .generation
+                .meta
+                .directory
+                .as_ref()
+                .unwrap()
+                .layout
+                .as_ref()
+                .unwrap()
+                .runs
+                .is_empty()
+        );
+        for p in Perm::ALL {
+            let want = before.scan_keys(p, &[]).unwrap();
+            assert_eq!(after.scan_keys(p, &[]).unwrap(), want);
+            let index = after.generation.perm(p);
+            for b in 0..index.blocks.len() {
+                for s in 0..index.segment_count(b).unwrap() {
+                    let (a, z) = index.segment_rows(b, s);
+                    let start = index.blocks[b].row_start as usize + a;
+                    assert_eq!(index.segment_first(b, s), want[start]);
+                    for col in 0..4 {
+                        let values = index.decode_segment(b, col, s, false).unwrap();
+                        assert!(
+                            values
+                                .iter()
+                                .copied()
+                                .eq(want[start..start + z - a].iter().map(|k| k[col]))
+                        );
+                    }
+                }
+            }
+            for start in [2046, 32765] {
+                let end = (start + 7).min(want.len());
+                let (lo, hi) = (want[start], want[end - 1]);
+                let cache = BlockCache::new(0);
+                assert_eq!(
+                    index.count_between(&cache, &lo, &hi).unwrap() as usize,
+                    end - start
+                );
+                for mask in 1..16 {
+                    let mut pos = start;
+                    index
+                        .for_each_key_range_cols(&cache, &lo, &hi, mask, |block, a, z| {
+                            for i in a..z {
+                                for (c, col) in block.cols.iter().enumerate() {
+                                    if mask & (1 << c) != 0 {
+                                        assert_eq!(col[i], want[pos][c]);
+                                    }
+                                }
+                                pos += 1;
+                            }
+                            Ok(true)
+                        })
+                        .unwrap();
+                    assert_eq!(pos, end);
+                }
+            }
+        }
+    }
+    drop(store);
+    assert_eq!(checked(&root).snapshot().len(), 32770);
+}

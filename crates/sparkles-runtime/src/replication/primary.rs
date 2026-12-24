@@ -1366,11 +1366,15 @@ fn capture_manifest(
 #[test]
 fn replication_manifest_tracks_packed_capture() {
     let Ok(profile) = std::env::var("SPARKLES_CAPTURE_TEST_PROFILE") else {
-        for profile in ["physical", "virtual"] {
+        for profile in ["physical", "virtual", "runs"] {
             assert!(
                 std::process::Command::new(std::env::current_exe().unwrap())
                     .arg("replication_manifest_tracks_packed_capture")
                     .env("SPARKLES_CAPTURE_TEST_PROFILE", profile)
+                    .env(
+                        "SPARKLES_FORMAT7_LSM",
+                        if profile == "runs" { "1" } else { "0" }
+                    )
                     .env(
                         "SPARKLES_FORMAT6_DEFAULT_GSPO",
                         if profile == "virtual" { "1" } else { "0" }
@@ -1383,7 +1387,8 @@ fn replication_manifest_tracks_packed_capture() {
         }
         return;
     };
-    let virtual_gspo = profile == "virtual";
+    let layered = profile == "runs";
+    let virtual_gspo = profile == "virtual" || layered;
     let root = tempfile::tempdir().unwrap();
     let store =
         sparkles::store::Store::open(&root.path().join("primary"), Default::default()).unwrap();
@@ -1409,8 +1414,17 @@ fn replication_manifest_tracks_packed_capture() {
             ..Default::default()
         })
         .unwrap();
+    if layered {
+        sparkles::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:s> <urn:p> 2 }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact_with(&Default::default()).unwrap();
+    }
     let cap = store.streaming_replication_capture("packed").unwrap();
-    assert_eq!(cap.index_format, 6);
+    assert_eq!(cap.index_format, if layered { 7 } else { 6 });
     assert!(cap.index_features.iter().any(|f| f == "bp128-columns"));
     let manifest = capture_manifest(&cap, "packed".into(), "test".into(), 0, None).unwrap();
     assert_eq!(
@@ -1419,9 +1433,25 @@ fn replication_manifest_tracks_packed_capture() {
             manifest.minimum_reader,
             &manifest.index_features
         ),
-        (6, if virtual_gspo { 19 } else { 18 }, &cap.index_features)
+        (
+            cap.index_format,
+            if layered {
+                20
+            } else if virtual_gspo {
+                19
+            } else {
+                18
+            },
+            &cap.index_features
+        )
     );
     manifest.validate().unwrap();
+    if layered {
+        assert!(manifest.files.iter().any(|f| f.path.contains("/run-")));
+        let mut old = manifest.clone();
+        old.minimum_reader = 19;
+        assert!(old.validate().is_err());
+    }
     let stage = root.path().join("captured");
     cap.write_to(&stage).unwrap();
     manifest.validate_staged(&stage).unwrap();

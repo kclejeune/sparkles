@@ -1241,12 +1241,14 @@ impl Store {
         let next = current + 1;
         if let Some(g) = after.gens.get_mut(&current) {
             g.end = head;
+            g.shared.take();
             g.bytes = dir_size(&g.dir);
             let base = CommitInfo {
                 seq: head,
                 ..g.base
             };
             let entry = crate::history::GenEntry {
+                shared: Default::default(),
                 name: format!("gen-{next:04}"),
                 dir: g.dir.clone(),
                 base,
@@ -1440,6 +1442,7 @@ impl Store {
         h.gens.insert(
             number,
             crate::history::GenEntry {
+                shared: Default::default(),
                 name: generation,
                 dir: dst,
                 base,
@@ -1590,7 +1593,11 @@ impl Store {
             None
         };
         let partitioned;
-        let o = if !o.format6 && snap0.generation.meta.prefer_virtual_gspo() && relink.is_none() {
+        let o = if !o.format6
+            && (snap0.generation.meta.prefer_virtual_gspo()
+                || snap0.generation.meta.format_version == crate::format6::runs::VERSION)
+            && relink.is_none()
+        {
             partitioned = o.clone().with_format6(true);
             &partitioned
         } else {
@@ -1991,11 +1998,13 @@ impl Store {
             let old_no = commit::generation_number(&view.generation.name);
             if let Some(g) = h.gens.get_mut(&old_no) {
                 g.end = view.commit;
+                g.shared.take();
                 g.bytes = dir_size(&g.dir);
             }
             h.gens.insert(
                 new_no,
                 crate::history::GenEntry {
+                    shared: Default::default(),
                     name: name.clone(),
                     dir: dir.clone(),
                     base,

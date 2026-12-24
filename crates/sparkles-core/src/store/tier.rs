@@ -723,7 +723,7 @@ impl super::Store {
         let Some(d) = generation.meta.directory.as_deref() else {
             return Ok(0);
         };
-        if generation.linked().is_some() {
+        if generation.linked().is_some() || d.layout.as_ref().is_some_and(|l| !l.runs.is_empty()) {
             return Ok(0);
         }
         let target = Target {

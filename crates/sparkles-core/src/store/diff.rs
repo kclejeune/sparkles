@@ -1782,8 +1782,8 @@ struct GspoCursor<'a> {
     row_end: usize,
     block_has_ins: bool,
     block_has_del: bool,
-    ins: std::iter::Peekable<crate::store::keyset::Iter<'a>>,
-    del: std::iter::Peekable<crate::store::keyset::Iter<'a>>,
+    ins: std::iter::Peekable<crate::store::keyset::Values<'a>>,
+    del: std::iter::Peekable<crate::store::keyset::Values<'a>>,
     ahead: crate::index::ReadAhead,
     opts: &'a DiffOptions,
     skipped_dels: u64,
@@ -1812,8 +1812,8 @@ impl<'a> GspoCursor<'a> {
             row_end: 0,
             block_has_ins: false,
             block_has_del: false,
-            ins: Delta::key_range(&snap.delta.ins[pi], lo, hi).peekable(),
-            del: Delta::key_range(&snap.delta.del[pi], lo, hi).peekable(),
+            ins: snap.delta.ins[pi].values(lo, hi).peekable(),
+            del: snap.delta.del[pi].values(lo, hi).peekable(),
             ahead: crate::index::ReadAhead::default(),
             opts,
             skipped_dels: 0,
@@ -1850,8 +1850,8 @@ impl<'a> GspoCursor<'a> {
             };
             if s < e {
                 let last = blk.key(e - 1);
-                self.block_has_ins = self.ins.peek().is_some_and(|k| **k <= last);
-                self.block_has_del = self.del.peek().is_some_and(|k| **k <= last);
+                self.block_has_ins = self.ins.peek().is_some_and(|k| *k <= last);
+                self.block_has_del = self.del.peek().is_some_and(|k| *k <= last);
                 self.cur_block = Some(blk);
                 self.row = s;
                 self.row_end = e;
@@ -1888,7 +1888,7 @@ impl<'a> GspoCursor<'a> {
             } else {
                 None
             };
-            let ins_key = self.ins.peek().map(|k| **k);
+            let ins_key = self.ins.peek().copied();
             match (base_key, ins_key) {
                 (None, None) => return Ok(None),
                 (None, Some(ik)) => {
@@ -1900,10 +1900,10 @@ impl<'a> GspoCursor<'a> {
                     return Ok(Some((ik, true)));
                 }
                 (Some(bk), _) => {
-                    while self.del.peek().is_some_and(|dk| **dk < bk) {
+                    while self.del.peek().is_some_and(|dk| *dk < bk) {
                         self.del.next();
                     }
-                    if self.del.peek().is_some_and(|dk| **dk == bk) {
+                    if self.del.peek().is_some_and(|dk| *dk == bk) {
                         self.del.next();
                         self.row += 1;
                         self.skipped_dels += 1;

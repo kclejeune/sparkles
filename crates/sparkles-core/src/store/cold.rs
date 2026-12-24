@@ -648,15 +648,21 @@ impl super::Generation {
             stats.value
         };
         let vocab = match &meta.directory {
-            Some(d) => crate::vocab::Vocab::open_partitioned(dir, d, control)?,
-            None => crate::vocab::Vocab::open_with(
-                dir,
-                meta.has_feature(builder::FEATURE_FSST_VOCAB),
-                control,
-            )?,
+            #[cfg(unix)]
+            Some(d) if !C::ACCOUNTS && d.layout.is_some() => {
+                crate::format6::runs::vocabulary(dir, d)?
+            }
+            Some(d) => Arc::new(crate::vocab::Vocab::open_partitioned(dir, d, control)?.value),
+            None => Arc::new(
+                crate::vocab::Vocab::open_with(
+                    dir,
+                    meta.has_feature(builder::FEATURE_FSST_VOCAB),
+                    control,
+                )?
+                .value,
+            ),
         };
         control.charge(64)?;
-        let vocab = Arc::new(vocab.value);
         let dvocab = match dvocab {
             Some(vocab) => vocab,
             None => {
@@ -671,6 +677,9 @@ impl super::Generation {
                 Some(d) => crate::index::PermIndex::open_ranges(dir, perm, d, control)?,
                 None => crate::index::PermIndex::open_with(dir, perm, control)?,
             });
+            if perm == Perm::Spo {
+                perms[0].validate_run_ids(&vocab.ids(), Some(&vocab), || control.check(0))?;
+            }
         }
         // Pattern opening maps immutable data and decodes at most two fixed table
         // descriptors. Bound its wrappers and optional diagnostic before opening.

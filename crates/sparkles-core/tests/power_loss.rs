@@ -2465,6 +2465,18 @@ fn a_single_writer_annotation_fence_fault_is_poisoning() {
 }
 
 #[test]
+fn format7_run_power_loss() {
+    assert!(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "format6_publication_survives_power_loss"])
+            .env("SPARKLES_FORMAT7_LSM", "1")
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
 fn virtual_format6_power_loss() {
     assert!(
         Command::new(std::env::current_exe().unwrap())
@@ -2481,6 +2493,7 @@ fn format6_publication_survives_power_loss() {
     use sparkles_core::store::{CompactOptions, PartialMode};
     const KEY: &str = "SPARKLES_PL_COMPACT";
     let conversion = std::env::var_os("SPARKLES_PL_CONVERT").is_some();
+    let runs = std::env::var("SPARKLES_FORMAT7_LSM").as_deref() == Ok("1");
     if let Some(db) = std::env::var_os(KEY) {
         let s = Store::open(Path::new(&db), Default::default()).unwrap();
         let report = s
@@ -2497,9 +2510,25 @@ fn format6_publication_survives_power_loss() {
         );
         assert_eq!(
             s.snapshot().generation.meta.has_feature("default-gspo-v1"),
-            std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref()
+            runs || std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref()
                 == Some(std::ffi::OsStr::new("1"))
         );
+        if runs {
+            let snap = s.snapshot();
+            assert_eq!(snap.generation.meta.format_version, 7);
+            assert_eq!(
+                snap.generation
+                    .meta
+                    .directory
+                    .as_ref()
+                    .unwrap()
+                    .files()
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("run-"))
+                    .count(),
+                usize::from(!conversion)
+            );
+        }
         return;
     }
     let root = tempfile::tempdir().unwrap();
@@ -2587,7 +2616,7 @@ fn format6_publication_survives_power_loss() {
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            19
+            if runs { 20 } else { 19 }
         );
     }
 }

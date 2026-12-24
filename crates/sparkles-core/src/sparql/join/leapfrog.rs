@@ -667,16 +667,13 @@ impl KeyCursor {
             return None;
         }
         let ins = &snap.delta.ins[self.perm.index()];
-        let mut it = ins.range(target..=upper);
-        let run = it.next_run();
-        if run.is_empty() {
+        let n = ins.read_run(std::ops::Bound::Included(target), upper, &mut buf.keys);
+        if n == 0 {
             buf.len = 0;
             buf.pos = 0;
             buf.floor = [u64::MAX; 4];
             return None;
         }
-        let n = run.len().min(buf.keys.len());
-        buf.keys[..n].copy_from_slice(&run[..n]);
         buf.len = n;
         buf.pos = 0;
         buf.floor = target;

@@ -752,6 +752,16 @@ impl Delta {
 
     /// Add `q`, which is not in the base, to the inserted quads. Returns whether `q` was new.
     fn insert_quad(&mut self, q: &[Id; 4]) -> bool {
+        if *crate::format6::runs::WRITE {
+            let (added, new_s, new_o) = keyset::insert_quad(&mut self.ins, q, &mut ());
+            if added {
+                let e = self.predicates.get_or_insert_with(q[1].0, Default::default);
+                e.count += 1;
+                e.distinct_subjects += new_s as u64;
+                e.distinct_objects += new_o as u64;
+            }
+            return added;
+        }
         // whether the (predicate, subject) and (predicate, object) pairs are new, read
         // off the keys next to the quad's in PSO and POS
         let (mut new_s, mut new_o, mut added) = (false, false, false);
@@ -784,6 +794,17 @@ impl Delta {
     /// Like [`insert_quad`](Self::insert_quad), adding to `meter` the bytes of every
     /// `KeySet` node copied or created across the seven permutations.
     fn insert_quad_metered(&mut self, q: &[Id; 4], meter: &mut u64) -> bool {
+        if *crate::format6::runs::WRITE {
+            let (added, new_s, new_o) = keyset::insert_quad(&mut self.ins, q, meter);
+            if added {
+                *meter = meter.saturating_add(self.predicates.mutation_cow_bound(&q[1].0, false));
+                let e = self.predicates.get_or_insert_with(q[1].0, Default::default);
+                e.count += 1;
+                e.distinct_subjects += new_s as u64;
+                e.distinct_objects += new_o as u64;
+            }
+            return added;
+        }
         let (mut new_s, mut new_o, mut added) = (false, false, false);
         for perm in Perm::ALL {
             let k = perm.to_key(q);
@@ -981,22 +1002,22 @@ impl Delta {
     pub fn predicates_from_keys(&self) -> BTreeMap<u64, DeltaPredicate> {
         let mut m: BTreeMap<u64, DeltaPredicate> = BTreeMap::new();
         let mut prev: Option<Key> = None;
-        for k in self.ins[Perm::Pso.index()].iter() {
+        for k in self.ins[Perm::Pso.index()].values([0; 4], [u64::MAX; 4]) {
             let e = m.entry(k[0]).or_default();
             e.count += 1;
             if prev.is_none_or(|q| q[0] != k[0] || q[1] != k[1]) {
                 e.distinct_subjects += 1;
             }
-            prev = Some(*k);
+            prev = Some(k);
         }
         prev = None;
-        for k in self.ins[Perm::Pos.index()].iter() {
+        for k in self.ins[Perm::Pos.index()].values([0; 4], [u64::MAX; 4]) {
             if prev.is_none_or(|q| q[0] != k[0] || q[1] != k[1])
                 && let Some(e) = m.get_mut(&k[0])
             {
                 e.distinct_objects += 1;
             }
-            prev = Some(*k);
+            prev = Some(k);
         }
         m
     }
@@ -2041,8 +2062,8 @@ impl Snapshot {
         control.check(0)?;
         let pi = perm.index();
         let (ins_set, del_set) = (&self.delta.ins[pi], &self.delta.del[pi]);
-        let mut ins = Delta::key_range(ins_set, lo, hi).peekable();
-        let mut del = Delta::key_range(del_set, lo, hi).peekable();
+        let mut ins = ins_set.values(lo, hi).peekable();
+        let mut del = del_set.values(lo, hi).peekable();
         let changed = ins.peek().is_some() || del.peek().is_some();
         let base = self.perm(perm);
         // the delta keys a block's rows are merged with lie after the block before it
@@ -2076,8 +2097,8 @@ impl Snapshot {
                     // with undecoded columns read as 0 this is at most the true last key, and
                     // such a block has no delta key at or before its last row left to merge
                     let last = blk.key(e - 1);
-                    let ins_hit = ins.peek().is_some_and(|k| **k <= last);
-                    let del_hit = del.peek().is_some_and(|k| **k <= last);
+                    let ins_hit = ins.peek().is_some_and(|k| *k <= last);
+                    let del_hit = del.peek().is_some_and(|k| *k <= last);
                     if !ins_hit && !del_hit {
                         if !f(Chunk::Block(blk, s, e))? {
                             stop = true;
@@ -2088,8 +2109,8 @@ impl Snapshot {
                     // binary search, then the inserted key or the deleted row
                     let mut i = s;
                     loop {
-                        let next_ins = ins.peek().filter(|k| ***k <= last).map(|k| **k);
-                        let next_del = del.peek().filter(|k| ***k <= last).map(|k| **k);
+                        let next_ins = ins.peek().filter(|k| **k <= last).copied();
+                        let next_del = del.peek().filter(|k| **k <= last).copied();
                         let (k, inserted) = match (next_ins, next_del) {
                             (None, None) => break,
                             (Some(a), Some(d)) if d < a => (d, false),
@@ -2129,7 +2150,7 @@ impl Snapshot {
         if !stop {
             for k in ins {
                 control.check(0)?;
-                if !f(Chunk::Row(*k))? {
+                if !f(Chunk::Row(k))? {
                     return Ok(());
                 }
             }
@@ -2215,18 +2236,18 @@ impl Snapshot {
             // a key's block is the first whose last key is not less than it. A key in
             // [lo, hi] lies in b0..=b1: block b1, when it exists, starts after hi.
             let slot = |k: &Key| base.blocks.partition_point(|m| m.last < *k).clamp(b0, b1);
-            for k in Delta::key_range(ins_set, *lo, *hi) {
-                let b = slot(k);
+            for k in ins_set.values(*lo, *hi) {
+                let b = slot(&k);
                 if b == b1 && visits.len() == start + (b1 - b0) {
                     visits.push(visit(r, b1, false));
                 }
-                visits[start + b - b0].ins.push(*k);
+                visits[start + b - b0].ins.push(k);
             }
             // the base holds every deleted key, so its block overlaps the range
-            for k in Delta::key_range(del_set, *lo, *hi) {
-                let b = slot(k);
+            for k in del_set.values(*lo, *hi) {
+                let b = slot(&k);
                 if b < b1 {
-                    visits[start + b - b0].del.push(*k);
+                    visits[start + b - b0].del.push(k);
                 }
             }
         }
@@ -5043,6 +5064,9 @@ impl Store {
         // Check any staged prefix recovery file's format version before WAL tail repair,
         // catalog opening, or generation creation so an unsupported version never modifies
         // any file on disk.
+        // Each branch checks its own CURRENT before performing recovery.
+        // A damaged branch can still be isolated from the main dataset.
+        crate::format6::runs::preflight(root)?;
         preflight_staged_prefixes(root)?;
         // Validate `replication.json` version BEFORE modifying any file on disk, clean up
         // incomplete `.seed-*` staging directories, and finish any interrupted promotion
@@ -7513,6 +7537,10 @@ impl Store {
             let ts = |s: u64| cat.get(s).map(|c| c.timestamp_ms);
             h.needed(current, head, now, &ts, self.opts.history_max_generations)
         };
+        let mut seen = std::collections::HashSet::new();
+        if let Some(g) = h.gens.get(&current) {
+            g.additional_bytes(&mut seen);
+        }
         let generations: Vec<HistoryGeneration> = h
             .gens
             .iter()
@@ -7520,7 +7548,7 @@ impl Store {
                 name: g.name.clone(),
                 base_seq: g.base.seq,
                 end_seq: if *no == current { head } else { g.end },
-                bytes: g.bytes,
+                bytes: g.additional_bytes(&mut seen),
                 current: *no == current,
                 held_by: if *no == current {
                     std::iter::once(Hold::Head)
@@ -11918,11 +11946,13 @@ impl Store {
                     );
                     if let Some(g) = h.gens.get_mut(&old_no) {
                         g.end = snap.commit;
+                        g.shared.take();
                         g.bytes = dir_size(&g.dir);
                     }
                     h.gens.insert(
                         new_no,
                         crate::history::GenEntry {
+                            shared: Default::default(),
                             name: name.clone(),
                             dir: dir.clone(),
                             base: head,
@@ -12722,6 +12752,9 @@ pub(crate) fn apply_with<C: crate::budgeted::Control>(
                 delta.del[p.index()].remove(&p.to_key(q));
             }
         }
+        (false, true) if *crate::format6::runs::WRITE => {
+            keyset::insert_quad(&mut delta.del, q, &mut ());
+        }
         (false, true) => {
             for p in Perm::ALL {
                 delta.del[p.index()].insert(p.to_key(q));
@@ -12796,6 +12829,9 @@ fn apply_metered<C: crate::budgeted::Control>(
             for p in Perm::ALL {
                 delta.del[p.index()].remove_metered(&p.to_key(q), meter);
             }
+        }
+        (false, true) if *crate::format6::runs::WRITE => {
+            keyset::insert_quad(&mut delta.del, q, meter);
         }
         (false, true) => {
             for p in Perm::ALL {
@@ -16120,6 +16156,7 @@ fn open_history(
         h.gens.insert(
             no,
             history::GenEntry {
+                shared: Default::default(),
                 name,
                 dir,
                 base,

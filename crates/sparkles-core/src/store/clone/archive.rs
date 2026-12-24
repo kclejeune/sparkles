@@ -318,7 +318,7 @@ impl Store {
         encoder.flush()?;
         drop(encoder);
         let id = uuid::Uuid::new_v4();
-        let meta = if *crate::format6::WRITE_DEFAULT_GSPO {
+        let meta = if *crate::format6::WRITE_DEFAULT_GSPO || *crate::format6::runs::WRITE {
             builder.finish_partitioned(id, 1, true)?
         } else {
             builder.finish()?

@@ -168,7 +168,8 @@ fn list(v: &[u32]) -> String {
 /// rewritten at compaction adds the new format here and keeps the previous one. The
 /// first release reads one format, since the cutoff of spec X16 Phase 1 refuses the
 /// pre-release formats 2 to 4.
-pub const READABLE_INDEX_FORMATS: &[u32] = &[5, crate::format6::VERSION];
+pub const READABLE_INDEX_FORMATS: &[u32] =
+    &[5, crate::format6::VERSION, crate::format6::runs::VERSION];
 
 /// The write-ahead log version this build writes for an activated store: a header
 /// record with the magic and this version starts every new `wal.log` (see
@@ -203,6 +204,7 @@ pub const DATASET: FileKind = FileKind {
         crate::builder::binary::READER,
         crate::format6::BP128_READER,
         crate::format6::DEFAULT_GSPO_READER,
+        crate::format6::runs::READER,
     ],
 };
 
@@ -233,7 +235,7 @@ pub const SEGMENT_CACHE: FileKind = FileKind {
 pub const INDEX: FileKind = FileKind {
     id: "index",
     files: "gen-*/meta.json and the index files",
-    marker: "`format_version` of meta.json and its `features`, including bp128-columns and default-gspo-v1",
+    marker: "`format_version` of meta.json and its `features`, including bp128-columns, default-gspo-v1 and delta-runs-v1",
     class: Class::Primary,
     writes: crate::builder::FORMAT_VERSION,
     reads: READABLE_INDEX_FORMATS,
@@ -744,6 +746,7 @@ pub const BACKUP_MANIFEST_FEATURES: &[&str] = &[
     "control/1",
     "fastcdc-2016/1",
     "retained-history/1",
+    "delta-runs/1",
     #[cfg(feature = "text")]
     "snapshot-text/1",
 ];
@@ -1909,9 +1912,9 @@ mod tests {
 
     #[test]
     fn refusals_say_what_to_do() {
-        let e = INDEX.refuse("gen-0003", 7, Some("0.4.0")).to_string();
+        let e = INDEX.refuse("gen-0003", 8, Some("0.4.0")).to_string();
         assert!(
-            e.contains("index version 7, written by Sparkles 0.4.0"),
+            e.contains("index version 8, written by Sparkles 0.4.0"),
             "{e}"
         );
         assert!(e.contains("newer release"), "{e}");

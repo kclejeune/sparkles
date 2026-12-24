@@ -1762,10 +1762,15 @@ fn read_ranges_gallop(
             // no base block reaches the range, so no deletion is in it either: its rows
             // are the delta's inserted keys, read straight from the delta
             let mut last: Option<(usize, Key)> = None;
-            let mut it = ins.range(lo..=hi);
+            let mut next = Bound::Included(lo);
+            let mut keys = [[0; 4]; 64];
             let mut first = true;
             loop {
-                let run = it.next_run();
+                let n = ins.read_run(next, hi, &mut keys);
+                let run = &keys[..n];
+                if n > 0 {
+                    next = Bound::Excluded(keys[n - 1]);
+                }
                 if run.is_empty() {
                     break;
                 }

@@ -100,6 +100,76 @@ struct Candidate<'a> {
     store: &'a Store,
 }
 impl Candidate<'_> {
+    // Seal the translated delta against the prior logical generation. The
+    // metadata and every derived sidecar below use that same net edit.
+    fn flush(
+        &self,
+        old: &Directory,
+        snap: &Snapshot,
+        mut layout: crate::format6::runs::Layout,
+    ) -> Result<crate::format6::runs::Layout> {
+        use crate::format6::runs::{self, Mapped};
+        let b = &self.build;
+        let mut rows = Vec::with_capacity(snap.delta.inserts() + snap.delta.deletes());
+        for (set, op) in [(&snap.delta.ins, true), (&snap.delta.del, false)] {
+            for (i, key) in set[Perm::Spo.index()]
+                .values([0; 4], [u64::MAX; 4])
+                .enumerate()
+            {
+                if i.is_multiple_of(4096) {
+                    (b.interrupt)()?;
+                }
+                rows.push((key, op));
+            }
+        }
+        rows.sort_unstable_by_key(|row| row.0);
+        if !rows.is_empty() && layout.runs.len() == runs::MAX_RUNS {
+            let a = Mapped::open(self.source, layout.seed, &layout.runs[0], b.interrupt)?;
+            let z = Mapped::open(self.source, layout.seed, &layout.runs[1], b.interrupt)?;
+            let merged = runs::consolidate(&a, &z, b.interrupt)?;
+            layout.runs.drain(..2);
+            if !merged.is_empty() {
+                layout.runs.insert(
+                    0,
+                    runs::write(
+                        b,
+                        layout.seed,
+                        a.descriptor.first,
+                        z.descriptor.last,
+                        &merged,
+                    )?,
+                );
+            }
+        }
+        for r in &layout.runs {
+            if old.layout.as_ref().is_some_and(|l| l.runs.contains(r)) {
+                self.link(&r.owner.stem("run"), "bin", &r.file)?;
+            }
+        }
+        layout.cut = layout
+            .cut
+            .checked_add(1)
+            .ok_or_else(|| bad("run cut overflow"))?;
+        if !rows.is_empty() {
+            layout
+                .runs
+                .push(runs::write(b, layout.seed, layout.cut, layout.cut, &rows)?);
+        }
+        for p in Perm::ALL {
+            for range in old.permutations.get(p) {
+                let stem = range.owner.stem(p.name());
+                for (ext, f) in [
+                    ("dat", &range.dat),
+                    ("seg", &range.seg),
+                    ("meta", &range.meta),
+                ] {
+                    self.link(&stem, ext, f)?;
+                }
+            }
+        }
+        Ok(layout)
+    }
+
     fn link(&self, stem: &str, ext: &str, file: &Descriptor) -> Result<()> {
         if self.store.is_branch() {
             self.store
@@ -504,6 +574,24 @@ pub(in crate::store) fn compact(
 ) -> Result<std::result::Result<(IndexMeta, u64, u64), String>> {
     let g = &snap.generation;
     let old = g.meta.directory.as_deref().unwrap();
+    let layered = *crate::format6::runs::WRITE
+        && g.linked().is_none()
+        && store.tier_binding.is_none()
+        && !snap.has_cold_ranges();
+    if !layered && old.layout.is_some() {
+        return Ok(Err("immutable runs require a full fold".into()));
+    }
+    let layout = layered.then(|| {
+        old.layout
+            .clone()
+            .unwrap_or_else(|| crate::format6::runs::Layout::seed(old.build, g.meta.quads))
+    });
+    if layout
+        .as_ref()
+        .is_some_and(|l| !l.fits(old, snap.delta.inserts() + snap.delta.deletes()))
+    {
+        return Ok(Err("immutable run budget requires a full fold".into()));
+    }
     if g.meta.virtual_gspo() {
         // A first named insert is served from Delta until a full fold builds
         // the seventh physical order. Never patch GSPO from SPO bytes.
@@ -563,6 +651,7 @@ pub(in crate::store) fn compact(
     };
     let (target, blocks) = targets(terms, quads);
     let mut d = Directory {
+        layout: None,
         build: c.uuid,
         shift: old.shift,
         partitions: c.partitions(old, &g.vocab, extension.as_ref(), target)?,
@@ -572,17 +661,32 @@ pub(in crate::store) fn compact(
         patterns_file: None,
         reifiers_file: None,
     };
-    let v = Vocab::open_partitioned(dir, &d, &mut Unlimited)?.value;
+    let v = if layered && d.partitions == old.partitions {
+        // Every vocabulary member was linked or copied and verified above.
+        g.vocab.clone()
+    } else {
+        std::sync::Arc::new(Vocab::open_partitioned(dir, &d, &mut Unlimited)?.value)
+    };
     let mut copied = 0;
     let mut rewritten = 0;
-    for (perm, out) in d.permutations.outputs() {
-        if perm == Perm::Gspo && g.meta.virtual_gspo() {
-            continue;
+    if let Some(layout) = layout {
+        d.layout = Some(c.flush(old, snap, layout)?);
+        d.permutations = old.permutations.clone();
+        copied = Perm::ALL
+            .iter()
+            .flat_map(|p| old.permutations.get(*p))
+            .map(|r| u64::from(r.blocks))
+            .sum();
+    } else {
+        for (perm, out) in d.permutations.outputs() {
+            if perm == Perm::Gspo && g.meta.virtual_gspo() {
+                continue;
+            }
+            let (ranges, n) = c.permutation(old.permutations.get(perm), snap, perm, blocks)?;
+            copied += n;
+            rewritten += g.perm(perm).blocks.len() as u64 - n;
+            *out = ranges;
         }
-        let (ranges, n) = c.permutation(old.permutations.get(perm), snap, perm, blocks)?;
-        copied += n;
-        rewritten += g.perm(perm).blocks.len() as u64 - n;
-        *out = ranges;
     }
     scratch.close()?;
     let stats = update_stats(snap, &v, &incremental_pool_for(bopts)?)?;

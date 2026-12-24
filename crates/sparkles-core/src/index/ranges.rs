@@ -32,7 +32,32 @@ struct Physical {
 type Identity = (uuid::Uuid, u32, Perm);
 static SHARED: LazyLock<Mutex<HashMap<Identity, Weak<Physical>>>> = LazyLock::new(Default::default);
 
+// mtime, unlike ctime, is unchanged by hard linking. Only reuse
+// validation of the same immutable files, never of an independent copy.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Stamp(u64, u64, u64, std::time::SystemTime);
+fn stamps(stem: &Path) -> Option<[Stamp; 3]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let read = |ext: &str| {
+            let m = stem.with_extension(ext).symlink_metadata().ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            Some(Stamp(m.dev(), m.ino(), m.len(), m.modified().ok()?))
+        };
+        Some([read("dat")?, read("meta")?, read("seg")?])
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stem;
+        None
+    }
+}
+
 struct Member {
+    stamps: Option<[Stamp; 3]>,
     slot: Arc<crate::store::tier::Slot>,
     start: usize,
     path: PathBuf,
@@ -56,6 +81,7 @@ struct BlockDirectory {
 }
 
 pub(super) struct Ranges {
+    segments: Arc<Segments>,
     perm: Perm,
     directory: Arc<BlockDirectory>,
     members: Vec<Member>,
@@ -171,14 +197,21 @@ impl PermIndex {
         } else {
             perm
         };
-        Self::open_source(
+        let seed = Self::open_source(
             dir,
             perm,
             source,
             d.shift,
             d.permutations.get(source),
+            d.layout.is_some(),
             control,
-        )
+        )?;
+        if let Some(layout) = &d.layout
+            && !layout.runs.is_empty()
+        {
+            return recipes::open(dir, seed, layout, control);
+        }
+        Ok(seed)
     }
 
     pub(crate) fn open_members<C: crate::budgeted::BudgetControl>(
@@ -188,7 +221,7 @@ impl PermIndex {
         ranges: &[Range],
         control: &mut C,
     ) -> Result<Self> {
-        Self::open_source(dir, perm, perm, shift, ranges, control)
+        Self::open_source(dir, perm, perm, shift, ranges, false, control)
     }
 
     fn open_source<C: crate::budgeted::BudgetControl>(
@@ -197,6 +230,7 @@ impl PermIndex {
         source: Perm,
         shift: u8,
         ranges: &[Range],
+        layered: bool,
         control: &mut C,
     ) -> Result<Self> {
         let project = |mut key: Key| -> Result<Key> {
@@ -235,20 +269,44 @@ impl PermIndex {
         let bytes = (count as u64)
             .checked_mul(size_of::<BlockMeta>() as u64)
             .ok_or_else(|| bad("block directory size"))?;
-        let shared = LIVE
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find_map(|reader| {
-                (reader.perm == perm
-                    && reader.members.len() == ranges.len()
-                    && reader
-                        .members
-                        .iter()
-                        .zip(ranges)
-                        .all(|(m, r)| m.physical.shift == shift && m.physical.descriptor == *r))
-                .then(|| reader.directory.clone())
-            });
+        // Stat outside LIVE. An older Format 6 snapshot or an independent
+        // copy can share the directory without sharing verified seed files.
+        let mut files = Vec::new();
+        if layered {
+            control.reserve(&mut files, ranges.len())?;
+            for r in ranges {
+                control.check(0)?;
+                files.push(stamps(&dir.join(r.owner.stem(source.name()))));
+            }
+        }
+        let mut shared = None;
+        let mut reused = None;
+        for reader in LIVE.lock().iter().rev().filter_map(Weak::upgrade) {
+            if reader.perm != perm
+                || reader.members.len() != ranges.len()
+                || !reader
+                    .members
+                    .iter()
+                    .zip(ranges)
+                    .all(|(m, r)| m.physical.shift == shift && m.physical.descriptor == *r)
+            {
+                continue;
+            }
+            shared = Some(reader.directory.clone());
+            if !layered {
+                break;
+            }
+            if reader
+                .members
+                .iter()
+                .zip(&files)
+                .all(|(m, id)| id.is_some() && m.stamps == *id)
+            {
+                reused = Some(reader);
+                break;
+            }
+        }
+
         let mut charge = crate::format6::mappings::Metadata::default();
         if shared.is_some() {
             control.charge(bytes)?;
@@ -258,7 +316,7 @@ impl PermIndex {
             charge.reserve(bytes)?;
             control.reserve(&mut blocks, count)?;
         }
-        let mut rows = 0;
+        let mut rows = 0u64;
         let mut start = 0;
         let mut previous = None;
         for r in ranges {
@@ -266,8 +324,24 @@ impl PermIndex {
             let stem = dir.join(r.owner.stem(source.name()));
             let end = start + r.blocks as usize;
             metadata.reserve(u64::from(r.blocks) * (size_of::<usize>() + 8) as u64)?;
-            // Validate every record even when another reader already has
-            // the directory. A copied file may have changed independently.
+            if let Some(reader) = &reused {
+                let original = &reader.members[members.len()];
+                control.charge((r.blocks as u64 + 1) * size_of::<usize>() as u64)?;
+                members.push(Member {
+                    stamps: original.stamps,
+                    slot: crate::store::tier::Slot::open(&stem.with_extension("dat"), source, r)?,
+                    start,
+                    path: stem.with_extension("dat"),
+                    physical: original.physical.clone(),
+                    lock: Mutex::default(),
+                });
+                rows = rows
+                    .checked_add(r.rows)
+                    .ok_or_else(|| bad("row overflow"))?;
+                start = end;
+                continue;
+            }
+            // Copies and legacy readers validate every record.
             use std::io::Read;
             let mut file = File::open(stem.with_extension("meta"))?;
             if file.metadata()?.len() != r.meta.bytes {
@@ -390,6 +464,7 @@ impl PermIndex {
             };
             drop(table);
             members.push(Member {
+                stamps: files.get(members.len()).copied().flatten(),
                 slot: crate::store::tier::Slot::open(&stem.with_extension("dat"), source, r)?,
                 start,
                 path: stem.with_extension("dat"),
@@ -398,8 +473,15 @@ impl PermIndex {
             });
             start = end;
         }
+        control.drop_vec(files);
         segments.default_gspo = source != perm;
-        segments.sparse_reads = control.filled(count)?;
+        let segments = if let Some(reader) = reused {
+            control.charge(count as u64)?;
+            reader.segments.clone()
+        } else {
+            segments.sparse_reads = control.filled(count)?;
+            Arc::new(segments)
+        };
         let directory = shared.unwrap_or_else(|| {
             Arc::new(BlockDirectory {
                 blocks: Arc::new(blocks),
@@ -407,6 +489,7 @@ impl PermIndex {
             })
         });
         let ranges = Arc::new(Ranges {
+            segments: segments.clone(),
             perm,
             directory,
             members,
@@ -424,12 +507,17 @@ impl PermIndex {
             perm,
             rows,
             blocks: ranges.directory.blocks.clone(),
-            segs: Arc::new(segments),
+            segs: segments,
             data: None,
             uid: next_uid(),
             shift,
+            layer: None,
             ranges: Some(ranges),
         })
+    }
+    pub(super) fn seed_identity(&self, b: usize) -> Option<([Stamp; 3], usize)> {
+        let member = self.ranges.as_ref()?.member(b);
+        member.stamps.map(|stamp| (stamp, b - member.start))
     }
     /// Only for local, unpublished members owned by the current build.
     pub(crate) fn build_member(&self, b: usize) -> (usize, &Path) {
@@ -484,7 +572,7 @@ impl PermIndex {
     }
     pub(super) fn identity(&self, b: usize) -> (u64, usize) {
         // Never alias projected columns with their physical SPO cache keys.
-        if self.segs.default_gspo {
+        if self.layer.is_some() || self.segs.default_gspo {
             return (self.uid, b);
         }
         if let Some(r) = &self.ranges {
@@ -560,6 +648,7 @@ mod tests {
             });
         }
         let mut d = Directory {
+            layout: None,
             build,
             shift,
             partitions: vec![],
@@ -594,6 +683,31 @@ mod tests {
             assert!(directory.upgrade().is_some());
             drop(retained);
             assert!(directory.upgrade().is_none());
+        }
+        #[cfg(unix)]
+        {
+            // A pinned legacy reader and an independent copy have the same
+            // descriptors. Neither may hide the current seed's validated frames.
+            let legacy = open(&d).unwrap();
+            let mut layered = d.clone();
+            layered.layout = Some(crate::format6::runs::Layout::seed(build, 8200));
+            let copy = tempfile::tempdir().unwrap();
+            let linked = tempfile::tempdir().unwrap();
+            for r in &d.permutations.spo {
+                for ext in ["dat", "seg", "meta"] {
+                    let name = format!("{}.{ext}", r.owner.stem("spo"));
+                    std::fs::copy(dir.join(&name), copy.path().join(&name)).unwrap();
+                    std::fs::hard_link(dir.join(&name), linked.path().join(&name)).unwrap();
+                }
+            }
+            let open_seed =
+                |p| PermIndex::open_ranges(p, Perm::Spo, &layered, &mut Unlimited).unwrap();
+            let original = open_seed(dir);
+            let copied = open_seed(copy.path());
+            let next = open_seed(linked.path());
+            assert!(!Arc::ptr_eq(&legacy.segs, &original.segs));
+            assert!(!Arc::ptr_eq(&copied.segs, &original.segs));
+            assert!(Arc::ptr_eq(&original.segs, &next.segs));
         }
         assert_eq!(d.reader(), crate::format6::BP128_READER);
         d.permutations.spo[1].codec = crate::format6::Codec::Lz4;

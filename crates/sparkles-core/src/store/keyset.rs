@@ -11,7 +11,9 @@
 //!
 //! [`Delta`]: super::Delta
 
-use crate::index::{Key, pad};
+mod rows;
+use crate::index::{Key, Perm, pad};
+use rows::{Leaf, Row};
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
@@ -21,7 +23,7 @@ const LEAF_CAP: usize = 64;
 const BRANCH_CAP: usize = 32;
 
 enum Node {
-    Leaf(Vec<Key>),
+    Leaf(Leaf),
     Branch(Branch),
 }
 
@@ -85,7 +87,7 @@ fn make_mut<'a, M: Meter>(node: &'a mut Arc<Node>, meter: &mut M) -> &'a mut Nod
 /// The allocations of a copy of `node` for a write (see [`Node::clone`]).
 fn copy_bytes(node: &Node) -> u64 {
     let vectors = match node {
-        Node::Leaf(_) => (LEAF_CAP + 1) * std::mem::size_of::<Key>(),
+        Node::Leaf(v) => v.bytes(true),
         Node::Branch(_) => {
             (BRANCH_CAP + 1)
                 * (std::mem::size_of::<Arc<Node>>()
@@ -99,7 +101,7 @@ fn copy_bytes(node: &Node) -> u64 {
 /// The allocations of a node that is not yet shared.
 fn owned_bytes(node: &Node) -> u64 {
     let vectors = match node {
-        Node::Leaf(v) => v.capacity() * std::mem::size_of::<Key>(),
+        Node::Leaf(v) => v.bytes(false),
         Node::Branch(b) => {
             b.children.capacity() * std::mem::size_of::<Arc<Node>>()
                 + b.lasts.capacity() * std::mem::size_of::<Key>()
@@ -116,7 +118,7 @@ impl Clone for Node {
     /// A copy of a node for a write, with room for the write's insert.
     fn clone(&self) -> Node {
         match self {
-            Node::Leaf(v) => Node::Leaf(with_room(v, LEAF_CAP)),
+            Node::Leaf(v) => Node::Leaf(v.copy()),
             Node::Branch(b) => Node::Branch(Branch {
                 children: with_room(&b.children, BRANCH_CAP),
                 lasts: with_room(&b.lasts, BRANCH_CAP),
@@ -154,7 +156,7 @@ impl Branch {
 impl Node {
     fn last(&self) -> Key {
         match self {
-            Node::Leaf(v) => *v.last().expect("a leaf in a tree is not empty"),
+            Node::Leaf(v) => v.key(v.len() - 1),
             Node::Branch(b) => *b.lasts.last().expect("a branch has children"),
         }
     }
@@ -222,15 +224,16 @@ impl Node {
         k: Key,
         n: usize,
         shares: &mut Option<bool>,
+        row: Option<(&Row, Perm)>,
         meter: &mut M,
     ) -> Option<Option<Node>> {
         match self {
             Node::Leaf(v) => {
                 let at = v.binary_search(&k).err()?;
-                v.insert(at, k);
-                let same = |x: &Key| x[..n] == k[..n];
-                let before = at.checked_sub(1).map(|i| &v[i]);
-                let after = v.get(at + 1);
+                v.insert(at, k, row, meter);
+                let same = |x: Key| x[..n] == k[..n];
+                let before = at.checked_sub(1).map(|i| v.key(i));
+                let after = (at + 1 < v.len()).then(|| v.key(at + 1));
                 *shares = if before.is_some_and(same) || after.is_some_and(same) {
                     Some(true)
                 } else if before.is_some() && after.is_some() {
@@ -241,12 +244,12 @@ impl Node {
                 };
                 Some((v.len() > LEAF_CAP).then(|| {
                     let at = v.len() / 2;
-                    Node::Leaf(split_with_room(v, at, LEAF_CAP))
+                    Node::Leaf(v.split(at))
                 }))
             }
             Node::Branch(b) => {
                 let i = b.route(&k);
-                let split = make_mut(&mut b.children[i], meter).insert(k, n, shares, meter)?;
+                let split = make_mut(&mut b.children[i], meter).insert(k, n, shares, row, meter)?;
                 match split {
                     None => {
                         b.counts[i] += 1;
@@ -260,7 +263,7 @@ impl Node {
                         b.lasts[i] = left.last();
                         b.counts.insert(i + 1, right.total());
                         b.lasts.insert(i + 1, right.last());
-                        meter.add(owned_bytes(&right));
+                        meter.add(copy_bytes(&right));
                         b.children.insert(i + 1, Arc::new(right));
                     }
                 }
@@ -320,7 +323,7 @@ fn rebalance<M: Meter>(b: &mut Branch, j: usize, cap: usize, meter: &mut M) {
         (Node::Leaf(l), Node::Leaf(r)) => {
             l.extend(r);
             let at = l.len() / 2;
-            (l.len() > cap).then(|| Node::Leaf(split_with_room(l, at, cap)))
+            (l.len() > cap).then(|| Node::Leaf(l.split(at)))
         }
         (Node::Branch(l), Node::Branch(r)) => {
             l.children.extend(r.children);
@@ -343,7 +346,7 @@ fn rebalance<M: Meter>(b: &mut Branch, j: usize, cap: usize, meter: &mut M) {
     if let Some(r) = split {
         b.counts.insert(j + 1, r.total());
         b.lasts.insert(j + 1, r.last());
-        meter.add(owned_bytes(&r));
+        meter.add(copy_bytes(&r));
         b.children.insert(j + 1, Arc::new(r));
     }
 }
@@ -370,7 +373,116 @@ pub struct KeySet {
     pub(super) session_hold: Option<Arc<crate::access::Reservation>>,
 }
 
+// A single reservation is shared by the seven permutations. Standalone
+// sets and secondary postings keep the direct representation.
+pub(super) fn insert_quad(
+    sets: &mut [KeySet; 7],
+    q: &[crate::id::Id; 4],
+    meter: &mut impl Meter,
+) -> (bool, bool, bool) {
+    let row = Row::new(sets, Perm::Spo.to_key(q), meter);
+    let (mut added, mut subject, mut object) = (false, false, false);
+    for p in Perm::ALL {
+        let key = p.to_key(q);
+        let set = &mut sets[p.index()];
+        let mut shares = None;
+        if set
+            .insert_at(key, 2, &mut shares, row.as_ref().map(|r| (r, p)), meter)
+            .is_some()
+        {
+            added = true;
+            if matches!(p, Perm::Pso | Perm::Pos) {
+                let new = !shares.unwrap_or_else(|| {
+                    set.count_between(&pad(&key[..2], 0), &pad(&key[..2], u64::MAX)) > 1
+                });
+                if p == Perm::Pso {
+                    subject = new;
+                } else {
+                    object = new;
+                }
+            }
+        }
+    }
+    (added, subject, object)
+}
+
+/// Owned range reads use fixed scratch, including in budgeted permission
+/// scans. A direct leaf needs no scratch and no projection.
+pub(crate) struct Values<'a> {
+    root: Option<&'a Node>,
+    leaf: Option<&'a Leaf>,
+    hi: Key,
+    pos: usize,
+    buf: [Key; 8],
+    start: usize,
+    end: usize,
+}
+impl Iterator for Values<'_> {
+    type Item = Key;
+    #[inline]
+    fn next(&mut self) -> Option<Key> {
+        let mut leaf = self.leaf?;
+        if self.pos == leaf.len() {
+            let last = leaf.key(self.pos - 1);
+            self.leaf = None;
+            let (next, pos) = seek_leaf(self.root?, |k| *k <= last)?;
+            leaf = next;
+            self.leaf = Some(leaf);
+            self.pos = pos;
+            self.end = 0;
+        }
+        let key = match leaf {
+            Leaf::Direct(keys) => keys[self.pos],
+            Leaf::Dense(_) => {
+                if self.pos >= self.end {
+                    self.start = self.pos;
+                    self.end = leaf.len().min(self.pos + self.buf.len());
+                    leaf.fill(self.pos, &mut self.buf[..self.end - self.start]);
+                }
+                self.buf[self.pos - self.start]
+            }
+        };
+        if key > self.hi {
+            self.leaf = None;
+            return None;
+        }
+        self.pos += 1;
+        Some(key)
+    }
+}
+
 impl KeySet {
+    /// Read one contiguous run into the caller's scratch without retaining
+    /// a full projection for every permutation visited by a scan.
+    pub(crate) fn read_run(&self, lo: Bound<Key>, hi: Key, out: &mut [Key]) -> usize {
+        let before = |k: &Key| match lo {
+            Bound::Included(a) => *k < a,
+            Bound::Excluded(a) => *k <= a,
+            Bound::Unbounded => false,
+        };
+        let Some((leaf, from)) = self.root.as_deref().and_then(|n| seek_leaf(n, before)) else {
+            return 0;
+        };
+        let end = leaf.partition_point(|k| *k <= hi);
+        let n = end.saturating_sub(from).min(out.len());
+        leaf.fill(from, &mut out[..n]);
+        n
+    }
+
+    pub(crate) fn values(&self, lo: Key, hi: Key) -> Values<'_> {
+        let root = self.root.as_deref();
+        let first = root.and_then(|n| seek_leaf(n, |k| *k < lo));
+        Values {
+            root,
+            leaf: first.map(|(leaf, _)| leaf),
+            hi,
+            pos: first.map_or(0, |(_, i)| i),
+            buf: [[0; 4]; 8],
+            start: 0,
+            end: 0,
+        }
+    }
+
     pub fn new() -> KeySet {
         KeySet::default()
     }
@@ -398,7 +510,7 @@ impl KeySet {
             let v = chunk.to_vec();
             let last = *v.last().expect("non-empty chunk");
             let count = v.len();
-            let node = Node::Leaf(v);
+            let node = Node::Leaf(Leaf::Direct(v));
             bytes = bytes
                 .saturating_add(owned_bytes(&node))
                 .saturating_add(2 * ALLOC_META);
@@ -546,7 +658,7 @@ impl KeySet {
     /// on its path that a clone shares even when the key is already there: the delta's
     /// writer inserts keys that are mostly new.
     pub fn insert(&mut self, k: Key) -> bool {
-        self.insert_at(k, 0, &mut None, &mut ()).is_some()
+        self.insert_at(k, 0, &mut None, None, &mut ()).is_some()
     }
 
     /// Insert `k`: `None` if it was in the set, else whether another key of the set
@@ -554,7 +666,7 @@ impl KeySet {
     /// to `k` in its leaf, so it seldom costs more than the insert.
     pub fn insert_sharing(&mut self, k: Key, n: usize) -> Option<bool> {
         let mut shares = None;
-        self.insert_at(k, n, &mut shares, &mut ())?;
+        self.insert_at(k, n, &mut shares, None, &mut ())?;
         Some(shares.unwrap_or_else(|| {
             let prefix = &k[..n];
             self.count_between(&pad(prefix, 0), &pad(prefix, u64::MAX)) > 1
@@ -566,21 +678,22 @@ impl KeySet {
         k: Key,
         n: usize,
         shares: &mut Option<bool>,
+        row: Option<(&Row, Perm)>,
         meter: &mut M,
     ) -> Option<()> {
         let Some(root) = self.root.as_mut() else {
-            let leaf = Node::Leaf(with_room(&[k], LEAF_CAP));
-            meter.add(owned_bytes(&leaf));
+            let leaf = Node::Leaf(Leaf::first(k, row));
+            meter.add(copy_bytes(&leaf));
             self.root = Some(Arc::new(leaf));
             self.len = 1;
             *shares = Some(false);
             return Some(());
         };
-        let split = make_mut(root, meter).insert(k, n, shares, meter)?;
+        let split = make_mut(root, meter).insert(k, n, shares, row, meter)?;
         self.len += 1;
         if let Some(right) = split {
             let left = self.root.take().expect("the root is set");
-            meter.add(owned_bytes(&right));
+            meter.add(copy_bytes(&right));
             // the root gets the room a copy has, so the inserts that fill it later
             // do not grow its vectors past what the meter counted here
             let mut lasts = Vec::with_capacity(BRANCH_CAP + 1);
@@ -609,7 +722,7 @@ impl KeySet {
         meter: &mut u64,
     ) -> Option<bool> {
         let mut shares = None;
-        self.insert_at(k, n, &mut shares, meter)?;
+        self.insert_at(k, n, &mut shares, None, meter)?;
         Some(shares.unwrap_or_else(|| {
             let prefix = &k[..n];
             self.count_between(&pad(prefix, 0), &pad(prefix, u64::MAX)) > 1
@@ -619,7 +732,7 @@ impl KeySet {
     /// [`insert`](Self::insert), adding to `meter` the bytes of every node it copies or
     /// creates.
     pub(crate) fn insert_metered(&mut self, k: Key, meter: &mut u64) -> bool {
-        self.insert_at(k, 0, &mut None, meter).is_some()
+        self.insert_at(k, 0, &mut None, None, meter).is_some()
     }
 
     /// [`remove`](Self::remove), adding to `meter` the bytes of every node it copies or
@@ -643,7 +756,7 @@ impl KeySet {
         // a branch left with one child gives way to it
         loop {
             match self.root.as_deref() {
-                Some(Node::Leaf(v)) if v.is_empty() => self.root = None,
+                Some(Node::Leaf(v)) if v.len() == 0 => self.root = None,
                 Some(Node::Branch(b)) if b.children.len() == 1 => {
                     self.root = Some(b.children[0].clone());
                 }
@@ -684,7 +797,7 @@ impl KeySet {
             Bound::Included(k) => self.first_where(|x| x < k),
             Bound::Excluded(k) => self.first_where(|x| x <= k),
         };
-        first.is_some_and(|f| match range.end_bound() {
+        first.as_ref().is_some_and(|f| match range.end_bound() {
             Bound::Unbounded => true,
             Bound::Included(h) => f <= h,
             Bound::Excluded(h) => f < h,
@@ -694,11 +807,14 @@ impl KeySet {
     /// The first key for which `before` is false (`before` holds for a prefix of the
     /// keys in order).
     #[inline]
-    fn first_where(&self, before: impl Fn(&Key) -> bool) -> Option<&Key> {
+    fn first_where(&self, before: impl Fn(&Key) -> bool) -> Option<Key> {
         let mut n = self.root.as_deref()?;
         loop {
             match n {
-                Node::Leaf(v) => return v.get(v.partition_point(&before)),
+                Node::Leaf(v) => {
+                    let at = v.partition_point(&before);
+                    return (at < v.len()).then(|| v.key(at));
+                }
                 Node::Branch(b) => {
                     let i = b.lasts.partition_point(&before);
                     n = b.children.get(i)?;
@@ -961,16 +1077,20 @@ impl<'a> IntoIterator for &'a KeySet {
 /// The leaf of the first key of the tree under `n` for which `before` is false, and the
 /// key's position in it (`before` holds for a prefix of the keys in order). `None` when
 /// it holds for every key.
-fn seek(mut n: &Node, before: impl Fn(&Key) -> bool) -> Option<(&[Key], usize)> {
+fn seek_leaf(mut n: &Node, before: impl Fn(&Key) -> bool) -> Option<(&Leaf, usize)> {
     loop {
         match n {
             Node::Leaf(v) => {
                 let pos = v.partition_point(&before);
-                return (pos < v.len()).then_some((&v[..], pos));
+                return (pos < v.len()).then_some((v, pos));
             }
             Node::Branch(b) => n = b.children.get(b.lasts.partition_point(&before))?,
         }
     }
+}
+
+fn seek(n: &Node, before: impl Fn(&Key) -> bool) -> Option<(&[Key], usize)> {
+    seek_leaf(n, before).map(|(v, pos)| (v.as_slice(), pos))
 }
 
 /// The keys of a [`KeySet`] range, in order. It keeps no path: the next leaf is found by
@@ -1242,8 +1362,8 @@ mod tests {
     fn sane(n: &Node, root: bool) -> usize {
         match n {
             Node::Leaf(v) => {
-                assert!(v.windows(2).all(|w| w[0] < w[1]));
-                assert!(v.len() <= LEAF_CAP && (root || !v.is_empty()));
+                assert!(v.as_slice().windows(2).all(|w| w[0] < w[1]));
+                assert!(v.len() <= LEAF_CAP && (root || v.len() != 0));
                 0
             }
             Node::Branch(b) => {

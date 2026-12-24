@@ -612,6 +612,23 @@ pub(super) fn insert_sorted(
     // Many quads: each permutation's inserted keys are merged with the new ones in
     // order and the key set is built bottom-up, rather than by one insertion per key.
     let spo = Perm::Spo.index();
+    if *crate::format6::runs::WRITE {
+        for chunk in fresh.chunks(INTERRUPT_EVERY as usize) {
+            check()?;
+            for key in chunk {
+                apply_with(
+                    fork,
+                    delta,
+                    &Perm::Spo.to_quad(key),
+                    true,
+                    false,
+                    &crate::budgeted::Unlimited,
+                    0,
+                )?;
+            }
+        }
+        return Ok(());
+    }
     let mut each = check;
     let capacity = fresh
         .len()
@@ -978,6 +995,7 @@ impl Store {
         // Partitioned member origins need the final generation number.
         // Use the locked bulk builder, which assigns it before encoding.
         if head.generation.meta.prefer_virtual_gspo()
+            || head.generation.meta.format_version == crate::format6::runs::VERSION
             || head.is_empty()
             || head.mask.is_some()
             || head.generation.link.is_some()

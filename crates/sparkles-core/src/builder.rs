@@ -305,7 +305,7 @@ impl IndexMeta {
     }
 
     pub(crate) fn prefer_virtual_gspo(&self) -> bool {
-        self.virtual_gspo() || *crate::format6::WRITE_DEFAULT_GSPO
+        self.virtual_gspo() || *crate::format6::WRITE_DEFAULT_GSPO || *crate::format6::runs::WRITE
     }
 
     /// Physical generation floor. Additional dataset requirements are monotonic
@@ -437,6 +437,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     FEATURE_VOCAB_DIGEST,
     FEATURE_BP128,
     FEATURE_DEFAULT_GSPO,
+    crate::format6::runs::FEATURE,
 ];
 
 /// How the base vocabulary stores the suffixes of its front-coded keys (spec X11 §4.1).
@@ -1303,7 +1304,11 @@ impl Builder {
     /// Opt in to a full partitioned generation. The caller supplies its
     /// physical origin and raises any containing dataset's reader floor.
     pub fn finish_format6(self, dataset: uuid::Uuid, generation: u32) -> Result<IndexMeta> {
-        self.finish_partitioned(dataset, generation, *crate::format6::WRITE_DEFAULT_GSPO)
+        self.finish_partitioned(
+            dataset,
+            generation,
+            *crate::format6::WRITE_DEFAULT_GSPO || *crate::format6::runs::WRITE,
+        )
     }
 
     pub(crate) fn finish_partitioned(

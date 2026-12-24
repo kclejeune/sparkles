@@ -28,6 +28,7 @@ use std::sync::Arc;
 mod bp128;
 mod patch;
 pub(crate) mod ranges;
+mod recipes;
 pub const BLOCK_ROWS: usize = 32 * 1024;
 
 /// Rows of a segment in the generations this build writes. The `.seg` header records the
@@ -1257,7 +1258,8 @@ impl PermWriter {
         self.flush_block()?;
         let m = &src.blocks[b];
         debug_assert!(self.last.is_none_or(|l| l < m.first), "blocks out of order");
-        let same = src.ranges.is_none()
+        let same = src.layer.is_none()
+            && src.ranges.is_none()
             && self.shift == src.shift
             && self.seg.is_some()
             && src.segs.seg_rows == SEG_ROWS;
@@ -1588,6 +1590,7 @@ struct PhysicalColumn(usize);
 /// Read side of one permutation.
 #[derive(Clone)]
 pub struct PermIndex {
+    layer: Option<Arc<recipes::View>>,
     shift: u8,
     pub perm: Perm,
     data: Option<Arc<Mmap>>,
@@ -1603,6 +1606,17 @@ pub struct PermIndex {
 }
 
 impl PermIndex {
+    pub(crate) fn validate_run_ids(
+        &self,
+        labels: &crate::vocab::VocabIds,
+        vocab: Option<&Arc<crate::vocab::Vocab>>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if let Some(v) = &self.layer {
+            v.validate_ids(labels, vocab, check)?;
+        }
+        Ok(())
+    }
     pub(crate) fn resident_bytes(&self) -> u64 {
         let s = &self.segs;
         self.blocks.capacity() as u64 * std::mem::size_of::<BlockMeta>() as u64
@@ -1615,6 +1629,7 @@ impl PermIndex {
     }
     pub fn empty(perm: Perm) -> PermIndex {
         PermIndex {
+            layer: None,
             ranges: None,
             shift: 0,
             perm,
@@ -1700,6 +1715,7 @@ impl PermIndex {
         let segs = Arc::new(directory(&blocks, control)?);
         control.charge(64)?;
         Ok(PermIndex {
+            layer: None,
             ranges: None,
             shift: 0,
             perm,
@@ -1712,6 +1728,9 @@ impl PermIndex {
     }
 
     pub fn disk_bytes(&self) -> u64 {
+        if let Some(v) = &self.layer {
+            return v.disk_bytes();
+        }
         // The SPO index already accounts for these data, metadata and segment files.
         if self.segs.default_gspo {
             return 0;
@@ -1934,6 +1953,9 @@ impl PermIndex {
     /// Decode segment `s` of column `c` of block `b`, asking the kernel for its bytes
     /// first when `hint`.
     pub fn decode_segment(&self, b: usize, c: usize, s: usize, hint: bool) -> Result<Col> {
+        if let Some(v) = &self.layer {
+            return v.column(b, c, Some(s), hint);
+        }
         let mapping;
         let data = if let Some(data) = &self.data {
             data
@@ -2051,6 +2073,9 @@ impl PermIndex {
     /// [`decode_col`](Self::decode_col), asking the kernel for the column's bytes first
     /// only when `hint`: a pass that has read ahead (see [`ReadAhead`]) has asked already.
     pub fn decode_col_hinted(&self, b: usize, c: usize, hint: bool) -> Result<Col> {
+        if let Some(v) = &self.layer {
+            return v.column(b, c, None, hint);
+        }
         let m = &self.blocks[b];
         let mapping;
         let data = if let Some(data) = &self.data {
@@ -3259,6 +3284,12 @@ impl PermIndex {
         // This reservation participates in the caller's single ledger. `_held` is declared
         // before `scratch` and `columns`/`block`, so reverse declaration order frees both
         // the decoded columns and the decompression buffer before releasing the reservation.
+        let workspace = workspace
+            + if self.layer.is_some() {
+                (MAX_SEG_ROWS * 40) as u64
+            } else {
+                0
+            };
         let _held = preparation.reserve(workspace)?;
         let limit = crate::history::ReadLimit {
             options: preparation,
@@ -3276,6 +3307,11 @@ impl PermIndex {
             if let Ok(Some(cached)) = cache.cache.try_get(&cache_key) {
                 cache.count_hits(1);
                 *output = cached;
+                continue;
+            }
+            if self.layer.is_some() {
+                let _local = cache.local_only.then(crate::store::tier::LocalOnly::enter);
+                *output = self.decode_segment(b, column, segment, false)?;
                 continue;
             }
             let mapping = {
@@ -3571,6 +3607,12 @@ impl PermIndex {
         let workspace = (rows as u64)
             .saturating_mul(u64::from((mask & ALL_COLS).count_ones()) * 8 + 2 * 10)
             .saturating_add(1024);
+        let workspace = workspace
+            + if self.layer.is_some() {
+                (MAX_SEG_ROWS * 40) as u64
+            } else {
+                0
+            };
         limit.check(held.saturating_add(workspace))?;
         let mut scratch = Vec::new();
         let mut columns = std::array::from_fn(|_| empty_col());
@@ -3593,6 +3635,11 @@ impl PermIndex {
                 cache
                     .misses
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self.layer.is_some() {
+                    let _local = cache.local_only.then(crate::store::tier::LocalOnly::enter);
+                    *output = self.decode_segment(b, column, segment, false)?;
+                    continue;
+                }
                 let mapping = {
                     let _local = cache.local_only.then(crate::store::tier::LocalOnly::enter);
                     self.mapping(b)?

@@ -756,7 +756,7 @@ fn id_str(id: Id) -> String {
 
 /// What is wrong with `id` at quad position `pos` (`0..4` = s, p, o, g), if anything.
 /// `delta_len` is `None` where delta-vocabulary ids cannot occur (the base index).
-fn id_problem(
+pub(crate) fn id_problem(
     id: Id,
     pos: usize,
     labels: Option<&crate::vocab::VocabIds>,
@@ -1099,22 +1099,26 @@ impl Checker<'_> {
                 d,
                 &mut crate::budgeted::Unlimited,
             )?;
+            if perm == Perm::Spo {
+                index.validate_run_ids(self.labels.as_ref().unwrap(), None, || Ok(()))?;
+            }
             let mut digest = (0u64, 0u64);
-            if self.full
-                && perm == Perm::Gspo
+            let virtual_graph = perm == Perm::Gspo
                 && self
                     .meta
                     .as_ref()
                     .unwrap()
-                    .has_feature(crate::builder::FEATURE_DEFAULT_GSPO)
-            {
+                    .has_feature(crate::builder::FEATURE_DEFAULT_GSPO);
+            if self.full && (virtual_graph || d.layout.is_some()) {
                 let mut previous = None;
                 for b in 0..index.blocks.len() {
                     let block = index.decode_block(b)?;
                     for row in 0..index.blocks[b].rows as usize {
                         let key = block.key(row);
-                        if key[0] != Id::DEFAULT_GRAPH.0 || previous.is_some_and(|k| k >= key) {
-                            return Err(Error::Corrupt("invalid virtual GSPO row".into()));
+                        if (virtual_graph && key[0] != Id::DEFAULT_GRAPH.0)
+                            || previous.is_some_and(|k| k >= key)
+                        {
+                            return Err(Error::Corrupt("invalid logical permutation row".into()));
                         }
                         previous = Some(key);
                         let (a, h) = quad_hash(&perm.to_quad(&key));
@@ -1139,7 +1143,9 @@ impl Checker<'_> {
                     })?;
                 summary.extend(scan.check.issues);
                 summary.extend(scan.id_issues);
-                if let Some((a, b)) = scan.hash {
+                if d.layout.is_none()
+                    && let Some((a, b)) = scan.hash
+                {
                     digest.0 = digest.0.wrapping_add(a);
                     digest.1 = digest.1.wrapping_add(b);
                 }

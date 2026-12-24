@@ -528,7 +528,7 @@ pub const DATASET_FORMAT: u32 = 2;
 /// forms, a dataset without branches, relinked generations, framed delta vocabularies or
 /// log headers, and [`OLDEST_DATASET_READER`] is the first one this build reads.
 /// [`crate::formats::DATASET`] lists them.
-pub const DATASET_READER: u32 = crate::format6::DEFAULT_GSPO_READER;
+pub const DATASET_READER: u32 = crate::format6::runs::READER;
 
 /// The reader an imported destination (clones and new-identity restores of stores with
 /// activated configuration history) requires: reader 11, so releases before format 2
