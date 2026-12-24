@@ -47,9 +47,6 @@ sparkles-shex = { path = "../sparkles-shex", optional = true }
 sparkles-fmt = { path = "../sparkles-fmt", optional = true }
 sparkles-alloc = { path = "../sparkles-alloc", optional = true, features = ["local-dynamic-tls"] }
 
-[target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.3", default-features = false }
-
 [features]
 default = ["text", "geo", "reasoning", "ontology", "shacl", "shex", "backup", "graphql", "fmt", "mimalloc"]
 fmt = ["sparkles/fmt", "dep:sparkles-fmt"]
@@ -71,6 +68,19 @@ bindgen = ["uniffi/cli"]
 algorithm-test-probe = []
 
 [workspace]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+missing_safety_doc = "deny"
+undocumented_unsafe_blocks = "warn"
+large_futures = "warn"
+
+[lints]
+workspace = true
 
 [profile.release]
 lto = "thin"
@@ -118,6 +128,9 @@ opt-level = 1
 opt-level = 1
 
 [profile.dev.package.sparkles-ontology]
+opt-level = 1
+
+[profile.dev.package.sparkles-fmt]
 opt-level = 1
 
 # the root workspace's patches (see vendor/spargebra/PATCHED.md and

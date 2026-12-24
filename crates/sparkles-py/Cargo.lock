@@ -3347,7 +3347,6 @@ name = "sparkles-py"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "nix",
  "oxrdf",
  "oxrdfio",
  "pyo3",

@@ -30,9 +30,6 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 uuid = { version = "1", features = ["v4"] }
 
-[target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.3", default-features = false }
-
 [dev-dependencies]
 # Rust unit tests run outside Node, which normally exports the Node-API symbols.
 napi = { version = "3", default-features = false, features = ["dyn-symbols"] }
@@ -58,6 +55,19 @@ graphql = ["sparkles/graphql"]
 mimalloc = ["dep:sparkles-alloc"]
 
 [workspace]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+missing_safety_doc = "deny"
+undocumented_unsafe_blocks = "warn"
+large_futures = "warn"
+
+[lints]
+workspace = true
 
 [profile.release]
 lto = "thin"
@@ -104,6 +114,9 @@ opt-level = 1
 opt-level = 1
 
 [profile.dev.package.sparkles-ontology]
+opt-level = 1
+
+[profile.dev.package.sparkles-fmt]
 opt-level = 1
 
 [patch.crates-io]

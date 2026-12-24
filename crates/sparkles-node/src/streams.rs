@@ -283,8 +283,8 @@ impl ValidateNapiValue for PrivateBytes {
         value: napi::sys::napi_value,
     ) -> napi::Result<napi::sys::napi_value> {
         let mut is = false;
-        // SAFETY: `env` and `value` are valid handles of the current call.
         napi::check_status!(
+            // SAFETY: `env` and `value` are valid handles of the current call.
             unsafe { napi::sys::napi_is_typedarray(env, value, &mut is) },
             "failed to inspect a load input"
         )?;
@@ -308,9 +308,9 @@ impl FromNapiValue for PrivateBytes {
         let mut data = std::ptr::null_mut();
         let mut buffer = std::ptr::null_mut();
         let mut offset = 0usize;
-        // SAFETY: `env` and `value` are valid handles of the current call, and every
-        // out-pointer is a valid local.
         napi::check_status!(
+            // SAFETY: `env` and `value` are valid handles of the current call, and every
+            // out-pointer is a valid local.
             unsafe {
                 napi::sys::napi_get_typedarray_info(
                     env,
@@ -332,8 +332,8 @@ impl FromNapiValue for PrivateBytes {
         }
         // `napi_is_arraybuffer` is false for a `SharedArrayBuffer`.
         let mut private = false;
-        // SAFETY: `buffer` is the backing store handle `napi_get_typedarray_info` gave.
         napi::check_status!(
+            // SAFETY: `buffer` is the backing store handle `napi_get_typedarray_info` gave.
             unsafe { napi::sys::napi_is_arraybuffer(env, buffer, &mut private) },
             "failed to inspect a load input"
         )?;

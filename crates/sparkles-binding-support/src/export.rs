@@ -1,5 +1,4 @@
-//! Atomic publication and bounded collection for the Python and JVM bindings.
-//! Keep the staging and codec checks aligned with Node's streams/dump_file.rs.
+//! Atomic publication and bounded collection for the Python, JVM, and Node bindings.
 
 use sparkles::{Error, Result, codec::Codec};
 use std::fs::File;
@@ -137,13 +136,15 @@ fn restore_access(file: &File, target: &std::fs::Metadata) -> io::Result<()> {
     file.set_permissions(target.permissions())
 }
 
+/// Close `file` once, reporting close errors without retrying `EINTR`.
 #[cfg(unix)]
-fn close(file: File) -> io::Result<()> {
+pub fn close(file: File) -> io::Result<()> {
     nix::unistd::close(file).map_err(io::Error::from)
 }
 
+/// Close `file` on non-Unix platforms.
 #[cfg(not(unix))]
-fn close(file: File) -> io::Result<()> {
+pub fn close(file: File) -> io::Result<()> {
     drop(file);
     Ok(())
 }

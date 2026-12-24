@@ -237,7 +237,7 @@ fn publish_bytes(
     let written = write(&mut file, bytes);
     // Consuming close reports errors without a second close or EINTR retry. This
     // is ephemeral publication, not an fsync/durability protocol.
-    let closed = nix::unistd::close(file).map_err(std::io::Error::from);
+    let closed = sparkles_binding_support::export::close(file);
     let result = written
         .and(closed)
         .and_then(|()| fresh())

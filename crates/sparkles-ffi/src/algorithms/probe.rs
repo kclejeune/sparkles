@@ -168,7 +168,7 @@ fn publish(dir: &Path, name: &str, value: &serde_json::Value) -> io::Result<()> 
         .create_new(true)
         .open(&temp)?;
     let written = file.write_all(&serde_json::to_vec(value)?);
-    let closed = nix::unistd::close(file).map_err(io::Error::from);
+    let closed = sparkles_binding_support::export::close(file);
     let result = written.and(closed).and_then(|()| {
         if destination.exists() {
             return Err(io::Error::new(
