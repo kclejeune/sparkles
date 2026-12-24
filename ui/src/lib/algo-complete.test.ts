@@ -18,7 +18,7 @@ import { sparqlCompletions } from './sparql-lang';
 const ns = (p: string) => WELL_KNOWN[p];
 const at = (before: string, kind?: string, after = '') =>
   algoOptions(before, after, ns)
-    .filter((o) => !kind || o.kind === kind)
+    .options.filter((o) => !kind || o.kind === kind)
     .map((o) => o.local);
 
 describe('the table and the engine', () => {
@@ -131,6 +131,39 @@ describe('algoOptions', () => {
     for (const p of ['projection', 'predicate']) expect(nested).not.toContain(p);
   });
 
+  it('recognizes edge triples beside the parameters', () => {
+    const call = '{ SERVICE algo:wcc { ';
+    const refused = ['predicate', 'nodeClass', 'weight', 'projection'];
+    for (const [before, after] of [
+      ['[] algo:node ?n ; ', ' . ?s <urn:p> ?e }'],
+      ['[] algo:node ?n ; ', ' ?c . ?s a ex:C }'],
+      ['?s ex:p ?e . [] ', ' }'],
+      ['?s ?p ?e . [] ', ' }'],
+      ['[] algo:source ex:a.b. ?s ex:p ?e. [] ', ' }'],
+      ['?s ex:p "x"@en, 1.5 ; ex:q _:b . [] ', ' }'],
+      ['_:s ^ex:p/ex:q ?e . [] ', ' }'],
+      ['?s (ex:p|ex:q) ?e . [] ', ' }'],
+    ]) {
+      const options = at(call + before, undefined, after);
+      for (const p of refused) expect(options, before + after).not.toContain(p);
+      expect(options, before + after).toEqual(expect.arrayContaining(['start', 'end']));
+    }
+  });
+
+  it('does not take parameters and their values for edges', () => {
+    const call = '{ SERVICE algo:pageRank { ';
+    for (const [before, after] of [
+      ['[] algo:predicate (ex:p algo:backward), ex:q ; ', ' ; algo:source ex:a, _:b . }'],
+      ['_:c algo:dampingFactor 0.85 ; algo:tolerance 1e-7 ; algo:maxIterations 20 . _:c ', ' }'],
+      ['[] algo:graphalytics "true"^^xsd:boolean ; algo:source ?s ; ', ' ?n ; algo:limit 5 }'],
+      ['[ algo:direction algo:forward ; algo:limit +5 ; ', ' ?n ] }'],
+      ['[] ', ' ex:p ; algo:score ?v }'],
+      ['', ' ?n ; algo:score ?v }'],
+    ]) {
+      expect(at(call + before, undefined, after), before + after).toContain('predicate');
+    }
+  });
+
   it('offers triangles of clustering only outside of Graphalytics mode', () => {
     const call = '{ SERVICE algo:clustering { [] ';
     for (const on of ['true', '1', '"true"']) {
@@ -166,8 +199,8 @@ describe('algoOptions', () => {
 });
 
 describe('completion in the editor', () => {
-  const complete = (doc: string, prefixes: PrefixMap = WELL_KNOWN) =>
-    sparqlCompletions({ prefixes: () => prefixes, vocab: () => [] })(
+  const complete = (doc: string, prefixes: PrefixMap = WELL_KNOWN, vocab: string[] = []) =>
+    sparqlCompletions({ prefixes: () => prefixes, vocab: () => vocab })(
       new CompletionContext(EditorState.create({ doc }), doc.length, false),
     );
   /** Take an option as the editor does, on a view reduced to its state. */
@@ -201,6 +234,22 @@ describe('completion in the editor', () => {
     expect(labels(g)).toContain('g:wcc');
     expect(labels(`${g}wcc { [] g:`)).toContain('g:component');
     expect(labels('PREFIX algo: <http://ex.org/> SELECT * { SERVICE algo:')).toEqual([]);
+  });
+
+  it('does not let the dataset vocabulary around the filter', () => {
+    const vocab = [`${ALGO_NS}triangles`, `${ALGO_NS}mine`, `${WELL_KNOWN.foaf}knows`];
+    const offered = (doc: string) => complete(doc, WELL_KNOWN, vocab)!.options.map((o) => o.label);
+    const call = 'SELECT * { SERVICE algo:clustering { [] algo:graphalytics true ; ';
+    for (const typed of ['algo:', 'tri']) {
+      expect(offered(call + typed), typed).not.toContain('algo:triangles');
+      expect(offered(call + typed), typed).not.toContain('algo:mine');
+    }
+    expect(offered(`${call}algo:`)).toContain('algo:coefficient');
+    expect(offered(`${call}kno`)).toContain('foaf:knows');
+    expect(offered('SELECT * { SERVICE algo:')).not.toContain('algo:mine');
+    // the terms stay available to ordinary triple patterns
+    expect(offered('SELECT * { ?s algo:')).toContain('algo:mine');
+    expect(offered('SELECT * { ?s tri')).toContain('algo:triangles');
   });
 
   it('asks again at the colon while a name is typed', () => {

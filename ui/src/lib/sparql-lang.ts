@@ -325,6 +325,13 @@ function ensurePrefix(view: EditorView, prefix: string, ns: string) {
   if (changes) view.dispatch({ changes });
 }
 
+/** The graph algorithm terms that fit in place of the name from `from` to the cursor. */
+function algoAt(ctx: CompletionContext, from: number, prefixes: PrefixMap) {
+  const declared = declaredNamespaces(ctx.state.doc.toString());
+  const after = ctx.state.sliceDoc(ctx.pos).replace(/^[\wÀ-￿.-]+/, '');
+  return algoOptions(ctx.state.sliceDoc(0, from), after, (p) => declared.get(p) ?? prefixes[p]);
+}
+
 export function sparqlCompletions(data: CompletionData) {
   return (ctx: CompletionContext): CompletionResult | null => {
     // Variables
@@ -350,8 +357,11 @@ export function sparqlCompletions(data: CompletionData) {
       const declared = declaredNamespaces(ctx.state.doc.toString());
       const ns = declared.get(pfx) ?? prefixes[pfx];
       if (ns != null) {
+        const algo = ns === ALGO_NS ? algoAt(ctx, pn.from, prefixes) : null;
         const locals = new Set<string>();
-        for (const iri of data.vocab()) if (iri.startsWith(ns)) locals.add(iri.slice(ns.length));
+        if (algo?.vocabulary !== false) {
+          for (const iri of data.vocab()) if (iri.startsWith(ns)) locals.add(iri.slice(ns.length));
+        }
         const options: Completion[] = [...locals].map((local) => ({
           label: `${pfx}:${local}`,
           type: 'property',
@@ -373,22 +383,17 @@ export function sparqlCompletions(data: CompletionData) {
             },
           });
         }
-        if (ns === ALGO_NS) {
-          const before = ctx.state.sliceDoc(0, pn.from);
-          const after = ctx.state.sliceDoc(ctx.pos).replace(/^[\wÀ-￿.-]+/, '');
-          const terms = algoOptions(before, after, (p) => declared.get(p) ?? prefixes[p]);
-          for (const { local, kind, detail } of terms) {
-            if (locals.has(local)) continue;
-            options.push({
-              label: `${pfx}:${local}`,
-              type: kind === 'algorithm' ? 'function' : kind === 'value' ? 'enum' : 'property',
-              detail,
-              apply: (view, _c, from, to) => {
-                view.dispatch({ changes: { from, to, insert: `${pfx}:${local}` } });
-                ensurePrefix(view, pfx, ns);
-              },
-            });
-          }
+        for (const { local, kind, detail } of algo?.options ?? []) {
+          if (locals.has(local)) continue;
+          options.push({
+            label: `${pfx}:${local}`,
+            type: kind === 'algorithm' ? 'function' : kind === 'value' ? 'enum' : 'property',
+            detail,
+            apply: (view, _c, from, to) => {
+              view.dispatch({ changes: { from, to, insert: `${pfx}:${local}` } });
+              ensurePrefix(view, pfx, ns);
+            },
+          });
         }
         return { from: pn.from, options, validFor: /^(?:[A-Za-z][\w.-]*)?:[\wÀ-￿.-]*$/ };
       }
@@ -409,6 +414,11 @@ export function sparqlCompletions(data: CompletionData) {
         })),
       };
     }
+    // Inside a call, terms of the algorithm namespace come from the algorithm's table only.
+    let vocab = data.vocab();
+    if (vocab.some((iri) => iri.startsWith(ALGO_NS)) && !algoAt(ctx, from, prefixes).vocabulary) {
+      vocab = vocab.filter((iri) => !iri.startsWith(ALGO_NS));
+    }
     const options: Completion[] = [
       ...KEYWORDS.map((k) => ({ label: k, type: 'keyword', boost: 1 })),
       ...FUNCTIONS.map((f) => ({ label: f, type: 'function', apply: `${f}(`, detail: '()' })),
@@ -428,8 +438,7 @@ export function sparqlCompletions(data: CompletionData) {
         },
       })),
       // Shortened vocabulary terms can be typed directly without the prefix.
-      ...data
-        .vocab()
+      ...vocab
         .map((iri) => [iri, shorten(iri, prefixes)] as const)
         .filter((x): x is readonly [string, string] => !!x[1])
         .map(([iri, short]) => {

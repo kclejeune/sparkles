@@ -150,6 +150,8 @@ describe('prefix declarations', () => {
       "ASK { ?s ?p 'PREFIX algo: <urn:other>' }",
       'ASK { ?s ?p """a\n"PREFIX algo: <urn:other>""" }',
       'ASK { ?s ?p "PREFIX algo: <urn:other>',
+      String.raw`ASK { ?s ?p """a \""" PREFIX algo: <urn:other> """ }`,
+      String.raw`ASK { ?s ?p '''a \''' PREFIX algo: <urn:other> ''' }`,
       'ASK { ex:prefix algo:p <urn:other> }',
     ]) {
       expect([...declaredPrefixes(q)], q).toEqual([]);
@@ -157,6 +159,12 @@ describe('prefix declarations', () => {
     }
     const commented = '# PREFIX owl: <urn:other>\nSELECT * { ?s a owl:Class }';
     expect(missingPrefixDecls(commented, WELL_KNOWN)).toHaveLength(1);
+  });
+
+  it('are read behind a long string that ends in an escape', () => {
+    const q = String.raw`INSERT DATA { <urn:s> <urn:p> """a\\""" } ; PREFIX a: <urn:a> ASK {}`;
+    expect([...declaredPrefixes(q)]).toEqual(['a']);
+    expect(stripQueryNoise(String.raw`ASK { ?s ?p """\""" DELETE """ }`)).toBe('ASK { ?s ?p "" }');
   });
 
   it('are read around comments and after an IRI with a fragment', () => {

@@ -235,7 +235,7 @@ export function literalText(t: Extract<Term, { type: 'literal' }>): string {
 /** Strip comments, strings and IRIs so keyword detection is not fooled by their contents. */
 export function stripQueryNoise(q: string): string {
   return q.replace(
-    /("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|(<[^<>"{}|^`\\\s]*>)|(#[^\n]*)/g,
+    /("""(?:\\[\s\S]|[^\\])*?"""|'''(?:\\[\s\S]|[^\\])*?'''|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|(<[^<>"{}|^`\\\s]*>)|(#[^\n]*)/g,
     (_m, str, iri) => (str ? '""' : iri ? '<>' : ''),
   );
 }
@@ -267,7 +267,7 @@ export function queryKind(
  */
 function maskQueryNoise(q: string): string {
   return q.replace(
-    /("""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|<[^<>"{}|^`\\\s]*>|(#[^\n]*)/g,
+    /("""(?:\\[\s\S]?|[^\\])*?(?:"""|$)|'''(?:\\[\s\S]?|[^\\])*?(?:'''|$)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|<[^<>"{}|^`\\\s]*>|(#[^\n]*)/g,
     (m, str, comment) => (str ? '"'.repeat(m.length) : comment ? ' '.repeat(m.length) : m),
   );
 }

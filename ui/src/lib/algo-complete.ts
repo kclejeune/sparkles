@@ -150,6 +150,9 @@ export type AlgoOption = {
   detail: string;
 };
 
+/** What the next term is: a part of a triple, or an item of a list or path in parentheses. */
+type Slot = 'subject' | 'predicate' | 'object' | 'end' | 'item';
+
 type Frame = {
   /** The algorithm whose block this is. */
   algo: string | null;
@@ -157,26 +160,34 @@ type Frame = {
   used: Set<string>;
   /** `algo:graphalytics true` is given. */
   graphalytics: boolean;
-  /** It holds a nested pattern of edges. */
+  /** It holds a pattern of edges, in braces or as triples beside the parameters. */
   pattern: boolean;
+  /** The place in the triple being read, innermost bracket last. */
+  slots: Slot[];
 };
 
-// strings, IRIs, comments, variables, prefixed names, words, and single characters
+// strings, IRIs, comments, variables, names, language tags and datatypes, numbers, words,
+// and single characters
 const TOKEN =
-  /"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|<[^<>"{}|^`\\\s]*>|#[^\n]*|[?$][\wÀ-￿]+|(?:[A-Za-zÀ-￿][\w.\-À-￿]*)?:[\wÀ-￿%\\.-]*|[A-Za-z_]\w*|\S/g;
+  /"""(?:\\[\s\S]?|[^\\])*?(?:"""|$)|'''(?:\\[\s\S]?|[^\\])*?(?:'''|$)|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|<[^<>"{}|^`\\\s]*>|#[^\n]*|[?$][\wÀ-￿]+|(?:_|[A-Za-zÀ-￿][\w.\-À-￿]*)?:(?:[\wÀ-￿%\\-]|\.+(?=[\wÀ-￿%\\-]))*|@[A-Za-z][\w-]*|\^\^\s*(?:<[^<>\s]*>|[\w.-]*:[\w.-]*)|[+-]?(?:\d+\.\d*[eE][+-]?\d+|\d*\.\d+(?:[eE][+-]?\d+)?|\d+(?:[eE][+-]?\d+)?)|[A-Za-z_]\w*|\S/g;
+
+// a token that is a term: a variable, literal, IRI or name, `a`, and neither a keyword nor
+// punctuation
+const TERM = /^(?:[?$]\w|["']|<.*>$|[+-]?\.?\d|(?:a|true|false)$|[^"'<?$]*:)/i;
 
 /**
  * The `algo:` terms that fit between `before` and `after`, the query text around the name
  * being typed: the algorithms after `SERVICE` and outside of any call, and inside the block
  * of a call its parameters and outputs, or the values of the parameter just written. Terms
  * that the engine refuses beside the rest of the block are left out. `ns` gives the namespace
- * of a prefix.
+ * of a prefix. `vocabulary` tells whether the dataset's own terms of the namespace fit too,
+ * which they do in ordinary query text and not as the name of a service or in a call.
  */
 export function algoOptions(
   before: string,
   after: string,
   ns: (prefix: string) => string | undefined,
-): AlgoOption[] {
+): { options: AlgoOption[]; vocabulary: boolean } {
   /** The local name of a token in the namespace. */
   const local = (token: string | undefined): string | null => {
     if (!token) return null;
@@ -189,8 +200,36 @@ export function algoOptions(
   };
   const frames: Frame[] = [];
   const seen: string[] = [];
+  /** Move on behind a term, whose local name is given when it is of the namespace. */
+  const advance = (frame: Frame, name: string | null) => {
+    const slot = frame.slots.pop()!;
+    // as in the engine, a triple with any other predicate is an edge of the pattern
+    if (slot === 'predicate' && name === null) frame.pattern = true;
+    const next: Record<Slot, Slot> = {
+      // a parameter whose subject is still missing
+      subject: name === null ? 'predicate' : 'object',
+      predicate: 'object',
+      object: 'end',
+      end: 'end',
+      item: 'item',
+    };
+    frame.slots.push(next[slot]);
+  };
+  const place = (frame: Frame, token: string, name: string | null) => {
+    const { slots } = frame;
+    const start = ({ '.': 'subject', ';': 'predicate', ',': 'object' } as const)[token];
+    if (start) slots[slots.length - 1] = start;
+    else if (token === '[') slots.push('predicate');
+    else if (token === '(') slots.push('item');
+    else if (token === ']' || token === ')') {
+      if (slots.length > 1) slots.pop();
+      advance(frame, null);
+    } else if (/^(?:filter|bind|values)$/i.test(token)) frame.pattern = true;
+    else if (TERM.test(token)) advance(frame, name);
+  };
   const read = (token: string) => {
-    if (token.startsWith('#')) return;
+    // a language tag or datatype belongs to the literal before it
+    if (/^(?:#|@.|\^\^)/.test(token)) return;
     const top = frames.at(-1);
     if (token === '{') {
       const silent = /^silent$/i.test(seen.at(-2) ?? '');
@@ -202,12 +241,14 @@ export function algoOptions(
         used: new Set(),
         graphalytics: false,
         pattern: false,
+        slots: ['subject'],
       });
     } else if (token === '}') {
       frames.pop();
     } else {
       const name = local(token);
       if (name) top?.used.add(name);
+      if (top) place(top, token, name);
       if (top && local(seen.at(-1)) === 'graphalytics') {
         top.graphalytics = /^["']*(?:true|1)["']*$/i.test(token);
       }
@@ -219,22 +260,27 @@ export function algoOptions(
   const last = seen.at(-1);
   const frame = frames.at(-1);
   if (!frame?.algo) {
-    return Object.entries(ALGO_SERVICES).map(([name, a]) => ({
+    const service =
+      /^service$/i.test(last ?? '') || /^service silent$/i.test(seen.slice(-2).join(' '));
+    const options = Object.entries(ALGO_SERVICES).map(([name, a]) => ({
       local: name,
-      kind: 'algorithm',
+      kind: 'algorithm' as const,
       detail: a.about,
     }));
+    return { options, vocabulary: !service };
   }
   // `algo:predicate (ex:knows algo:backward)` gives one predicate its own direction
   const listed = seen.at(-2) === '(' && local(seen.at(-3)) === 'predicate';
   const param = local(last);
   if (listed || (param !== null && Object.hasOwn(VALUES, param))) {
     const values = listed ? DIRECTIONS : VALUES[param!];
-    return values.map((v) => ({ local: v, kind: 'value', detail: 'value' }));
+    const options = values.map((v) => ({ local: v, kind: 'value' as const, detail: 'value' }));
+    return { options, vocabulary: false };
   }
   // directly after any other term of the namespace, no term of it fits
-  if (param !== null) return [];
-  // the rest of the block, up to its closing brace
+  if (param !== null) return { options: [], vocabulary: false };
+  // the rest of the block behind the parameter being typed, up to its closing brace
+  if (frame.slots.at(-1) !== 'item') frame.slots[frame.slots.length - 1] = 'object';
   const depth = frames.length;
   for (const [token] of after.matchAll(TOKEN)) {
     read(token);
@@ -257,7 +303,7 @@ export function algoOptions(
   }
   const free = (name: string) =>
     !refused.has(name) && (REPEATABLE.includes(name) || !frame.used.has(name));
-  return [
+  const options = [
     ...[...outputs, ...COMMON_OUTPUTS].map((name) => ({
       local: name,
       kind: 'output' as const,
@@ -267,4 +313,5 @@ export function algoOptions(
       ([name, detail]) => ({ local: name, kind: 'param' as const, detail }),
     ),
   ].filter((o) => free(o.local));
+  return { options, vocabulary: false };
 }
