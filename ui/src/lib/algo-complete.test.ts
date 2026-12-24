@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { CompletionContext } from '@codemirror/autocomplete';
-import { EditorState } from '@codemirror/state';
+import { CompletionContext, type CompletionResult } from '@codemirror/autocomplete';
+import { EditorState, type TransactionSpec } from '@codemirror/state';
 import { describe, expect, it } from 'vitest';
 import {
   ALGO_NS,
@@ -16,8 +16,8 @@ import { WELL_KNOWN, type PrefixMap } from './rdf';
 import { sparqlCompletions } from './sparql-lang';
 
 const ns = (p: string) => WELL_KNOWN[p];
-const at = (before: string, kind?: string) =>
-  algoOptions(before, ns)
+const at = (before: string, kind?: string, after = '') =>
+  algoOptions(before, after, ns)
     .filter((o) => !kind || o.kind === kind)
     .map((o) => o.local);
 
@@ -109,6 +109,47 @@ describe('algoOptions', () => {
     expect(at(`${call}algo:constructor `)).toEqual([]);
   });
 
+  it('leaves out explicit projection parameters beside a stored projection', () => {
+    const explicit = Object.keys(PROJECTION_PARAMS).filter((p) => p !== 'projection');
+    const named = at('{ SERVICE algo:wcc { [] algo:projection "people" ; ');
+    for (const p of explicit) expect(named).not.toContain(p);
+    expect(named).toEqual(expect.arrayContaining(['component', 'node', 'limit']));
+    for (const p of explicit) {
+      expect(at(`{ SERVICE algo:wcc { [] algo:${p} ?x ; `), p).not.toContain('projection');
+    }
+  });
+
+  it('keeps stored edges and a nested pattern of edges apart', () => {
+    const pattern = at('{ SERVICE algo:sssp { [] algo:start ?a ; ');
+    expect(pattern).toEqual(expect.arrayContaining(['end', 'edgeWeight', 'direction']));
+    for (const p of ['predicate', 'nodeClass', 'weight']) expect(pattern).not.toContain(p);
+    const stored = at('{ SERVICE algo:sssp { [] algo:predicate ex:p ; ');
+    expect(stored).toEqual(expect.arrayContaining(['predicate', 'weight', 'direction']));
+    for (const p of ['start', 'end', 'edgeWeight']) expect(stored).not.toContain(p);
+    const nested = at('{ SERVICE algo:sssp { { ?a ex:p ?b } [] ');
+    expect(nested).toContain('start');
+    for (const p of ['projection', 'predicate']) expect(nested).not.toContain(p);
+  });
+
+  it('offers triangles of clustering only outside of Graphalytics mode', () => {
+    const call = '{ SERVICE algo:clustering { [] ';
+    for (const on of ['true', '1', '"true"']) {
+      const options = at(`${call}algo:graphalytics ${on} ; `);
+      expect(options, on).not.toContain('triangles');
+      expect(options, on).toContain('coefficient');
+    }
+    expect(at(`${call}algo:graphalytics false ; `)).toContain('triangles');
+    expect(at(`${call}algo:triangles ?t ; `)).not.toContain('graphalytics');
+  });
+
+  it('reads the block behind the cursor, and no further', () => {
+    const call = '{ SERVICE algo:clustering { [] ';
+    expect(at(call, undefined, ' ; algo:graphalytics true }')).not.toContain('triangles');
+    expect(at(call, undefined, ' ; algo:projection "p" }')).not.toContain('predicate');
+    const outside = at(call, undefined, ' } SERVICE algo:wcc { [] algo:projection "p" } }');
+    expect(outside).toEqual(expect.arrayContaining(['predicate', 'projection']));
+  });
+
   it('ignores braces and names in strings, IRIs and comments', () => {
     const call = '{ SERVICE algo:kCore { [] ';
     expect(at(`${call}algo:projection "} algo:limit" ; # } algo:node\n `)).toEqual(
@@ -129,6 +170,22 @@ describe('completion in the editor', () => {
     sparqlCompletions({ prefixes: () => prefixes, vocab: () => [] })(
       new CompletionContext(EditorState.create({ doc }), doc.length, false),
     );
+  /** Take an option as the editor does, on a view reduced to its state. */
+  const accept = (doc: string, label: string) => {
+    const view = {
+      state: EditorState.create({ doc, selection: { anchor: doc.indexOf('|') } }),
+      dispatch(spec: TransactionSpec) {
+        this.state = this.state.update(spec).state;
+      },
+    };
+    const pos = doc.indexOf('|');
+    view.dispatch({ changes: { from: pos, to: pos + 1 } });
+    const ctx = new CompletionContext(view.state, pos, false);
+    const result = sparqlCompletions({ prefixes: () => WELL_KNOWN, vocab: () => [] })(ctx)!;
+    const option = result.options.find((o) => o.label === label)!;
+    (option.apply as (...a: unknown[]) => void)(view, option, result.from, pos);
+    return view.state;
+  };
   const labels = (doc: string, prefixes?: PrefixMap) =>
     complete(doc, prefixes)?.options.map((o) => o.label) ?? [];
 
@@ -144,6 +201,48 @@ describe('completion in the editor', () => {
     expect(labels(g)).toContain('g:wcc');
     expect(labels(`${g}wcc { [] g:`)).toContain('g:component');
     expect(labels('PREFIX algo: <http://ex.org/> SELECT * { SERVICE algo:')).toEqual([]);
+  });
+
+  it('asks again at the colon while a name is typed', () => {
+    // CodeMirror keeps a result while the typed text matches its anchored `validFor`
+    const type = (start: string, text: string) => {
+      let state = EditorState.create({ doc: start });
+      const source = sparqlCompletions({ prefixes: () => WELL_KNOWN, vocab: () => [] });
+      let result: CompletionResult | null = null;
+      return [...text].map((ch) => {
+        state = state.update({ changes: { from: state.doc.length, insert: ch } }).state;
+        const kept =
+          result && (result.validFor as RegExp).test(state.sliceDoc(result.from))
+            ? result
+            : source(new CompletionContext(state, state.doc.length, false));
+        result = kept;
+        const typed = kept ? state.sliceDoc(kept.from) : '';
+        return kept?.options.map((o) => o.label).filter((l) => l.startsWith(typed)) ?? [];
+      });
+    };
+    const service = type('SELECT * { SERVICE ', 'algo:p');
+    expect(service[3]).toEqual(['algo:']);
+    expect(service[4]).toHaveLength(15);
+    expect(service[5]).toEqual(['algo:pageRank']);
+    const value = type('SELECT * { SERVICE algo:wcc { [] algo:direction ', 'algo:f');
+    expect(value[4]).toEqual(['algo:forward', 'algo:backward', 'algo:undirected']);
+    expect(value[5]).toEqual(['algo:forward']);
+  });
+
+  it('declares the prefix inside a single-line query', () => {
+    const state = accept('PREFIX ex: <urn:ex:> SELECT * { SERVICE algo:pa| }', 'algo:pageRank');
+    const decl = `PREFIX algo: <${ALGO_NS}>`;
+    const head = `PREFIX ex: <urn:ex:> ${decl} SELECT * { SERVICE algo:pageRank`;
+    expect(state.doc.toString()).toBe(`${head} }`);
+    expect(state.selection.main.head).toBe(head.length);
+  });
+
+  it('is not misled by a declaration in a comment', () => {
+    const doc = '# PREFIX algo: <urn:other>\nSELECT * { SERVICE algo:pa';
+    expect(labels(doc)).toContain('algo:pageRank');
+    expect(accept(`${doc}| }`, 'algo:pageRank').doc.toString()).toContain(
+      `PREFIX algo: <${ALGO_NS}>\n`,
+    );
   });
 
   it('offers algo: among the prefixes', () => {

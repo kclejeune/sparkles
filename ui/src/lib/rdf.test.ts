@@ -6,7 +6,10 @@ import {
   displayTerm,
   isUpdate,
   localName,
+  declaredNamespaces,
+  declaredPrefixes,
   missingPrefixDecls,
+  prefixInsertion,
   queryKind,
   shorten,
   sparqlIri,
@@ -136,6 +139,52 @@ describe('query text analysis', () => {
       'PREFIX owl: <http://www.w3.org/2002/07/owl#>',
     ]);
     expect(addMissingPrefixes('ASK {}', WELL_KNOWN)).toBe('ASK {}');
+  });
+});
+
+describe('prefix declarations', () => {
+  it('are not read from comments, strings or names', () => {
+    for (const q of [
+      '# PREFIX algo: <urn:other>\nASK {}',
+      'ASK { ?s ?p "PREFIX algo: <urn:other>" }',
+      "ASK { ?s ?p 'PREFIX algo: <urn:other>' }",
+      'ASK { ?s ?p """a\n"PREFIX algo: <urn:other>""" }',
+      'ASK { ?s ?p "PREFIX algo: <urn:other>',
+      'ASK { ex:prefix algo:p <urn:other> }',
+    ]) {
+      expect([...declaredPrefixes(q)], q).toEqual([]);
+      expect(declaredNamespaces(q).size, q).toBe(0);
+    }
+    const commented = '# PREFIX owl: <urn:other>\nSELECT * { ?s a owl:Class }';
+    expect(missingPrefixDecls(commented, WELL_KNOWN)).toHaveLength(1);
+  });
+
+  it('are read around comments and after an IRI with a fragment', () => {
+    const q = 'BASE <urn:b#> PREFIX a: # one\n <urn:a#> prefix : <urn:e> PREFIX part:';
+    expect([...declaredNamespaces(q)]).toEqual([
+      ['a', 'urn:a#'],
+      ['', 'urn:e'],
+    ]);
+    expect([...declaredPrefixes(q)]).toEqual(['a', '', 'part']);
+  });
+
+  it('are inserted after the last one of the prologue', () => {
+    const insert = (q: string) => {
+      const c = prefixInsertion(q, 'x', 'urn:x');
+      return c && q.slice(0, c.from) + c.insert + q.slice(c.from);
+    };
+    const X = 'PREFIX x: <urn:x>';
+    expect(insert('ASK {}')).toBe(`${X}\nASK {}`);
+    expect(insert('PREFIX a: <urn:a>\nBASE <urn:b>\n\nASK {}')).toBe(
+      `PREFIX a: <urn:a>\nBASE <urn:b>\n${X}\n\nASK {}`,
+    );
+    expect(insert('PREFIX a: <urn:a> ASK {}')).toBe(`PREFIX a: <urn:a> ${X} ASK {}`);
+    expect(insert('PREFIX a: <urn:a>')).toBe(`PREFIX a: <urn:a>\n${X}\n`);
+    expect(insert('# c\nPREFIX a: <urn:a#> # d\nASK {}')).toBe(
+      `# c\nPREFIX a: <urn:a#> # d\n${X}\nASK {}`,
+    );
+    expect(insert('VERSION "1.2" ASK {}')).toBe(`VERSION "1.2" ${X} ASK {}`);
+    expect(insert(`${X} ASK {}`)).toBeNull();
   });
 });
 

@@ -640,8 +640,11 @@ which keeps X06 acceptance item A13 open.
 
 The query editor completes the `algo:` namespace by position. After `SERVICE` it offers
 the fifteen algorithms. Inside a call it offers the outputs and parameters that the
-algorithm takes, with their types and defaults, and it leaves out a parameter that the
-call already gives unless the parameter repeats. After `algo:direction`,
+algorithm takes, with their types and defaults. It reads the whole call around the cursor
+and leaves out a parameter that is already given, unless the parameter repeats, and those
+that the engine refuses beside it. A stored projection excludes the explicit projection
+parameters, stored edges exclude the variables of a nested pattern, and Graphalytics
+clustering excludes `algo:triangles`. After `algo:direction`,
 `algo:aggregate` and `algo:metric`, and in the list form of `algo:predicate`, it offers
 the accepted values. A prefix that the query declares takes precedence over the known
 prefixes. A unit test compares the editor's table with the names, outputs and parameters

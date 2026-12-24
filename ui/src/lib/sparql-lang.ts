@@ -21,7 +21,7 @@ import { EditorState, StateEffect, StateField, type Extension } from '@codemirro
 import { Decoration, EditorView, type DecorationSet } from '@codemirror/view';
 import { tags as t } from '@lezer/highlight';
 import { ALGO_NS, algoOptions } from './algo-complete';
-import { declaredNamespaces, declaredPrefixes, shorten, type PrefixMap } from './rdf';
+import { declaredNamespaces, prefixInsertion, shorten, type PrefixMap } from './rdf';
 
 export const KEYWORDS = [
   'BASE',
@@ -319,17 +319,10 @@ export type CompletionData = {
   vocab: () => string[];
 };
 
-/** Insert `PREFIX p: <ns>` at the top if the prefix is not declared yet. */
+/** Insert `PREFIX p: <ns>` in the prologue if the prefix is not declared yet. */
 function ensurePrefix(view: EditorView, prefix: string, ns: string) {
-  const doc = view.state.doc.toString();
-  if (declaredPrefixes(doc).has(prefix)) return;
-  // After the last existing PREFIX line, or at the very top.
-  let pos = 0;
-  const re = /^\s*(PREFIX|BASE)\b[^\n]*\n?/gim;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(doc)) && m.index === pos) pos = m.index + m[0].length;
-  const line = `PREFIX ${prefix}: <${ns}>\n`;
-  view.dispatch({ changes: { from: pos, insert: line } });
+  const changes = prefixInsertion(view.state.doc.toString(), prefix, ns);
+  if (changes) view.dispatch({ changes });
 }
 
 export function sparqlCompletions(data: CompletionData) {
@@ -382,7 +375,8 @@ export function sparqlCompletions(data: CompletionData) {
         }
         if (ns === ALGO_NS) {
           const before = ctx.state.sliceDoc(0, pn.from);
-          const terms = algoOptions(before, (p) => declared.get(p) ?? prefixes[p]);
+          const after = ctx.state.sliceDoc(ctx.pos).replace(/^[\wÀ-￿.-]+/, '');
+          const terms = algoOptions(before, after, (p) => declared.get(p) ?? prefixes[p]);
           for (const { local, kind, detail } of terms) {
             if (locals.has(local)) continue;
             options.push({
@@ -452,7 +446,8 @@ export function sparqlCompletions(data: CompletionData) {
           } satisfies Completion;
         }),
     ];
-    return { from, options, validFor: /^[\w:-]*$/ };
+    // A colon starts a prefixed name, whose options come from its namespace.
+    return { from, options, validFor: /^[\w-]*$/ };
   };
 }
 
