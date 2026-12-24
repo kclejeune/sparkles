@@ -20,6 +20,7 @@ export const WELL_KNOWN: Record<string, string> = {
   uom: 'http://www.opengis.net/def/uom/OGC/1.0/',
   spatial: 'http://jena.apache.org/spatial#',
   spatialF: 'http://jena.apache.org/function/spatial#',
+  algo: 'urn:x-sparkles:algo#',
 };
 
 export const RDF_TYPE = WELL_KNOWN.rdf + 'type';
@@ -234,7 +235,7 @@ export function literalText(t: Extract<Term, { type: 'literal' }>): string {
 /** Strip comments, strings and IRIs so keyword detection is not fooled by their contents. */
 export function stripQueryNoise(q: string): string {
   return q.replace(
-    /("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|(<[^<>"{}|^`\\\s]*>)|(#[^\n]*)/g,
+    /("""(?:\\[\s\S]|[^\\])*?"""|'''(?:\\[\s\S]|[^\\])*?'''|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|(<[^<>"{}|^`\\\s]*>)|(#[^\n]*)/g,
     (_m, str, iri) => (str ? '""' : iri ? '<>' : ''),
   );
 }
@@ -260,11 +261,54 @@ export function queryKind(
   return m ? (m[1].toUpperCase() as 'SELECT') : null;
 }
 
-/** Prefixes declared in the query text. */
+/**
+ * The text with comments as spaces and strings as quotes, both at their old length, so that
+ * offsets still hold. A string still being typed ends with its line, and a long one with the text.
+ */
+function maskQueryNoise(q: string): string {
+  return q.replace(
+    /("""(?:\\[\s\S]?|[^\\])*?(?:"""|$)|'''(?:\\[\s\S]?|[^\\])*?(?:'''|$)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|<[^<>"{}|^`\\\s]*>|(#[^\n]*)/g,
+    (m, str, comment) => (str ? '"'.repeat(m.length) : comment ? ' '.repeat(m.length) : m),
+  );
+}
+
+// `PREFIX p:`, with its namespace once that is written, and not a name such as `ex:prefix`
+const PREFIX_DECL = /(?<![\w?$:.@-])PREFIX\s+([\w.-]*):(?:\s*<([^<>\s]*)>)?/gi;
+
+/** Prefixes declared in the query text, outside comments and strings. */
 export function declaredPrefixes(q: string): Set<string> {
-  const out = new Set<string>();
-  for (const m of q.matchAll(/\bPREFIX\s+([\w.-]*):/gi)) out.add(m[1]);
+  return new Set([...maskQueryNoise(q).matchAll(PREFIX_DECL)].map((m) => m[1]));
+}
+
+/** The namespaces that the query declares, by prefix. */
+export function declaredNamespaces(q: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [, p, ns] of maskQueryNoise(q).matchAll(PREFIX_DECL)) if (ns != null) out.set(p, ns);
   return out;
+}
+
+/**
+ * The edit that declares `prefix`, or null when the query declares it already: after the last
+ * declaration of the prologue, on its own line unless the query goes on behind it.
+ */
+export function prefixInsertion(
+  q: string,
+  prefix: string,
+  ns: string,
+): { from: number; insert: string } | null {
+  if (declaredPrefixes(q).has(prefix)) return null;
+  const decl = `PREFIX ${prefix}: <${ns}>`;
+  const text = maskQueryNoise(q);
+  const next = /\s*(?:PREFIX\s+[\w.-]*:\s*<[^<>\s]*>|BASE\s+<[^<>\s]*>|VERSION\s+"+)/iy;
+  let end = 0;
+  while (next.test(text)) end = next.lastIndex;
+  if (end === 0) return { from: 0, insert: `${decl}\n` };
+  const eol = text.indexOf('\n', end);
+  // the mask hides a trailing comment, so the declaration goes behind it and not into it
+  if (text.slice(end, eol < 0 ? undefined : eol).trim()) return { from: end, insert: ` ${decl}` };
+  return eol < 0
+    ? { from: q.length, insert: `\n${decl}\n` }
+    : { from: eol + 1, insert: `${decl}\n` };
 }
 
 /** Prefixes used as `pfx:local` outside strings/IRIs/comments. */

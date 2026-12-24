@@ -5,9 +5,9 @@
 > **Phases:** The graph algorithms, projections, write-back runs and graph embeddings
 > are available. Algorithm lenses are available through [U10](U10-canvas-lenses.md).
 > A typed JVM handle exposes projection administration, query text, query execution,
-> statistics and write-back. The full Graphalytics harness, algorithm-name completion,
-> richer background progress and C23 writer integration remain. openCypher procedures
-> wait for [F01](F01-cypher.md).
+> statistics and write-back. The reference harness validates all six Graphalytics
+> algorithms, and the query editor completes algorithm names and parameters. C23 writer
+> integration remains, and openCypher procedures wait for [F01](F01-cypher.md).
 >
 > **User docs:** [Graph algorithms API](../API.md#graph-algorithms),
 > [usage](../USAGE.md#graph-algorithms) and [features](../search/README.md#search).
@@ -623,6 +623,33 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The Graphalytics reference harness covers all six algorithms at two levels. The Rust
+test of `sparkles-graph` calls the kernels, and the
+[reference adapter](../../testsuite/graphalytics/README.md) runs the same pinned example
+graphs through `SERVICE algo:` in a Sparkles binary. The adapter converts each graph to
+RDF with one edge predicate and weights on RDF 1.2 reifiers, and it compares every vertex
+under the benchmark's rules. BFS and CDLP match exactly, WCC matches as a partition, and
+PageRank, LCC and SSSP match within a relative error of 0.0001. All twelve comparisons
+pass on the directed and undirected examples. `algo:labelPropagation` returns a community
+as the position of its label's node in term id order, so the adapter pads vertex
+identifiers to a fixed width, which makes the smallest-label tie rule numeric. The harness
+is not the official Graphalytics driver, and it measures no time. The S and M class runs of
+§9 and the published comparison belong to the
+[benchmark coverage workstream](X06-benchmark-coverage.md#benchmark-gates-and-competitive-coverage-workstream),
+which keeps X06 acceptance item A13 open.
+
+The query editor completes the `algo:` namespace by position. After `SERVICE` it offers
+the fifteen algorithms. Inside a call it offers the outputs and parameters that the
+algorithm takes, with their types and defaults. It reads the whole call around the cursor
+and leaves out a parameter that is already given, unless the parameter repeats, and those
+that the engine refuses beside it. A stored projection excludes the explicit projection
+parameters, stored edges exclude the variables of a nested pattern, and Graphalytics
+clustering excludes `algo:triangles`. After `algo:direction`,
+`algo:aggregate` and `algo:metric`, and in the list form of `algo:predicate`, it offers
+the accepted values. A prefix that the query declares takes precedence over the known
+prefixes. A unit test compares the editor's table with the names, outputs and parameters
+in `algosvc.rs`, so a change to one side alone fails.
+
 The library's `Algorithms::stats_of` accepts the captured snapshot and resolved
 options. JVM, Python and Node.js transactions use this shared implementation.
 Python and Node.js also accept a historical selector on the dataset handle.
@@ -732,7 +759,7 @@ gaps listed under "Not built".
 The counter confinement, unit-weight sum, Graphalytics clustering, empty-result
 statistics, transaction projection-cache and operation-control repairs have targeted
 regression coverage. The review follow-ups of roadmap item 8 are resolved as the items
-below describe. The full Graphalytics harness and the other surfaces under "Not built" remain.
+below describe.
 
 * **Library.** `crates/sparkles-core/src/algo/` holds the algorithms on compressed
   sparse rows. `graph.rs` builds the projection, and the modules `pagerank`,
@@ -959,26 +986,12 @@ run and +0.4% to +0.9% in a repeat, within the noise of the measurement. The tab
 
 The JVM algorithm handle exposes eight operations: projection list, get, put and
 delete, query text, query execution, statistics and write-back. Write-back retains
-committed batches if a later batch fails. Its statistics inside a transaction run
-through a copy of the library's statistics code, and the Node.js and Python statistics
-read only the head. Roadmap item 8 tracks one library implementation for the
-bindings, together with further JVM algorithm surfaces and acceptance. See the [JVM outcome](P04-jvm-bindings/OUTCOME.md).
+committed batches if a later batch fails. See the [JVM outcome](P04-jvm-bindings/OUTCOME.md).
 
 **Not built.**
-* The full Graphalytics benchmark harness. A
-  [reference adapter](../../testsuite/graphalytics/README.md) prepares RDF and queries
-  for the two small official example graphs and compares saved BFS, WCC and PageRank
-  outputs with the pinned reference files. Its parser, identity and numerical negative
-  controls run without an engine. On 2026-10-22 a debug build of Sparkles matched all
-  six reference sets, which are BFS, WCC and PageRank on the directed and the undirected
-  example. This is a check of the three algorithms on two tiny graphs. It is not the
-  official Graphalytics driver or a certified result. The native Rust harness checks
-  all six algorithms against both examples and accepts external sorted weighted
-  EVLP files. Larger runs and X06 acceptance item A13 remain open.
-* The openCypher procedures, which wait for F01.
-* The web UI: colouring a graph view by community, and `algo:` completions in the
-  editor.
-* The routing of write-back through the writer of C23.
+* Graphalytics runs on the benchmark's S and M class graphs, under roadmap item 452.
+* The openCypher procedures, which wait for F01 under roadmap item 20.
+* The routing of write-back through the writer of C23, under roadmap item 36.
 
 ### Nonnegative weighted betweenness semantics
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the Graphalytics BFS, WCC and PageRank examples natively against a Sparkles binary
-# and compare every vertex with the pinned reference outputs. The binary defaults to
+# Run the six Graphalytics algorithms on both example graphs through SERVICE in a Sparkles
+# binary and compare every vertex with the pinned reference outputs. The binary defaults to
 # target/debug/sparkles. Results go to a new directory given as the second argument
 # (default: a fresh directory under .artifacts/graphalytics-native). Exit status is nonzero
 # when any engine run or comparison fails. See testsuite/graphalytics/README.md.
@@ -30,7 +30,7 @@ echo "revision $(git rev-parse HEAD)" | tee -a "$out/summary.txt"
 failed=0
 for case in example-directed example-undirected; do
   python3 scripts/graphalytics-reference.py prepare "$case" "$out/$case" > /dev/null
-  for alg in bfs wcc pr; do
+  for alg in bfs wcc pr cdlp lcc sssp; do
     dir="$out/$case"
     if timeout 120 "$bin" query --data "$dir/graph.nt" --query "$dir/$alg.rq" --results json \
       > "$dir/$alg.json" 2> "$dir/$alg.err" &&

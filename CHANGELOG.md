@@ -72,6 +72,10 @@
   Update, added remote branch relinking and archive clone transfers, restored snapshot
   text indexes from history-enabled backups, and added CSVW `strict` and `warn` error
   modes.
+- **Graphalytics reference harness and `algo:` completion (`8`).** Extended the
+  Graphalytics reference adapter and native runner to CDLP, LCC and weighted SSSP, so all
+  six algorithms are compared through `SERVICE algo:` on both example graphs, and added
+  query editor completion of graph algorithms, their parameters, outputs and values.
 - **Release gate replay and UI screenshots (`F8`, `F9` Part 1).** Added functional
   multi-dataset catalog recovery replay (`restore.py`) verifying branches, pinned C25
   evidence, paused C26 jobs, search indexes and changed grants alongside Demo 2.1 and

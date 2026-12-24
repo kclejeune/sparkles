@@ -52,7 +52,7 @@ This page consolidates the current technical and operational boundaries across a
 - Thai segmentation uses ICU and can differ from Java's dictionary. Restricted BM25F searches build a private in-memory index.
 - Large common offsets can erase differences in half precision. Affected builds may retain full precision and use more memory.
 - Unbounded multi-target paths and cycle-closing Yen spurs run one-sided, and weight ratios above 2²⁸ can hide ties.
-- Weighted betweenness requires finite positive weights, background write-back enforces deadlines, cancellation and arrival-order pool admission while the UI lacks algorithm completion, Sparkles omits openCypher, and native Graphalytics tests cover all six kernels (BFS, WCC, PageRank, CDLP, LCC, and SSSP) while full harness completion remains open.
+- Weighted betweenness requires finite positive weights, background write-back enforces deadlines, cancellation and arrival-order pool admission, and Sparkles omits openCypher. The Graphalytics reference harness validates all six algorithms on the two example graphs and has no runs on the benchmark's larger datasets.
 - `geo-epsg` covers part of EPSG. Datum shift grids must be supplied by the operator.
 - GeoSPARQL does not support GML solids, 3D constructions, exact curves, intersection-splitting line unions, or [Jena-compatible geometry mode](COMPARISON.md#geosparql).
 - Homonymous entities can collide in Ask; context chips seed entity linking when `groundAbout` is enabled, and pinned saved answers require unrestricted access when their backing reports or policy view cannot be verified.

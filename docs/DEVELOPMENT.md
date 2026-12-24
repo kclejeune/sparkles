@@ -1355,7 +1355,9 @@ ran. The batch gate does not run the check.
 The other GitHub workflows run on GitHub and not in either gate. Among them are the wheel
 tests on several CPython versions and the CI test shards.
 `scripts/gate/github-runs.py` prints the newest finished run of each workflow on `main`
-with the failed jobs of a failed run. `gate.sh` prints it before it starts and warns when
+with the failed jobs of a failed run. A workflow with scheduled runs gets a second line for
+those, so a push that skips CodeQL's Rust analysis does not hide a daily run in which it
+failed. `gate.sh` prints the report before it starts and warns when
 a run failed, and `GATE_GITHUB_RUNS=0` skips it. The nightly gate writes it to
 `github-runs.txt` beside its log and copies it to `GITHUB-FAILED` while a run failed. A
 failed run only warns and never changes either gate's exit status. A batch that fixes a
@@ -1458,7 +1460,8 @@ The binding workflows, `python-wheels.yml`, `node-packages.yml` and `jvm-binding
 run on pushes to `main` and pull requests that touch the binding or a crate it builds on,
 leaving out those crates' tests, benches and examples. Such a run builds the binding in
 the dev profile and tests it on Linux x86_64 only, in one job. The Node workflow also
-tracks the default-feature server and its dependencies for the remote client test. Shared
+tracks the default-feature server and its dependencies for the remote client test, which
+builds its debug server and runs in a second job beside the addon's. Shared
 core patch fixtures also trigger the Python wheel tests that read them. Pull requests also run
 the JVM compatibility matrix. The matrix and JAR assembly run in parallel after the native
 artifacts are available. Release tags and manual runs build and test every platform in the
@@ -1477,7 +1480,8 @@ Pushes and pull requests do not start Nix jobs. The [Nix](#nix) section describe
 
 The compile-heavy Linux x86_64 jobs take their runner label from the repository variable
 `SPARKLES_RUNNER_LARGE`. These jobs are Build tests, Clippy, the server candidate build and
-the branch builds of the JVM natives, the Node addon and the Python wheels. Checks, the
+the branch builds of the JVM natives, the Node addon, the Node client's test server and the
+Python wheels. Checks, the
 doctests, the test shards and the other Linux x86_64 binding jobs take theirs from
 `SPARKLES_RUNNER`. A job uses `ubuntu-24.04` when its variable is unset, for a fork pull
 request, for a binding release tag and for a manual run with **github-hosted** checked.

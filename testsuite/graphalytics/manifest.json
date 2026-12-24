@@ -1,7 +1,7 @@
 {
   "format": {
     "kind": "sparkles-graphalytics-reference",
-    "version": 1
+    "version": 2
   },
   "source": {
     "repository": "https://github.com/ldbc/ldbc_graphalytics",
@@ -14,6 +14,8 @@
       "directed": true,
       "edge_columns": 3,
       "bfs_source": 1,
+      "sssp_source": 1,
+      "cdlp_iterations": 2,
       "pagerank": {
         "iterations": 2,
         "damping": 0.85
@@ -30,6 +32,18 @@
         "wcc": {
           "path": "upstream/example-directed-WCC",
           "sha256": "f50ece1702d808407e491f2fba7b59fa573ef72829f0c222a3e614067355c00b"
+        },
+        "cdlp": {
+          "path": "upstream/example-directed-CDLP",
+          "sha256": "4c0590b1c9e12539958e2134309218b63b8afcdc24a7cd29f722ca811f95ec72"
+        },
+        "lcc": {
+          "path": "upstream/example-directed-LCC",
+          "sha256": "fc6a54f22cc532ac2232fd4c0f0818ed3a3d7a556af2ba471bfa75f3524804c4"
+        },
+        "sssp": {
+          "path": "upstream/example-directed-SSSP",
+          "sha256": "6b8cf83ec7d832f7dea5857339ed6f94bdf68516c01c6b07b91a773b990cd498"
         }
       },
       "vertices": {
@@ -50,6 +64,8 @@
       "directed": false,
       "edge_columns": 3,
       "bfs_source": 2,
+      "sssp_source": 2,
+      "cdlp_iterations": 2,
       "pagerank": {
         "iterations": 2,
         "damping": 0.85
@@ -66,6 +82,18 @@
         "wcc": {
           "path": "upstream/example-undirected-WCC",
           "sha256": "ee1cd81c6c1d86766778ced06619a260d94a8e99634b434fde681f63ade5bacc"
+        },
+        "cdlp": {
+          "path": "upstream/example-undirected-CDLP",
+          "sha256": "f58ed3bbca1e46a527af56bb498dcc2475c51f8192170972ba5f44149b4bfc36"
+        },
+        "lcc": {
+          "path": "upstream/example-undirected-LCC",
+          "sha256": "9fa6c7b2593d28c92ac56129c4cc066b67118b915cf902c164b703f99aab4656"
+        },
+        "sssp": {
+          "path": "upstream/example-undirected-SSSP",
+          "sha256": "d09357516b590b581a4e39b674d6c0424e9338a17fd484c0279fc7785e3b9f16"
         }
       },
       "vertices": {

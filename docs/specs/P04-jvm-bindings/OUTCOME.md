@@ -28,7 +28,7 @@ bundle. The collector checks the native digests across jars. A standalone Gradle
 consumer exercises the staged bundle on Java 17 and 21 before a signed,
 user-managed Central deployment. Item 58 retains public installation evidence.
 
-The JVM algorithm handle exposes projection list, get, put and delete, query text, query execution, statistics and write-back. Write-back uses batched commits and can retain earlier batches after a later failure. Further algorithm surfaces and acceptance remain under roadmap item 8.
+The JVM algorithm handle exposes projection list, get, put and delete, query text, query execution, statistics and write-back. Write-back uses batched commits and can retain earlier batches after a later failure. The [F14 outcome](../F14-graph-algorithms.md#outcome) records the completed v1 algorithm library, and roadmap item 463 covers further algorithms.
 
 **Delivered.** The initial implementation landed on 2026-10-03 on Linux x86_64.
 The integration and administration extension below follows on 2026-10-05. The initial
