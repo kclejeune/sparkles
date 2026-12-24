@@ -5552,6 +5552,59 @@ fn table_workers(limits: Option<&super::Limits>, len: usize) -> usize {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static REFUSE_FROZEN_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn spawn_frozen<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    job: impl FnOnce() + Send + 'scope,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(left) = REFUSE_FROZEN_AFTER.get() {
+        if left == 0 {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        REFUSE_FROZEN_AFTER.set(Some(left - 1));
+    }
+    std::thread::Builder::new()
+        .spawn_scoped(scope, job)
+        .map(|_| ())
+}
+
+/// A failed spawn consumes its closure. Keep the jobs in bounded stack
+/// slots and send only a shared reference, so the caller can take the
+/// same disjoint slices on refusal. The scope joins all accepted jobs.
+fn frozen_scope<F: FnOnce() + Send>(dispatch: impl FnOnce(&mut dyn FnMut(F))) {
+    let mut slots = [const { parking_lot::Mutex::new(None) }; MAX_TILES];
+    std::thread::scope(|scope| {
+        let mut slots = slots.iter_mut();
+        dispatch(&mut |job| {
+            let slot = slots.next().expect("at most MAX_TILES frozen jobs");
+            *slot.get_mut() = Some(job);
+            let slot = &*slot;
+            let run = move || {
+                let job = slot.lock().take().expect("one runner per frozen job");
+                job();
+            };
+            if spawn_frozen(scope, run).is_err() {
+                run();
+            }
+        });
+    });
+}
+
+fn frozen_chunks<T: Send>(items: &mut [T], workers: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let size = items.len().div_ceil(workers);
+    frozen_scope(|submit| {
+        for (i, chunk) in items.chunks_mut(size).enumerate() {
+            let f = &f;
+            submit(move || f(i * size, chunk));
+        }
+    });
+}
+
 fn exact_vec<T>(n: usize) -> Result<Vec<T>, Halt> {
     let mut v = Vec::new();
     v.try_reserve_exact(n)
@@ -5627,15 +5680,15 @@ fn frozen_group<T: Copy + Ord + Send + Sync>(
     out.resize(pairs.len(), pairs[0].1);
     offsets.resize(rows, [0; MAX_TILES + 1]);
     if !ordered {
-        std::thread::scope(|scope| {
+        frozen_scope(|submit| {
             for (part, hist) in pairs.chunks_mut(chunk).zip(&mut offsets) {
-                scope.spawn(move || partition_postings(part, width, hist));
+                submit(move || partition_postings(part, width, hist));
             }
         });
     }
     let pairs = &*pairs;
     let histograms = &offsets;
-    std::thread::scope(|scope| {
+    frozen_scope(|submit| {
         let mut tail = out.as_mut_slice();
         let mut base = 0;
         for (tile, hs) in heads.chunks_mut(width).enumerate() {
@@ -5656,7 +5709,7 @@ fn frozen_group<T: Copy + Ord + Send + Sync>(
             }
             let (dst, rest) = tail.split_at_mut(len);
             tail = rest;
-            scope.spawn(move || {
+            submit(move || {
                 if ordered {
                     for (i, &(k, value)) in pairs[base..base + len].iter().enumerate() {
                         let s = span(&mut hs[k as usize - lhs]);
@@ -5725,7 +5778,7 @@ fn finish_holder_rows(b: &mut super::horn::HolderBlocks, workers: usize) {
     b.r3_roles.resize(b.all.len(), 0);
     let size = n.div_ceil(workers);
     let (aa, ia) = (&b.all_at, &b.r4_at);
-    std::thread::scope(|scope| {
+    frozen_scope(|submit| {
         let mut all = b.all.as_mut_slice();
         let mut inverse = b.r4.as_mut_slice();
         let mut roles = b.r3_roles.as_mut_slice();
@@ -5744,7 +5797,7 @@ fn finish_holder_rows(b: &mut super::horn::HolderBlocks, workers: usize) {
             let inv = inverse
                 .split_off_mut(..(ia[end] - ia[first]) as usize)
                 .unwrap();
-            scope.spawn(move || {
+            submit(move || {
                 for k in 0..al.len() {
                     let j = first + k;
                     let start = (aa[j] - aa[first]) as usize;
@@ -5811,8 +5864,8 @@ fn sort_frozen<T: Ord + Send>(items: &mut [T], workers: usize) {
     let mid = items.len() / workers * left;
     items.select_nth_unstable(mid);
     let (a, b) = items.split_at_mut(mid);
-    std::thread::scope(|s| {
-        s.spawn(move || sort_frozen(a, left));
+    frozen_scope(|submit| {
+        submit(move || sort_frozen(a, left));
         sort_frozen(b, workers - left);
     });
 }
@@ -9845,72 +9898,19 @@ fn horn_index(
     // composes. A loop has a reflexive role, the role of a self-restriction, a link's role
     // when an at-most restriction identifies a predecessor with a successor, or a chain's
     // result. Without a selection the run composes every chain and prunes nothing.
-    let live_roles: Option<Vec<Role>> = if let Some((sel, _)) = selection.as_ref() {
-        // Both link sets include only actual successors and their counted
-        // inverses. The live set adds *all* inverses below, so their union
-        // gives the same closure without rereading and sorting every successor.
-        let mut v = links;
-        v.extend(later);
-        let mut scratch = CompScratch::default();
-        let mut scratch_guard = it.ranges.budget.as_ref().map(|bg| bg.scratch_guard());
-        let mut scratch_live = 0usize;
-        let tick = index_tick(assembly, stop);
-        let mut live_tick = |w: usize| tick(w);
-        let mut live_admit = |bytes: usize, grow: bool| -> Result<(), Halt> {
-            if bytes == 0 {
-                return Ok(());
-            }
-            if grow {
-                let next = scratch_live
-                    .checked_add(bytes)
-                    .ok_or(Halt::Memory(usize::MAX))?;
-                if let Some(g) = scratch_guard.as_mut() {
-                    g.grow(bytes).map_err(dt_fires_halt)?;
-                }
-                if limit.is_some_and(|l| next > l) {
-                    return Err(Halt::Memory(next));
-                }
-                scratch_live = next;
-            } else {
-                let drop_bytes = bytes.min(scratch_live);
-                scratch_live -= drop_bytes;
-                if let Some(g) = scratch_guard.as_mut() {
-                    g.release(drop_bytes);
-                }
-            }
-            Ok(())
-        };
-        for row in sel.comp.rows() {
-            live_tick(1)?;
-            let ts = sel.comp.resolve_pair_fallible(
-                row.left,
-                row.right,
-                &ix.roles.sup,
-                &mut scratch,
-                &mut live_admit,
-                &mut live_tick,
-            )?;
-            v.extend_from_slice(ts);
-        }
-        drop(scratch);
-        drop(scratch_guard);
-        v.extend(ix.roles.reflexive.iter().copied());
-        v.extend(it.nodes.iter().filter_map(|n| match *n {
-            Node::SelfLoop(r) => Some(r),
-            _ => None,
-        }));
-        let invs: Vec<Role> = v.iter().filter_map(|&r| ix.roles.inv(r)).collect();
-        v.extend(invs);
-        v.sort_unstable();
-        v.dedup();
-        Some(v)
+    let mut live_scratch = IndexScratch::new(ax, it, limit);
+    let over_live = if let Some((sel, _)) = selection.as_ref() {
+        Some(live_roles_over(
+            &ix.roles,
+            it,
+            links.into_iter().chain(later),
+            &sel.comp,
+            &mut live_scratch,
+            &mut index_tick(assembly, stop),
+        )?)
     } else {
         None
     };
-    // The roles with a live role under them, as a table: a transition's role is tested
-    // by lookups, where a scan of the live roles for each transition of a long chain's
-    // automaton is their product.
-    let over_live: Option<Vec<bool>> = live_roles.as_ref().map(|v| roles_over(&ix.roles, v));
     // the steps of one lookup in the role hierarchy, for the bound of a reduction
     let longest = ix.roles.sup.iter().map(Vec::len).max().unwrap_or(0);
     let sub_cost = super::horn::log_steps(longest);
@@ -10029,6 +10029,7 @@ fn horn_index(
             }
         }
     }
+    drop((over_live, live_scratch));
     let emitted_fresh_subs = if collect && !entries.is_empty() {
         match emit_automaton_subsumptions(
             it,
@@ -10367,7 +10368,7 @@ fn emit_automaton_subsumptions(
                 scratch.push_vec(&mut transitions, value, it)?;
             }
             if workers > 1 {
-                super::par_chunks_at(&mut transitions, workers, TILE_MIN, |at, rows| {
+                frozen_chunks(&mut transitions, workers, |at, rows| {
                     for (i, row) in rows.iter_mut().enumerate() {
                         *row = destination((at + i) as Role, &|| Ok(()))
                             .expect("infallible worker poll");
@@ -10573,6 +10574,69 @@ fn uncounted_roles(
         Ok(())
     };
     uncounted_roles_with(roles, counts, any, &mut |_, _| Ok(()), &mut tick)
+}
+
+/// Mark both orientations directly, including inverses already present in
+/// the counted links. Superrole rows are transitively closed, so a marked
+/// role never needs another scan. Its inverse still needs a separate check.
+fn live_roles_over(
+    roles: &Roles,
+    it: &Interner,
+    links: impl Iterator<Item = Role>,
+    comp: &CompIndex,
+    scratch: &mut IndexScratch<'_>,
+    tick: &mut impl FnMut(usize) -> Result<(), Halt>,
+) -> Result<Vec<bool>, Halt> {
+    let n = roles.sup.len().max(roles.inv.len());
+    scratch.grow(n * size_of::<bool>(), it)?;
+    let mut over = exact_vec(n)?;
+    over.resize(n, false);
+    let table_bytes = scratch.live;
+    let mut mark = |r: Role| {
+        for s in std::iter::once(r).chain(roles.inv(r)) {
+            if !over[s as usize] {
+                over[s as usize] = true;
+                if let Some(sup) = roles.sup.get(s as usize) {
+                    for &t in sup {
+                        over[t as usize] = true;
+                    }
+                }
+            }
+        }
+    };
+    for r in links.chain(roles.reflexive.iter().copied()) {
+        mark(r);
+    }
+    for &node in &it.nodes {
+        if let Node::SelfLoop(r) = node {
+            mark(r);
+        }
+    }
+    let mut pairs = CompScratch::default();
+    for row in comp.rows() {
+        tick(1)?;
+        let ts = comp.resolve_pair_fallible(
+            row.left,
+            row.right,
+            &roles.sup,
+            &mut pairs,
+            |bytes, grow| {
+                if grow {
+                    scratch.grow(bytes, it)
+                } else {
+                    scratch.release(bytes);
+                    Ok(())
+                }
+            },
+            &mut *tick,
+        )?;
+        for &t in ts {
+            mark(t);
+        }
+    }
+    drop(pairs);
+    scratch.sync_to(table_bytes, it)?;
+    Ok(over)
 }
 
 /// For each role, whether a role of `v` is under it, the roles of `v` included. The table
@@ -11748,7 +11812,7 @@ fn roles(
     // Reuse the stamp allocation for exact row lengths. Admit the rows in
     // role order before workers write them. No per-worker role bitmap.
     if workers > 1 {
-        super::par_chunks_at(&mut seen, workers, TILE_MIN, |at, chunk| {
+        frozen_chunks(&mut seen, workers, |at, chunk| {
             for (i, len) in chunk.iter_mut().enumerate() {
                 *len = short_closure((at + i) as Role, &direct, &mut [0; 16]).unwrap_or(0) as Role;
             }
@@ -11762,7 +11826,7 @@ fn roles(
             check(memory.grow(bytes))?;
             sup.push(exact_vec(len as usize)?);
         }
-        super::par_chunks_at(&mut sup, workers, TILE_MIN, |at, chunk| {
+        frozen_chunks(&mut sup, workers, |at, chunk| {
             for (i, row) in chunk.iter_mut().enumerate() {
                 let mut buf = [0; 16];
                 let len =
@@ -13952,6 +14016,74 @@ mod horn_subsumers_index_tests {
     }
 
     #[test]
+    fn live_roles_admit_counted_inverses_once_and_release_the_table() {
+        use crate::classify::{Limits, numeric::Budget};
+        let roles = Roles {
+            sup: vec![
+                vec![0],
+                vec![1, 6],
+                vec![2],
+                vec![3, 7],
+                vec![4, 8],
+                vec![5],
+                vec![6],
+                vec![7],
+                vec![8],
+                vec![9],
+            ],
+            inv: vec![1, 0, 3, 2, 5, 4, NO_ROLE, NO_ROLE, NO_ROLE, NO_ROLE],
+            ..Default::default()
+        };
+        let ax = Axioms::default();
+        let bytes = roles.sup.len() * size_of::<bool>();
+        for cap in [bytes - 1, bytes] {
+            let mut it = Interner::new();
+            let limits = Limits {
+                max_memory: Some(cap),
+                ..Default::default()
+            };
+            let budget = Budget::new(&limits, 0, None);
+            it.ranges.begin(budget.clone());
+            let mut scratch = IndexScratch::new(&ax, &it, limits.max_memory);
+            // Both successor sets already contain counted inverses. Role 4
+            // is uncounted, so only the live table adds its inverse.
+            let links = [0, 1].into_iter().chain([2, 3, 4]);
+            let over = live_roles_over(&roles, &it, links, &roles.comp, &mut scratch, &mut |_| {
+                Ok(())
+            });
+            if cap < bytes {
+                assert_eq!(over, Err(Halt::Memory(bytes)));
+                assert_eq!(budget.retained_storage(), (0, 0));
+            } else {
+                assert_eq!(over.unwrap(), roles_over(&roles, &[0, 1, 2, 3, 4, 5]));
+                assert_eq!(budget.peak(), bytes);
+                assert_eq!(budget.retained_storage(), (0, bytes));
+            }
+            drop(scratch);
+            assert_eq!(budget.retained_storage(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn frozen_chunks_run_refused_jobs_inline_after_a_launch() {
+        let caller = std::thread::current().id();
+        let mut items = vec![(0, None); 4 * TILE_MIN];
+        REFUSE_FROZEN_AFTER.set(Some(1));
+        frozen_chunks(&mut items, 4, |at, chunk| {
+            for (i, (value, thread)) in chunk.iter_mut().enumerate() {
+                assert!(thread.is_none());
+                *value = at + i;
+                *thread = Some(std::thread::current().id());
+            }
+        });
+        REFUSE_FROZEN_AFTER.set(None);
+        for (i, (value, thread)) in items.into_iter().enumerate() {
+            assert_eq!(value, i);
+            assert_eq!(thread.unwrap() == caller, i >= TILE_MIN);
+        }
+    }
+
+    #[test]
     fn frozen_postings_preserve_multiplicity_and_rollback() {
         use crate::classify::{Limits, numeric::Budget};
         let input: Vec<_> = (0..4099u32)
@@ -14122,8 +14254,10 @@ mod horn_subsumers_index_tests {
         let a = cold.horn.as_ref().unwrap();
         assert!(a.blocks.all.len() >= 2 * TILE_MIN && !a.body_exist.is_empty());
         assert!(diff_horn::supported(&cold));
-        for threads in [2, 4] {
+        for (threads, refuse_after) in [(2, None), (4, None), (4, Some(0))] {
+            REFUSE_FROZEN_AFTER.set(refuse_after);
             let ix = build(threads);
+            REFUSE_FROZEN_AFTER.set(None);
             assert_eq!(ix.heads, cold.heads);
             assert_eq!(ix.told, cold.told);
             assert_eq!(ix.conj, cold.conj);
