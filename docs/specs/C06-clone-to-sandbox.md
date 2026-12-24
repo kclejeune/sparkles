@@ -674,9 +674,10 @@ copy's and the link's were 35 MB.
 orphaned directories are reported with `409` rather than adopted, and `POST /$/datasets`
 has no `cloneFrom` alias. Question 3 is answered by `--max-clones`, which defaults to 2.
 
-**Related work.** Version-one archive transfer and remote relinking have landed (with
-cross-server failure and lineage qualification tracked under item 45). Branching and
-merging shipped separately as [F09](F09-branches-and-merges.md).
+**Related work.** Version-one archive transfer and remote relinking have landed;
+source-side export task deadline sharing, cancellable pre-import archive upload
+streaming and cross-server failure and lineage qualification remain tracked under item
+45. Branching and merging shipped separately as [F09](F09-branches-and-merges.md).
 
 **UI.** The dataset page's Clone dialog offers the type (persistent by default), all
 graphs or a chosen few (the source's graphs as checkboxes, plus typed IRIs and patterns),

@@ -48,7 +48,7 @@ This page consolidates the current technical and operational boundaries across a
 
 ## Search and AI
 
-- Entity search warms persistent branches in memory, builds a private index on demand for historical `at` reads and `inferences=true` queries, and splits tokens on spaces, punctuation, camel case, and digits.
+- Entity search warms persistent branches in memory, builds a private index on demand for historical `at`, pinned, and `no_cache` reads while live `inferences=true` searches reuse the shared branch index, and splits tokens on spaces, punctuation, camel case, and digits.
 - Thai segmentation uses ICU and can differ from Java's dictionary. Restricted BM25F searches build a private in-memory index.
 - Large common offsets can erase differences in half precision. Affected builds may retain full precision and use more memory.
 - Unbounded multi-target paths and cycle-closing Yen spurs run one-sided, and weight ratios above 2²⁸ can hide ties.

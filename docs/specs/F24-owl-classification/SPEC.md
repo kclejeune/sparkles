@@ -13546,8 +13546,9 @@ controlled solely through explicit options and budgets.
 ### Core Horn memory, parallelism and projection improvements (Rounds 1–2)
 
 Two rounds of Core Horn saturation and projection work (`7b769a067`, `8f4d5b704..0a6309747`,
-`bbbd169b6..4df54f5e9`) lowered classification heap use and parallelized projection and
-index-building work without altering taxonomies or strict completeness semantics:
+`bbbd169b6..4df54f5e9`) tightened memory accounting, compacted witness and marking
+representations, and parallelized projection and index-building work without altering
+taxonomies or strict completeness semantics:
 
 - **Role-shape masks and parallel projection (`7b769a067`, `8f4d5b704`, `8272f0d57`,
   `c30452243`).** Mixed R3/R4 holder blocks pack positional role-shape masks into `u32`

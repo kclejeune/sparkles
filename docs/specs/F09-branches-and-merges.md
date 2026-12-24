@@ -1940,24 +1940,30 @@ leaves the existing value unchanged, as
 Tier 5, [ROADMAP](../ROADMAP.md)).
 
 * **`sparkles branch relink --server` (landed).** `crates/sparkles-server/src/cli/commands/branch.rs`
-  supports `--server URL --dataset DS` (mutually exclusive with `--loc`) using saved login
-  and `--token`, dispatches `POST /$/branches/{ds}/{name}/relink` with
-  `Prefer: respond-async`, follows the `relink` task with progress and prints the
-  `RelinkResult` in text and JSON forms.
-* **Cross-server clones and archive transfer (landed; qualification open).**
+  supports `--server URL --dataset DS` (with `--loc` taking precedence when both are
+  passed) using `SPARKLES_TOKEN` or saved credentials, dispatches
+  `POST /$/branches/{ds}/{name}/relink` with `Prefer: respond-async`, follows the
+  `relink` task with progress and prints the `RelinkResult` in text and JSON forms.
+* **Cross-server clones and archive transfer (partially landed).**
   `GET /$/export/{ds}?branch=&at=` streams the version-one archive (JSON header,
   length-delimited RDF Thrift blocks with stored blank-node labels, quad count and SHA-256
   trailer), `sparkles export` writes archives from `--server` or `--loc`,
   `sparkles clone --from-archive ds.spkx --to DIR` builds an offline database directory,
   and `POST /$/datasets/{ds}/clone` accepts both `remote` sources and archive request
-  bodies as cancellable tasks (`store/clone/archive.rs`, `datasets.rs`). Trailers, hash
-  digests and unknown required versions are checked before destination publication so
-  interrupted, corrupt or cancelled transfers publish no dataset.
+  bodies (`store/clone/archive.rs`, `datasets.rs`). Trailers, hash digests and unknown
+  required versions are checked before destination publication so interrupted, corrupt or
+  cancelled transfers publish no dataset.
 
-Remaining qualification under item 45 compares a clone of a chosen branch and commit from
-server A to server B through `remote` and through an archive file against offline
-operations, verifying quads, stored blank-node labels, prefixes, configuration,
-`forkedFrom` lineage and failure handling across servers.
+Remaining work under item 45:
+
+* Run `GET /$/export/{ds}` as a source-side export task sharing the clone's deadline
+  rather than streaming under the server's default request timeout (`datasets.rs`).
+* Make archive upload streaming cancellable under the destination task instead of
+  staging the upload to completion before the cancellable destination import task starts.
+* Qualify a clone of a chosen branch and commit from server A to server B through
+  `remote` and through an archive file against offline operations, verifying quads,
+  stored blank-node labels, prefixes, configuration, `forkedFrom` lineage and failure
+  handling across servers.
 
 #### Git sync and remotes workstream
 
