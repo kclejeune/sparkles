@@ -2145,6 +2145,16 @@ impl PermIndex {
     /// Both mapped queries and positional statistics reads must verify the
     /// segment codec and restore grid labels after decoding each frame.
     pub(crate) fn decode_block_column(&self, b: usize, c: usize, bytes: &[u8]) -> Result<Col> {
+        self.decode_block_column_with(b, c, bytes, decode_frame_into)
+    }
+
+    fn decode_block_column_with(
+        &self,
+        b: usize,
+        c: usize,
+        bytes: &[u8],
+        mut decode: impl FnMut(&[u8], &mut [u64]) -> Result<()>,
+    ) -> Result<Col> {
         let m = &self.blocks[b];
         let d = &self.segs;
         let PhysicalColumn(c) = self.physical_column(c);
@@ -2161,7 +2171,7 @@ impl PermIndex {
                 ))
             })?;
             d.check_codec(b, frame)?;
-            decode_frame_into(frame, out)?;
+            decode(frame, out)?;
             ranges::restore(out, self.shift);
             at += len;
         }

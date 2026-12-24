@@ -226,6 +226,36 @@ impl Bucket {
     }
 }
 
+// The four decoded columns and up to ten LZ4 bytes per row fit the
+// workspace checked by open. Never leave its scratch in the reader thread.
+fn seed_block(
+    seed: &PermIndex,
+    b: usize,
+    scratch: &mut Vec<u8>,
+    check: impl Fn() -> Result<()>,
+) -> Result<Block> {
+    let mapping = seed.mapping(b)?;
+    let rows = seed.blocks[b].rows as usize;
+    let mut cols = std::array::from_fn(|_| empty_col());
+    for (c, col) in cols.iter_mut().enumerate() {
+        check()?;
+        let (start, len) = seed.column_span(b, seed.physical_column(c));
+        let bytes = mapping
+            .get(start..start + len)
+            .ok_or_else(|| bad("seed column bounds"))?;
+        *col = seed.decode_block_column_with(b, c, bytes, |frame, out| {
+            check()?;
+            if bp128::tagged(frame) {
+                bp128::decode(frame, out)
+            } else {
+                decode_frame_with_scratch(frame, out, scratch)
+            }
+        })?;
+        crate::ioacct::column_decoded(seed.perm, rows, len);
+    }
+    Ok(Block { cols, rows })
+}
+
 // Walk in cut order on equal keys. The first operation is checked against
 // the actual seed and every subsequent one against the previous result.
 fn derive(
@@ -234,12 +264,13 @@ fn derive(
     runs: &[Arc<Mapped>],
     mut cursor: [usize; MAX_RUNS],
     stop: [usize; MAX_RUNS],
+    scratch: &mut Vec<u8>,
     check: impl Fn() -> Result<()>,
 ) -> Result<Bucket> {
     let block = if seed.blocks.is_empty() {
         None
     } else {
-        Some(seed.decode_block(b)?)
+        Some(seed_block(seed, b, scratch, &check)?)
     };
     let mut row = 0;
     let mut result = Bucket {
@@ -323,7 +354,9 @@ pub(super) fn open<C: BudgetControl>(
         .saturating_add(edits.saturating_mul(128));
     charge.reserve(bound)?;
     control.charge(bound)?;
-    control.check((BLOCK_ROWS * 64) as u64)?;
+    let workspace = (BLOCK_ROWS * 64) as u64;
+    control.check(workspace)?;
+    let mut scratch = Vec::new();
     let mut outputs = Vec::new();
     let mut blocks = Vec::new();
     let mut segs = Segments::empty();
@@ -363,7 +396,9 @@ pub(super) fn open<C: BudgetControl>(
             if let Some(plan) = cached {
                 Some(plan)
             } else {
-                let plan = Arc::new(derive(&seed, b, &runs, cursor, stop, || control.check(0))?);
+                let plan = Arc::new(derive(&seed, b, &runs, cursor, stop, &mut scratch, || {
+                    control.check(workspace)
+                })?);
                 if let Some(key) = key {
                     let mut plans = PLANS.lock();
                     if plans.len() >= plans.capacity() {
@@ -413,6 +448,8 @@ pub(super) fn open<C: BudgetControl>(
             });
         }
     }
+    // Release the decode workspace before charging the retained counters.
+    drop(scratch);
     if rows != expected {
         return Err(bad("logical run rows"));
     }

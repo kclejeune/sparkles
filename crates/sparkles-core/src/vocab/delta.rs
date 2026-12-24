@@ -928,12 +928,27 @@ impl DeltaVocab {
         self.len() == 0
     }
     pub fn get(&self, id: u64) -> Option<Vec<u8>> {
-        self.inner.read().get(id).map(|k| {
-            #[cfg(test)]
-            DELTA_KEY_COPIES.with(|n| n.set(n.get() + 1));
-            k.to_vec()
-        })
+        self.inner.read().get(id).map(Self::copy_key)
     }
+
+    fn copy_key(key: &[u8]) -> Vec<u8> {
+        #[cfg(test)]
+        DELTA_KEY_COPIES.with(|n| n.set(n.get() + 1));
+        key.to_vec()
+    }
+
+    pub(crate) fn get_admitted(
+        &self,
+        id: u64,
+        admit: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.with_unlocked_key(id, |key| {
+            admit(key.len())?;
+            Ok(Self::copy_key(key))
+        })
+        .transpose()
+    }
+
     /// Pin the immutable key and release the dictionary lock before calling
     /// code that may reserve memory or re-enter the writer.
     pub fn with_unlocked_key<R>(&self, id: u64, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
@@ -1306,7 +1321,7 @@ thread_local! {
     static DELTA_KEY_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(all(test, feature = "geo"))]
+#[cfg(all(test, any(unix, feature = "geo")))]
 pub(crate) fn delta_key_copies() -> usize {
     DELTA_KEY_COPIES.with(|n| n.get())
 }

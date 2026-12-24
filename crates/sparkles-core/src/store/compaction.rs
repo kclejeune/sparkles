@@ -5662,8 +5662,40 @@ mod tests {
         assert!(!pub_dir.path().join("tmp").exists());
     }
 
+    // Writer selection is process-wide. Re-run only this test in a fresh
+    // process when the invoking suite selected the other profile.
+    fn in_writer_profile(partitioned: bool) -> bool {
+        if *crate::format6::runs::WRITE == partitioned && !*crate::format6::WRITE_DEFAULT_GSPO {
+            return true;
+        }
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("SPARKLES_FORMAT7_LSM", if partitioned { "1" } else { "0" })
+                .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "0")
+                .status()
+                .unwrap()
+                .success()
+        );
+        false
+    }
+
     #[test]
     fn streaming_full_pre_admits_delta_keys_and_enforces_binding_private_memory_budget() {
+        if in_writer_profile(false) {
+            private_compaction_budget(false);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn format7_private_partitioned_builder_obeys_binding_budget() {
+        if in_writer_profile(true) {
+            private_compaction_budget(true);
+        }
+    }
+
+    fn private_compaction_budget(partitioned: bool) {
         let limit = Arc::new(std::sync::atomic::AtomicU64::new(64 << 20));
         let live = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -5718,14 +5750,45 @@ mod tests {
                 None,
             )])
             .unwrap();
-        // Compact once under generous limit so quads move into a non-empty base generation.
+        if partitioned {
+            // The smallest partitioned plan requires a 128 MiB parent grant.
+            let opts = CompactOptions {
+                partial: Some(PartialMode::Off),
+                force_reference_full: true,
+                ..Default::default()
+            };
+            let before = live.load(Ordering::SeqCst);
+            assert!(matches!(
+                store.compact_with(&opts),
+                Err(Error::BudgetExceeded(_))
+            ));
+            assert_eq!(live.load(Ordering::SeqCst), before);
+            limit.store(256 << 20, Ordering::SeqCst);
+            assert!(matches!(
+                store.compact_with(&CompactOptions {
+                    max_memory_bytes: Some(64 << 20),
+                    ..opts
+                }),
+                Err(Error::BudgetExceeded(_))
+            ));
+            assert_eq!(live.load(Ordering::SeqCst), before);
+        }
+        // A generous parent admits the bounded partitioned reference builder.
         store
             .compact_with(&CompactOptions {
+                force_reference_full: partitioned,
                 partial: Some(PartialMode::Off),
                 ..Default::default()
             })
             .unwrap();
 
+        if partitioned {
+            assert_eq!(
+                store.snapshot().generation.meta.format_version,
+                crate::format6::runs::VERSION
+            );
+            assert!(peak.load(Ordering::SeqCst) >= 128 << 20);
+        }
         // Insert an oversized 512 KiB live delta literal under the generous limit.
         let big = "x".repeat(512 << 10);
         crate::sparql::update::update(
@@ -5763,13 +5826,16 @@ mod tests {
         assert_eq!(
             live.load(Ordering::SeqCst),
             live_before,
-            "streaming compaction must release all leased bytes on failure"
+            "compaction must release all leased bytes on failure"
         );
     }
 
     #[test]
     fn streaming_full_mixed_heuristic_and_binding_never_bypasses_and_preserves_store_opts_contract()
     {
+        if !in_writer_profile(false) {
+            return;
+        }
         // 1. A small sort and a binding compaction limit
         // must NOT bypass into the unadmitted reference builder.
         let dir = tempfile::tempdir().unwrap();

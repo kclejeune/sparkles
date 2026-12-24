@@ -1278,7 +1278,15 @@ mod format7_regressions {
     use crate::store::CompactOptions;
 
     fn run(test: impl FnOnce(&Path, Store)) {
-        if !*crate::format6::runs::WRITE {
+        run_seed("<urn:s> <urn:p> 0,1,2 .", false, test)
+    }
+
+    fn run_seed(seed: &str, lz4: bool, test: impl FnOnce(&Path, Store)) {
+        if !*crate::format6::runs::WRITE
+            || (lz4
+                && std::env::var_os("SPARKLES_FORMAT6_BP128").as_deref()
+                    == Some(std::ffi::OsStr::new("1")))
+        {
             let thread = std::thread::current();
             let name = thread.name().unwrap();
             assert!(
@@ -1295,7 +1303,7 @@ mod format7_regressions {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let store = Store::open(root, Default::default()).unwrap();
-        load(&store, "<urn:s> <urn:p> 0,1,2 .");
+        load(&store, seed);
         upd(&store, "INSERT DATA { <urn:s> <urn:p> 3 }");
         assert_eq!(
             store.compact_with(&Default::default()).unwrap().mode,
@@ -1499,6 +1507,111 @@ mod format7_regressions {
     #[test]
     fn virtual_gspo_rejects_named_edits() {
         corrupt_run(3, Id::bnode(1));
+    }
+
+    #[test]
+    fn binding_fold_refuses_before_delta_key_copy() {
+        run(|_, store| {
+            // The 128 MiB plan permits 8 MiB of keys per row. Even a literal
+            // that fits alone exceeds that allowance alongside the base keys.
+            let mut txn = store.write();
+            let s = txn.lookup_key(&crate::id::iri_key("urn:s")).unwrap();
+            let p = txn.lookup_key(&crate::id::iri_key("urn:p")).unwrap();
+            let mut key = vec![b'x'; 8 << 20];
+            key[0] = b'"';
+            *key.last_mut().unwrap() = crate::id::KEY_SEP;
+            let object = txn.intern_key(&key).unwrap();
+            assert_eq!(object.tag(), crate::id::Tag::Delta);
+            txn.insert([s, p, object, Id::DEFAULT_GRAPH]).unwrap();
+            txn.commit().unwrap();
+
+            // Run the snapshot writer here so the thread-local counter sees
+            // the copy. Ordinary compaction dispatches it to a pool worker.
+            let tmp = tempfile::tempdir().unwrap();
+            let builder = crate::builder::Builder::new(
+                tmp.path(),
+                crate::builder::BuildOptions::new().with_memory_budget(128 << 20),
+            )
+            .unwrap();
+            let before = crate::vocab::delta::delta_key_copies();
+            let result =
+                crate::store::write_snapshot(&builder, &store.snapshot(), None, |_| Ok(true), &[]);
+            assert!(matches!(result, Err(Error::BudgetExceeded(_))));
+            assert_eq!(crate::vocab::delta::delta_key_copies(), before);
+            drop(builder);
+
+            let result = store.compact_with(&CompactOptions {
+                max_memory_bytes: Some(128 << 20),
+                ..Default::default()
+            });
+            assert!(matches!(result, Err(Error::BudgetExceeded(_))));
+        });
+    }
+
+    fn seal_run(root: &Path, store: Store) -> (Store, crate::history::At, String) {
+        let name = store.snapshot().generation.name.clone();
+        let at = crate::history::At::Commit(store.head_commit().seq);
+        store
+            .set_retention(Retention {
+                keep_commits: Some(4),
+                ..Default::default()
+            })
+            .unwrap();
+        upd(&store, "INSERT DATA { <urn:s> <urn:p> 4 }");
+        // A new seed cannot keep the old generation's weak splice plans alive.
+        store
+            .compact_with(&CompactOptions {
+                partial: Some(crate::store::PartialMode::Off),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+        (Store::open(root, Default::default()).unwrap(), at, name)
+    }
+
+    #[test]
+    fn warm_history_charges_directory_fences() {
+        let seed = format!(r#"<urn:s> <urn:p> "{}" ."#, "x".repeat(256 << 10));
+        run_seed(&seed, false, |root, store| {
+            let (store, at, name) = seal_run(root, store);
+            let opts = HistoryOptions::default();
+            let (warm, _) = store.snapshot_at(&at, &opts).unwrap();
+            assert_eq!(warm.generation.name, name);
+            let directory = warm.generation.meta.directory.as_ref().unwrap();
+            assert_eq!(directory.layout.as_ref().unwrap().runs.len(), 1);
+            let fence = directory.partitions[0].first.len() as u64;
+            assert!(fence >= 512 << 10);
+            let minimum = warm.generation.vocab.resident_bytes() + fence;
+            let (_, _, charge) = store
+                .snapshot_at_limited_bytes(&at, &opts, 128 << 20)
+                .unwrap();
+            assert!(charge >= minimum, "{charge} < {minimum}");
+            assert!(matches!(
+                store.snapshot_at_limited(&at, &opts, minimum - 1),
+                Err(Error::BudgetExceeded(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn cold_recipe_open_leaves_thread_scratch_empty() {
+        run_seed("<urn:s> <urn:p> 0,1,2 .", true, |root, store| {
+            let (store, at, name) = seal_run(root, store);
+            std::thread::spawn(move || {
+                assert_eq!(crate::index::raw_capacity(), 0);
+                let (cold, _) = store
+                    .snapshot_at_limited(&at, &HistoryOptions::default(), 64 << 20)
+                    .unwrap();
+                assert_eq!(cold.generation.name, name);
+                assert_ne!(cold.generation.cold_bytes, 0);
+                let dir = cold.generation.meta.directory.as_ref().unwrap();
+                assert_eq!(dir.layout.as_ref().unwrap().runs.len(), 1);
+                assert_eq!(dir.permutations.spo[0].codec, crate::format6::Codec::Lz4);
+                assert_eq!(crate::index::raw_capacity(), 0);
+            })
+            .join()
+            .unwrap();
+        });
     }
 
     #[test]

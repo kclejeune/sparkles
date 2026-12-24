@@ -343,6 +343,73 @@ impl Codec {
 }
 
 impl Directory {
+    /// The boxed directory owns these allocations independently of the
+    /// opened vocabulary, range mappings and run views. Charge each allocation
+    /// through the reader's checked accumulator without building a file list.
+    pub(crate) fn charge_retained(&self, budget: &mut impl BudgetControl) -> Result<()> {
+        fn vector<T>(items: &Vec<T>, budget: &mut impl BudgetControl) -> Result<()> {
+            let bytes = items
+                .capacity()
+                .checked_mul(size_of::<T>())
+                .ok_or_else(|| bad("directory capacity overflow"))?;
+            budget.charge(bytes as u64)
+        }
+        budget.charge(size_of::<Self>() as u64)?;
+        for file in [
+            Some(&self.stats),
+            self.stats_binary.as_ref(),
+            self.patterns_file.as_ref(),
+            self.reifiers_file.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            budget.charge(file.sha256.capacity() as u64)?;
+        }
+        if let Some(layout) = &self.layout {
+            vector(&layout.runs, budget)?;
+            for run in &layout.runs {
+                budget.charge(run.file.sha256.capacity() as u64)?;
+            }
+        }
+        vector(&self.partitions, budget)?;
+        for p in &self.partitions {
+            budget.charge(p.first.capacity() as u64)?;
+            budget.charge(p.last.capacity() as u64)?;
+            for file in [
+                Some(&p.dat),
+                Some(&p.off),
+                Some(&p.idx),
+                p.fsst.as_ref(),
+                p.num.as_ref(),
+                p.ids.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                budget.charge(file.sha256.capacity() as u64)?;
+            }
+        }
+        let perms = &self.permutations;
+        for ranges in [
+            &perms.spo,
+            &perms.sop,
+            &perms.pso,
+            &perms.pos,
+            &perms.osp,
+            &perms.ops,
+            &perms.gspo,
+        ] {
+            vector(ranges, budget)?;
+            for range in ranges {
+                for file in [&range.dat, &range.meta, &range.seg] {
+                    budget.charge(file.sha256.capacity() as u64)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn has_packed_ranges(&self) -> bool {
         Perm::ALL.into_iter().any(|p| {
             self.permutations

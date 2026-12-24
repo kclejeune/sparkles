@@ -520,6 +520,9 @@ impl super::Generation {
             budget.charge(perm.resident_bytes())?;
         }
         let meta = &self.meta;
+        if let Some(directory) = &meta.directory {
+            directory.charge_retained(&mut budget)?;
+        }
         budget.charge(
             meta.created.capacity() as u64
                 + meta.features.capacity() as u64 * std::mem::size_of::<String>() as u64

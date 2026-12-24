@@ -2496,14 +2496,21 @@ impl Encoder<'_> {
         Id::local(self.keys.id(&self.iri_buf) as u64).0
     }
 
+    /// Snapshot reconstruction shares the encoder's per-row allowance.
+    /// Check it before growing any input buffer as well as before interning.
+    pub(crate) fn check_row_bytes(&self, bytes: usize) -> Result<()> {
+        let limit = self.b.memory.key_bytes.min(32 << 20);
+        if bytes > limit {
+            return Err(memory::exceeded(limit, bytes));
+        }
+        Ok(())
+    }
+
     // Four slots are an upper bound on both new keys and wide values.
     // Flush before resolving the first local id, never half-way through a row.
     fn prepare(&mut self, bytes: usize) -> Result<()> {
         let plan = self.b.memory;
-        let row_limit = plan.key_bytes.min(32 << 20);
-        if bytes > row_limit {
-            return Err(memory::exceeded(row_limit, bytes));
-        }
+        self.check_row_bytes(bytes)?;
         if self.keys.bytes() + bytes > plan.key_bytes
             || self.keys.len() + 4 > plan.entries
             || self.quads.wide.len() + 4 > plan.entries

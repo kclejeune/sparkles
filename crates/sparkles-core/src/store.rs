@@ -12559,20 +12559,41 @@ fn write_snapshot_with_runs(
     // Cache bytes, never encoder-local IDs, which expire at every batch flush.
     let mut keys: [Vec<u8>; 4] = Default::default();
     let mut previous = [Id::UNDEF; 4];
+    let poll = || -> Result<()> {
+        if let Some(check) = check {
+            check()?;
+        }
+        Ok(())
+    };
     let mut push = |q: &[Id; 4]| -> Result<()> {
+        // Retire every stale allocation first. A later slot may have held
+        // a large key that no longer belongs to this row.
+        for i in 0..4 {
+            if previous[i] != q[i] {
+                keys[i] = Vec::new();
+            }
+        }
+        let mut held = keys.iter().map(Vec::capacity).sum::<usize>();
+        let generation = &snap.generation;
         for (i, id) in q.iter().enumerate() {
             if previous[i] == *id {
                 continue;
             }
             previous[i] = *id;
-            if matches!(id.tag(), Tag::Vocab | Tag::Delta) {
-                keys[i] = snap
-                    .key(*id)
-                    .ok_or_else(|| Error::Corrupt(format!("dangling id {id:?}")))?
-                    .into_owned();
-            } else {
-                keys[i].clear();
+            let admit = |bytes| enc.check_row_bytes(held.saturating_add(bytes));
+            keys[i] = match id.tag() {
+                Tag::Vocab => generation.vocab.get_owned_with_controlled(
+                    generation.vocab.rank_or_end(*id).0,
+                    |old, new| admit(old.saturating_add(new)),
+                    admit,
+                    |_| poll(),
+                    Ok,
+                )?,
+                Tag::Delta => generation.dvocab.get_admitted(id.payload(), admit)?,
+                _ => continue,
             }
+            .ok_or_else(|| Error::Corrupt(format!("dangling id {id:?}")))?;
+            held += keys[i].capacity();
         }
         let slot = |i: usize| {
             if keys[i].is_empty() {
@@ -12582,12 +12603,6 @@ fn write_snapshot_with_runs(
             }
         };
         enc.push_slots([slot(0), slot(1), slot(2), slot(3)])
-    };
-    let poll = || -> Result<()> {
-        if let Some(check) = check {
-            check()?;
-        }
-        Ok(())
     };
     let inputs = RunPoll::new(&poll);
     let mut each = |q: &[Id; 4]| -> Result<()> {
