@@ -20,6 +20,7 @@ export const WELL_KNOWN: Record<string, string> = {
   uom: 'http://www.opengis.net/def/uom/OGC/1.0/',
   spatial: 'http://jena.apache.org/spatial#',
   spatialF: 'http://jena.apache.org/function/spatial#',
+  algo: 'urn:x-sparkles:algo#',
 };
 
 export const RDF_TYPE = WELL_KNOWN.rdf + 'type';
@@ -264,6 +265,13 @@ export function queryKind(
 export function declaredPrefixes(q: string): Set<string> {
   const out = new Set<string>();
   for (const m of q.matchAll(/\bPREFIX\s+([\w.-]*):/gi)) out.add(m[1]);
+  return out;
+}
+
+/** The namespaces that the query declares, by prefix. */
+export function declaredNamespaces(q: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const m of q.matchAll(/\bPREFIX\s+([\w.-]*):\s*<([^<>\s]*)>/gi)) out.set(m[1], m[2]);
   return out;
 }
 

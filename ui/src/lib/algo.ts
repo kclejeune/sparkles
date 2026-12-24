@@ -4,10 +4,11 @@
 // `keep`, in the background with progress when the run takes a while. Nothing is written.
 import * as api from './api';
 import type { Term } from './api';
+import { ALGO_NS } from './algo-complete';
 import { sparqlIri } from './rdf';
 import { chunk, type Limiter } from './lens-sources';
 
-export const ALGO_NS = 'urn:x-sparkles:algo#';
+export { ALGO_NS };
 /** Drawn nodes a drawn-graph run takes at most (§5). */
 export const MAX_DRAWN = 1_500;
 /** Nodes one run request may list (§3.2). */

@@ -1,7 +1,8 @@
 // SPARQL 1.1 support for CodeMirror 6: a StreamLanguage tokenizer, highlight
 // style driven by CSS variables, autocompletion (keywords, functions, prefixes,
-// prefixed names from the dataset vocabulary, variables in the document) and
-// an error-line decoration used to point at parse errors.
+// prefixed names from the dataset vocabulary, graph algorithm services and their
+// parameters, variables in the document) and an error-line decoration used to point at
+// parse errors.
 
 import {
   autocompletion,
@@ -19,7 +20,8 @@ import {
 import { EditorState, StateEffect, StateField, type Extension } from '@codemirror/state';
 import { Decoration, EditorView, type DecorationSet } from '@codemirror/view';
 import { tags as t } from '@lezer/highlight';
-import { declaredPrefixes, shorten, type PrefixMap } from './rdf';
+import { ALGO_NS, algoOptions } from './algo-complete';
+import { declaredNamespaces, declaredPrefixes, shorten, type PrefixMap } from './rdf';
 
 export const KEYWORDS = [
   'BASE',
@@ -330,7 +332,7 @@ function ensurePrefix(view: EditorView, prefix: string, ns: string) {
   view.dispatch({ changes: { from: pos, insert: line } });
 }
 
-function sparqlCompletions(data: CompletionData) {
+export function sparqlCompletions(data: CompletionData) {
   return (ctx: CompletionContext): CompletionResult | null => {
     // Variables
     const v = ctx.matchBefore(/[?$][\wÀ-￿]*/);
@@ -351,7 +353,9 @@ function sparqlCompletions(data: CompletionData) {
     const prefixes = data.prefixes();
     if (pn && !/^\w+:\/\//.test(pn.text)) {
       const [pfx] = pn.text.split(':');
-      const ns = prefixes[pfx];
+      // The query's own declaration wins over the known prefixes.
+      const declared = declaredNamespaces(ctx.state.doc.toString());
+      const ns = declared.get(pfx) ?? prefixes[pfx];
       if (ns != null) {
         const locals = new Set<string>();
         for (const iri of data.vocab()) if (iri.startsWith(ns)) locals.add(iri.slice(ns.length));
@@ -375,6 +379,22 @@ function sparqlCompletions(data: CompletionData) {
               ensurePrefix(view, pfx, ns);
             },
           });
+        }
+        if (ns === ALGO_NS) {
+          const before = ctx.state.sliceDoc(0, pn.from);
+          const terms = algoOptions(before, (p) => declared.get(p) ?? prefixes[p]);
+          for (const { local, kind, detail } of terms) {
+            if (locals.has(local)) continue;
+            options.push({
+              label: `${pfx}:${local}`,
+              type: kind === 'algorithm' ? 'function' : kind === 'value' ? 'enum' : 'property',
+              detail,
+              apply: (view, _c, from, to) => {
+                view.dispatch({ changes: { from, to, insert: `${pfx}:${local}` } });
+                ensurePrefix(view, pfx, ns);
+              },
+            });
+          }
         }
         return { from: pn.from, options, validFor: /^(?:[A-Za-z][\w.-]*)?:[\wÀ-￿.-]*$/ };
       }
