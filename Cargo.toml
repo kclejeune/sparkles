@@ -222,6 +222,14 @@ debug = "line-tables-only"
 debug-assertions = true
 overflow-checks = true
 
+# Tests build without debug info, as the batch gate and GitHub's CI already do through
+# CARGO_PROFILE_TEST_DEBUG, so a lane's test harnesses share cache entries with the gate's.
+# Line tables raised rustc's peak for the sparkles-core harness from about 8.6 to 12.1 GiB.
+# Panic messages keep their file and line. For line numbers in backtraces, build with
+# CARGO_PROFILE_TEST_DEBUG=line-tables-only.
+[profile.test]
+debug = false
+
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
