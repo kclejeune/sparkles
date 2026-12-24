@@ -615,18 +615,35 @@ pub fn backup_gc(
     ))
 }
 
-/// `backup.overdue` for an enabled policy that has missed two scheduled instants since
-/// its last success: `second` is the second instant of its schedule after the last
-/// success, and the policy is overdue once `now` is past it while no run of the policy
-/// is going on. Held back for `repeatEvery` and cleared once the policy is not overdue.
-/// A policy without a success yet (`second` is `None`) is told about by its failures.
+/// Where the missed instants of `backup.overdue` are counted from.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "backup"), allow(dead_code))]
+pub enum OverdueSince {
+    /// the policy's last success
+    Success(DateTime<Utc>),
+    /// when a policy without a success was enabled on its present schedule
+    Enabled(DateTime<Utc>),
+}
+
+#[cfg_attr(not(feature = "backup"), allow(dead_code))]
+impl OverdueSince {
+    pub fn at(self) -> DateTime<Utc> {
+        match self {
+            OverdueSince::Success(t) | OverdueSince::Enabled(t) => t,
+        }
+    }
+}
+
+/// `backup.overdue` for a policy. `missed` is where its instants are counted from and
+/// the second scheduled instant after that, and is `None` for a disabled policy. The
+/// policy is overdue once `now` is past the second instant while no run of the policy is
+/// going on. Held back for `repeatEvery` and cleared once the policy is not overdue.
 #[cfg_attr(not(feature = "backup"), allow(dead_code))]
 pub fn backup_overdue(
     st: &Arc<AppState>,
     policy: &str,
     repository: &str,
-    last_success: Option<DateTime<Utc>>,
-    second: Option<DateTime<Utc>>,
+    missed: Option<(OverdueSince, DateTime<Utc>)>,
     running: bool,
     now: DateTime<Utc>,
 ) -> Option<Raised> {
@@ -635,30 +652,38 @@ pub fn backup_overdue(
         // the run may be the one that succeeds
         return None;
     }
-    let (Some(last), Some(second)) = (last_success, second) else {
+    let Some((since, second)) = missed.filter(|(_, second)| now > *second) else {
         clear(st, &key);
         return None;
     };
-    if now <= second {
-        clear(st, &key);
-        return None;
-    }
+    let ago = days_text(now - since.at());
+    let mut data = json!({
+        "policy": policy,
+        "repository": repository,
+        "missedSince": super::rfc3339(second),
+    });
+    let summary = match since {
+        OverdueSince::Success(last) => {
+            data["lastSuccess"] = super::rfc3339(last).into();
+            format!(
+                "Backup policy {policy} last succeeded {ago} ago and has missed at least two scheduled runs since."
+            )
+        }
+        OverdueSince::Enabled(enabled) => {
+            data["enabledSince"] = super::rfc3339(enabled).into();
+            format!(
+                "Backup policy {policy} was enabled {ago} ago and has missed at least two scheduled runs without a success."
+            )
+        }
+    };
     let ev = Event {
         kind: "backup.overdue",
         dataset: None,
         severity: Severity::Warning,
         title: format!("Backup policy {policy} is overdue"),
-        summary: format!(
-            "Backup policy {policy} last succeeded {} ago and has missed at least two scheduled runs since.",
-            days_text(now - last)
-        ),
+        summary,
         link: Some("/ui/backups".into()),
-        data: json!({
-            "policy": policy,
-            "repository": repository,
-            "lastSuccess": super::rfc3339(last),
-            "missedSince": super::rfc3339(second),
-        }),
+        data,
     };
     let repeat = settings(st).repeat();
     Some(raise(

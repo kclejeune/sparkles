@@ -245,6 +245,43 @@ pub struct Persisted {
     #[serde(default)]
     #[doc(hidden)]
     pub consecutive_failures: u32,
+    /// while the policy is enabled: since when, on which schedule
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[doc(hidden)]
+    pub enabled: Option<Enabled>,
+}
+
+/// Since when a policy has been enabled on its present schedule. `backup.overdue` counts
+/// the instants of a policy without a success from there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[doc(hidden)]
+pub struct Enabled {
+    #[doc(hidden)]
+    pub since: String,
+    schedule: String,
+    timezone: String,
+}
+
+impl Persisted {
+    /// Bring `enabled` in line with the settings `p` at `now`: it starts when the policy
+    /// is first seen enabled, starts again on another schedule, and ends when the policy
+    /// is disabled. Returns whether it changed.
+    fn track_enabled(&mut self, p: &PolicyConfig, now: DateTime<Utc>) -> bool {
+        let same = self
+            .enabled
+            .as_ref()
+            .is_some_and(|e| e.schedule == p.schedule && e.timezone == p.timezone);
+        if same && p.enabled || self.enabled.is_none() && !p.enabled {
+            return false;
+        }
+        self.enabled = p.enabled.then(|| Enabled {
+            since: fmt_time(now),
+            schedule: p.schedule.clone(),
+            timezone: p.timezone.clone(),
+        });
+        true
+    }
 }
 
 /// `policy-state.json`
@@ -506,6 +543,32 @@ impl Policies {
         self.save_state(&inner);
     }
 
+    /// Record a created or edited policy as enabled or disabled from now on.
+    fn track_enabled(&self, p: &PolicyConfig) {
+        let now = self.now();
+        let mut inner = self.inner.lock();
+        let state = inner.state.policies.entry(p.name.clone()).or_default();
+        if state.track_enabled(p, now) {
+            self.save_state(&inner);
+        }
+    }
+
+    /// A policy that is not in `entries` (one taken out of the config file) is not
+    /// enabled, so it starts over when it comes back.
+    fn untrack_absent(&self, entries: &[PolicyConfig]) {
+        let mut inner = self.inner.lock();
+        let mut changed = false;
+        for (name, state) in &mut inner.state.policies {
+            if state.enabled.is_some() && !entries.iter().any(|p| p.name == *name) {
+                state.enabled = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_state(&inner);
+        }
+    }
+
     fn forget(&self, name: &str) {
         let mut inner = self.inner.lock();
         if inner.state.policies.remove(name).is_some() {
@@ -536,6 +599,7 @@ impl Policies {
             .values()
             .map(|e| e.config.clone())
             .collect();
+        self.untrack_absent(&entries);
         let next = entries
             .iter()
             .filter_map(|p| self.evaluate(st, p, now))
@@ -560,14 +624,14 @@ impl Policies {
             .and_then(|x| x.last_scheduled_for.as_deref())
             .and_then(parse_time);
         let due = policy::latest_due(&s, tz, now, since);
+        let state = inner.state.policies.entry(p.name.clone()).or_default();
+        let mut changed = state.track_enabled(p, now);
         if let Some(due) = due {
             // persisted before anything runs, and only ever forward
-            inner
-                .state
-                .policies
-                .entry(p.name.clone())
-                .or_default()
-                .last_scheduled_for = Some(fmt_time(due));
+            state.last_scheduled_for = Some(fmt_time(due));
+            changed = true;
+        }
+        if changed {
             self.save_state(&inner);
         }
         let next = policy::next_runs(&s, tz, now, 1).pop();
@@ -632,36 +696,33 @@ impl Policies {
     }
 
     /// `backup.overdue` for each policy (spec C21): an enabled policy that has missed
-    /// two scheduled instants since its last success while no run of it goes on. The
-    /// conditions of policies that are gone are cleared.
+    /// two scheduled instants since its last success, or since it was enabled when it
+    /// has no success, while no run of it goes on. The conditions of policies that are
+    /// gone are cleared.
     #[doc(hidden)]
     pub fn check_overdue(&self, st: &Arc<AppState>, policies: &[PolicyConfig], now: DateTime<Utc>) {
+        use crate::notify::events::OverdueSince;
         for p in policies {
-            let (last, running) = {
+            let (since, running) = {
                 let inner = self.inner.lock();
-                let last = inner
-                    .state
-                    .policies
-                    .get(&p.name)
+                let state = inner.state.policies.get(&p.name);
+                let success = state
                     .and_then(|x| x.last_success.as_deref())
                     .and_then(parse_time);
-                (last, inner.running.contains_key(&p.name))
+                let enabled = state
+                    .and_then(|x| x.enabled.as_ref())
+                    .and_then(|e| parse_time(&e.since));
+                let since = success
+                    .map(OverdueSince::Success)
+                    .or(enabled.map(OverdueSince::Enabled));
+                (since, inner.running.contains_key(&p.name))
             };
-            let second = last.and_then(|last| {
-                policy::check_policy(p)
-                    .ok()
-                    .filter(|_| p.enabled)
-                    .and_then(|(s, tz)| policy::next_runs(&s, tz, last, 2).get(1).copied())
+            let missed = since.filter(|_| p.enabled).and_then(|since| {
+                let (s, tz) = policy::check_policy(p).ok()?;
+                let second = policy::next_runs(&s, tz, since.at(), 2).get(1).copied()?;
+                Some((since, second))
             });
-            crate::notify::events::backup_overdue(
-                st,
-                &p.name,
-                &p.repository,
-                last,
-                second,
-                running,
-                now,
-            );
+            crate::notify::events::backup_overdue(st, &p.name, &p.repository, missed, running, now);
         }
         let names: Vec<&str> = policies.iter().map(|p| p.name.as_str()).collect();
         crate::notify::events::backup_policies_present(st, &names);
@@ -1315,7 +1376,9 @@ fn create_policy_entry(b: &BackupState, bytes: Bytes) -> Res {
     }
     b.policies.reset_schedule(&name, &s, tz);
     audit(&name, "created");
-    let view = b.policies.view(&entry(b, &name)?);
+    let saved = entry(b, &name)?;
+    b.policies.track_enabled(&saved.config);
+    let view = b.policies.view(&saved);
     let mut r = (StatusCode::CREATED, Json(view)).into_response();
     if let Ok(v) = HeaderValue::from_str(&format!("/$/backup-policies/{name}")) {
         r.headers_mut().insert(header::LOCATION, v);
@@ -1417,7 +1480,9 @@ fn put_policy_entry(b: &BackupState, name: String, bytes: Bytes) -> Res {
         b.policies.reset_schedule(&name, &s, tz);
     }
     audit(&name, "changed");
-    Ok(Json(b.policies.view(&entry(b, &name)?)).into_response())
+    let saved = entry(b, &name)?;
+    b.policies.track_enabled(&saved.config);
+    Ok(Json(b.policies.view(&saved)).into_response())
 }
 
 /// `DELETE /$/backup-policies/{policy}` → `204` (a running run stops before its next

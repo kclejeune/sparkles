@@ -1625,7 +1625,7 @@ async fn an_overdue_policy_notifies_until_it_succeeds() {
         s.wait(&task.id);
     };
     let mut sched = Scheduler::default();
-    // never succeeded: its failures tell, not an overdue event
+    // no success yet, and no instant has passed since it was enabled
     sched.step(&s.st, s.clock.now());
     assert!(!active(&s, key));
     manual(&s);
@@ -1671,6 +1671,144 @@ async fn an_overdue_policy_notifies_until_it_succeeds() {
         "{:?}",
         sparkles_runtime::notify::active_keys(&s.st)
     );
+}
+
+/// A policy without a success counts its instants from when it was enabled, so one whose
+/// runs never start raises `backup.overdue` (spec C21).
+#[tokio::test]
+async fn a_policy_whose_runs_never_start_is_overdue() {
+    let s = setup_full(
+        "2026-09-30T12:05:00Z",
+        tempfile::tempdir().unwrap(),
+        false,
+        true,
+    );
+    let policy = |schedule: &str, enabled: bool| {
+        Some(
+            json!({"name": "p", "repository": "local", "schedule": schedule,
+                    "enabled": enabled}),
+        )
+    };
+    let key = "backup.overdue/p";
+    let active = |s: &T| sparkles_runtime::notify::is_active(&s.st, key);
+    let mut sched = Scheduler::default();
+    let mut step = |s: &T, at: &str| {
+        s.clock.set(at);
+        sched.step(&s.st, s.clock.now());
+        active(s)
+    };
+    let since = |s: &T| {
+        s.b().policies.test_inner().lock().state.policies["p"]
+            .enabled
+            .as_ref()
+            .map(|e| e.since.clone())
+    };
+    let (st, j) = s
+        .call("POST", "/$/backup-policies", policy("*/10 * * * *", true))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{j}");
+    assert_eq!(since(&s).as_deref(), Some("2026-09-30T12:05:00.000Z"));
+    // the queue is full, so every run is skipped and none fails
+    let mut held = Vec::new();
+    while let Ok(a) = s.b().admit() {
+        held.push(a);
+    }
+    assert!(!step(&s, "2026-09-30T12:10:00Z"));
+    assert!(!step(&s, "2026-09-30T12:20:00Z"), "not past the second");
+    // the count survives a restart
+    let again = Policies::load(&s.backup_dir(), &Registry::default()).unwrap();
+    assert_eq!(
+        again.test_inner().lock().state.policies["p"].enabled,
+        s.b().policies.test_inner().lock().state.policies["p"].enabled
+    );
+    assert!(step(&s, "2026-09-30T12:21:00Z"));
+    assert!(
+        s.runs("p").iter().all(|r| r.result == RunResult::Skipped),
+        "{:?}",
+        s.runs("p")
+    );
+    assert!(!sparkles_runtime::notify::is_active(
+        &s.st,
+        "backup.failed/p"
+    ));
+    // an edit that keeps the schedule keeps the count
+    s.call(
+        "PUT",
+        "/$/backup-policies/p",
+        Some(json!({"repository": "local", "schedule": "*/10 * * * *", "skipUnchanged": true})),
+    )
+    .await;
+    assert_eq!(since(&s).as_deref(), Some("2026-09-30T12:05:00.000Z"));
+    assert!(step(&s, "2026-09-30T12:22:00Z"));
+    // a disabled policy is not overdue, and starts over once it is enabled
+    s.call("PUT", "/$/backup-policies/p", policy("*/10 * * * *", false))
+        .await;
+    assert_eq!(since(&s), None);
+    assert!(!step(&s, "2026-09-30T13:00:00Z"));
+    s.call("PUT", "/$/backup-policies/p", policy("*/10 * * * *", true))
+        .await;
+    assert_eq!(since(&s).as_deref(), Some("2026-09-30T13:00:00.000Z"));
+    assert!(!step(&s, "2026-09-30T13:20:00Z"));
+    assert!(step(&s, "2026-09-30T13:21:00Z"));
+    // another schedule starts the count again
+    s.call("PUT", "/$/backup-policies/p", policy("0 * * * *", true))
+        .await;
+    assert_eq!(since(&s).as_deref(), Some("2026-09-30T13:21:00.000Z"));
+    assert!(!step(&s, "2026-09-30T15:00:00Z"));
+    assert!(step(&s, "2026-09-30T15:01:00Z"));
+    // a run that gets a slot and succeeds clears the condition
+    held.clear();
+    let task = start_run(&s.st, "p".into(), RunTrigger::Manual, None)
+        .ok()
+        .unwrap();
+    s.wait(&task.id);
+    assert!(!active(&s));
+    assert!(!step(&s, "2026-09-30T15:02:00Z"));
+}
+
+/// A policy of the config file, which no request creates, counts from when the scheduler
+/// first sees it, and starts over when it leaves the file and comes back (spec C21).
+#[tokio::test]
+async fn a_config_file_policy_counts_from_when_it_is_first_seen() {
+    let s = setup_full(
+        "2026-09-30T12:05:00Z",
+        tempfile::tempdir().unwrap(),
+        false,
+        true,
+    );
+    let config: PolicyConfig = serde_json::from_value(
+        json!({"name": "c", "repository": "local", "schedule": "*/10 * * * *"}),
+    )
+    .unwrap();
+    let add = || {
+        s.b().registry.policies.write().insert(
+            "c".into(),
+            PolicyEntry {
+                config: config.clone(),
+                source: ConfigSource::Config,
+            },
+        )
+    };
+    let mut held = Vec::new();
+    while let Ok(a) = s.b().admit() {
+        held.push(a);
+    }
+    let mut sched = Scheduler::default();
+    let mut step = |at: &str| {
+        s.clock.set(at);
+        sched.step(&s.st, s.clock.now());
+        sparkles_runtime::notify::is_active(&s.st, "backup.overdue/c")
+    };
+    add();
+    assert!(!step("2026-09-30T12:05:00Z"));
+    assert!(!step("2026-09-30T12:20:00Z"));
+    assert!(step("2026-09-30T12:21:00Z"));
+    s.b().registry.policies.write().remove("c");
+    assert!(!step("2026-09-30T12:22:00Z"));
+    add();
+    assert!(!step("2026-09-30T14:00:00Z"), "counts from 14:00");
+    assert!(!step("2026-09-30T14:20:00Z"));
+    assert!(step("2026-09-30T14:21:00Z"));
 }
 
 /// Overdue counts scheduled instants, so a weekday schedule is not overdue over the
