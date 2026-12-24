@@ -96,7 +96,7 @@ pub struct BuildOptions {
     /// Past it the generation is built without patterns, and the reason is recorded.
     pub pattern_bytes: usize,
     /// How the vocabulary stores its keys' suffixes. [`VocabCodec::Fsst`] makes the
-    /// generation format 4. `None` is [`VocabCodec::default`] for a new database, and
+    /// generation format 5 (`fsst-vocab`). `None` is [`VocabCodec::default`] for a new database, and
     /// the codec of the generation it replaces for a compaction or a bulk commit.
     pub vocab_codec: Option<VocabCodec>,
     /// Distinct node signatures the node-set pass counts exactly at most

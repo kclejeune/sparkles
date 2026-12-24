@@ -19,8 +19,8 @@ use super::table::{Materialized, Table, VarId};
 use crate::access::GraphAccess;
 use crate::error::{Error, Result};
 use crate::id::Id;
-use crate::incr::inference::Inference;
-use crate::incr::terms::ViewTerms;
+use crate::view_contract::inference::Inference;
+use crate::view_contract::terms::ViewTerms;
 use oxrdf::Term;
 use rustc_hash::FxHashMap;
 use spargebra::Query;
@@ -119,7 +119,7 @@ impl Drop for PublishedBytes {
     fn drop(&mut self) {
         self.total.fetch_sub(self.bytes, Ordering::Relaxed);
         if let Some(memory) = self.memory.take() {
-            crate::incr::runtime::RuntimeOperation::release_publication(memory);
+            crate::view_contract::operation::Operation::release_publication(memory);
         }
     }
 }
@@ -1184,7 +1184,7 @@ pub(super) fn view_leaf(
 /// Return the dataset's view source or the standard `view-not-found` error.
 pub(super) fn require_source<'a>(ctx: &'a Ctx, spec: &ViewSpec) -> Result<&'a Arc<dyn ViewSource>> {
     ctx.views.as_ref().ok_or_else(|| {
-        crate::incr::error(
+        crate::view_contract::error(
             "view-not-found",
             format!("no view {:?}: views are not available here", spec.name),
         )

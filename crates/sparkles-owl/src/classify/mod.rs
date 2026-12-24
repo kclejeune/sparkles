@@ -667,20 +667,6 @@ fn split_max_leaves() -> usize {
 
 #[cfg(test)]
 #[allow(dead_code)]
-fn with_rooted_eq_split<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    struct Reset(Option<bool>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            ROOTED_EQ_SPLIT_TEST.with(|c| c.set(self.0));
-        }
-    }
-    let prev = ROOTED_EQ_SPLIT_TEST.with(|c| c.replace(Some(on)));
-    let _reset = Reset(prev);
-    f()
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
 fn with_split_knobs<R>(
     probe: Option<usize>,
     child_eager: Option<bool>,
@@ -713,20 +699,6 @@ fn with_split_knobs<R>(
 
 #[cfg(test)]
 #[allow(dead_code)]
-fn with_rooted_merge<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    struct Reset(Option<bool>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            ROOTED_MERGE_TEST.with(|c| c.set(self.0));
-        }
-    }
-    let prev = ROOTED_MERGE_TEST.with(|c| c.replace(Some(on)));
-    let _reset = Reset(prev);
-    f()
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
 fn with_merge_hub<R>(on: bool, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<bool>);
     impl Drop for Reset {
@@ -735,20 +707,6 @@ fn with_merge_hub<R>(on: bool, f: impl FnOnce() -> R) -> R {
         }
     }
     let prev = ROOTED_MERGE_HUB_TEST.with(|c| c.replace(Some(on)));
-    let _reset = Reset(prev);
-    f()
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-fn with_merge_root_first<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    struct Reset(Option<bool>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            ROOTED_MERGE_ROOT_FIRST_TEST.with(|c| c.set(self.0));
-        }
-    }
-    let prev = ROOTED_MERGE_ROOT_FIRST_TEST.with(|c| c.replace(Some(on)));
     let _reset = Reset(prev);
     f()
 }

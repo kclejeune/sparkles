@@ -647,7 +647,7 @@ impl GraphCursor {
                         let _mint_scratch =
                             ctx.charge(crate::id::INLINE_OTHER_DECODE_PEAK_BYTES as u64)?;
                         let (keys, occurrence) = skolem.as_ref().expect("view blank solution");
-                        let b = crate::incr::ops::template::skolem("", label, keys, *occurrence);
+                        let b = crate::view_contract::skolem("", label, keys, *occurrence);
                         Ok(crate::id::Id::bnode(crate::id::default_bnode_id(&b)))
                     };
                     struct CursorConstructSink<'a> {

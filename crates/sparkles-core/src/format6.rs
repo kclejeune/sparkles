@@ -24,7 +24,9 @@ pub(crate) const BP128_READER: u32 = 18;
 pub(crate) const DEFAULT_GSPO_READER: u32 = 19;
 pub const VERSION: u32 = 6;
 
-// Like BP01, this experimental writer is selected at process startup.
+/// Opt-in experimental writer switch (`SPARKLES_FORMAT6_DEFAULT_GSPO=1`), read at
+/// process startup. Enabling it permanently raises the written generation's on-disk
+/// `minimumReader` to 19 ([`DEFAULT_GSPO_READER`]).
 pub(crate) static WRITE_DEFAULT_GSPO: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     std::env::var_os("SPARKLES_FORMAT6_DEFAULT_GSPO").as_deref() == Some(std::ffi::OsStr::new("1"))
 });

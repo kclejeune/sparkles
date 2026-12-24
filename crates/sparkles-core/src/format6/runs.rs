@@ -11,6 +11,9 @@ use std::{
 pub(crate) const VERSION: u32 = 7;
 pub(crate) const READER: u32 = 20;
 pub(crate) const FEATURE: &str = "delta-runs-v1";
+/// Opt-in experimental writer switch (`SPARKLES_FORMAT7_LSM=1`, Unix only), read at
+/// process startup. Enabling it permanently raises the written generation's on-disk
+/// `minimumReader` to 20 ([`READER`]).
 pub(crate) static WRITE: LazyLock<bool> = LazyLock::new(|| {
     cfg!(unix)
         && std::env::var_os("SPARKLES_FORMAT7_LSM").as_deref() == Some(std::ffi::OsStr::new("1"))

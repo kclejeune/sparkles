@@ -1235,11 +1235,11 @@ pub struct PlanWarning {
 }
 
 /// Query-local vocabulary backing: either an owned [`AppendVocab`] for ordinary queries
-/// or an incremental circuit's [`Terms`](crate::incr::terms::Terms) borrowed for the
+/// or an incremental circuit's [`Terms`](crate::view_contract::terms::Terms) borrowed for the
 /// duration of an accumulator call without copying historical keys.
 enum LocalVocab {
     Owned(AppendVocab),
-    Circuit(crate::incr::terms::Terms),
+    Circuit(crate::view_contract::terms::Terms),
 }
 
 impl Default for LocalVocab {
@@ -6405,31 +6405,31 @@ impl Ctx {
     }
 
     /// Back this context's query-local vocabulary directly with an incremental circuit's
-    /// [`Terms`](crate::incr::terms::Terms) so `Tag::Local` ids resolve and intern on
+    /// [`Terms`](crate::view_contract::terms::Terms) so `Tag::Local` ids resolve and intern on
     /// demand without copying historical keys.
     #[doc(hidden)]
     pub fn swap_circuit_terms(
         &self,
-        terms: crate::incr::terms::Terms,
-    ) -> crate::incr::terms::Terms {
+        terms: crate::view_contract::terms::Terms,
+    ) -> crate::view_contract::terms::Terms {
         let mut guard = self.local.write();
         let bytes = terms.bytes();
         let prev = match std::mem::replace(&mut *guard, LocalVocab::Circuit(terms)) {
             LocalVocab::Circuit(prev) => prev,
-            LocalVocab::Owned(_) => crate::incr::terms::Terms::default(),
+            LocalVocab::Owned(_) => crate::view_contract::terms::Terms::default(),
         };
         self.local_retained.store(bytes, Ordering::Release);
         prev
     }
 
-    /// Take back the [`Terms`](crate::incr::terms::Terms) previously attached with
+    /// Take back the [`Terms`](crate::view_contract::terms::Terms) previously attached with
     /// [`Ctx::swap_circuit_terms`], restoring an empty owned vocabulary.
     #[doc(hidden)]
-    pub fn take_circuit_terms(&self) -> crate::incr::terms::Terms {
+    pub fn take_circuit_terms(&self) -> crate::view_contract::terms::Terms {
         let mut guard = self.local.write();
         let prev = match std::mem::take(&mut *guard) {
             LocalVocab::Circuit(terms) => terms,
-            LocalVocab::Owned(_) => crate::incr::terms::Terms::default(),
+            LocalVocab::Owned(_) => crate::view_contract::terms::Terms::default(),
         };
         self.local_retained.store(0, Ordering::Release);
         prev
@@ -9590,7 +9590,7 @@ mod charge_tests {
     fn circuit_vocab_checked_insert_covers_long_keys_and_refuses_before_mutation() {
         let store = Store::in_memory(StoreOptions::default());
         let long_key = format!("\"{}\x00", "a".repeat(256));
-        let mut probe_terms = crate::incr::terms::Terms::default();
+        let mut probe_terms = crate::view_contract::terms::Terms::default();
         probe_terms.push_local_key(long_key.as_bytes());
         let expected_retained = probe_terms.bytes();
         assert!(expected_retained > long_key.len() as u64 + 96);
@@ -9599,7 +9599,7 @@ mod charge_tests {
         // longer than 48 bytes must cover `Terms::bytes()` without tripping `rem == 0`.
         {
             let ctx = Ctx::new(store.snapshot());
-            ctx.swap_circuit_terms(crate::incr::terms::Terms::default());
+            ctx.swap_circuit_terms(crate::view_contract::terms::Terms::default());
             let id = ctx
                 .intern_key_checked(long_key.as_bytes())
                 .expect("long key insertion must fit");
@@ -9619,7 +9619,7 @@ mod charge_tests {
             let mut ctx = Ctx::new(store.snapshot());
             ctx.mem_limit = long_key.len() as u64 + 96 + 16;
             assert!(ctx.mem_limit < expected_retained);
-            ctx.swap_circuit_terms(crate::incr::terms::Terms::default());
+            ctx.swap_circuit_terms(crate::view_contract::terms::Terms::default());
             let err = ctx
                 .intern_key_checked(long_key.as_bytes())
                 .expect_err("long key insertion must refuse before mutating terms");

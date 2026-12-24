@@ -406,7 +406,7 @@ pub fn check(kind: &DefinitionKind, path: &str, bytes: &[u8]) -> Result<u32> {
             def.check()
                 .map_err(|e| Error::Invalid(format!("{path}: {e}")))?;
             let running = match paused {
-                Some(_) => crate::incr::views::to_bytes(&def, None)?.len(),
+                Some(_) => crate::view_contract::views::to_bytes(&def, None)?.len(),
                 None => bytes.len(),
             };
             if running as u64 > max {
@@ -465,8 +465,8 @@ fn rewrite(
             Ok(bytes.to_vec())
         }
         "view" => {
-            let (def, _) = crate::incr::views::parse(path, bytes)?;
-            crate::incr::views::to_bytes(&def, paused)
+            let (def, _) = crate::view_contract::views::parse(path, bytes)?;
+            crate::view_contract::views::to_bytes(&def, paused)
         }
         other => Err(Error::Invalid(format!("unknown definition kind {other:?}"))),
     }
@@ -613,8 +613,11 @@ mod tests {
     use super::*;
 
     fn view(name: &str, q: &str) -> DefinitionFile {
-        let bytes =
-            crate::incr::views::to_bytes(&crate::incr::views::ViewDef::table(q), None).unwrap();
+        let bytes = crate::view_contract::views::to_bytes(
+            &crate::view_contract::views::ViewDef::table(q),
+            None,
+        )
+        .unwrap();
         DefinitionFile {
             kind: "view",
             path: format!("views/{name}/view.json"),
@@ -631,7 +634,7 @@ mod tests {
         let kind = crate::formats::definition_kind("view").unwrap();
         // a capture holds them as they run, without the pause
         assert_eq!(read_dir(tmp.path(), kind).unwrap(), defs);
-        let all = crate::incr::views::read_all(tmp.path()).unwrap();
+        let all = crate::view_contract::views::read_all(tmp.path()).unwrap();
         assert!(
             all.iter()
                 .all(|(_, _, p)| p.as_ref().unwrap().reason == "restored")

@@ -5,8 +5,10 @@
 use super::{Error, Result};
 
 pub(super) const VERSION: [u8; 4] = *b"BP01";
-// Opt-in writing keeps the default readable by older Format 6 binaries.
-// Reading is always selected by the range and segment descriptors.
+/// Opt-in experimental writer switch (`SPARKLES_FORMAT6_BP128=1`), read at process
+/// startup. Enabling it permanently raises the written generation's on-disk
+/// `minimumReader` to 18 (`format6::BP128_READER`). Reading is always selected by the
+/// range and segment descriptors.
 pub(super) static WRITE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     std::env::var_os("SPARKLES_FORMAT6_BP128").as_deref() == Some(std::ffi::OsStr::new("1"))
 });

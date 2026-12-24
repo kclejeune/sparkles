@@ -50,7 +50,7 @@ pub(super) const FROM_VIEW: u8 = 32;
 #[cfg(test)]
 pub(super) const FROM_CONTEXT: u8 = 64;
 
-/// What a run takes unless a test or the diagnostic variable says otherwise.
+/// What a run takes unless a test says otherwise.
 pub(super) const DEFAULT: u8 = LOCAL | GROUND | ROLE;
 
 /// The guarded rows below which an atom keeps its plain posting, where a second lookup

@@ -15,7 +15,6 @@ use super::deferred::{Deferred, subtotal};
 use super::op::BatchBudget;
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
-use crate::incr::persist::{Reader, Writer};
 use crate::sparql::bignum::{AGG_SUM_SCRATCH_BYTES, BigDec, BigInt, FIXED_AVG_SCRATCH_BYTES};
 use crate::sparql::ctx::{Charge, Ctx};
 use crate::sparql::exec::{
@@ -28,6 +27,7 @@ use crate::sparql::value::{
     NumOp, Value, arith, avg_big_decimal, avg_fixed_integer, avg_fixed_raw, decimal_from_raw,
     decimal_raw, exact_sum, order_cmp,
 };
+use crate::view_contract::persist::{Reader, Writer};
 use oxsdatatypes::{Decimal, Double, Float};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use spargebra::algebra::AggregateFunction;
@@ -349,7 +349,7 @@ fn hbmap_load_insert_leased<K: Eq + std::hash::Hash, V>(
     map: &mut HbMap<K, V>,
     key: K,
     val: V,
-    key_lease: &mut crate::incr::budget::ScratchLease,
+    key_lease: &mut crate::view_contract::budget::ScratchLease,
     key_bytes: u64,
 ) -> Result<()> {
     if map.contains_key(&key) {
@@ -4663,11 +4663,11 @@ impl Accumulator for Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::incr::persist::{Reader, Writer};
-    use crate::incr::terms::Terms;
     use crate::sparql::bignum::{BigDec, BigInt};
     use crate::sparql::ctx::Ctx;
     use crate::store::{Store, StoreOptions};
+    use crate::view_contract::persist::{Reader, Writer};
+    use crate::view_contract::terms::Terms;
     use oxrdf::{Literal, Term};
 
     fn make_ctx() -> (Store, Ctx) {
@@ -5107,8 +5107,8 @@ mod tests {
     /// and non-empty resizes, so exact-ceiling loads never refuse due to an 8-byte excess.
     #[test]
     fn hbmap_control_width_matches_hashbrown_and_arm64_exact_ceilings() {
-        use crate::incr::budget::ViewBudget;
         use crate::sparql::pool::QueryPool;
+        use crate::view_contract::budget::ViewBudget;
 
         fn assert_exact_alloc<K: Eq + std::hash::Hash, V>() {
             for &buckets in &[4usize, 8, 16, 32, 64, 128, 256] {
@@ -5245,8 +5245,8 @@ mod tests {
     /// outside budget admission).
     #[test]
     fn checkpoint_load_rejects_duplicate_keys_without_growing_full_table() {
-        use crate::incr::budget::ViewBudget;
         use crate::sparql::pool::QueryPool;
+        use crate::view_contract::budget::ViewBudget;
 
         let (store, _ctx) = make_ctx();
         let snap = store.snapshot();
@@ -5420,8 +5420,8 @@ mod tests {
     /// release scratch cleanly on parse or read failures after admission.
     #[test]
     fn checkpoint_load_admits_distinct_rows_and_bignum_payloads_before_allocation() {
-        use crate::incr::budget::ViewBudget;
         use crate::sparql::pool::QueryPool;
+        use crate::view_contract::budget::ViewBudget;
 
         let (store, _ctx) = make_ctx();
         let snap = store.snapshot();

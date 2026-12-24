@@ -90,7 +90,7 @@ const scanInfo = { type: 'quads' };
 const settledTrue = Promise.resolve(true);
 const settledFalse = Promise.resolve(false);
 export interface EngineConfiguration {
-  /** rows per streaming batch (default 1024) */
+  /** rows per streaming batch (default 8192) */
   batchSize?: number;
   /** bytes per streaming batch (default 1 MiB) */
   batchBytes?: number;

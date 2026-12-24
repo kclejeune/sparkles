@@ -109,22 +109,10 @@ mod ontology {
     pub(super) use self::summary as coedit_presence_post;
     pub(super) use self::summary as coedit_presence_delete;
     pub(super) use self::summary as coedit_stream;
-
-    pub(super) async fn axioms() -> ApiResult {
-        not_built()
-    }
-
-    pub(super) async fn check() -> ApiResult {
-        not_built()
-    }
-
-    pub(super) async fn edit() -> ApiResult {
-        not_built()
-    }
-
-    pub(super) async fn diff() -> ApiResult {
-        not_built()
-    }
+    pub(super) use self::summary as axioms;
+    pub(super) use self::summary as check;
+    pub(super) use self::summary as edit;
+    pub(super) use self::summary as diff;
 }
 mod patch;
 pub mod queries;

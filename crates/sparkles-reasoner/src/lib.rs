@@ -278,9 +278,9 @@ pub struct ReasonOptions {
     pub dry_run: bool,
     /// Store inferred triples in the ordinary graph or a disposable canonical layer.
     pub storage: Storage,
-    /// Maximum number of semi-naive iterations before giving up.
     /// Request-local controls for isolated entailment analyses. Ordinary runs leave this absent.
     pub analysis: Option<Arc<analysis::AnalysisContext>>,
+    /// Maximum number of semi-naive iterations before giving up.
     pub max_iterations: usize,
     /// Maximum number of derived triples before giving up, [`DEFAULT_MAX_INFERRED`] by
     /// default. A run that passes it fails with [`InferredLimitExceeded`]. `usize::MAX`
@@ -457,7 +457,9 @@ impl ReasonOptions {
 impl fmt::Debug for ReasonOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReasonOptions")
+            .field("dry_run", &self.dry_run)
             .field("storage", &self.storage)
+            .field("analysis", &self.analysis.as_ref().map(|_| "…"))
             .field("max_iterations", &self.max_iterations)
             .field("max_inferred", &self.max_inferred)
             .field("cancel", &self.cancel)
@@ -473,6 +475,7 @@ impl fmt::Debug for ReasonOptions {
             .field("sampled_planning", &self.sampled_planning_enabled())
             .field("stratified_negation", &self.stratified_negation)
             .field("witnesses", &self.witnesses)
+            .field("inferred_change", &self.inferred_change)
             .field("inspect", &self.inspect.as_ref().map(|_| "…"))
             .field(
                 "resolve_profile",

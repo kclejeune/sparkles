@@ -773,7 +773,8 @@ pub struct DefinitionKind {
 impl DefinitionKind {
     /// Captures carry running definitions. The legacy pause version is never valid here.
     pub fn running_format(&self, format: u32) -> bool {
-        format == self.writes || (self.id == "view" && format == crate::incr::views::FORMAT)
+        format == self.writes
+            || (self.id == "view" && format == crate::view_contract::views::FORMAT)
     }
 
     /// The relative path of definition `name`.
@@ -1054,7 +1055,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("paths.json", 1),
     ds("forms.json", 1),
     ds("gate.json", 1),
-    // Git ref sync remotes and webhooks (`sparkles-server`'s `git_sync`, F25 Phase 3)
+    // Git ref sync remotes and webhooks (`sparkles-runtime`'s `git_sync`, F25 Phase 3)
     named(ds("git-sync.json", 1), "formatVersion"),
     // the import map of the ontology editor (spec U12, import resolution)
     ds("ontology-imports.json", 1),
@@ -1083,9 +1084,9 @@ pub const SETTINGS: &[SettingsFile] = &[
     server("models.json", 1),
     server("notifications.json", 1),
     server("notifications-state.json", 1),
-    // watches on entities and their matched commits (`sparkles-server`'s `watches`)
+    // watches on entities and their matched commits (`sparkles-runtime`'s `watches`)
     server("watches.json", 1),
-    // governed vocabularies and change requests (`sparkles-server`'s `governance`):
+    // governed vocabularies and change requests (`sparkles-runtime`'s `governance`):
     // format 2 adds `pendingForgets` and slot-bound merge intents (`targetBound`)
     server("governance.json", 2),
     server("connections.json", 1),
@@ -1841,8 +1842,8 @@ mod tests {
         assert_eq!(VECTOR.writes, crate::vector::config::FORMAT_VERSION);
         assert_eq!(GEO.writes, crate::geo::config::FORMAT_VERSION);
         assert_eq!(SPILL.writes, u32::from(crate::spill::FORMAT_VERSION));
-        assert_eq!(VIEW_STATE.writes, crate::incr::persist::FORMAT);
-        assert_eq!(VIEW_STATE.reads, crate::incr::persist::FORMATS);
+        assert_eq!(VIEW_STATE.writes, crate::view_contract::persist::FORMAT);
+        assert_eq!(VIEW_STATE.reads, crate::view_contract::persist::FORMATS);
         assert_eq!(PREWARM.writes, crate::store::prewarm::VERSION);
         let kept = kind("kept-classification").expect("kept-classification must be registered");
         assert_eq!(kept.writes, 2);
@@ -1858,15 +1859,17 @@ mod tests {
         ));
         assert_eq!(
             INTERNAL_CIRCUIT_STATE.writes,
-            crate::incr::persist::INTERNAL_FORMAT
+            crate::view_contract::persist::INTERNAL_FORMAT
         );
         assert_eq!(
             INTERNAL_CIRCUIT_STATE.reads,
-            crate::incr::persist::INTERNAL_FORMATS
+            crate::view_contract::persist::INTERNAL_FORMATS
         );
         assert_eq!(
-            crate::incr::views::EXTENDED_FORMAT,
-            settings_file(crate::incr::views::FILE).unwrap().writes
+            crate::view_contract::views::EXTENDED_FORMAT,
+            settings_file(crate::view_contract::views::FILE)
+                .unwrap()
+                .writes
         );
         assert_eq!(
             crate::stored::FORMAT,
@@ -1881,9 +1884,9 @@ mod tests {
             assert!(BACKUP_DEFINITION.reads(d.writes), "{}", d.id);
         }
         let v = definition_kind("view").unwrap();
-        assert_eq!(v.writes, crate::incr::views::EXTENDED_FORMAT);
-        assert_eq!(v.paused, crate::incr::views::PAUSED_FORMAT);
-        assert_eq!(v.format(), crate::incr::views::EXTENDED_FORMAT);
+        assert_eq!(v.writes, crate::view_contract::views::EXTENDED_FORMAT);
+        assert_eq!(v.paused, crate::view_contract::views::PAUSED_FORMAT);
+        assert_eq!(v.format(), crate::view_contract::views::EXTENDED_FORMAT);
         let view = definition_kind("view").unwrap();
         assert_eq!(view.path("sizes"), "views/sizes/view.json");
         assert_eq!(view.name_of("views/sizes/view.json"), Some("sizes"));
