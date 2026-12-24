@@ -7348,8 +7348,221 @@ fn sep_triplets_without_named_alternatives_match_whole_dl() {
     );
 }
 
+fn compatible_fixture(s: &Scratch<'_>) -> (Taxonomy, Closure, Vec<split::Head>, Cap) {
+    let input = ontology(
+        "SubClassOf(:A :U) SubClassOf(:B :V) SubClassOf(:C :W)
+         SubClassOf(:U :All) SubClassOf(:V :All) SubClassOf(:W :All)
+         Declaration(Class(:Source))",
+    );
+    let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+    let tax = classify(&refs, &Limits::default()).0.taxonomy;
+    let rows = closure(&tax, false, s).unwrap().unwrap();
+    let covers = ontology("SubClassOf(:Source ObjectUnionOf(:A :B :C))");
+    let triggers: Vec<_> = covers.iter().map(|a| &a.kind).collect();
+    let heads = split::heads(&triggers, true, true, s).unwrap().unwrap();
+    let mut cap = Cap::new(tax.nodes().len(), s).unwrap();
+    cap.count = 2;
+    cap.split = 2;
+    cap.extra_types = Some(Vec::new());
+    let source = tax.node_of(&class("Source")).unwrap();
+    let mut targets = ["U", "V", "W", "All"].map(|k| tax.node_of(&class(k)).unwrap() as u32);
+    targets.sort_unstable();
+    cap.extras[source] = Some(targets.to_vec());
+    cap.open_rows.satisfiable = 1;
+    cap.open_rows.pairs = 4;
+    (tax, rows, heads, cap)
+}
+
 #[test]
-fn counted_union_mask_coalesces_targets_across_rows_and_words() {
+fn compatible_masks_keep_a_joint_choice_and_retry_untried_survivors() {
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let (tax, rows, heads, mut cap) = compatible_fixture(&s);
+    let source = tax.node_of(&class("Source")).unwrap();
+    let all = tax.node_of(&class("All")).unwrap();
+    let mut ids = ["U", "V", "W"].map(|k| tax.node_of(&class(k)).unwrap());
+    ids.sort_unstable();
+    let [u, v, w] = ids.map(|id| 1u64 << id);
+    let before = meter.live();
+    let outcome = avoid_targets(&mut cap, Some(&heads), &tax, &rows, 1, &s, |cap, mask| {
+        assert!(!cap.tableau_remainder());
+        if cap.split == 2 {
+            // Every pair is feasible, but all three would cover the head.
+            // The common ancestor is a constant cost even after two admissions.
+            assert_eq!(mask, &[u | v | (1 << all)]);
+            cap.extras[source]
+                .as_mut()
+                .unwrap()
+                .retain(|&id| id as usize != all);
+            cap.open_rows.pairs = 3;
+        } else {
+            assert_eq!(cap.split, 3);
+            assert_eq!(mask, &[w | u]);
+        }
+        cap.split += 1;
+        Ok(SplitRun::Ran {
+            width: 1,
+            folded: true,
+            shrunk: cap.split == 3,
+            this_unsat: 1,
+        })
+    })
+    .unwrap();
+    assert!(matches!(outcome, Avoidance::Stop));
+    assert_eq!(cap.split, 4);
+    assert!(cap.small_class_remainder(true, true));
+    assert!(cap.tableau_remainder());
+    assert_eq!(cap.open_rows.pairs, 3);
+    assert_eq!(meter.live(), before);
+}
+
+#[test]
+fn compatible_refusal_preserves_the_ledger_and_releases_scratch() {
+    let setup = Meter::new(None);
+    let (tax, rows, heads, mut cap) = compatible_fixture(&Scratch {
+        meter: &setup,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    });
+    let extras = cap.extras.clone();
+    let attempt = |cap: &mut Cap, budget, work| {
+        let admit = |n| n <= budget;
+        let meter = Meter::new(Some(&admit));
+        let s = Scratch {
+            meter: &meter,
+            limits: &Limits::default(),
+            work: Cell::new(work),
+        };
+        let mut ran = false;
+        let result = avoid_targets(cap, Some(&heads), &tax, &rows, 1, &s, |_, _| {
+            ran = true;
+            Ok(SplitRun::Duplicate { width: 1 })
+        })
+        .unwrap();
+        assert_eq!(meter.live(), 0);
+        assert_eq!(cap.extras, extras);
+        assert!(!cap.exhausted_targets);
+        assert_eq!(ran, matches!(result, Avoidance::Continue));
+        (ran, meter.peak())
+    };
+    let (ran, peak) = attempt(&mut cap, usize::MAX, 0);
+    assert!(ran);
+    for budget in [0, 32, peak / 2, peak - 1] {
+        assert!(!attempt(&mut cap, budget, 0).0);
+    }
+    assert!(!attempt(&mut cap, usize::MAX, ROW_WORK - 6).0);
+}
+
+#[test]
+fn compatible_pass_only_counts_a_clean_fold_for_exhaustion() {
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let (tax, rows, heads, mut cap) = compatible_fixture(&s);
+    let source = tax.node_of(&class("Source")).unwrap();
+    let ids = ["U", "V"].map(|k| tax.node_of(&class(k)).unwrap() as u32);
+    cap.extras[source] = Some(ids.to_vec());
+    cap.open_rows.pairs = 2;
+    let before = meter.live();
+    for pass in [
+        SplitRun::Duplicate { width: 1 },
+        SplitRun::Ran {
+            width: 1,
+            folded: false,
+            shrunk: false,
+            this_unsat: 1,
+        },
+        SplitRun::Ran {
+            width: 1,
+            folded: true,
+            shrunk: true,
+            this_unsat: usize::MAX,
+        },
+    ] {
+        let mut once = Some(pass);
+        let result = avoid_targets(&mut cap, Some(&heads), &tax, &rows, 1, &s, |_, _| {
+            Ok(once.take().unwrap())
+        })
+        .unwrap();
+        assert!(matches!(result, Avoidance::Continue));
+        assert!(!cap.tableau_remainder());
+        assert_eq!(meter.live(), before);
+    }
+    let cancelled = Limits {
+        cancelled: Some(std::sync::Arc::new(|| true)),
+        ..Limits::default()
+    };
+    let stopped = Scratch {
+        limits: &cancelled,
+        work: Cell::new(31),
+        meter: &meter,
+    };
+    assert!(matches!(
+        avoid_targets(
+            &mut cap,
+            Some(&heads),
+            &tax,
+            &rows,
+            1,
+            &stopped,
+            |_, _| unreachable!()
+        ),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(meter.live(), before);
+}
+
+#[test]
+fn compatible_admission_handles_the_largest_cover_and_singleton_fallback() {
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let names: Vec<_> = (0..64).map(|i| format!("D{i}")).collect();
+    let all = names
+        .iter()
+        .map(|k| format!(":{k}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let input = ontology(&format!("SubClassOf(:Source ObjectUnionOf({all}))"));
+    let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+    let tax = classify(&refs, &Limits::default()).0.taxonomy;
+    let rows = closure(&tax, false, &s).unwrap().unwrap();
+    let heads = split::heads(&refs, true, true, &s).unwrap().unwrap();
+    let mut cap = Cap::new(tax.nodes().len(), &s).unwrap();
+    let source = tax.node_of(&class("Source")).unwrap();
+    let mut ids: Vec<_> = names
+        .iter()
+        .map(|k| tax.node_of(&class(k)).unwrap() as u32)
+        .collect();
+    ids.sort_unstable();
+    cap.extras[source] = Some(ids.clone());
+    let mut mask = [0u64; 2];
+    assert!(
+        split::select_targets(Some(&heads), &tax, &rows, &cap, &[0; 2], &mut mask, &s).unwrap()
+    );
+    assert!(ids[..63].iter().all(|&id| split::shunned(&mask, id)));
+    assert!(!split::shunned(&mask, ids[63]));
+    cap.extras[source] = Some(vec![ids[63]]);
+    mask.fill(0);
+    assert!(
+        !split::select_targets(Some(&heads), &tax, &rows, &cap, &[0; 2], &mut mask, &s).unwrap()
+    );
+    assert!(split::select_targets(None, &tax, &rows, &cap, &[0; 2], &mut mask, &s).unwrap());
+    assert!(split::shunned(&mask, ids[63]));
+}
+
+#[test]
+fn counted_union_exhaustion_checks_every_row_and_word() {
     let meter = Meter::new(None);
     let s = Scratch {
         meter: &meter,
@@ -7360,11 +7573,14 @@ fn counted_union_mask_coalesces_targets_across_rows_and_words() {
     cap.extras[2] = Some(vec![1, 63, 64]);
     cap.extras[3] = Some(vec![1, 64, 129]);
     cap.extras[4] = Some(Vec::new());
-    let mut mask = [0; 3];
-    assert_eq!(cap.mark_open_targets(&mut mask, &s).unwrap(), Some(4));
-    assert_eq!(mask, [2 | (1 << 63), 1, 2]);
+    let mask = [2 | (1 << 63), 1, 2];
+    assert!(!cap.targets_exhausted(&[mask[0], mask[1], 0], &s).unwrap());
+    assert!(cap.targets_exhausted(&mask, &s).unwrap());
     s.work.set(ROW_WORK);
-    assert_eq!(cap.mark_open_targets(&mut mask, &s).unwrap(), None);
+    assert!(matches!(
+        cap.targets_exhausted(&mask, &s),
+        Err(ScanStop::Over)
+    ));
 }
 
 #[test]
@@ -7721,14 +7937,41 @@ fn private_handoff_requires_a_complete_small_class_ledger() {
 
 #[test]
 fn counted_class_handoff_waits_for_targeted_choices_and_settled_types() {
-    let small = (0, 3, 3, 0);
-    assert!(small_class_remainder(4, small, false, false));
-    assert!(!small_class_remainder(3, small, false, false));
-    assert!(!small_class_remainder(7, small, true, true));
-    assert!(!small_class_remainder(8, small, true, false));
-    assert!(small_class_remainder(8, small, true, true));
-    for open in [(1, 3, 3, 0), (0, 3, 4, 0), (0, 3, 3, 1)] {
-        assert!(!small_class_remainder(8, open, true, true));
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let mut cap = Cap::new(4, &s).unwrap();
+    cap.count = 1;
+    cap.open_rows.pairs = 3;
+    cap.extra_types = Some(Vec::new());
+    cap.split = 3;
+    assert!(!cap.small_class_remainder(false, false));
+    cap.split = 4;
+    assert!(cap.small_class_remainder(false, false));
+    assert!(!cap.tableau_remainder());
+    cap.split = 7;
+    assert!(!cap.small_class_remainder(true, true));
+    cap.split = 8;
+    assert!(!cap.small_class_remainder(true, false));
+    assert!(cap.small_class_remainder(true, true));
+    assert!(cap.tableau_remainder());
+    cap.split = 4;
+    cap.exhausted_targets = true;
+    for (unsat, pairs, types) in [
+        (1, 3, Some(vec![])),
+        (0, 4, Some(vec![])),
+        (0, 0, Some(vec![])),
+        (0, 3, Some(vec![1])),
+        (0, 3, None),
+    ] {
+        cap.open_rows.unsat = unsat;
+        cap.open_rows.pairs = pairs;
+        cap.extra_types = types;
+        assert!(!cap.small_class_remainder(true, true));
+        assert!(!cap.tableau_remainder());
     }
 }
 

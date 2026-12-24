@@ -509,6 +509,153 @@ fn named_conjuncts(l: &C, s: &Scratch<'_>) -> Result<Vec<Class>, Error> {
     Ok(out)
 }
 
+/// The scorer counts the class itself and its strict lower-bound ancestors.
+/// Unmapped names cost nothing and bottom loses to any usable alternative.
+fn shun_hits<'a>(
+    class: &Class,
+    tax: &Taxonomy,
+    rows: &'a Closure,
+) -> Option<impl Iterator<Item = u32> + 'a> {
+    let node = tax.node_of(class);
+    if node == Some(rows.bottom as usize) {
+        return None;
+    }
+    Some(
+        node.into_iter()
+            .flat_map(move |x| std::iter::once(x as u32).chain(rows.above[x].iter().copied())),
+    )
+}
+
+pub(super) fn shunned(bits: &[u64], id: u32) -> bool {
+    bits.get(id as usize / 64)
+        .is_some_and(|w| w & (1 << (id % 64)) != 0)
+}
+
+fn shun_score(class: &Class, shun: Option<(&Taxonomy, &Closure, &[u64])>) -> usize {
+    let Some((tax, rows, bits)) = shun else {
+        return 0;
+    };
+    shun_hits(class, tax, rows).map_or(usize::MAX, |hits| {
+        hits.filter(|&id| shunned(bits, id)).count()
+    })
+}
+
+#[derive(Default)]
+struct Target {
+    pairs: usize,
+    // One entry per affected head, in head order.
+    hits: Vec<(usize, u64)>,
+}
+
+/// Build a preference only. The guarded builder still makes every actual choice.
+/// With no heads supplied, keep the single-target fallback for other ledgers.
+pub(super) fn select_targets(
+    heads: Option<&[Head]>,
+    tax: &Taxonomy,
+    rows: &Closure,
+    cap: &Cap,
+    tried: &[u64],
+    mask: &mut [u64],
+    s: &Scratch<'_>,
+) -> Result<bool, ScanStop> {
+    let mut held = Held::new(s.meter);
+    let mut targets = FxHashMap::<u32, Target>::default();
+    for (x, extra) in cap.extras.iter().enumerate() {
+        s.scan_step()?;
+        if x == rows.bottom as usize || tax.node(x).classes.is_empty() {
+            continue;
+        }
+        if let Some(extra) = extra {
+            for &id in extra {
+                s.scan_step()?;
+                held.map_entry(&mut targets, id, s)?.pairs += 1;
+            }
+        }
+    }
+    let mut order = Vec::new();
+    held.reserve_vec(&mut order, targets.len(), s)?;
+    for (&id, t) in &targets {
+        s.scan_step()?;
+        order.push((shunned(tried, id), std::cmp::Reverse(t.pairs), id));
+    }
+    dl_rules::sort_polled(&mut order, &mut |n| {
+        if s.spend_with_poll_interval(n, 32)? {
+            Ok(())
+        } else {
+            Err(ScanStop::Over)
+        }
+    })?;
+    let Some(&(false, _, first)) = order.first() else {
+        return Ok(false);
+    };
+    let Some(heads) = heads else {
+        mask[first as usize / 64] |= 1 << (first % 64);
+        return Ok(true);
+    };
+
+    // cover and mixed_cover cap arity at CONJUNCTS. An existential in a
+    // mixed head always has score zero, so that head cannot force a hit.
+    const { assert!(CONJUNCTS <= u64::BITS as usize) };
+    let mut free = Vec::new();
+    held.reserve_vec(&mut free, heads.len(), s)?;
+    for (h, head) in heads.iter().enumerate() {
+        s.scan_step()?;
+        let mut choices = 0;
+        if head.counted.is_none() && head.exprs.is_empty() {
+            for (i, class) in head.classes.iter().enumerate() {
+                s.scan_step()?;
+                let Some(hits) = shun_hits(class, tax, rows) else {
+                    continue;
+                };
+                let bit = 1u64 << i;
+                choices |= bit;
+                for id in hits {
+                    s.scan_step()?;
+                    let Some(t) = targets.get_mut(&id) else {
+                        continue;
+                    };
+                    if let Some((last, bits)) = t.hits.last_mut()
+                        && *last == h
+                    {
+                        *bits |= bit;
+                    } else {
+                        held.push_vec(&mut t.hits, (h, bit), s)?;
+                    }
+                }
+            }
+        }
+        free.push(choices);
+    }
+    // A target above every alternative adds the same cost to each. Remove
+    // those constants before any admission shrinks the free sets.
+    let mut mixed = 0;
+    for t in targets.values_mut() {
+        if !s.spend_with_poll_interval(1 + t.hits.len(), 32)? {
+            return Err(ScanStop::Over);
+        }
+        t.hits.retain(|&(h, bits)| bits != free[h]);
+        mixed += usize::from(!t.hits.is_empty());
+    }
+    if mixed < 2 && tried.iter().all(|&w| w == 0) {
+        return Ok(false);
+    }
+    for (_, _, id) in order {
+        let hits = &targets[&id].hits;
+        if !s.spend_with_poll_interval(1 + 2 * hits.len(), 32)? {
+            return Err(ScanStop::Over);
+        }
+        // Test the entire intersection before committing any constraint.
+        // Pairwise compatibility alone fails for three singleton hits on a triple.
+        if hits.iter().all(|&(h, bits)| free[h] & !bits != 0) {
+            for &(h, bits) in hits {
+                free[h] &= !bits;
+            }
+            mask[id as usize / 64] |= 1 << (id % 64);
+        }
+    }
+    Ok(true)
+}
+
 impl Head {
     /// The disjunct of a union that the bound of `pick` takes: the first from a place
     /// that moves with the pick, counting up for an even pick and down for an odd one.
@@ -535,21 +682,8 @@ impl Head {
                 (from + 2 * size - 1 - place) % size
             }
         };
-        let shunned = |c: &Class| -> usize {
-            let Some((tax, rows, bits)) = shun else {
-                return 0;
-            };
-            let Some(x) = tax.node_of(c) else {
-                return 0;
-            };
-            if x == rows.bottom as usize {
-                return usize::MAX;
-            }
-            let hit = |m: usize| bits.get(m / 64).is_some_and(|&w| w & (1 << (m % 64)) != 0);
-            usize::from(hit(x)) + rows.above[x].iter().filter(|&&m| hit(m as usize)).count()
-        };
         let at = (0..self.places.len())
-            .min_by_key(|&i| (shunned(&self.classes[i]), key(&self.places[i])))?;
+            .min_by_key(|&i| (shun_score(&self.classes[i], shun), key(&self.places[i])))?;
         self.classes.get(at)
     }
 
@@ -579,19 +713,9 @@ impl Head {
         if len == 0 {
             return None;
         }
-        let shunned = |c: &C| -> usize {
-            let C::Class(k) = c else { return 0 };
-            let Some((tax, rows, bits)) = shun else {
-                return 0;
-            };
-            let Some(x) = tax.node_of(k) else {
-                return 0;
-            };
-            if x == rows.bottom as usize {
-                return usize::MAX;
-            }
-            let hit = |m: usize| bits.get(m / 64).is_some_and(|&w| w & (1 << (m % 64)) != 0);
-            usize::from(hit(x)) + rows.above[x].iter().filter(|&&m| hit(m as usize)).count()
+        let shunned = |c: &C| match c {
+            C::Class(k) => shun_score(k, shun),
+            _ => 0,
         };
         let eff_pick = if pick < 2 {
             pick

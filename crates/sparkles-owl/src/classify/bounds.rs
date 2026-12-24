@@ -3537,6 +3537,8 @@ struct Cap {
     count: usize,
     /// split upper bounds folded so far
     split: usize,
+    /// Every surviving target was shunned by a non-collapsed, folded split.
+    exhausted_targets: bool,
     /// guarded upper bounds folded so far
     guarded: usize,
     /// whether a bound could not be read, broke the bound order, or passed the work bound
@@ -3567,6 +3569,7 @@ impl Cap {
             open_rows: OpenRows::default(),
             count: 0,
             split: 0,
+            exhausted_targets: false,
             guarded: 0,
             broken: false,
             extras: vec![None; nodes],
@@ -4457,27 +4460,37 @@ impl Cap {
         )
     }
 
-    // Fill the same mask used for individual targets, coalescing
-    // repeated targets even when they occur in unrelated class rows.
-    fn mark_open_targets(&self, mask: &mut [u64], s: &Scratch<'_>) -> Result<Option<usize>, Error> {
-        let mut distinct = 0;
+    fn tiny_class_ledger(&self) -> bool {
+        !self.broken && !self.apart() && matches!(self.open_work(), (0, _, 1..=3, 0))
+    }
+
+    /// Counted splits and exact settlement must agree even when compatible
+    /// masks finish before the ordinary eight-fold handoff.
+    fn tableau_remainder(&self) -> bool {
+        (self.exhausted_targets || self.split >= 8) && self.tiny_class_ledger()
+    }
+
+    fn small_class_remainder(&self, counted: bool, moved_unions: bool) -> bool {
+        if counted {
+            moved_unions && self.tableau_remainder()
+        } else {
+            self.split >= 4 && self.tiny_class_ledger()
+        }
+    }
+
+    fn targets_exhausted(&self, tried: &[u64], s: &Scratch<'_>) -> Result<bool, ScanStop> {
         for row in &self.extras {
-            if !s.spend_with_poll_interval(1, 32)? {
-                return Ok(None);
-            }
+            s.scan_step()?;
             if let Some(row) = row {
                 for &id in row {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
+                    s.scan_step()?;
+                    if !split::shunned(tried, id) {
+                        return Ok(false);
                     }
-                    let word = &mut mask[id as usize / 64];
-                    let bit = 1u64 << (id % 64);
-                    distinct += usize::from(*word & bit == 0);
-                    *word |= bit;
                 }
             }
         }
-        Ok(Some(distinct))
+        Ok(true)
     }
 
     fn free(&mut self, meter: &Meter<'_>) {
@@ -5887,24 +5900,107 @@ fn small_mixed_remainder(
     splits >= 2 && unsat == 0 && types != 0 && classes.saturating_add(types) <= 32
 }
 
-/// Rotating a counted witness can rebuild a large module even when
-/// just one class remains open. Give the cheaper global and targeted
-/// choices time to shrink it first. Settlement still has to prove or
-/// refute each surviving pair before the certificate can close.
-fn small_class_remainder(
-    splits: usize,
-    (unsat, _, pairs, types): (usize, usize, usize, usize),
-    counted: bool,
-    moved_unions: bool,
-) -> bool {
-    unsat == 0
-        && types == 0
-        && pairs <= 3
-        && if counted {
-            moved_unions && splits >= 8
-        } else {
-            splits >= 4
+enum SplitRun {
+    Ran {
+        width: usize,
+        folded: bool,
+        shrunk: bool,
+        this_unsat: usize,
+    },
+    Duplicate {
+        width: usize,
+    },
+    Stop,
+}
+
+enum Avoidance {
+    Skipped,
+    Continue,
+    Stop,
+}
+
+/// Shun compatible targets at both depths before rotating. Other ledgers keep
+/// the ordinary single-target order after rotation. Only an accepted upper can
+/// witness exhaustion, and the next mask always reads the new intersection.
+fn avoid_targets(
+    cap: &mut Cap,
+    heads: Option<&[split::Head]>,
+    tax: &Taxonomy,
+    rows: &Closure,
+    best_unsat: usize,
+    s: &Scratch<'_>,
+    mut run: impl FnMut(&mut Cap, &[u64]) -> Result<SplitRun, Error>,
+) -> Result<Avoidance, Error> {
+    let words = tax.nodes().len().div_ceil(64);
+    let mut held = Held::new(s.meter);
+    let mut bits = Vec::new();
+    if !s.spend_and_poll(2 * words)? {
+        return Ok(Avoidance::Skipped);
+    }
+    if let Err(e) = held.reserve_vec(&mut bits, 2 * words, s) {
+        return match e {
+            Error::Memory { .. } => Ok(Avoidance::Skipped),
+            e => Err(e),
+        };
+    }
+    bits.resize(2 * words, 0u64);
+    let (tried, mask) = bits.split_at_mut(words);
+    let mut result = Avoidance::Skipped;
+    for _ in 0..AVOIDING {
+        if !s.spend_and_poll(3 * words)? {
+            break;
         }
+        mask.fill(0);
+        match split::select_targets(heads, tax, rows, cap, tried, mask, s) {
+            Ok(true) => {}
+            Ok(false) | Err(ScanStop::Caller(Error::Memory { .. })) => break,
+            Err(ScanStop::Over) => return Ok(Avoidance::Stop),
+            Err(ScanStop::Caller(e)) => return Err(e),
+        }
+        result = Avoidance::Continue;
+        let pass = run(cap, mask)?;
+        if matches!(pass, SplitRun::Stop) || cap.broken || (!cap.apart() && !cap.has_open()) {
+            return Ok(Avoidance::Stop);
+        }
+        let shrunk = match pass {
+            SplitRun::Ran {
+                folded: true,
+                shrunk,
+                this_unsat,
+                ..
+            } if this_unsat <= collapse_threshold(best_unsat) => shrunk,
+            _ if heads.is_some() => break,
+            _ => false,
+        };
+        for (word, &add) in tried.iter_mut().zip(mask.iter()) {
+            *word |= add;
+        }
+        // Singleton retries record attempts only. They never authorize
+        // an earlier handoff to exact settlement.
+        if heads.is_none() {
+            continue;
+        }
+        if s.limits.dl_attempt_work.is_none() && cap.tiny_class_ledger() {
+            let Some(exhausted) = ScanStop::finish(cap.targets_exhausted(tried, s))? else {
+                return Ok(Avoidance::Stop);
+            };
+            if exhausted {
+                cap.exhausted_targets = true;
+                return Ok(Avoidance::Stop);
+            }
+        }
+        if !shrunk {
+            break;
+        }
+    }
+    Ok(result)
+}
+
+fn collapse_threshold(best_unsat: usize) -> usize {
+    best_unsat
+        .saturating_mul(4)
+        .max(best_unsat.saturating_add(256))
+        .max(512)
 }
 
 /// Keep a medium lower bound only on an unrestricted run with room
@@ -7865,18 +7961,6 @@ fn classify_inner(
             // base ontology and regenerating class/individual marks on every split run.
             let mut base_marked: Option<(split::Marked<'_>, usize)> = None;
             let mut cache_base_marked = cache && limits.charge.is_none();
-            enum SplitRun {
-                Ran {
-                    width: usize,
-                    folded: bool,
-                    shrunk: bool,
-                    this_unsat: usize,
-                },
-                Duplicate {
-                    width: usize,
-                },
-                Stop,
-            }
             let mut run_split = |pick: usize,
                                  variant_pick: usize,
                                  shun: Option<&[u64]>,
@@ -7909,13 +7993,7 @@ fn classify_inner(
                 // refusal leaves every open pair for the fallback.
                 if large_ontology
                     && triggers.len() > 64
-                    && !cap.apart()
-                    && small_class_remainder(
-                        cap.split,
-                        cap.open_work(),
-                        !slots.is_empty(),
-                        refined_unions,
-                    )
+                    && cap.small_class_remainder(!slots.is_empty(), refined_unions)
                 {
                     return Ok(SplitRun::Stop);
                 }
@@ -8550,8 +8628,7 @@ fn classify_inner(
             if !stalled_split && split::covers(&heads) && cap.count > 0 && !closed(cap) {
                 let words = low_tax.nodes().len().div_ceil(64);
                 let heavy_lower = released_lower.get().max(lower_bytes.get()) >= 256 * 1024 * 1024;
-                // With large counted modules and lifted unions, move on
-                // to targeted avoidance after the first two rotations.
+                // Limit rotation retries when a counted module must be rebuilt.
                 let rotation_limit = if heavy_lower && refined_unions && !slots.is_empty() {
                     2
                 } else if heavy_lower {
@@ -8566,6 +8643,44 @@ fn classify_inner(
                         tests::BETWEEN_PICKS_STATE.set((cached_picks.get(), cap.split));
                     }
                     tests::pressure(tests::Stage::BetweenPicks, &s)?;
+                }
+                // After the complementary uppers, plan from a class-only
+                // intersection. Leave poison isolation and root alternates
+                // available whenever compatible choices fail to finish.
+                let mut skipped_avoidance = true;
+                if refined_unions
+                    && large_ontology
+                    && triggers.len() > 64
+                    && !slots.is_empty()
+                    && !cap.broken
+                    && !cap.apart()
+                    && cap.split >= 2
+                    && cap.open_rows.unsat == 0
+                {
+                    match avoid_targets(
+                        cap,
+                        Some(&heads),
+                        &low_tax,
+                        &low_rows,
+                        best_unsat,
+                        &s,
+                        |cap, mask| {
+                            run_split(
+                                best_pick,
+                                best_pick,
+                                Some(mask),
+                                Some(mask),
+                                None,
+                                None,
+                                cap,
+                                runs,
+                            )
+                        },
+                    )? {
+                        Avoidance::Skipped => {}
+                        Avoidance::Continue => skipped_avoidance = false,
+                        Avoidance::Stop => return Ok(Some(())),
+                    }
                 }
                 let (units, _units_held) = split::rotation_units(&heads, &low_tax, &low_rows, &s)?;
                 // Phase 2A: Global hierarchy-consistent rotation across all non-poison union
@@ -8600,10 +8715,7 @@ fn classify_inner(
                         if active.is_empty() {
                             continue;
                         }
-                        let collapse_thresh = best_unsat
-                            .saturating_mul(4)
-                            .max(best_unsat.saturating_add(256))
-                            .max(512);
+                        let collapse_thresh = collapse_threshold(best_unsat);
                         let mask = build_mask(&active);
                         let spec = split::RotSpec {
                             rot,
@@ -8723,103 +8835,30 @@ fn classify_inner(
                         }
                     }
                 }
-                // First shrink the open roots before constructing their
-                // alternative probes. Each open root can otherwise require
-                // a second family of marked existential witnesses.
-                // A single preference for all open targets can hide opposing
-                // choices. After moving a union out of an existential, try
-                // avoiding the most frequent remaining target at both depths.
-                // Keep every pass subject to the normal split certificate.
-                if refined_unions && !stalled_split && !closed(cap) {
-                    let mut scratch = Held::new(&meter);
-                    let mut mask = Vec::new();
-                    scratch.reserve_vec(&mut mask, words, &s)?;
-                    mask.resize(words, 0u64);
-                    // With counted witnesses each pass can rebuild a large
-                    // module. First try avoiding the whole set at both depths.
-                    // Only a certified split can remove a pair. Opposing
-                    // choices still get all the individual attempts below.
-                    if large_ontology
-                        && !slots.is_empty()
-                        && !cap.apart()
-                        && cap.open_work().0 == 0
-                        && cap.open_work().2 >= 4
-                    {
-                        let Some(distinct) = cap.mark_open_targets(&mut mask, &s)? else {
-                            return Ok(None);
-                        };
-                        if distinct >= 4 {
-                            let result = run_split(
+                // Keep single-target avoidance for ledgers that did not
+                // admit a compatible schedule before rotation.
+                if skipped_avoidance && refined_unions && !stalled_split && !closed(cap) {
+                    stalled_split = matches!(
+                        avoid_targets(
+                            cap,
+                            None,
+                            &low_tax,
+                            &low_rows,
+                            best_unsat,
+                            &s,
+                            |cap, mask| run_split(
                                 best_pick,
                                 best_pick,
-                                Some(&mask),
-                                Some(&mask),
+                                Some(mask),
+                                Some(mask),
                                 None,
                                 None,
                                 cap,
-                                runs,
-                            )?;
-                            stalled_split = matches!(result, SplitRun::Stop);
-                        }
-                        for chunk in mask.chunks_mut(32) {
-                            if !s.spend_with_poll_interval(chunk.len(), 32)? {
-                                return Ok(None);
-                            }
-                            chunk.fill(0);
-                        }
-                    }
-                    let mut tried = FxHashMap::<u32, ()>::default();
-                    for _ in 0..AVOIDING {
-                        if stalled_split || closed(cap) {
-                            break;
-                        }
-                        let mut held = Held::new(&meter);
-                        let mut counts = FxHashMap::<u32, usize>::default();
-                        let mut best = None;
-                        for (x, extra) in cap.extras.iter().enumerate() {
-                            if !s.spend_with_poll_interval(1, 32)? {
-                                return Ok(None);
-                            }
-                            if x == low_rows.bottom as usize || low_tax.node(x).classes.is_empty() {
-                                continue;
-                            }
-                            let Some(extra) = extra else {
-                                continue;
-                            };
-                            for &id in extra {
-                                if !s.spend_with_poll_interval(1, 32)? {
-                                    return Ok(None);
-                                }
-                                if tried.contains_key(&id) {
-                                    continue;
-                                }
-                                let n = held.map_entry(&mut counts, id, &s)?;
-                                *n += 1;
-                                best = best.max(Some((*n, std::cmp::Reverse(id))));
-                            }
-                        }
-                        drop((counts, held));
-                        let Some((_, std::cmp::Reverse(target))) = best else {
-                            break;
-                        };
-                        scratch.map_entry(&mut tried, target, &s)?;
-                        mask[target as usize / 64] = 1u64 << (target % 64);
-                        let result = run_split(
-                            best_pick,
-                            best_pick,
-                            Some(&mask),
-                            Some(&mask),
-                            None,
-                            None,
-                            cap,
-                            runs,
-                        )?;
-                        mask[target as usize / 64] = 0;
-                        if matches!(result, SplitRun::Stop) {
-                            stalled_split = true;
-                            break;
-                        }
-                    }
+                                runs
+                            )
+                        )?,
+                        Avoidance::Stop
+                    );
                 }
                 // Phase 2B: Root-only hierarchy-consistent cyclic rotation. Existential fillers
                 // and individuals keep the safe `best_pick` default, while open-class probes
@@ -10336,7 +10375,7 @@ fn classify_inner(
             && (((DIRECT_TABLEAU_MODULE_MIN..=DIRECT_TABLEAU_MODULE_CAP).contains(&module.len())
                 && seed.len() <= DIRECT_TABLEAU_SEED_CAP)
                 || wide
-                || (cap.split >= 8 && !cap.apart() && matches!(cap.open_work(), (0, _, 1..=3, 0))));
+                || cap.tableau_remainder());
         if tried_tableau_first {
             let direct = run_tableau(&module, m_full_backup.as_ref().map(|b| b.vec.as_slice()))?;
             if let Some((mut proved, tests)) = direct {
