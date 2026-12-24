@@ -1480,7 +1480,8 @@ Pushes and pull requests do not start Nix jobs. The [Nix](#nix) section describe
 
 The compile-heavy Linux x86_64 jobs take their runner label from the repository variable
 `SPARKLES_RUNNER_LARGE`. These jobs are Build tests, Clippy, the server candidate build and
-the branch builds of the JVM natives, the Node addon and the Python wheels. Checks, the
+the branch builds of the JVM natives, the Node addon, the Node client's test server and the
+Python wheels. Checks, the
 doctests, the test shards and the other Linux x86_64 binding jobs take theirs from
 `SPARKLES_RUNNER`. A job uses `ubuntu-24.04` when its variable is unset, for a fork pull
 request, for a binding release tag and for a manual run with **github-hosted** checked.
