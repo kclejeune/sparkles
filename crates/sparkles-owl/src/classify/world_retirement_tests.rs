@@ -4,7 +4,7 @@ use super::*;
 use crate::classify::numeric::tests::{
     take_watched_deallocations, watch_deallocation, watched_deallocations,
 };
-use crate::classify::saturate::{Compact, Subs, Totals};
+use crate::classify::saturate::{Subs, Totals};
 use crate::classify::top_chain_cases::{TRAILING, accounting::id, fixture};
 use crate::classify::{Limits, Saturation, WorldBudget, admission_test::WAIT};
 use parking_lot::Mutex;
@@ -45,7 +45,7 @@ pub(super) struct Witness<'a> {
 
 impl Witness<'_> {
     pub(super) fn ready(&self, class: Ex, state: &State, found: &Found, reported: usize) {
-        let Subs::Compact(Compact::List(list)) = &state.subs else {
+        let Subs::List(list) = &state.subs else {
             panic!("retirement fixture needs heap-backed private subsumers");
         };
         assert!(!list.is_empty());
@@ -125,7 +125,7 @@ fn check_resident_slot(active: bool, panic: bool) {
     let global_address = {
         let global = sat.ctx[a as usize].get().unwrap().st.lock();
         assert!(global.init);
-        let Subs::Compact(Compact::List(list)) = &global.subs else {
+        let Subs::List(list) = &global.subs else {
             panic!("fixture's global subsumers must fit a list");
         };
         assert!(!list.is_empty() && !list.contains(&fresh));

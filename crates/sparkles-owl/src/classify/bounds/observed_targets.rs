@@ -240,7 +240,7 @@ mod tests {
                 .copied()
                 .filter(|&x| x != target)
                 .collect();
-            state.subs = saturate::Subs::Compact(saturate::Compact::List(kept));
+            state.subs = saturate::Subs::List(kept);
         }
         let mut totals = Totals {
             memory: 1 << 20,

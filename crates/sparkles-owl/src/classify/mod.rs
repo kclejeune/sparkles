@@ -24386,7 +24386,7 @@ impl Saturation {
                 if c.st.lock().init {
                     cleared += 1;
                 }
-                c.clear(dynamic);
+                c.clear();
                 #[cfg(test)]
                 if use_horn && e == TOP {
                     admission_test::hit(admission_test::Point::HornTopCleared);
@@ -24817,7 +24817,7 @@ impl Saturation {
                 if c.st.lock().init {
                     cleared += 1;
                 }
-                c.clear(dynamic);
+                c.clear();
                 if let Some(out) = cleared_out.as_deref_mut() {
                     out.push_named(&self.interner, e);
                 }
@@ -24939,7 +24939,7 @@ impl Saturation {
                 && let Some(c) = get_ctx(e)
                 && c.st.lock().init
             {
-                c.clear(dynamic);
+                c.clear();
                 pruned = true;
             }
         }
@@ -44675,10 +44675,7 @@ Ontology(
             for &ex in &non_class_ex[..8] {
                 assert!(st.subs.insert(ex));
             }
-            assert!(matches!(
-                st.subs,
-                saturate::Subs::Compact(saturate::Compact::List(_))
-            ));
+            assert!(matches!(st.subs, saturate::Subs::List(_)));
         }
         {
             let ctx = sat.ctx[set_host as usize].get().unwrap();
