@@ -5104,6 +5104,7 @@ pub fn class_expression(
 
 /// A slice of one of the index's flat arrays.
 #[derive(Clone, Copy, Default, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 struct Span {
     start: u32,
     len: u32,
@@ -5144,6 +5145,7 @@ impl Span {
 /// subsumer costs one lookup: the expression, the context of its filler when it is an
 /// existential restriction, and the spans of its rules in the flat arrays.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Head {
     pub node: Node,
     /// for an existential restriction, the context of its filler, which includes the
@@ -5534,6 +5536,285 @@ fn assign_group_spans(
         *c = start;
     }
     Ok(at)
+}
+
+/// No worker calls the interner, the assembly work counter or a caller hook.
+/// Keep the polling path for deadlines and cancellable builds.
+const MAX_TILES: usize = 16;
+const TILE_MIN: usize = if cfg!(test) { 128 } else { 16_384 };
+
+fn table_workers(limits: Option<&super::Limits>, len: usize) -> usize {
+    limits.map_or(1, |l| {
+        super::threads_of(l)
+            .min(MAX_TILES)
+            .min(len / TILE_MIN)
+            .max(1)
+    })
+}
+
+fn exact_vec<T>(n: usize) -> Result<Vec<T>, Halt> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n)
+        .map_err(|_| Halt::Memory(usize::MAX))?;
+    Ok(v)
+}
+
+/// Partition one source chunk in place. Only tables sorted within each head
+/// may use this unstable permutation. Each worker keeps one small histogram.
+type TileOffsets = [usize; MAX_TILES + 1];
+
+fn partition_postings<T>(pairs: &mut [(Ex, T)], width: usize, offsets: &mut TileOffsets) {
+    let tile = |k: Ex| k as usize / width;
+    for &(k, _) in pairs.iter() {
+        offsets[tile(k) + 1] += 1;
+    }
+    for i in 1..offsets.len() {
+        offsets[i] += offsets[i - 1];
+    }
+    let mut next = *offsets;
+    for i in 0..MAX_TILES {
+        while next[i] < offsets[i + 1] {
+            let j = tile(pairs[next[i]].0);
+            if i != j {
+                pairs.swap(next[i], next[j]);
+            }
+            next[j] += 1;
+        }
+    }
+}
+
+/// Told pairs already have canonical order. Other inputs are disposable
+/// builder arrays. Route them by head range and use the destination spans
+/// themselves as counts and cursors. The checked total bounds every local
+/// count, prefix sum and cursor, including one head owning the entire table.
+fn frozen_group<T: Copy + Ord + Send + Sync>(
+    pairs: &mut [(Ex, T)],
+    heads: &mut [Head],
+    span: fn(&mut Head) -> &mut Span,
+    ordered: bool,
+    workers: usize,
+    storage: &mut Option<super::numeric::ScratchGuard>,
+    tick: &impl Fn(usize) -> Result<(), Halt>,
+) -> Result<Vec<T>, Halt> {
+    checked_span_len(pairs.len(), SpanGuard::GroupTable)?;
+    tick(3 * pairs.len() + 2 * heads.len())?;
+    debug_assert!((2..=MAX_TILES).contains(&workers));
+    let width = heads.len().div_ceil(workers);
+    let chunk = pairs.len().div_ceil(workers);
+    let rows = if ordered {
+        0
+    } else {
+        pairs.len().div_ceil(chunk)
+    };
+    let scratch = rows * size_of::<TileOffsets>();
+    let bytes = pairs
+        .len()
+        .checked_mul(size_of::<T>())
+        .ok_or(Halt::Memory(usize::MAX))?;
+    if let Some(g) = storage {
+        g.grow(bytes.checked_add(scratch).ok_or(Halt::Memory(usize::MAX))?)
+            .map_err(dt_fires_halt)?;
+    }
+    let mut out = Vec::new();
+    let mut offsets = Vec::new();
+    if out.try_reserve_exact(pairs.len()).is_err() || offsets.try_reserve_exact(rows).is_err() {
+        drop((out, offsets));
+        if let Some(g) = storage {
+            g.release(bytes + scratch);
+        }
+        return Err(Halt::Memory(usize::MAX));
+    }
+    out.resize(pairs.len(), pairs[0].1);
+    offsets.resize(rows, [0; MAX_TILES + 1]);
+    if !ordered {
+        std::thread::scope(|scope| {
+            for (part, hist) in pairs.chunks_mut(chunk).zip(&mut offsets) {
+                scope.spawn(move || partition_postings(part, width, hist));
+            }
+        });
+    }
+    let pairs = &*pairs;
+    let histograms = &offsets;
+    std::thread::scope(|scope| {
+        let mut tail = out.as_mut_slice();
+        let mut base = 0;
+        for (tile, hs) in heads.chunks_mut(width).enumerate() {
+            let lhs = tile * width;
+            let runs = move || {
+                pairs
+                    .chunks(chunk)
+                    .zip(histograms)
+                    .map(move |(p, o)| &p[o[tile]..o[tile + 1]])
+            };
+            let len = if ordered {
+                pairs[base..].partition_point(|&(k, _)| (k as usize) < lhs + hs.len())
+            } else {
+                runs().map(<[_]>::len).sum()
+            };
+            if len == 0 {
+                continue;
+            }
+            let (dst, rest) = tail.split_at_mut(len);
+            tail = rest;
+            scope.spawn(move || {
+                if ordered {
+                    for (i, &(k, value)) in pairs[base..base + len].iter().enumerate() {
+                        let s = span(&mut hs[k as usize - lhs]);
+                        if s.len == 0 {
+                            s.start = (base + i) as u32;
+                        }
+                        s.len += 1;
+                        dst[i] = value;
+                    }
+                    return;
+                }
+                for &(k, _) in runs().flatten() {
+                    span(&mut hs[k as usize - lhs]).len += 1;
+                }
+                let mut at = 0;
+                for h in hs.iter_mut() {
+                    let s = span(h);
+                    if s.len != 0 {
+                        s.start = at;
+                        at += s.len;
+                    }
+                }
+                for &(k, value) in runs().flatten() {
+                    let s = span(&mut hs[k as usize - lhs]);
+                    dst[s.start as usize] = value;
+                    s.start += 1;
+                }
+                for h in hs {
+                    let s = span(h);
+                    if s.len != 0 {
+                        let start = s.start - s.len;
+                        dst[start as usize..s.start as usize].sort_unstable();
+                        s.start = base as u32 + start;
+                    }
+                }
+            });
+            base += len;
+        }
+        debug_assert!(tail.is_empty());
+    });
+    drop(offsets);
+    if let Some(g) = storage {
+        g.release(scratch);
+    }
+    Ok(out)
+}
+
+/// The raw rows are contiguous in holder order. Use the admitted all-pair
+/// offsets for both forward outputs and the unused role offsets for inverse
+/// lengths. Compact the three prefixes in order after the workers join.
+fn finish_holder_rows(b: &mut super::horn::HolderBlocks, workers: usize) {
+    fn unique(row: &mut [(Role, Ex)]) -> usize {
+        row.sort_unstable();
+        let mut n = 0;
+        for i in 0..row.len() {
+            if n == 0 || row[i] != row[n - 1] {
+                row[n] = row[i];
+                n += 1;
+            }
+        }
+        n
+    }
+    let n = b.all_at.len() - 1;
+    b.r3_len.resize(n, 0);
+    b.r3_roles_len.resize(n, 0);
+    b.r3_roles.resize(b.all.len(), 0);
+    let size = n.div_ceil(workers);
+    let (aa, ia) = (&b.all_at, &b.r4_at);
+    std::thread::scope(|scope| {
+        let mut all = b.all.as_mut_slice();
+        let mut inverse = b.r4.as_mut_slice();
+        let mut roles = b.r3_roles.as_mut_slice();
+        for (i, ((al, rl), il)) in b
+            .r3_len
+            .chunks_mut(size)
+            .zip(b.r3_roles_len.chunks_mut(size))
+            .zip(b.r3_roles_at[..n].chunks_mut(size))
+            .enumerate()
+        {
+            let first = i * size;
+            let end = first + al.len();
+            let len = (aa[end] - aa[first]) as usize;
+            let a = all.split_off_mut(..len).unwrap();
+            let r = roles.split_off_mut(..len).unwrap();
+            let inv = inverse
+                .split_off_mut(..(ia[end] - ia[first]) as usize)
+                .unwrap();
+            scope.spawn(move || {
+                for k in 0..al.len() {
+                    let j = first + k;
+                    let start = (aa[j] - aa[first]) as usize;
+                    let row = &mut a[start..(aa[j + 1] - aa[first]) as usize];
+                    let count = unique(row);
+                    al[k] = count as u32;
+                    let mut nr = 0;
+                    for &(role, _) in &row[..count] {
+                        if nr == 0 || r[start + nr - 1] != role {
+                            r[start + nr] = role;
+                            nr += 1;
+                        }
+                    }
+                    rl[k] = nr as u32;
+                    il[k] = unique(
+                        &mut inv[(ia[j] - ia[first]) as usize..(ia[j + 1] - ia[first]) as usize],
+                    ) as u32;
+                }
+            });
+        }
+    });
+    let (mut all, mut roles, mut inverse) = (0, 0, 0);
+    for i in 0..n {
+        let a = b.all_at[i] as usize;
+        let r = b.r4_at[i] as usize;
+        let len = b.r3_len[i] as usize;
+        let nr = b.r3_roles_len[i] as usize;
+        let ni = b.r3_roles_at[i] as usize;
+        if a != all {
+            b.all.copy_within(a..a + len, all);
+        }
+        if a != roles {
+            b.r3_roles.copy_within(a..a + nr, roles);
+        }
+        if r != inverse {
+            b.r4.copy_within(r..r + ni, inverse);
+        }
+        b.all_at[i] = all as u32;
+        b.r3_roles_at[i] = roles as u32;
+        b.r4_at[i] = inverse as u32;
+        all += len;
+        roles += nr;
+        inverse += ni;
+    }
+    b.all_at[n] = all as u32;
+    b.r3_roles_at[n] = roles as u32;
+    b.r4_at[n] = inverse as u32;
+    b.all.truncate(all);
+    b.r3_roles.truncate(roles);
+    b.r4.truncate(inverse);
+}
+
+/// In-place sorting of frozen keys. The pivot at a split already separates
+/// the two disjoint slices, including when equal keys straddle the split.
+fn sort_frozen<T: Ord + Send>(items: &mut [T], workers: usize) {
+    if workers <= 1 {
+        items.sort_unstable();
+        return;
+    }
+    if items.is_sorted() {
+        return;
+    }
+    let left = workers / 2;
+    let mid = items.len() / workers * left;
+    items.select_nth_unstable(mid);
+    let (a, b) = items.split_at_mut(mid);
+    std::thread::scope(|s| {
+        s.spawn(move || sort_frozen(a, left));
+        sort_frozen(b, workers - left);
+    });
 }
 
 /// Groups `(key, value)` pairs by key into one flat array, in the order of the pairs
@@ -6824,7 +7105,17 @@ impl Index {
         it.guards_built = false;
         let counted = counted && ax.horn.is_none() && ax.dl.is_none() && it.dt_run.is_none();
         let interner_before = if counted { it.bytes() } else { 0 };
-        let (roles, mut storage) = roles(ax, it, limit, stop, assembly)?;
+        let frozen = limits.filter(|l| {
+            assembly.is_none()
+                && ax.horn.is_some()
+                && ax.dl.is_none()
+                && l.charge.is_none()
+                && l.cancelled.is_none()
+                && l.deadline.is_none()
+                && (limit.is_none() || (l.max_memory == limit && it.ranges.budget.is_some()))
+                && super::threads_of(l) > 1
+        });
+        let (roles, mut storage) = roles(ax, it, limit, stop, assembly, frozen)?;
         let tick = index_tick(assembly, stop);
         tick(1)?;
         let mut ix = Index {
@@ -7207,6 +7498,7 @@ impl Index {
                 limit,
                 stop,
                 assembly,
+                frozen,
             )?;
             // Without universals, at-most restrictions, loops or role clashes the EL rules derive all.
             let fires = !ix.roles.clash.is_empty()
@@ -7255,21 +7547,23 @@ impl Index {
         {
             // Storage was admitted above. Only the range-adjusted successors
             // depend on the ordered writes below.
-            ix.heads = vec![NO_HEAD; it.nodes.len()];
+            ix.heads = exact_vec(it.nodes.len())?;
+            ix.heads.resize(it.nodes.len(), NO_HEAD);
             let nodes = &it.nodes;
             super::fill_rows(&mut ix.heads, limits, super::MIN_AXIOMS, |i, h| {
                 *h = head(nodes[i]);
+                h.pos = b.pos_seen.0.get(i).copied().unwrap_or(false);
                 Ok(())
             })
             .map_err(|_| Halt::Stopped)?;
         } else {
             ix.heads = it.nodes.iter().copied().map(head).collect();
+            for (h, &p) in ix.heads.iter_mut().zip(&b.pos_seen.0) {
+                h.pos = p;
+            }
         }
         for &(e, succ) in b.succ.iter().chain(&data_succ) {
             ix.heads[e as usize].succ = succ;
-        }
-        for (h, &p) in ix.heads.iter_mut().zip(&b.pos_seen.0) {
-            h.pos = p;
         }
         if let Some(d) = &ax.dl {
             mark_cardinality_heads(
@@ -7287,7 +7581,8 @@ impl Index {
             super::dl_rules::sort_polled(&mut told, &mut &tick)?;
             tick(told.len())?;
         } else {
-            told.sort_unstable();
+            let workers = table_workers(frozen, told.len());
+            sort_frozen(&mut told, workers);
         }
         told.dedup();
         // Keep the live backing capacity of `hi.top_atmost` charged through the rest
@@ -7546,15 +7841,19 @@ impl Index {
                         .ok_or(Halt::Memory(usize::MAX))?;
                     scratch.grow(total_alloc, it)?;
 
-                    let mut block_id = vec![0u32; n];
-                    let mut all_at = Vec::with_capacity(num_blocks + 1);
-                    let mut all: Vec<(Role, Ex)> = Vec::with_capacity(total_all);
-                    let mut r3_len = Vec::with_capacity(num_blocks);
-                    let mut r3_roles_at = Vec::with_capacity(num_blocks + 1);
-                    let mut r3_roles_len = Vec::with_capacity(num_blocks);
-                    let mut r3_roles: Vec<Role> = Vec::with_capacity(total_all);
-                    let mut r4_at = Vec::with_capacity(num_blocks + 1);
-                    let mut r4: Vec<(Role, Ex)> = Vec::with_capacity(total_r4);
+                    // Every raw offset and 1-based block id is bounded by total_all.
+                    u32::try_from(total_all).map_err(|_| Halt::Memory(usize::MAX))?;
+                    let workers = table_workers(frozen, total_all).min(num_blocks);
+                    let mut block_id = exact_vec(n)?;
+                    block_id.resize(n, 0u32);
+                    let mut all_at = exact_vec(num_blocks + 1)?;
+                    let mut all = exact_vec(total_all)?;
+                    let mut r3_len = exact_vec(num_blocks)?;
+                    let mut r3_roles_at = exact_vec(num_blocks + 1)?;
+                    let mut r3_roles_len = exact_vec(num_blocks)?;
+                    let mut r3_roles = exact_vec(total_all)?;
+                    let mut r4_at = exact_vec(num_blocks + 1)?;
+                    let mut r4 = exact_vec(total_r4)?;
 
                     let mut block_work = 0usize;
                     let mut poll_block = |steps: usize| -> Result<(), Halt> {
@@ -7612,6 +7911,9 @@ impl Index {
                                 write += 1;
                             }
                         }
+                        if workers > 1 {
+                            continue;
+                        }
                         let a_slice = &mut all[a_start..];
                         if a_slice.len() > 32 {
                             super::dl_rules::sort_polled(a_slice, &mut poll_block)?;
@@ -7660,9 +7962,6 @@ impl Index {
                     all_at.push(all.len() as u32);
                     r3_roles_at.push(r3_roles.len() as u32);
                     r4_at.push(r4.len() as u32);
-                    r3_roles.shrink_to_fit();
-                    all.shrink_to_fit();
-                    r4.shrink_to_fit();
 
                     drop(pure);
                     scratch.release(n);
@@ -7677,6 +7976,12 @@ impl Index {
                         r4_at,
                         r4,
                     };
+                    if workers > 1 {
+                        finish_holder_rows(&mut hi.blocks, workers);
+                    }
+                    hi.blocks.r3_roles.shrink_to_fit();
+                    hi.blocks.all.shrink_to_fit();
+                    hi.blocks.r4.shrink_to_fit();
                     let retained_bytes = hi.blocks.bytes();
                     scratch.sync_to(retained_bytes, it)?;
                     blocks_guard = scratch.into_guard();
@@ -7689,20 +7994,45 @@ impl Index {
                 scratch.release(n);
             }
         }
-        ix.told = group(&told, |h| &mut h.told, &mut ix.heads, &mut storage, &tick)?;
+        let workers = table_workers(frozen, told.len());
+        ix.told = if workers > 1 {
+            frozen_group(
+                &mut told,
+                &mut ix.heads,
+                |h| &mut h.told,
+                true,
+                workers,
+                &mut storage,
+                &tick,
+            )?
+        } else {
+            group(&told, |h| &mut h.told, &mut ix.heads, &mut storage, &tick)?
+        };
         let final_told_bytes = told.capacity().saturating_mul(size_of::<(Ex, Ex)>());
         drop(told);
         if let Some(g) = &mut storage {
             g.release(final_told_bytes);
         }
-        ix.conj = group_sorted(&b.conj, |h| &mut h.conj, &mut ix.heads, &mut storage, &tick)?;
-        ix.exist = group_sorted(
-            &b.exist,
-            |h| &mut h.exist,
-            &mut ix.heads,
-            &mut storage,
-            &tick,
-        )?;
+        let mut sorted = |pairs: &mut [(Ex, (Ex, Ex))], span: fn(&mut Head) -> &mut Span| {
+            let workers = table_workers(frozen, pairs.len());
+            if workers > 1
+                && ix.heads.len() * size_of::<u32>() >= workers * size_of::<TileOffsets>()
+            {
+                frozen_group(
+                    pairs,
+                    &mut ix.heads,
+                    span,
+                    false,
+                    workers,
+                    &mut storage,
+                    &tick,
+                )
+            } else {
+                group_sorted(pairs, span, &mut ix.heads, &mut storage, &tick)
+            }
+        };
+        ix.conj = sorted(&mut b.conj, |h| &mut h.conj)?;
+        ix.exist = sorted(&mut b.exist, |h| &mut h.exist)?;
         ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads, &mut storage, &tick)?;
         ix.selfs = std::mem::take(&mut b.selfs);
         ix.selfs.sort_unstable();
@@ -8799,7 +9129,10 @@ impl<'a> IndexScratch<'a> {
                 .max(4);
             let next_bytes = next_cap.checked_mul(elem).ok_or(Halt::Memory(usize::MAX))?;
             self.grow(next_bytes, it)?;
-            v.reserve_exact(next_cap - v.len());
+            if v.try_reserve_exact(next_cap - v.len()).is_err() {
+                self.release(next_bytes);
+                return Err(Halt::Memory(usize::MAX));
+            }
             let new_bytes = v
                 .capacity()
                 .checked_mul(elem)
@@ -9166,11 +9499,13 @@ fn horn_index(
     limit: Option<usize>,
     stop: &dyn Fn() -> bool,
     assembly: Assembly<'_>,
+    frozen: Option<&super::Limits>,
 ) -> Result<super::horn::HornIx, Halt> {
     let roles = &ix.roles;
     // the roles of the links the saturation creates: those of the positive existential
     // restrictions, and the inverses of those that an at-most restriction on an inverse
     // role can identify a predecessor through
+    let initial_successors = b.succ.len();
     let mut links: Vec<Role> = b
         .succ
         .iter()
@@ -9181,22 +9516,15 @@ fn horn_index(
         .collect();
     links.sort_unstable();
     links.dedup();
-    let most: Vec<Role> = it
-        .nodes
-        .iter()
-        .filter_map(|n| match *n {
-            Node::AtMost1(s, _) => Some(s),
-            _ => None,
-        })
-        .collect();
-    // a link's role is under an at-most restriction's when the role or one above it is
-    // such a role, which a table of them says without a scan of them for each link
+    // Record counted roles directly. No list of repeated restrictions is needed.
     let mut counted: Vec<bool> = Vec::new();
-    for &s in &most {
-        if counted.len() <= s as usize {
-            counted.resize(s as usize + 1, false);
+    for &node in &it.nodes {
+        if let Node::AtMost1(s, _) = node {
+            if counted.len() <= s as usize {
+                counted.resize(s as usize + 1, false);
+            }
+            counted[s as usize] = true;
         }
-        counted[s as usize] = true;
     }
     let counts = |s: Role| counted.get(s as usize).copied().unwrap_or(false);
     let back: Vec<Role> = links
@@ -9426,8 +9754,7 @@ fn horn_index(
     // leaves out rely on it (roadmap item 693).
     let later: Vec<Role> = {
         let roles = &ix.roles;
-        let mut v: Vec<Role> = b
-            .succ
+        let mut v: Vec<Role> = b.succ[initial_successors..]
             .iter()
             .filter_map(|&(e, _)| match it.nodes[e as usize] {
                 Node::Exist(r, _) => Some(r),
@@ -9489,6 +9816,10 @@ fn horn_index(
     // run or in a later one over the same interner
     let mut flags = vec![0u8; it.nodes.len()];
     for (e, n) in it.nodes.iter().enumerate() {
+        // Unfolding below only appends fresh classes and universals.
+        if let Node::AtMost1(_, f) = *n {
+            flags[f as usize] |= super::horn::HornIx::FILLER;
+        }
         if let Node::Forall(r, f) = *n {
             if ix.is_universal(r) {
                 // a fact of a universal role, which `Index::build` lists
@@ -9515,14 +9846,11 @@ fn horn_index(
     // when an at-most restriction identifies a predecessor with a successor, or a chain's
     // result. Without a selection the run composes every chain and prunes nothing.
     let live_roles: Option<Vec<Role>> = if let Some((sel, _)) = selection.as_ref() {
-        let mut v: Vec<Role> = b
-            .succ
-            .iter()
-            .filter_map(|&(e, _)| match it.nodes[e as usize] {
-                Node::Exist(r, _) => Some(r),
-                _ => None,
-            })
-            .collect();
+        // Both link sets include only actual successors and their counted
+        // inverses. The live set adds *all* inverses below, so their union
+        // gives the same closure without rereading and sorting every successor.
+        let mut v = links;
+        v.extend(later);
         let mut scratch = CompScratch::default();
         let mut scratch_guard = it.ranges.budget.as_ref().map(|bg| bg.scratch_guard());
         let mut scratch_live = 0usize;
@@ -9647,18 +9975,28 @@ fn horn_index(
             Node::Forall(t, c) if t == r && c == f => holder,
             _ => f,
         };
+        // Small automata need no allocation unless the optional graph
+        // keeps their states. Larger temporary rows die with this scope.
+        let mut inline = [TOP; 16];
+        let mut owned = Vec::new();
+        let n = a.states as usize;
+        let states = if n <= inline.len() && !(collect && k < unfolded) {
+            &mut inline[..n]
+        } else {
+            owned = exact_vec(n)?;
+            owned.resize(n, TOP);
+            owned.as_mut_slice()
+        };
         it.begin_scope(Scope::Unfold(key));
-        let states: Vec<Ex> = (0..a.states)
-            .map(|s| {
-                if s == a.start && !a.entered[s as usize] {
-                    holder
-                } else if a.finals[s as usize] && !a.left[s as usize] {
-                    f
-                } else {
-                    it.fresh_class()
-                }
-            })
-            .collect();
+        for (s, state) in states.iter_mut().enumerate() {
+            *state = if s == a.start as usize && !a.entered[s] {
+                holder
+            } else if a.finals[s] && !a.left[s] {
+                f
+            } else {
+                it.fresh_class()
+            };
+        }
         it.end_scope();
         let start = states[a.start as usize];
         if start != holder {
@@ -9682,8 +10020,8 @@ fn horn_index(
             // The state vector would normally die here. Hold its storage
             // against the same budget as the lookup tables until emission.
             let keep = scratch
-                .grow(states.capacity() * size_of::<Ex>(), it)
-                .and_then(|()| scratch.push_vec(&mut unfold_states, states, it))
+                .grow(owned.capacity() * size_of::<Ex>(), it)
+                .and_then(|()| scratch.push_vec(&mut unfold_states, owned, it))
                 .and_then(|()| scratch.push_vec(&mut entries, (true, r, holder, idx), it));
             match keep {
                 Err(Halt::Memory(_)) => collect = false,
@@ -9704,6 +10042,7 @@ fn horn_index(
             reserve,
             &poll_edges,
             limit.map_or(4_000_000, |l| l / 16 / size_of::<(Ex, Ex)>()),
+            frozen,
         ) {
             Err(Halt::Memory(_)) => false,
             result => result?,
@@ -9712,14 +10051,20 @@ fn horn_index(
         false
     };
     drop((entries, unfold_states, scratch));
-    gone.extend(direct_gone);
-    if !gone.is_empty() {
-        gone.sort_unstable();
-        gone.dedup();
-        b.exist
-            .retain(|&(_, (_, e))| gone.binary_search(&e).is_err());
-    }
     flags.resize(it.nodes.len(), 0);
+    // The final consumer flags have not been installed yet. Borrow one bit
+    // to filter every occurrence, including duplicate conclusions, in O(n).
+    if !gone.is_empty() || !direct_gone.is_empty() {
+        const REMOVE: u8 = 1 << 7;
+        for &e in gone.iter().chain(&direct_gone) {
+            flags[e as usize] |= REMOVE;
+        }
+        b.exist
+            .retain(|&(_, (_, e))| flags[e as usize] & REMOVE == 0);
+        for e in gone.into_iter().chain(direct_gone) {
+            flags[e as usize] &= !REMOVE;
+        }
+    }
     if emitted_fresh_subs && !flags.is_empty() {
         flags[TOP as usize] |= super::horn::HornIx::FRESH_SUB;
     }
@@ -9743,11 +10088,6 @@ fn horn_index(
             ix.universal.sort_unstable();
         }
         ix.universal.dedup();
-    }
-    for n in &it.nodes {
-        if let Node::AtMost1(_, f) = *n {
-            flags[f as usize] |= super::horn::HornIx::FILLER;
-        }
     }
     if let Some((sel, sel_guard)) = selection {
         ix.roles.comp = sel.comp;
@@ -9834,7 +10174,7 @@ fn horn_index(
         let res = uncounted_roles_with(
             &ix.roles,
             counts,
-            !most.is_empty(),
+            !counted.is_empty(),
             &mut unc_admit,
             &mut unc_tick,
         );
@@ -9842,7 +10182,12 @@ fn horn_index(
         res?
     };
     let marker_tick = index_tick(assembly, stop);
-    super::dl_rules::sort_polled(&mut body_exist, &mut |w| marker_tick(w))?;
+    let workers = table_workers(frozen, body_exist.len());
+    if workers > 1 {
+        sort_frozen(&mut body_exist, workers);
+    } else {
+        super::dl_rules::sort_polled(&mut body_exist, &mut |w| marker_tick(w))?;
+    }
     marker_tick(body_exist.len())?;
     if body_exist.capacity() > body_exist.len() {
         let shrink_bytes = body_exist
@@ -9890,8 +10235,14 @@ fn emit_automaton_subsumptions(
     reserve: &mut impl FnMut(&mut Vec<(Ex, Ex)>, usize) -> Result<(), Halt>,
     tick: &impl Fn() -> Result<(), Halt>,
     max_edges: usize,
+    frozen: Option<&super::Limits>,
 ) -> Result<bool, Halt> {
-    super::dl_rules::sort_polled_keys(entries, &mut |_| tick())?;
+    let workers = table_workers(frozen, entries.len());
+    if workers > 1 {
+        sort_frozen(entries, workers);
+    } else {
+        super::dl_rules::sort_polled_keys(entries, &mut |_| tick())?;
+    }
     let named = |x: Ex| {
         (x as usize) < base_n && matches!(it.nodes[x as usize], Node::Class(_) | Node::Fresh(_))
     };
@@ -9914,7 +10265,12 @@ fn emit_automaton_subsumptions(
     if edges.is_empty() {
         return Ok(false);
     }
-    super::dl_rules::sort_polled_keys(&mut edges, &mut |_| tick())?;
+    let workers = table_workers(frozen, edges.len());
+    if workers > 1 {
+        sort_frozen(&mut edges, workers);
+    } else {
+        super::dl_rules::sort_polled_keys(&mut edges, &mut |_| tick())?;
+    }
     // Each walk repeatedly visits the same ancestor rows. Keep their
     // offsets beside the visit stamps. The edge rows are fixed, while
     // the holder offsets refer to the current group only.
@@ -9924,7 +10280,7 @@ fn emit_automaton_subsumptions(
         holder: usize,
     }
     scratch.grow(base_n.saturating_mul(size_of::<Visit>()), it)?;
-    let mut visits = Vec::with_capacity(base_n);
+    let mut visits = exact_vec(base_n)?;
     for _ in 0..base_n {
         tick()?;
         visits.push(Visit {
@@ -9962,8 +10318,9 @@ fn emit_automaton_subsumptions(
         transitions.clear();
         let start = if unfolded {
             let a = &autos[&role].0;
-            for s in 0..roles.inv.len().max(roles.sup.len()) as Role {
-                tick()?;
+            let count = roles.inv.len().max(roles.sup.len());
+            let workers = table_workers(frozen, count);
+            let destination = |s: Role, tick: &dyn Fn() -> Result<(), Halt>| -> Result<_, Halt> {
                 let mut dest = None;
                 if let Some(inv) = roles.inv(s) {
                     for &(p, l, q) in &a.trans {
@@ -9996,7 +10353,26 @@ fn emit_automaton_subsumptions(
                         }
                     }
                 }
-                scratch.push_vec(&mut transitions, dest, it)?;
+                Ok(dest)
+            };
+            // Preserve the same serial scratch growth and optional refusal
+            // point. Each completed role row is independent of the others.
+            for s in 0..count {
+                tick()?;
+                let value = if workers == 1 {
+                    destination(s as Role, tick)?
+                } else {
+                    None
+                };
+                scratch.push_vec(&mut transitions, value, it)?;
+            }
+            if workers > 1 {
+                super::par_chunks_at(&mut transitions, workers, TILE_MIN, |at, rows| {
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        *row = destination((at + i) as Role, &|| Ok(()))
+                            .expect("infallible worker poll");
+                    }
+                });
             }
             a.start as usize
         } else {
@@ -11184,12 +11560,31 @@ fn index_tick<'a>(
     }
 }
 
+/// Probe a sparse closure with bounded inline storage. A large frontier
+/// switches the graph back to the single generation-stamped traversal.
+fn short_closure(root: Role, direct: &[Vec<Role>], row: &mut [Role; 16]) -> Option<usize> {
+    row[0] = root;
+    let mut len = 1;
+    let mut i = 0;
+    while i < len {
+        for &s in &direct[row[i] as usize] {
+            if !row[..len].contains(&s) {
+                *row.get_mut(len)? = s;
+                len += 1;
+            }
+        }
+        i += 1;
+    }
+    Some(len)
+}
+
 fn roles(
     ax: &Axioms,
     it: &mut Interner,
     limit: Option<usize>,
     stop: &dyn Fn() -> bool,
     assembly: Assembly<'_>,
+    frozen: Option<&super::Limits>,
 ) -> Result<(Roles, Option<super::numeric::ScratchGuard>), Halt> {
     let bytes = Cell::new(0usize);
     let grow = |b: usize| -> Result<(), Halt> {
@@ -11346,40 +11741,73 @@ fn roles(
     // The direct lists, stamps and frontier all drop after the closure. The
     // outer sup array is the part of the initial reservation that stays.
     let temporary = memory.mark() - n * size_of::<Vec<Role>>();
-    let mut sup = Vec::with_capacity(n);
-    let mut seen = vec![NO_ROLE; n];
-    let mut frontier = Vec::with_capacity(n);
-    for r in 0..n as Role {
-        frontier.clear();
-        frontier.push(r);
-        seen[r as usize] = r;
-        let mut i = 0;
-        while i < frontier.len() {
-            tick(1)?;
-            for &s in &direct[frontier[i] as usize] {
-                tick(1)?;
-                if seen[s as usize] != r {
-                    seen[s as usize] = r;
-                    frontier.push(s);
-                }
+    let mut sup = exact_vec(n)?;
+    let mut seen = exact_vec(n)?;
+    seen.resize(n, NO_ROLE);
+    let workers = table_workers(frozen, n);
+    // Reuse the stamp allocation for exact row lengths. Admit the rows in
+    // role order before workers write them. No per-worker role bitmap.
+    if workers > 1 {
+        super::par_chunks_at(&mut seen, workers, TILE_MIN, |at, chunk| {
+            for (i, len) in chunk.iter_mut().enumerate() {
+                *len = short_closure((at + i) as Role, &direct, &mut [0; 16]).unwrap_or(0) as Role;
             }
-            i += 1;
-        }
-        if assembly.is_some() {
-            super::dl_rules::sort_polled(&mut frontier, &mut &tick)?;
-        } else {
-            frontier.sort_unstable();
-        }
-        grow(size_of::<Vec<Role>>() + frontier.len() * size_of::<Role>())?;
-        check(memory.grow(frontier.len() * size_of::<Role>()))?;
-        let mut row = Vec::with_capacity(frontier.len());
-        for &s in &frontier {
-            tick(1)?;
-            row.push(s);
-        }
-        sup.push(row);
+        });
     }
-    drop((direct, frontier, seen));
+    if workers > 1 && !seen.contains(&0) {
+        for &len in &seen {
+            tick(1 + len as usize)?;
+            let bytes = len as usize * size_of::<Role>();
+            grow(size_of::<Vec<Role>>() + bytes)?;
+            check(memory.grow(bytes))?;
+            sup.push(exact_vec(len as usize)?);
+        }
+        super::par_chunks_at(&mut sup, workers, TILE_MIN, |at, chunk| {
+            for (i, row) in chunk.iter_mut().enumerate() {
+                let mut buf = [0; 16];
+                let len =
+                    short_closure((at + i) as Role, &direct, &mut buf).expect("same frozen graph");
+                row.extend_from_slice(&buf[..len]);
+                row.sort_unstable();
+            }
+        });
+    } else {
+        if workers > 1 {
+            seen.fill(NO_ROLE);
+        }
+        let mut frontier = exact_vec(n)?;
+        for r in 0..n as Role {
+            frontier.clear();
+            frontier.push(r);
+            seen[r as usize] = r;
+            let mut i = 0;
+            while i < frontier.len() {
+                tick(1)?;
+                for &s in &direct[frontier[i] as usize] {
+                    tick(1)?;
+                    if seen[s as usize] != r {
+                        seen[s as usize] = r;
+                        frontier.push(s);
+                    }
+                }
+                i += 1;
+            }
+            if assembly.is_some() {
+                super::dl_rules::sort_polled(&mut frontier, &mut &tick)?;
+            } else {
+                frontier.sort_unstable();
+            }
+            grow(size_of::<Vec<Role>>() + frontier.len() * size_of::<Role>())?;
+            check(memory.grow(frontier.len() * size_of::<Role>()))?;
+            let mut row = exact_vec(frontier.len())?;
+            for &s in &frontier {
+                tick(1)?;
+                row.push(s);
+            }
+            sup.push(row);
+        }
+    }
+    drop((direct, seen));
     memory.free(temporary);
     let mut admit_mem = |b: usize, do_grow: bool| -> Result<(), Halt> {
         if b == 0 {
@@ -13419,6 +13847,7 @@ mod horn_subsumers_index_tests {
                 &mut |_, _| Ok(()),
                 &|| Ok(()),
                 3,
+                None,
             )
             .unwrap()
         );
@@ -13520,6 +13949,218 @@ mod horn_subsumers_index_tests {
         super::super::horn::normalize(&out_el, &mut it, &mut ax, None, &|| false).unwrap();
         ax.classes.extend(it.met_classes());
         (ax, it)
+    }
+
+    #[test]
+    fn frozen_postings_preserve_multiplicity_and_rollback() {
+        use crate::classify::{Limits, numeric::Budget};
+        let input: Vec<_> = (0..4099u32)
+            .map(|i| {
+                let key = if i % 3 == 0 {
+                    999
+                } else {
+                    i.wrapping_mul(137) % 500
+                };
+                (key, (i % 5, i % 7))
+            })
+            .collect();
+        let mut reference = vec![NO_HEAD; 1000];
+        let expected = group_sorted(&input, |h| &mut h.conj, &mut reference, &mut None, &|_| {
+            Ok(())
+        })
+        .unwrap();
+        for workers in [2, 3, 7, MAX_TILES] {
+            let bytes = input.len() * size_of::<(Ex, Ex)>();
+            let peak = bytes + workers * size_of::<TileOffsets>();
+            for cap in [peak - 1, peak] {
+                let budget = Budget::new(
+                    &Limits {
+                        max_memory: Some(cap),
+                        ..Limits::default()
+                    },
+                    0,
+                    None,
+                );
+                let mut storage = Some(budget.scratch_guard());
+                let mut heads = vec![NO_HEAD; reference.len()];
+                let mut pairs = input.clone();
+                let actual = frozen_group(
+                    &mut pairs,
+                    &mut heads,
+                    |h| &mut h.conj,
+                    false,
+                    workers,
+                    &mut storage,
+                    &|_| Ok(()),
+                );
+                if cap < peak {
+                    assert_eq!(actual, Err(Halt::Memory(peak)));
+                    assert_eq!(pairs, input);
+                    assert_eq!(budget.retained_storage(), (0, 0));
+                } else {
+                    assert_eq!(actual.unwrap(), expected);
+                    assert_eq!(heads, reference);
+                    assert_eq!(budget.peak(), peak);
+                    assert_eq!(budget.retained_storage(), (0, bytes));
+                }
+                drop(storage);
+                assert_eq!(budget.retained_storage(), (0, 0));
+            }
+        }
+        BUILD_SPAN_EXTRA.set(Some((SpanGuard::GroupTable, u32::MAX as usize)));
+        let result = frozen_group(
+            &mut input.clone(),
+            &mut reference,
+            |h| &mut h.conj,
+            false,
+            4,
+            &mut None,
+            &|_| Ok(()),
+        );
+        BUILD_SPAN_EXTRA.set(None);
+        assert_eq!(result, Err(Halt::Memory(usize::MAX)));
+    }
+
+    #[test]
+    fn frozen_holders_compact_duplicate_pairs_and_empty_inverse_rows() {
+        let mut b = crate::classify::horn::HolderBlocks {
+            all: vec![(2, 8), (1, 6), (2, 8), (2, 5), (3, 4), (4, 5), (4, 5)],
+            all_at: vec![0, 4, 5, 7],
+            r4: vec![(8, 8), (8, 5), (8, 8), (7, 5), (7, 5)],
+            r4_at: vec![0, 3, 3, 5],
+            r3_roles_at: vec![0; 4],
+            ..Default::default()
+        };
+        finish_holder_rows(&mut b, 2);
+        assert_eq!(b.all, [(1, 6), (2, 5), (2, 8), (3, 4), (4, 5)]);
+        assert_eq!(b.all_at, [0, 3, 4, 5]);
+        assert_eq!(b.r3_len, [3, 1, 1]);
+        assert_eq!(b.r3_roles, [1, 2, 3, 4]);
+        assert_eq!(b.r3_roles_at, [0, 2, 3, 4]);
+        assert_eq!(b.r3_roles_len, [2, 1, 1]);
+        assert_eq!(b.r4, [(8, 5), (8, 8), (7, 5)]);
+        assert_eq!(b.r4_at, [0, 2, 2, 3]);
+    }
+
+    #[test]
+    fn frozen_role_probe_falls_back_on_wide_cyclic_closures() {
+        let build = |threads| {
+            let mut it = Interner::new();
+            let mut ax = Axioms {
+                horn: Some(Box::default()),
+                ..Axioms::default()
+            };
+            let roles: Vec<_> = (0..4 * TILE_MIN).map(|_| it.fresh_role()).collect();
+            // First row stays short. The next 17 roots share a cycle, so
+            // probing leaves both real lengths and overflow markers.
+            for i in 1..=17 {
+                ax.role_subs.push((roles[i], roles[1 + i % 17]));
+            }
+            let limits = crate::classify::Limits {
+                threads,
+                ..Default::default()
+            };
+            let (built, _) =
+                super::roles(&ax, &mut it, None, &|| false, None, Some(&limits)).unwrap();
+            assert_eq!(built.sup[roles[1] as usize], &roles[1..=17]);
+            built.sup
+        };
+        assert_eq!(build(4), build(1));
+    }
+
+    #[test]
+    fn frozen_horn_matches_cold_spans_flags_and_delta_rules() {
+        use crate::classify::{
+            Limits, diff_el::DiffBudget, diff_horn, numeric::Budget, saturate::Dynamic,
+        };
+        let mut body = String::from(
+            "InverseObjectProperties(:p :pi)\n\
+            TransitiveObjectProperty(:p)\n\
+            ObjectPropertyRange(:r :Range)\n\
+            SubClassOf(:A ObjectSomeValuesFrom(:r :B))\n\
+            SubClassOf(:B ObjectSomeValuesFrom(:p :A))\n\
+            SubClassOf(:C ObjectMaxCardinality(1 :r :B))\n",
+        );
+        for i in 0..513 {
+            body.push_str(&format!(
+                "SubObjectPropertyOf(:s{i} :r)\n\
+                SubClassOf(:X{i} ObjectAllValuesFrom(:pi :F{i}))\n\
+                SubClassOf(:X{i} ObjectAllValuesFrom(:r :B))\n\
+                SubClassOf(ObjectIntersectionOf(:X{i} :B) :C)\n\
+                SubClassOf(ObjectSomeValuesFrom(:s{i} :F{i}) :A)\n\
+                SubClassOf(ObjectSomeValuesFrom(:pi :X{i}) :F{i})\n"
+            ));
+        }
+        let build = |threads| {
+            let (mut ax, mut it) = normalize_horn(&body);
+            let limits = Limits {
+                threads,
+                max_memory: Some(64 << 20),
+                ..Limits::default()
+            };
+            let budget = Budget::new(&limits, 0, None);
+            budget.baseline(it.bytes() + ax.bytes()).unwrap();
+            it.ranges.begin(budget);
+            Index::build_with_limits(
+                &mut ax,
+                &mut it,
+                limits.max_memory,
+                &|| false,
+                false,
+                None,
+                Some(&limits),
+            )
+            .unwrap()
+        };
+        let cold = build(1);
+        assert!(
+            cold.heads
+                .iter()
+                .any(|h| matches!(h.node,Node::Exist(_, f) if h.pos && h.succ != f))
+        );
+        assert!(cold.exist.len() >= 2 * TILE_MIN && cold.conj.len() >= 2 * TILE_MIN);
+        let a = cold.horn.as_ref().unwrap();
+        assert!(a.blocks.all.len() >= 2 * TILE_MIN && !a.body_exist.is_empty());
+        assert!(diff_horn::supported(&cold));
+        for threads in [2, 4] {
+            let ix = build(threads);
+            assert_eq!(ix.heads, cold.heads);
+            assert_eq!(ix.told, cold.told);
+            assert_eq!(ix.conj, cold.conj);
+            assert_eq!(ix.exist, cold.exist);
+            assert_eq!(ix.roles.sup, cold.roles.sup);
+            assert!(ix.same_tables(&cold) && cold.same_tables(&ix));
+            let b = ix.horn.as_ref().unwrap();
+            assert_eq!(a.flags, b.flags);
+            assert_eq!(a.dead, b.dead);
+            assert_eq!(a.uncounted, b.uncounted);
+            assert_eq!(a.body_exist, b.body_exist);
+            assert_eq!(a.blocks.block_id, b.blocks.block_id);
+            assert_eq!(a.blocks.all_at, b.blocks.all_at);
+            assert_eq!(a.blocks.all, b.blocks.all);
+            assert_eq!(a.blocks.r3_len, b.blocks.r3_len);
+            assert_eq!(a.blocks.r3_roles_at, b.blocks.r3_roles_at);
+            assert_eq!(a.blocks.r3_roles_len, b.blocks.r3_roles_len);
+            assert_eq!(a.blocks.r3_roles, b.blocks.r3_roles);
+            assert_eq!(a.blocks.r4_at, b.blocks.r4_at);
+            assert_eq!(a.blocks.r4, b.blocks.r4);
+            let limits = Limits::default();
+            for (old, new) in [(&ix, &cold), (&cold, &ix)] {
+                let out = diff_horn::seed(
+                    old,
+                    new,
+                    &Vec::new(),
+                    &Dynamic::new(a.base),
+                    false,
+                    &limits,
+                    &mut DiffBudget::new(&limits, 0, 0),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(out.seed_count, 0);
+                assert!(out.seeds.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -15939,7 +16580,7 @@ mod comp_factoring_tests {
         let (mut it_u, ax_u) = prepare(Some(uncap_unit.clone()));
         let base_u = it_u.bytes() + ax_u.bytes();
         let (roles_u, roles_guard_u) =
-            roles(&ax_u, &mut it_u, None, &|| false, None).expect("roles table");
+            roles(&ax_u, &mut it_u, None, &|| false, None, None).expect("roles table");
         let mut b_u = Builder::default();
         let mut told_u: Vec<(Ex, Ex)> = Vec::with_capacity(ax_u.subs.len());
         let tick_u = |_: usize| Ok::<(), Halt>(());
@@ -16031,7 +16672,8 @@ mod comp_factoring_tests {
         };
         let refuse_budget = Budget::new(&refuse_limits, 0, None);
         let (mut it_r, ax_r) = prepare(None);
-        let (roles_r, _) = roles(&ax_r, &mut it_r, None, &|| false, None).expect("roles table");
+        let (roles_r, _) =
+            roles(&ax_r, &mut it_r, None, &|| false, None, None).expect("roles table");
         let mut b_r = Builder::default();
         let mut told_r: Vec<(Ex, Ex)> = Vec::with_capacity(ax_r.subs.len());
         let tick_r = |_: usize| Ok::<(), Halt>(());
@@ -16117,7 +16759,7 @@ mod comp_factoring_tests {
         let probe_budget = Budget::new(&Limits::default(), 0, None);
         let (mut it_p, ax_p) = prepare(Some(probe_budget.clone()));
         let (_, probe_roles_guard) =
-            roles(&ax_p, &mut it_p, None, &|| false, None).expect("probe roles");
+            roles(&ax_p, &mut it_p, None, &|| false, None, None).expect("probe roles");
         let roles_bytes = probe_roles_guard.as_ref().map_or(0, |g| g.bytes());
         drop(probe_roles_guard);
         it_p.ranges.end();
