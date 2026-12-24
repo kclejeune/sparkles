@@ -100,7 +100,7 @@ ORDER BY ?path ?i
 
 ### Graph algorithms
 
-`SERVICE algo:<name>`, `sparkles algo`, `POST /$/algo/{ds}/run`, MCP `graph_algorithm`, and Python/Node.js run PageRank, personalized PageRank, betweenness, WCC, SCC, label propagation, Louvain, Leiden, node similarity, triangle counting, local clustering, k-core, BFS, SSSP, FastRP, and node2vec ([API.md](../API.md#graph-algorithms), [spec](../specs/F14-graph-algorithms.md#outcome)) over CSR projections cached in `algo.json` under grants and memory admission, with batched cancellable write-back and UI lenses ([USAGE.md](../USAGE.md#algorithm-lenses)).
+`SERVICE algo:<name>`, `sparkles algo`, `POST /$/algo/{ds}/run`, MCP `graph_algorithm`, and Python/Node.js run PageRank, personalized PageRank, betweenness, WCC, SCC, label propagation, Louvain, Leiden, node similarity, triangle counting, local clustering, k-core, BFS, SSSP, FastRP, and node2vec ([API.md](../API.md#graph-algorithms), [spec](../specs/F14-graph-algorithms.md#outcome)) over CSR projections cached in `algo.json` under grants and memory admission, with batched cancellable write-back and UI lenses ([USAGE.md](../USAGE.md#algorithm-lenses)). The query editor completes the algorithms after `SERVICE algo:` and the parameters, outputs and values that fit inside the call.
 
 ![Explore algorithm lenses sizing nodes by PageRank and colouring by Leiden communities](../images/explore-algo-lenses.png)
 

@@ -2,15 +2,14 @@
 
 `scripts/graphalytics-reference.py` prepares RDF and SPARQL queries for small
 Graphalytics examples and compares saved Sparkles SELECT JSON with their reference
-outputs. It supports BFS, WCC and PageRank. It never downloads data, starts an engine
+outputs. It supports BFS, WCC, PageRank, CDLP, LCC and weighted SSSP. It never downloads data, starts an engine
 or measures performance. Its unit tests validate the adapter alone. A separate script,
 `scripts/graphalytics-native.sh`, runs a Sparkles binary on the prepared cases, and the
 section on native validation below records its results.
 
 This is part of [F14](../../docs/specs/F14-graph-algorithms.md#outcome) and
 [X06 acceptance A13](../../docs/specs/X06-benchmark-coverage.md). It is not the official
-Graphalytics driver, a certified result or a complete implementation of its six
-algorithms and benchmark process.
+Graphalytics driver, a certified result or an implementation of the benchmark process.
 
 ## Native algorithm tests
 
@@ -35,8 +34,8 @@ The unchanged files in `upstream/` come from the public
 at commit `7b8bde76cf7aab5e90b25ecd4b38829e2f98b292`. The two example graphs have 10
 vertices and 17 edges, and 9 vertices and 12 edges. Their configurations select two
 PageRank iterations with damping 0.85, and BFS sources 1 and 2. The third edge column
-is a weight for SSSP. These three algorithms are unweighted, so preparation checks that
-column and omits it from RDF.
+is the edge weight, which only SSSP uses. The configurations also select two CDLP
+iterations and the SSSP sources, which equal the BFS sources.
 
 `provenance.json` records each original repository path and SHA256. The upstream
 Apache-2.0 license is retained in [upstream/LICENSE](upstream/LICENSE). The vertex,
@@ -55,13 +54,17 @@ exist and never overwrites an input or existing directory.
 python3 scripts/graphalytics-reference.py prepare example-directed /tmp/graphalytics-directed
 ```
 
-The directory contains `graph.nt`, `bfs.rq`, `wcc.rq`, `pr.rq` and a versioned
-`preparation.json` with input parameters and file hashes. Every vertex has a type
+The directory contains `graph.nt`, one query for each algorithm (`bfs.rq`, `wcc.rq`,
+`pr.rq`, `cdlp.rq`, `lcc.rq` and `sssp.rq`) and a versioned `preparation.json` with input
+parameters and file hashes. Every vertex has a type
 triple, and each query selects that class so isolated vertices remain in the projection.
-Vertex IRIs retain the exact unsigned 64-bit identifier. Queries select the declared
-direction, fixed PageRank iteration count and one algorithm thread. WCC uses its native
-undirected semantics without a `graphalytics` parameter, which that service does not
-accept.
+Vertex IRIs retain the exact unsigned 64-bit identifier, padded with zeros to 20 digits so
+that IRI order is numeric order. Each edge has an RDF 1.2 reifier that carries its weight
+in the lexical form of the input, and only the SSSP query names that weight property.
+Queries select the declared direction, the fixed PageRank and CDLP iteration counts and
+one algorithm thread. WCC uses its native undirected semantics. The `algo:wcc` and
+`algo:labelPropagation` services take no `graphalytics` parameter, because their ordinary
+results already follow the benchmark's definitions.
 
 To run one query by hand, the Sparkles CLI accepts this form:
 
@@ -74,7 +77,7 @@ Use fresh result files and require a successful engine exit before comparison. T
 adapter's success receipt hashes the supplied JSON and manifest. It does not verify that
 an engine produced the JSON and explicitly reports that limitation.
 `scripts/graphalytics-native.sh [binary] [output-directory]` does the whole sequence for
-both example graphs and all three algorithms. It prepares each case, runs the binary,
+both example graphs and all six algorithms. It prepares each case, runs the binary,
 compares every vertex, keeps the stdout, stderr and receipts in the output directory and
 exits nonzero on any failure.
 
@@ -82,8 +85,13 @@ Comparison requires one binding per reference vertex and rejects duplicates, mis
 or extra vertices, unexpected IRIs, unbound values and incorrect RDF types. BFS compares
 integer depths exactly and maps Sparkles' string `inf` to the reference sentinel
 9223372036854775807. WCC compares component partitions with a two-way label mapping.
-PageRank requires finite nonnegative doubles with relative error at most 0.0001 of
+PageRank, LCC and SSSP require nonnegative doubles with relative error at most 0.0001 of
 the reference value and no absolute-error allowance. A zero reference must match zero.
+An unreachable SSSP vertex must be `INF` where the reference has `Infinity`, and no other
+infinite value is accepted. CDLP labels must match exactly. The service names a community
+by the position of its label's vertex among the projection's nodes, which the adapter maps
+back to the vertex identifier. The smallest identifier wins a tie in CDLP, so the padded
+IRIs also keep the engine's tie rule equal to the benchmark's.
 Failures exit nonzero without a success receipt.
 
 ## Supported input subset
@@ -93,27 +101,29 @@ reader refuses unknown versions and fields. Files are pinned by SHA256 and must 
 inside the manifest directory, including through symlinks. Parameters must agree with
 the retained Graphalytics properties file. Inputs are ASCII EVLP with sorted unique
 vertices and edges, no loops or parallel edges, no vertex properties, and either no
-edge property or one finite nonnegative real `weight`. An undirected edge lists its
+edge property or one finite nonnegative real `weight`. A case without weights has no SSSP
+source, reference or query. An undirected edge lists its
 lower identifier first. Unsupported shapes and algorithms are refused.
 
 This adapter materializes small reference data with explicit limits of 16 MiB per
 input file, 100,000 vertices and 1,000,000 edges. Large S/M benchmark runs, Parquet,
 other property schemas, arbitrary result variable names and damping 1 are outside
-this subset. Native PageRank currently accepts damping below 1. Preparing an input
+this subset. Native PageRank currently accepts damping below 1, and the engine stores weights as `f32`.
+Preparing an input
 does not establish that it fits the native engine's separate resource limits.
 
 ## Native validation
 
-On 2026-10-22 `scripts/graphalytics-native.sh` ran a debug build of Sparkles from commit
-b7b6f760 on both example graphs. The binary's SHA256 was
-5e37ddb235067143748f706709d4eee392aa0e9ffb24efcec61341adeaddd9ba. All six runs exited
-successfully and matched the reference outputs for every vertex. That covers BFS, WCC
-and PageRank on the directed example of 10 vertices and on the undirected example of 9
-vertices. The directed BFS reference has four unreachable vertices, and Sparkles' `inf`
-mapped to the reference sentinel for all four. The runs measured no time. They show that
-Sparkles agrees with the official reference files on two tiny graphs. They are not the
-official Graphalytics driver, not a certified result and not a run on its benchmark
-datasets. CDLP, LCC and SSSP have no reference run in this harness.
+`scripts/graphalytics-native.sh` ran a debug build of Sparkles from commit 2f5906169 on
+both example graphs. The binary's SHA256 was
+c486707184868a9a342fe90be2ef507a0d3919e5014a26eb82b9a12a09d7f4f6. All twelve
+runs exited successfully and matched the reference outputs for every vertex. They cover
+BFS, WCC, PageRank, CDLP, LCC and weighted SSSP on the directed example of 10 vertices and
+the undirected example of 9 vertices. The directed BFS and SSSP references each have four
+unreachable vertices, which the engine returned as `inf` and `INF`. The runs measured no
+time. They show that Sparkles agrees with the official reference files on two tiny graphs.
+They are not the official Graphalytics driver, not a certified result and not a run on its
+benchmark datasets.
 
 ## Tests
 

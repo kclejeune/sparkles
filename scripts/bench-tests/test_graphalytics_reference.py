@@ -5,6 +5,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,13 +22,20 @@ REF = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(REF)
 
 
+def lexical(values, value, algorithm):
+    """The engine's form of a value: a CDLP label is a node position, infinity is INF."""
+    if algorithm == "cdlp":
+        return str(sorted(values).index(value))
+    return "INF" if value == math.inf else str(value)
+
+
 def bindings(values, algorithm):
     return {"head": {"vars": ["node", "value"]}, "results": {"bindings": [
-        {"node": {"type": "uri", "value": REF.VERTEX + str(node)},
+        {"node": {"type": "uri", "value": REF.vertex_iri(node)},
          "value": ({"type": "literal", "value": "inf"}
                    if algorithm == "bfs" and value == REF.INFINITY else
-                   {"type": "literal", "value": str(value),
-                    "datatype": REF.XSD + ("double" if algorithm == "pr" else "integer")})}
+                   {"type": "literal", "value": lexical(values, value, algorithm),
+                    "datatype": REF.XSD + ("double" if algorithm in REF.FLOATS else "integer")})}
         for node, value in values.items()]}}
 
 
@@ -63,13 +71,17 @@ class GraphalyticsReferenceTests(unittest.TestCase):
     def test_pinned_examples_and_reference_comparison(self):
         for name, vertices, edges in [("example-directed", 10, 17), ("example-undirected", 9, 12)]:
             with self.subTest(name=name):
-                _, _, nodes, links, expected = self.load(name)
+                _, _, nodes, links, weights, expected = self.load(name)
+                self.assertEqual(set(expected), set(REF.ALGORITHMS))
+                self.assertEqual(len(weights), edges)
                 self.assertEqual((len(nodes), len(links)), (vertices, edges))
                 for algorithm, values in expected.items():
                     actual = self.actual(bindings(values, algorithm), algorithm)
                     REF.compare(values, actual, algorithm)
-        self.assertEqual(self.load()[4]["bfs"][2], REF.INFINITY)
-        self.assertEqual(self.load()[4]["bfs"][10], 2)
+        self.assertEqual(self.load()[5]["bfs"][2], REF.INFINITY)
+        self.assertEqual(self.load()[5]["bfs"][10], 2)
+        self.assertEqual(self.load()[5]["sssp"][2], math.inf)
+        self.assertEqual(self.load()[5]["cdlp"][8], 3)
 
     def test_fixture_provenance_and_unmodified_bytes(self):
         provenance = json.loads((self.fixtures / "provenance.json").read_text())
@@ -83,12 +95,16 @@ class GraphalyticsReferenceTests(unittest.TestCase):
         out = self.work / "prepared"
         plan = REF.prepare(self.manifest, "example-directed", out)
         rdf = (out / "graph.nt").read_text()
-        self.assertEqual(len(rdf.splitlines()), 10 + 17)
-        self.assertIn(f"<{REF.VERTEX}10>", rdf)
+        # One type per vertex, and one triple, one reifier and one weight per edge.
+        self.assertEqual(len(rdf.splitlines()), 10 + 3 * 17)
+        self.assertIn(f"<{REF.VERTEX}00000000000000000010>", rdf)
+        edge = f"<{REF.vertex_iri(1)}> <{REF.VOCAB}edge> <{REF.vertex_iri(3)}>"
+        self.assertIn(f"{edge} .\n_:e0 <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( {edge} )>> .\n"
+                      f'_:e0 <{REF.VOCAB}weight> "0.5"^^<{REF.XSD}double> .\n', rdf)
         self.assertEqual(rdf.count(f"<{REF.VOCAB}Vertex> ."), 10)
         self.assertFalse(plan["engine_executed"])
-        self.assertTrue(plan["unweighted"])
-        for name in ["bfs", "pr"]:
+        self.assertTrue(plan["weighted"])
+        for name in ["bfs", "pr", "lcc"]:
             text = (out / f"{name}.rq").read_text()
             self.assertIn("algo:graphalytics true", text)
             self.assertIn("algo:direction algo:forward", text)
@@ -96,9 +112,17 @@ class GraphalyticsReferenceTests(unittest.TestCase):
             self.assertNotIn("algo:weight", text)
         self.assertIn("algo:maxIterations 2", (out / "pr.rq").read_text())
         self.assertIn("algo:dampingFactor 0.85", (out / "pr.rq").read_text())
-        self.assertNotIn("graphalytics", (out / "wcc.rq").read_text().split("SERVICE", 1)[1])
+        for name in ["wcc", "cdlp"]:
+            service = (out / f"{name}.rq").read_text().split("SERVICE", 1)[1]
+            self.assertNotIn("graphalytics", service)
+            self.assertNotIn("algo:weight", service)
+        self.assertIn("algo:maxIterations 2", (out / "cdlp.rq").read_text())
+        sssp = (out / "sssp.rq").read_text()
+        self.assertIn("algo:weight ref:weight", sssp)
+        self.assertIn(f"algo:source <{REF.vertex_iri(1)}>", sssp)
         undirected = REF.queries(self.load("example-undirected")[1])
-        self.assertIn("algo:direction algo:undirected", undirected["pr"])
+        for text in undirected.values():
+            self.assertIn("algo:direction algo:undirected", text)
         for name, digest in plan["files"].items():
             self.assertEqual(hashlib.sha256((out / name).read_bytes()).hexdigest(), digest)
 
@@ -109,7 +133,7 @@ class GraphalyticsReferenceTests(unittest.TestCase):
         self.assertEqual(self.manifest.read_bytes(), original)
 
     def test_unknown_or_boolean_manifest_version_refused(self):
-        for version in [2, True, "1"]:
+        for version in [1, 3, True, "2"]:
             with self.subTest(version=version):
                 self.data["format"]["version"] = version
                 self.save()
@@ -117,11 +141,11 @@ class GraphalyticsReferenceTests(unittest.TestCase):
                     self.load()
 
     def test_unknown_fields_and_algorithms_refused(self):
-        self.data["cases"][0]["expected"]["sssp"] = self.data["cases"][0]["expected"]["bfs"]
+        self.data["cases"][0]["expected"]["scc"] = self.data["cases"][0]["expected"]["bfs"]
         self.save()
         with self.assertRaisesRegex(REF.Invalid, "expected algorithms"):
             self.load()
-        self.data["cases"][0]["expected"].pop("sssp")
+        self.data["cases"][0]["expected"].pop("scc")
         self.data["cases"][0]["weighted"] = True
         self.save()
         with self.assertRaisesRegex(REF.Invalid, "unsupported fields"):
@@ -152,7 +176,8 @@ class GraphalyticsReferenceTests(unittest.TestCase):
                 self.load()
 
     def test_manifest_parameters_must_match_upstream_configuration(self):
-        for key, value in [("bfs_source", 2), ("directed", False), ("edge_columns", 2)]:
+        for key, value in [("bfs_source", 2), ("sssp_source", 2),
+                           ("cdlp_iterations", 3), ("directed", False), ("edge_columns", 2)]:
             with self.subTest(key=key):
                 old = self.data["cases"][0][key]
                 self.data["cases"][0][key] = value
@@ -199,15 +224,16 @@ class GraphalyticsReferenceTests(unittest.TestCase):
         self.change_file("vertices", "".join(f"{i}\n" for i in range(1, 11)) + "99\n")
         config = self.fixtures / self.data["cases"][0]["properties"]["path"]
         self.change_file("properties", config.read_text().replace("meta.vertices = 10", "meta.vertices = 11"))
-        for algorithm, value in [("bfs", REF.INFINITY), ("wcc", 99), ("pr", 0.1)]:
+        for algorithm, value in [("bfs", REF.INFINITY), ("wcc", 99), ("pr", 0.1),
+                                 ("cdlp", 99), ("lcc", 0.0), ("sssp", "Infinity")]:
             path = self.fixtures / self.data["cases"][0]["expected"][algorithm]["path"]
             self.change_file("expected", path.read_text() + f"99 {value}\n", algorithm)
         out = self.work / "isolated"
         plan = REF.prepare(self.manifest, "example-directed", out)
         self.assertEqual(plan["vertices"], 11)
         rdf = (out / "graph.nt").read_text()
-        self.assertEqual(rdf.count(f"<{REF.VERTEX}99>"), 1)
-        self.assertIn(f"<{REF.VERTEX}99> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{REF.VOCAB}Vertex>", rdf)
+        self.assertEqual(rdf.count(f"<{REF.vertex_iri(99)}>"), 1)
+        self.assertIn(f"<{REF.vertex_iri(99)}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{REF.VOCAB}Vertex>", rdf)
         self.assertIn("algo:nodeClass ref:Vertex", (out / "bfs.rq").read_text())
 
     def test_reference_missing_extra_duplicate_and_wrong_values_refused(self):
@@ -227,7 +253,7 @@ class GraphalyticsReferenceTests(unittest.TestCase):
             REF.compare(values, collapsed, "bfs")
 
     def test_bfs_wrong_depth_and_missing_unreachable_are_not_passes(self):
-        expected = self.load()[4]["bfs"]
+        expected = self.load()[5]["bfs"]
         for actual in [dict(expected), {k: v for k, v in expected.items() if v != REF.INFINITY}]:
             if len(actual) == len(expected):
                 actual[10] = 3
@@ -249,11 +275,68 @@ class GraphalyticsReferenceTests(unittest.TestCase):
                 REF.compare(expected, actual, "pr")
         REF.compare({1: 0.0}, {1: 0.0}, "pr")
 
+    def test_lcc_and_sssp_use_the_same_relative_tolerance(self):
+        for algorithm in ["lcc", "sssp"]:
+            REF.compare({1: 0.5, 2: 0.0}, {1: 0.50004, 2: 0.0}, algorithm)
+            for actual in [{1: 0.5001, 2: 0.0}, {1: 0.5, 2: 1e-300}]:
+                with self.assertRaisesRegex(REF.Invalid, "mismatch"):
+                    REF.compare({1: 0.5, 2: 0.0}, actual, algorithm)
+
+    def test_sssp_infinity_only_matches_infinity(self):
+        expected = {1: 0.0, 2: math.inf}
+        REF.compare(expected, self.actual(bindings(expected, "sssp"), "sssp"), "sssp")
+        for left, right in [(expected, {1: 0.0, 2: 1e300}), ({1: 0.0, 2: 1.0}, expected)]:
+            with self.assertRaisesRegex(REF.Invalid, "mismatch"):
+                REF.compare(left, right, "sssp")
+        with self.assertRaises(REF.Invalid):
+            self.actual(bindings({1: math.inf}, "lcc"), "lcc")
+
+    def test_cdlp_positions_become_vertex_labels_and_match_exactly(self):
+        expected = {2: 2, 9: 2, 10: 100, 100: 100}
+        document = bindings(expected, "cdlp")
+        self.assertEqual([b["value"]["value"] for b in document["results"]["bindings"]], ["0", "0", "3", "3"])
+        self.assertEqual(self.actual(document, "cdlp"), expected)
+        # The same partition under another label is a wrong answer, unlike for WCC.
+        with self.assertRaisesRegex(REF.Invalid, "mismatch"):
+            REF.compare(expected, {2: 9, 9: 9, 10: 100, 100: 100}, "cdlp")
+        document["results"]["bindings"][0]["value"]["value"] = "4"
+        with self.assertRaisesRegex(REF.Invalid, "vertex position"):
+            self.actual(document, "cdlp")
+
+    def test_vertex_iris_sort_numerically(self):
+        nodes = [2, 10, 9, 1 << 63, (1 << 64) - 1, 0]
+        self.assertEqual(sorted(map(REF.vertex_iri, nodes)), [REF.vertex_iri(n) for n in sorted(nodes)])
+
+    def test_unweighted_case_has_no_sssp(self):
+        case = self.data["cases"][0]
+        edges = (self.fixtures / case["edges"]["path"]).read_text()
+        self.change_file("edges", "".join(line.rsplit(" ", 1)[0] + "\n" for line in edges.splitlines()))
+        config = (self.fixtures / case["properties"]["path"]).read_text()
+        self.change_file("properties", "".join(line for line in config.splitlines(True) if "edge-properties" not in line))
+        case["edge_columns"] = 2
+        self.save()
+        with self.assertRaisesRegex(REF.Invalid, "unsupported fields"):
+            self.load()
+        del case["sssp_source"]
+        self.save()
+        with self.assertRaisesRegex(REF.Invalid, "expected algorithms"):
+            self.load()
+        del case["expected"]["sssp"]
+        self.save()
+        out = self.work / "unweighted"
+        self.assertFalse(REF.prepare(self.manifest, "example-directed", out)["weighted"])
+        self.assertEqual(len((out / "graph.nt").read_text().splitlines()), 10 + 17)
+        self.assertFalse((out / "sssp.rq").exists())
+        with patch.object(sys, "argv", ["x", "--manifest", str(self.manifest), "validate",
+                                        "example-directed", "sssp", str(self.manifest)]), \
+                patch("sys.stderr"):
+            self.assertEqual(REF.main(), 1)
+
     def test_actual_missing_extra_duplicate_and_renumbered_vertices_fail(self):
         expected = {1: 0, 10: 1}
         good = bindings(expected, "bfs")
         for edit in [lambda b: b.pop(), lambda b: b.append(copy.deepcopy(b[0])),
-                     lambda b: b[1]["node"].update(value=REF.VERTEX + "9")]:
+                     lambda b: b[1]["node"].update(value=REF.vertex_iri(9))]:
             document = copy.deepcopy(good)
             edit(document["results"]["bindings"])
             with self.assertRaises(REF.Invalid):
@@ -263,7 +346,8 @@ class GraphalyticsReferenceTests(unittest.TestCase):
         good = bindings({1: 0}, "bfs")
         changes = [("node", {"type": "bnode", "value": "1"}),
                    ("node", {"type": "uri", "value": "https://other/1"}),
-                   ("node", {"type": "uri", "value": REF.VERTEX + "01"}),
+                   ("node", {"type": "uri", "value": REF.VERTEX + "1"}),
+                   ("node", {"type": "uri", "value": REF.VERTEX + "9" * 20}),
                    ("value", {"type": "uri", "value": "0"}),
                    ("value", {"type": "literal", "value": "0"}),
                    ("value", {"type": "literal", "value": "0", "datatype": REF.XSD + "double"}),
@@ -295,7 +379,7 @@ class GraphalyticsReferenceTests(unittest.TestCase):
 
     def test_cli_success_and_nonzero_invalid_comparison(self):
         actual = self.work / "actual.json"
-        actual.write_text(json.dumps(bindings(self.load()[4]["bfs"], "bfs")))
+        actual.write_text(json.dumps(bindings(self.load()[5]["bfs"], "bfs")))
         command = [sys.executable, str(SCRIPT), "--manifest", str(self.manifest),
                    "validate", "example-directed", "bfs", str(actual)]
         result = subprocess.run(command, text=True, capture_output=True, timeout=5)

@@ -13,13 +13,16 @@ import re
 import sys
 
 
-FORMAT = {"kind": "sparkles-graphalytics-reference", "version": 1}
+FORMAT = {"kind": "sparkles-graphalytics-reference", "version": 2}
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "testsuite/graphalytics/manifest.json"
 VERTEX = "urn:x-sparkles:graphalytics:vertex:"
 VOCAB = "urn:x-sparkles:graphalytics:"
 XSD = "http://www.w3.org/2001/XMLSchema#"
 INFINITY = (1 << 63) - 1
+UNWEIGHTED = ("bfs", "wcc", "pr", "cdlp", "lcc")
+ALGORITHMS = (*UNWEIGHTED, "sssp")
+FLOATS = ("pr", "lcc", "sssp")  # compared with the benchmark's relative tolerance
 MAX_BYTES = 16 * 1024 * 1024
 MAX_VERTICES = 100_000
 MAX_EDGES = 1_000_000
@@ -45,6 +48,13 @@ def uint(value, label, maximum=(1 << 64) - 1):
     n = int(value)
     require(n <= maximum, f"{label}: integer out of range")
     return n
+
+
+def vertex_iri(node):
+    """Pad to the width of 2^64 - 1, so that IRI order is numeric vertex order. CDLP breaks
+    ties by the smallest label, and the engine's labels are node positions in term id order,
+    which is IRI order in a bulk-built index and input order after a small load."""
+    return f"{VERTEX}{node:020d}"
 
 
 def finite(value, label):
@@ -104,7 +114,10 @@ def reference(text, algorithm):
     for key, value in rows(text, 2, algorithm):
         node = uint(key, "reference vertex")
         require(node not in out, f"{algorithm}: duplicate reference vertex {node}")
-        out[node] = finite(value, "reference score") if algorithm == "pr" else uint(value, "reference value")
+        if algorithm == "sssp" and value == "Infinity":
+            out[node] = math.inf
+        else:
+            out[node] = finite(value, "reference score") if algorithm in FLOATS else uint(value, "reference value")
         require(len(out) <= MAX_VERTICES, "reference exceeds vertex bound")
         if algorithm == "bfs":
             require(out[node] <= INFINITY, "BFS reference value exceeds infinity sentinel")
@@ -127,11 +140,14 @@ def properties_agree(text, case):
             "edge-file": Path(case["edges"]["path"]).name,
             "directed": str(case["directed"]).lower(),
             "bfs.source-vertex": str(case["bfs_source"]),
+            "cdlp.max-iterations": str(case["cdlp_iterations"]),
             "pr.num-iterations": str(case["pagerank"]["iterations"])}
+    if "sssp" in case["expected"]:
+        want |= {"sssp.source-vertex": str(case["sssp_source"]), "sssp.weight-property": "weight"}
     require(all(values.get(prefix + k) == v for k, v in want.items()), "properties disagree with manifest")
     require(finite(values.get(prefix + "pr.damping-factor"), "properties damping") == case["pagerank"]["damping"], "properties damping disagrees")
     algorithms = {s.strip() for s in values.get(prefix + "algorithms", "").split(",")}
-    require({"bfs", "wcc", "pr"} <= algorithms, "properties do not enable all three algorithms")
+    require(set(case["expected"]) <= algorithms, "properties do not enable every expected algorithm")
     require(not values.get(prefix + "vertex-properties.names") and not values.get(prefix + "vertex-properties.types"), "vertex properties unsupported")
     edge_properties = (values.get(prefix + "edge-properties.names", ""), values.get(prefix + "edge-properties.types", ""))
     require(edge_properties == (("weight", "real") if case["edge_columns"] == 3 else ("", "")), "unsupported edge properties")
@@ -149,8 +165,12 @@ def load_case(manifest, name):
     names = set()
     selected = None
     for case in data["cases"]:
+        require(isinstance(case, dict), "case: unsupported fields")
+        # SSSP needs the weight column, so only a weighted case carries its source and reference.
+        weighted = case.get("edge_columns") == 3
         fields(case, ["name", "directed", "edge_columns", "vertices", "edges", "properties",
-                      "bfs_source", "pagerank", "expected"], "case")
+                      "bfs_source", "pagerank", "cdlp_iterations", "expected"]
+               + (["sssp_source"] if weighted else []), "case")
         require(isinstance(case["name"], str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", case["name"]), "invalid case name")
         require(case["name"] not in names, "duplicate case name")
         names.add(case["name"])
@@ -161,6 +181,11 @@ def load_case(manifest, name):
     require(type(case["directed"]) is bool, "directed must be boolean")
     require(type(case["edge_columns"]) is int and case["edge_columns"] in (2, 3), "only 2 or 3 edge columns supported")
     require(type(case["bfs_source"]) is int and case["bfs_source"] >= 0, "invalid BFS source")
+    weighted = case["edge_columns"] == 3
+    if weighted:
+        require(type(case["sssp_source"]) is int and case["sssp_source"] >= 0, "invalid SSSP source")
+    require(type(case["cdlp_iterations"]) is int and 1 <= case["cdlp_iterations"] <= 10_000, "unsupported CDLP iteration count")
+    fields(case["expected"], ALGORITHMS if weighted else UNWEIGHTED, "expected algorithms")
     fields(case["pagerank"], ["iterations", "damping"], "pagerank")
     iterations, damping = case["pagerank"]["iterations"], case["pagerank"]["damping"]
     require(type(iterations) is int and 1 <= iterations <= 10_000, "unsupported PR iteration count")
@@ -176,7 +201,8 @@ def load_case(manifest, name):
         require(len(vertices) <= MAX_VERTICES, "too many vertices")
     require(vertices and case["bfs_source"] in vertices, "empty graph or BFS source absent")
     nodes = set(vertices)
-    edges = []
+    require(not weighted or case["sssp_source"] in nodes, "SSSP source absent")
+    edges, weights = [], []
     for values in rows(checked_file(base, case["edges"]), case["edge_columns"], "edges"):
         u, v = (uint(x, "edge endpoint") for x in values[:2])
         require(u in nodes and v in nodes, "edge endpoint absent from vertex file")
@@ -184,47 +210,58 @@ def load_case(manifest, name):
         require(case["directed"] or u < v, "undirected edge must list lower endpoint first")
         edge = (u, v)
         require(not edges or edge > edges[-1], "edges must be unique and lexicographically increasing")
-        if len(values) == 3:
-            finite(values[2], "edge weight")  # Checked but deliberately not used by these unweighted algorithms.
+        if weighted:
+            finite(values[2], "edge weight")
+            weights.append(values[2])  # Lexical form, so preparation does not round it.
         edges.append(edge)
         require(len(edges) <= MAX_EDGES, "too many edges")
-    fields(case["expected"], ["bfs", "wcc", "pr"], "expected algorithms")
     expected = {alg: reference(checked_file(base, ref), alg) for alg, ref in case["expected"].items()}
     require(all(set(values) == nodes for values in expected.values()), "reference vertex set differs from input")
     for field, count in [("vertices", len(vertices)), ("edges", len(edges))]:
         require(config.get(f"graph.{name}.meta.{field}") == str(count), f"properties {field} count disagrees")
-    return data, case, vertices, edges, expected
+    return data, case, vertices, edges, weights, expected
 
 
 def queries(case):
     prefix = f"PREFIX algo: <urn:x-sparkles:algo#>\nPREFIX ref: <{VOCAB}>\n"
     direction = "forward" if case["directed"] else "undirected"
     common = "algo:predicate ref:edge ; algo:nodeClass ref:Vertex ; algo:concurrency 1 ; algo:node ?node"
+    source = f"algo:source <{vertex_iri(case['bfs_source'])}>"
+    # A service refuses parameters it does not take: WCC and label propagation have no
+    # graphalytics switch, because their results are the benchmark's without one.
     bodies = {
-        "bfs": f"algo:direction algo:{direction} ; algo:graphalytics true ; algo:source <{VERTEX}{case['bfs_source']}> ; algo:depth ?value",
-        # WCC has no graphalytics parameter in the native API. Its labels need only preserve the partition.
-        "wcc": "algo:direction algo:undirected ; algo:component ?value",
-        "pr": f"algo:direction algo:{direction} ; algo:graphalytics true ; algo:dampingFactor {case['pagerank']['damping']!r} ; algo:maxIterations {case['pagerank']['iterations']} ; algo:score ?value",
+        "bfs": ("bfs", f"algo:direction algo:{direction} ; algo:graphalytics true ; {source} ; algo:depth ?value"),
+        "wcc": ("wcc", "algo:direction algo:undirected ; algo:component ?value"),
+        "pr": ("pageRank", f"algo:direction algo:{direction} ; algo:graphalytics true ; algo:dampingFactor {case['pagerank']['damping']!r} ; algo:maxIterations {case['pagerank']['iterations']} ; algo:score ?value"),
+        # On a directed graph the forward projection makes each in-edge and out-edge one vote.
+        "cdlp": ("labelPropagation", f"algo:direction algo:{direction} ; algo:maxIterations {case['cdlp_iterations']} ; algo:community ?value"),
+        "lcc": ("clustering", f"algo:direction algo:{direction} ; algo:graphalytics true ; algo:coefficient ?value"),
     }
-    services = {"bfs": "bfs", "wcc": "wcc", "pr": "pageRank"}
-    return {alg: prefix + f"SELECT ?node ?value WHERE {{ SERVICE algo:{services[alg]} {{ [] {common} ; {body} . }} }}\n"
-            for alg, body in bodies.items()}
+    if case["edge_columns"] == 3:
+        source = f"algo:source <{vertex_iri(case['sssp_source'])}>"
+        bodies["sssp"] = ("sssp", f"algo:direction algo:{direction} ; algo:graphalytics true ; algo:weight ref:weight ; {source} ; algo:distance ?value")
+    return {alg: prefix + f"SELECT ?node ?value WHERE {{ SERVICE algo:{service} {{ [] {common} ; {body} . }} }}\n"
+            for alg, (service, body) in bodies.items()}
 
 
 def prepare(manifest, name, output):
-    data, case, vertices, edges, _ = load_case(manifest, name)
+    data, case, vertices, edges, weights, _ = load_case(manifest, name)
     output.mkdir()  # An existing path is always refused. Never overwrite a store or input.
     rdf = output / "graph.nt"
     with rdf.open("w", encoding="ascii") as stream:
         for v in vertices:
-            stream.write(f"<{VERTEX}{v}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{VOCAB}Vertex> .\n")
-        for u, v in edges:
-            stream.write(f"<{VERTEX}{u}> <{VOCAB}edge> <{VERTEX}{v}> .\n")
+            stream.write(f"<{vertex_iri(v)}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{VOCAB}Vertex> .\n")
+        for i, (u, v) in enumerate(edges):
+            edge = f"<{vertex_iri(u)}> <{VOCAB}edge> <{vertex_iri(v)}>"
+            stream.write(f"{edge} .\n")
+            if weights:  # RDF 1.2 reifier, which algo:weight reads. Only the SSSP query asks for it.
+                stream.write(f"_:e{i} <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( {edge} )>> .\n")
+                stream.write(f'_:e{i} <{VOCAB}weight> "{weights[i]}"^^<{XSD}double> .\n')
     for alg, query in queries(case).items():
         (output / f"{alg}.rq").write_text(query)
-    plan = {"format": {"kind": "sparkles-graphalytics-preparation", "version": 1},
+    plan = {"format": {"kind": "sparkles-graphalytics-preparation", "version": 2},
             "case": case, "source": data["source"], "manifest_sha256": hashlib.sha256(read_bytes(manifest)).hexdigest(),
-            "vertices": len(vertices), "edges": len(edges), "unweighted": True,
+            "vertices": len(vertices), "edges": len(edges), "weighted": bool(weights),
             "engine_executed": False, "files": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(output.iterdir())}}
     (output / "preparation.json").write_text(json.dumps(plan, indent=2) + "\n")
     return plan
@@ -245,7 +282,10 @@ def actual_rows(path, algorithm):
         fields(binding["node"], ["type", "value"], "node binding")
         node, value = binding["node"], binding["value"]
         require(node["type"] == "uri" and isinstance(node["value"], str) and node["value"].startswith(VERTEX), "unexpected vertex IRI")
-        key = uint(node["value"][len(VERTEX):], "actual vertex")
+        digits = node["value"][len(VERTEX):]
+        require(re.fullmatch(r"[0-9]{20}", digits), "actual vertex: expected 20 digits")
+        key = int(digits)
+        require(key < 1 << 64, "actual vertex: integer out of range")
         require(key not in out, f"duplicate actual vertex {key}")
         require(isinstance(value, dict) and set(value) <= {"type", "value", "datatype"}, "invalid value binding")
         require(value.get("type") == "literal" and isinstance(value.get("value"), str), "expected literal value")
@@ -253,12 +293,18 @@ def actual_rows(path, algorithm):
         if algorithm == "bfs" and lexical == "inf":
             require(datatype in (None, XSD + "string"), "BFS inf must be a string")
             out[key] = INFINITY
-        elif algorithm in ("bfs", "wcc"):
+        elif algorithm in ("bfs", "wcc", "cdlp"):
             require(datatype == XSD + "integer", "expected integer datatype")
             out[key] = uint(lexical, "actual value", INFINITY if algorithm == "bfs" else (1 << 64) - 1)
         else:
             require(datatype == XSD + "double", "expected double datatype")
-            out[key] = finite(lexical, "actual score")
+            out[key] = math.inf if algorithm == "sssp" and lexical == "INF" else finite(lexical, "actual score")
+    if algorithm == "cdlp":
+        # A community is the position of its label's vertex among the projection's nodes, in the
+        # numeric order that vertex_iri and the sorted input give.
+        order = sorted(out)
+        require(all(position < len(order) for position in out.values()), "CDLP label is not a vertex position")
+        out = {node: order[position] for node, position in out.items()}
     return out
 
 
@@ -273,8 +319,9 @@ def compare(expected, actual, algorithm):
     else:
         for node, reference_value in expected.items():
             actual_value = actual[node]
-            equal = (abs(actual_value - reference_value) <= 0.0001 * reference_value
-                     if algorithm == "pr" else actual_value == reference_value)
+            equal = actual_value == reference_value
+            if algorithm in FLOATS and math.isfinite(actual_value) and math.isfinite(reference_value):
+                equal = abs(actual_value - reference_value) <= 0.0001 * reference_value
             require(equal, f"{algorithm}: value mismatch at vertex {node}")
 
 
@@ -287,7 +334,7 @@ def main():
     prep.add_argument("output", type=Path)
     check = sub.add_parser("validate")
     check.add_argument("case")
-    check.add_argument("algorithm", choices=["bfs", "wcc", "pr"])
+    check.add_argument("algorithm", choices=ALGORITHMS)
     check.add_argument("actual", type=Path)
     args = parser.parse_args()
     try:
@@ -295,7 +342,8 @@ def main():
             prepare(args.manifest, args.case, args.output)
             print("Prepared RDF and queries. No engine was executed.")
         else:
-            data, case, _, _, expected = load_case(args.manifest, args.case)
+            data, case, _, _, _, expected = load_case(args.manifest, args.case)
+            require(args.algorithm in expected, f"case has no {args.algorithm} reference")
             compare(expected[args.algorithm], actual_rows(args.actual, args.algorithm), args.algorithm)
             print(json.dumps({"format": {"kind": "sparkles-graphalytics-comparison", "version": 1},
                               "status": "reference-comparison-passed", "case": case["name"], "algorithm": args.algorithm,

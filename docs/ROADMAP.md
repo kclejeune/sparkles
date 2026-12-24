@@ -75,9 +75,8 @@ including large predicates and short WatDiv `F`/`C` queries).
 
 Remaining Wave F work closes narrow `F1` and `F2` follow-ups (worker and CLI
 analysis handles, CLI and C gate controls, Rust callback panic containment,
-sorted batch probes, Graphalytics harness and `algo:` editor completion,
-streaming `SERVICE` and mapping gaps, cross-server clone cancellation and
-qualification, ARQ foreign `DESCRIBE` callbacks and parallel `LATERAL`
+sorted batch probes, streaming `SERVICE` and mapping gaps, cross-server clone
+cancellation and qualification, ARQ foreign `DESCRIBE` callbacks and parallel `LATERAL`
 qualification, remaining write previews and in-memory clone validation and
 stored queries), verifies hosted package and server publications including the
 `windows-storage` CI job (`58`, `59`), completes post-publication compatibility
