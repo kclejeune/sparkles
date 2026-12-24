@@ -1460,7 +1460,8 @@ The binding workflows, `python-wheels.yml`, `node-packages.yml` and `jvm-binding
 run on pushes to `main` and pull requests that touch the binding or a crate it builds on,
 leaving out those crates' tests, benches and examples. Such a run builds the binding in
 the dev profile and tests it on Linux x86_64 only, in one job. The Node workflow also
-tracks the default-feature server and its dependencies for the remote client test. Shared
+tracks the default-feature server and its dependencies for the remote client test, which
+builds its debug server and runs in a second job beside the addon's. Shared
 core patch fixtures also trigger the Python wheel tests that read them. Pull requests also run
 the JVM compatibility matrix. The matrix and JAR assembly run in parallel after the native
 artifacts are available. Release tags and manual runs build and test every platform in the
