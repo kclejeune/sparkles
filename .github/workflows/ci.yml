@@ -499,7 +499,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 90
     env:
-      CARGO_BUILD_JOBS: "1"
+      CARGO_BUILD_JOBS: "2"
     defaults:
       run:
         shell: bash
@@ -514,11 +514,14 @@ jobs:
           backend: local
           version: 1.29.1
           cache-links: false
-      - name: Storage and catalog tests
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      # Build the three libraries together so they share one sparkles-core feature set.
+      - name: Storage, catalog and backup tests
         run: |
-          mbx test --locked -p sparkles-core --lib -- store:: disk::
-          mbx test --locked -p sparkles --lib catalog::
-          mbx test --locked -p sparkles-backup --lib
+          mbx nextest run --locked -p sparkles-core -p sparkles -p sparkles-backup --lib \
+            -E 'package(sparkles-backup) | (package(sparkles-core) & (test(/^store::/) | test(/^disk::/))) | (package(sparkles) & test(/^catalog::/))'
 
   # nextest does not run doctests. They build the workspace's libraries again, from the
   # test build's dependency cache, in parallel with the test build.
