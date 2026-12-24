@@ -24,7 +24,7 @@
 use super::data::DataVal;
 use super::dl_root;
 use super::dl_rules;
-use super::horn::HornIx;
+use super::horn::{HornIx, RoleMasks};
 use super::horn_rules;
 use super::index::{BOTTOM, CompScratch, Ex, Index, NO_ROLE, Node, Role, TOP};
 use super::unwinds;
@@ -2076,6 +2076,7 @@ struct Run<'a> {
     // A context can be active while it waits on a flush list. Keep the links
     // independent of its state lock and allocate segments only on the first hold.
     proofs: OnceLock<SuccessorProofs>,
+    role_masks: RoleMasks,
     r3_links: [OnceLock<Box<[AtomicU64]>>; 32],
     held_head: AtomicU64,
     released_head: AtomicU64,
@@ -3117,6 +3118,7 @@ pub fn saturate_counted_tracked(
             && !bounds.steps
             && r3s_enabled(),
         proofs: Default::default(),
+        role_masks: RoleMasks::default(),
         r3_links: Default::default(),
         held_head: AtomicU64::new(END),
         released_head: AtomicU64::new(END),
@@ -3168,6 +3170,43 @@ pub fn saturate_counted_tracked(
         #[cfg(test)]
         helper_worked: AtomicBool::new(false),
     };
+    // The index is final and no workers have started. Preflight each
+    // optional debit against the full live footprint. An external pool
+    // cannot decline an optional charge without affecting its caller.
+    let mut mask_bytes = 0;
+    if run.horn
+        && bounds.charge.is_none()
+        && bounds.dl.is_none()
+        && let Some(hi) = ix.horn.as_ref()
+        && let Some(live) = init_live
+    {
+        let masks = RoleMasks::build(
+            &hi.blocks,
+            &ix.roles.sup,
+            |bytes| {
+                let Some(used) = live.checked_add(mask_bytes + bytes) else {
+                    return false;
+                };
+                if bounds
+                    .max_memory
+                    .is_some_and(|m| used > m.saturating_sub(WORKER_CREDIT_HEADROOM))
+                {
+                    return false;
+                }
+                let (debited, ok) = run.check_debit(0, bytes, 0);
+                if debited {
+                    mask_bytes += bytes;
+                }
+                ok
+            },
+            || run.proof_poll(),
+        );
+        if let Some(masks) = masks {
+            run.role_masks = masks;
+        } else {
+            run.credit(std::mem::take(&mut mask_bytes));
+        }
+    }
     let frozen = bounds.dynamic.and_then(|d| d.frozen.as_ref());
     let inherited = frozen.and_then(|slot| slot.lock().take());
     let preset = inherited.is_some();
@@ -3234,6 +3273,8 @@ pub fn saturate_counted_tracked(
     }
     drop(flush_lists);
     drop(pending_tags);
+    drop(std::mem::take(&mut run.role_masks));
+    run.credit(mask_bytes);
     if run.r3s {
         let mut bytes = 0;
         if let Some(p) = run.proofs.take() {
@@ -3889,6 +3930,9 @@ pub trait Sink {
     fn real_from_start(&self, _ix: &Index, _n: Ex) -> bool {
         false
     }
+    fn r3_mask(&self, _bid: u32, _role: Role) -> Option<u32> {
+        None
+    }
     fn filler_entry(&mut self, _slot: usize) -> Option<&mut super::horn_rules::FillerEntry> {
         None
     }
@@ -4543,6 +4587,11 @@ impl Sink for Out<'_, '_> {
                 flag.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    #[inline]
+    fn r3_mask(&self, bid: u32, role: Role) -> Option<u32> {
+        self.run.role_masks.get::<false>(bid, role)
     }
 
     fn filler_entry(&mut self, slot: usize) -> Option<&mut super::horn_rules::FillerEntry> {
@@ -5924,11 +5973,38 @@ impl<'a> Run<'a> {
                             && !holders.is_empty()
                         {
                             for &hd in holders {
-                                let r4 = blocks.r4_of(hd);
+                                let bid = blocks.id_of(hd);
+                                let r4 = blocks.r4_by_id(bid);
                                 if r4.is_empty() {
                                     continue;
                                 }
-                                if r4.len() > 16 && r4.len() > (r1_sup.len() + 1) * 4 {
+                                let sparse = r4.len() > 16 && r4.len() > (r1_sup.len() + 1) * 4;
+                                // Sparse lookup emits self first. Leave it alone
+                                // when a smaller superrole could precede self.
+                                if (!sparse || r1_sup.first().is_none_or(|&s| s >= r1))
+                                    && let Some(mask) = self.role_masks.get::<true>(bid, r1)
+                                {
+                                    if !super::horn::visit_mask::<COMP_POLL>(
+                                        r4,
+                                        mask,
+                                        &mut comp_work,
+                                        |event| {
+                                            let Some(x) = event else { return out.go_on() };
+                                            marks.run.push(Concl::Sub(x));
+                                            if marks.run.len() == RUN_CHUNK {
+                                                if !self.flush_run(sources, &marks.run, out, tally)
+                                                {
+                                                    return false;
+                                                }
+                                                marks.run.clear();
+                                            }
+                                            true
+                                        },
+                                    ) {
+                                        ok = false;
+                                        break 'sources;
+                                    }
+                                } else if sparse {
                                     for s in std::iter::once(r1)
                                         .chain(r1_sup.iter().copied().filter(|&s| s != r1))
                                     {
@@ -8967,6 +9043,7 @@ pub(super) fn test_concurrent_commit_dl_no_double_count() -> (bool, usize, usize
         pending: AtomicUsize::new(0),
         r3s: false,
         proofs: Default::default(),
+        role_masks: RoleMasks::default(),
         r3_links: Default::default(),
         held_head: AtomicU64::new(END),
         released_head: AtomicU64::new(END),
@@ -9829,6 +9906,7 @@ mod horn_accounting_tests {
             pending: AtomicUsize::new(1),
             r3s: false,
             proofs: Default::default(),
+            role_masks: RoleMasks::default(),
             r3_links: Default::default(),
             held_head: AtomicU64::new(END),
             released_head: AtomicU64::new(END),
@@ -11754,6 +11832,33 @@ mod horn_accounting_tests {
         );
         assert!(r.r3_links[0].get().unwrap().is_empty());
         assert_eq!(r.held_head.load(Ordering::SeqCst), END);
+    }
+
+    #[test]
+    fn role_masks_refund_partial_and_full_grants_after_a_round() {
+        let mut f = horn_fixture();
+        let blocks = &mut f.ix.horn.as_mut().unwrap().blocks;
+        blocks.all_at = vec![0, 2];
+        blocks.all = vec![(f.r, TOP), (f.s, BOTTOM)];
+        blocks.r3_len = vec![2];
+        blocks.r4_at = vec![0, 0];
+        let ctx = Contexts::new();
+        let dynamic = Dynamic::new(f.size as Ex);
+        let offsets = size_of::<[u32; 2]>();
+        let total = offsets + f.ix.roles.sup.len() * size_of::<u32>();
+        // With no roots or messages, only the optional index uses memory.
+        for (extra, peak) in [(0, 0), (total - 1, offsets), (total, total)] {
+            let b = Bounds {
+                threads: 1,
+                dynamic: Some(&dynamic),
+                max_memory: Some(WORKER_CREDIT_HEADROOM + extra),
+                ..bounds(false)
+            };
+            let (totals, stop) = saturate_counted(&f.ix, &ctx, &[], &[], &[], &b);
+            assert!(stop.is_none());
+            assert_eq!(totals.memory, 0);
+            assert_eq!(totals.peak, peak);
+        }
     }
 
     #[test]

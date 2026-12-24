@@ -2523,7 +2523,8 @@ fn flush_r3<S: Sink, const DEFER: bool>(
             let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
             for &hd in &h.holders {
                 proof_step(scan_work, scratch.out).ok()?;
-                let r3 = hi.blocks.r3_of(hd);
+                let bid = hi.blocks.id_of(hd);
+                let r3 = hi.blocks.r3_by_id(bid);
                 if r3.is_empty() {
                     continue;
                 }
@@ -2540,7 +2541,19 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                     }
                     continue;
                 }
-                if r3.len() > 16 && r3.len() > (r_sup.len() + 1) * 4 {
+                let sparse = r3.len() > 16 && r3.len() > (r_sup.len() + 1) * 4;
+                // Preserve self-first sparse order when a superrole sorts
+                // before the incoming role.
+                if (!sparse || r_sup.first().is_none_or(|&s| s >= r))
+                    && let Some(mask) = scratch.out.r3_mask(bid, r)
+                {
+                    if !super::horn::visit_mask::<POLL>(r3, mask, scan_work, |event| match event {
+                        Some(a) => add(a, scratch),
+                        None => scratch.out.proof_poll(),
+                    }) {
+                        return None;
+                    }
+                } else if sparse {
                     for s in std::iter::once(r).chain(r_sup.iter().copied().filter(|&s| s != r)) {
                         *scan_work += 1;
                         if (*scan_work).is_multiple_of(POLL) && !scratch.out.proof_poll() {

@@ -1242,6 +1242,12 @@ verify equal taxonomies and recover or attribute every cell in the Wave G
 post-release performance pass under the Intel rules in the
 [classification benchmark report](benchmarks/el-classification/RESULTS.md#guarded-horn-rules-with-individuals).
 
+- On `stanley`, four-thread classification of `ore_ont_3215` took 3.17% longer
+  in the median of nine alternating pairs with 32-position Horn masks over
+  `a76369ba7` (release binary SHA-256 prefix `5ecbfcc01c06`). All nine pairs
+  slowed with identical taxonomies and realizations. Before the next Horn
+  performance round, isolate mask setup and lookup costs from code layout in
+  indexing and saturation, then recover the loss and repeat the comparison.
 - `ore_ont_13482` on `forge` (one thread, `59834007` against `9390dcc5`,
   `MBX_LEARNED_INCREMENTAL=false`): `970.0` vs `959.0 ms` (`1.0112`, 95%
   interval `1.0033–1.0155`, instructions `1.0000`, cycles `1.0041`, saturation

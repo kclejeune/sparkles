@@ -179,6 +179,165 @@ pub struct HolderBlocks {
     pub r4: Vec<(Role, Ex)>,
 }
 
+/// A run owns the masks for exactly one closed role hierarchy and one
+/// partition of the holder blocks. A rebase starts a new run. Rows are
+/// indexed by incoming role and never contain filler identities.
+#[derive(Default)]
+pub(super) struct RoleMasks {
+    offsets: Vec<[u32; 2]>,
+    masks: Vec<u32>,
+    width: usize,
+}
+
+impl RoleMasks {
+    const LIMIT: usize = 2 << 20;
+    const MAX_LEN: usize = 32;
+
+    pub(super) fn build(
+        blocks: &HolderBlocks,
+        sup: &[Vec<Role>],
+        mut admit: impl FnMut(usize) -> bool,
+        poll: impl Fn() -> bool,
+    ) -> Option<Self> {
+        // Bound the role dimension independently of the size of the
+        // hierarchy. Unmapped roles and shapes use the ordinary matcher.
+        let width = sup.len().min(256);
+        let count = blocks.r3_len.len();
+        let bytes = count.checked_mul(size_of::<[u32; 2]>())?;
+        if width == 0 || count == 0 || bytes >= Self::LIMIT || !admit(bytes) {
+            return None;
+        }
+        let mut offsets = vec![[u32::MAX; 2]; count];
+        let mut words = 0;
+        let max_words = (Self::LIMIT - bytes) / size_of::<u32>();
+        // The temporary table stores representative block IDs. Look up
+        // the entire ordered role sequence on every hash collision.
+        let block = |bid, dir| {
+            if dir == 0 {
+                blocks.r3_by_id(bid)
+            } else {
+                blocks.r4_by_id(bid)
+            }
+        };
+        for dir in [0, 1] {
+            let mut reps = [0u32; 1024];
+            for i in 0..count {
+                if i.is_multiple_of(64) && !poll() {
+                    return None;
+                }
+                let bid = i as u32 + 1;
+                let pairs = block(bid, dir);
+                if !(2..=Self::MAX_LEN).contains(&pairs.len())
+                    || pairs[0].0 == pairs[pairs.len() - 1].0
+                {
+                    continue;
+                }
+                let hash = pairs
+                    .iter()
+                    .fold(0u32, |h, &(r, _)| h.wrapping_mul(16777619) ^ r);
+                for probe in 0..16 {
+                    let slot = &mut reps[(hash as usize).wrapping_add(probe) & 1023];
+                    if *slot == 0 {
+                        if words + width <= max_words {
+                            *slot = bid;
+                            offsets[i][dir] = words as u32;
+                            words += width;
+                        }
+                        break;
+                    }
+                    let other = block(*slot, dir);
+                    if pairs.len() == other.len()
+                        && pairs.iter().zip(other).all(|(a, b)| a.0 == b.0)
+                    {
+                        offsets[i][dir] = offsets[*slot as usize - 1][dir];
+                        break;
+                    }
+                }
+            }
+        }
+        if words == 0 || !admit(words * size_of::<u32>()) {
+            return None;
+        }
+        let mut masks = Vec::with_capacity(words);
+        for dir in [0, 1] {
+            for (i, row) in offsets.iter().enumerate() {
+                if i.is_multiple_of(256) && !poll() {
+                    return None;
+                }
+                // Only the first holder for a shape has the next offset.
+                if row[dir] as usize != masks.len() {
+                    continue;
+                }
+                let pairs = block(i as u32 + 1, dir);
+                for (r, supers) in sup[..width].iter().enumerate() {
+                    if r.is_multiple_of(32) && !poll() {
+                        return None;
+                    }
+                    let mut mask = 0;
+                    for (pos, &(s, _)) in pairs.iter().enumerate() {
+                        if super::saturate::role_sub_sup(r as Role, supers, s) {
+                            mask |= 1 << pos;
+                        }
+                    }
+                    masks.push(mask);
+                }
+            }
+        }
+        debug_assert_eq!(masks.len(), words);
+        Some(Self {
+            offsets,
+            masks,
+            width,
+        })
+    }
+
+    #[inline]
+    pub(super) fn get<const INVERSE: bool>(&self, bid: u32, role: Role) -> Option<u32> {
+        if role as usize >= self.width {
+            return None;
+        }
+        let offset = self.offsets.get(bid.wrapping_sub(1) as usize)?[INVERSE as usize];
+        if offset == u32::MAX {
+            return None;
+        }
+        Some(self.masks[offset as usize + role as usize])
+    }
+}
+
+/// A mask spans at most one polling boundary. Count even unmatched
+/// positions, and poll before the filler at that boundary, if any.
+#[inline]
+pub(super) fn visit_mask<const INTERVAL: usize>(
+    pairs: &[(Role, Ex)],
+    mask: u32,
+    work: &mut usize,
+    mut visit: impl FnMut(Option<Ex>) -> bool,
+) -> bool {
+    debug_assert!(pairs.len() <= INTERVAL && pairs.len() <= 32);
+    let poll_at = INTERVAL - 1 - *work % INTERVAL;
+    *work = work.wrapping_add(pairs.len());
+    let mut todo = mask;
+    if poll_at < pairs.len() {
+        todo |= 1 << poll_at;
+    }
+    while todo != 0 {
+        let pos = todo.trailing_zeros() as usize;
+        todo &= todo - 1;
+        if pos == poll_at {
+            if !visit(None) {
+                return false;
+            }
+            if mask & (1 << pos) == 0 {
+                continue;
+            }
+        }
+        if !visit(Some(pairs[pos].1)) {
+            return false;
+        }
+    }
+    true
+}
+
 impl HolderBlocks {
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -8905,6 +9064,131 @@ mod taxon_tests {
                     .expect("complete Horn lower run");
                 assert_eq!(ok, consistent, "{rule} {facts}");
                 assert_eq!(stats.dl_work, 0);
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod role_mask_tests {
+    use super::*;
+
+    fn append(blocks: &mut HolderBlocks, forward: &[(Role, Ex)], inverse: &[(Role, Ex)]) {
+        blocks.all_at.push(blocks.all.len() as u32);
+        blocks.all.extend_from_slice(forward);
+        blocks.r3_len.push(forward.len() as u32);
+        blocks.r3_roles_at.push(blocks.r3_roles.len() as u32);
+        blocks.r3_roles_len.push(forward.len() as u32);
+        blocks.r3_roles.extend(forward.iter().map(|p| p.0));
+        blocks.r4_at.push(blocks.r4.len() as u32);
+        blocks.r4.extend_from_slice(inverse);
+    }
+
+    fn finish(blocks: &mut HolderBlocks) {
+        blocks.all_at.push(blocks.all.len() as u32);
+        blocks.r4_at.push(blocks.r4.len() as u32);
+    }
+
+    #[test]
+    fn ordered_shapes_share_positions_only_and_rebuild_after_absorption() {
+        let mut blocks = HolderBlocks::default();
+        append(&mut blocks, &[(0, 2), (0, 3), (1, 2)], &[(1, 2), (2, 3)]);
+        append(&mut blocks, &[(0, 4), (0, 5), (1, 6)], &[(1, 3), (2, 4)]);
+        // Same hash bucket, distinct final role.
+        append(&mut blocks, &[(0, 2), (0, 3), (1025, 2)], &[]);
+        finish(&mut blocks);
+        let sup = [vec![0, 1], vec![0, 1], vec![], vec![3]];
+        let build =
+            |b: &HolderBlocks, s: &[Vec<Role>]| RoleMasks::build(b, s, |_| true, || true).unwrap();
+        let m = build(&blocks, &sup);
+        assert_eq!(m.offsets[0], m.offsets[1]);
+        assert_eq!(m.get::<false>(1, 1), Some(7));
+        assert_eq!(m.get::<false>(3, 1), Some(3));
+        assert_eq!(m.get::<true>(1, 2), Some(2));
+        assert_eq!(m.get::<true>(2, 3), Some(0));
+        assert_eq!(m.get::<true>(3, 0), None);
+        assert_eq!(m.get::<false>(1, 1025), None);
+        assert_eq!(m.get::<false>(0, 0), None);
+        blocks.apply_absorbed(&[0, 0, 0, HornIx::ABSORBED]);
+        let next = build(&blocks, &[vec![], vec![], vec![], vec![]]);
+        assert_eq!(next.get::<false>(1, 1), Some(2));
+        assert_eq!(next.get::<false>(2, 1), Some(4));
+        assert_eq!(next.get::<true>(1, 2), Some(2));
+    }
+
+    #[test]
+    fn masks_match_both_ordered_scans_and_respect_admission() {
+        let mut blocks = HolderBlocks::default();
+        for n in 1..=33 {
+            let forward: Vec<_> = (0..n).map(|i| (i / 2, i % 2)).collect();
+            let inverse: Vec<_> = (0..n).map(|i| (i / 2 + 1, i % 2)).collect();
+            append(&mut blocks, &forward, &inverse);
+        }
+        finish(&mut blocks);
+        let mut sup: Vec<Vec<Role>> = (0..300).map(|i| vec![i]).collect();
+        sup[0].clear();
+        sup[1] = vec![0, 2];
+        sup[3] = (0..18).collect();
+        let mut bytes = 0;
+        let masks = RoleMasks::build(
+            &blocks,
+            &sup,
+            |b| {
+                bytes += b;
+                true
+            },
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            bytes,
+            masks.offsets.capacity() * 8 + masks.masks.capacity() * 4
+        );
+        assert!(bytes <= RoleMasks::LIMIT);
+        assert!(RoleMasks::build(&blocks, &sup, |_| false, || true).is_none());
+        assert!(RoleMasks::build(&blocks, &sup, |_| true, || false).is_none());
+        for n in 1..=33 {
+            for (r, row) in sup.iter().enumerate() {
+                let r = r as Role;
+                for (pairs, mask) in [
+                    (blocks.r3_by_id(n), masks.get::<false>(n, r)),
+                    (blocks.r4_by_id(n), masks.get::<true>(n, r)),
+                ] {
+                    if n <= 2 || n as usize > RoleMasks::MAX_LEN || r >= 256 {
+                        assert_eq!(mask, None);
+                        continue;
+                    }
+                    let expected = pairs.iter().enumerate().fold(0, |bits, (pos, &(s, _))| {
+                        bits | (u32::from(super::super::saturate::role_sub_sup(r, row, s)) << pos)
+                    });
+                    assert_eq!(mask, Some(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn masks_poll_before_matching_positions_and_across_empty_runs() {
+        let pairs: Vec<_> = (0..32).map(|i| (i, i % 3)).collect();
+        for mask in [0, 1, 1 << 31, 0xaaaaaaaa, u32::MAX] {
+            for initial in 0..32 {
+                let mut expected = Vec::new();
+                for (pos, &(_, x)) in pairs.iter().enumerate() {
+                    if pos + initial == 31 {
+                        expected.push(None);
+                    }
+                    if mask & (1 << pos) != 0 {
+                        expected.push(Some(x));
+                    }
+                }
+                let mut visits = Vec::new();
+                let mut work = initial;
+                assert!(visit_mask::<32>(&pairs, mask, &mut work, |x| {
+                    visits.push(x);
+                    true
+                }));
+                assert_eq!(visits, expected);
+                assert_eq!(work, initial + 32);
+                assert!(!visit_mask::<32>(&pairs, mask, &mut work, |x| x.is_some()));
             }
         }
     }
