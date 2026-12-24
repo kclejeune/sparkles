@@ -42,6 +42,11 @@
 # every REMOTE_CI_WATCH_SECONDS while the build and tests run, 30 by default, and once more
 # when they end, and stops them with exit 5 when it falls under REMOTE_CI_RUN_FLOOR_GIB, 4
 # by default, since the server's tests keep 1 GiB free.
+# On an ssh host, REMOTE_CI_MEMORY_GIB, a whole number from 1 to 10, caps the job's memory
+# and lets it run beside one other such job, when both caps leave 4 GiB of the host's memory
+# and the free disk covers both jobs' REMOTE_CI_MIN_FREE_GIB. It then builds with 4 compile
+# jobs. A small job stands back for a gate, a timing run or any other job that waits for the
+# heavy lock. A Boat worker runs one job at a time and ignores the setting.
 # Either refusal writes disk-below-floor to the job's outcome file, and this script then
 # says that the host's disk was below its floor.
 # Results land in .artifacts/remote-ci/NAME.ID, ID being the start's id, with ci.exit, ci.log
@@ -229,6 +234,8 @@ else
   name=pm-${full:0:8}
 fi
 now=$(date +%s)
+# Set only for a job on an ssh host that REMOTE_CI_MEMORY_GIB caps.
+small_gib=
 case $host in
   boat:*)
     obs=$(mktemp)
@@ -252,7 +259,6 @@ case $host in
     # shellcheck disable=SC2016
     memory_max='${GATE_MEMORY_MAX:-13G}'
     cargo_jobs=6
-    # A job that names a cap of 10 GiB or less may run beside another such job.
     case ${REMOTE_CI_MEMORY_GIB:-} in
       '') ;;
       [1-9] | 10)

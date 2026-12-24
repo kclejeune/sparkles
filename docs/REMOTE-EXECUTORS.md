@@ -295,6 +295,12 @@ serialized, and a job with an existing name starts only after the earlier unit s
   if free space drops below `REMOTE_CI_RUN_FLOOR_GIB` (default 4; server tests require
   1 GiB). Either disk refusal writes `disk-below-floor` to `outcome`, and the job reserves
   1 MiB up front so it can still record outcome files on a full disk.
+* **Small jobs.** On an SSH host, `REMOTE_CI_MEMORY_GIB` (a whole number from 1 to 10) caps
+  the job's memory and lets it share the host with one other such job. Both caps must leave
+  4 GiB of the host's memory, and the free disk must cover both jobs' floors. A small job
+  stands back for any gate, timing run or uncapped job that waits for the heavy lock, so a
+  steady queue of those delays it. A job that exceeds its cap is killed. Boat workers run
+  one job at a time and ignore the setting.
 * **Process cleanup and temporary space.** SSH units run delegated with the check in a
   child cgroup so every descendant is killed before copying results and deleting the
   worktree; if processes cannot be confirmed gone, the job exits 6 and keeps the worktree

@@ -1,5 +1,6 @@
 """scripts/remote-ci.sh and its job script against a fake host; no ssh or provider call runs."""
 import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
+import base64
 import hashlib
 from pathlib import Path
 import os
@@ -7,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -591,6 +593,132 @@ class RemoteCI(unittest.TestCase):
             with self.subTest(host=h):
                 r = self.run_ci('--host', h)
                 self.assertEqual(r.returncode, 2); self.assertIn('benchmark host', r.stderr)
+
+    def small_host(self, memory=15, free=900):
+        """Real locks on a host with MEMORY and FREE GiB."""
+        fake = self.t / 'bin/flock'
+        if fake.exists():
+            fake.unlink()
+            subprocess.run(['git', '-C', str(self.home / 'gate/repo.git'), 'fetch', '-q', str(self.src), 'HEAD'], check=True)
+        (self.t / 'meminfo').write_text('MemTotal: %d kB\nMemFree: 1 kB\n' % (memory * GIB))
+        (self.home / 'df-kib').write_text(str(free * GIB))
+
+    def small_job(self, name, gib, seconds=3000, **env):
+        """Start a job that runs until its go file exists. GIB None takes the lock alone."""
+        cmd = 'touch "$HOME/%s.up"; until [ -e "$HOME/%s.go" ]; do sleep 0.1; done' % (name, name)
+        e = dict(self.env, HOME=str(self.home), NAME=name, FULL=self.rev('HEAD'), BASE='', MODE='cmd',
+                 CMD_B64=base64.b64encode(cmd.encode()).decode(), END=str(int(time.time()) + seconds),
+                 CI_JOB_MEMINFO=str(self.t / 'meminfo'), WATCH_SECONDS='1', **env)
+        if gib:
+            e['SMALL_GIB'] = str(gib)
+        job = subprocess.Popen(['bash', str(self.src / 'scripts/gate/remote/ci-job.sh')], env=e,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def stop():
+            self.go(name)
+            job.wait(timeout=60)
+        self.addCleanup(stop)
+        return job
+
+    def go(self, name):
+        (self.home / (name + '.go')).touch()
+
+    def up(self, name, seconds=30):
+        """Whether the job's command starts within SECONDS."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if (self.home / (name + '.up')).exists():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def waits_then_runs(self, first, second):
+        """The second job starts only once the first has ended."""
+        self.assertTrue(self.up(first)); self.assertFalse(self.up(second, 5))
+        self.go(first); self.assertTrue(self.up(second))
+
+    def test_two_small_jobs_that_fit_run_together_and_a_third_waits(self):
+        self.small_host()
+        for n in 'ab':
+            self.small_job(n, 5)
+        self.assertTrue(self.up('a') and self.up('b'))
+        self.small_job('c', 1)
+        self.assertFalse(self.up('c', 5))
+        self.go('a'); self.assertTrue(self.up('c'))
+
+    def test_mixed_caps_keep_the_memory_reserve_in_either_order(self):
+        for first, second in ((10, 5), (5, 10)):
+            with self.subTest(first=first, second=second):
+                self.small_host()
+                a, b = 'a%d' % first, 'b%d' % second
+                self.small_job(a, first); self.assertTrue(self.up(a))
+                self.small_job(b, second)
+                self.waits_then_runs(a, b)
+                self.go(b)
+
+    def test_a_second_small_job_needs_disk_for_both(self):
+        self.small_host(free=100)
+        self.small_job('a', 5, NEED_GIB='85'); self.assertTrue(self.up('a'))
+        self.small_job('b', 5, NEED_GIB='85')
+        self.waits_then_runs('a', 'b')
+        # It waited without collecting the store that the first job was using.
+        self.assertNotIn('mbx gc', self.log.read_text() if self.log.exists() else '')
+        self.go('b')
+        self.small_host(free=100)
+        self.small_job('c', 5, NEED_GIB='40'); self.assertTrue(self.up('c'))
+        self.small_job('d', 5, NEED_GIB='60'); self.assertTrue(self.up('d'))
+
+    def test_small_jobs_stand_back_for_a_waiting_exclusive_holder(self):
+        # The waiter is a plain flock, as a gate or a timing run uses.
+        self.small_host()
+        self.small_job('a', 5); self.assertTrue(self.up('a'))
+        gate = subprocess.Popen(['flock', str(self.home / 'gate/.lock'), 'sh', '-c',
+                                 'touch "$0/gate.up"; until [ -e "$0/gate.go" ]; do sleep 0.1; done', str(self.home)])
+        self.addCleanup(gate.wait, 60); self.addCleanup(self.go, 'gate')
+        time.sleep(1)
+        self.small_job('b', 5)
+        self.assertFalse(self.up('b', 5))
+        self.go('a')
+        self.assertTrue(self.up('gate')); self.assertFalse((self.home / 'b.up').exists())
+        self.assertFalse(self.up('b', 3))
+        self.go('gate'); self.assertTrue(self.up('b'))
+
+    def test_a_job_without_a_cap_runs_alone(self):
+        self.small_host()
+        self.small_job('a', 5); self.assertTrue(self.up('a'))
+        self.small_job('b', None)
+        self.waits_then_runs('a', 'b')
+        self.small_job('c', 5)
+        self.waits_then_runs('b', 'c')
+
+    def test_a_job_that_cannot_start_ends_before_its_end(self):
+        self.small_host()
+        self.small_job('a', 5); self.assertTrue(self.up('a'))
+        for name, gib in (('b', None), ('c', 10)):
+            with self.subTest(gib=gib):
+                start = time.monotonic()
+                self.assertEqual(self.small_job(name, gib, seconds=126).wait(timeout=60), 3)
+                self.assertLess(time.monotonic() - start, 15)
+                self.assertFalse((self.home / (name + '.up')).exists())
+
+    def test_the_memory_cap_applies_to_ssh_hosts_only(self):
+        r = self.run_ssh('--base', 'origin/main', REMOTE_CI_MEMORY_GIB='5')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('prop MemoryMax=5G', self.log.read_text())
+        self.assertEqual((self.home / 'gate/.lock-small-2').read_text(), '5 85\n')
+
+    def test_a_boat_job_ignores_the_memory_cap(self):
+        # A small_gib of the caller's own environment changes nothing either.
+        r = self.run_ci('--base', 'origin/main', REMOTE_CI_MEMORY_GIB='5', small_gib='5')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('prop MemoryMax=12G', self.log.read_text())
+        self.assertFalse((self.home / 'gate/.lock-small-2').exists())
+
+    def test_the_memory_cap_must_be_from_1_to_10(self):
+        for v in ('0', '11', '5G', '-1', '05'):
+            with self.subTest(value=v):
+                r = self.run_ssh('--no-wait', REMOTE_CI_MEMORY_GIB=v)
+                self.assertEqual(r.returncode, 2); self.assertIn('from 1 to 10', r.stderr)
 
     def test_the_command_line_refuses_bad_input(self):
         for args in [['--status', 'a b'], ['--bogus']]:

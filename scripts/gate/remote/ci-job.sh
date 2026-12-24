@@ -8,7 +8,7 @@
 # ci), MODE (ci, premerge or cmd), CMD_B64 (the base64 of a cmd job's command) and END (Unix
 # seconds by which the job has ended). It holds
 # ~/gate/.lock, the host's heavy lock, while it builds, so one heavy job runs at a time and
-# others wait in their own units.
+# others wait in their own units. Two jobs with a SMALL_GIB cap may hold it together.
 #
 # The unit's RuntimeMaxSec counts from its activation, so the job also bounds itself by END.
 # A watchdog stops the unit at END, every wait and step takes its limit from END, and the
@@ -110,48 +110,84 @@ if [ -x "$G/bin/disk_clean.py" ] || [ -f "$G/bin/disk_clean.py" ]; then
   python3 -I "$G/bin/disk_clean.py" --if-above 90 --deadline-seconds 240 --log "$G/disk-clean.jsonl" > "$out/disk-clean-start.json" 2>&1 || true
 fi
 exec 9> "$G/.lock"
-# A small job (SMALL_GIB, from REMOTE_CI_MEMORY_GIB) shares the heavy lock with other small
-# jobs, as many as fit in the host's memory and at most two. Every other holder of the lock,
-# such as a gate or a timing run, takes it exclusively, so no small job runs beside one. The
-# exclusive jobs of this script hold the turn lock while they wait, and a small job passes
-# through it first, so a stream of small jobs cannot keep an exclusive one waiting.
-# shellcheck disable=SC2329 # called by take_small
-small_slots() {
-  awk -v gib="$1" '/^MemTotal/ { n = int(($2 / 1048576 - 4) / gib); print (n < 1 ? 1 : n > 2 ? 2 : n) }' /proc/meminfo
+# A small job (SMALL_GIB, from REMOTE_CI_MEMORY_GIB) holds the heavy lock shared, beside at
+# most one other small job. Every other holder, such as a gate, a timing run or a job
+# without a cap, takes it exclusively, so none of them runs beside a small job.
+#
+# One small job at a time decides, under .lock-small-admit, whether it may start. Each
+# running small job holds one of two slot files locked, which names its memory cap and the
+# free disk it was admitted with. A slot whose job has ended is unlocked and counts for
+# nothing. A job joins another only when both caps leave SMALL_RESERVE_GIB of the host's
+# memory and the free disk covers both needs, so no job counts the other's space as its own.
+# A job alone needs neither check, since its unit caps its memory and the disk check below
+# follows.
+#
+# The kernel lets a shared holder join while an exclusive one waits, so a small job first
+# looks for an exclusive waiter in /proc/locks and stands back for it. The callers of the
+# lock therefore need no protocol of their own.
+SMALL_RESERVE_GIB=4
+# exclusive_waiter: whether a process waits to hold the heavy lock alone. A table that
+# cannot be read counts as a waiter.
+# shellcheck disable=SC2329 # called by admit_small
+exclusive_waiter() {
+  local inode
+  inode=$(stat -L -c %i "$G/.lock") || return 0
+  awk -v inode="$inode" '
+    $2 == "->" && $3 == "FLOCK" && $5 == "WRITE" { split($7, f, ":"); if (f[3] == inode) found = 1 }
+    END { exit !found }' /proc/locks || [ ! -r /proc/locks ]
 }
-# take_small SECONDS: share the heavy lock and hold one of the small slots.
+# admit_small: take the shared lock and a slot if this job may start now. The caller holds
+# the admission lock.
+# shellcheck disable=SC2329 # called by take_small
+admit_small() {
+  local i mine='' memory=$SMALL_GIB disk=${NEED_GIB:-85} gib need total free
+  for i in 1 2; do
+    exec 6>> "$G/.lock-small-$i"
+    if flock -n 6; then
+      mine=$i
+    else
+      read -r gib need < "$G/.lock-small-$i" || return 1
+      memory=$((memory + gib))
+      disk=$((disk + need))
+    fi
+    exec 6>&-
+  done
+  [ -n "$mine" ] || return 1
+  if [ "$memory" -gt "$SMALL_GIB" ]; then
+    total=$(awk '/^MemTotal:/ { print int($2 / 1048576) }' "${CI_JOB_MEMINFO:-/proc/meminfo}")
+    [ $((memory + SMALL_RESERVE_GIB)) -le "${total:-0}" ] || return 1
+    free=$(free_kib)
+    [ "${free:-0}" -ge $((disk * 1048576)) ] || return 1
+  fi
+  ! exclusive_waiter || return 1
+  flock -s -n 9 || return 1
+  exec 4>> "$G/.lock-small-$mine"
+  flock -n 4 || {
+    flock -u 9
+    return 1
+  }
+  echo "$SMALL_GIB ${NEED_GIB:-85}" > "$G/.lock-small-$mine"
+}
+# take_small SECONDS: wait until this job may start, and keep the admission lock on fd 5, so
+# that no other small job is admitted before this one has passed its disk check.
 # shellcheck disable=SC2329 # called through $take
 take_small() {
-  local until=$(($(date +%s) + $1)) slots i
-  slots=$(small_slots "$SMALL_GIB")
-  exec 5>> "$G/.lock-turn"
-  flock -s -w "$1" 5 || return 1
-  exec 5>&-
-  while :; do
-    for ((i = 1; i <= slots; i++)); do
-      exec 4>> "$G/.lock-small-$i"
-      if flock -n 4; then
-        i=$((until - $(date +%s)))
-        [ "$i" -gt 0 ] && flock -s -w "$i" 9
-        return
-      fi
-      exec 4>&-
-    done
-    [ "$(date +%s)" -lt "$until" ] || return 1
+  local until=$(($(date +%s) + $1)) left
+  while left=$((until - $(date +%s))) && [ "$left" -gt 0 ]; do
+    exec 5>> "$G/.lock-small-admit"
+    flock -w "$left" 5 || return 1
+    ! admit_small || return 0
+    exec 5>&-
     sleep 2
   done
+  return 1
 }
-# take_exclusive SECONDS: hold the heavy lock alone, keeping new small jobs back meanwhile.
 # shellcheck disable=SC2329 # called through $take
-take_exclusive() {
-  exec 5>> "$G/.lock-turn"
-  flock -w "$1" 5 && flock -w "$1" 9 || return 1
-  exec 5>&-
-}
+take_exclusive() { flock -w "$1" 9; }
 log "waiting for the heavy lock"
 w=$(until_end 120)
 take=take_exclusive
-[ -z "${SMALL_GIB:-}" ] || take=take_small
+if [ -n "${SMALL_GIB:-}" ] && [ "${SPARKLES_REMOTE_EXECUTOR:-ssh}" = ssh ]; then take=take_small; fi
 if [ "$w" -le 0 ] || ! "$take" "$w"; then
   log "the heavy lock did not come free before the job's end"
   finish 3
@@ -177,11 +213,13 @@ else
     log "too little time is left before the job's end for the disk check and the run"
     finish 3
   fi
-  if ! ssh_admit "$need" "$w"; then
+  if ! ssh_admit "$need" "$w" 5>&-; then
     echo disk-below-floor > "$out/outcome"
     finish 4
   fi
 fi
+# The next small job may now be considered.
+exec 5>&-
 date +%s > "$out/started_at"
 exec 7>> "$G/.disk-clean.lock"
 flock -w 300 7 || {
