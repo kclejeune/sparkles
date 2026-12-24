@@ -1,7 +1,11 @@
 //! Compaction in the background: commits made during the build are carried over, and
 //! crashes, bulk commits, cancellation, history, quotas, backups and the free-space
 //! reserve are handled.
+//!
+//! Tests of physical block and Format 6 range rewrites select the legacy writer.
+//! A Format 7 flush can leave the seed intact and append an immutable run.
 
+use super::compaction::in_writer_profile;
 use super::*;
 use crate::history::{At, HistoryOptions, Retention};
 use crate::io::RdfFormat;
@@ -1355,6 +1359,9 @@ fn damaged_sets_force_a_full_compaction() {
 
 #[test]
 fn a_partial_compaction_matches_a_full_one() {
+    if !in_writer_profile(false) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     // 90,000 quads: three blocks per permutation
     let n = 30_000;
@@ -1425,6 +1432,9 @@ fn a_partial_compaction_matches_a_full_one() {
 
 #[test]
 fn the_automatic_choice_and_its_reasons() {
+    if !in_writer_profile(false) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     // 300,000 quads: ten blocks per permutation
     let s = partial_store(&dir.path().join("db"), 100_000, PartialMode::Auto);
@@ -1484,6 +1494,9 @@ fn the_automatic_choice_and_its_reasons() {
 
 #[test]
 fn commits_during_a_partial_build_are_carried_over() {
+    if !in_writer_profile(false) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let s = partial_store(&root, 3000, PartialMode::Always);
@@ -2259,6 +2272,9 @@ fn replay_keeps_toggle_order_across_probe_batches_and_an_allocated_tail() {
 #[test]
 fn skewed_hub_and_type_edges_match_a_fresh_build() {
     use crate::builder::correlations::{RestTally, node_sets_seen};
+    if !in_writer_profile(false) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut data = String::new();
     // Both sides of the hub cross a block boundary. Each type edge adds
@@ -2329,6 +2345,9 @@ fn skewed_hub_and_type_edges_match_a_fresh_build() {
 
 #[test]
 fn small_edit_bounds_point_reads_and_old_column_bytes() {
+    if !in_writer_profile(false) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let s = partial_store(&root, 40_000, PartialMode::Always);
@@ -2573,6 +2592,9 @@ fn measure_sealed_ranges_graph_order_and_scalars() {
 #[test]
 fn partial_compaction_extends_sorted_iris_and_keeps_the_encoded_prefix() {
     use crate::builder::VocabCodec;
+    if !in_writer_profile(false) {
+        return;
+    }
     for codec in [VocabCodec::Front, VocabCodec::Fsst] {
         let dir = tempfile::tempdir().unwrap();
         let options = StoreOptions {
@@ -2670,6 +2692,9 @@ fn controlled_compaction_only_reports_completion_after_publication() {
 #[test]
 fn format6_corrupt_reused_frame_preserves_current_and_wal() {
     use std::fs;
+    if !in_writer_profile(false) {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let opts = CompactOptions {
@@ -2722,6 +2747,9 @@ fn format6_corrupt_reused_frame_preserves_current_and_wal() {
 #[test]
 fn format6_decodable_graph_corruption_preserves_current_and_wal() {
     use std::fs;
+    if !in_writer_profile(false) {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let opts = CompactOptions {
@@ -2816,6 +2844,9 @@ fn assert_range_rewrite_refused(
 
 #[test]
 fn format6_partial_preserves_grid_and_switches_modes() {
+    if !in_writer_profile(false) {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let s = Store::open(root.path(), Default::default()).unwrap();
     let o = CompactOptions {
@@ -2883,6 +2914,9 @@ fn format6_partial_preserves_grid_and_switches_modes() {
 #[test]
 fn format6_branch_links_and_retained_snapshot_survive_deletion() {
     use std::os::unix::fs::MetadataExt;
+    if !in_writer_profile(false) {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let s = Store::open(temp.path(), Default::default()).unwrap();
     s.load_base(&[nt(50, 0)]).unwrap();
@@ -2969,6 +3003,9 @@ fn format6_branch_links_and_retained_snapshot_survive_deletion() {
 
 #[test]
 fn format6_memory_refusal_and_exhausted_range_repopulation() {
+    if !in_writer_profile(false) {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let s = Store::open(temp.path(), Default::default()).unwrap();
     let o = CompactOptions {

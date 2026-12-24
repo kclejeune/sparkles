@@ -5272,6 +5272,25 @@ mod streaming_full {
     }
 }
 
+// Writer selection is process-wide. Re-run only this test in a fresh
+// process when the invoking suite selected the other profile.
+#[cfg(test)]
+pub(super) fn in_writer_profile(partitioned: bool) -> bool {
+    if *crate::format6::runs::WRITE == partitioned && !*crate::format6::WRITE_DEFAULT_GSPO {
+        return true;
+    }
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("SPARKLES_FORMAT7_LSM", if partitioned { "1" } else { "0" })
+            .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "0")
+            .status()
+            .unwrap()
+            .success()
+    );
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5662,24 +5681,6 @@ mod tests {
         assert!(!pub_dir.path().join("tmp").exists());
     }
 
-    // Writer selection is process-wide. Re-run only this test in a fresh
-    // process when the invoking suite selected the other profile.
-    fn in_writer_profile(partitioned: bool) -> bool {
-        if *crate::format6::runs::WRITE == partitioned && !*crate::format6::WRITE_DEFAULT_GSPO {
-            return true;
-        }
-        assert!(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
-                .env("SPARKLES_FORMAT7_LSM", if partitioned { "1" } else { "0" })
-                .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "0")
-                .status()
-                .unwrap()
-                .success()
-        );
-        false
-    }
-
     #[test]
     fn streaming_full_pre_admits_delta_keys_and_enforces_binding_private_memory_budget() {
         if in_writer_profile(false) {
@@ -6010,6 +6011,9 @@ mod tests {
 
     #[test]
     fn streaming_full_accounts_for_delete_only_worker_scratch_and_empty_base_binding_budget() {
+        if !in_writer_profile(false) {
+            return;
+        }
         // 1. Delete-only compaction on a full-block dataset (33,000 rows, patterns off) under a
         // 3.5 MiB binding compaction budget: passes vocabulary preflight (~3.1 MiB) and trips
         // specifically on permutation worker scratch admission (~4.1 MiB).
@@ -6286,6 +6290,9 @@ mod tests {
     }
 
     fn check_binding_sparse_prefetch(codec: crate::builder::VocabCodec, limit: u64) {
+        if !in_writer_profile(false) {
+            return;
+        }
         if !crate::index::io_hints() {
             return;
         }
@@ -6357,6 +6364,9 @@ mod tests {
 
     #[test]
     fn streaming_full_admits_merge_independently_of_sort_capacity() {
+        if !in_writer_profile(false) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
         let opts = StoreOptions {
@@ -6416,6 +6426,9 @@ mod tests {
 
     #[test]
     fn explicit_memory_budget_admits_streaming_compaction() {
+        if !in_writer_profile(false) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
         let opts = StoreOptions {
@@ -6500,6 +6513,9 @@ mod tests {
 
     #[test]
     fn streaming_node_estimate_can_fall_back_only_to_an_admitted_builder() {
+        if !in_writer_profile(false) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
         let store = Store::open(
@@ -6572,6 +6588,9 @@ mod tests {
 
     #[test]
     fn explicit_memory_budget_is_binding_in_streaming_full_and_helpers() {
+        if !in_writer_profile(false) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
         let store = Store::open(

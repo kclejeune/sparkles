@@ -12582,12 +12582,10 @@ fn write_snapshot_with_runs(
             previous[i] = *id;
             let admit = |bytes| enc.check_row_bytes(held.saturating_add(bytes));
             keys[i] = match id.tag() {
-                Tag::Vocab => generation.vocab.get_owned_with_controlled(
+                Tag::Vocab => generation.vocab.get_owned_admitted(
                     generation.vocab.rank_or_end(*id).0,
-                    |old, new| admit(old.saturating_add(new)),
                     admit,
                     |_| poll(),
-                    Ok,
                 )?,
                 Tag::Delta => generation.dvocab.get_admitted(id.payload(), admit)?,
                 _ => continue,

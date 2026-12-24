@@ -524,6 +524,8 @@ trait BlockScratch<E> {
     const CHECKED: bool;
     const POLLS: bool;
     const EXACT_GROW: bool;
+    /// A snapshot slot starts empty and must fit one final key without reallocating.
+    const SINGLE_ALLOCATION: bool = false;
     const ROOM: bool;
     const SCRATCH_FLOOR: bool;
     const ADMIT_PREFETCH: bool;
@@ -665,13 +667,13 @@ where
 
 /// Fully controlled scratch accounting for coexisting old/new buffers, settled capacity,
 /// and cooperative checkpoints during measurement, decoding, and byte comparison.
-struct ControlledScratch<G, T, K> {
+struct ControlledScratch<G, T, K, const SINGLE: bool> {
     grow: G,
     settled: T,
     checkpoint: K,
 }
 
-impl<G, T, K, E> BlockScratch<E> for ControlledScratch<G, T, K>
+impl<G, T, K, E, const SINGLE: bool> BlockScratch<E> for ControlledScratch<G, T, K, SINGLE>
 where
     E: From<crate::error::Error>,
     G: FnMut(usize, usize) -> std::result::Result<(), E>,
@@ -680,6 +682,7 @@ where
 {
     const CHECKED: bool = true;
     const POLLS: bool = true;
+    const SINGLE_ALLOCATION: bool = SINGLE;
     const EXACT_GROW: bool = true;
     const ROOM: bool = false;
     const SCRATCH_FLOOR: bool = false;
@@ -708,6 +711,30 @@ where
 
     fn invalid_err(&self, msg: &'static str) -> E {
         crate::error::Error::invalid(msg).into()
+    }
+}
+
+struct PrefixMeasure<'a, S> {
+    scratch: &'a mut S,
+    prefix: usize,
+    cur_cap: usize,
+}
+impl<S: BlockScratch<E>, E> fsst::SuffixMeasure<E> for PrefixMeasure<'_, S> {
+    fn admit(&mut self, length: usize) -> std::result::Result<(), E> {
+        let new = self
+            .prefix
+            .checked_add(length)
+            .ok_or_else(|| self.scratch.invalid_err("vocabulary scratch overflows"))?;
+        if new > self.cur_cap {
+            self.scratch.admit_growth(self.cur_cap, new)?;
+        }
+        Ok(())
+    }
+    fn checkpoint(&mut self, phase: &'static str) -> std::result::Result<(), E> {
+        self.scratch.checkpoint(phase)
+    }
+    fn overflow(&self) -> E {
+        self.scratch.invalid_err("vocabulary suffix overflows")
     }
 }
 
@@ -1670,6 +1697,38 @@ impl Vocab {
             }
             return Ok(entries[last].shared);
         }
+        // For a single key every skipped entry contributes at most the final
+        // shared prefix. Reserve the whole key before copying any of that prefix.
+        let mut initial = 0;
+        if S::SINGLE_ALLOCATION && entries[last].shared != 0 {
+            debug_assert!(wanted.is_power_of_two() && cap == 0);
+            let e = entries[last];
+            let mut available = 0usize;
+            for prior in &entries[..last] {
+                available = available.min(prior.shared).saturating_add(prior.most());
+            }
+            if e.shared > available {
+                return Err(scratch.invalid_err("invalid vocabulary shared prefix"));
+            }
+            let suffix_len = if let Some(tables) = self.fsst.as_ref().filter(|_| e.coded) {
+                let mut measure = PrefixMeasure {
+                    scratch,
+                    prefix: e.shared,
+                    cur_cap: 0,
+                };
+                tables
+                    .table((start + last) as u64)
+                    .measure_with::<true, _, E>(&data[e.start..e.start + e.len], &mut measure)?
+            } else {
+                e.len
+            };
+            initial = e
+                .shared
+                .checked_add(suffix_len)
+                .ok_or_else(|| scratch.invalid_err("vocabulary scratch overflows"))?;
+            // Reuse the measured length when decoding the final FSST suffix.
+            needs[last] = initial;
+        }
         let mut last_shared = 0;
         for at in 0..=last {
             if S::POLLS {
@@ -1693,31 +1752,6 @@ impl Vocab {
                 let add = if nd == usize::MAX {
                     if let Some(table) = coded_table {
                         if S::POLLS {
-                            struct PrefixMeasure<'a, S> {
-                                scratch: &'a mut S,
-                                prefix: usize,
-                                cur_cap: usize,
-                            }
-                            impl<S: BlockScratch<E>, E> fsst::SuffixMeasure<E> for PrefixMeasure<'_, S> {
-                                fn admit(&mut self, length: usize) -> std::result::Result<(), E> {
-                                    let new = self.prefix.checked_add(length).ok_or_else(|| {
-                                        self.scratch.invalid_err("vocabulary scratch overflows")
-                                    })?;
-                                    if new > self.cur_cap {
-                                        self.scratch.admit_growth(self.cur_cap, new)?;
-                                    }
-                                    Ok(())
-                                }
-                                fn checkpoint(
-                                    &mut self,
-                                    phase: &'static str,
-                                ) -> std::result::Result<(), E> {
-                                    self.scratch.checkpoint(phase)
-                                }
-                                fn overflow(&self) -> E {
-                                    self.scratch.invalid_err("vocabulary suffix overflows")
-                                }
-                            }
                             let mut measure = PrefixMeasure {
                                 scratch,
                                 prefix,
@@ -1747,6 +1781,7 @@ impl Vocab {
                     prefix.saturating_add(add)
                 };
                 if S::EXACT_GROW {
+                    let total = total.max(initial);
                     if total > cap {
                         scratch.admit_growth(cap, total)?;
                         key.try_reserve_exact(total - key.len())
@@ -2468,7 +2503,7 @@ impl Vocab {
         }
         let mut read = Some(read);
         let mut result = None;
-        let mut scratch = ControlledScratch {
+        let mut scratch = ControlledScratch::<_, _, _, false> {
             grow,
             settled,
             checkpoint,
@@ -2488,6 +2523,29 @@ impl Vocab {
         Ok(result)
     }
 
+    /// Reconstruct a snapshot key in one allocation under the row allowance.
+    pub(crate) fn get_owned_admitted(
+        &self,
+        id: u64,
+        admit: impl Fn(usize) -> crate::Result<()>,
+        checkpoint: impl FnMut(&'static str) -> crate::Result<()>,
+    ) -> crate::Result<Option<Vec<u8>>> {
+        self.get_owned_impl::<true, _>(
+            id,
+            |old, new| {
+                if old != 0 {
+                    return Err(crate::Error::Corrupt(
+                        "snapshot key exceeds its measured length".into(),
+                    ));
+                }
+                admit(new)
+            },
+            |_| Ok(()),
+            checkpoint,
+            Ok,
+        )
+    }
+
     /// Reconstruct one key into admitted storage that the callback may retain.
     /// Growth covers both physical buffers; settlement follows old-buffer retirement.
     /// The callback's owner must keep that admission until its final allocation drops.
@@ -2496,11 +2554,22 @@ impl Vocab {
         id: u64,
         grow: impl FnMut(usize, usize) -> crate::error::Result<()>,
         settled: impl FnMut(usize) -> crate::error::Result<()>,
+        checkpoint: impl FnMut(&'static str) -> crate::error::Result<()>,
+        f: impl FnOnce(Vec<u8>) -> crate::error::Result<T>,
+    ) -> crate::error::Result<Option<T>> {
+        self.get_owned_impl::<false, _>(id, grow, settled, checkpoint, f)
+    }
+
+    fn get_owned_impl<const SINGLE: bool, T>(
+        &self,
+        id: u64,
+        grow: impl FnMut(usize, usize) -> crate::error::Result<()>,
+        settled: impl FnMut(usize) -> crate::error::Result<()>,
         mut checkpoint: impl FnMut(&'static str) -> crate::error::Result<()>,
         f: impl FnOnce(Vec<u8>) -> crate::error::Result<T>,
     ) -> crate::error::Result<Option<T>> {
         if let Some((v, r)) = self.local(id) {
-            return v.get_owned_with_controlled(r, grow, settled, checkpoint, f);
+            return v.get_owned_impl::<SINGLE, _>(r, grow, settled, checkpoint, f);
         }
         checkpoint("starting owned vocabulary reconstruction")?;
         if id >= self.len {
@@ -2508,7 +2577,7 @@ impl Vocab {
         }
         let mut f = Some(f);
         let mut result = None;
-        let mut scratch = ControlledScratch {
+        let mut scratch = ControlledScratch::<_, _, _, SINGLE> {
             grow,
             settled,
             checkpoint,
@@ -2548,7 +2617,7 @@ impl Vocab {
         }
         let Some(b) = self.find_block_with::<true, _, _>(
             key,
-            &mut ControlledScratch {
+            &mut ControlledScratch::<_, _, _, false> {
                 grow: |_, _| Ok(()),
                 settled: |_| Ok(()),
                 checkpoint: &mut checkpoint,
@@ -5838,6 +5907,47 @@ mod tests {
                         Some(k)
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_front_coded_keys_fit_the_row_limit_without_prefix_overlap() {
+        let prefix = "x".repeat(4096);
+        let suffix = "payload".repeat(256);
+        let keys = ["a", "b"].map(|end| format!("<urn:{prefix}{end}{suffix}").into_bytes());
+        // Leave exactly one key's worth of space alongside the other row slots.
+        let held = 12;
+        let limit = held + keys[0].len();
+        for fsst in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            write_codec(dir.path(), &keys, fsst);
+            let vocab = Vocab::open(dir.path()).unwrap();
+            let mut pos = vocab.block_offset(0);
+            vocab.entry_controlled(&mut pos, true).unwrap();
+            let second = vocab.entry_controlled(&mut pos, false).unwrap();
+            assert!(second.shared >= prefix.len());
+            assert_eq!(second.coded, fsst);
+            for (id, expected) in keys.iter().enumerate() {
+                let read = |limit| {
+                    vocab.get_owned_admitted(
+                        id as u64,
+                        |bytes| {
+                            if held + bytes > limit {
+                                return Err(crate::builder::memory::exceeded(limit, held + bytes));
+                            }
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                };
+                let key = read(limit).unwrap().unwrap();
+                assert_eq!(&key, expected);
+                assert_eq!(key.capacity(), expected.len());
+                assert!(matches!(
+                    read(limit - 1),
+                    Err(crate::Error::BudgetExceeded(_))
+                ));
             }
         }
     }
