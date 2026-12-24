@@ -17,7 +17,8 @@ on:
     branches: [main]
     # Only the files that decide how the server is packaged. Seven targets take about 16
     # runner-hours, so engine, UI and dependency changes wait for the daily run, and a
-    # release tag always builds every target.
+    # release tag always builds every target. docs/openapi.json is left out because it
+    # changes with the engine, and sparkles-openapi's spec_parity test checks it in ci.yml.
     paths: &paths
       - '.github/workflows/server-artifacts.yml'
       - '.github/workflows/release*.yml'
@@ -38,6 +39,10 @@ on:
       - 'scripts/build-fmt-wasm.sh'
       - 'scripts/bench-tests/test_server_artifact.py'
       - 'rust-toolchain.toml'
+      - 'mise.toml'
+      - 'Cargo.toml'
+      - 'LICENSE'
+      - 'THIRD_PARTY_LICENSES*.md'
   pull_request:
     paths: *paths
   workflow_dispatch:
