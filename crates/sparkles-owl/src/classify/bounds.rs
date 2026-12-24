@@ -2038,14 +2038,25 @@ fn component(
 
 /// Memoizes normalized (sorted, deduplicated) upper-bound rewrite payloads within one
 /// phase so duplicate picks never pay for a redundant Horn saturation run.
-struct SeenUppers<'m> {
+struct SeenUppers<'m, T = ()> {
     meter: &'m Meter<'m>,
-    buckets: FxHashMap<u64, Vec<Vec<K>>>,
+    buckets: FxHashMap<u64, Vec<(Vec<K>, T)>>,
     entries: usize,
     bytes: usize,
 }
 
-impl<'m> SeenUppers<'m> {
+enum UpperEntry<'a, T> {
+    New(Option<&'a mut T>),
+    Duplicate(T),
+}
+
+impl SeenUppers<'_> {
+    fn insert_if_new(&mut self, axioms: &[K], s: &Scratch<'_>) -> Result<bool, Error> {
+        Ok(matches!(self.entry(axioms, s)?, UpperEntry::New(_)))
+    }
+}
+
+impl<'m, T: Copy + Default> SeenUppers<'m, T> {
     const MAX_ENTRIES: usize = 64;
     const MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -2058,9 +2069,9 @@ impl<'m> SeenUppers<'m> {
         }
     }
 
-    /// Returns `Ok(true)` if `axioms` (already sorted and deduplicated) has not been seen
-    /// before and records it (up to the memoization cap). Returns `Ok(false)` on duplicate.
-    fn insert_if_new(&mut self, axioms: &[K], s: &Scratch<'_>) -> Result<bool, Error> {
+    /// Retain the outcome alongside the normalized rewrite when the budget allows.
+    /// An uncached rewrite runs normally without an outcome slot.
+    fn entry(&mut self, axioms: &[K], s: &Scratch<'_>) -> Result<UpperEntry<'_, T>, Error> {
         struct SeenPoll<'a>(&'a Limits);
         impl ScratchBudget for SeenPoll<'_> {
             const POLL_EVERY: usize = 32;
@@ -2082,7 +2093,7 @@ impl<'m> SeenUppers<'m> {
         // A list too long to record is longer than every recorded one, so it is new, and
         // neither its hash nor its bytes are read.
         if axioms.len().saturating_mul(size_of::<K>()) > Self::MAX_BYTES {
-            return Ok(true);
+            return Ok(UpperEntry::New(None));
         }
         let budget = SeenPoll(s.limits);
         let mut h = FxHasher::default();
@@ -2093,7 +2104,7 @@ impl<'m> SeenUppers<'m> {
         }
         let key = h.finish();
         if let Some(list) = self.buckets.get(&key) {
-            for prev in list {
+            for (prev, outcome) in list {
                 steps = steps.saturating_add(1);
                 if steps.is_multiple_of(32) {
                     poll(s.limits)?;
@@ -2107,7 +2118,7 @@ impl<'m> SeenUppers<'m> {
                         }
                     }
                     if equal {
-                        return Ok(false);
+                        return Ok(UpperEntry::Duplicate(*outcome));
                     }
                 }
             }
@@ -2131,20 +2142,22 @@ impl<'m> SeenUppers<'m> {
             .len()
             .saturating_mul(size_of::<K>())
             .saturating_add(heap_bytes)
-            .saturating_add(size_of::<Vec<K>>() + 32);
+            .saturating_add(size_of::<(Vec<K>, T)>() + 32);
         if self.entries < Self::MAX_ENTRIES
             && self.bytes.saturating_add(add_bytes) <= Self::MAX_BYTES
             && s.meter.grow(add_bytes)
         {
-            self.buckets.entry(key).or_default().push(axioms.to_vec());
+            let bucket = self.buckets.entry(key).or_default();
+            bucket.push((axioms.to_vec(), T::default()));
             self.entries += 1;
             self.bytes = self.bytes.saturating_add(add_bytes);
+            return Ok(UpperEntry::New(bucket.last_mut().map(|(_, value)| value)));
         }
-        Ok(true)
+        Ok(UpperEntry::New(None))
     }
 }
 
-impl Drop for SeenUppers<'_> {
+impl<T> Drop for SeenUppers<'_, T> {
     fn drop(&mut self) {
         self.buckets.clear();
         self.meter.free(self.bytes);
@@ -5909,12 +5922,32 @@ enum SplitRun {
     },
     Duplicate {
         width: usize,
+        folded_unsat: Option<usize>,
     },
     Stop,
 }
 
+impl SplitRun {
+    // A duplicate cannot shrink the ledger again. Its earlier collapse still
+    // calls for isolation, including when encountered partway through a bisection.
+    fn for_rotation(self, threshold: usize) -> Self {
+        match self {
+            Self::Duplicate {
+                width,
+                folded_unsat,
+            } if folded_unsat.is_none_or(|n| n > threshold) => Self::Ran {
+                width,
+                folded: folded_unsat.is_some(),
+                shrunk: false,
+                this_unsat: folded_unsat.unwrap_or(usize::MAX),
+            },
+            other => other,
+        }
+    }
+}
+
 enum Avoidance {
-    Skipped,
+    Fallback,
     Continue,
     Stop,
 }
@@ -5935,17 +5968,17 @@ fn avoid_targets(
     let mut held = Held::new(s.meter);
     let mut bits = Vec::new();
     if !s.spend_and_poll(2 * words)? {
-        return Ok(Avoidance::Skipped);
+        return Ok(Avoidance::Fallback);
     }
     if let Err(e) = held.reserve_vec(&mut bits, 2 * words, s) {
         return match e {
-            Error::Memory { .. } => Ok(Avoidance::Skipped),
+            Error::Memory { .. } => Ok(Avoidance::Fallback),
             e => Err(e),
         };
     }
     bits.resize(2 * words, 0u64);
     let (tried, mask) = bits.split_at_mut(words);
-    let mut result = Avoidance::Skipped;
+    let mut result = Avoidance::Fallback;
     for _ in 0..AVOIDING {
         if !s.spend_and_poll(3 * words)? {
             break;
@@ -5957,7 +5990,6 @@ fn avoid_targets(
             Err(ScanStop::Over) => return Ok(Avoidance::Stop),
             Err(ScanStop::Caller(e)) => return Err(e),
         }
-        result = Avoidance::Continue;
         let pass = run(cap, mask)?;
         if matches!(pass, SplitRun::Stop) || cap.broken || (!cap.apart() && !cap.has_open()) {
             return Ok(Avoidance::Stop);
@@ -5969,9 +6001,12 @@ fn avoid_targets(
                 this_unsat,
                 ..
             } if this_unsat <= collapse_threshold(best_unsat) => shrunk,
-            _ if heads.is_some() => break,
+            // Even after an earlier clean pass, retry the surviving targets
+            // individually if their joint choice failed or was already seen.
+            _ if heads.is_some() => return Ok(Avoidance::Fallback),
             _ => false,
         };
+        result = Avoidance::Continue;
         for (word, &add) in tried.iter_mut().zip(mask.iter()) {
             *word |= add;
         }
@@ -7912,7 +7947,7 @@ fn classify_inner(
             } else {
                 None
             };
-            let mut seen_split = SeenUppers::new(&meter);
+            let mut seen_split = SeenUppers::<Option<usize>>::new(&meter);
             // Keep the full cache for ordinary picks. On large assertion
             // graphs root alternates would bypass it, so partition the
             // terminology after the first class-only upper instead.
@@ -8029,7 +8064,10 @@ fn classify_inner(
                 if root_alt_mode.is_some() && !alt_zones.iter().any(|&b| b) {
                     meter.free(heap(&parted) + vec_bytes(&parted));
                     drop(parted);
-                    return Ok(SplitRun::Duplicate { width: 1 });
+                    return Ok(SplitRun::Duplicate {
+                        width: 1,
+                        folded_unsat: None,
+                    });
                 }
                 #[cfg(test)]
                 tests::pressure(tests::Stage::Split, &s)?;
@@ -8055,11 +8093,23 @@ fn classify_inner(
                 owned.dedup();
                 let owned_after_heap = heap(&owned);
                 meter.free(owned_before_heap.saturating_sub(owned_after_heap));
-                if root_alt_mode.is_none() && !seen_split.insert_if_new(&owned, &s)? {
-                    meter.free(owned_after_heap + owned_before_vec);
-                    drop(owned);
-                    return Ok(SplitRun::Duplicate { width });
-                }
+                // A failed fold leaves the slot empty. Record the count only
+                // after a successful fold so rotations can apply their own threshold.
+                let folded_unsat = if root_alt_mode.is_none() {
+                    match seen_split.entry(&owned, &s)? {
+                        UpperEntry::New(slot) => slot,
+                        UpperEntry::Duplicate(folded_unsat) => {
+                            meter.free(owned_after_heap + owned_before_vec);
+                            drop(owned);
+                            return Ok(SplitRun::Duplicate {
+                                width,
+                                folded_unsat,
+                            });
+                        }
+                    }
+                } else {
+                    None
+                };
                 let root_alt_cfg = if root_alt_mode.is_some() {
                     let n = low_tax.nodes().len();
                     alt_held.grow(n.saturating_mul(2), &s)?;
@@ -8400,6 +8450,9 @@ fn classify_inner(
                 if !cap.restrict_probes(probes, &low_tax, &s)? {
                     return Ok(SplitRun::Stop);
                 }
+                if let Some(slot) = folded_unsat {
+                    *slot = Some(this_unsat);
+                }
                 cap.split += 1;
                 retry_uncached.set(
                     grouped || partitioned || pre_base_marked.is_some() || templates.is_some(),
@@ -8508,7 +8561,7 @@ fn classify_inner(
                         stalled_split = true;
                         break;
                     }
-                    SplitRun::Duplicate { width } => {
+                    SplitRun::Duplicate { width, .. } => {
                         picks = width.clamp(1, UPPERS).max(orders);
                         best_width = best_width.max(width);
                         pick += 1;
@@ -8647,7 +8700,7 @@ fn classify_inner(
                 // After the complementary uppers, plan from a class-only
                 // intersection. Leave poison isolation and root alternates
                 // available whenever compatible choices fail to finish.
-                let mut skipped_avoidance = true;
+                let mut retry_singletons = true;
                 if refined_unions
                     && large_ontology
                     && triggers.len() > 64
@@ -8677,8 +8730,8 @@ fn classify_inner(
                             )
                         },
                     )? {
-                        Avoidance::Skipped => {}
-                        Avoidance::Continue => skipped_avoidance = false,
+                        Avoidance::Fallback => {}
+                        Avoidance::Continue => retry_singletons = false,
                         Avoidance::Stop => return Ok(Some(())),
                     }
                 }
@@ -8726,7 +8779,7 @@ fn classify_inner(
                         let vp = rot;
                         let res =
                             run_split(best_pick, vp, None, None, Some(spec), None, cap, runs)?;
-                        match res {
+                        match res.for_rotation(collapse_thresh) {
                             SplitRun::Stop => {
                                 stalled_split = true;
                                 break;
@@ -8774,7 +8827,9 @@ fn classify_inner(
                                             None,
                                             cap,
                                             runs,
-                                        )? {
+                                        )?
+                                        .for_rotation(collapse_thresh)
+                                        {
                                             SplitRun::Stop => {
                                                 stalled_split = true;
                                                 break;
@@ -8835,9 +8890,9 @@ fn classify_inner(
                         }
                     }
                 }
-                // Keep single-target avoidance for ledgers that did not
-                // admit a compatible schedule before rotation.
-                if skipped_avoidance && refined_unions && !stalled_split && !closed(cap) {
+                // Keep single-target avoidance when the compatible schedule
+                // was unavailable or a grouped pick failed.
+                if retry_singletons && refined_unions && !stalled_split && !closed(cap) {
                     stalled_split = matches!(
                         avoid_targets(
                             cap,
@@ -9189,7 +9244,7 @@ fn classify_inner(
                 }
                 match run_split(pick, pick, None, None, None, None, cap, runs)? {
                     SplitRun::Stop => break,
-                    SplitRun::Duplicate { width } => {
+                    SplitRun::Duplicate { width, .. } => {
                         picks = width.clamp(1, UPPERS).max(orders);
                         pick += 1;
                     }

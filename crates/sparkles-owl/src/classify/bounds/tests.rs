@@ -7421,6 +7421,154 @@ fn compatible_masks_keep_a_joint_choice_and_retry_untried_survivors() {
 }
 
 #[test]
+fn compatible_clash_keeps_both_singleton_retries() {
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let input = ontology(
+        "SubClassOf(:A :U) SubClassOf(:C :U) SubClassOf(:D :V) SubClassOf(:F :V)
+         DisjointClasses(:B :E) Declaration(Class(:Source))",
+    );
+    let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+    let tax = classify(&refs, s.limits).0.taxonomy;
+    let rows = closure(&tax, false, &s).unwrap().unwrap();
+    let covers = ontology(
+        "SubClassOf(:Source ObjectUnionOf(:A :B :C))
+         SubClassOf(:Source ObjectUnionOf(:D :E :F))",
+    );
+    let triggers: Vec<_> = covers.iter().map(|a| &a.kind).collect();
+    let heads = split::heads(&triggers, true, true, &s).unwrap().unwrap();
+    let slots = split::slots(&triggers, &s).unwrap().unwrap();
+    let plain = split::plain(
+        &slots,
+        &heads,
+        &refs,
+        refs.len(),
+        &triggers,
+        &tax,
+        &rows,
+        &[],
+        &[],
+        &s,
+    )
+    .unwrap()
+    .unwrap();
+    let rewrite = |mask: Option<&[u64]>, active: Option<&[bool]>| {
+        let shun = mask.map(|bits| (&tax, &rows, bits));
+        let rot = active.map(|bits| split::RotSpec {
+            rot: 1,
+            tax: &tax,
+            rows: &rows,
+            active: Some(bits),
+        });
+        split::parted(
+            &triggers, &slots, &heads, &plain, 0, shun, rot, None, true, &s,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let source = tax.node_of(&class("Source")).unwrap();
+    let [u, v] = ["U", "V"].map(|k| tax.node_of(&class(k)).unwrap() as u32);
+    let mut cap = Cap::new(tax.nodes().len(), &s).unwrap();
+    cap.count = 2;
+    cap.split = 2;
+    cap.extra_types = Some(Vec::new());
+    cap.extras[source] = Some(vec![u, v]);
+    cap.open_rows.satisfiable = 1;
+    cap.open_rows.pairs = 2;
+
+    // Require a witness for both covers and check the selected disjuncts together.
+    let consistent = |pick: &[K]| {
+        let choices: Vec<_> = pick
+            .iter()
+            .map(|ax| {
+                let K::SubClassOf(_, rhs) = ax else {
+                    panic!("expected a guarded inclusion")
+                };
+                K::SubClassOf(thing(), rhs.clone())
+            })
+            .collect();
+        let upper: Vec<_> = refs.iter().copied().chain(&choices).collect();
+        classify(&upper, s.limits).0.consistent
+    };
+    // Both shuns together force B and E, exactly the clashing first rotation.
+    let mut seen = SeenUppers::<Option<usize>>::new(&meter);
+    let result = avoid_targets(&mut cap, Some(&heads), &tax, &rows, 0, &s, |_, mask| {
+        let pick = rewrite(Some(mask), None);
+        assert!(matches!(seen.entry(&pick, &s)?, UpperEntry::New(Some(_))));
+        assert!(!consistent(&pick));
+        Ok(SplitRun::Ran {
+            width: 1,
+            folded: false,
+            shrunk: false,
+            this_unsat: usize::MAX,
+        })
+    })
+    .unwrap();
+    assert!(matches!(result, Avoidance::Fallback));
+    assert!(!cap.exhausted_targets);
+    let grouped = rewrite(None, Some(&[true, true]));
+    let UpperEntry::Duplicate(folded_unsat) = seen.entry(&grouped, &s).unwrap() else {
+        panic!("rotation must hit the grouped rewrite")
+    };
+    let rotation = SplitRun::Duplicate {
+        width: 1,
+        folded_unsat,
+    };
+    assert!(matches!(
+        rotation.for_rotation(collapse_threshold(0)),
+        SplitRun::Ran {
+            folded: false,
+            shrunk: false,
+            ..
+        }
+    ));
+
+    // The two singleton shuns give the two halves of the rotation, B,D and A,E.
+    let mut retries = Vec::new();
+    avoid_targets(&mut cap, None, &tax, &rows, 0, &s, |_, mask| {
+        let pick = rewrite(Some(mask), None);
+        assert!(consistent(&pick));
+        retries.push(pick);
+        Ok(SplitRun::Ran {
+            width: 1,
+            folded: true,
+            shrunk: false,
+            this_unsat: 0,
+        })
+    })
+    .unwrap();
+    assert_eq!(retries.len(), 2);
+    for active in [[true, false], [false, true]] {
+        assert!(retries.contains(&rewrite(None, Some(&active))));
+    }
+}
+
+#[test]
+fn duplicate_rotation_uses_the_current_collapse_threshold_without_repeating_progress() {
+    let duplicate = || SplitRun::Duplicate {
+        width: 1,
+        folded_unsat: Some(513),
+    };
+    assert!(matches!(
+        duplicate().for_rotation(513),
+        SplitRun::Duplicate { .. }
+    ));
+    assert!(matches!(
+        duplicate().for_rotation(512),
+        SplitRun::Ran {
+            folded: true,
+            shrunk: false,
+            this_unsat: 513,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn compatible_refusal_preserves_the_ledger_and_releases_scratch() {
     let setup = Meter::new(None);
     let (tax, rows, heads, mut cap) = compatible_fixture(&Scratch {
@@ -7440,21 +7588,29 @@ fn compatible_refusal_preserves_the_ledger_and_releases_scratch() {
         let mut ran = false;
         let result = avoid_targets(cap, Some(&heads), &tax, &rows, 1, &s, |_, _| {
             ran = true;
-            Ok(SplitRun::Duplicate { width: 1 })
+            Ok(SplitRun::Duplicate {
+                width: 1,
+                folded_unsat: Some(1),
+            })
         })
         .unwrap();
         assert_eq!(meter.live(), 0);
         assert_eq!(cap.extras, extras);
         assert!(!cap.exhausted_targets);
-        assert_eq!(ran, matches!(result, Avoidance::Continue));
-        (ran, meter.peak())
+        (ran, meter.peak(), result)
     };
-    let (ran, peak) = attempt(&mut cap, usize::MAX, 0);
+    let (ran, peak, result) = attempt(&mut cap, usize::MAX, 0);
     assert!(ran);
+    assert!(matches!(result, Avoidance::Fallback));
     for budget in [0, 32, peak / 2, peak - 1] {
-        assert!(!attempt(&mut cap, budget, 0).0);
+        let (ran, _, result) = attempt(&mut cap, budget, 0);
+        assert!(!ran);
+        assert!(matches!(result, Avoidance::Fallback));
     }
-    assert!(!attempt(&mut cap, usize::MAX, ROW_WORK - 6).0);
+    // Exhausting the row budget during target selection stops all retries.
+    let (ran, _, result) = attempt(&mut cap, usize::MAX, ROW_WORK - 6);
+    assert!(!ran);
+    assert!(matches!(result, Avoidance::Stop));
 }
 
 #[test]
@@ -7472,7 +7628,10 @@ fn compatible_pass_only_counts_a_clean_fold_for_exhaustion() {
     cap.open_rows.pairs = 2;
     let before = meter.live();
     for pass in [
-        SplitRun::Duplicate { width: 1 },
+        SplitRun::Duplicate {
+            width: 1,
+            folded_unsat: Some(1),
+        },
         SplitRun::Ran {
             width: 1,
             folded: false,
@@ -7491,7 +7650,7 @@ fn compatible_pass_only_counts_a_clean_fold_for_exhaustion() {
             Ok(once.take().unwrap())
         })
         .unwrap();
-        assert!(matches!(result, Avoidance::Continue));
+        assert!(matches!(result, Avoidance::Fallback));
         assert!(!cap.tableau_remainder());
         assert_eq!(meter.live(), before);
     }
