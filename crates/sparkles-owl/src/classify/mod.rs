@@ -6909,6 +6909,30 @@ impl Saturation {
             incremental: self.incremental_intent || original_changes.is_some(),
             ..RouteShapes::default()
         };
+        // Track exact bytes approved by the caller's pool callback across `interchangeable`,
+        // retries, fallbacks, retained admission, and taxonomy build, so post-classification
+        // coverage admission charges only genuine growth above the run's paid high-water mark.
+        let paid_to_caller = std::sync::Arc::new(AtomicUsize::new(if caller_had_charge {
+            reused_credit
+        } else {
+            0
+        }));
+        let mut tracked = limits.charge.as_ref().map(|charge| {
+            let f = charge.clone();
+            let paid = paid_to_caller.clone();
+            Limits {
+                charge: Some(std::sync::Arc::new(move |bytes| {
+                    if !f(bytes) {
+                        return false;
+                    }
+                    paid.update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        n.saturating_add(bytes)
+                    });
+                    true
+                })),
+                ..limits.clone()
+            }
+        });
         let (kept, scratch) = match interchangeable_scan(
             axioms,
             held_bytes.saturating_add(
@@ -6918,45 +6942,23 @@ impl Saturation {
                         .map_or(0, certified::Rows::bytes),
                 ),
             ),
-            limits,
+            tracked.as_ref().unwrap_or(limits),
             &mut shapes,
         ) {
             Ok(k) => k,
             Err(e) => {
                 // the caller has applied its changes, which a later run must still read
+                self.last_paid = paid_to_caller.load(Ordering::Relaxed);
                 self.dirty = true;
                 return Err(e);
             }
         };
-        // Track exact bytes approved by the caller's pool callback across `interchangeable`,
-        // retries, fallbacks, retained admission, and taxonomy build, so post-classification
-        // coverage admission charges only genuine growth above the run's paid high-water mark.
-        let paid_to_caller =
-            std::sync::Arc::new(AtomicUsize::new(reused_credit.saturating_add(scratch)));
-        let tracked;
-        let limits = match &limits.charge {
-            Some(f) => {
-                let (f, p) = (f.clone(), paid_to_caller.clone());
-                let counting: std::sync::Arc<dyn Fn(usize) -> bool + Send + Sync> =
-                    std::sync::Arc::new(move |bytes: usize| {
-                        let ok = f(bytes);
-                        if ok {
-                            p.fetch_add(bytes, Ordering::Relaxed);
-                        }
-                        ok
-                    });
-                tracked = Limits {
-                    charge: Some(if scratch > 0 {
-                        drawing_on(scratch, counting)
-                    } else {
-                        counting
-                    }),
-                    ..limits.clone()
-                };
-                &tracked
-            }
-            None => limits,
-        };
+        if scratch > 0
+            && let Some(tracked) = &mut tracked
+        {
+            tracked.charge = tracked.charge.take().map(|f| drawing_on(scratch, f));
+        }
+        let limits = tracked.as_ref().unwrap_or(limits);
         let mut r = match kept {
             None => self.run_with_all(
                 axioms,
@@ -6988,6 +6990,9 @@ impl Saturation {
                 r
             }
         };
+        // A declined component can still have received grants. Its fallback
+        // draws on the same pool, including when the final request failed.
+        self.last_paid = paid_to_caller.load(Ordering::Relaxed);
         if let Ok((_, _, stats)) = &mut r {
             if had_copies && let Some(edit) = original_changes {
                 stats.added = edit.added.len();
@@ -6998,11 +7003,6 @@ impl Saturation {
                     .saturating_add(reused_credit)
                     .saturating_add(scratch),
             );
-            self.last_paid = if limits.charge.is_some() {
-                paid_to_caller.load(Ordering::Relaxed)
-            } else {
-                0
-            };
             let (budget, _) = query::QueryBudget::active(
                 stats.memory,
                 caller_max_memory,
@@ -10516,7 +10516,7 @@ impl Saturation {
             AttemptProvenance::OriginalDefault
         };
         let mut changes = changes;
-        let previous = self.locality_rows.take();
+        let mut previous = self.locality_rows.take();
         if shapes.has_swrl && !self.no_swrl && !limits.el_only && !limits.partial {
             let session = certified::Session {
                 limits,
@@ -10548,6 +10548,54 @@ impl Saturation {
             }
         }
         let mut bounds_effort = bounds::Effort::default();
+        if !shapes.incremental
+            && shapes.named_assertions > 0
+            && shapes.non_horn_weight > 0
+            && axioms.len() >= 256
+            && std::env::var_os("SPARKLES_OWL_NO_NAMED_PROJECTION").is_none()
+            && !shapes.has_swrl
+            && !self.no_projection
+            && with_taxonomy
+            && self.index.is_none()
+            && self.kept.is_none()
+            && changes.is_none()
+            && self.source_len.is_none()
+            && !limits.el_only
+            && !limits.partial
+            && limits.rooted()
+            && limits.counting()
+            && bounds::enabled(limits)
+            && definition_projection::enabled(limits)
+            && limits.dl_work.is_none()
+            && limits.dl_attempt_work.is_none()
+            && limits.dl_attempt_width.is_none()
+        {
+            // A cancelled input scan can leave certified rows after the
+            // contexts have been discarded. This cold call has no delta
+            // that could reuse them, even if named projection declines.
+            drop(previous.take());
+            let bounded = certified::private_limits(limits);
+            let session = certified::Session {
+                limits: &bounded,
+                admitted: &admitted,
+                held: held_bytes,
+                peak: std::cell::Cell::new(call_peak),
+                defer: std::cell::Cell::new(false),
+            };
+            let answer = definition_projection::named::classify(self, axioms, &session);
+            call_peak = session.peak.get();
+            match answer {
+                Ok(Some((true, tax, mut stats))) => {
+                    stats.peak_memory = stats.peak_memory.max(call_peak);
+                    return Ok((true, Some(tax), stats));
+                }
+                Ok(_) | Err(Error::Memory { .. }) => {}
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
         if !shapes.incremental
             && bounds::private_abox::enabled(shapes.private_assertions)
             && !shapes.has_swrl
@@ -24338,7 +24386,7 @@ impl Saturation {
                 if c.st.lock().init {
                     cleared += 1;
                 }
-                c.clear();
+                c.clear(dynamic);
                 #[cfg(test)]
                 if use_horn && e == TOP {
                     admission_test::hit(admission_test::Point::HornTopCleared);
@@ -24769,7 +24817,7 @@ impl Saturation {
                 if c.st.lock().init {
                     cleared += 1;
                 }
-                c.clear();
+                c.clear(dynamic);
                 if let Some(out) = cleared_out.as_deref_mut() {
                     out.push_named(&self.interner, e);
                 }
@@ -24891,7 +24939,7 @@ impl Saturation {
                 && let Some(c) = get_ctx(e)
                 && c.st.lock().init
             {
-                c.clear();
+                c.clear(dynamic);
                 pruned = true;
             }
         }
@@ -25219,22 +25267,10 @@ impl Saturation {
         if st.bottom {
             return Ok(Some(true));
         }
-        match &st.subs {
-            saturate::Subs::List(list) => {
-                for &s in list {
-                    on_entry()?;
-                    if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
-                        f(s)?;
-                    }
-                }
-            }
-            saturate::Subs::Set(set) => {
-                for &s in set {
-                    on_entry()?;
-                    if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
-                        f(s)?;
-                    }
-                }
+        for &s in &st.subs {
+            on_entry()?;
+            if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
+                f(s)?;
             }
         }
         Ok(Some(false))
@@ -25263,22 +25299,10 @@ impl Saturation {
         };
         let st = c.st.lock();
         let bottom = st.bottom;
-        match &st.subs {
-            saturate::Subs::List(list) => {
-                for &s in list {
-                    on_entry()?;
-                    if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
-                        f(s)?;
-                    }
-                }
-            }
-            saturate::Subs::Set(set) => {
-                for &s in set {
-                    on_entry()?;
-                    if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
-                        f(s)?;
-                    }
-                }
+        for &s in &st.subs {
+            on_entry()?;
+            if matches!(self.interner.nodes[s as usize], Node::Class(_) | Node::Top) {
+                f(s)?;
             }
         }
         Ok(Some(bottom))
@@ -31634,6 +31658,29 @@ Ontology(
         };
         assert_eq!(interchangeable(&axioms, 0, &refusing).unwrap(), (None, 0));
         assert_eq!(told.load(Ordering::Relaxed), scratch);
+        // Cancellation during the second scan still leaves the scratch
+        // grant available to the enclosing component's fallback.
+        let paid = std::sync::Arc::new(AtomicUsize::new(0));
+        let grants = paid.clone();
+        let check = paid.clone();
+        let interrupted = Limits {
+            charge: Some(std::sync::Arc::new(move |n| {
+                grants.fetch_add(n, Ordering::Relaxed);
+                true
+            })),
+            cancelled: Some(std::sync::Arc::new(move || {
+                check.load(Ordering::Relaxed) != 0
+            })),
+            ..Limits::default()
+        };
+        let mut sat = Saturation::new();
+        assert!(matches!(
+            sat.run_with(&axioms, None, 0, 42, &interrupted, true),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(paid.load(Ordering::Relaxed), scratch);
+        assert_eq!(sat.last_paid, 42 + scratch);
+
         let cancelled = Limits {
             cancelled: Some(std::sync::Arc::new(|| true)),
             ..Limits::default()
@@ -31956,49 +32003,97 @@ Ontology(
         let plain_baseline = Saturation::new().classify(&kinds, None, &unrooted).unwrap();
 
         // 1. Cancellation raised right inside the original range scan stops the run.
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let trigger = cancelled.clone();
-        let check = cancelled.clone();
-        let hit_cancel_scan = Arc::new(AtomicBool::new(false));
-        let hit_cancel_scan_flag = hit_cancel_scan.clone();
-        let mut sat = Saturation::new();
-        let res = admission_test::with_hook(
-            move |pt| {
-                if pt == admission_test::Point::OriginalRangeScan {
-                    hit_cancel_scan_flag.store(true, Ordering::Relaxed);
-                    trigger.store(true, Ordering::Relaxed);
+        let cancelled_reduction = || {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let trigger = cancelled.clone();
+            let check = cancelled.clone();
+            let hit_cancel_scan = Arc::new(AtomicBool::new(false));
+            let hit_cancel_scan_flag = hit_cancel_scan.clone();
+            let mut sat = Saturation::new();
+            let res = admission_test::with_hook(
+                move |pt| {
+                    if pt == admission_test::Point::OriginalRangeScan {
+                        hit_cancel_scan_flag.store(true, Ordering::Relaxed);
+                        trigger.store(true, Ordering::Relaxed);
+                    }
+                },
+                || {
+                    sat.classify(
+                        &kinds,
+                        None,
+                        &Limits {
+                            cancelled: Some(Arc::new(move || check.load(Ordering::Relaxed))),
+                            ..rooted.clone()
+                        },
+                    )
+                },
+            );
+            assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
+            assert!(
+                hit_cancel_scan.load(Ordering::Relaxed),
+                "expected cancellation to trigger at OriginalRangeScan"
+            );
+            assert!(sat.reduced);
+            if let Some(desc) = sat.describe(&c_cls) {
+                for cls in desc
+                    .equivalents
+                    .iter()
+                    .chain(&desc.superclasses)
+                    .chain(&desc.subclasses)
+                {
+                    assert!(
+                        !cls.as_str().starts_with(dl_reduce::PREFIX),
+                        "internal class leaked after cancel: {cls:?}"
+                    );
                 }
-            },
-            || {
-                sat.classify(
-                    &kinds,
-                    None,
-                    &Limits {
-                        cancelled: Some(Arc::new(move || check.load(Ordering::Relaxed))),
-                        ..rooted.clone()
-                    },
-                )
-            },
-        );
-        assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
-        assert!(
-            hit_cancel_scan.load(Ordering::Relaxed),
-            "expected cancellation to trigger at OriginalRangeScan"
-        );
-        assert!(sat.reduced);
-        if let Some(desc) = sat.describe(&c_cls) {
-            for cls in desc
-                .equivalents
-                .iter()
-                .chain(&desc.superclasses)
-                .chain(&desc.subclasses)
-            {
-                assert!(
-                    !cls.as_str().starts_with(dl_reduce::PREFIX),
-                    "internal class leaked after cancel: {cls:?}"
-                );
             }
+            sat
+        };
+        let mut reused = cancelled_reduction();
+        let mut body = String::from(
+            "Prefix(:=<urn:restart:>) Ontology(
+            SubClassOf(:A ObjectUnionOf(:B :C))
+            ClassAssertion(:A <urn:sparkles:internal:alice>)",
+        );
+        for i in 0..256 {
+            body.push_str(&format!(" Declaration(Class(:Other{i}))"));
         }
+        body.push(')');
+        let doc = crate::ofn_read::parse(&body).unwrap();
+        let rows: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let projection = Limits {
+            bounds: true,
+            threads: 1,
+            ..Default::default()
+        };
+        let mut fresh = Saturation::new();
+        let expected = fresh.classify(&rows, None, &projection).unwrap();
+        // The range scan can stop after saturation has retained a clean
+        // index. Interrupt the next input scan to invalidate that index.
+        // The following cold restart discards its contexts via reset_empty.
+        let interrupted = Limits {
+            cancelled: Some(Arc::new(|| true)),
+            ..projection.clone()
+        };
+        assert!(matches!(
+            reused.classify(&rows, None, &interrupted),
+            Err(Error::Cancelled)
+        ));
+        assert!(reused.dirty && reused.reduced);
+        let actual = reused.classify(&rows, None, &projection).unwrap();
+        assert!(fresh.projected && reused.projected && reused.split_answer.is_some());
+        assert_eq!(actual.taxonomy, expected.taxonomy);
+        assert_eq!(reused.realization(), fresh.realization());
+        let a = Class::new("urn:restart:A");
+        let description = fresh.describe(&a).unwrap();
+        assert_eq!(
+            description.instances[0].as_str(),
+            "urn:sparkles:internal:alice"
+        );
+        assert_eq!(reused.describe(&a).unwrap(), description);
+        assert!(!reused.reduced);
+
+        let mut sat = cancelled_reduction();
         // Unrooted restart resets the reduced interner cleanly.
         let after_unrooted = sat.classify(&kinds, None, &unrooted).unwrap();
         assert_eq!(after_unrooted.taxonomy, plain_baseline.taxonomy);
@@ -44580,7 +44675,10 @@ Ontology(
             for &ex in &non_class_ex[..8] {
                 assert!(st.subs.insert(ex));
             }
-            assert!(matches!(st.subs, saturate::Subs::List(_)));
+            assert!(matches!(
+                st.subs,
+                saturate::Subs::Compact(saturate::Compact::List(_))
+            ));
         }
         {
             let ctx = sat.ctx[set_host as usize].get().unwrap();

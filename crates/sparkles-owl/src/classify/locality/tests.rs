@@ -46,6 +46,72 @@ fn classify(rows: &[&K], limits: &Limits) -> (Classification, Saturation) {
 }
 
 #[test]
+fn named_projection_retires_cancelled_locality_rows_before_admission() {
+    use crate::classify::numeric::tests::{
+        take_watched_deallocations, watch_deallocation, watched_deallocations,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let island = ontology(ISLAND, 80);
+    let old: Vec<_> = island.iter().map(|a| &a.kind).collect();
+    let (_, mut sat) = classify(
+        &old,
+        &Limits {
+            threads: 1,
+            ..Default::default()
+        },
+    );
+    assert!(!sat.locality_rows.as_ref().unwrap().axioms.is_empty());
+
+    let next = ontology(&format!("{ISLAND} ClassAssertion(:A :alice)"), 260);
+    let rows: Vec<_> = next.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        bounds: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let (cold, fresh) = classify(&rows, &limits);
+    assert!(fresh.projected);
+    let cancelled = Limits {
+        cancelled: Some(Arc::new(|| true)),
+        ..limits.clone()
+    };
+    assert!(matches!(
+        sat.classify(&rows, None, &cancelled),
+        Err(Error::Cancelled)
+    ));
+    let previous = sat.locality_rows.as_ref().unwrap();
+    let cap = cold.stats.peak_memory;
+    assert!(previous.bytes() > 0 && previous.bytes() < cap);
+    let called = Arc::new(AtomicBool::new(false));
+    let observed = called.clone();
+    let tight = Limits {
+        max_memory: Some(cap),
+        charge: Some(Arc::new(move |_| {
+            if !observed.swap(true, Ordering::Relaxed) {
+                assert_eq!(
+                    watched_deallocations(),
+                    Some(1),
+                    "retained rows overlap projection"
+                );
+            }
+            true
+        })),
+        ..limits
+    };
+    watch_deallocation(
+        previous.axioms.as_ptr() as usize,
+        std::alloc::Layout::array::<K>(previous.axioms.capacity()).unwrap(),
+    );
+    let result = sat.classify(&rows, None, &tight);
+    assert!(take_watched_deallocations().unwrap() > 0);
+    let actual = result.unwrap();
+    assert!(called.load(Ordering::Relaxed) && sat.projected);
+    assert!(actual.stats.peak_memory <= cap);
+    assert_eq!(actual.taxonomy, cold.taxonomy);
+    assert_eq!(sat.realization(), fresh.realization());
+}
+
+#[test]
 fn source_rows_and_query_surfaces_match_whole_dl() {
     let axioms = ontology(
         &format!(

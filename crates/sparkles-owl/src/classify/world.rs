@@ -3623,6 +3623,21 @@ impl Drop for ActivationFlushGuard<'_> {
 }
 
 impl Sink for WorldSink<'_> {
+    fn insert_sub(&mut self, subs: &mut super::saturate::Subs, d: Ex) -> bool {
+        let Some((growth, overlap)) = subs.page_promotion(d) else {
+            return subs.insert(d);
+        };
+        // The copied page is part of the clone debit. Hold the entire new
+        // table alongside it, then transfer only net growth to the world.
+        let total = growth.saturating_add(overlap);
+        if !self.reserve_data(total) {
+            return false;
+        }
+        let stored = subs.insert(d);
+        self.release_data(if stored { overlap } else { total });
+        stored
+    }
+
     fn reserve_data(&mut self, bytes: usize) -> bool {
         if self.halted.get() {
             return false;
@@ -3691,7 +3706,10 @@ impl Sink for WorldSink<'_> {
         self.reporter.tell(-(bytes as isize));
     }
     fn go_on(&self) -> bool {
-        !self.halted.get() && self.reporter.tell(0)
+        if !self.halted.get() && !self.reporter.tell(0) {
+            self.halted.set(true);
+        }
+        !self.halted.get()
     }
     fn stopped(&self) -> bool {
         self.halted.get()
@@ -5510,6 +5528,77 @@ mod numeric_resource_tests {
         }
         text.push(')');
         crate::ofn_read::parse(&text).unwrap().axioms
+    }
+
+    #[test]
+    fn conditional_page_promotion_admits_overlap_before_allocating() {
+        let ix = Index::default();
+        let ctx = Contexts::new();
+        let mut global = State::default();
+        for x in 10..42 {
+            if x == 22 {
+                global.subs.promote_page();
+            }
+            assert!(global.subs.insert(x));
+        }
+        let (growth, overlap) = global.subs.projected_growth_bytes(1);
+        assert_eq!(overlap, global.subs.bytes());
+        for case in ["refuse", "cancel", "fit"] {
+            let mut private = global.clone();
+            let balance = AtomicIsize::new(0);
+            let peak = AtomicIsize::new(0);
+            let cap = (growth + overlap - usize::from(case == "refuse")) as isize;
+            let bound = |delta: isize| {
+                let used = balance.fetch_add(delta, Ordering::Relaxed) + delta;
+                peak.fetch_max(used, Ordering::Relaxed);
+                used <= cap && case != "cancel"
+            };
+            let world = World::new(&ix, &ctx, None, &[], &[], &bound);
+            let retained = Cell::new(0);
+            let halted = Cell::new(false);
+            let mut sink = WorldSink {
+                me: 10,
+                local: &mut Vec::new(),
+                out: &mut Vec::new(),
+                reporter: world.debit.reporter,
+                data_growth: &retained,
+                halted: &halted,
+                overflow: &Cell::new(false),
+                ctx_len: ctx.len(),
+                dynamic: None,
+                table: world.local.clone(),
+                grown: &Cell::new(0),
+                charged: &Cell::new(0),
+            };
+            assert!(!apply(&ix, 10, &mut private, Concl::Sub(10), &mut sink));
+            assert_eq!(peak.load(Ordering::Relaxed), 0);
+            let (stored, sample) =
+                measure(|| apply(&ix, 10, &mut private, Concl::Sub(TOP), &mut sink));
+            assert_eq!(stored, case == "fit");
+            assert_eq!(halted.get(), !stored);
+            assert_eq!(peak.load(Ordering::Relaxed) as usize, growth + overlap);
+            assert_eq!(
+                sample.alloc_events + sample.realloc_events,
+                usize::from(stored)
+            );
+            assert_eq!(private.subs.len(), 32 + usize::from(stored));
+            assert_eq!(global.subs.len(), 32);
+            assert!(!global.subs.contains(&TOP));
+            assert_eq!(retained.get() as usize, growth * usize::from(stored));
+            assert_eq!(balance.load(Ordering::Relaxed), retained.get());
+            drop(ActivationFlushGuard {
+                held: &world.held,
+                reported: &world.debit.reported,
+                bound: &bound,
+                data_growth: &retained,
+                charged: sink.charged,
+            });
+            assert_eq!(retained.get(), 0);
+            assert_eq!(world.held.get(), growth * usize::from(stored));
+            drop(private);
+            drop(world);
+            assert_eq!(balance.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[test]

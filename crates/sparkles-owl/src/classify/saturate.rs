@@ -403,35 +403,156 @@ impl Small<Ex> {
 /// The members a context's subsumers keep in a list before they become a hash set.
 const SUBS_LIST: usize = 12;
 
-/// A context's subsumers: a list while they are few, which most contexts' are, so that
-/// a small context takes one allocation and no rehashing as it grows, and a hash set
-/// once they pass [`SUBS_LIST`].
+// A medium row fits in two cache lines. A bit can rule a label out,
+// but a hit still compares the actual IDs. Wide rows retain the set.
+const PAGE: usize = 32;
+const PAGE_BYTES: usize = PAGE * size_of::<Ex>();
+
+#[derive(Clone)]
+pub struct Page {
+    ids: Box<[Ex; PAGE]>,
+    len: u32,
+    mask: u32,
+}
+
+impl Page {
+    fn contains(&self, x: Ex) -> bool {
+        self.mask & (1 << (x & 31)) != 0 && has(&self.ids[..self.len as usize], x)
+    }
+
+    fn push(&mut self, x: Ex) {
+        self.ids[self.len as usize] = x;
+        self.len += 1;
+        self.mask |= 1 << (x & 31);
+    }
+}
+
+// The first run pays for a page directly. Later incremental calls
+// include it in the dynamic table's opening balance.
+struct TemplatePage {
+    labels: Vec<Ex>,
+    generation: usize,
+}
+
+impl TemplatePage {
+    fn bytes(labels: &[Ex]) -> usize {
+        size_of_val(labels).saturating_add(size_of::<Self>() + 2 * size_of::<usize>())
+    }
+}
+
+// Only the prefix already submitted through Sub is visible. The delta
+// never has a parent, so depth is bounded by construction.
+#[derive(Clone)]
+pub struct Layer {
+    parent: std::sync::Arc<TemplatePage>,
+    visible: usize,
+    delta: Subs,
+}
+
+// Keep all three alternatives within a Vec's footprint so the outer
+// enum still fits the hash set's layout in every context.
+#[derive(Clone)]
+pub enum Compact {
+    List(Vec<Ex>),
+    Page(Page),
+    Layer(Box<Layer>),
+}
+
 #[derive(Clone)]
 pub enum Subs {
-    List(Vec<Ex>),
+    Compact(Compact),
     Set(FxHashSet<Ex>),
 }
 
 impl Default for Subs {
     fn default() -> Subs {
-        Subs::List(Vec::new())
+        Subs::Compact(Compact::List(Vec::new()))
     }
 }
 
 impl Subs {
+    fn delta(&self) -> &Self {
+        match self {
+            Self::Compact(Compact::Layer(row)) => &row.delta,
+            other => other,
+        }
+    }
+
+    fn delta_mut(&mut self) -> &mut Self {
+        match self {
+            Self::Compact(Compact::Layer(row)) => &mut row.delta,
+            other => other,
+        }
+    }
+
+    fn grows(&self) -> bool {
+        match self.delta() {
+            Self::Compact(Compact::List(v)) => v.len() == v.capacity() || v.len() == SUBS_LIST,
+            Self::Compact(Compact::Page(page)) => page.len as usize == PAGE,
+            Self::Set(t) => t.len() == t.capacity(),
+            Self::Compact(Compact::Layer(_)) => unreachable!(),
+        }
+    }
+
+    pub(super) fn page_promotion(&self, d: Ex) -> Option<(usize, usize)> {
+        if matches!(self.delta(), Self::Compact(Compact::Page(p)) if p.len as usize == PAGE)
+            && !self.contains(&d)
+        {
+            return Some(self.projected_growth_bytes(1));
+        }
+        None
+    }
+
+    pub(super) fn promote_page(&mut self) {
+        let delta = self.delta_mut();
+        let Self::Compact(Compact::List(list)) = delta else {
+            unreachable!()
+        };
+        let mut page = Page {
+            ids: Box::new([0; PAGE]),
+            len: 0,
+            mask: 0,
+        };
+        for &x in list.iter() {
+            page.push(x);
+        }
+        *delta = Self::Compact(Compact::Page(page));
+    }
+
     /// Adds a member, and says whether it is new.
     // SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section.
     #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     #[inline]
     pub fn insert(&mut self, x: Ex) -> bool {
         match self {
+            Subs::Compact(Compact::Layer(row)) => {
+                if row.parent.labels.get(row.visible) == Some(&x) {
+                    row.visible += 1;
+                    return true;
+                }
+                row.parent.labels[..row.visible].binary_search(&x).is_err() && row.delta.insert(x)
+            }
+            Subs::Compact(Compact::Page(page)) => {
+                if page.contains(x) {
+                    return false;
+                }
+                if (page.len as usize) < PAGE {
+                    page.push(x);
+                } else {
+                    let mut set = FxHashSet::with_capacity_and_hasher(PAGE + 1, Default::default());
+                    set.extend(page.ids.iter().copied());
+                    set.insert(x);
+                    *self = Subs::Set(set);
+                }
+                true
+            }
             Subs::Set(set) => {
                 if set.len() == set.capacity() && set.contains(&x) {
                     return false;
                 }
                 set.insert(x)
             }
-            Subs::List(list) => {
+            Subs::Compact(Compact::List(list)) => {
                 if has(list, x) {
                     return false;
                 }
@@ -455,15 +576,21 @@ impl Subs {
     #[inline]
     pub fn contains(&self, x: &Ex) -> bool {
         match self {
+            Self::Compact(Compact::Page(p)) => p.contains(*x),
+            Self::Compact(Compact::Layer(row)) => {
+                row.parent.labels[..row.visible].binary_search(x).is_ok() || row.delta.contains(x)
+            }
             Subs::Set(set) => set.contains(x),
-            Subs::List(list) => has(list, *x),
+            Subs::Compact(Compact::List(list)) => has(list, *x),
         }
     }
 
     pub fn len(&self) -> usize {
         match self {
+            Self::Compact(Compact::Page(p)) => p.len as usize,
+            Self::Compact(Compact::Layer(row)) => row.visible.saturating_add(row.delta.len()),
             Subs::Set(set) => set.len(),
-            Subs::List(list) => list.len(),
+            Subs::Compact(Compact::List(list)) => list.len(),
         }
     }
 
@@ -482,17 +609,33 @@ impl Subs {
     }
 
     pub fn iter(&self) -> SubsIter<'_> {
-        match self {
-            Subs::Set(set) => SubsIter::Set(set.iter()),
-            Subs::List(list) => SubsIter::List(list.iter()),
+        let parent = match self {
+            Self::Compact(Compact::Layer(row)) => &row.parent.labels[..row.visible],
+            _ => &[][..],
+        };
+        let delta = match self.delta() {
+            Self::Set(set) => DeltaIter::Set(set.iter()),
+            Self::Compact(Compact::List(list)) => DeltaIter::List(list.iter()),
+            Self::Compact(Compact::Page(page)) => {
+                DeltaIter::List(page.ids[..page.len as usize].iter())
+            }
+            Self::Compact(Compact::Layer(_)) => unreachable!(),
+        };
+        SubsIter {
+            parent: parent.iter(),
+            delta,
         }
     }
 
     /// The bytes the members take.
     pub fn bytes(&self) -> usize {
         match self {
+            Self::Compact(Compact::Page(_)) => PAGE_BYTES,
+            Self::Compact(Compact::Layer(row)) => {
+                size_of::<Layer>().saturating_add(row.delta.bytes())
+            }
             Subs::Set(set) => super::dl_clause::hash_table_bytes(set.capacity(), size_of::<Ex>()),
-            Subs::List(list) => list.capacity() * 4,
+            Subs::Compact(Compact::List(list)) => list.capacity() * 4,
         }
     }
 
@@ -511,7 +654,27 @@ impl Subs {
         let mut cur_bytes = before;
         let mut peak = before;
         match self {
-            Subs::List(list) => {
+            Self::Compact(Compact::Layer(row)) => row.delta.projected_growth_bytes(new_items),
+            Self::Compact(Compact::Page(_)) if final_len <= PAGE => (0, 0),
+            Self::Compact(Compact::Page(_)) => {
+                let Some(mut buckets) = hash_buckets_for(PAGE + 1) else {
+                    return (usize::MAX, 0);
+                };
+                loop {
+                    let cap = hash_usable_cap(buckets);
+                    let next = super::dl_clause::hash_table_bytes(cap, size_of::<Ex>());
+                    peak = peak.max(cur_bytes.saturating_add(next));
+                    if final_len <= cap {
+                        return (next.saturating_sub(before), peak.saturating_sub(next));
+                    }
+                    cur_bytes = next;
+                    let Some(n) = buckets.checked_mul(2) else {
+                        return (usize::MAX, 0);
+                    };
+                    buckets = n;
+                }
+            }
+            Subs::Compact(Compact::List(list)) => {
                 let mut cap = list.capacity();
                 let list_target = final_len.min(SUBS_LIST);
                 while cap < list_target {
@@ -653,7 +816,12 @@ pub(super) fn role_sub_sup(r: Role, sup: &[Role], s: Role) -> bool {
 }
 
 /// The members of a [`Subs`], in no particular order.
-pub enum SubsIter<'a> {
+pub struct SubsIter<'a> {
+    parent: std::slice::Iter<'a, Ex>,
+    delta: DeltaIter<'a>,
+}
+
+enum DeltaIter<'a> {
     List(std::slice::Iter<'a, Ex>),
     Set(std::collections::hash_set::Iter<'a, Ex>),
 }
@@ -662,9 +830,12 @@ impl<'a> Iterator for SubsIter<'a> {
     type Item = &'a Ex;
     #[inline]
     fn next(&mut self) -> Option<&'a Ex> {
-        match self {
-            SubsIter::List(i) => i.next(),
-            SubsIter::Set(i) => i.next(),
+        if let Some(e) = self.parent.next() {
+            return Some(e);
+        }
+        match &mut self.delta {
+            DeltaIter::List(i) => i.next(),
+            DeltaIter::Set(i) => i.next(),
         }
     }
 }
@@ -1285,8 +1456,23 @@ impl State {
 
 impl Ctx {
     /// Forgets the context's conclusions, so that the next saturation starts it again.
-    pub fn clear(&self) {
-        *self.st.lock() = State::default();
+    pub fn clear(&self, dynamic: Option<&Dynamic>) {
+        // Invalidation and orphan pruning run after workers, the template
+        // cache and conditional worlds have retired. Only children can
+        // still own this page. Retire its debit exactly once.
+        let old = std::mem::take(&mut *self.st.lock());
+        if let Subs::Compact(Compact::Layer(row)) = old.subs
+            && let Some(page) = std::sync::Arc::into_inner(row.parent)
+        {
+            let d = dynamic.expect("template children belong to the dynamic table");
+            let bytes = TemplatePage::bytes(&page.labels);
+            let carried = page.generation != d.template_generation;
+            drop(page);
+            d.bytes.fetch_sub(bytes, Ordering::Relaxed);
+            if carried {
+                d.unadmitted_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            }
+        }
         self.todo.lock().clear();
         self.started.store(false, Ordering::Release);
     }
@@ -1922,6 +2108,7 @@ enum Activation {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_S1A: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static R3S: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
@@ -2029,7 +2216,9 @@ impl Run<'_> {
         if self.stopped() {
             return false;
         }
-        if self.bounds.dl.is_some_and(|d| d.over_work()) {
+        // During a step the shared count includes arbitrary prefixes of
+        // peer activations. Only the driver compares it after delivery.
+        if !self.steps && self.bounds.dl.is_some_and(|d| d.over_work()) {
             self.halt(STOP_WORK);
             return false;
         }
@@ -2051,6 +2240,107 @@ impl Run<'_> {
 }
 
 mod freeze;
+
+// The key is a static expression in this run's one frozen generation.
+// Collisions decline rather than replacing a page still held by children.
+type TemplateSlot = OnceLock<(Ex, std::sync::Arc<TemplatePage>)>;
+type Templates = OnceLock<Vec<TemplateSlot>>;
+const TEMPLATE_SLOTS: usize = 4096;
+const TEMPLATE_BYTES: usize = TEMPLATE_SLOTS * size_of::<TemplateSlot>();
+
+impl Run<'_> {
+    // The canonical, range-adjusted core directly entails each remaining
+    // conjunct. Do not reason backwards through a pruned conjunct or a
+    // recursive existential. A static row containing its own root excludes
+    // the optional expansions for unstarted automaton states.
+    fn template<'r>(
+        &'r self,
+        core: &[Ex],
+        st: &mut State,
+        out: &mut Out<'_, '_>,
+    ) -> Option<&'r [Ex]> {
+        let cache = self.templates.as_ref()?;
+        let proofs = self.proofs.get()?;
+        let dynamic = self.dynamic?;
+        if dynamic.template_generation == usize::MAX
+            || !st.subs.is_empty()
+            || st.bottom
+            || !self.proof_poll()
+        {
+            return None;
+        }
+        let mut donor = None;
+        let mut labels = &[][..];
+        for (i, &e) in core.iter().enumerate() {
+            if i % 32 == 31 && !self.proof_poll() {
+                return None;
+            }
+            let row = proofs.row(e);
+            if row.len() > labels.len().max(SUBS_LIST)
+                && row.binary_search(&e).is_ok()
+                && row.binary_search(&BOTTOM).is_err()
+            {
+                donor = Some(e);
+                labels = row;
+            }
+        }
+        let key = donor?;
+        let index = key as usize % TEMPLATE_SLOTS;
+        let layer = out.optional_debit(size_of::<Layer>())?;
+        if cache.get().and_then(|slots| slots[index].get()).is_none() {
+            let bytes = TemplatePage::bytes(labels);
+            let page = out.optional_debit(bytes)?;
+            let mut copy = Vec::with_capacity(labels.len());
+            for chunk in labels.chunks(32) {
+                if !self.proof_poll() {
+                    return None;
+                }
+                copy.extend_from_slice(chunk);
+            }
+            if cache.get().is_none() {
+                let grant = out.optional_debit(TEMPLATE_BYTES)?;
+                let mut slots = Vec::with_capacity(TEMPLATE_SLOTS);
+                for i in 0..TEMPLATE_SLOTS {
+                    if i % 32 == 31 && !self.proof_poll() {
+                        return None;
+                    }
+                    slots.push(OnceLock::new());
+                }
+                if cache.set(slots).is_ok() {
+                    grant.keep();
+                }
+            }
+            if cache.get()?[index]
+                .set((
+                    key,
+                    std::sync::Arc::new(TemplatePage {
+                        labels: copy,
+                        generation: dynamic.template_generation,
+                    }),
+                ))
+                .is_ok()
+            {
+                // Each published page has a reader in the append-only
+                // dynamic table. Its bytes are a subset of the checked
+                // run debit. Transfer them once, including both Arc counts.
+                dynamic.bytes.fetch_add(bytes, Ordering::Relaxed);
+                page.keep();
+            }
+        }
+        let slot = &cache.get()?[index];
+        let (id, parent) = slot.get()?;
+        if *id != key {
+            return None;
+        }
+        st.subs = Subs::Compact(Compact::Layer(Box::new(Layer {
+            parent: parent.clone(),
+            visible: 0,
+            delta: Subs::default(),
+        })));
+        layer.keep();
+        Some(&parent.labels)
+    }
+}
 
 struct Run<'a> {
     assembly_work: Option<&'a AtomicUsize>,
@@ -2074,6 +2364,8 @@ struct Run<'a> {
     // A context can be active while it waits on a flush list. Keep the links
     // independent of its state lock and allocate segments only on the first hold.
     proofs: OnceLock<SuccessorProofs>,
+    compact: bool,
+    templates: Option<Templates>,
     r3_links: [OnceLock<Box<[AtomicU64]>>; 32],
     held_head: AtomicU64,
     released_head: AtomicU64,
@@ -2217,6 +2509,12 @@ struct ReservationDebit<'r, 'a> {
     bytes: usize,
 }
 
+impl ReservationDebit<'_, '_> {
+    fn keep(mut self) {
+        self.bytes = 0;
+    }
+}
+
 impl Drop for ReservationDebit<'_, '_> {
     fn drop(&mut self) {
         self.run.credit(self.bytes);
@@ -2341,6 +2639,25 @@ impl Drop for Taken<'_, '_> {
             if tags != suffix.len() {
                 run.sub_queued((suffix.len() - tags) as isize);
             }
+        }
+    }
+}
+
+/// In a template run a worker can accumulate the consequences of an
+/// entire inherited row before it pops a local message. Its buffer is
+/// reused across activations and retired even on cancellation or unwind.
+/// R3 strata exclude the separate step scheduler and partial transfers.
+struct WorkerAgenda<'r, 'a> {
+    run: &'r Run<'a>,
+    items: Vec<Concl>,
+}
+
+impl Drop for WorkerAgenda<'_, '_> {
+    fn drop(&mut self) {
+        if self.run.templates.is_some() {
+            let bytes = self.items.capacity().saturating_mul(size_of::<Concl>());
+            drop(std::mem::take(&mut self.items));
+            self.run.credit(bytes);
         }
     }
 }
@@ -3115,6 +3432,8 @@ pub fn saturate_counted_tracked(
             && !bounds.steps
             && r3s_enabled(),
         proofs: Default::default(),
+        compact: false,
+        templates: None,
         r3_links: Default::default(),
         held_head: AtomicU64::new(END),
         released_head: AtomicU64::new(END),
@@ -3166,9 +3485,32 @@ pub fn saturate_counted_tracked(
         #[cfg(test)]
         helper_worked: AtomicBool::new(false),
     };
+    run.compact = run.horn
+        && !run.disj
+        && !bounds.partial
+        && ix.top_chain.is_none()
+        && assembly_work.is_none()
+        && bounds
+            .max_memory
+            .is_none_or(|m| m <= super::HORN_MEMORY_CEILING)
+        && std::env::var_os("SPARKLES_OWL_NO_COMPACT_ROWS").is_none();
     let frozen = bounds.dynamic.and_then(|d| d.frozen.as_ref());
     let inherited = frozen.and_then(|slot| slot.lock().take());
     let preset = inherited.is_some();
+    #[cfg(test)]
+    let seeding = TEST_S1A.get();
+    #[cfg(not(test))]
+    let seeding = std::env::var_os("SPARKLES_OWL_S1A").is_some_and(|value| value == "1");
+    if run.compact
+        && !preset
+        && run.plain
+        && run.r3s
+        && bounds.charge.is_none()
+        && ix.horn.as_ref().is_some_and(|h| h.defer.is_none())
+        && seeding
+    {
+        run.templates = Some(Templates::default());
+    }
     if let Some(proofs) = inherited {
         assert!(run.proofs.set(proofs).is_ok());
     }
@@ -3232,6 +3574,10 @@ pub fn saturate_counted_tracked(
     }
     drop(flush_lists);
     drop(pending_tags);
+    if let Some(cache) = run.templates.take().and_then(OnceLock::into_inner) {
+        drop(cache);
+        run.credit(TEMPLATE_BYTES);
+    }
     if run.r3s {
         let mut bytes = 0;
         if let Some(p) = run.proofs.take() {
@@ -3788,6 +4134,13 @@ impl Outbox {
 
 /// Where the rules of a context send their conclusions.
 pub trait Sink {
+    /// Global runs pre-admit row growth in the activation. A world
+    /// promotes its private page through its own reservation ledger.
+    #[inline]
+    fn insert_sub(&mut self, subs: &mut Subs, d: Ex) -> bool {
+        subs.insert(d)
+    }
+
     /// Pre-admits temporary data against the run's memory budget and checks the run's
     /// bounds. Returns `true` when the reservation is granted and active, in which case
     /// the caller releases `bytes` with [`Sink::release_data`] when done. Returns `false`
@@ -4127,6 +4480,41 @@ impl<'r, 'a> Out<'r, 'a> {
     }
 
     #[inline]
+    fn reserve_agenda(&mut self, additional: usize) -> bool {
+        if self.run.templates.is_none() {
+            return true;
+        }
+        if self.run.stopped() {
+            return false;
+        }
+        let old = self.local.capacity();
+        let need = self.local.len().saturating_add(additional);
+        if need <= old {
+            return true;
+        }
+        // A reallocation can hold both buffers. Return the old capacity
+        // only once the new one has replaced it.
+        let cap = need.max(old.saturating_mul(2)).max(4);
+        let Some(mut debit) = self.reserve_debit(cap.saturating_mul(size_of::<Concl>()), false)
+        else {
+            return false;
+        };
+        self.local.reserve_exact(cap - self.local.len());
+        debit.bytes = old.saturating_mul(size_of::<Concl>());
+        true
+    }
+
+    #[inline]
+    fn optional_debit(&mut self, bytes: usize) -> Option<ReservationDebit<'r, 'a>> {
+        if !self.reserve_inner::<true>(bytes, true) {
+            return None;
+        }
+        Some(ReservationDebit {
+            run: self.run,
+            bytes,
+        })
+    }
+
     fn reserve_debit(
         &mut self,
         bytes: usize,
@@ -4481,7 +4869,7 @@ impl Sink for Out<'_, '_> {
     #[inline]
     fn send(&mut self, to: Ex, c: Concl) {
         if to == self.me {
-            self.local.push(c);
+            self.me(c);
         } else if self.run.steps {
             // a step delivers its messages at its end, in an order that the threads do
             // not decide
@@ -4507,11 +4895,22 @@ impl Sink for Out<'_, '_> {
 
     #[inline]
     fn me(&mut self, c: Concl) {
-        self.local.push(c);
+        if self.reserve_agenda(1) {
+            self.local.push(c);
+        }
     }
 
     #[inline]
     fn me_subs(&mut self, subs: &[Ex]) {
+        if self.run.templates.is_some() {
+            for chunk in subs.chunks(32) {
+                if !self.proof_poll() || !self.reserve_agenda(chunk.len()) {
+                    return;
+                }
+                self.local.extend(chunk.iter().copied().map(Concl::Sub));
+            }
+            return;
+        }
         self.local.reserve(subs.len());
         for &t in subs {
             self.local.push(Concl::Sub(t));
@@ -4746,6 +5145,9 @@ impl Out<'_, '_> {
             let mut at = None;
             for &to in dests {
                 if to == self.me {
+                    if !self.reserve_agenda(msgs.len()) {
+                        return;
+                    }
                     self.local.extend_from_slice(msgs);
                     continue;
                 }
@@ -4762,6 +5164,9 @@ impl Out<'_, '_> {
         } else {
             for &to in dests {
                 if to == self.me {
+                    if !self.reserve_agenda(msgs.len()) {
+                        return;
+                    }
                     self.local.extend_from_slice(msgs);
                     continue;
                 }
@@ -4838,6 +5243,7 @@ pub struct Dynamic {
     // Only a disposable lower program can continue monotonically. Keep
     // its first-stratum proof rows with the same conjunction dictionary.
     frozen: Option<Mutex<Option<SuccessorProofs>>>,
+    template_generation: usize,
     base: Ex,
     shards: Box<[Shard]>,
     /// Global writer lock acquired strictly after `shards[s]` to bind segment growth to the
@@ -5113,6 +5519,7 @@ impl Dynamic {
     pub fn new(base: Ex) -> Dynamic {
         Dynamic {
             frozen: None,
+            template_generation: 0,
             base,
             shards: (0..SHARDS)
                 .map(|_| Mutex::new(hashbrown::HashTable::new()))
@@ -5463,6 +5870,7 @@ impl Dynamic {
     /// with a `base` that excludes pre-existing dynamic table payloads.
     pub(super) fn sync_unadmitted_on_begin_run(&mut self) {
         *self.unadmitted_bytes.get_mut() = *self.bytes.get_mut();
+        self.template_generation = self.template_generation.saturating_add(1);
     }
 
     /// Calls `f` on each initialized context, without creating any.
@@ -6558,7 +6966,10 @@ impl<'a> Run<'a> {
         let mut round = 0usize;
         let mut tally = Tally::default();
         // the buffer of a context's conclusions, kept across contexts
-        let mut local: Vec<Concl> = Vec::new();
+        let mut local = WorkerAgenda {
+            run: self,
+            items: Vec::new(),
+        };
         let mut outbox = Outbox {
             use_credit_slab: self.credit_slab > 0,
             cache_fillers: self.horn
@@ -6707,7 +7118,13 @@ impl<'a> Run<'a> {
                 self.helper_worked.store(true, Ordering::Release);
             }
             self.activate::<R>(
-                next, &mut mine, tally, &mut local, outbox, marks, activation,
+                next,
+                &mut mine,
+                tally,
+                &mut local.items,
+                outbox,
+                marks,
+                activation,
             );
             #[cfg(test)]
             if R::DISJ && !self.stopped() && self.bounds.dl.is_some_and(|d| d.split_probe_reached())
@@ -7554,6 +7971,7 @@ impl<'a> Run<'a> {
             already_panicking: std::thread::panicking(),
             meter: Default::default(),
         };
+        let mut inherited = [].iter();
         let mut skip = false;
         let mut ctx_changed = false;
         if R::DEFER {
@@ -7568,7 +7986,31 @@ impl<'a> Run<'a> {
                 dl_rules::init_test(&mut st, core, &mut out);
             } else if R::HORN && me as usize >= self.ctx.len() {
                 let core = self.dynamic.expect("a run with the Horn rules").core(me);
-                init_conjunction(self.ix, core, &mut st, self.universal, &mut out);
+                if let Some(parent) = self.template(core, &mut st, &mut out) {
+                    inherited = parent.iter();
+                    // The replay cursor already schedules these labels once.
+                    // Every loop and subscription still belongs to the child.
+                    st.init = true;
+                    let seeds = std::iter::once(Concl::Sub(TOP))
+                        .chain(core.iter().copied().map(Concl::Sub))
+                        .chain(self.ix.roles.reflexive.iter().copied().map(Concl::Loop))
+                        .chain(self.universal.iter().copied().map(Concl::Sub));
+                    for (i, c) in seeds.enumerate() {
+                        if i % 32 == 31 && !self.proof_poll() {
+                            st.interrupted = true;
+                            skip = true;
+                            break;
+                        }
+                        if !matches!(c,Concl::Sub(e) if parent.binary_search(&e).is_ok()) {
+                            out.me(c);
+                        }
+                    }
+                } else if self.stopped() {
+                    st.interrupted = true;
+                    skip = true;
+                } else {
+                    init_conjunction(self.ix, core, &mut st, self.universal, &mut out);
+                }
             } else if R::DISJ && self.ix.dl.as_deref().is_some_and(|d| d.is_root(me)) {
                 if !self.flush_sends(&mut out, tally) {
                     st.interrupted = true;
@@ -7612,6 +8054,7 @@ impl<'a> Run<'a> {
             && !top_chain
             && self.ix.horn.as_ref().is_some_and(|hi| hi.share_successors);
         let end_at_stop = shared
+            || self.compact
             || top_chain
             || (R::DISJ && self.ix.dl.as_deref().is_some_and(|d| d.root.is_some()));
         let mut taken = Taken {
@@ -7622,7 +8065,12 @@ impl<'a> Run<'a> {
         if !skip {
             'outer: loop {
                 loop {
-                    let c = match out.local.pop() {
+                    let c = match inherited
+                        .next()
+                        .copied()
+                        .map(Concl::Sub)
+                        .or_else(|| out.local.pop())
+                    {
                         Some(c) => c,
                         None if taken.at < taken.batch.len() => {
                             let c = taken.batch[taken.at];
@@ -7644,7 +8092,9 @@ impl<'a> Run<'a> {
                     }
                     let (stored, prepaid) = if top_chain && matches!(c, Concl::TopChainSub(_)) {
                         self.apply_top_chain::<R>(me, &mut st, c, &mut out)
-                    } else if shared && let Concl::Sub(d) = c {
+                    } else if (shared || self.compact)
+                        && let Concl::Sub(d) = c
+                    {
                         self.apply_shared_sub::<R>(me, &mut st, d, &mut out, &mut tally.shared_work)
                     } else {
                         (
@@ -7659,7 +8109,12 @@ impl<'a> Run<'a> {
                         }
                     }
                     tally.applied += 1;
-                    if shared && !self.shared_step(&mut tally.shared_work) {
+                    // Tiny rows follow the existing activation polling schedule.
+                    // Count replay and page work even across short activations.
+                    if (shared
+                        || (self.compact && !matches!(st.subs, Subs::Compact(Compact::List(_)))))
+                        && !self.shared_step(&mut tally.shared_work)
+                    {
                         break 'outer;
                     }
                     if end_at_stop && self.stopped() {
@@ -7910,10 +8365,8 @@ impl<'a> Run<'a> {
         if st.bottom {
             return (false, false);
         }
-        let grows = match &st.subs {
-            Subs::List(v) => v.len() == v.capacity() || v.len() == SUBS_LIST,
-            Subs::Set(t) => t.len() == t.capacity(),
-        };
+        let replay = matches!(&st.subs, Subs::Compact(Compact::Layer(row)) if row.parent.labels.get(row.visible) == Some(&d));
+        let grows = !replay && st.subs.grows();
         let head = self.ix.head(d);
         let inverse = matches!(head.node, Node::Forall(r,_) if self.ix.roles.inv(r).is_some()
             && !self.ix.horn.as_ref().is_some_and(|hi|hi.is(d,HornIx::UNFOLDED|HornIx::GLOBAL)));
@@ -7947,9 +8400,26 @@ impl<'a> Run<'a> {
             debit.bytes = 0;
             out.refund_local(old * size_of::<(Role, Ex)>());
         }
-        let mut debit = if grows {
+        let page = self.compact
+            && grows
+            && matches!(st.subs.delta(), Subs::Compact(Compact::List(v)) if v.len() == SUBS_LIST);
+        let mut debit = if page {
+            let Some(mut debit) = out.reserve_debit(PAGE_BYTES, false) else {
+                return (false, false);
+            };
+            let old = st.subs.delta().bytes();
+            st.subs.promote_page();
+            debit.bytes = old;
+            None
+        } else if grows {
             let (growth, overlap) = st.subs.projected_growth_bytes(1);
-            let Some(debit) = out.reserve_debit(growth.saturating_add(overlap), false) else {
+            // A tiny list still has the ordinary activation checks. Avoid an
+            // extra stop callback per root just to reserve its first buffer.
+            let tiny = self.compact
+                && self.bounds.charge.is_none()
+                && !self.ix.horn.as_ref().is_some_and(|hi| hi.share_successors)
+                && matches!(st.subs, Subs::Compact(Compact::List(_)));
+            let Some(debit) = out.reserve_debit(growth.saturating_add(overlap), tiny) else {
                 return (false, false);
             };
             Some((debit, overlap))
@@ -7961,7 +8431,9 @@ impl<'a> Run<'a> {
         // on precisely the same role, and proves the whole range-adjusted
         // filler. Its ordinary backward link and pending R3 extension
         // deliver both present and future consequences.
-        let covered = if let Node::Exist(r, _) = head.node
+        let covered = if !replay
+            && self.ix.horn.as_ref().is_some_and(|hi| hi.share_successors)
+            && let Node::Exist(r, _) = head.node
             && head.pos
             && let Some(x) = &st.extra
             && head.succ != me
@@ -8226,7 +8698,7 @@ fn apply_rules_owned<S: Sink, R: Rules>(
     match c {
         Concl::TopChainSub(_) => unreachable!("the receiver unwraps prepaid named subsumptions"),
         Concl::Sub(d) => {
-            if st.bottom || !st.subs.insert(d) {
+            if st.bottom || !out.insert_sub(&mut st.subs, d) {
                 return false;
             }
             if let Some(debit) = &mut debit {
@@ -8336,20 +8808,13 @@ fn apply_rules_owned<S: Sink, R: Rules>(
             }
             let conj = ix.conj_of(h);
             if !conj.is_empty() {
-                match &st.subs {
-                    Subs::List(list) => {
-                        for &(p, k) in conj {
-                            if has(list, p) {
-                                out.me(Concl::Sub(k));
-                            }
-                        }
+                for (i, &(p, k)) in conj.iter().enumerate() {
+                    if i % 32 == 31 && !out.proof_poll() {
+                        st.interrupted = true;
+                        return true;
                     }
-                    Subs::Set(set) => {
-                        for &(p, k) in conj {
-                            if set.contains(&p) {
-                                out.me(Concl::Sub(k));
-                            }
-                        }
+                    if st.subs.contains(&p) {
+                        out.me(Concl::Sub(k));
                     }
                 }
             }
@@ -8972,6 +9437,8 @@ pub(super) fn test_concurrent_commit_dl_no_double_count() -> (bool, usize, usize
         pending: AtomicUsize::new(0),
         r3s: false,
         proofs: Default::default(),
+        compact: false,
+        templates: None,
         r3_links: Default::default(),
         held_head: AtomicU64::new(END),
         released_head: AtomicU64::new(END),
@@ -9631,6 +10098,10 @@ mod horn_accounting_tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_labels(false)
+    }
+
+    fn fixture_with_labels(wide: bool) -> Fixture {
         let mut it = Interner::new();
         let mut class = |name: &str| it.class(&Class::new(format!("urn:horn-accounting:{name}")));
         let root = class("root");
@@ -9646,8 +10117,12 @@ mod horn_accounting_tests {
         let s = role("s");
         let t = role("t");
         let exist = it.node(Node::Exist(r, targets[0]));
+        let mut subs = vec![(root, exist)];
+        if wide {
+            subs.extend(targets[..SUBS_LIST].iter().map(|&e| (root, e)));
+        }
         let ax = Axioms {
-            subs: vec![(root, exist)],
+            subs,
             // r is a right operand, so both the EL and Horn paths must retain Fwd.
             chains: vec![(vec![s, r], t)],
             horn: Some(Box::new(HornAx::default())),
@@ -9834,6 +10309,8 @@ mod horn_accounting_tests {
             pending: AtomicUsize::new(1),
             r3s: false,
             proofs: Default::default(),
+            compact: false,
+            templates: None,
             r3_links: Default::default(),
             held_head: AtomicU64::new(END),
             released_head: AtomicU64::new(END),
@@ -12267,6 +12744,721 @@ mod horn_accounting_tests {
             assert_eq!(r.r3_link(e).load(Ordering::SeqCst), 0);
         }
         assert_eq!(r.stop.load(Ordering::SeqCst), STOP_WORK);
+    }
+
+    #[test]
+    fn compact_page_checks_full_ids_and_promotes_once() {
+        let mut subs = Subs::default();
+        for x in 0..SUBS_LIST {
+            assert!(subs.insert(x as Ex * 64));
+        }
+        subs.promote_page();
+        for x in SUBS_LIST..PAGE {
+            assert!(subs.insert(x as Ex * 64));
+            assert!(!subs.insert(x as Ex * 64));
+        }
+        assert!(!subs.contains(&4096));
+        assert_eq!(
+            subs.iter().copied().collect::<Vec<_>>(),
+            (0..PAGE as Ex).map(|x| x * 64).collect::<Vec<_>>()
+        );
+        let (growth, overlap) = subs.projected_growth_bytes(1);
+        assert_eq!(overlap, PAGE_BYTES);
+        assert!(subs.insert(4096));
+        assert_eq!(subs.bytes(), PAGE_BYTES + growth);
+        assert!(matches!(subs, Subs::Set(_)));
+        assert!(subs.contains(&4096));
+    }
+
+    #[test]
+    fn compact_page_admits_overlap_and_refuses_before_mutation() {
+        let f = horn_fixture();
+        for refused in [true, false] {
+            let mut st = State::default();
+            for &x in &f.targets[..SUBS_LIST] {
+                st.subs.insert(x);
+            }
+            let old = st.subs.bytes();
+            let b = Bounds {
+                base_memory: old,
+                max_memory: Some(old + PAGE_BYTES - usize::from(refused)),
+                ..bounds(false)
+            };
+            let ctx = Contexts::new();
+            let mut r = run(&f.ix, &ctx, &b);
+            r.compact = true;
+            r.set_queued(0);
+            let mut out = Out {
+                run: &r,
+                me: f.root,
+                local: &mut Vec::new(),
+                woke: &mut VecDeque::new(),
+                outbox: &mut Outbox::default(),
+                marks: &mut Marks::default(),
+                pending: false,
+                sent: 0,
+                work: 0,
+                kept: 0,
+                wake_split: false,
+                already_panicking: false,
+                meter: Default::default(),
+            };
+            let (stored, _) = r.apply_shared_sub::<Horn>(f.root, &mut st, TOP, &mut out, &mut 0);
+            assert_eq!(stored, !refused);
+            assert_eq!(
+                matches!(&st.subs, Subs::Compact(Compact::Page(_))),
+                !refused
+            );
+            assert_eq!(
+                r.memory.load(Ordering::Relaxed),
+                if refused { old } else { PAGE_BYTES }
+            );
+            assert_eq!(r.peak.load(Ordering::Relaxed), old + PAGE_BYTES);
+        }
+    }
+
+    fn replay_fixture() -> (Index, Vec<Ex>, Ex) {
+        posting_fixture(false)
+    }
+
+    fn posting_fixture(tier_d: bool) -> (Index, Vec<Ex>, Ex) {
+        let mut it = Interner::new();
+        let labels: Vec<_> = (0..512)
+            .map(|i| it.class(&Class::new(format!("urn:replay:{i}"))))
+            .collect();
+        let trigger = it.class(&Class::new("urn:replay:trigger"));
+        let mut subs: Vec<_> = labels.windows(2).map(|p| (p[0], p[1])).collect();
+        for &partner in &labels {
+            subs.push((it.conj(trigger, partner), labels[0]));
+        }
+        let collision = labels[0] + TEMPLATE_SLOTS as Ex;
+        while it.len() <= collision as usize {
+            it.class(&Class::new(format!("urn:padding:{}", it.len())));
+        }
+        subs.push((collision, labels[0]));
+        let ax = Axioms {
+            subs,
+            dl: tier_d.then(Box::default),
+            ..Default::default()
+        };
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        assert_eq!(ix.conj_of(ix.head(trigger)).len(), labels.len());
+        (ix, labels, trigger)
+    }
+
+    fn with_replay_out<T>(run: &Run<'_>, f: impl FnOnce(&mut Out<'_, '_>) -> T) -> T {
+        let mut agenda = WorkerAgenda {
+            run,
+            items: Vec::new(),
+        };
+        f(&mut Out {
+            run,
+            me: 5000,
+            local: &mut agenda.items,
+            woke: &mut VecDeque::new(),
+            outbox: &mut Outbox::default(),
+            marks: &mut Marks::default(),
+            pending: false,
+            sent: 0,
+            work: 0,
+            kept: 0,
+            wake_split: false,
+            already_panicking: false,
+            meter: Default::default(),
+        })
+    }
+
+    #[test]
+    fn stepped_conjunctions_finish_the_frontier_before_comparing_shared_work() {
+        let (ix, labels, trigger) = posting_fixture(true);
+        let mut expected = None;
+        for threads in [1, 4, 8] {
+            let dl = dl_rules::DlRun::new(false, Default::default());
+            dl.set_work_limit(1);
+            let crossed = AtomicBool::new(false);
+            // Model a peer crossing the shared bound after this step began.
+            let poll = || {
+                if !crossed.swap(true, Ordering::Relaxed) {
+                    assert!(dl.count(2));
+                }
+                false
+            };
+            let b = Bounds {
+                threads,
+                dl: Some(&dl),
+                steps: true,
+                cancelled: Some(&poll),
+                ..bounds(false)
+            };
+            let ctx: Contexts = (0..=trigger).map(|_| OnceLock::new()).collect();
+            let mut r = run(&ix, &ctx, &b);
+            r.steps = true;
+            r.disj = true;
+            r.horn = false;
+            let frontier = &labels[..8];
+            for &e in frontier {
+                let c = r.get(e);
+                let mut state = c.st.lock();
+                state.init = true;
+                for &a in &labels {
+                    state.subs.insert(a);
+                }
+                c.started.store(true, Ordering::Release);
+                c.todo.lock().push(Concl::Sub(trigger));
+                assert!(r.mark(c));
+                r.queue.lock().push(e);
+            }
+            r.set_queued(frontier.len() as isize);
+            r.steps::<Disj>(threads);
+            assert!(crossed.load(Ordering::Relaxed));
+            assert_eq!(r.stop.load(Ordering::Relaxed), STOP_WORK);
+            for &e in frontier {
+                let state = r.get(e).st.lock();
+                assert!(!state.interrupted, "interrupted at {threads} threads");
+                for &(_, k) in ix.conj_of(ix.head(trigger)) {
+                    assert!(
+                        state.subs.contains(&k),
+                        "missing posting at {threads} threads"
+                    );
+                }
+            }
+            let result = (dl.work(), r.applied.load(Ordering::Relaxed));
+            assert_eq!(&result, expected.get_or_insert(result));
+        }
+    }
+
+    #[test]
+    fn conjunction_postings_stop_inside_a_single_label() {
+        let (ix, labels, trigger) = replay_fixture();
+        for timeout in [false, true] {
+            let deadline = crate::classify::admission_test::TestDeadline::future();
+            let polls = AtomicUsize::new(0);
+            let cancel = || {
+                polls.fetch_add(1, Ordering::Relaxed);
+                if timeout {
+                    deadline.expire();
+                }
+                !timeout
+            };
+            let b = Bounds {
+                cancelled: Some(&cancel),
+                deadline: Some(deadline.instant()),
+                ..bounds(false)
+            };
+            let ctx = Contexts::new();
+            let r = run(&ix, &ctx, &b);
+            let mut state = State::default();
+            for &e in &labels {
+                state.subs.insert(e);
+            }
+            with_replay_out(&r, |out| {
+                assert!(apply_rules::<_, Plain>(
+                    &ix,
+                    out.me,
+                    &mut state,
+                    Concl::Sub(trigger),
+                    out
+                ));
+                assert_eq!(
+                    r.stop.load(Ordering::Relaxed),
+                    if timeout { STOP_TIMEOUT } else { STOP_CANCEL }
+                );
+                assert_eq!(polls.load(Ordering::Relaxed), 1);
+                assert!((1..=64).contains(&out.local.len()));
+            });
+        }
+    }
+
+    #[test]
+    fn s1a_agenda_refuses_growth_before_allocating() {
+        use crate::classify::numeric::tests::measure;
+        let ix = Index::default();
+        let ctx = Contexts::new();
+        let b = Bounds {
+            max_memory: Some(12 * size_of::<Concl>() - 1),
+            ..bounds(false)
+        };
+        let mut r = run(&ix, &ctx, &b);
+        r.set_queued(0);
+        r.templates = Some(Templates::default());
+        with_replay_out(&r, |out| {
+            out.me_subs(&[1, 2, 3, 4]);
+            assert_eq!(out.local.len(), 4);
+            let (_, sample) = measure(|| out.me(Concl::Sub(5)));
+            assert_eq!(sample.alloc_events + sample.realloc_events, 0);
+            assert_eq!(r.stop.load(Ordering::Relaxed), STOP_MEMORY);
+            assert_eq!(out.local.len(), 4);
+            assert_eq!(r.memory.load(Ordering::Relaxed), 4 * size_of::<Concl>());
+        });
+        assert_eq!(r.memory.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn s1a_chain_and_dense_conjunction_agenda_retire_on_stop() {
+        let (ix, labels, trigger) = replay_fixture();
+        for cancel in [false, true] {
+            let ctx = Contexts::new();
+            let interrupt = AtomicBool::new(false);
+            let cancelled = || interrupt.load(Ordering::Relaxed);
+            let b = Bounds {
+                max_memory: Some((3 * labels.len() - usize::from(!cancel)) * size_of::<Concl>()),
+                cancelled: Some(&cancelled),
+                ..bounds(false)
+            };
+            let mut r = run(&ix, &ctx, &b);
+            r.set_queued(0);
+            r.templates = Some(Templates::default());
+            // The immutable parent is already paid for. Measure only the worker agenda.
+            let mut st = State {
+                subs: Subs::Compact(Compact::Layer(Box::new(Layer {
+                    parent: Arc::new(TemplatePage {
+                        labels: labels.clone(),
+                        generation: 0,
+                    }),
+                    visible: 0,
+                    delta: Subs::default(),
+                }))),
+                ..State::default()
+            };
+            with_replay_out(&r, |out| {
+                for &e in &labels {
+                    assert!(apply_rules::<_, Plain>(
+                        &ix,
+                        out.me,
+                        &mut st,
+                        Concl::Sub(e),
+                        out
+                    ));
+                }
+                assert_eq!(out.local.len(), labels.len() - 1);
+                let bytes = size_of::<Concl>() * labels.len();
+                assert_eq!(r.memory.load(Ordering::Relaxed), bytes);
+                interrupt.store(cancel, Ordering::Relaxed);
+                assert!(apply_rules::<_, Plain>(
+                    &ix,
+                    out.me,
+                    &mut st,
+                    Concl::Sub(trigger),
+                    out
+                ));
+                assert_eq!(
+                    r.stop.load(Ordering::Relaxed),
+                    if cancel { STOP_CANCEL } else { STOP_MEMORY }
+                );
+                assert_eq!(out.local.len(), labels.len());
+                assert_eq!(r.memory.load(Ordering::Relaxed), bytes);
+            });
+            assert_eq!(r.memory.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn s1a_concurrent_publication_collision_and_cancel_match_cold() {
+        use std::sync::Barrier;
+        thread_local! {
+            static POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        let (ix, labels, trigger) = replay_fixture();
+        let donors = [labels[0], labels[0] + TEMPLATE_SLOTS as Ex];
+        let cold = |core: &[Ex]| {
+            let mut st = State::default();
+            let mut out = Recording::default();
+            init_conjunction(&ix, core, &mut st, &[], &mut out);
+            while let Some(c) = out.local.pop() {
+                apply_rules::<_, Plain>(&ix, 5000, &mut st, c, &mut out);
+            }
+            let mut row: Vec<_> = st.subs.iter().copied().collect();
+            row.sort_unstable();
+            row
+        };
+        let expected = donors.map(|d| cold(&[d, trigger]));
+        let rows = donors.map(|d| cold(&[d]));
+        let first_slot_poll = 1 + rows[0].len().div_ceil(32);
+        assert_eq!(first_slot_poll, 1 + rows[1].len().div_ceil(32));
+        for threads in [1, 4, 8] {
+            for case in ["share", "collide", "cancel"] {
+                // Synchronize while each worker holds its own unpublished table.
+                let barrier = Barrier::new(threads);
+                let cancelled = || {
+                    let i = POLLS.get();
+                    POLLS.set(i + 1);
+                    if i == first_slot_poll {
+                        barrier.wait();
+                        return case == "cancel";
+                    }
+                    false
+                };
+                let ctx = Contexts::new();
+                let dynamic = Dynamic::new(5000);
+                let b = Bounds {
+                    threads,
+                    cancelled: Some(&cancelled),
+                    dynamic: Some(&dynamic),
+                    max_memory: Some(2 << 30),
+                    ..bounds(false)
+                };
+                let mut r = run(&ix, &ctx, &b);
+                r.dynamic = Some(&dynamic);
+                r.compact = true;
+                r.templates = Some(Templates::default());
+                r.set_queued(0);
+                let mut at = vec![0; donors[1] as usize + 2];
+                at[donors[0] as usize + 1..].fill(rows[0].len());
+                *at.last_mut().unwrap() += rows[1].len();
+                assert!(
+                    r.proofs
+                        .set(SuccessorProofs {
+                            at,
+                            labels: rows.concat()
+                        })
+                        .is_ok()
+                );
+                let layers = AtomicUsize::new(0);
+                let worker = |worker: usize| {
+                    with_replay_out(&r, |out| {
+                        for pass in 0..2 {
+                            let which = if case == "collide" {
+                                (worker + pass) % 2
+                            } else {
+                                0
+                            };
+                            let core = [donors[which], trigger];
+                            let mut st = State::default();
+                            let page = r.template(&core, &mut st, out);
+                            if case == "cancel" {
+                                assert!(page.is_none() && st.subs.is_empty());
+                                return;
+                            }
+                            if let Some(page) = page {
+                                layers.fetch_add(1, Ordering::Relaxed);
+                                assert_eq!(page, rows[which]);
+                                out.me(Concl::Sub(trigger));
+                                for &d in page {
+                                    assert!(apply_rules::<_, Plain>(
+                                        &ix,
+                                        out.me,
+                                        &mut st,
+                                        Concl::Sub(d),
+                                        out
+                                    ));
+                                }
+                            } else {
+                                assert_eq!(case, "collide");
+                                init_conjunction(&ix, &core, &mut st, &[], out);
+                            }
+                            while let Some(c) = out.local.pop() {
+                                apply_rules::<_, Plain>(&ix, out.me, &mut st, c, out);
+                            }
+                            let mut actual: Vec<_> = st.subs.iter().copied().collect();
+                            actual.sort_unstable();
+                            assert_eq!(actual, expected[which]);
+                        }
+                    });
+                };
+                std::thread::scope(|scope| {
+                    for w in 0..threads {
+                        let worker = &worker;
+                        scope.spawn(move || worker(w));
+                    }
+                });
+                if case == "cancel" {
+                    assert_eq!(r.stop.load(Ordering::Relaxed), STOP_CANCEL);
+                    assert!(r.templates.as_ref().unwrap().get().is_none());
+                    assert_eq!(dynamic.bytes(), 0);
+                    assert_eq!(r.memory.load(Ordering::Relaxed), 0);
+                    continue;
+                }
+                assert!(!r.stopped());
+                let slots = r.templates.as_ref().unwrap().get().unwrap();
+                let (key, page) = slots[donors[0] as usize % TEMPLATE_SLOTS].get().unwrap();
+                assert!(donors.contains(key));
+                let bytes = size_of_val(page.labels.as_slice())
+                    + size_of::<TemplatePage>()
+                    + 2 * size_of::<usize>();
+                assert_eq!(dynamic.bytes(), bytes);
+                let count = threads * if case == "collide" { 1 } else { 2 };
+                assert_eq!(layers.load(Ordering::Relaxed), count);
+                assert_eq!(
+                    r.memory.load(Ordering::Relaxed),
+                    TEMPLATE_BYTES + bytes + count * size_of::<Layer>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s1a_replays_in_the_child_and_charges_shared_storage_once() {
+        let f = horn_fixture();
+        let mut labels = vec![TOP, f.root, f.exist];
+        labels.extend_from_slice(&f.targets[..SUBS_LIST]);
+        labels.sort_unstable();
+        let page_bytes =
+            labels.len() * size_of::<Ex>() + size_of::<TemplatePage>() + 2 * size_of::<usize>();
+        for case in [
+            "eligible", "no-proof", "pruned", "refused", "cancel", "deadline",
+        ] {
+            let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
+            let d = Dynamic::new(f.size as Ex);
+            let polls = AtomicUsize::new(0);
+            let cancel = || case == "cancel" && polls.fetch_add(1, Ordering::Relaxed) == 2;
+            let b = Bounds {
+                dynamic: Some(&d),
+                cancelled: Some(&cancel),
+                deadline: (case == "deadline").then(Instant::now),
+                max_memory: Some(
+                    WORKER_CREDIT_HEADROOM
+                        + TEMPLATE_BYTES
+                        + size_of::<Layer>()
+                        + page_bytes
+                        + if case == "refused" { 0 } else { 4096 }
+                        - 1,
+                ),
+                ..bounds(false)
+            };
+            let mut r = run(&f.ix, &ctx, &b);
+            r.dynamic = Some(&d);
+            r.compact = true;
+            r.templates = Some(Templates::default());
+            r.set_queued(0);
+            if case != "no-proof" {
+                let mut at = vec![0; f.size + 1];
+                at[f.root as usize + 1..].fill(labels.len());
+                r.proofs
+                    .set(SuccessorProofs {
+                        at,
+                        labels: labels.clone(),
+                    })
+                    .ok()
+                    .unwrap();
+            }
+            let mut out = Out {
+                run: &r,
+                me: f.size as Ex,
+                local: &mut Vec::new(),
+                woke: &mut VecDeque::new(),
+                outbox: &mut Outbox::default(),
+                marks: &mut Marks::default(),
+                pending: false,
+                sent: 0,
+                work: 0,
+                kept: 0,
+                wake_split: false,
+                already_panicking: false,
+                meter: Default::default(),
+            };
+            let core = [
+                if case == "pruned" {
+                    f.targets[0]
+                } else {
+                    f.root
+                },
+                f.targets[SUBS_LIST],
+            ];
+            let mut first = State::default();
+            let parent = r.template(&core, &mut first, &mut out);
+            if case != "eligible" {
+                assert!(parent.is_none() && matches!(first.subs, Subs::Compact(Compact::List(_))));
+                assert_eq!(r.memory.load(Ordering::Relaxed), 0);
+                assert_eq!(r.stopped(), matches!(case, "cancel" | "deadline"));
+                continue;
+            }
+            let mut second = State::default();
+            let again = r.template(&core, &mut second, &mut out).unwrap();
+            assert!(std::ptr::eq(parent.unwrap(), again));
+            assert_eq!(
+                r.memory.load(Ordering::Relaxed),
+                TEMPLATE_BYTES + page_bytes + 2 * size_of::<Layer>()
+            );
+            assert_eq!(d.bytes(), page_bytes);
+            assert!(first.subs.is_empty());
+            let mut seeded = Recording::default();
+            let mut cold = Recording::default();
+            let mut baseline = State::default();
+            for &e in again {
+                assert!(!first.subs.contains(&e));
+                for (st, sink) in [(&mut first, &mut seeded), (&mut baseline, &mut cold)] {
+                    assert!(apply_rules::<_, Horn>(
+                        &f.ix,
+                        out.me,
+                        st,
+                        Concl::Sub(e),
+                        sink
+                    ));
+                    assert!(!apply_rules::<_, Horn>(
+                        &f.ix,
+                        out.me,
+                        st,
+                        Concl::Sub(e),
+                        sink
+                    ));
+                }
+            }
+            assert_eq!(seeded.local, cold.local);
+            assert_eq!(seeded.sent, cold.sent);
+            assert!(
+                seeded
+                    .sent
+                    .contains(&(f.targets[0], Concl::Back(out.me, f.r)))
+            );
+            assert!(first.subs.insert(core[1]));
+            assert!(!second.subs.contains(&core[1]));
+            assert_eq!(first.subs.len(), labels.len() + 1);
+            assert_eq!(first.subs.iter().count(), labels.len() + 1);
+        }
+    }
+    #[test]
+    fn s1a_incremental_invalidation_retires_only_the_last_child_page() {
+        use crate::classify::{Limits, Saturation};
+        let f = horn_fixture();
+        let mut sat = Saturation::new();
+        sat.ctx = (0..f.size).map(|_| OnceLock::new()).collect();
+        let mut d = Dynamic::new(f.size as Ex);
+        let fillers = &f.targets[SUBS_LIST..SUBS_LIST + 2];
+        let children = fillers
+            .iter()
+            .map(|&filler| d.intern(&[f.root, filler]))
+            .collect::<Vec<_>>();
+        let baseline = d.bytes();
+        let retained = d.retained_bytes();
+        let mut labels = vec![TOP, f.root];
+        labels.extend_from_slice(&f.targets[..SUBS_LIST]);
+        labels.sort_unstable();
+        for round in 0..2 {
+            {
+                let b = Bounds {
+                    dynamic: Some(&d),
+                    max_memory: Some(2 << 30),
+                    ..bounds(false)
+                };
+                let mut r = run(&f.ix, &sat.ctx, &b);
+                r.dynamic = Some(&d);
+                r.compact = true;
+                r.templates = Some(Templates::default());
+                r.set_queued(0);
+                let mut at = vec![0; f.size + 1];
+                at[f.root as usize + 1..].fill(labels.len());
+                assert!(
+                    r.proofs
+                        .set(SuccessorProofs {
+                            at,
+                            labels: labels.clone()
+                        })
+                        .is_ok()
+                );
+                for &child in &children {
+                    let mut state = d.ctx(child).st.lock();
+                    with_replay_out(&r, |out| {
+                        let parent = r.template(d.core(child), &mut state, out).unwrap();
+                        for &e in parent {
+                            assert!(state.subs.insert(e));
+                        }
+                    });
+                    state.init = true;
+                }
+            }
+            // The cache is gone. Only the two initialized dynamic children share the page.
+            let shared = d.bytes();
+            assert!(shared > baseline);
+            if round == 0 {
+                d.sync_unadmitted_on_begin_run();
+            }
+            for (i, &filler) in fillers.iter().enumerate() {
+                let mut changed = vec![false; f.size];
+                changed[filler as usize] = true;
+                assert_eq!(
+                    sat.invalidate_changed(
+                        changed,
+                        &f.ix,
+                        Some(&d),
+                        None,
+                        &[],
+                        &[],
+                        false,
+                        &Limits::default(),
+                        d.retained_bytes(),
+                        &mut 0
+                    )
+                    .unwrap(),
+                    1
+                );
+                assert!(!d.ctx(children[i]).st.lock().init);
+                assert_eq!(d.bytes(), if i == 0 { shared } else { baseline });
+                assert_eq!(
+                    d.unadmitted_bytes(),
+                    if i == 0 && round == 0 {
+                        shared
+                    } else {
+                        baseline
+                    }
+                );
+            }
+            assert_eq!(d.retained_bytes(), retained);
+        }
+    }
+
+    #[test]
+    fn s1a_r3_children_match_cold_at_each_width() {
+        let mut f = fixture_with_labels(true);
+        f.ix.horn = horn_fixture().ix.horn;
+        f.ix.horn.as_mut().unwrap().share_successors = true;
+        let mut expected = None;
+        for enabled in [false, true] {
+            for threads in [1, 4, 8] {
+                let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
+                let d = Dynamic::new(f.size as Ex);
+                let b = Bounds {
+                    threads,
+                    dynamic: Some(&d),
+                    max_memory: Some(2 << 30),
+                    ..bounds(false)
+                };
+                let source = f.targets[SUBS_LIST + 1];
+                let filler = f.targets[SUBS_LIST];
+                let c = ctx[source as usize].get_or_init(Box::default);
+                {
+                    let mut st = c.st.lock();
+                    st.init = true;
+                    c.started.store(true, Ordering::Release);
+                    let h = &mut st.extra().horn;
+                    h.alls.push((f.r, filler));
+                    h.all_roles.push(f.r);
+                    h.succ.insert((f.r, f.root));
+                    h.dirty = true;
+                }
+                let old = TEST_S1A.replace(enabled);
+                let result = with_force_helper_work(|| {
+                    saturate(&f.ix, &ctx, &[], &[source, f.root], &[], &b)
+                });
+                TEST_S1A.set(old);
+                result.unwrap();
+                let child = d.find(&[f.root, filler]).unwrap();
+                let state = d.ctx(child).st.lock();
+                assert_eq!(
+                    matches!(state.subs, Subs::Compact(Compact::Layer(_))),
+                    enabled
+                );
+                assert!(state.subs.contains(&filler));
+                assert!(state.subs.contains(&f.exist));
+                assert!(state.fwd.contains(&(f.r, f.targets[0])));
+                assert!(!state.bottom);
+                let target = ctx[f.targets[0] as usize].get().unwrap().st.lock();
+                assert!(
+                    target
+                        .back
+                        .iter()
+                        .any(|(r, p)| *r == f.r && p.contains(&child))
+                );
+                let mut labels: Vec<_> = state.subs.iter().copied().collect();
+                labels.sort_unstable();
+                let graph = (
+                    labels,
+                    state.bottom,
+                    state.fwd.list.clone(),
+                    state.extra.as_ref().unwrap().horn.succ.list.clone(),
+                );
+                assert_eq!(&graph, expected.get_or_insert_with(|| graph.clone()));
+            }
+        }
     }
 
     #[test]

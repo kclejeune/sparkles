@@ -28,6 +28,8 @@ use ObjectPropertyExpression as OPE;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 
+pub(super) mod named;
+
 const PROJ_PREFIX: &str = "urn:sparkles:defproj:";
 
 /// A probe batch is a conservative extension. Interpret target names by
@@ -7326,6 +7328,60 @@ Ontology(
             Some(&true),
             "synthesized owl:bottomDataProperty must have empty == true when topDataProperty is present"
         );
+    }
+
+    #[test]
+    fn failed_component_preserves_paid_peak_for_fallback() {
+        use std::sync::{Arc, Mutex};
+        let mut body = String::from("Prefix(:=<urn:pool:>) Ontology(");
+        for i in 0..300 {
+            body.push_str(&format!("SubClassOf(:A{i} :B{i}) "));
+        }
+        body.push(')');
+        let doc = ofn_read::parse(&body).unwrap();
+        let rows: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let attempt = |cap: usize| {
+            let grants = Arc::new(Mutex::new(Vec::<usize>::new()));
+            let recorded = grants.clone();
+            let limits = Limits {
+                charge: Some(Arc::new(move |bytes| {
+                    let mut calls = recorded.lock().unwrap();
+                    if calls.iter().sum::<usize>().saturating_add(bytes) > cap {
+                        return false;
+                    }
+                    calls.push(bytes);
+                    true
+                })),
+                ..base_limits(1)
+            };
+            let admitted = Arc::default();
+            let session = Session {
+                limits: &limits,
+                admitted: &admitted,
+                peak: Default::default(),
+                held: 0,
+                defer: Default::default(),
+            };
+            let meter = Meter::new(None);
+            let outcome = run_component(None, &rows, &[], &session, &meter, 0).unwrap();
+            let calls = grants.lock().unwrap().clone();
+            if cap == usize::MAX {
+                assert!(matches!(outcome, ComponentOutcome::Complete(_)));
+            } else {
+                assert!(matches!(outcome, ComponentOutcome::Memory));
+                assert!(calls.len() >= 2);
+                let paid = calls.iter().sum::<usize>();
+                assert_eq!(admitted.load(Ordering::Relaxed), paid);
+                assert!(session.accept(paid));
+                assert_eq!(*grants.lock().unwrap(), calls);
+                assert!(session.accept(paid + 1));
+                assert_eq!(&grants.lock().unwrap()[calls.len()..], &[1]);
+            }
+            calls
+        };
+        let mut grants = attempt(usize::MAX);
+        assert!(grants.pop().unwrap() > 1);
+        attempt(grants.iter().sum::<usize>() + 1);
     }
 
     #[test]
