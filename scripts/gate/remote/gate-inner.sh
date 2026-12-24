@@ -161,6 +161,12 @@ export CARGO_BUILD_JOBS=${GATE_CARGO_JOBS:-4}
 export CARGO_INCREMENTAL=0
 # The server test binary can exhaust linker memory with full debug info.
 export CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}
+# A batch gate builds the JVM and Node addons in the dev profile, as GitHub does for a push.
+# Release builds of both took 10 to 20 minutes of the ci half. The nightly gate, which
+# checks everything, keeps them, and so do the release workflows.
+if [ "${GATE_FULL:-0}" != 1 ]; then
+  export JVM_PROFILE=${JVM_PROFILE:-dev} NODE_PROFILE=${NODE_PROFILE:-dev}
+fi
 # py:test fails, and does not skip, the stub test on the oldest supported Python without uv.
 export SPARKLES_PY_OLDEST=required
 set -a
