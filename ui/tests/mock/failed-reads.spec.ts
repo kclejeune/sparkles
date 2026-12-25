@@ -411,6 +411,43 @@ for (const what of ['term', 'hierarchy']) {
   });
 }
 
+test('the hierarchy is read again when the entity’s read after a commit fails too', async ({
+  page,
+  request,
+}) => {
+  const branch = 'interrupted-both';
+  const made = await request.post('/$/branches/uni', { data: { name: branch } });
+  expect(made.status()).toBe(201);
+  try {
+    const tree = await hold(page, /\/ontology\/uni[^/]*\/hierarchy\?/, (r) => r.fallback());
+    await page.goto(`${term('Professor')}&branch=${branch}&edit=1`);
+    await expect(page.getByRole('button', { name: 'Preview' }).first()).toBeVisible({
+      timeout: 30_000,
+    });
+    await tree.asked;
+    const entity = await hold(page, /\/ontology\/uni[^/]*\/term\?/, (r) => r.fallback());
+    const written = await request.post(`/uni@${branch}/update`, {
+      headers: { 'Content-Type': 'application/sparql-update' },
+      data: `INSERT DATA { <${UNI}Emeritus> a <http://www.w3.org/2002/07/owl#Class> ; <http://www.w3.org/2000/01/rdf-schema#subClassOf> <${UNI}Professor> }`,
+    });
+    expect(written.ok()).toBe(true);
+    await entity.asked;
+    // the refresh of the names interrupts both reads, and every read of the entity fails
+    await failing(page, /\/ontology\/uni[^/]*\/term\?/);
+    await languages(page, 'fr, en');
+    await expect(
+      page.locator('.toast').filter({ hasText: 'Could not read the entity again' }),
+    ).toBeVisible();
+    const card = page.getByRole('complementary', { name: 'Hierarchy', exact: true });
+    await expect(card.locator('a[href*="Emeritus"]')).toBeVisible();
+    await expect(card).not.toContainText('Loading…');
+    await entity.release();
+    await tree.release();
+  } finally {
+    await request.delete(`/$/branches/uni/${branch}?force=true`);
+  }
+});
+
 test('a label search that fails does not offer the hits of the one before', async ({ page }) => {
   await page.goto('/ui/explore?ds=foaf');
   await expect(page.getByPlaceholder('Find a resource in foaf by label or IRI')).toBeEnabled();

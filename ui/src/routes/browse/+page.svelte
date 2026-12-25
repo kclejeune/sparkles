@@ -265,7 +265,8 @@
         toasts.error('Could not refresh the entity names', e);
         // the refresh gave up the reads of the entity that were still in flight
         if (refreshing?.aborted) void refresh();
-        else if (treeKind && treePending) void loadTree(t, s, treeKind, i, signal);
+        // on its own, since the read after the commit reads the hierarchy only if it succeeds
+        if (treeKind && treePending) void loadTree(t, s, treeKind, i, signal);
         if (reuse.loading || !reuse.checked.length) void loadReuse(i, signal);
         return;
       }
