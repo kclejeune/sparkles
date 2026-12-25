@@ -383,7 +383,7 @@ fn objects_of_a_property_path_are_refused_not_overflowed() {
             ("with a comment", "ASK { ?s <urn:p># , . ;\n* $ }"),
         ] {
             let list = format!("1{}", rep(" , 1", 100_000));
-            let q = q.replace('@', "?s <urn:p>* $").replace('$', &list);
+            let q = q.replace(" @ ", " ?s <urn:p>* $ ").replace('$', &list);
             refused(ds.query(&q), what, MAX_DEPTH);
         }
         // parenthesized sequences add up over the property list
