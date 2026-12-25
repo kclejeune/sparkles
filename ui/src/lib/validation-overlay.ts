@@ -480,6 +480,9 @@ export type WritePreview = {
   commit?: { inserted: number; deleted: number };
   changes?: { total: number; limit: number; truncated: boolean; quads: DiffQuad[] };
   validation?: GuardReport & { strategy?: string; focused?: ShaclReport & { nodes: Term[] } };
+  /** The consequences of the write, when the preview asked for them. */
+  entailments?: EntailmentDiff | null;
+  entailmentsUnavailable?: string;
   error?: string;
   entailments?: EntailmentDiff | null;
   entailmentsUnavailable?: string;
@@ -587,12 +590,15 @@ export async function previewUpdate(
   signal?: AbortSignal,
   graph?: string,
   focus?: Term,
+  /** Compare the inferences of the recorded program before and after the write. */
+  entailments = false,
 ): Promise<{ report: WritePreview; canApply: boolean }> {
   let headers: Headers;
   let status: number;
   let body: unknown;
   try {
-    const res = await request(`/${enc(ds)}/update?changes=${changes}`, {
+    const analysis = entailments ? '&entailments=true' : '';
+    const res = await request(`/${enc(ds)}/update?changes=${changes}${analysis}`, {
       method: 'POST',
       redirect: 'error',
       headers: { 'Content-Type': PREVIEW, Accept: 'application/json' },
