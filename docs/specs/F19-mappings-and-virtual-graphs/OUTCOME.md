@@ -22,12 +22,19 @@ The recorded dates and measurements below describe their original delivery stage
 
 ## Outcome
 
-Stored HTTP writes enter the task queue when the caller has whole-branch
-visibility. The request waits ten seconds before returning a task. Short runs
-also appear in the queue. Progress covers conversion, loading and recording
-the counts. Restricted writes and previews stay synchronous. PostgreSQL and
-DuckDB sources, the mappings page and restricted task access remain under
-items 230, 233 and 234. Virtual graphs are item 43.
+Stored HTTP writes enter the task queue when the caller can follow the task. The
+request waits ten seconds before returning a task. Short runs also appear in the
+queue. Progress covers conversion, loading and recording the counts. PostgreSQL and
+DuckDB sources and the mappings page remain under items 230 and 233. Virtual graphs
+are item 43.
+
+A mapping task records the identity of the caller that started it and a key of what
+that caller could read and write through uploads. The starter follows and cancels its
+own task while both still match and the branch is the same incarnation, even when its
+grants cover only some graphs. No other task becomes visible to it, and the task holds
+only the counts that the run's response also gives. A caller without an identity, such
+as an anonymous one, cannot be told apart from another, so its run stays synchronous
+unless it reads the whole branch. Previews always stay synchronous.
 
 * **Engine.** `crates/sparkles-mapping/src/mapping/` holds the model of §3.1 (`model.rs`),
   the R2RML, rml.io and RML-Core reader (`rdf.rs`), the YARRRML translator
@@ -269,7 +276,7 @@ These phases belong to [ROADMAP](../../ROADMAP.md) item 465, the interop and que
 
 **DuckDB extension or embedded pushdown.** Offer a DuckDB extension that queries Sparkles, or push virtual-graph subqueries into embedded DuckDB. Item 230 adds DuckDB only as a materialized mapping source. It depends on items 43 and 230.
 
-**Refine-style grid and reconciliation service.** Add a tabular grid with facets, clustering, GREL transforms and preview, and serve the W3C Reconciliation API over the full-text and vector indexes. OpenRefine and Ontotext Refine users work this way. It depends on items 233 and 234.
+**Refine-style grid and reconciliation service.** Add a tabular grid with facets, clustering, GREL transforms and preview, and serve the W3C Reconciliation API over the full-text and vector indexes. OpenRefine and Ontotext Refine users work this way. It depends on item 233.
 
 **CSV and TSV in place in virtual graphs.** Add CSV and TSV to the virtual-graph source list. Item 43 names SQL, Parquet and Iceberg only. It depends on item 43.
 

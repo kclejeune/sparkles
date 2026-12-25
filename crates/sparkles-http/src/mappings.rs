@@ -21,9 +21,12 @@ use serde_json::{Value as J, json};
 use sparkles::Error;
 use sparkles::mapping::MappingKind;
 use sparkles::stored_mappings::{Change, Definition, LastRun, Stored};
-use sparkles_runtime::auth::Principal;
-use sparkles_runtime::state::{AppState, Dataset, TaskHandle};
+use sparkles_runtime::auth::{Endpoint, Level, Principal, on_branch};
+use sparkles_runtime::state::{AppState, BranchScope, Dataset, Task, TaskHandle, TaskStarter};
 use std::path::PathBuf;
+
+/// The kind of the tasks of stored mapping runs.
+pub(super) const TASK: &str = "mapping";
 
 fn not_found(ds: &str, name: &str) -> ApiError {
     err(
@@ -391,7 +394,7 @@ pub(super) async fn run(
         super::body_write_options(&st, &params, &headers, principal.as_ref())?;
     wopts.opts.graphs = principal
         .as_ref()
-        .and_then(|p| p.view(&ds_name, sparkles_runtime::auth::Endpoint::Upload));
+        .and_then(|p| p.view(&ds_name, Endpoint::Upload));
     let restricted = wopts.opts.graphs.is_some();
     let lookup_grants = wopts.opts.graphs.clone();
     wopts.opts.precondition =
@@ -476,15 +479,25 @@ pub(super) async fn run(
     }
     let grant = sparkles_runtime::server_memory::current_grant();
     let author = wopts.author.as_ref().map(|a| a.to_string());
-    // Previews and callers without whole-branch task visibility need the
-    // response on this connection. Task results are shared with branch readers.
-    let can_follow = dry.is_none()
-        && !restricted
-        && principal.as_ref().is_none_or(|p| {
-            p.can(&ds_name, sparkles_runtime::auth::Level::Read) && !p.restricted(&ds_name)
-        });
     let branch = (ds.branch_name(), ds.store.branch_id());
-    let owner = ds.store.owner_dataset_id();
+    // A run becomes a task when its caller may follow the task, as a reader of the whole
+    // branch or as the caller that started it. A preview, and a caller without an
+    // identity of its own that reads only some graphs, need the response on this
+    // connection.
+    let starter = principal
+        .as_ref()
+        .and_then(|p| task_starter(p, &ds_name, &branch.0));
+    let can_follow = dry.is_none()
+        && (starter.is_some()
+            || !restricted
+                && principal
+                    .as_ref()
+                    .is_none_or(|p| p.can(&ds_name, Level::Read) && !p.restricted(&ds_name)));
+    let scope = BranchScope {
+        dataset_id: ds.store.owner_dataset_id(),
+        branches: vec![branch],
+        starter,
+    };
     let state = st.0.clone();
     let work = move |task: Option<&TaskHandle>| -> ApiResult {
         if let Some(h) = task {
@@ -634,8 +647,7 @@ pub(super) async fn run(
         run_or_task(
             &state,
             &ds_name,
-            owner,
-            branch,
+            scope,
             work,
             std::time::Duration::from_secs(10),
         )
@@ -664,6 +676,28 @@ fn load_lookup(
     )
 }
 
+/// `p` as the starter of a mapping task on `branch` of `ds`, with a key of all it may
+/// read and write there through uploads. `None` for a caller without an identity of its
+/// own, since anonymous callers cannot be told apart, and without the access a run needs.
+fn task_starter(p: &Principal, ds: &str, branch: &str) -> Option<TaskStarter> {
+    let identity = p.identity()?.to_string();
+    let ds = on_branch(ds, branch);
+    p.can_at(&ds, Endpoint::Upload, Level::Write)
+        .then(|| TaskStarter {
+            identity,
+            access: format!("{:?}", p.view(&ds, Endpoint::Upload)),
+        })
+}
+
+/// Whether `p` started the mapping task `t` and still has the access it started it with.
+/// The caller checks that the task's branch is the same incarnation.
+pub(super) fn started_task(p: &Principal, t: &Task) -> bool {
+    let (Some(starter), [(branch, _)]) = (&t.starter, t.branches.as_slice()) else {
+        return false;
+    };
+    t.kind == TASK && task_starter(p, &t.dataset, branch).as_ref() == Some(starter)
+}
+
 /// Disconnects cancel a queued or running operation until the client has
 /// received ownership of its task. Never resubmit a write on the timeout path.
 struct Pending<'a> {
@@ -682,34 +716,26 @@ impl Drop for Pending<'_> {
 async fn run_or_task(
     state: &std::sync::Arc<AppState>,
     name: &str,
-    owner: uuid::Uuid,
-    branch: (String, uuid::Uuid),
+    scope: BranchScope,
     work: impl FnOnce(Option<&TaskHandle>) -> ApiResult + Send + 'static,
     wait: std::time::Duration,
 ) -> ApiResult {
     super::task_start_check(state, None, name)?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let held = sparkles_runtime::ratelimit::hold();
-    let task = state.start_task_branches(
-        state.next_task_id(),
-        "mapping",
-        name,
-        owner,
-        vec![branch],
-        move |handle| {
-            let _held = held;
-            let result = work(Some(handle));
-            // The original HTTP error belongs to the requesting caller only.
-            // Task messages must not include uploaded data or connection errors.
-            let status = match &result {
-                Ok(_) => Ok("mapping run complete".to_owned()),
-                Err(_) if handle.is_cancelled() => Err(Error::Cancelled.into()),
-                Err(e) => Err(anyhow::anyhow!("mapping run failed (HTTP {})", e.0)),
-            };
-            let _ = tx.send(result);
-            status
-        },
-    );
+    let task = state.start_task_scoped(state.next_task_id(), TASK, name, scope, move |handle| {
+        let _held = held;
+        let result = work(Some(handle));
+        // The original HTTP error belongs to the requesting caller only.
+        // Task messages must not include uploaded data or connection errors.
+        let status = match &result {
+            Ok(_) => Ok("mapping run complete".to_owned()),
+            Err(_) if handle.is_cancelled() => Err(Error::Cancelled.into()),
+            Err(e) => Err(anyhow::anyhow!("mapping run failed (HTTP {})", e.0)),
+        };
+        let _ = tx.send(result);
+        status
+    });
     if !task.active() {
         return Err(err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -753,7 +779,48 @@ mod tests {
     use sparkles::guard::{PublishHook, WriteOptions};
     use sparkles::io::Source;
     use sparkles::store::{Store, StoreOptions};
+    use sparkles_runtime::auth::{Access, Grants, Kind, Restricted, Scheme};
     use sparkles_runtime::state::DbType;
+
+    #[test]
+    fn a_task_starter_has_an_identity_and_its_access() {
+        let caller = |kind, name: &str, level, graph: &str| {
+            let grant = Restricted {
+                dataset: "ds".into(),
+                level,
+                endpoints: None,
+                graphs: Some(vec![graph.into()]),
+                branches: None,
+                lifts: Vec::new(),
+                server_models: false,
+                views: Vec::new(),
+            };
+            let access = Access::of(Grants {
+                restricted: vec![grant],
+                ..Default::default()
+            });
+            Principal::new(kind, name, Scheme::Basic, access)
+        };
+        let starter = |p: &Principal| task_starter(p, "ds", "main");
+        let ann = caller(Kind::User, "ann", Level::Write, "urn:g");
+        assert!(starter(&ann).is_some());
+        assert_eq!(starter(&ann), starter(&ann.clone()));
+        for other in [
+            caller(Kind::User, "ben", Level::Write, "urn:g"),
+            caller(Kind::Token, "ann", Level::Write, "urn:g"),
+            caller(Kind::User, "ann", Level::Write, "urn:h"),
+        ] {
+            assert!(starter(&other).is_some());
+            assert_ne!(starter(&ann), starter(&other), "{other:?}");
+        }
+        for none in [
+            Principal::local(),
+            caller(Kind::Anonymous, "", Level::Write, "urn:g"),
+            caller(Kind::User, "ann", Level::Read, "urn:g"),
+        ] {
+            assert_eq!(starter(&none), None, "{none:?}");
+        }
+    }
 
     #[test]
     fn failed_lookup_load_rolls_back_terms_blank_ids_and_graph() {

@@ -856,7 +856,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | DELETE | `/$/running/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
 | GET    | `/$/tasks`                   | `[Task]` |
 | GET    | `/$/tasks/{id}`              | `Task` |
-| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, an archive export, a vector projection, or a backfill or search of the data quality history. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset or the selected branch for a mapping run, an archive export or a validation backfill, `read` on the whole dataset for a `vector-projection`, `read` on the branch for a search for introducing commits, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) may also cancel it. |
+| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, an archive export, a vector projection, or a backfill or search of the data quality history. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset or the selected branch for a mapping run, an archive export or a validation backfill, `read` on the whole dataset for a `vector-projection`, `read` on the branch for a search for introducing commits, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) or a stored mapping run may also cancel it. |
 | POST   | `/$/cache/clear/{ds}`        | *Extension (no Fuseki equivalent).* Drops the dataset's cached query results and its cached remote SERVICE results ([SERVICE options](#service-options-loop-bulk-and-cache)). Returns `{ "cleared": number /* entries */, "bytes": number, "serviceCleared": number, "serviceBytes": number }`. |
 | GET    | `/$/prefixes/{ds}`           | `{ "prefixes": { "rdf": "http://…#", … } }`: the dataset's effective prefixes, which are the well-known ones, the prefixes the settings file declares and the dataset's own, as the [prefixes kind](#prefixes) computes them. |
 | GET    | `/{ds}/prefixes`             | Modelled on Fuseki's prefixes service. `?prefix=p` returns `{ prefix, uri }`, or `404` if `p` is unbound. `?uri=u` returns `{ uri, prefixes: [...] }`. With neither, the response is `{ prefixes: {...} }` with the stored prefixes only. Declared and well-known prefixes are not listed here, and `?prefix=` and `?uri=` look only at the stored ones. |
@@ -4966,12 +4966,20 @@ limit before encoding. In `mode=replace`, the store sorts the output in runs
 that can spill to disk and compares it with the selected graph. Large changes
 can rebuild the generation. Triple-level protections require individual edits.
 
-A caller with unrestricted branch access can follow a write in `/$/tasks`.
-The server queues it once and waits up to ten seconds after receiving the files.
+A run is a task of `/$/tasks`. The server queues it once and waits up to ten seconds
+after receiving the files.
 A completed run returns the usual report. If the run is still queued or running,
 the server returns `202` and a task. Poll `GET /$/tasks/{id}` for progress and
-final counts. An administrator of the selected branch can request cancellation
-before commit with `DELETE /$/tasks/{id}`. Previews and requests without whole-branch task visibility wait for the result.
+final counts. The caller that started the run and an administrator of the selected
+branch can request cancellation before commit with `DELETE /$/tasks/{id}`.
+
+Callers that read the whole branch see its mapping tasks. The caller that started a run
+follows its own task even when its grants cover only some graphs, and those grants show
+it no other task of the branch. It loses sight of the task when its user, token or
+account changes, when what it may read or write through uploads changes, or when the
+branch is replaced or renamed. A changed grant does not stop a run that the server has
+already accepted. Previews and anonymous callers that read only some graphs wait for
+the result on the connection.
 
 ```sh
 curl -X PUT localhost:3030/$/mappings/ds/people -H 'Content-Type: application/yaml' \

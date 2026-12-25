@@ -87,7 +87,7 @@ query uses full-text search.
 | Follow changes | The [change feed and history queries](storage/versioning.md#diffs-change-feeds-and-history-queries) report what each commit added and removed. |
 | Work with Git | [Git sync](storage/versioning.md#git-serialization-and-export) exports a branch or imports a ref. Each dataset can use its own repository root, and signed webhooks can trigger a sync. |
 | Load and compact | The [storage guide](storage/README.md#storage-and-indexes) covers bulk loading and indexes. A load reports its [phase and predicted remaining time](API.md#load-progress). [Compaction](USAGE.md#automatic-compaction) runs in the background on a server and is opt-in for embedded stores. |
-| Convert JSON or tables | [Stored mappings](API.md#stored-mappings) convert source records to RDF and keep the original spelling of JSON numbers. |
+| Convert JSON or tables | [Stored mappings](API.md#stored-mappings) convert source records to RDF, keep the spelling of JSON numbers and run as cancellable tasks. Function maps cover the SPARQL 1.1 functions. |
 | Limit disk use | [Storage quotas](storage/README.md#dataset-storage-quotas) apply to a dataset and all its branches together. |
 | Run ROBOT-style pipelines | [Command chains](reasoning/owl-classification.md#dl-query-and-robot-commands) read files, local stores or server datasets and can publish the result as one conditional edit. |
 

@@ -1682,6 +1682,233 @@ async fn export_cancellation_checks_the_exported_branch() {
     );
 }
 
+const PEOPLE_MAPPING: &str = r#"mappings:
+  person:
+    sources:
+      - [people.csv~csv]
+    s: http://ex/person/$(id)
+    po:
+      - [http://ex/name, $(name)]
+"#;
+
+/// Two callers that write only the graph `graph` of `br`, and a reader of all of it.
+fn graph_writers(graph: &str) -> String {
+    let writer = |name: &str| {
+        format!(
+            r#"
+[[users]]
+name = "{name}"
+password = "{}"
+[[users.grants]]
+dataset = "br"
+level = "write"
+graphs = ["{graph}"]
+"#,
+            user_pw(name)
+        )
+    };
+    format!(
+        "{}{}\n[[users]]\nname = \"reader\"\npassword = \"{}\"\ndatasets = {{ br = \"read\" }}\n",
+        writer("ann"),
+        writer("ben"),
+        user_pw("reader")
+    )
+}
+
+async fn put_people_mapping(app: &Router) {
+    let r = call(
+        app,
+        "PUT",
+        "/$/mappings/br/people",
+        &[
+            ("authorization", &b("owner")),
+            ("content-type", "application/yaml"),
+        ],
+        PEOPLE_MAPPING,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+}
+
+/// Runs the stored mapping into `http://ex/g`, with `more` parameters.
+async fn run_people(app: &Router, user: &str, more: &str) -> R {
+    let body = "--part\r\nContent-Disposition: form-data; name=\"file\"; \
+                filename=\"people.csv\"\r\n\r\nid,name\n1,Ann\n2,Bo\n\r\n--part--\r\n";
+    call(
+        app,
+        "POST",
+        &format!("/br/mappings/people/run?graph=http://ex/g{more}"),
+        &[
+            ("authorization", &b(user)),
+            ("content-type", "multipart/form-data; boundary=part"),
+        ],
+        body,
+    )
+    .await
+}
+
+/// Takes the only task slot until the returned sender sends or is dropped.
+fn hold_tasks(s: &AuthServer) -> std::sync::mpsc::Sender<()> {
+    s.state.task_queue.set_max(1);
+    let (release, wait) = std::sync::mpsc::channel();
+    s.state.start_task("hold", "br", move |_| {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(60));
+        Ok("released".into())
+    });
+    release
+}
+
+/// The state of task `id` once it ended. The wait takes real time, since these tests
+/// pause the clock of the runtime.
+fn ended(s: &AuthServer, id: &str) -> sparkles_runtime::state::Task {
+    for _ in 0..3000 {
+        let task = s.state.tasks.lock().iter().find(|t| t.id == id).cloned();
+        if let Some(t) = task.filter(|t| !t.active()) {
+            return t;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("task {id} did not end");
+}
+
+async fn task_statuses(app: &Router, user: &str, uri: &str) -> (StatusCode, StatusCode) {
+    let auth = b(user);
+    let get = get_as(app, uri, Some(&auth)).await.status;
+    (get, delete_as(app, uri, &auth).await.status)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_graph_limited_caller_follows_and_cancels_only_its_own_mapping_run() {
+    let s = br_server(&graph_writers("http://ex/g"));
+    put_people_mapping(&s.app).await;
+    let release = hold_tasks(&s);
+    let r = run_people(&s.app, "ann", "").await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    assert_eq!(r.json()["kind"], "mapping");
+    assert_eq!(r.json()["state"], "queued");
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let uri = format!("/$/tasks/{id}");
+    // the starter sees its own run and no other task of the branch
+    let listed = |r: R| -> Vec<String> {
+        let tasks = r.json();
+        let tasks = tasks.as_array().unwrap().iter();
+        tasks
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let r = get_as(&s.app, "/$/tasks", Some(&b("ann"))).await;
+    assert_eq!(listed(r), [id.as_str()]);
+    let r = get_as(&s.app, "/$/tasks", Some(&b("ben"))).await;
+    assert!(listed(r).is_empty());
+    // the same grants do not make another caller the starter
+    assert_eq!(
+        task_statuses(&s.app, "ben", &uri).await,
+        (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND)
+    );
+    // a reader of the whole branch sees the run and may not cancel it
+    assert_eq!(
+        task_statuses(&s.app, "reader", &uri).await,
+        (StatusCode::OK, StatusCode::FORBIDDEN)
+    );
+    assert!(
+        s.state
+            .tasks
+            .lock()
+            .iter()
+            .any(|t| t.id == id && t.active())
+    );
+    assert_eq!(
+        task_statuses(&s.app, "ann", &uri).await,
+        (StatusCode::OK, StatusCode::ACCEPTED)
+    );
+    assert_eq!(ended(&s, &id).state, "cancelled");
+    release.send(()).unwrap();
+    let r = get_as(&s.app, "/$/mappings/br/people", Some(&b("owner"))).await;
+    assert!(r.json()["lastRun"].is_null(), "{}", r.text());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_graph_limited_caller_reads_the_counts_of_its_finished_mapping_run() {
+    let s = br_server(&graph_writers("http://ex/g"));
+    put_people_mapping(&s.app).await;
+    let release = hold_tasks(&s);
+    // a preview needs its report on the connection and never waits for a task slot
+    let r = run_people(&s.app, "ann", "&dryRun=true").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = run_people(&s.app, "ann", "").await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    release.send(()).unwrap();
+    assert_eq!(ended(&s, &id).state, "done");
+    let r = get_as(&s.app, &format!("/$/tasks/{id}"), Some(&b("ann"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let task = r.json();
+    let detail = &task["detail"];
+    assert_eq!(detail["mapping"], "people");
+    assert_eq!(detail["rows"], 2);
+    assert_eq!(detail["quads"], 2);
+    // a run that writes outside the caller's graphs fails without a trace of why
+    let release = hold_tasks(&s);
+    let r = run_people(&s.app, "ann", "2").await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    release.send(()).unwrap();
+    assert_eq!(ended(&s, &id).state, "failed");
+    let r = get_as(&s.app, &format!("/$/tasks/{id}"), Some(&b("ann"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(
+        r.json()["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("mapping run failed (HTTP "),
+        "{}",
+        r.text()
+    );
+    assert!(!r.text().contains("http://ex/"), "{}", r.text());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_grant_or_branch_ends_the_starters_hold_on_a_mapping_run() {
+    let s = br_server(&graph_writers("http://ex/g"));
+    create_branches(&s.app, &["dev"]).await;
+    put_people_mapping(&s.app).await;
+    let release = hold_tasks(&s);
+    let mut uris = Vec::new();
+    for branch in ["", "&branch=dev"] {
+        let r = run_people(&s.app, "ann", branch).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        uris.push(format!("/$/tasks/{}", r.json()["id"].as_str().unwrap()));
+    }
+    let ann = b("ann");
+    for uri in &uris {
+        let r = get_as(&s.app, uri, Some(&ann)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    // the name `dev` now lists another branch
+    let r = delete_as(&s.app, "/$/branches/br/dev", &b("owner")).await;
+    assert!(r.status.is_success(), "{}", r.text());
+    create_branches(&s.app, &["dev"]).await;
+    assert_eq!(
+        task_statuses(&s.app, "ann", &uris[1]).await,
+        (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND)
+    );
+    // ann now writes another graph
+    s.write_config(&Fixture {
+        extra: format!("{}\n{}", users(), graph_writers("http://ex/other")),
+        ..Default::default()
+    });
+    s.auth().reload().unwrap();
+    assert_eq!(
+        task_statuses(&s.app, "ann", &uris[0]).await,
+        (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND)
+    );
+    assert!(s.state.tasks.lock().iter().any(|t| {
+        uris[0].ends_with(&format!("/{}", t.id))
+            && !t.cancel.load(std::sync::atomic::Ordering::Acquire)
+    }));
+    drop(release);
+}
+
 #[cfg(feature = "ontology")]
 #[tokio::test]
 async fn semantic_diff_requires_branch_and_graph_access_on_both_sides() {

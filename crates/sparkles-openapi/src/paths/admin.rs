@@ -664,7 +664,7 @@ pub(super) fn admin(p: &mut Paths) {
             .ok("The task.", "Task");
 
         DELETE "/$/tasks/{id}" => "cancelTask", "Cancel a task"
-            .doc("Needs `admin` on the task's dataset, checked by the handler. A task that cannot be cancelled now is a `409` with `code: not-cancellable`.")
+            .doc("Needs `admin` on the task's dataset, checked by the handler. The caller that started a stored mapping run may also cancel it. A task that cannot be cancelled now is a `409` with `code: not-cancellable`.")
             .accepted("Cancellation requested; the task ends `cancelled`.", "Task")
             .errors(&[409]);
     }}
@@ -919,7 +919,7 @@ pub(super) fn mappings(p: &mut Paths) {
             )]))
             .pipe(write_params)
             .ok("The run's counts, with the commit receipt when asked for.", "MappingRun")
-            .accepted("The mapping is still running after ten seconds. Poll the task for progress and counts. Previews and callers without whole-branch task visibility receive a synchronous response.", "Task")
+            .accepted("The mapping is still running after ten seconds. Poll the task for progress and counts. Previews and anonymous callers that read only some graphs receive a synchronous response.", "Task")
             .pipe(write_errors)
             .errors(&[404]);
     }}

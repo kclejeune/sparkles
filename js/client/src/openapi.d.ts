@@ -4022,7 +4022,7 @@ export interface paths {
         post?: never;
         /**
          * Cancel a task
-         * @description Needs `admin` on the task's dataset, checked by the handler. A task that cannot be cancelled now is a `409` with `code: not-cancellable`.
+         * @description Needs `admin` on the task's dataset, checked by the handler. The caller that started a stored mapping run may also cancel it. A task that cannot be cancelled now is a `409` with `code: not-cancellable`.
          */
         delete: operations["cancelTask"];
         options?: never;
@@ -35276,7 +35276,7 @@ export interface operations {
                     "application/json": components["schemas"]["MappingRun"];
                 };
             };
-            /** @description The mapping is still running after ten seconds. Poll the task for progress and counts. Previews and callers without whole-branch task visibility receive a synchronous response. */
+            /** @description The mapping is still running after ten seconds. Poll the task for progress and counts. Previews and anonymous callers that read only some graphs receive a synchronous response. */
             202: {
                 headers: {
                     [name: string]: unknown;

@@ -124,6 +124,9 @@
 
 ### Stored mappings and templates
 
+- **Task handoff for graph-limited callers.** A stored mapping run by a caller whose
+  grants cover only some graphs returns a cancellable task after ten seconds. The caller
+  that started a run can follow and cancel that task and sees no other task of the branch.
 - **Template lookups keep blank nodes.** A blank node that a CONSTRUCT template reads with
   a lookup stays the stored node in uploads, Graph Store table bodies and `sparkles load
   --lookup`, as in stored mapping runs. Each input file still has its own blank nodes, and

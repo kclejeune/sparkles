@@ -255,6 +255,29 @@ pub struct Task {
     pub branches: Vec<(String, uuid::Uuid)>,
     /// The id of the dataset `branches` belong to. Not serialized.
     pub dataset_id: Option<uuid::Uuid>,
+    /// The caller that started the task, when it may follow the task without reading
+    /// `branches` whole. Not serialized.
+    pub starter: Option<TaskStarter>,
+}
+
+/// The caller that started a task, with the access it had then. A caller whose access
+/// changed since is no longer the starter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskStarter {
+    /// [`Principal::identity`](crate::auth::Principal::identity) of the caller
+    pub identity: String,
+    /// a key of what the caller could read and write
+    pub access: String,
+}
+
+/// What a task on branches of one dataset acts on, and who may follow it.
+pub struct BranchScope {
+    /// the id of the dataset that holds `branches`
+    pub dataset_id: uuid::Uuid,
+    /// see [`Task::branches`]
+    pub branches: Vec<(String, uuid::Uuid)>,
+    /// see [`Task::starter`]
+    pub starter: Option<TaskStarter>,
 }
 
 impl Serialize for Task {
@@ -2588,6 +2611,7 @@ impl AppState {
             cancel: Arc::new(AtomicBool::new(false)),
             branches: Vec::new(),
             dataset_id: None,
+            starter: None,
         };
         self.start_listed_task(task, work)
     }
@@ -2605,6 +2629,24 @@ impl AppState {
         branches: Vec<(String, uuid::Uuid)>,
         work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
     ) -> Task {
+        let scope = BranchScope {
+            dataset_id,
+            branches,
+            starter: None,
+        };
+        self.start_task_scoped(id, kind, dataset, scope, work)
+    }
+
+    /// [`start_task_branches`](Self::start_task_branches) for a task that its starter
+    /// may also follow.
+    pub fn start_task_scoped(
+        self: &Arc<Self>,
+        id: String,
+        kind: &str,
+        dataset: &str,
+        scope: BranchScope,
+        work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
+    ) -> Task {
         let task = Task {
             id,
             kind: kind.to_string(),
@@ -2620,8 +2662,9 @@ impl AppState {
             cancellable: true,
             detail: None,
             cancel: Arc::new(AtomicBool::new(false)),
-            branches,
-            dataset_id: Some(dataset_id),
+            branches: scope.branches,
+            dataset_id: Some(scope.dataset_id),
+            starter: scope.starter,
         };
         self.start_listed_task(task, work)
     }
