@@ -3457,6 +3457,113 @@ fn a_self_restriction_over_a_new_role_compares_the_indexes() {
     }
 }
 
+/// The scans that find the loops of changed self restrictions tick at each entry of a wide
+/// row, so that a stop is seen inside it.
+#[test]
+fn wide_self_restriction_scans_poll_inside_a_row() {
+    let n = 3 * POLL_INVALIDATE as u32;
+    // one role below every other, none of which changed but the last
+    let roles = index::Roles {
+        sup: vec![(0..n).collect()],
+        ..index::Roles::default()
+    };
+    let run = |stop_at: usize| {
+        let mut done = 0usize;
+        let out = loop_roles(&roles, &[n - 1], &mut |work| {
+            assert_eq!(work, 1, "no row is charged at once");
+            done += work;
+            if done >= stop_at {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        (out, done)
+    };
+    let (marks, all) = run(usize::MAX);
+    assert!(marks.unwrap().has(0));
+    assert!(all > n as usize);
+    let (stopped, done) = run(POLL_INVALIDATE);
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(done, POLL_INVALIDATE);
+
+    // long lists that agree but for the ends
+    let a: Vec<(u32, Ex)> = (0..n).map(|r| (r / 2, r)).collect();
+    let mut b = a[1..].to_vec();
+    b.push((n, 0));
+    let mut done = 0usize;
+    let roles = index::changed_selfs(&a, &b, &mut |work| {
+        assert_eq!(work, 1);
+        done += work;
+        Ok::<(), Error>(())
+    });
+    assert_eq!(roles.unwrap(), [0, n]);
+    assert!(done >= a.len());
+    let mut done = 0usize;
+    let stopped = index::changed_selfs(&a, &b, &mut |work| {
+        done += work;
+        if done >= POLL_INVALIDATE {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(done, POLL_INVALIDATE);
+    let none = index::changed_selfs(&a, &a, &mut |_| Ok::<(), Error>(()));
+    assert!(none.unwrap().is_empty());
+    let polls = std::cell::Cell::new(0);
+    let same = index::slice_eq_with_poll(&a, &a, &mut 0, &|| {
+        polls.set(polls.get() + 1);
+        Ok::<(), Error>(())
+    });
+    assert!(same.unwrap());
+    assert_eq!(polls.get(), 3);
+}
+
+/// A stop at each poll of the invalidation of a self restriction edit, over a context
+/// with thousands of loops, leaves the next runs with the answers of fresh ones, whether
+/// the index patches or the run compares two indexes.
+#[test]
+fn a_stop_inside_a_self_restriction_invalidation_starts_again() {
+    let wide = POLL_INVALIDATE / 4 + 8;
+    let mut body = format!("SubObjectPropertyOf(:q{} :s)", wide - 1);
+    for i in 0..12 {
+        body.push_str(&format!("\nSubClassOf(:Below{i} :K)"));
+    }
+    for i in 0..wide {
+        body.push_str(&format!("\nSubClassOf(:K ObjectHasSelf(:q{i}))"));
+    }
+    // a role that the index holds patches it, and a new one compares
+    for (role, compared) in [("s", 0), ("new", 1)] {
+        let (mut sat, warm) = kept(&body);
+        let now = kinds(&format!(
+            "{body}\nSubClassOf(ObjectHasSelf(:{role}) :S)\nSubClassOf(:K ObjectHasSelf(:{role}))"
+        ));
+        let start = retained_norm::EL_INVALIDATE_POLLS.with(|c| c.get());
+        let back = handbacks();
+        edit(&mut sat, &warm, &now, 1);
+        assert_eq!(handbacks() - back, compared, "{role}");
+        let polls = retained_norm::EL_INVALIDATE_POLLS.with(|c| c.get()) - start;
+        assert!(polls >= 2, "{role}: the invalidation polls ({polls})");
+        for at in [1, polls] {
+            let (mut sat, warm) = kept(&body);
+            let start = retained_norm::EL_INVALIDATE_POLLS.with(|c| c.get());
+            let limits = Limits {
+                cancelled: Some(std::sync::Arc::new(move || {
+                    retained_norm::EL_INVALIDATE_POLLS.with(|c| c.get()) >= start + at
+                })),
+                ..lim(1)
+            };
+            let out = edit_with(&mut sat, &warm, &now, &limits);
+            assert!(matches!(out, Err(Error::Cancelled)), "{:?}", out.err());
+            edit(&mut sat, &warm, &now, 1);
+            edit(&mut sat, &now, &warm, 1);
+            edit(&mut sat, &warm, &now, 1);
+        }
+    }
+}
+
 /// A budget that refuses the index patch of a self restriction edit and a stop inside it
 /// leave the next runs with the answers of fresh ones.
 #[test]

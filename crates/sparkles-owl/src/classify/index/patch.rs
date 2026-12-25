@@ -18,6 +18,7 @@
 //! patched index reads the same rules as a build over the same axioms and interner.
 
 use super::super::dl_clause::hash_table_grow_bound;
+use super::super::dl_rules::sort_polled_keys;
 use super::super::{Error, PhysHashMap};
 use super::{BOTTOM, Ex, Halt, Head, Index, Interner, NO_HEAD, Node, Role, Span, TOP};
 use rustc_hash::FxHashMap;
@@ -657,8 +658,7 @@ impl Patch<'_> {
         self.ctl.room(&mut order, settle.len())?;
         order.extend(settle);
         // in the order of the ids, so that what the patch interns does not follow a table
-        self.ctl.tick(order.len())?;
-        order.sort_unstable();
+        sort_polled_keys(&mut order, &mut |work| self.ctl.tick(work))?;
         for (e, was) in order {
             self.ctl.tick(1)?;
             let Node::Exist(r, f) = it.nodes[e as usize] else {
@@ -693,8 +693,7 @@ impl Patch<'_> {
         if touched.is_empty() {
             return Ok(roles);
         }
-        self.ctl.tick(touched.len())?;
-        touched.sort_unstable();
+        sort_polled_keys(&mut touched, &mut |work| self.ctl.tick(work))?;
         touched.dedup();
         let Patch { ix, ctl, .. } = self;
         let neg = &ix
@@ -737,8 +736,7 @@ impl Patch<'_> {
             }
             roles.push(r);
         }
-        ctl.tick(selfs.len())?;
-        selfs.sort_unstable();
+        sort_polled_keys(selfs, &mut |work| ctl.tick(work))?;
         roles.dedup();
         Ok(roles)
     }

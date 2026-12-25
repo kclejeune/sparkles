@@ -4491,10 +4491,16 @@ fn loop_roles(
     }
     let mut marks = Marks::new(roles.sup.len());
     for (r, sup) in roles.sup.iter().enumerate() {
-        tick(sup.len().saturating_add(1))?;
-        if selfs.binary_search(&(r as index::Role)).is_ok()
-            || sup.iter().any(|s| selfs.binary_search(s).is_ok())
-        {
+        tick(1)?;
+        let mut hit = selfs.binary_search(&(r as index::Role)).is_ok();
+        for s in sup {
+            if hit {
+                break;
+            }
+            tick(1)?;
+            hit = selfs.binary_search(s).is_ok();
+        }
+        if hit {
             marks.insert(r as Ex);
         }
     }
@@ -14600,7 +14606,10 @@ impl Saturation {
                             assert_eq!(changed.dead_nominals, dead, "the individuals that go");
                             assert_eq!(
                                 Ok(&changed.changed_selfs),
-                                old.changed_selfs(b, &|| Ok::<(), Error>(())).as_ref(),
+                                index::changed_selfs(&b.selfs, &old.selfs, &mut |_| {
+                                    Ok::<(), Error>(())
+                                })
+                                .as_ref(),
                                 "the self restrictions that change"
                             );
                             assert_eq!(
@@ -15933,7 +15942,14 @@ impl Saturation {
                 .min(self.interner.classes.len().saturating_add(64))
                 .saturating_add(1)
         });
-        let tax_dirty_reserved = tax_dirty_cap.saturating_mul(std::mem::size_of::<Ex>());
+        // The marks of the listed classes have room for what an edit usually interns. A
+        // class past them builds the taxonomy again.
+        let tax_dirty_ids = {
+            let n = self.interner.len();
+            n.saturating_add(n / 4)
+                .saturating_add(taxonomy::PATCH_FLOOR)
+        };
+        let tax_dirty_reserved = TaxDirty::bytes_for(tax_dirty_cap, tax_dirty_ids);
         let mut prev_tax_bytes = prev_taxonomy
             .as_ref()
             .map_or(0, |t| t.unleased_bytes().saturating_add(tax_dirty_reserved));
@@ -16181,7 +16197,7 @@ impl Saturation {
         // invalidation
         let premises_bytes = premises.as_ref().map_or(0, |p| p.bytes());
         if prev_taxonomy.is_some() && tax_dirty_cap > 0 {
-            tax_dirty = TaxDirty::with_capacity(tax_dirty_cap);
+            tax_dirty = TaxDirty::with_capacity(tax_dirty_cap, tax_dirty_ids);
         }
         if kept.is_some() && ix.top_chain.is_some() {
             #[cfg(test)]
@@ -17171,7 +17187,9 @@ impl Saturation {
             // starts again in full (`run_with`).
             let slots = self.ctx.len() + d_len;
             // the roles whose self restriction changed and the marks of their subroles
-            let loop_roles_bytes = if el_indiv_reuse && old.selfs != ix.selfs {
+            let selfs_changed = el_indiv_reuse
+                && !index::slice_eq_with_poll(&old.selfs, &ix.selfs, &mut 0, &|| poll(limits))?;
+            let loop_roles_bytes = if selfs_changed {
                 old.selfs
                     .len()
                     .saturating_add(ix.selfs.len())
@@ -17315,10 +17333,10 @@ impl Saturation {
                     }
                 }
                 el_old_diff.nominal_selfs_gained = ix.nominal_selfs && !old.nominal_selfs;
-                el_old_diff.loop_roles = {
-                    let selfs = ix.changed_selfs(&old, &|| poll(limits))?;
-                    loop_roles(&ix.roles, &selfs, &mut tick_diff)?
-                };
+                if selfs_changed {
+                    let selfs = index::changed_selfs(&old.selfs, &ix.selfs, &mut tick_diff)?;
+                    el_old_diff.loop_roles = loop_roles(&ix.roles, &selfs, &mut tick_diff)?;
+                }
                 el_old_diff.horn_top_changed =
                     ix.horn.is_some() && old.has_individuals() != ix.has_individuals();
                 el_old_diff.universal_rules_changed = old.universal != ix.universal;
@@ -23860,8 +23878,13 @@ impl Saturation {
                 // A context with the loop of a self restriction that came or went holds
                 // the restriction, or misses it, without holding a changed expression.
                 if !hit && !el_old_diff.loop_roles.0.is_empty() {
-                    tick(st.loops.len())?;
-                    hit = st.loops.iter().any(|&r| el_old_diff.loop_roles.has(r));
+                    for &r in &st.loops {
+                        tick(1)?;
+                        if el_old_diff.loop_roles.has(r) {
+                            hit = true;
+                            break;
+                        }
+                    }
                 }
                 // The kept contexts hold no links to individuals from before the index
                 // closed loops on them, so the sources of a context that stands for an
@@ -25501,11 +25524,13 @@ impl Scratch<'_> {
 }
 
 /// Fixed-capacity, pre-admitted buffer of dirty named-class/`TOP` expression ids for
-/// incremental taxonomy patching. Never reallocates during invalidation or bit draining;
-/// deduplicates in place when full and marks `overflow` to trigger a clean full rebuild
-/// if distinct dirty classes exceed the capacity.
+/// incremental taxonomy patching. Never reallocates during invalidation or bit draining.
+/// The invalidation and the saturation after it give most classes twice, so `seen` marks
+/// the listed ids and each push takes constant time. Sets `overflow` to trigger a clean
+/// full rebuild if distinct dirty classes exceed the capacity or an id exceeds the marks.
 struct TaxDirty {
     items: Vec<Ex>,
+    seen: Marks,
     overflow: bool,
 }
 
@@ -25513,21 +25538,34 @@ impl TaxDirty {
     fn empty() -> Self {
         Self {
             items: Vec::new(),
+            seen: Marks::default(),
             overflow: false,
         }
     }
 
-    fn with_capacity(cap: usize) -> Self {
+    /// Room for `cap` distinct ids below `ids`.
+    fn with_capacity(cap: usize, ids: usize) -> Self {
         Self {
             items: Vec::with_capacity(cap),
+            seen: Marks::new(ids),
             overflow: false,
         }
+    }
+
+    /// The bytes that [`TaxDirty::with_capacity`] allocates.
+    fn bytes_for(cap: usize, ids: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        cap.saturating_mul(std::mem::size_of::<Ex>())
+            .saturating_add(Marks::bytes_for(ids))
     }
 
     fn bytes(&self) -> usize {
         self.items
             .capacity()
             .saturating_mul(std::mem::size_of::<Ex>())
+            .saturating_add(self.seen.bytes())
     }
 
     fn as_slice(&self) -> &[Ex] {
@@ -25538,14 +25576,16 @@ impl TaxDirty {
         if self.overflow || self.items.capacity() == 0 {
             return;
         }
-        if self.items.len() == self.items.capacity() {
-            self.items.sort_unstable();
-            self.items.dedup();
-            if self.items.len() == self.items.capacity() {
-                self.overflow = true;
-                return;
-            }
+        #[cfg(test)]
+        retained_norm::TAX_DIRTY_WORK.with(|c| c.set(c.get() + 1));
+        if self.seen.has(ex) {
+            return;
         }
+        if self.items.len() == self.items.capacity() || ex as usize / 64 >= self.seen.0.len() {
+            self.overflow = true;
+            return;
+        }
+        self.seen.insert(ex);
         self.items.push(ex);
     }
 

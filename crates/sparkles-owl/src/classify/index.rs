@@ -626,6 +626,43 @@ pub(super) fn slice_eq_with_poll<T: PartialEq, E>(
     Ok(true)
 }
 
+/// The roles of the negative `ObjectHasSelf` restrictions, sorted, that are in one of the
+/// sorted lists `a` and `b` and not in the other (roadmap item 1259). A context with a loop
+/// by a subrole of one holds no expression that [`Index::changed`] marks for it. The merge
+/// ticks at each entry, and its list takes at most `a.len() + b.len()` roles, which the
+/// caller admits.
+pub(super) fn changed_selfs<E>(
+    a: &[(Role, Ex)],
+    b: &[(Role, Ex)],
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Vec<Role>, E> {
+    let mut out: Vec<Role> = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        tick(1)?;
+        let role = match (a.get(i), b.get(j)) {
+            (Some(x), Some(y)) if x == y => {
+                i += 1;
+                j += 1;
+                continue;
+            }
+            (Some(x), y) if y.is_none_or(|y| x < y) => {
+                i += 1;
+                x.0
+            }
+            (_, Some(y)) => {
+                j += 1;
+                y.0
+            }
+            _ => break,
+        };
+        if out.last() != Some(&role) {
+            out.push(role);
+        }
+    }
+    Ok(out)
+}
+
 struct ValueInsertionPlan {
     vector_capacity: usize,
     bytes: usize,
@@ -6188,7 +6225,7 @@ impl Index {
         let (a, b) = (&old.roles, &self.roles);
         let n = a.sup.len();
         // The tracked OWL 2 EL invalidation reads which negative self restrictions came
-        // or went ([`Index::changed_selfs`]), so they may differ there.
+        // or went ([`changed_selfs`]), so they may differ there.
         let selfs_free = el_individuals && old.horn.is_none() && self.horn.is_none();
         if b.sup.len() < n
             || b.right.len() < a.right.len()
@@ -6809,35 +6846,6 @@ impl Index {
             b.changed_with_heads(a, Some(&old.heads), &mut changed, poll)?;
         }
         Ok(changed)
-    }
-
-    /// The roles whose negative `ObjectHasSelf` restriction is in one of this index and
-    /// `old` and not in the other, sorted (roadmap item 1259). A context with a loop by a
-    /// subrole of one holds no expression that [`Index::changed`] marks for it. The list
-    /// takes at most `old.selfs.len() + self.selfs.len()` entries, which the caller admits.
-    pub fn changed_selfs<E>(
-        &self,
-        old: &Index,
-        poll: &impl Fn() -> Result<(), E>,
-    ) -> Result<Vec<Role>, E> {
-        let (a, b) = (&old.selfs, &self.selfs);
-        if a == b {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::with_capacity(a.len() + b.len());
-        for (from, other) in [(a, b), (b, a)] {
-            for (i, pair) in from.iter().enumerate() {
-                if i.is_multiple_of(POLL_CHANGED) {
-                    poll()?;
-                }
-                if other.binary_search(pair).is_err() {
-                    out.push(pair.0);
-                }
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        Ok(out)
     }
 
     /// The bytes of the `Vec<bool>` returned by [`Index::changed`] for this `old` index.

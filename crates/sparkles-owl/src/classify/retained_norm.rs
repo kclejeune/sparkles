@@ -95,6 +95,10 @@ thread_local! {
     /// on the zero-change incremental path without rematerializing nodes.
     pub(super) static TAXONOMY_ZERO_CHANGE_REUSES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// The entries that runs on this thread read to collect the cleared classes for a
+    /// taxonomy patch.
+    pub(super) static TAX_DIRTY_WORK: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// Set by a test to make taxonomy patches on this thread count every cleared class as
     /// changed, so that a patch without changes reaches its recomputation.
     pub(super) static TAXONOMY_ALL_CHANGED: std::cell::Cell<bool> =

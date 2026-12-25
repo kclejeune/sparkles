@@ -3128,8 +3128,15 @@ fn a_large_removal_patches_the_classes_whose_superclasses_changed() {
 
         let (patched, reused) = (tax_patches(), tax_zero_change_reuses());
         let kept_rows = retained_norm::TAXONOMY_ROWS_KEPT.with(|c| c.get());
+        let work = retained_norm::TAX_DIRTY_WORK.with(|c| c.get());
         remove_one(&mut k, &mut held, &redundant);
         let out = k.classify(&limits).unwrap();
+        // the invalidation, the saturation and the worlds list a class once each
+        let work = retained_norm::TAX_DIRTY_WORK.with(|c| c.get()) - work;
+        assert!(
+            (LEAVES..=4 * (LEAVES + 16)).contains(&work),
+            "{label}: collecting the classes took {work} steps"
+        );
         assert!(out.stats.incremental, "{label}");
         assert!(out.stats.cleared > LEAVES, "{label}: every leaf is cleared");
         assert_eq!(tax_patches(), patched + 1, "{label}: redundant");
@@ -3168,6 +3175,40 @@ fn a_large_removal_patches_the_classes_whose_superclasses_changed() {
         let out = k.classify(&limits).unwrap();
         assert_exact_classification(&out, &fresh_classify(&held, &limits), &label);
     }
+}
+
+/// The list of cleared classes keeps each class once, at one step for each time it is
+/// given, when all but one of its places are taken, and gives up on a class past its
+/// marks or its room.
+#[test]
+fn the_list_of_cleared_classes_keeps_each_once_in_linear_work() {
+    let n = 20_000usize;
+    let mut list = TaxDirty::with_capacity(n + 1, n + 64);
+    assert_eq!(list.bytes(), TaxDirty::bytes_for(n + 1, n + 64));
+    let work = retained_norm::TAX_DIRTY_WORK.with(|c| c.get());
+    for _ in 0..3 {
+        for e in 0..n as index::Ex {
+            list.push(e);
+        }
+    }
+    assert_eq!(
+        retained_norm::TAX_DIRTY_WORK.with(|c| c.get()) - work,
+        3 * n
+    );
+    assert!(!list.overflow);
+    let want: Vec<index::Ex> = (0..n as index::Ex).collect();
+    assert_eq!(list.as_slice(), want);
+    list.push(n as index::Ex);
+    assert!(!list.overflow, "the last place is free");
+    list.push(0);
+    assert!(!list.overflow, "a listed class needs no place");
+    list.push(n as index::Ex + 1);
+    assert!(list.overflow, "a new one does");
+
+    let mut list = TaxDirty::with_capacity(4, 64);
+    list.push(64);
+    assert!(list.overflow, "a class past the marks");
+    assert_eq!(TaxDirty::bytes_for(0, 64), 0);
 }
 
 /// Batches that remove and restore axioms of a random hierarchy with equivalences,
