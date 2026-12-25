@@ -74,6 +74,8 @@ pub struct Id(pub u64);
 impl Id {
     pub const UNDEF: Id = Id(0);
     pub const DEFAULT_GRAPH: Id = Id::new(Tag::Special, 0);
+    /// The largest id value.
+    pub const MAX: Id = Id(u64::MAX);
 
     pub const LOCAL_BNODE_BIT: u64 = 1 << (PAYLOAD_BITS - 1);
 

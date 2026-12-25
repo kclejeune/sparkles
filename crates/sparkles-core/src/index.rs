@@ -102,6 +102,12 @@ pub fn io_hints() -> bool {
     IO_HINTS.get()
 }
 
+/// Turn the read hints of [`io_hints`] on or off for files mapped from now on, and for
+/// the ranges read from the files already mapped.
+pub fn set_io_hints(on: bool) {
+    IO_HINTS.set(on);
+}
+
 static IO_HINTS: EnvSwitch = EnvSwitch::new("SPARKLES_IO_HINTS");
 
 /// A process-wide switch, on unless its environment variable says `off`, `0` or
