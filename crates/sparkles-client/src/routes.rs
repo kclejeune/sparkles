@@ -23,18 +23,20 @@ pub struct Op {
 }
 
 impl Op {
-    /// The limiter class the server charges a write of this operation to, or `None` when
-    /// the operation is not a write the client sends.
-    pub fn write_limit_class(&self) -> Option<&'static str> {
+    /// The limiter classes the server may charge a write of this operation to, none when the
+    /// operation is not a write the client sends.
+    pub fn write_limit_classes(&self) -> &'static [&'static str] {
         if matches!(self.method, Method::GET | Method::HEAD) {
-            return None;
+            return &[];
         }
         match self.path {
             // the server charges it as a query
-            "/$/reason/{ds}/explain" => None,
-            path if path.starts_with("/$/") => Some("admin"),
-            "/{ds}/update" | "/{ds}/data" | "/{ds}/patch" | "/{ds}/upload" => Some("update"),
-            _ => None,
+            "/$/reason/{ds}/explain" => &[],
+            path if path.starts_with("/$/") => &["admin"],
+            "/{ds}/update" | "/{ds}/data" | "/{ds}/patch" | "/{ds}/upload" => &["update"],
+            // by the kind of the stored definition
+            "/{ds}/queries/{name}" => &["query", "update"],
+            _ => &[],
         }
     }
 }
@@ -939,10 +941,10 @@ mod tests {
     #[test]
     fn writes_have_the_limiter_class_of_the_server() {
         for op in [&UPDATE, &GSP_PUT, &GSP_POST, &GSP_DELETE, &PATCH, &UPLOAD] {
-            assert_eq!(op.write_limit_class(), Some("update"), "{}", op.id);
+            assert_eq!(op.write_limit_classes(), ["update"], "{}", op.id);
         }
         for op in [&CREATE_DATASET, &MERGE, &SET_QUOTA, &DELETE_STORED] {
-            assert_eq!(op.write_limit_class(), Some("admin"), "{}", op.id);
+            assert_eq!(op.write_limit_classes(), ["admin"], "{}", op.id);
         }
         // reads, by GET or POST
         for op in [
@@ -952,8 +954,9 @@ mod tests {
             &EXPLAIN_INFERENCE,
             &GET_QUOTA,
         ] {
-            assert_eq!(op.write_limit_class(), None, "{}", op.id);
+            assert!(op.write_limit_classes().is_empty(), "{}", op.id);
         }
+        assert_eq!(RUN_STORED.write_limit_classes(), ["query", "update"]);
     }
 
     /// Follow a `$ref` within the document.

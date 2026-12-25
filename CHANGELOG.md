@@ -66,6 +66,10 @@
   default. With it a write is repeated after a refusal by the server's own limiter.
 - A read with `no_retry()` or a one-shot body returns a `401` instead of refreshing its
   token and sending the request again.
+- `run_stored` and `run_stored_with` follow the retry rules of a write, because the server
+  runs stored updates through the same operation. They no longer repeat a run after a
+  transport failure or an ambiguous `429`, `502`, `503` or `504`, and no longer refresh a
+  token after a `401`.
 - Fixed `BranchDeleteOptions::release_holds`, which panicked in debug builds because the
   client's operation table did not list its parameter.
 
@@ -4726,7 +4730,9 @@ earlier development baseline. They also check Rust facade exports, library
 operation mappings and mapped Python, Node and JVM signatures.
 
 `sparkles_client::Error` has the new variant `RateLimited` for a request that was held back
-and not sent. A `match` on it without a wildcard needs a new arm.
+and not sent. A `match` on it without a wildcard needs a new arm. `Dataset::run_stored` counts
+as a write, so a client built with a prebuilt `http_client` refuses it. Such a client needs
+`http_client_builder` instead.
 
 The dataset settings routes can return the settings kind `backup`. Clients that match a
 closed set of kinds must accept it.

@@ -662,8 +662,10 @@ that the write was not started, but only from a Sparkles operation and only in i
 form. The body has a nonempty `error`, the reason `rate` with the class the server charges
 the operation to or `failures` with `preauth`, `retryAfterSeconds` of at least 1 and equal
 to the one `Retry-After` header, at most a `requestId` beside them and no other member.
-Everything else keeps the rule of §4.8. A `401` no longer refreshes the token of a call
-that must not be repeated.
+A stored run accepts the class `query` or `update`, because the server runs stored updates
+through the same operation and charges each run by its kind. For the same reason a stored
+run is a write under every retry rule. Everything else keeps the rule of §4.8. A `401` no
+longer refreshes the token of a call that must not be repeated.
 
 In unions the generator orders alternatives by their required members through references
 and checks string discriminators, so a named ShEx shape reads as a term and only `start`

@@ -51,9 +51,11 @@
 //! DELETE, can retry if the connection was never made. After submission, only
 //! a `429` or a `503` with `Retry-After` permits a retry. Both require a complete
 //! JSON diagnostic with `writeOutcome: "not-committed"` and `retryable: true`.
-//! Cancellation, timeout and unknown or committed outcomes veto replay. The client
-//! reads at most 64 KiB of diagnostics. It waits for `Retry-After`, the reset time
-//! of an exhausted `RateLimit` field or exponential backoff with jitter.
+//! Cancellation, timeout and unknown or committed outcomes veto replay.
+//! [`Dataset::run_stored`] follows the rules of a write, because the name may be that of
+//! a stored update. The client reads at most 64 KiB of diagnostics. It waits for
+//! `Retry-After`, the reset time of an exhausted `RateLimit` field or exponential
+//! backoff with jitter.
 //!
 //! # Rate limits
 //!

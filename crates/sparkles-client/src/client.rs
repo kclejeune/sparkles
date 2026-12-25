@@ -929,10 +929,10 @@ fn write_refused(bytes: &[u8]) -> bool {
 
 /// Whether a `429` is exactly the refusal of Sparkles' limiter, which answers before it
 /// starts a request. The body names no write outcome, so any other or missing member, or a
-/// `Retry-After` that disagrees with it, leaves the outcome unproven. `class` is the one the
-/// server charges the operation to. Only a client with a rate limit policy asks, and only
+/// `Retry-After` that disagrees with it, leaves the outcome unproven. `classes` are the ones
+/// the server may charge the operation to. Only a client with a rate limit policy asks, and only
 /// for Sparkles operations.
-fn limiter_refused(class: &str, headers: &HeaderMap, bytes: &[u8]) -> bool {
+fn limiter_refused(classes: &[&str], headers: &HeaderMap, bytes: &[u8]) -> bool {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Limited<'a> {
@@ -951,7 +951,7 @@ fn limiter_refused(class: &str, headers: &HeaderMap, bytes: &[u8]) -> bool {
     serde_json::from_slice::<Limited>(bytes).is_ok_and(|limited| {
         !limited.error.is_empty()
             && match limited.reason {
-                "rate" => limited.limit_class == class,
+                "rate" => classes.contains(&limited.limit_class),
                 "failures" => limited.limit_class == "preauth",
                 _ => false,
             }
@@ -968,9 +968,10 @@ async fn status_error(
     deadline: Option<Duration>,
     limiter: bool,
 ) -> Result<Box<StatusError>> {
-    let class =
-        r.op.filter(|_| limiter)
-            .and_then(|op| op.write_limit_class());
+    let classes = match r.op {
+        Some(op) if limiter => op.write_limit_classes(),
+        _ => &[],
+    };
     const MAX_DIAGNOSTIC: usize = 64 * 1024;
     let status = resp.status();
     let url = resp.url().to_string();
@@ -1032,7 +1033,7 @@ async fn status_error(
             || (!truncated
                 && body.is_object()
                 && json_diagnostic(&headers)
-                && (write_refused(&bytes) || class.is_some_and(|class| limiter_refused(class, &headers, &bytes)))));
+                && (write_refused(&bytes) || limiter_refused(classes, &headers, &bytes))));
     let status = status.as_u16();
     let message = (!r.safe && matches!(status, 301 | 302 | 303 | 307 | 308))
         .then(|| "refusing to redirect a write".to_owned())
@@ -1117,7 +1118,10 @@ fn only_the_limiter_reply_shows_a_write_was_not_started() {
         body("preauth", "failures", ""),
         body("update", "rate", r#","requestId":"r1""#),
     ] {
-        assert!(limiter_refused("update", &one, body.as_bytes()), "{body}");
+        assert!(
+            limiter_refused(&["update"], &one, body.as_bytes()),
+            "{body}"
+        );
     }
     for body in [
         body("proxy", "rate", ""),
@@ -1137,24 +1141,33 @@ fn only_the_limiter_reply_shows_a_write_was_not_started() {
         r#"{"error":"slow down"}"#.to_owned(),
         String::new(),
     ] {
-        assert!(!limiter_refused("update", &one, body.as_bytes()), "{body}");
+        assert!(
+            !limiter_refused(&["update"], &one, body.as_bytes()),
+            "{body}"
+        );
     }
     assert!(!limiter_refused(
-        "update",
+        &["update"],
         &HeaderMap::new(),
         exact.as_bytes()
     ));
-    assert!(!limiter_refused("admin", &one, exact.as_bytes()));
+    assert!(!limiter_refused(&["admin"], &one, exact.as_bytes()));
+    assert!(!limiter_refused(&[], &one, exact.as_bytes()));
+    assert!(limiter_refused(
+        &["query", "update"],
+        &one,
+        exact.as_bytes()
+    ));
     let zero =
         HeaderMap::from_iter([(reqwest::header::RETRY_AFTER, HeaderValue::from_static("0"))]);
     assert!(!limiter_refused(
-        "update",
+        &["update"],
         &zero,
         exact.replace(":1}", ":0}").as_bytes()
     ));
     let mut two = one;
     two.append(reqwest::header::RETRY_AFTER, HeaderValue::from_static("1"));
-    assert!(!limiter_refused("update", &two, exact.as_bytes()));
+    assert!(!limiter_refused(&["update"], &two, exact.as_bytes()));
 }
 
 /// Base64 for the Basic header, without a dependency.

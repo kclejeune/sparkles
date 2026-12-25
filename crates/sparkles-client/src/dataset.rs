@@ -392,13 +392,15 @@ impl Dataset {
     // ---------------------------------------------------------- stored queries ----
 
     /// Run a stored query by name. `params` is a JSON object of parameter values; numbers
-    /// and booleans keep their JSON types.
+    /// and booleans keep their JSON types. The name may be that of a stored update, so the
+    /// client retries the call as a write.
     pub async fn run_stored(&self, name: &str, params: &Value) -> Result<QueryResults> {
         self.run_stored_with(name, params, &QueryOptions::default(), None)
             .await
     }
 
-    /// Run a stored query with options, at a given version of its definition.
+    /// Run a stored query with options, at a given version of its definition. See
+    /// [`Dataset::run_stored`] for its retries.
     pub async fn run_stored_with(
         &self,
         name: &str,
@@ -435,8 +437,9 @@ impl Dataset {
         } else {
             params.clone()
         };
+        // The server runs stored updates through the same operation, and only it knows the
+        // kind of the definition, so the request is not marked safe.
         r.body(ReqBody::json(&body));
-        r.safe = true;
         r.accept = Some(
             "application/sparql-results+json, application/sparql-results+xml;q=0.9, \
              text/tab-separated-values;q=0.8, application/n-triples;q=0.7, text/turtle;q=0.6",

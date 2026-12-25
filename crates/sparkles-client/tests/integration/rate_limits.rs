@@ -244,6 +244,36 @@ async fn a_write_is_repeated_only_after_the_limiter_refused_it() {
     assert_eq!(mock.hits(), 1);
 }
 
+/// The server runs stored updates through the same POST as stored queries.
+#[tokio::test]
+async fn a_stored_run_is_repeated_only_as_a_write() {
+    const PROXY: &str = r#"{"error":"proxy"}"#;
+    const QUERY: &str =
+        r#"{"error":"slow","limitClass":"query","reason":"rate","retryAfterSeconds":1}"#;
+    let params = serde_json::json!({ "min": 5 });
+    for status in [429, 503] {
+        for limited in [true, false] {
+            let (base, mock) = start(vec![(status, NOW, PROXY)]).await;
+            let client = if limited {
+                client(&base, reactive())
+            } else {
+                Client::new(&base).unwrap()
+            };
+            let run = client.dataset("ds").run_stored("touch", &params).await;
+            assert_eq!(run.map(|_| ()).unwrap_err().status(), Some(status));
+            assert_eq!(mock.hits(), 1);
+        }
+    }
+
+    // the limiter charges the run by the kind of the definition
+    for body in [QUERY, LIMITER] {
+        let (base, mock) = start(vec![(429, ONE_SECOND, body)]).await;
+        let ds = client(&base, reactive()).dataset("ds");
+        assert!(ds.run_stored("touch", &params).await.is_ok(), "{body}");
+        assert_eq!(mock.hits(), 2);
+    }
+}
+
 #[tokio::test]
 async fn an_exhausted_limit_holds_the_next_request() {
     const BODY: &str = r#"{"head":{},"boolean":true}"#;

@@ -8780,7 +8780,8 @@ The client retries reads on transport failures and on `429`, `502`, `503` and
 submission, a `429` or a `503` with `Retry-After` also needs a complete JSON
 refusal with `"writeOutcome": "not-committed"` and `"retryable": true`.
 Timeouts, cancellation and uncertain outcomes stop retries. The client never
-follows a write redirect. These rules also apply to `PUT` and `DELETE`.
+follows a write redirect. These rules also apply to `PUT` and `DELETE`, and to
+`run_stored`, because the name may be that of a stored update.
 
 `RetryPolicy` controls the retry count and delays. The default allows three
 retries. The client respects `Retry-After` and exhausted rate limits, falling
