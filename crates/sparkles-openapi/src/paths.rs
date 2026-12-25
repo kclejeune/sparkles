@@ -616,7 +616,7 @@ fn protocol(p: &mut Paths) {
     let o = op(POST, "/{ds}", "datasetPost", "SPARQL", "Query, update or add data")
         .doc("A query (`application/sparql-query`, or a form with `query`), an update (`application/sparql-update`, or a form with `update`), an RDF Patch (`application/rdf-patch` or `application/rdf-patch+thrift`, as `/{ds}/patch`), or else a Graph Store POST of the RDF body. A form with neither is refused.")
         .see("per-dataset-sparql-protocol-fuseki-compatible")
-        .params(&["gspGraph", "gspDefault"])
+        .params(&["gspGraph", "gspDefault", "ifMatch", "ifNoneMatch"])
         .body(true, "A query, an update or RDF data.", J::Object(post_body));
     let mut o = query_params(bulk_params(o));
     // This endpoint accepts queries and writes. Its single profile parameter names
@@ -965,6 +965,26 @@ mod tests {
                     .to_string()
                     .contains("Sparkles-Write-Source")
             );
+        }
+    }
+
+    #[test]
+    fn every_update_route_documents_its_conditions() {
+        let mut paths = Paths::new(|_, _| Some(RouteNeed::Dataset("write")), "server-admin");
+        protocol(&mut paths);
+        admin::queries(&mut paths);
+        for path in ["/{ds}", "/{ds}/queries/{name}"] {
+            let parameters = paths.entries[path]["post"]["parameters"]
+                .as_array()
+                .unwrap();
+            for name in ["ifMatch", "ifNoneMatch"] {
+                let reference = super::super::param_ref(name);
+                assert_eq!(
+                    parameters.iter().filter(|p| **p == reference).count(),
+                    1,
+                    "{path} {name}"
+                );
+            }
         }
     }
 

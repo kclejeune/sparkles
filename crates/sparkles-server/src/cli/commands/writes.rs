@@ -333,8 +333,7 @@ mod remote {
             let (mut doc, refused) = match result {
                 Ok(r) => (r.body, false),
                 Err(sparkles_client::Error::Status(status)) if status.body["dryRun"] == true => {
-                    check_refusal(&status.body, status.status, self.ds.name())
-                        .with_context(|| self.target.clone())?;
+                    check_refusal(&status, self.ds.name()).with_context(|| self.target.clone())?;
                     (status.body, true)
                 }
                 Err(error) => {
@@ -505,8 +504,9 @@ mod remote {
     }
 
     /// A refused preview arrives as an error status. Accept it as a report only when the
-    /// status, the outcome and the target agree.
-    fn check_refusal(doc: &serde_json::Value, status: u16, target: &str) -> Result<()> {
+    /// status, the headers, the outcome and the target agree.
+    fn check_refusal(refusal: &sparkles_client::StatusError, target: &str) -> Result<()> {
+        let doc = &refusal.body;
         let expected = match doc["outcome"].as_str() {
             Some("precondition-failed") => 412,
             Some("rejected") => 422,
@@ -515,7 +515,8 @@ mod remote {
         };
         let (dataset, branch) = target.split_once('@').unwrap_or((target, "main"));
         ensure!(
-            status == expected
+            refusal.status == expected
+                && refusal.preview_outcome.as_deref() == doc["outcome"].as_str()
                 && doc["committed"] == false
                 && doc["head"].is_u64()
                 && doc["error"].is_string()

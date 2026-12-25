@@ -804,7 +804,14 @@ pub(super) fn queries(p: &mut Paths) {
         let ver_hdr = hdr("The version run.", int());
         if m == POST {
             o = write_params(o)
-                .params(&["memoryMb", "maxRows", "maxRowsProduced", "aggregateErrors"])
+                .params(&[
+                    "ifMatch",
+                    "ifNoneMatch",
+                    "memoryMb",
+                    "maxRows",
+                    "maxRowsProduced",
+                    "aggregateErrors",
+                ])
                 .query(
                     "using-graph-uri",
                     strings(),

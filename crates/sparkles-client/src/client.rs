@@ -965,7 +965,23 @@ fn limiter_refused(classes: &[&str], headers: &HeaderMap, bytes: &[u8]) -> bool 
     })
 }
 
+/// The outcome in the headers of a refused preview: the request asked for a dry run, and
+/// the response is marked as one and names a single outcome.
+fn preview_outcome(r: &Req, headers: &HeaderMap) -> Option<String> {
+    let single = |name: &str| {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(value)
+    };
+    let asked = r.query.iter().any(|(k, v)| k == "dryRun" && v == "true");
+    (asked && single("sparkles-dry-run")?.eq_ignore_ascii_case("true"))
+        .then(|| single("sparkles-dry-run-outcome").map(str::to_owned))
+        .flatten()
+}
+
 /// The error of a non-2xx response, with the server's JSON error body when it has one.
+/// The body of a refused preview is a report, which holds the validation results, so it
+/// is read up to the limit of a write response instead of that of a diagnostic.
 async fn status_error(
     r: &Req,
     mut resp: reqwest::Response,
@@ -973,6 +989,7 @@ async fn status_error(
     limiter: bool,
 ) -> Result<Box<StatusError>> {
     const MAX_DIAGNOSTIC: usize = 64 * 1024;
+    const MAX_PREVIEW: usize = 16 << 20;
     let status = resp.status();
     let classes = match r.op {
         Some(op) if limiter && status == StatusCode::TOO_MANY_REQUESTS => op.write_limit_classes(),
@@ -980,6 +997,12 @@ async fn status_error(
     };
     let url = resp.url().to_string();
     let headers = resp.headers().clone();
+    let preview_outcome = preview_outcome(r, &headers);
+    let limit = if preview_outcome.is_some() {
+        MAX_PREVIEW
+    } else {
+        MAX_DIAGNOSTIC
+    };
     let mut bytes = Vec::new();
     let truncated = loop {
         let chunk = match r.call.idle {
@@ -990,7 +1013,7 @@ async fn status_error(
         };
         match chunk {
             Ok(Some(chunk)) => {
-                let remaining = MAX_DIAGNOSTIC - bytes.len();
+                let remaining = limit - bytes.len();
                 bytes.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
                 if chunk.len() > remaining {
                     break true;
@@ -1080,7 +1103,52 @@ async fn status_error(
         }),
         retry_after: retry::retry_after(&headers),
         body,
+        preview_outcome,
     }))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_refused_preview_keeps_a_report_larger_than_a_diagnostic() {
+    let report = serde_json::json!({
+        "dryRun": true,
+        "outcome": "rejected",
+        "error": "the write does not conform",
+        "validation": { "results": ["x".repeat(100 << 10)] },
+    });
+    let failure = async |asked: bool, marked: &str, outcomes: &[&str]| {
+        let mut response = axum::http::Response::builder()
+            .status(422)
+            .header("content-type", "application/json")
+            .header("sparkles-dry-run", marked);
+        for outcome in outcomes {
+            response = response.header("sparkles-dry-run-outcome", *outcome);
+        }
+        let mut req = Req::new(
+            Method::POST,
+            Url::parse("https://example.org/ds/upload").unwrap(),
+        );
+        if asked {
+            req.param("dryRun", "true");
+        }
+        let response = response.body(report.to_string()).unwrap();
+        status_error(&req, response.into(), None).await.unwrap()
+    };
+    let kept = failure(true, "true", &["rejected"]).await;
+    assert!(!kept.truncated);
+    assert_eq!(kept.body, report);
+    assert_eq!(kept.preview_outcome.as_deref(), Some("rejected"));
+    // any other response keeps the limit of a diagnostic
+    for (asked, marked, outcomes) in [
+        (false, "true", &["rejected"][..]),
+        (true, "false", &["rejected"]),
+        (true, "true", &[]),
+        (true, "true", &["rejected", "commit"]),
+    ] {
+        let other = failure(asked, marked, outcomes).await;
+        assert!(other.truncated, "{asked} {marked} {outcomes:?}");
+        assert!(other.body.is_null() && other.preview_outcome.is_none());
+    }
 }
 
 #[tokio::test]

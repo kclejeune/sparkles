@@ -8,8 +8,8 @@
 //! write is. The patch is one write transaction (`Store::apply_patch`).
 
 use super::{
-    ApiResult, BodyBudget, Params, St, body_write_options, dataset, err, receipt_wanted, spool,
-    with_timeout, write_error, write_report, write_response,
+    ApiResult, BodyBudget, Params, St, body_write_options, conditional_write_response, dataset,
+    err, receipt_wanted, spool, with_timeout, write_error, write_report,
 };
 use axum::extract::{Extension, Path};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
@@ -144,7 +144,7 @@ pub(super) async fn apply(
             Ok(())
         }));
     }
-    let reviewed_source = super::branches::conditional_write(&ds, &headers, &mut wopts.opts);
+    let reviewed_source = super::branches::conditional_write(&ds, &mut wopts.opts);
     let dry = wopts
         .opts
         .dry_run
@@ -195,18 +195,17 @@ pub(super) async fn apply(
             "prevChecked": o.prev_checked,
             "timing": { "totalMs": t0.elapsed().as_secs_f64() * 1000.0 },
         });
-        let mut response = write_report(Op::Patch, o.inserted + o.deleted).attach(write_response(
-            &ds,
-            StatusCode::OK,
-            Some(body),
-            &o.receipt,
-            wanted,
-            restricted,
-        ));
-        if let Some(source) = reviewed_source {
-            source.attach(&mut response);
-        }
-        Ok(response)
+        Ok(
+            write_report(Op::Patch, o.inserted + o.deleted).attach(conditional_write_response(
+                &ds,
+                reviewed_source,
+                StatusCode::OK,
+                Some(body),
+                &o.receipt,
+                wanted,
+                restricted,
+            )),
+        )
     })
     .await
     .map_err(|e| with_timeout(e, timeout))

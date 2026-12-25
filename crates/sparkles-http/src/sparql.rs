@@ -1032,8 +1032,8 @@ async fn execute_update_with_mode(
     opts.write.precondition =
         conditional::write_precondition(&headers, ds.store.dataset_id(), &Target::Dataset);
     adjust(&mut opts)?;
-    // every representation with `If-Match` keeps the branch name through publication
-    let reviewed_source = branches::conditional_write(&ds, &headers, &mut opts.write);
+    // a write that names the state it expects keeps the branch name through publication
+    let reviewed_source = branches::conditional_write(&ds, &mut opts.write);
     if st.read_only && opts.write.dry_run.is_none() {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
@@ -1068,13 +1068,9 @@ async fn execute_update_with_mode(
         move |ds: &Dataset, r: Result<sparkles::sparql::update::UpdateStats, Error>| match (r, dry)
         {
             (Err(Error::DryRun(p)), Some(d)) => Ok(d.respond(ds, &p)),
-            (r, _) => r.map_err(|e| write_error(e, restricted)).map(|stats| {
-                let mut response = update_response(ds, stats, wanted, restricted);
-                if let Some(source) = &reviewed_source {
-                    source.attach(&mut response);
-                }
-                response
-            }),
+            (r, _) => r
+                .map_err(|e| write_error(e, restricted))
+                .map(|stats| update_response(ds, reviewed_source, stats, wanted, restricted)),
         };
     // `parsed` carries the parse's own interval for the trace, so that a run on the
     // blocking pool after a busy writer does not move the parse span to the run
@@ -1150,6 +1146,7 @@ impl Parsed {
 /// The response to a SPARQL Update: its statistics, and the receipt when `wanted`.
 fn update_response(
     ds: &Dataset,
+    source: Option<branches::ServingSource>,
     stats: sparkles::sparql::update::UpdateStats,
     wanted: bool,
     restricted: bool,
@@ -1163,8 +1160,9 @@ fn update_response(
         ..Default::default()
     };
     let body = serde_json::to_value(&stats).unwrap();
-    report.attach(write_response(
+    report.attach(conditional_write_response(
         ds,
+        source,
         StatusCode::OK,
         Some(body),
         &receipt,

@@ -645,7 +645,7 @@ pub(super) async fn gsp_on(
             wopts.opts.precondition =
                 conditional::write_precondition(&headers, ds.store.dataset_id(), &target);
             wopts.opts.graphs = view.clone();
-            let reviewed_source = branches::conditional_write(&ds, &headers, &mut wopts.opts);
+            let reviewed_source = branches::conditional_write(&ds, &mut wopts.opts);
             let dry = wopts
                 .opts
                 .dry_run
@@ -719,18 +719,17 @@ pub(super) async fn gsp_on(
                 if !replace {
                     body["inputCount"] = input.into();
                 }
-                let mut response = write_report(Op::Gsp, count).attach(write_response(
-                    &ds,
-                    status,
-                    Some(body),
-                    &receipt,
-                    wanted,
-                    restricted,
-                ));
-                if let Some(source) = reviewed_source {
-                    source.attach(&mut response);
-                }
-                Ok(response)
+                Ok(
+                    write_report(Op::Gsp, count).attach(conditional_write_response(
+                        &ds,
+                        reviewed_source,
+                        status,
+                        Some(body),
+                        &receipt,
+                        wanted,
+                        restricted,
+                    )),
+                )
             })
             .await
             .map_err(|e| with_timeout(e, timeout))
@@ -746,7 +745,7 @@ pub(super) async fn gsp_on(
             wopts.opts.precondition =
                 conditional::write_precondition(&headers, ds.store.dataset_id(), &target);
             wopts.opts.graphs = view.clone();
-            let reviewed_source = branches::conditional_write(&ds, &headers, &mut wopts.opts);
+            let reviewed_source = branches::conditional_write(&ds, &mut wopts.opts);
             let dry = wopts
                 .opts
                 .dry_run
@@ -807,18 +806,17 @@ pub(super) async fn gsp_on(
                     (r, _) => r.map_err(|e| write_error(e, restricted))?,
                 };
                 let receipt = stats.commit.clone().expect("update receipts");
-                let mut response = write_report(Op::Gsp, stats.deleted).attach(write_response(
-                    &ds,
-                    StatusCode::NO_CONTENT,
-                    None,
-                    &receipt,
-                    wanted,
-                    restricted,
-                ));
-                if let Some(source) = reviewed_source {
-                    source.attach(&mut response);
-                }
-                Ok(response)
+                Ok(
+                    write_report(Op::Gsp, stats.deleted).attach(conditional_write_response(
+                        &ds,
+                        reviewed_source,
+                        StatusCode::NO_CONTENT,
+                        None,
+                        &receipt,
+                        wanted,
+                        restricted,
+                    )),
+                )
             })
             .await
             .map_err(|e| with_timeout(e, timeout))
@@ -940,7 +938,7 @@ pub(super) async fn upload(
     // template that read the dataset (`lookup=true`) then commits only on that state
     wopts.opts.precondition =
         conditional::write_precondition(&headers, ds.store.dataset_id(), &Target::Dataset);
-    let reviewed_source = branches::conditional_write(&ds, &headers, &mut wopts.opts);
+    let reviewed_source = branches::conditional_write(&ds, &mut wopts.opts);
     // a template's lookups read what the caller may read
     let lookup_grants = wopts.opts.graphs.clone();
     let dry = wopts
@@ -1172,18 +1170,15 @@ pub(super) async fn upload(
         if !tables.is_empty() {
             body["tables"] = tables.into();
         }
-        let mut response = write_report(Op::Upload, count).attach(write_response(
+        Ok(write_report(Op::Upload, count).attach(conditional_write_response(
             &ds,
+            reviewed_source,
             StatusCode::OK,
             Some(body),
             &receipt,
             wanted,
             restricted,
-        ));
-        if let Some(source) = reviewed_source {
-            source.attach(&mut response);
-        }
-        Ok(response)
+        )))
     })
     .await
     .map_err(|e| with_timeout(e, timeout))

@@ -173,7 +173,8 @@ use body::{Spooled, read_body, spool, spool_after};
 #[cfg(feature = "ontology")]
 use commits::write_response_with_receipt_map;
 use commits::{
-    SPARKLES_COMMIT, get_commit, list_commits, receipt_wanted, with_commit, write_response,
+    SPARKLES_COMMIT, conditional_write_response, get_commit, list_commits, receipt_wanted,
+    with_commit, write_response,
 };
 pub use commits::{SPARKLES_DATASET_ID, commit_message_header, redact_commit_json, write_error};
 

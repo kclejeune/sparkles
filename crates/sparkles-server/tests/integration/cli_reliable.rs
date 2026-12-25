@@ -744,9 +744,18 @@ mod remote {
         crate::common::wait_ready(port);
         let base = format!("http://127.0.0.1:{port}");
         for (name, text) in [
-            ("a.nt", "<urn:a> <urn:p> 1 .\n"),
-            ("b.nt", "<urn:b> <urn:p> 2 .\n"),
-            ("c.rdfp", "A <urn:c> <urn:p> 3 .\nD <urn:a> <urn:p> 1 .\n"),
+            (
+                "a.nt",
+                "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+            ),
+            (
+                "b.nt",
+                "<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+            ),
+            (
+                "c.rdfp",
+                "A <urn:c> <urn:p> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\nD <urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+            ),
         ] {
             fs::write(d.path().join(name), text).unwrap();
         }
@@ -791,7 +800,7 @@ mod remote {
             .stdin
             .take()
             .unwrap()
-            .write_all(b"<urn:stdin> <urn:p> 1 .\n")
+            .write_all(b"<urn:stdin> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")
             .unwrap();
         let o = child.wait_with_output().unwrap();
         expect(&o, 0);
@@ -802,9 +811,21 @@ mod remote {
     #[test]
     fn bulk_previews_send_no_write_to_a_server_without_them() {
         let d = tempfile::tempdir().unwrap();
-        fs::write(d.path().join("a.nt"), "<urn:a> <urn:p> 1 .\n").unwrap();
-        fs::write(d.path().join("b.nt"), "<urn:b> <urn:p> 1 .\n").unwrap();
-        fs::write(d.path().join("c.rdfp"), "A <urn:c> <urn:p> 1 .\n").unwrap();
+        fs::write(
+            d.path().join("a.nt"),
+            "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        )
+        .unwrap();
+        fs::write(
+            d.path().join("b.nt"),
+            "<urn:b> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        )
+        .unwrap();
+        fs::write(
+            d.path().join("c.rdfp"),
+            "A <urn:c> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        )
+        .unwrap();
         for (discovery, args, message) in [
             (DISCOVERY, &["load", "a.nt"][..], "does not advertise"),
             (DISCOVERY, &["load", "a.nt", "b.nt"], "does not advertise"),
@@ -841,9 +862,23 @@ mod remote {
         let rejected: &'static str =
             format!(r#"{{{HEAD},"outcome":"rejected","error":"the write does not conform"}}"#)
                 .leak();
+        // a report of many validation results is larger than an error's diagnostic
+        let large: &'static str = format!(
+            r#"{{{HEAD},"outcome":"rejected","error":"the write does not conform","validation":{{"results":["{}"]}}}}"#,
+            "x".repeat(200 << 10)
+        )
+        .leak();
         let d = tempfile::tempdir().unwrap();
-        fs::write(d.path().join("a.nt"), "<urn:a> <urn:p> 1 .\n").unwrap();
-        fs::write(d.path().join("c.rdfp"), "A <urn:c> <urn:p> 1 .\n").unwrap();
+        fs::write(
+            d.path().join("a.nt"),
+            "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        )
+        .unwrap();
+        fs::write(
+            d.path().join("c.rdfp"),
+            "A <urn:c> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        )
+        .unwrap();
         for args in [&["load", "a.nt"][..], &["patch", "c.rdfp"]] {
             for (status, body, message, report) in [
                 (
@@ -851,6 +886,19 @@ mod remote {
                     rejected,
                     "preview outcome: rejected",
                     true,
+                ),
+                (
+                    "422 Unprocessable Content\r\nSparkles-Dry-Run: true\r\nSparkles-Dry-Run-Outcome: rejected",
+                    large,
+                    "preview outcome: rejected",
+                    true,
+                ),
+                // the headers and the report disagree
+                (
+                    "422 Unprocessable Content\r\nSparkles-Dry-Run: true\r\nSparkles-Dry-Run-Outcome: storage-refused",
+                    rejected,
+                    "invalid preview summary",
+                    false,
                 ),
                 // the status and the outcome disagree
                 (
@@ -883,6 +931,7 @@ mod remote {
                     let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
                     assert_eq!(doc["outcome"], "rejected");
                     assert_eq!(doc["version"], 1);
+                    assert_eq!(o.stdout.len() > 200 << 10, body == large);
                 }
                 let requests = probe.finish();
                 assert_eq!(requests.len(), 2, "{requests:?}");

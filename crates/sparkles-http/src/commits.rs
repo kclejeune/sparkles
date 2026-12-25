@@ -44,7 +44,37 @@ pub(super) fn write_response(
     wanted: bool,
     restricted: bool,
 ) -> Response {
-    write_response_with_receipt_map(ds, status, body, receipt, None, wanted, restricted)
+    conditional_write_response(ds, None, status, body, receipt, wanted, restricted)
+}
+
+/// [`write_response`] for a write that kept its branch name through publication:
+/// `source` is what [`branches::conditional_write`] captured. The receipt and the headers
+/// both name it, whatever a rename has done since.
+pub(super) fn conditional_write_response(
+    ds: &Dataset,
+    source: Option<branches::ServingSource>,
+    status: StatusCode,
+    body: Option<J>,
+    receipt: &sparkles::commit::Receipt,
+    wanted: bool,
+    restricted: bool,
+) -> Response {
+    let members = wanted.then(|| {
+        let mut members = serde_json::Map::new();
+        if let Ok(J::Object(mut rm)) = serde_json::to_value(receipt) {
+            if restricted {
+                rm.remove("validation");
+                if let Some(c) = rm.get_mut("commit") {
+                    redact_commit_json(c);
+                }
+            }
+            members.insert("dataset".into(), ds.name.clone().into());
+            members.extend(rm);
+        }
+        members
+    });
+    let source = source.unwrap_or_else(|| branches::ServingSource::of(ds));
+    receipt_response(source, status, body, receipt, members, restricted)
 }
 
 pub(super) fn write_response_with_receipt_map(
@@ -56,24 +86,30 @@ pub(super) fn write_response_with_receipt_map(
     wanted: bool,
     restricted: bool,
 ) -> Response {
+    let Some(members) = receipt_override.filter(|_| wanted) else {
+        return write_response(ds, status, body, receipt, wanted, restricted);
+    };
+    let source = branches::ServingSource::of(ds);
+    receipt_response(source, status, body, receipt, Some(members), restricted)
+}
+
+/// A write response from the store `source` names, with the receipt's `members` when the
+/// client asked for them.
+fn receipt_response(
+    source: branches::ServingSource,
+    status: StatusCode,
+    body: Option<J>,
+    receipt: &sparkles::commit::Receipt,
+    members: Option<serde_json::Map<String, J>>,
+    restricted: bool,
+) -> Response {
     sparkles_runtime::otel::commit(receipt);
     let validation = receipt.validation.clone().filter(|_| !restricted);
-    let r = if wanted {
+    let mut r = if let Some(members) = members {
         let mut doc = body.unwrap_or_else(|| json!({}));
         if let Some(m) = doc.as_object_mut() {
-            if let Some(rm) = receipt_override {
-                m.extend(rm);
-            } else if let Ok(J::Object(mut rm)) = serde_json::to_value(receipt) {
-                if restricted {
-                    rm.remove("validation");
-                    if let Some(c) = rm.get_mut("commit") {
-                        redact_commit_json(c);
-                    }
-                }
-                m.insert("dataset".into(), ds.name.clone().into());
-                m.extend(rm);
-            }
-            m.insert("branch".into(), ds.store.branch_name().into());
+            m.extend(members);
+            m.insert("branch".into(), source.name.clone().into());
         }
         let status = if status == StatusCode::NO_CONTENT {
             StatusCode::OK
@@ -92,10 +128,10 @@ pub(super) fn write_response_with_receipt_map(
             None => status.into_response(),
         }
     };
-    validation::with_validation(
-        with_commit(r, ds, receipt.commit.seq),
-        validation.as_deref(),
-    )
+    r.headers_mut()
+        .insert(SPARKLES_COMMIT, receipt.commit.seq.into());
+    source.attach(&mut r);
+    validation::with_validation(r, validation.as_deref())
 }
 
 /// Leave out of a commit's JSON what describes every graph of the dataset: its quad

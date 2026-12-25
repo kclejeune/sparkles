@@ -6,8 +6,9 @@
 //!   applied.
 //! * `A` and `D` rows apply in order through the transaction, so an add followed by a
 //!   delete of the same quad leaves it absent.
-//! * `PA` and `PD` change the dataset's prefix map once the data has committed. A graph
-//!   term on them does not narrow the change, since a dataset has one prefix map.
+//! * `PA` and `PD` change the dataset's prefix map together with the commit of the data,
+//!   under the same publication checks. A graph term on them does not narrow the change,
+//!   since a dataset has one prefix map.
 //! * `H prev` naming a commit of this dataset is a precondition: the patch applies only
 //!   when that commit is the head. The other headers are read and ignored, except
 //!   `message`, which gives the commit a message when the write has none.
@@ -18,7 +19,7 @@
 //!   change feed.
 
 use super::{MAX_PREFIX_IRI_BYTES, MAX_PREFIX_NAME_BYTES};
-use super::{Store, WriteTxn, bnode_for, parse_bnode_label, valid_prefix_name};
+use super::{PreparedPrefixes, Store, WriteTxn, bnode_for, parse_bnode_label, valid_prefix_name};
 use crate::builder::{ObjectClass, encode_quad_slots, literal_key};
 use crate::commit::{CommitKind, Receipt};
 use crate::error::{Error, Result};
@@ -27,8 +28,10 @@ use crate::id::{self, Id};
 use crate::patch::{PatchError, PatchErrorKind, PatchReader, PatchRow};
 use crate::sparql::cdt;
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term, Triple};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// How to apply a patch.
 #[derive(Clone, Debug, Default)]
@@ -64,6 +67,20 @@ pub struct PatchOutcome {
 enum PrefixOp {
     Set(String, String),
     Remove(String),
+}
+
+/// The `PA` and `PD` rows of a patch in order, published with its commit.
+pub(super) struct PrefixEdits {
+    ops: Vec<PrefixOp>,
+    /// the prefixes set and removed, once they are prepared for publication
+    applied: parking_lot::Mutex<(u64, u64)>,
+}
+
+/// The prefix filter's answers for [`PrefixEdits`], and the filter that gave them.
+pub(super) struct PrefixEditEval {
+    filter_gen: u64,
+    /// names that the edits must leave alone
+    kept: BTreeSet<String>,
 }
 
 /// The commit `n` of dataset `id` that a commit IRI (`urn:uuid:<id>#commit:<n>`) names.
@@ -342,8 +359,16 @@ impl Store {
                 prefixes_removed: 0,
             });
         }
+        let edits = (!prefixes.is_empty()).then(|| {
+            Arc::new(PrefixEdits {
+                ops: prefixes,
+                applied: Default::default(),
+            })
+        });
         // the prefix map the patch leaves must fit, before anything is written
-        self.fold_prefixes(&prefixes, true)?;
+        if let Some(edits) = &edits {
+            self.check_prefix_edits(edits)?;
+        }
         let bulk = txn.bulk_plan(super::load_plan::Entry::Patch, adds.len(), deleting)
             == super::load_plan::LoadPlan::Bulk;
         if bulk {
@@ -353,11 +378,12 @@ impl Store {
                 inserted += txn.insert(ids)? as u64;
             }
         }
+        txn.prefix_edits = edits.clone();
         let receipt = txn.commit()?;
         if bulk && receipt.committed {
             inserted = receipt.commit.inserted;
         }
-        let (prefixes_set, prefixes_removed) = self.fold_prefixes(&prefixes, false)?;
+        let (prefixes_set, prefixes_removed) = edits.map_or((0, 0), |e| *e.applied.lock());
         Ok(PatchOutcome {
             receipt,
             rows,
@@ -410,46 +436,69 @@ impl Store {
         Ok(())
     }
 
-    /// Apply prefix changes in order to the prefix map, or only check that the result
-    /// fits within [`StoreOptions::max_prefixes`](super::StoreOptions) (`check`).
-    /// Returns the prefixes set and removed. After the data has committed, a new prefix
-    /// that another request's change has left no room for is skipped with a warning.
-    fn fold_prefixes(&self, ops: &[PrefixOp], check: bool) -> Result<(u64, u64)> {
-        if ops.is_empty() {
-            return Ok((0, 0));
+    /// Refuse a patch whose prefix map would not fit within
+    /// [`StoreOptions::max_prefixes`](super::StoreOptions), before anything is written.
+    fn check_prefix_edits(&self, edits: &PrefixEdits) -> Result<()> {
+        let eval = self.evaluate_edits(edits);
+        let prepared = self.prepare_prefix_edits(edits, &eval)?;
+        if prepared.skipped > 0 {
+            return Err(Error::invalid(format!(
+                "the patch would give the dataset more than {} prefixes",
+                self.opts.max_prefixes
+            )));
         }
+        Ok(())
+    }
+
+    /// Run the prefix filter for the names the edits set. It is user code, so it runs
+    /// before any publication gate or prefix lock is held.
+    pub(super) fn evaluate_edits(&self, edits: &PrefixEdits) -> PrefixEditEval {
+        let filter_gen = self.prefix_filter.lock().0;
         // a name the settings keep, or one the runtime layer removes, is left alone, as
         // for the prefixes of loaded data (spec C20 §3.4)
-        let kept: std::collections::BTreeSet<&str> = ops
+        let kept = edits
+            .ops
             .iter()
             .filter_map(|op| match op {
-                PrefixOp::Set(p, _) if !self.data_may_bind(p) => Some(p.as_str()),
+                PrefixOp::Set(p, _) if !self.data_may_bind(p) => Some(p.clone()),
                 _ => None,
             })
             .collect();
-        let mut cur = self.prefixes.lock();
-        if self
-            .prefixes_poisoned
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        PrefixEditEval { filter_gen, kept }
+    }
+
+    /// Apply the edits in order to a copy of the prefix map, and return it with the locks
+    /// that keep it current until it is installed. A new prefix that another request's
+    /// change has left no room for is skipped. So is every name set when the filter
+    /// changed after `eval`, since its answer is then unknown.
+    pub(super) fn prepare_prefix_edits(
+        &self,
+        edits: &PrefixEdits,
+        eval: &PrefixEditEval,
+    ) -> Result<PreparedPrefixes<'_>> {
+        let removed_names = self.removed_prefixes.lock();
+        let cur = self.prefixes.lock();
+        if self.prefixes_poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
+        let unchecked = {
+            let slot = self.prefix_filter.lock();
+            slot.1.is_some() && slot.0 != eval.filter_gen
+        };
         let mut next = cur.clone();
-        let (mut set, mut removed) = (0, 0);
-        for op in ops {
+        let (mut set, mut removed, mut skipped) = (0, 0, 0);
+        for op in &edits.ops {
             match op {
                 PrefixOp::Set(p, iri) => {
-                    if next.get(p) == Some(iri) || kept.contains(p.as_str()) {
+                    if next.get(p) == Some(iri)
+                        || unchecked
+                        || eval.kept.contains(p)
+                        || removed_names.contains(p)
+                    {
                         continue;
                     }
                     if !next.contains_key(p) && self.prefixes_full(next.len()) {
-                        if check {
-                            return Err(Error::invalid(format!(
-                                "the patch would give the dataset more than {} prefixes",
-                                self.opts.max_prefixes
-                            )));
-                        }
-                        tracing::warn!(target: "sparkles::store::patch_apply", "the patch's prefix {p:?} was not added: no room left");
+                        skipped += 1;
                         continue;
                     }
                     next.insert(p.clone(), iri.clone());
@@ -462,12 +511,36 @@ impl Store {
                 }
             }
         }
-        if !check && next != *cur {
+        *edits.applied.lock() = (set, removed);
+        let next = (next != *cur).then_some(next);
+        Ok(PreparedPrefixes {
+            staged_fence: None,
+            _removed: removed_names,
+            cur,
+            next,
+            skipped,
+        })
+    }
+
+    /// Install the edits of a patch that changes no data. The caller holds the
+    /// publication gate, and the branch stays live until the map is saved.
+    pub(super) fn apply_prefix_edits(
+        &self,
+        edits: &PrefixEdits,
+        eval: &PrefixEditEval,
+    ) -> Result<()> {
+        crate::sparql::extensions::check_family(self.owner_dataset_id())?;
+        let _fence = self.lock_branch_publish_fence()?;
+        let mut prepared = self.prepare_prefix_edits(edits, eval)?;
+        if let Some(next) = prepared.next.take() {
             self.save_prefixes(&next)?;
-            *cur = next;
+            *prepared.cur = next;
             self.bump_query_config_revision();
         }
-        Ok((set, removed))
+        let skipped = prepared.skipped;
+        drop(prepared);
+        self.warn_skipped_prefixes(skipped);
+        Ok(())
     }
 }
 

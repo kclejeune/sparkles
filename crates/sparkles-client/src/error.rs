@@ -162,6 +162,9 @@ pub struct StatusError {
     pub body: serde_json::Value,
     /// The server's `Retry-After`, when it sent one.
     pub retry_after: Option<Duration>,
+    /// The outcome a refused preview named in its headers, when the request asked for a
+    /// dry run and the response is marked as one. `body` is then the whole report.
+    pub preview_outcome: Option<String>,
 }
 
 impl fmt::Display for StatusError {

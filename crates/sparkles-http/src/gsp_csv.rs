@@ -10,8 +10,9 @@
 
 use super::tabular::{self, Ctx, Mappings};
 use super::{
-    ApiResult, BodyBudget, Params, Spooled, Target, blocking, conditional, dry_run, err, err_code,
-    receipt_wanted, spool, write_error, write_report, write_response,
+    ApiResult, BodyBudget, Params, Spooled, Target, blocking, conditional,
+    conditional_write_response, dry_run, err, err_code, receipt_wanted, spool, write_error,
+    write_report,
 };
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
@@ -156,7 +157,7 @@ pub(super) async fn write(
     wopts.opts.precondition =
         conditional::write_precondition(&headers, ds.store.dataset_id(), &target);
     wopts.opts.graphs = view.clone();
-    let reviewed_source = super::branches::conditional_write(&ds, &headers, &mut wopts.opts);
+    let reviewed_source = super::branches::conditional_write(&ds, &mut wopts.opts);
     let dry = wopts
         .opts
         .dry_run
@@ -287,18 +288,17 @@ pub(super) async fn write(
             "mapped": triples,
             "tables": reports,
         });
-        let mut response = write_report(Op::Gsp, count).attach(write_response(
-            &ds,
-            status,
-            Some(body),
-            &receipt,
-            wanted,
-            restricted,
-        ));
-        if let Some(source) = reviewed_source {
-            source.attach(&mut response);
-        }
-        Ok(response)
+        Ok(
+            write_report(Op::Gsp, count).attach(conditional_write_response(
+                &ds,
+                reviewed_source,
+                status,
+                Some(body),
+                &receipt,
+                wanted,
+                restricted,
+            )),
+        )
     })
     .await
     .map_err(|e| super::with_timeout(e, timeout))

@@ -107,6 +107,8 @@
 - RDF Patches now evaluate `If-Match` and `If-None-Match`, and SPARQL updates evaluate
   `If-None-Match`. A stored update checks `If-Match` together with `ifHead`. Every
   conditional write also refuses a branch that was renamed or replaced before it commits.
+- The prefix rows of an RDF Patch, and the prefixes of a conditional Graph Store `PUT`, are
+  published together with the write's commit.
 
 ### Demo datasets
 

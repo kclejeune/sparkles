@@ -1637,6 +1637,7 @@ impl Store {
             skip_if_unchanged,
             staged_prefixes: BTreeMap::new(),
             required_prefixes: BTreeSet::new(),
+            prefix_edits: None,
             drop_all: false,
         };
         self.publish_bulk_generation(

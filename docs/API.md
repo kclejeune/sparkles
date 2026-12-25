@@ -4557,8 +4557,10 @@ capability or refuses the media type, stop. Never retry Apply as a raw or form u
 Raw, form and stored updates, RDF Patches, Graph Store writes and uploads take
 `If-Match` too, with any value that a Graph Store write accepts. The writer checks the
 tag under its lock, keeps the requested branch name bound to that branch through
-publication, and answers `412` when either has changed. The successful response names
-the branch that served the write. These forms do not verify a reviewed `datasetId`,
+publication, and answers `412` when either has changed. `If-None-Match`, a stored
+update's `ifHead` and a patch's `expect` bind the name in the same way. The headers and
+the receipt of a successful response name the branch that the write was published on,
+even when it has been renamed since. These forms do not verify a reviewed `datasetId`,
 so a client compares `Sparkles-Dataset-Id` itself.
 
 For a reviewed upload, first check that `GET /$/branches/{ds}` returns
@@ -4628,9 +4630,9 @@ blank nodes as `_:label` or `<_:label>`, Turtle's numbers, `true` and `false`, a
 terms as `<<( s p o )>>`. A patch with several `TX … TC` blocks is still one commit, as in
 Fuseki.
 
-Prefixes are not data, so `PA` and `PD` rows change the prefix map without a commit. They
-take effect once the data has committed, and a patch that changes only prefixes answers
-`"committed": false`. A graph term on them is accepted and does not narrow the change,
+Prefixes are not data, so `PA` and `PD` rows change the prefix map without a commit of
+their own. In a patch that also changes data they are published with its commit, and a
+patch that changes only prefixes answers `"committed": false`. A graph term on them is accepted and does not narrow the change,
 because a dataset has one prefix map, as in Jena.
 
 A `prev` header whose value is the IRI of a commit of this dataset,

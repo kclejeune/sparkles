@@ -3434,6 +3434,8 @@ struct BulkCommit<'a> {
     /// prefixes staged by a bulk [`WriteTxn`] for crash-atomic publication with this commit
     staged_prefixes: BTreeMap<String, String>,
     required_prefixes: BTreeSet<String>,
+    /// the ordered prefix edits of a patch, published with this commit
+    prefix_edits: Option<Arc<patch_apply::PrefixEdits>>,
     /// `drop_graphs` names every graph of the snapshot, so the build reads none of its
     /// rows (an unrestricted replace of the whole dataset)
     drop_all: bool,
@@ -9947,6 +9949,7 @@ impl Store {
             control: None,
             staged_prefixes: BTreeMap::new(),
             source_prefixes_only: false,
+            prefix_edits: None,
         }
     }
 
@@ -10317,6 +10320,7 @@ impl Store {
                 skip_if_unchanged: false,
                 staged_prefixes: BTreeMap::new(),
                 required_prefixes: BTreeSet::new(),
+                prefix_edits: None,
                 drop_all: false,
             };
             let mapped: MappedInput<'_> = Box::new(move |builder| {
@@ -10631,6 +10635,7 @@ impl Store {
                     skip_if_unchanged: entry == load_plan::Entry::SparqlLoad,
                     staged_prefixes: BTreeMap::new(),
                     required_prefixes: BTreeSet::new(),
+                    prefix_edits: None,
                     drop_all: false,
                 };
                 let check = (None, o);
@@ -11078,6 +11083,15 @@ impl Store {
             let r = with_early_refusal(txn.commit_with_required_prefixes(hook, required), early)?;
             return Ok((n, r));
         }
+        // As for a transactional load, a write bound to its branch finishes its prefix
+        // work under the publication checks, so that a rename or a deletion cannot
+        // come between the data and its prefixes.
+        if o.stages_transactional_load_prefixes() {
+            txn.stage_prefixes(prefixes);
+            txn.source_prefixes_only = !txn.is_dirty() && o.dry_run.is_none();
+            let r = with_early_refusal(txn.commit(), early)?;
+            return Ok((n, r));
+        }
         let r = with_early_refusal(txn.commit(), early)?;
         self.add_prefixes(prefixes)?;
         Ok((n, r))
@@ -11227,6 +11241,7 @@ impl Store {
             skip_if_unchanged: false,
             staged_prefixes: declared_prefixes,
             required_prefixes,
+            prefix_edits: None,
             drop_all,
         };
         let check = (None, o);
@@ -11786,6 +11801,7 @@ impl Store {
         let mut combined_prefixes = meta.prefixes.clone();
         combined_prefixes.extend(bulk.staged_prefixes);
         let filter_eval = self.evaluate_prefix_filter(&combined_prefixes);
+        let edit_eval = bulk.prefix_edits.as_ref().map(|e| self.evaluate_edits(e));
         // Phase 1 of `before_publish` (ordinary hooks + controls + fast branch writability)
         // runs outside `metadata_publish_gate` and `publish_fence`.
         self.failpoint("before-publish-gate");
@@ -11867,12 +11883,20 @@ impl Store {
         // Prepare any prefixes contributed by sources or `WriteTxn::stage_prefixes` ONLY
         // after generation build, validation guard, dry-run, quota, and `check_publish`
         // have succeeded, and stage them durably before `switch_generation`.
-        let mut prepared_prefixes = if !combined_prefixes.is_empty() {
-            match self.prepare_added_prefixes_with_eval(
+        let prepared = match (&bulk.prefix_edits, &edit_eval) {
+            (Some(edits), Some(eval)) => {
+                debug_assert!(combined_prefixes.is_empty(), "a patch loads no sources");
+                Some(self.prepare_prefix_edits(edits, eval))
+            }
+            _ if !combined_prefixes.is_empty() => Some(self.prepare_added_prefixes_with_eval(
                 &combined_prefixes,
                 &bulk.required_prefixes,
                 &filter_eval,
-            ) {
+            )),
+            _ => None,
+        };
+        let mut prepared_prefixes = if let Some(prepared) = prepared {
+            match prepared {
                 Ok(p) => Some(p),
                 Err(e) => {
                     drop(fences);
@@ -13354,6 +13378,8 @@ pub struct WriteTxn<'s> {
     /// Only load_transactional can defer protection to the live prefix check.
     /// Explicitly staged metadata retains the normal check even with the opt-in.
     source_prefixes_only: bool,
+    /// the ordered prefix edits of a patch, published with this transaction's commit
+    prefix_edits: Option<Arc<patch_apply::PrefixEdits>>,
 }
 
 impl Drop for WriteTxn<'_> {
@@ -15046,7 +15072,12 @@ impl WriteTxn<'_> {
                     return self.publish_control_only(staged_prefixes, filter_rejected);
                 }
                 // no net change: no commit, nothing to validate or publish
-                if !self.staged_prefixes.is_empty() {
+                if let Some(edits) = self.prefix_edits.take() {
+                    let eval = self.store.evaluate_edits(&edits);
+                    self.store.failpoint("before-publish-gate");
+                    let _publish_gate = self.store.check_publish_gated(&self.opts)?;
+                    self.store.apply_prefix_edits(&edits, &eval)?;
+                } else if !self.staged_prefixes.is_empty() {
                     let staged = std::mem::take(&mut self.staged_prefixes);
                     let filter_rejected = self.store.evaluate_prefix_filter(&staged);
                     self.store.failpoint("before-publish-gate");
@@ -15094,6 +15125,9 @@ impl WriteTxn<'_> {
             // or `publish_fence` so a blocking filter cannot stall branch deletion/retirement
             // and any concurrent deletion is observed immediately under the fence.
             let filter_eval = self.store.evaluate_prefix_filter(&staged_prefixes);
+            let edits = self.prefix_edits.take();
+            let edit_eval = edits.as_ref().map(|e| self.store.evaluate_edits(e));
+            let changes_prefixes = !staged_prefixes.is_empty() || edits.is_some();
             // Phase 1 of `before_publish` runs outside `metadata_publish_gate` and
             // `publish_fence`, followed by `CommitIntent::persist` (also strictly outside
             // both gates), and then Phase 2 acquires both gates and rechecks writability.
@@ -15109,7 +15143,7 @@ impl WriteTxn<'_> {
             } else {
                 ArmedCommitHook::none(&self.guard)
             };
-            let lock_liveness = !grouped || self.guard.wal.is_none() || !staged_prefixes.is_empty();
+            let lock_liveness = !grouped || self.guard.wal.is_none() || changes_prefixes;
             let fences = match self.store.lock_publish_fences(&self.opts, lock_liveness) {
                 Ok(fences) => fences,
                 Err(e) => {
@@ -15117,18 +15151,22 @@ impl WriteTxn<'_> {
                     return Err(e);
                 }
             };
-            if staged_prefixes.is_empty() {
+            if !changes_prefixes {
                 if self.guard.wal.is_none() {
                     return self.publish_memory(validation, armed, fences, None);
                 }
                 return self.publish_grouped(validation, grouped, sync, armed, fences, None);
             }
             let store = self.store;
-            let mut prep = match store.prepare_added_prefixes_with_eval(
-                &staged_prefixes,
-                &required_prefixes,
-                &filter_eval,
-            ) {
+            let prepared = match (&edits, &edit_eval) {
+                (Some(edits), Some(eval)) => store.prepare_prefix_edits(edits, eval),
+                _ => store.prepare_added_prefixes_with_eval(
+                    &staged_prefixes,
+                    &required_prefixes,
+                    &filter_eval,
+                ),
+            };
+            let mut prep = match prepared {
                 Ok(prep) => prep,
                 Err(e) => {
                     drop(fences);
@@ -15202,6 +15240,7 @@ impl WriteTxn<'_> {
             skip_if_unchanged: false,
             staged_prefixes: std::mem::take(&mut self.staged_prefixes),
             required_prefixes,
+            prefix_edits: self.prefix_edits.take(),
             drop_all: false,
         };
         let check = (Some(log.as_slice()), &self.opts);
@@ -15245,6 +15284,7 @@ impl WriteTxn<'_> {
                     || self.managed.is_some()
                     || self.control.is_some()
                     || !self.staged_prefixes.is_empty()
+                    || self.prefix_edits.is_some()
                     || self
                         .opts
                         .before_publish
@@ -20683,6 +20723,129 @@ mod ordinary_sync_tests {
     }
 
     #[test]
+    fn prefix_edits_and_replaced_graphs_publish_prefixes_with_their_commit() {
+        use crate::guard::{PublishHook, WriteOptions};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Write {
+            Patch(&'static str),
+            Replace,
+        }
+        let run = |store: &Store, write: Write, opts: WriteOptions| match write {
+            Write::Patch(text) => store
+                .apply_patch(
+                    text.as_bytes(),
+                    &patch_apply::PatchOptions {
+                        write: opts,
+                        binary: false,
+                    },
+                )
+                .map(|o| {
+                    assert_eq!((o.prefixes_set, o.prefixes_removed), (1, 1), "{text}");
+                    o.receipt
+                }),
+            Write::Replace => {
+                let input = Source::from_bytes(
+                    b"@prefix fresh: <urn:fresh:> . <urn:s> <urn:p> <urn:o> .".to_vec(),
+                    RdfFormat::Turtle,
+                    None,
+                );
+                store
+                    .replace_with(ReplaceTarget::Default, &[input], CommitKind::GspPut, &opts)
+                    .map(|(_, r)| r)
+            }
+        };
+        for (write, commits) in [
+            (
+                Write::Patch("PA \"fresh\" <urn:fresh:> .\nPD \"old\" .\n"),
+                false,
+            ),
+            (
+                Write::Patch(
+                    "A <urn:s> <urn:p> <urn:o> .\nPA \"fresh\" <urn:fresh:> .\nPD \"old\" .\n",
+                ),
+                true,
+            ),
+            (
+                Write::Patch(
+                    "D <urn:seed> <urn:p> <urn:o> .\nPA \"fresh\" <urn:fresh:> .\nPD \"old\" .\n",
+                ),
+                true,
+            ),
+            (Write::Replace, true),
+        ] {
+            for bulk_threshold in [u64::MAX, 0] {
+                let what = format!("{write:?} {bulk_threshold}");
+                let dir = tempfile::tempdir().unwrap();
+                let store = Arc::new(
+                    Store::open(
+                        dir.path(),
+                        StoreOptions {
+                            bulk_threshold,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+                );
+                crate::sparql::update::update(
+                    &store,
+                    "INSERT DATA { <urn:seed> <urn:p> <urn:o> }",
+                    &Default::default(),
+                )
+                .unwrap();
+                store.set_prefix("old", "urn:old:").unwrap();
+                let before = store.snapshot().commit;
+                let prefixes = store.prefixes();
+                let options = |hook| {
+                    let mut opts = WriteOptions {
+                        before_publish: Some(hook),
+                        ..Default::default()
+                    };
+                    opts.stage_transactional_load_prefixes();
+                    opts
+                };
+
+                // a write refused at the publication boundary keeps the prefixes
+                let refuse = PublishHook::branch_metadata(|| {
+                    Err(Error::PreconditionFailed("renamed".into()))
+                });
+                let error = run(&store, write, options(refuse)).unwrap_err();
+                assert!(
+                    matches!(error, Error::PreconditionFailed(_)),
+                    "{what}: {error}"
+                );
+                assert_eq!(store.snapshot().commit, before, "{what}");
+                assert_eq!(store.prefixes(), prefixes, "{what}");
+
+                // neither the data nor the prefixes are visible before the last check
+                let seen = Arc::downgrade(&store);
+                let expected = prefixes.clone();
+                let accept = PublishHook::branch_metadata(move || {
+                    let store = seen.upgrade().unwrap();
+                    assert_eq!(store.snapshot().commit, before);
+                    assert_eq!(store.prefixes(), expected);
+                    Ok(())
+                });
+                let receipt = run(&store, write, options(accept)).unwrap();
+                assert_eq!(receipt.committed, commits, "{what}");
+                assert_eq!(receipt.commit.seq, before + u64::from(commits), "{what}");
+                assert!(!dir.path().join(STAGED_PREFIXES_FILE).exists(), "{what}");
+                let after = store.prefixes();
+                assert_eq!(after["fresh"], "urn:fresh:", "{what}");
+                assert_eq!(
+                    after.contains_key("old"),
+                    matches!(write, Write::Replace),
+                    "{what}"
+                );
+                drop(store);
+                let reopened = Store::open(dir.path(), Default::default()).unwrap();
+                assert_eq!(reopened.prefixes(), after, "{what}");
+                assert_eq!(reopened.snapshot().commit, receipt.commit.seq, "{what}");
+            }
+        }
+    }
+
+    #[test]
     fn transactional_load_prefixes_do_not_exempt_explicit_staging_from_protection() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), Default::default()).unwrap();
@@ -21605,7 +21768,7 @@ mod ordinary_sync_tests {
     }
 
     #[test]
-    fn fold_prefixes_refuses_when_prefixes_poisoned_after_caught_panic() {
+    fn apply_patch_refuses_when_prefixes_poisoned_after_caught_panic() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), Default::default()).unwrap();
         store.enable_control().unwrap();
@@ -21638,7 +21801,7 @@ mod ordinary_sync_tests {
         );
         assert!(
             !store.prefixes().contains_key("late"),
-            "apply_patch / fold_prefixes must not mutate prefixes after prefixes_poisoned is set"
+            "apply_patch must not mutate prefixes after prefixes_poisoned is set"
         );
     }
 

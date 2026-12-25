@@ -77778,6 +77778,12 @@
             "$ref": "#/components/parameters/gspDefault"
           },
           {
+            "$ref": "#/components/parameters/ifMatch"
+          },
+          {
+            "$ref": "#/components/parameters/ifNoneMatch"
+          },
+          {
             "$ref": "#/components/parameters/branch"
           },
           {
@@ -83938,6 +83944,12 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "$ref": "#/components/parameters/ifMatch"
+          },
+          {
+            "$ref": "#/components/parameters/ifNoneMatch"
           },
           {
             "$ref": "#/components/parameters/memoryMb"
