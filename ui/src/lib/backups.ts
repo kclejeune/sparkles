@@ -289,6 +289,7 @@ export type LockInfo = {
 export const BACKUP_TASK_KINDS = [
   'backup-create',
   'backup-restore',
+  'backup-copy',
   'backup-verify',
   'backup-gc',
   'backup-policy',

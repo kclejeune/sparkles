@@ -394,6 +394,7 @@ export type TaskKind =
   | 'vector-index'
   | 'backup-create'
   | 'backup-restore'
+  | 'backup-copy'
   | 'backup-verify'
   | 'backup-gc'
   | 'graphrag'

@@ -23,6 +23,7 @@ const counted: Partial<Task>[] = [
   { kind: 'backup-create', phase: 'uploading', message: 'uploading · 120 of 310 MB · 3 reused' },
   { kind: 'backup-restore', phase: 'downloading', message: 'downloading · 1.2 GiB of 3.4 GiB' },
   { kind: 'backup-verify', phase: 'checking', message: 'checking · 12 of 40 blobs' },
+  { kind: 'backup-copy', phase: 'copying', message: 'copying · 1 of 3 backups' },
   { kind: 'backup', phase: 'writing quads', message: 'writing quads · 1.2M of 8.4M quads' },
   { kind: 'compact', phase: 'merging permutations', message: 'merging permutations · 1 of 6 rows' },
   { kind: 'clone', phase: 'copying quads', message: 'copying quads · 1.2M of 8.4M quads' },
