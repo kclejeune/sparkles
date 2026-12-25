@@ -18,11 +18,11 @@ Each validation layer operates at a different point in the data lifecycle, from 
 
 ## Validation languages
 
-The sections below cover SHACL validation, SHACL and SPIN rule materialization, and ShEx 2.2 schemas. For full option inventories, see the [CLI reference](../reference/cli.md) and [HTTP API reference](../reference/http-api.md).
+Sparkles supports SHACL constraints, SHACL and SPIN rules, and ShEx 2.2 schemas. See the [CLI reference](../reference/cli.md) and [HTTP API reference](../reference/http-api.md) for full option inventories.
 
 ### SHACL
 
-The `sparkles-shacl` engine validates SHACL Core, SHACL-SPARQL, and SHACL 1.2 in parallel over asserted data and materialized inferences through HTTP and CLI routes. Reports serialize as Turtle, N-Triples, RDF/XML, JSON-LD, JSON, and plain text. SHACL 1.2 coverage includes `sh:targetWhere`, list constraints (member shapes, minimum and maximum list length, and unique members with details), and `shnex:` node expressions in targets, parameters, deactivation, inferred values, defaults, and constraints.
+Sparkles validates SHACL Core, SHACL-SPARQL, and SHACL 1.2 in parallel over asserted data and materialized inferences through HTTP and CLI routes. Reports serialize as Turtle, N-Triples, RDF/XML, JSON-LD, JSON, and plain text. SHACL 1.2 coverage includes `sh:targetWhere`, list constraints (member shapes, minimum and maximum list length, and `sh:uniqueMembers` reporting duplicates via `sh:detail`), and `shnex:` node expressions in targets, parameters, deactivation, inferred values, defaults, and constraints.
 
 SHACL Compact Syntax (`text/shaclc`, `.shaclc`, `.shc`) works across HTTP validation, write guards, CLI, MCP (`validate_shacl`, `draft_shapes`), Python, and the web shapes editor ([SHACLC API](../API.md#shacl-compact-syntax-shaclc)). Shape parsing converts between SHACLC and RDF while refusing inexpressible triples by name. Linting checks shapes and embedded SPARQL queries through both CLI and HTTP ([linting guide](../USAGE.md#linting)).
 
@@ -53,7 +53,9 @@ The `shacl-af` reasoning profile materializes SHACL Advanced Features (`sh:Tripl
 sparkles infer run --loc ./data/org --profile 'shacl-af?shapes=urn:x:shapes&mode=one-pass'
 ```
 
-Rules evaluate on target nodes passing their condition, skipping deactivated shapes and rules. Both 2017 expressions and SHACL 1.2 `shnex:` expressions are supported. Rules run in ascending `sh:order` groups to fixpoint (defaulting to 100 rounds) or once per group in one-pass mode. Embedded queries enforce SHACL-SPARQL pre-binding (refusing inline value tables, minus, federated service calls, and aliasing `$this`), reserve 25% of remaining memory per round, and roll back minted terms on failure.
+Rules evaluate on target nodes passing their condition, skipping deactivated shapes and rules. Both 2017 expressions and SHACL 1.2 `shnex:` expressions are supported. Rules run in ascending `sh:order` groups to fixpoint (defaulting to 100 rounds) or once per group in one-pass mode.
+
+Embedded queries enforce SHACL-SPARQL pre-binding, refusing `VALUES`, `MINUS`, `SERVICE`, and `AS $this`. Each round reserves 25% of remaining memory and rolls back minted terms on failure.
 
 Named shapes graphs track staleness automatically. SPIN rules require an outer `CONSTRUCT` query and translate text queries, structured constructs, and SPIN templates (with argument defaults and inheritance; blank-node arguments are refused), binding `?this`. Fuseki configuration terms for `sh:Rules`, shapes graphs, and maximum iterations map directly.
 
@@ -117,7 +119,7 @@ The ShEx guard scans readers in the states before and after a write. Each distin
 Gate suites check candidate branch changes against pinned or inline SHACL shapes, ShEx schemas, standalone SPARQL checks, and `chk:UnsatisfiableClassesCheck` OWL terminology checks ([gate suites API](../API.md#required-gate-suites)).
 
 - **Linting and merge previews:** `chk:LintCheck` lints pinned stored queries or the target shapes graph's `sh:select` and `sh:ask` strings. Merge previews report blocking and advisory findings before publication.
-- **Query and ShEx restrictions:** embedded SHACL queries read only the candidate default graph (refusing `GRAPH`, `FROM`, and `FROM NAMED` clauses as well as federated service calls). Gate ShEx refuses `SERVICE`, semantic actions, and fixed blank-node selectors.
+- **Query and ShEx restrictions:** embedded SHACL queries read only the candidate default graph, refusing `GRAPH`, `FROM`, and `FROM NAMED`. Both embedded SHACL queries and gate ShEx refuse `SERVICE`, and gate ShEx also refuses semantic actions and fixed blank-node selectors.
 - **OWL checks:** unsatisfiability checks run through the gate entry point over the fail-closed OWL terminology reader, refusing unmapped structural constructors and normalizing repeated operands uniformly.
 - **Budgets and receipts:** protected branches require pinned suites under the writer lock and finite budgets unless an admin overrides exact branch heads. Runs enforce the earliest deadline across all phases, bound rows, memory, and diagnostics, exclude inferences on asserted-only checks, and record a merge-commit run receipt marked stale when the suite, shapes, or queries change.
 
@@ -125,7 +127,7 @@ Gate suites check candidate branch changes against pinned or inline SHACL shapes
 
 Sparkles computes exact per-graph schemas incrementally and drafts starter SHACL or ShEx shapes from observed data.
 
-- **Exact schema reports:** the schema API and CLI count classes, predicates, distinct subjects and objects, node kinds, datatypes, languages, maximum multiplicity, subclass roots and cycles, and subject classes separately from RDFS and OWL declarations ([constraints layer API](../API.md#constraints-layer)). RDF `Accept` headers or Turtle/VoID output emit VoID descriptions.
+- **Exact schema reports:** the schema API and CLI count classes, predicates, distinct subjects and objects, node kinds, datatypes, languages, maximum multiplicity, and subclass roots and cycles separately from RDFS and OWL declarations, with `detail=subjectClasses` listing each predicate's subject classes ([constraints layer API](../API.md#constraints-layer)). RDF `Accept` headers or Turtle/VoID output emit VoID descriptions.
 - **Profiles and diffs:** class profiles pair classes with SHACL rules and Manchester axioms ([class profiles API](../API.md#class-profiles)), and schema diffs compare schema states ([schema reports API](../API.md#schema-reports-from-statistics)).
 - **Drafted shapes:** shape drafting emits starter SHACL or ShEx covering cardinalities, node kinds, datatypes, class membership, allowed-value lists, languages, patterns, ranges, inverses, one-hop blank nodes, and optional closed shapes ([drafted shapes API](../API.md#drafted-shapes)).
 

@@ -14,20 +14,25 @@ Stored materialization, query-time derivation, and query rewriting trade write c
 
 ```mermaid
 flowchart LR
-    write["Commit / Refresh"] --> mat["Rule closure refresh<br/>(rdfs, owl-rl, Jena, Datalog)"]
+    data["Asserted data"] --> mat["Rule closure refresh<br/>(rdfs, owl-rl, Jena, Datalog)"]
     mat --> inf["urn:x-sparkles:inferred"]
-    inf --> query["SPARQL Query"]
-    query --> rdfs["RDFS on read<br/>(schema overlay)"]
-    query --> demand["Demand derivation<br/>(pattern-scoped rules)"]
-    query --> ql["OWL 2 QL rewriting<br/>(union over asserted data)"]
+    inf --> ans["Query answers"]
+    data --> rdfs["RDFS on read<br/>(schema overlay)"]
+    data --> demand["Demand derivation<br/>(pattern-scoped rules)"]
+    data --> ql["OWL 2 QL rewriting<br/>(union over asserted data)"]
+    rdfs --> ans
+    demand --> ans
+    ql --> ans
 ```
+
+Materialization pays inference cost during writes for fast repeated reads, while the three query-time modes skip stored closures and read asserted data directly.
 
 | Mode | When inference runs | Best fit |
 |---|---|---|
 | Materialized (`rdfs`, `owl-rl`, Jena, Datalog) | At refresh or after commits. | Read-heavy workloads over cached rule closures. |
 | RDFS on read | At query time against a schema graph or Turtle file. | Fuseki-compatible RDFS overlays without write cost. |
 | Query-time demand | During execution for needed patterns only. | Ad-hoc queries, restricted views, backward rules, write-heavy stores. |
-| OWL 2 QL rewriting | Rewrites basic graph patterns over asserted data. | Ontology-based data access with existential queries. |
+| OWL 2 QL rewriting | At query time, by rewriting basic graph patterns. | Ontology-based data access with existential queries. |
 
 ## Reasoning from the command line
 
@@ -47,7 +52,7 @@ The [CLI reference](../reference/cli.md) lists all flags, targeting rules, and e
 
 ## Reasoning, validation and schema
 
-Rule-based reasoning lives below. Constraint validation, commit guards, branch gate suites, and schema discovery live in [SHACL, ShEx, write guards, and schema discovery](validation.md).
+Sparkles applies rule-based inference at write time or query time while keeping derived triples logically separate from asserted facts.
 
 ### Reasoning
 
@@ -65,7 +70,9 @@ sparkles infer run --loc db --profile owl-rl --check
 
 Derived triples are stored separately in `urn:x-sparkles:inferred`. Materialization runs in parallel and enforces memory and derived-triple limits, defaulting to 50 million derived triples. Later commits update the closure incrementally when the rule program is monotonic and the commit delta stays within bounds, or refresh automatically when auto-reasoning is enabled. Non-monotonic rules, blank-node creation, derived RDF lists, multi-graph list edits, input-graph changes, or large deletions trigger a full recomputation.
 
-The automatic refresh worker listens for commits on each open dataset and reconciles the catalog at startup and every minute. Pending runs wait until the debounce interval or maximum delay expires. A yielding run selects the automatic profile and checks explicit OWL RL inputs on a pinned snapshot, invalidating that work if the snapshot changes. After three conflicts or sustained writes through the maximum delay, the worker selects inputs under the writer, sharing the writer transaction between rule evaluation and graph replacement. The task records its writer transaction time in nanoseconds in `writerHoldNanos`. Authority and configuration are rechecked before each import fetch, inside the transaction that publishes that import, after waiting for the writer, and before opening the source.
+The automatic refresh worker listens for commits on each open dataset and reconciles the catalog at startup and every minute. Pending runs wait until the debounce interval or maximum delay expires. A yielding run selects the automatic profile and checks explicit OWL RL inputs on a pinned snapshot, invalidating that work if the snapshot changes.
+
+After three conflicts or sustained writes through the maximum delay, the worker selects inputs under the writer, sharing the writer transaction between rule evaluation and graph replacement. The task records its writer transaction time in nanoseconds in `writerHoldNanos`. Authority and configuration are rechecked before each import fetch, inside the transaction that publishes that import, after waiting for the writer, and before opening the source.
 
 With graph storage, status checks and automatic reasoning inspect every commit between materialization and the requested snapshot. A change to a watched named graph marks the materialization stale even if a later commit reverses it, while changes to unrelated graphs leave it fresh. If intervening history cannot be verified, the store treats the materialization as stale.
 
@@ -128,7 +135,9 @@ sparkles query --loc db --reasoning demand --profile owl-rl \
 
 ![Query editor options popover running Demand reasoning with the RDFS profile and reporting 322 derived facts](../images/query-reasoning.png)
 
-Rule files support hybrid Jena backward rules alongside `.decl` Datalog relations, stratified negation, head-and-body clauses, and wildcards. Declared relations remain internal, negation-free programs maintain incrementally, and relation facts cap at four times the inferred-triple limit during materialization (while query-time `maxDerived` counts triples and relation facts together).
+A rule file that starts with `@hybrid jena .` keeps nested backward rules for query time. Without it, they are materialized. Rule files also support `.decl` Datalog relations, stratified negation, `head :- body.` clauses, and wildcards.
+
+Declared relations remain internal, negation-free programs maintain incrementally, and relation facts cap at four times the inferred-triple limit during materialization (while query-time `maxDerived` counts triples and relation facts together).
 
 ```text
 .decl chain(x, h, rest, y)
@@ -157,17 +166,13 @@ The Rust evidence read contract applies `reviewedOnly` to both graph and layer s
 
 Witness memory counts spare node and support slots and physical hash buckets retained after deletion. Growth must fit both allocations during a move, so a tight `max_memory` limit can refuse a run even when the final table alone would fit. A budgeted incremental run requesting witnesses also reserves a working copy of the previous closure so a refusal can restore its proofs.
 
-### Validation and schema
-
-Constraint validation with SHACL and ShEx, write-time commit guards, protected-branch gate suites, and schema discovery are covered in [SHACL, ShEx, write guards, and schema discovery](validation.md). OWL 2 structural axioms, classification tiers, DL Query, and ROBOT pipelines are covered in [OWL 2 ontologies, classification, and ROBOT](owl-classification.md).
-
 ## Closure and memory limits
 
 For a directed cycle, the reasoner follows each node's unique successor and verifies that the first return to the start visits every node, then emits missing pairs in bounded batches. Other inputs use the general component algorithm. Both paths reserve scratch memory and check cancellation.
 
 An explicit memory parent bounds a reasoning run across its workers. Standalone runs without a parent or explicit ceiling default to 70% of visible memory capacity, falling back to a 512 MiB estimate when capacity is unknown. The `SPARKLES_REASONER_MAX_MEMORY` environment variable sets a standalone limit in bytes; zero disables the automatic limit.
 
-## Reference links
+## Configuration and usage
 
 - **Interfaces:** [HTTP API reference](../reference/http-api.md), [CLI reference](../reference/cli.md), and [environment variables](../ENVIRONMENT.md).
 - **Reasoning contracts:** [input graphs and imports](../API.md#input-graphs-and-imports), [RDFS on read](../API.md#rdfs-on-read), [query-time reasoning](../API.md#query-time-reasoning), [explanations](../API.md#explanations), and [entailment diffs](../API.md#entailment-diffs).

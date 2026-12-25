@@ -34,16 +34,18 @@ Sparkles stores dense vectors as RDF literals and pairs exact scoring with memor
 
 ```mermaid
 flowchart LR
-    text["Full-text BM25<br/>(text:query)"] --> rrf["Reciprocal rank fusion<br/>(spk:hybridSearch)"]
+    text["Full-text BM25<br/>(text:query)"] --> rrf["Reciprocal rank fusion & top-k<br/>(spk:hybridSearch)"]
     vec["Filtered HNSW<br/>(spk:vectorSearch)"] --> rrf
-    rrf --> join["SPARQL join & top-k"]
+    rrf --> join["SPARQL join"]
 ```
+
+The `spk:hybridSearch` operator fuses `text:query` and `spk:vectorSearch` results with reciprocal rank fusion and returns the top-k combined matches. The rest of the SPARQL query joins directly against those ranked hits ([hybrid search API](../API.md#hybrid-text-and-vector-search)).
 
 - **Literals and exact scoring:** `spk:vector` and `spk:vectorB64` literals support cosine, dot-product, and Euclidean similarity. Ordering by descending similarity with a limit runs exact search, while `spk:vectorSearch` returns top-k matches.
 - **Filtered HNSW indexes:** per-predicate `.spkv` v2 files are memory-mapped and configurable via HTTP or CLI ([vector indexes API](../API.md#vector-indexes)). Quantization defaults to 8-bit scalar (`sq8`) and also supports 32-bit float, 16-bit float, binary, and product quantization, with exact `f32` rescoring, graph-filtered traversal, and a 32 MiB per-generation cache.
-- **Embeddings:** background workers embed changed literals through OpenAI-compatible endpoints or local `embed-local` Candle models (BERT, XLM-RoBERTa, NomicBERT, and Qwen3; [embeddings API](../API.md#embeddings-on-write)). See the [hybrid search API](../API.md#hybrid-text-and-vector-search) for tuning parameters.
+- **Embeddings:** background workers embed changed literals through OpenAI-compatible endpoints or local `embed-local` Candle models (BERT, XLM-RoBERTa, NomicBERT, and Qwen3; [embeddings API](../API.md#embeddings-on-write)).
 
-In `candidates:join` mode, only bound input subjects enter the ranking, and each input row receives its compatible hits in rank order. Unbound subjects match any ranked hit. Two identical input rows for a subject with three matching vectors therefore produce six solutions. The row limit applies to those six solutions, and the memory budget covers buffers as they grow.
+In `candidates:join` mode on `spk:vectorSearch`, only bound input subjects enter the vector ranking (in hybrid calls, the full-text ranking is not restricted), and each input row receives its compatible hits in rank order. Unbound subjects match any ranked hit. Two identical input rows for a subject with three matching vectors therefore produce six solutions. The row limit applies to those six solutions, and the memory budget covers buffers as they grow.
 
 This example builds local text and 3D vector indexes without an embedding model:
 
