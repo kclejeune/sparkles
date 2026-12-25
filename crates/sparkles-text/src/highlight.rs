@@ -8,6 +8,10 @@
 //! those without a match dropped. Each matching token is wrapped in the `s:` and `e:`
 //! marks (a phrase only where it occurs), and with `jh:` two marked tokens separated by
 //! one space are marked as one. The fragments are joined with `f:`.
+//!
+//! Tokens that overlap, such as CJK bigrams, form a group, as in Lucene's `TokenGroup`.
+//! A group is marked once, from its first matching token to its last, and is never split
+//! between fragments.
 
 use super::HighlightOpts;
 use super::lucene::Matchers;
@@ -40,21 +44,46 @@ pub fn highlight(
     if !marks.contains(&true) {
         return None;
     }
-    // fragments: the byte offset each starts at, and its tokens. As in Lucene, the first
-    // token never starts one, and a fragment starts right after the token before its
-    // first, so it begins with the space between them.
-    let mut frags: Vec<(usize, std::ops::Range<usize>)> = vec![(0, 0..0)];
+    // groups of overlapping tokens: the byte range of the matching ones, or of the first
+    // token when none matches, and whether any does
+    let mut groups: Vec<(usize, usize, bool)> = Vec::new();
+    // fragments: the byte offset each starts at, its tokens and its groups. As in Lucene,
+    // the first group never starts one, and a fragment starts right after the range of the
+    // group before its first, so it begins with the text between them.
+    let mut frags = vec![(0usize, 0..0usize, 0..0usize)];
     let mut chars = 0usize;
+    // the end of the text covered so far, which is the end of the current group
     let mut at = 0usize;
     let mut n = 1usize;
-    for (i, &(_, to, ..)) in toks.iter().enumerate() {
-        chars += text[at..to].chars().count();
-        at = to;
-        if i > 0 && chars >= opts.frag_size.saturating_mul(n) {
-            n += 1;
-            frags.push((toks[i - 1].1, i..i));
+    for (i, &(from, to, ..)) in toks.iter().enumerate() {
+        let distinct = from >= at;
+        if to > at {
+            chars += text[at..to].chars().count();
+            at = to;
         }
-        frags.last_mut().unwrap().1.end = i + 1;
+        match groups.last_mut() {
+            Some(g) if !distinct => {
+                if marks[i] {
+                    *g = if g.2 {
+                        (g.0, g.1.max(to), true)
+                    } else {
+                        (from, to, true)
+                    };
+                }
+            }
+            last => {
+                if let Some(g) = last
+                    && chars >= opts.frag_size.saturating_mul(n)
+                {
+                    n += 1;
+                    frags.push((g.1, i..i, groups.len()..groups.len()));
+                }
+                groups.push((from, to, marks[i]));
+            }
+        }
+        let frag = frags.last_mut().unwrap();
+        frag.1.end = i + 1;
+        frag.2.end = groups.len();
     }
     let bounds = |f: usize| {
         let end = frags.get(f + 1).map_or(text.len(), |n| n.0);
@@ -114,9 +143,8 @@ pub fn highlight(
             let (_, end) = bounds(last);
             let mut s = String::new();
             let mut pos = start;
-            for i in frags[first].1.start..frags[last].1.end {
-                let (from, to, ..) = toks[i];
-                if marks[i] {
+            for &(from, to, marked) in &groups[frags[first].2.start..frags[last].2.end] {
+                if marked {
                     s.push_str(&text[pos..from]);
                     s.push_str(&opts.start);
                     s.push_str(&text[from..to]);

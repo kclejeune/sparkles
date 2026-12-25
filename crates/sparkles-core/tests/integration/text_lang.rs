@@ -513,3 +513,44 @@ fn lucene_analyzers_search_as_jena_does() {
     assert!(Languages::from_args(&["all", "fr=french-light"]).is_err());
     assert!(Languages::from_args(&["fr=french-heavy"]).is_err());
 }
+
+/// CJK bigrams overlap. As in Lucene, whose output for these cases (`CJKAnalyzer` 9.11.1)
+/// is expected here, the matched part of a run of overlapping tokens is marked once, and
+/// a fragment only starts at a token that overlaps none before it.
+#[test]
+fn highlighting_overlapping_bigrams() {
+    for (text, query, size, want) in [
+        ("東京都", "東京都", 128, "[東京都]"),
+        ("東京都", "\\\"東京都\\\"", 128, "[東京都]"),
+        ("東京は大阪", "東京 大阪", 128, "[東京は大阪]"),
+        ("東京都 と 京都", "東京", 128, "[東京]都 と 京都"),
+        ("東京都庁 大阪", "東京都庁", 2, "[東京都庁]/ 大阪"),
+        ("東京都庁 大阪府", "大阪", 3, "都庁 [大阪]府/東京"),
+        ("東京都庁 大阪府", "東京", 3, "[東京]/都庁 大阪府"),
+        (
+            "東京都庁舎 大阪府 abc",
+            "都庁",
+            3,
+            "東京[都庁]/舎 大阪/府 abc",
+        ),
+        ("abc 東京都庁 大阪府", "大阪", 4, "都庁 [大阪]府/abc/ 東京"),
+    ] {
+        let s = Store::in_memory(StoreOptions::default());
+        s.load(&[Source::from_bytes(
+            format!("<http://example.org/s> <http://www.w3.org/2000/01/rdf-schema#label> \"{text}\"@ja .")
+                .into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+        s.enable_text(TextConfig {
+            languages: Languages::from_args(&["ja=cjk"]).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        let q = format!(
+            "SELECT ?lit {{ (?s ?sc ?lit) text:query (rdfs:label \"{query}\" \"lang:ja\" \"highlight:s:[|e:]|f:/|m:9|jf:n|z:{size}\") }}"
+        );
+        assert_eq!(rows(&s, &q), [want], "{text} / {query} / {size}");
+    }
+}
