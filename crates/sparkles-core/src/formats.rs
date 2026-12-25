@@ -1106,7 +1106,8 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("query-suggestions.json", 1),
     ds("maintenance.json", 1),
     ds("review.json", 1),
-    ds("graphrag.json", 1),
+    // format 2 holds named report configurations (spec C22b)
+    ds("graphrag.json", 2),
     ds("temporal.json", 1),
     ds("paths.json", 1),
     ds("forms.json", 1),
@@ -1139,8 +1140,10 @@ pub const SETTINGS: &[SettingsFile] = &[
     // Format 2 pauses legacy views. Format 3 carries its own optional pause.
     ds("view.json", 3),
     ds("merge-request.json", 1),
-    named(ds("graphrag/state.json", 3), "version"),
-    named(ds("graphrag/ledger.json", 1), "version"),
+    // version 4 names the report configuration it is of (spec C22b)
+    named(ds("graphrag/state.json", 4), "version"),
+    // version 2 divides the day by report configuration (spec C22b)
+    named(ds("graphrag/ledger.json", 2), "version"),
     // the data directory
     server("config.json", 3),
     server("delete.json", 4),
@@ -1495,6 +1498,7 @@ fn settings_max_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
 /// when a client certificate owns one of them.
 /// `queries.json` is format 4 when a kept version is a GraphQL definition, and otherwise
 /// format 3. The GraphQL catalog chooses the format of `graphql.json` itself.
+/// `graphrag.json` is format 2 when it holds named configurations.
 fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
     if s.name == "queries.json" {
         let graphql = |entries: &serde_json::Value| {
@@ -1545,6 +1549,12 @@ fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
             return 2;
         }
         return 3;
+    }
+    if s.name == "graphrag.json" {
+        let named = ["configurations", "defaultConfiguration"]
+            .iter()
+            .any(|m| v.get(m).is_some_and(|x| !x.is_null()));
+        return if named { 2 } else { 1 };
     }
     if s.name == "governance.json" {
         let has_pending_forgets = v
@@ -2163,6 +2173,20 @@ mod tests {
         stamp_settings("memory.json", &mut review);
         assert_eq!(review["format"], 5, "{review}");
         assert!(check_settings("memory.json", &review).is_ok());
+    }
+
+    #[test]
+    fn graphrag_format_two_needs_named_configurations() {
+        use serde_json::json;
+        let mut single = json!({"enabled": true, "principal": "p"});
+        stamp_settings("graphrag.json", &mut single);
+        assert_eq!(single["format"], 1, "older releases keep reading it");
+        let mut named = json!({"defaultConfiguration": "a", "configurations": {"a": {}}});
+        stamp_settings("graphrag.json", &mut named);
+        assert_eq!(named["format"], 2);
+        assert!(check_settings("graphrag.json", &named).is_ok());
+        let e = check_settings("graphrag.json", &json!({"format": 3})).unwrap_err();
+        assert!(matches!(e, Error::Unsupported(_)), "{e}");
     }
 
     #[test]

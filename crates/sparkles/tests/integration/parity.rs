@@ -1396,6 +1396,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("getCommunity", Process),
         server_only!("listCommunityMemberships", Process),
         server_only!("reviewCommunityReport", Process),
+        server_only!("migrateGraphrag", Process),
         // C19: the layered settings come from the server's settings file
         server_only!("getSettingsStatus", Process),
         server_only!("getDatasetSettings", Process),

@@ -206,7 +206,11 @@ pub fn plan(cur: &Resolved, op: Op, if_match: Option<&str>, owner: &str) -> ApiR
                 }
             })?;
             let base = (kind.normalize)(&cur.base).unwrap_or_else(|_| cur.base.clone());
-            diff(&base, &target).unwrap_or_else(|| Value::Object(Map::new()))
+            let mut layer = diff(&base, &target).unwrap_or_else(|| Value::Object(Map::new()));
+            if std::ptr::eq(kind, &super::GRAPHRAG) {
+                crate::graphrag::configurations::tidy_layer(&mut layer, &cur.declared);
+            }
+            layer
         }
         Op::Delete(None) => Value::Object(Map::new()),
         Op::Delete(Some(f)) => {
@@ -349,6 +353,10 @@ pub async fn write(
         let new = plan(&cur, op, if_match.as_deref(), &owner)?;
         let r = resolve_with_index_codec(kind, &declared, &ds.name, new, providers, current);
         if let Err(e) = &r.status {
+            let conflict = crate::graphrag::configurations::REPORT_GRAPH_CONFLICT;
+            if std::ptr::eq(kind, &super::GRAPHRAG) && e.starts_with(conflict) {
+                return Err(err_code(StatusCode::CONFLICT, conflict, e.clone()));
+            }
             return Err(bad(format!("{}: {e}", kind.name)));
         }
         if let Some(confirmed) = ingest_confirmation {
@@ -532,6 +540,7 @@ async fn get_all(
 ) -> ApiResult<Json<Value>> {
     let ds = dataset(&st, &name)?;
     let allow_evidence = can_read_evidence(&p, &ds.name);
+    let admin = allow_evidence;
     blocking(move || {
         let kinds = KINDS
             .iter()
@@ -540,22 +549,39 @@ async fn get_all(
                 let value = if super::evidence::is(k) {
                     super::evidence::inspect(&st, &ds).and_then(|state| state.json(&ds.name))?
                 } else {
-                    super::resolved(&st, &ds, k).json(&ds.name)
+                    let r = super::resolved(&st, &ds, k);
+                    if !admin && names_configurations(&r) {
+                        return Ok(None);
+                    }
+                    r.json(&ds.name)
                 };
-                Ok((k.name.to_string(), value))
+                Ok(Some((k.name.to_string(), value)))
             })
+            .filter_map(Result::transpose)
             .collect::<ApiResult<Map<String, Value>>>()?;
         Ok(Json(json!({ "dataset": ds.name, "kinds": kinds })))
     })
     .await
 }
 
+/// Whether an answer about the kind would name report configurations, which only an
+/// administrator may list (spec C22b).
+fn names_configurations(r: &Resolved) -> bool {
+    use crate::graphrag::configurations::is_named_form;
+    std::ptr::eq(r.kind, &super::GRAPHRAG)
+        && [&r.declared, &r.runtime, &r.effective]
+            .into_iter()
+            .any(is_named_form)
+}
+
 async fn get_kind(
     State(st): St,
     Path((name, kind)): Path<(String, String)>,
+    p: Option<Extension<Principal>>,
 ) -> ApiResult<Response> {
     let ds = dataset(&st, &name)?;
     let kind = kind_of(&kind)?;
+    let admin = can_read_evidence(&p, &ds.name);
     blocking(move || {
         if super::evidence::is(kind) {
             return evidence_response(super::evidence::inspect(&st, &ds)?, &ds.name);
@@ -571,6 +597,12 @@ async fn get_kind(
             Providers::Checked(models.as_deref()),
             super::index::current_codec(kind, &ds),
         );
+        if !admin && names_configurations(&r) {
+            return Err(err(
+                StatusCode::FORBIDDEN,
+                "reading the graphrag settings of this dataset requires dataset admin",
+            ));
+        }
         Ok(with_etag(&r, &ds.name))
     })
     .await

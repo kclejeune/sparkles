@@ -18,6 +18,7 @@
 //! reservation is an accounting anomaly: the ledger counts the reported figure and the
 //! build admits no further attempt.
 
+use super::configurations::default_id;
 use super::settings::{Budget, ByteBound};
 use crate::models::admission::{Admission, Attempt, Settle, Ticket, Usage};
 use crate::models::{CacheTtl, CallError, Kind};
@@ -25,8 +26,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// OpenAI reports writes for keyed prompts in the same price class as
 /// Anthropic's five-minute writes. This only selects a budget multiplier.
@@ -119,14 +121,77 @@ impl Tokenizers {
     }
 }
 
-/// The daily ledger of a dataset, kept with its GraphRAG state so that a restart does
+/// The daily ledger of a dataset, which all of its configurations share, kept with its GraphRAG state so that a restart does
 /// not reset it. Days are UTC days since the epoch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct DayLedger {
     pub day: u64,
-    /// tokens settled or still reserved that day
+    /// tokens settled or still reserved that day, over every configuration
     pub used: u64,
+    /// how `used` divides over the report configurations (spec C22b), by UUID. What no
+    /// entry holds belongs to the default identity, which the single form charges, so a
+    /// migration during the day keeps every charge where it was.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub configurations: BTreeMap<Uuid, u64>,
+}
+
+/// The most configurations one day may hold charges of. A configuration's entry stays
+/// for the day when the configuration is removed.
+pub const MAX_DAY_CONFIGURATIONS: usize = 1_024;
+
+impl DayLedger {
+    /// The tokens charged to a configuration.
+    pub fn used_by(&self, id: Uuid) -> u64 {
+        if id == default_id() {
+            let others = self
+                .configurations
+                .values()
+                .fold(0u64, |n, x| n.saturating_add(*x));
+            return self.used.saturating_sub(others);
+        }
+        self.configurations.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Charge `tokens` to a configuration and so to the dataset. `None` on an overflow or
+    /// when the day holds too many configurations.
+    fn charge(&mut self, id: Uuid, tokens: u64) -> Option<()> {
+        let used = self.used.checked_add(tokens)?;
+        if id != default_id() {
+            if !self.configurations.contains_key(&id)
+                && self.configurations.len() >= MAX_DAY_CONFIGURATIONS
+            {
+                return None;
+            }
+            // at most `used`, which did not overflow
+            *self.configurations.entry(id).or_default() += tokens;
+        }
+        self.used = used;
+        Some(())
+    }
+
+    /// Return `tokens` of a configuration's reservation.
+    fn credit(&mut self, id: Uuid, tokens: u64) {
+        self.used = self.used.saturating_sub(tokens);
+        if let Some(n) = self.configurations.get_mut(&id) {
+            *n = n.saturating_sub(tokens);
+        }
+    }
+
+    /// Whether the parts are part of the whole.
+    pub fn check(&self) -> Result<(), String> {
+        let sum = self
+            .configurations
+            .values()
+            .try_fold(0u64, |n, x| n.checked_add(*x));
+        if self.configurations.len() > MAX_DAY_CONFIGURATIONS
+            || sum.is_none_or(|n| n > self.used)
+            || self.configurations.contains_key(&default_id())
+        {
+            return Err("the token ledger divides the day into more than it holds".into());
+        }
+        Ok(())
+    }
 }
 
 /// A reported usage above its reservation.
@@ -138,6 +203,9 @@ pub struct Anomaly {
     pub source: Source,
     pub reserved: u64,
     pub reported: u64,
+    /// the named report configuration whose run it stopped (spec C22b)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<Uuid>,
 }
 
 /// Why an attempt was not admitted.
@@ -198,6 +266,8 @@ struct Inner {
     build_cap: u64,
     build_used: u64,
     day_cap: u64,
+    /// the configuration's own share of the day, in the named form
+    share: Option<u64>,
     anomaly: Option<Anomaly>,
 }
 
@@ -208,12 +278,22 @@ pub struct Ledger {
     day: Arc<Mutex<DayLedger>>,
     today: Box<dyn Fn() -> u64 + Send + Sync>,
     persist: Option<Arc<dyn Persist>>,
+    /// the configuration the run's tokens are charged to
+    configuration: Uuid,
 }
 
 impl Ledger {
     /// Keep the daily ledger and the anomalies through `p`.
     pub fn persisted(mut self, p: Arc<dyn Persist>) -> Ledger {
         self.persist = Some(p);
+        self
+    }
+
+    /// Charge the run to a named configuration, whose own daily cap is `share`. The
+    /// dataset's cap holds over all of them (spec C22b).
+    pub fn for_configuration(mut self, id: Uuid, share: u64) -> Ledger {
+        self.configuration = id;
+        self.inner.get_mut().share = Some(share);
         self
     }
 
@@ -228,11 +308,13 @@ impl Ledger {
                 build_cap: tokens_per_build,
                 build_used: 0,
                 day_cap: tokens_per_day,
+                share: None,
                 anomaly: None,
             }),
             day,
             today: Box::new(today),
             persist: None,
+            configuration: default_id(),
         }
     }
 
@@ -265,7 +347,7 @@ impl Ledger {
         if day.day < today {
             day = DayLedger {
                 day: today,
-                used: 0,
+                ..Default::default()
             };
         }
         let Some(build_used) = inner
@@ -279,14 +361,32 @@ impl Ledger {
                 which: "budget.tokensPerBuild",
             });
         };
-        let Some(day_used) = day.used.checked_add(tokens).filter(|&n| n <= inner.day_cap) else {
+        if day
+            .used
+            .checked_add(tokens)
+            .is_none_or(|n| n > inner.day_cap)
+        {
             return Err(Refusal::Budget {
                 needed: tokens,
                 left: inner.day_cap.saturating_sub(day.used),
                 which: "budget.tokensPerDay",
             });
-        };
-        day.used = day_used;
+        }
+        if let Some(share) = inner.share {
+            let used = day.used_by(self.configuration);
+            if used.checked_add(tokens).is_none_or(|n| n > share) {
+                return Err(Refusal::Budget {
+                    needed: tokens,
+                    left: share.saturating_sub(used),
+                    which: "the configuration's budget.tokensPerDay",
+                });
+            }
+        }
+        if day.charge(self.configuration, tokens).is_none() {
+            return Err(Refusal::Ledger(
+                "the day holds the charges of too many configurations".into(),
+            ));
+        }
         Ok((build_used, day))
     }
 
@@ -294,20 +394,22 @@ impl Ledger {
     /// Release both locks before counting and recheck the full price at reservation.
     fn preflight(&self, output: u64) -> Result<(), Refusal> {
         let inner = self.inner.lock();
-        self.balances(&inner, *self.day.lock(), output).map(drop)
+        self.balances(&inner, self.day.lock().clone(), output)
+            .map(drop)
     }
 
     /// Reserve `tokens` in both budgets at once, or neither.
     fn reserve(&self, tokens: u64) -> Result<u64, Refusal> {
         let mut inner = self.inner.lock();
         let mut day = self.day.lock();
-        let (build_used, next_day) = self.balances(&inner, *day, tokens)?;
+        let (build_used, next_day) = self.balances(&inner, day.clone(), tokens)?;
         if let Some(p) = &self.persist {
             p.day(&next_day).map_err(Refusal::Ledger)?;
         }
+        let reserved_on = next_day.day;
         *day = next_day;
         inner.build_used = build_used;
-        Ok(next_day.day)
+        Ok(reserved_on)
     }
 
     /// [`Ledger::reserve`] for other modules' tests.
@@ -359,7 +461,7 @@ impl Ledger {
             inner.build_used -= credit;
             // a reservation of a day that has ended stays with that day
             if same_day && credit > 0 {
-                d.used = d.used.saturating_sub(credit);
+                d.credit(self.configuration, credit);
                 self.persist_day(&d);
             }
             return;
@@ -367,7 +469,10 @@ impl Ledger {
         let excess = actual - reserved;
         inner.build_used = inner.build_used.saturating_add(excess);
         if same_day || d.day == (self.today)() {
-            d.used = d.used.saturating_add(excess);
+            // reported usage counts even where the ledger has no room to divide it
+            if d.charge(self.configuration, excess).is_none() {
+                d.used = d.used.saturating_add(excess);
+            }
             self.persist_day(&d);
         }
         tracing::warn!(
@@ -382,6 +487,7 @@ impl Ledger {
             source: bound.source,
             reserved,
             reported: actual,
+            configuration: inner.share.map(|_| self.configuration),
         };
         if let Some(p) = &self.persist {
             p.anomaly(&a);

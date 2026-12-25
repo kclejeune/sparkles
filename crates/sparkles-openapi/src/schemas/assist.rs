@@ -1120,6 +1120,7 @@ fn settings(put: &mut dyn FnMut(&str, J)) {
         *"status": closed_schema! { *"valid": boolean(), "error": string() },
         *"etag": string() => "The entity tag of the runtime layer, as in the `ETag` header.",
         "warnings": sref_array("PrefixWarning") => "The `prefixes` kind only: the prefixes that shadow a well-known prefix with another IRI.",
+        "configurations": sref_array("GraphragConfiguration") => "The `graphrag` kind only: the named report configurations with their identities.",
         "recorded": sref("EvidenceRecordedStatus") => "The `evidence` kind only: the recorded evidence settings, protection state and whether they differ from the effective settings.",
     }};
     put_closed! { put, "GateSettings", "Positive limits for previews and merges. The server query limits also apply.", "required-gate-suites" => {
@@ -1283,10 +1284,25 @@ fn graphrag(put: &mut dyn FnMut(&str, J)) {
         *"task": string() => "The id of the waiting task.",
         "confirm": boolean() => "`true` (the default) starts the run, and `false` ends it without sending anything.",
     }};
+    put_obj! { put, "GraphragConfiguration", "A named report configuration.", a => {
+        *"name": string(),
+        *"id": string() => "The identity, a UUID that a rename keeps.",
+        *"revision": string() => "The digest of the configuration's content, which every material change replaces.",
+        *"default": boolean() => "Whether requests that name no configuration read this one.",
+        "enabled": boolean(),
+        "available": boolean() => "Whether the caller may read its reports graph.",
+    }};
+    put_obj! { put, "GraphragMigration", "The report configurations after a migration.", a => {
+        *"dataset": string(),
+        *"migrated": boolean() => "`false` when the configurations were named already.",
+        *"configurations": sref_array("GraphragConfiguration"),
+    }};
     put_obj! { put, "GraphragStatus", "The state of a dataset's community reports.", a => {
         *"dataset": string(),
-        *"enabled": boolean(),
-        *"reportsGraph": string(),
+        *"enabled": boolean() => "`false` as well when a configuration is hidden from the caller or does not exist.",
+        *"reportsGraph": string() => "Empty when a configuration is hidden from the caller or does not exist.",
+        "configuration": sref("GraphragConfiguration") => "The configuration the answer is about, in a dataset with named configurations or when the request names one.",
+        "configurations": sref_array("GraphragConfiguration") => "In a dataset with named configurations, those whose reports the caller may read, and every one for a dataset admin.",
         "refresh": string_enum(&["manual", "auto"]),
         *"available": boolean() => "Whether the caller may read the reports graph. When it is `false`, the answer holds nothing derived from the reports.",
         "reason": string(),
@@ -1299,7 +1315,15 @@ fn graphrag(put: &mut dyn FnMut(&str, J)) {
             "tokens": int(),
             "pending": int() => "The communities the last run left for a later one.",
         },
-        "budget": obj_schema! { "tokensPerBuild": int(), "tokensPerDay": int(), "usedToday": int() => "Absent when the token ledger cannot be read." } => "For a dataset admin only.",
+        "budget": obj_schema! {
+            "tokensPerBuild": int(),
+            "tokensPerDay": int() => "The dataset's cap, which every configuration shares.",
+            "usedToday": int() => "Absent when the token ledger cannot be read.",
+            "configuration": obj_schema! {
+                "tokensPerDay": int(),
+                "usedToday": int() => "Absent when the token ledger cannot be read.",
+            } => "The named configuration's own cap and use within the dataset's.",
+        } => "For a dataset admin only.",
         "anomalies": array(any_object("An accounting anomaly with the pair, the counting source and both figures.")) => "For a dataset admin only.",
         "errors": strings() => "The parts of the answer that could not be read and are left out. Absent when every part was read.",
     }};
@@ -1315,6 +1339,7 @@ fn graphrag(put: &mut dyn FnMut(&str, J)) {
             "memberCount": int(),
             "report": or_null(report_ref),
         }),
+        "configuration": sref("GraphragConfiguration"),
     }};
     put_closed! { put, "GraphragMembershipsRequest", "The nodes whose communities to read, at one level or at every level.", a => {
         *"nodes": strings().max_items(20000),
@@ -1326,6 +1351,7 @@ fn graphrag(put: &mut dyn FnMut(&str, J)) {
         "reportsGraph": string(),
         *"memberships": array(obj_schema! { *"node": string(), *"community": string(), "level": int() }),
         *"communities": array(obj_schema! { *"iri": string(), "level": int(), "memberCount": int(), "title": or_null(string()) }),
+        "configuration": sref("GraphragConfiguration"),
     }};
     put_obj! { put, "GraphragCommunity", "A community with its members, children and report.", a => {
         *"iri": string(),
@@ -1361,6 +1387,7 @@ fn graphrag(put: &mut dyn FnMut(&str, J)) {
                 "decisions": strings() => "Under a review policy, the IRIs of those claims' current decisions.",
             }),
         },
+        "configuration": sref("GraphragConfiguration"),
     }};
     put_closed! { put, "GraphragReviewRequest", "A review of a community report.", a => {
         *"report": string() => "The report's IRI.",
@@ -1369,7 +1396,8 @@ fn graphrag(put: &mut dyn FnMut(&str, J)) {
         "summary": string(),
     }};
     put_obj! { put, "GraphragInbox", "The community reports that wait for review, present when GraphRAG is enabled for the dataset.", a => {
-        *"reportsGraph": string(),
+        *"reportsGraph": string() => "Empty when a named configuration is hidden from the caller.",
+        "configuration": sref("GraphragConfiguration") => "The default configuration, in a dataset with named configurations.",
         *"available": boolean() => "Whether the caller may read the reports graph. When it is `false`, nothing else derived from the reports is listed.",
         "unreviewed": int(),
         "reports": array(obj_schema! {
@@ -1387,5 +1415,6 @@ fn graphrag(put: &mut dyn FnMut(&str, J)) {
         *"report": string(),
         *"status": statuses(),
         "commit": or_null(int()),
+        "configuration": sref("GraphragConfiguration"),
     }};
 }

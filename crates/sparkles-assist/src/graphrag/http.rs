@@ -10,12 +10,18 @@
 //!   for the community colour lens of the graph canvas (spec U10 §2.3).
 //! - `POST /$/graphrag/{ds}/review` sets a report's status, or replaces its title and
 //!   summary with a person's edit.
+//! - `POST /$/graphrag/{ds}/migrate` turns the single form of the settings into named
+//!   configurations (spec C22b).
+//!
+//! Every route but the last takes `?config=NAME` for one of the dataset's report
+//! configurations, and reads the default one without it.
 //!
 //! Everything derived from a reports graph is read through the caller's view bound to
 //! the head snapshot, so a caller for whom the graph is not proven sees no title, member,
 //! count or status of it (§6.4). Such a caller gets `available: false`.
 
 use super::build::{self, Mode};
+use super::configurations::{self, Document};
 use super::guard::gr;
 use super::settings::GraphragSettings;
 use super::store::{self, Status};
@@ -44,6 +50,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/$/graphrag/{ds}/community", get(get_community))
         .route("/$/graphrag/{ds}/memberships", post(post_memberships))
         .route("/$/graphrag/{ds}/review", post(post_review))
+        .route("/$/graphrag/{ds}/migrate", post(post_migrate))
 }
 
 fn bad(m: impl Into<String>) -> crate::http::ApiError {
@@ -57,8 +64,50 @@ fn body<T: Default + serde::de::DeserializeOwned>(b: &[u8]) -> ApiResult<T> {
     serde_json::from_slice(b).map_err(|e| bad(format!("the body: {e}")))
 }
 
-fn settings_of(st: &AppState, ds: &Dataset) -> GraphragSettings {
-    crate::settings::effective(st, ds, &crate::settings::GRAPHRAG)
+/// The report configuration a request names (spec C22b). Without one, a request is for
+/// the default configuration, and never for another one in its place.
+#[derive(Default, Deserialize)]
+struct Selector {
+    config: Option<String>,
+}
+
+/// The configuration an administrator names.
+fn chosen(st: &AppState, ds: &Dataset, q: &Selector) -> ApiResult<GraphragSettings> {
+    configurations::document(st, ds)
+        .select(q.config.as_deref())
+        .ok_or_else(unknown_configuration)
+}
+
+fn unknown_configuration() -> crate::http::ApiError {
+    err_code(
+        StatusCode::NOT_FOUND,
+        "unknown-configuration",
+        "the dataset has no report configuration of that name",
+    )
+}
+
+fn not_enabled() -> crate::http::ApiError {
+    err_code(
+        StatusCode::BAD_REQUEST,
+        "not-enabled",
+        "GraphRAG is not enabled for this dataset; set enabled in its graphrag settings",
+    )
+}
+
+/// The configuration a reader names, when its reports graph is proven for them. A name
+/// that no configuration has and one of a hidden configuration give the same `None`.
+fn readable(st: &AppState, ds: &Dataset, p: &Principal, q: &Selector) -> Option<GraphragSettings> {
+    configurations::document(st, ds)
+        .select(q.config.as_deref())
+        .filter(|s| proven(ds, p, &s.reports_graph))
+}
+
+/// Add the configuration `s` to an answer about its reports, in the named form or when
+/// the request named it.
+fn name_configuration(out: &mut Value, s: &GraphragSettings, q: &Selector) {
+    if s.identity.is_named() || q.config.is_some() {
+        out["configuration"] = s.identity.json();
+    }
 }
 
 /// Log why a part of an answer is missing and name it in the answer's `errors`.
@@ -84,7 +133,7 @@ fn ledger_of(
     Ok(match owner.store.root() {
         Some(db) => {
             let l = super::ledger::DatasetLedger::open(db)?;
-            let day = *l.day.lock();
+            let day = l.day.lock().clone();
             (day, l.anomalies())
         }
         None => (
@@ -158,24 +207,27 @@ async fn post_build(
     st: State<Arc<AppState>>,
     path: Path<String>,
     p: Extension<Principal>,
+    q: Query<Selector>,
     b: AdminBody,
 ) -> ApiResult<Response> {
-    start(st, path, p, b, Mode::Build).await
+    start(st, path, p, q, b, Mode::Build).await
 }
 
 async fn post_refresh(
     st: State<Arc<AppState>>,
     path: Path<String>,
     p: Extension<Principal>,
+    q: Query<Selector>,
     b: AdminBody,
 ) -> ApiResult<Response> {
-    start(st, path, p, b, Mode::Refresh).await
+    start(st, path, p, q, b, Mode::Refresh).await
 }
 
 async fn start(
     State(st): State<Arc<AppState>>,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    Query(q): Query<Selector>,
     AdminBody(b): AdminBody,
     mode: Mode,
 ) -> ApiResult<Response> {
@@ -187,13 +239,9 @@ async fn start(
     }
     let ds = dataset(&st, &name)?;
     let b: BuildBody = body(&b)?;
-    let settings = settings_of(&st, &ds);
+    let settings = chosen(&st, &ds, &q)?;
     if !settings.enabled {
-        return Err(err_code(
-            StatusCode::BAD_REQUEST,
-            "not-enabled",
-            "GraphRAG is not enabled for this dataset; set enabled in its graphrag settings",
-        ));
+        return Err(not_enabled());
     }
     settings
         .check()
@@ -223,10 +271,13 @@ fn yes() -> bool {
     true
 }
 
+/// Answer a waiting run. The run was started for one configuration and keeps it, so a
+/// `config` only checks that the task is of that configuration.
 async fn post_confirm(
     State(st): State<Arc<AppState>>,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    Query(q): Query<Selector>,
     AdminBody(b): AdminBody,
 ) -> ApiResult<Response> {
     if !p.can(&name, Level::Admin) {
@@ -237,7 +288,11 @@ async fn post_confirm(
     if b.task.is_empty() {
         return Err(bad("task names the waiting build"));
     }
-    if !crate::graphrag::runtime(&st).answer(&ds.name, &b.task, b.confirm) {
+    let configuration = match q.config {
+        Some(_) => Some(chosen(&st, &ds, &q)?.identity.id),
+        None => None,
+    };
+    if !crate::graphrag::runtime(&st).answer_of(&ds.name, configuration, &b.task, b.confirm) {
         return Err(err_code(
             StatusCode::CONFLICT,
             "not-waiting",
@@ -245,6 +300,88 @@ async fn post_confirm(
         ));
     }
     Ok(Json(json!({ "task": b.task, "confirmed": b.confirm })).into_response())
+}
+
+/// `POST /$/graphrag/{ds}/migrate`: write the dataset's single form as the named form
+/// with one configuration, `default`, which keeps its identity, its build state, its
+/// reports graph and the day's charges (spec C22b §5). It replaces one settings file, so
+/// an interruption leaves either form whole. It calls no model.
+async fn post_migrate(
+    State(st): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Response> {
+    if st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    if !p.can(&name, Level::Admin) {
+        return Err(err(StatusCode::FORBIDDEN, "dataset admin required"));
+    }
+    let ds = dataset(&st, &name)?;
+    let (st2, ds2) = (st.clone(), ds.clone());
+    let cur = blocking(move || {
+        Ok(crate::settings::resolved(
+            &st2,
+            &ds2,
+            &crate::settings::GRAPHRAG,
+        ))
+    })
+    .await?;
+    let answer = |migrated: bool, d: &Document| {
+        let list: Vec<Value> = d.all().iter().map(|s| s.identity.json()).collect();
+        Json(json!({ "dataset": ds.name, "migrated": migrated, "configurations": list }))
+            .into_response()
+    };
+    cur.status
+        .clone()
+        .map_err(|m| err_code(StatusCode::BAD_REQUEST, "invalid-settings", m))?;
+    let doc: Document = serde_json::from_value(cur.effective.clone())
+        .map_err(|e| err_code(StatusCode::BAD_REQUEST, "invalid-settings", e.to_string()))?;
+    let Some(next) = doc.migrated() else {
+        return Ok(answer(false, &doc));
+    };
+    if cur.declared.as_object().is_some_and(|m| !m.is_empty()) {
+        return Err(err_code(
+            StatusCode::CONFLICT,
+            "declared-settings",
+            "the settings file declares graphrag settings of this dataset; write its configurations there",
+        ));
+    }
+    if !doc.select(None).is_some_and(|s| s.enabled) {
+        return Err(not_enabled());
+    }
+    if let Some(id) = st.active_task(build::TASK_KIND, &ds.name) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!(
+                "a {} task of /{name} is queued or running (task {id}), which the migration would stop",
+                build::TASK_KIND
+            ),
+        ));
+    }
+    let body = serde_json::to_vec(&next)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // a settings change since the read is refused instead of overwritten
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::IF_MATCH,
+        cur.etag.parse().map_err(|_| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the settings have no tag",
+            )
+        })?,
+    );
+    crate::settings::http::write(
+        st.clone(),
+        ds.clone(),
+        &crate::settings::GRAPHRAG,
+        crate::settings::http::Write::Put(body.into()),
+        &headers,
+        p.id(),
+    )
+    .await?;
+    Ok(answer(true, &next))
 }
 
 /// The reports of a graph by status, as the caller reads them.
@@ -266,15 +403,41 @@ fn statuses(ds: &Dataset, opts: &QueryOptions, graph: &str) -> ApiResult<BTreeMa
     Ok(out)
 }
 
+/// Why a status has no reports.
+const UNAVAILABLE: &str = "the reports are not available to this caller, whose access does not cover everything the build read";
+
 async fn get_status(
     State(st): State<Arc<AppState>>,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    Query(q): Query<Selector>,
 ) -> ApiResult<Response> {
     let ds = dataset(&st, &name)?;
     let st2 = st.clone();
     let v = blocking(move || {
-        let s = settings_of(&st2, &ds);
+        let doc = configurations::document(&st2, &ds);
+        let admin = p.can(&ds.name, Level::Admin);
+        let found = doc.select(q.config.as_deref());
+        let visible = found
+            .as_ref()
+            .is_some_and(|s| proven(&ds, &p, &s.reports_graph));
+        // an answer that differed between a hidden configuration and none would tell a
+        // reader that the hidden one exists
+        if !visible && !admin && (doc.is_named() || q.config.is_some()) {
+            // the members that every answer has say nothing here
+            let mut out = json!({
+                "dataset": ds.name,
+                "enabled": false,
+                "reportsGraph": "",
+                "available": false,
+                "reason": UNAVAILABLE,
+            });
+            if doc.is_named() {
+                out["configurations"] = listed(&doc, &ds, &p, admin);
+            }
+            return Ok(out);
+        }
+        let s = found.ok_or_else(unknown_configuration)?;
         let graph = s.reports_graph.clone();
         let mut out = json!({
             "dataset": ds.name,
@@ -282,9 +445,13 @@ async fn get_status(
             "reportsGraph": graph,
             "refresh": s.refresh.mode,
         });
-        if !proven(&ds, &p, &graph) {
+        name_configuration(&mut out, &s, &q);
+        if doc.is_named() {
+            out["configurations"] = listed(&doc, &ds, &p, admin);
+        }
+        if !visible {
             out["available"] = false.into();
-            out["reason"] = "the reports are not available to this caller, whose access does not cover everything the build read".into();
+            out["reason"] = UNAVAILABLE.into();
             return Ok(out);
         }
         out["available"] = true.into();
@@ -302,15 +469,12 @@ async fn get_status(
             }
         }
         out["levels"] = levels.into();
-        let state = match ds.store.root() {
-            Some(db) => match super::state::BuildState::load(db) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    report_error(&mut out, &ds, STATE_UNREADABLE, &e.to_string());
-                    None
-                }
-            },
-            None => Some(crate::graphrag::runtime(&st2).state(super::runtime::owner_id(&ds))),
+        let state = match build::state_for(&st2, &ds, s.identity.id) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                report_error(&mut out, &ds, STATE_UNREADABLE, &e);
+                None
+            }
         };
         // the record of the last run says what that run read: it shows only for the
         // configured graph, and to a restricted caller only while the run's footprint is
@@ -328,24 +492,34 @@ async fn get_status(
                 "pending": b.pending.len(),
             });
         }
-        if p.can(&ds.name, Level::Admin) {
+        if admin {
             let used = match ledger_of(&st2, &ds) {
                 Ok((day, anomalies)) => {
                     out["anomalies"] = serde_json::to_value(anomalies).unwrap_or_default();
-                    Some(if day.day == build::today() { day.used } else { 0 })
+                    let today = day.day == build::today();
+                    let used = |n: u64| if today { n } else { 0 };
+                    Some((used(day.used), used(day.used_by(s.identity.id))))
                 }
                 Err(e) => {
                     report_error(&mut out, &ds, LEDGER_UNREADABLE, &e);
                     None
                 }
             };
+            // the day's budget belongs to the dataset, and in the named form each
+            // configuration has a cap of its own within it
             out["budget"] = json!({
                 "tokensPerBuild": s.budget.tokens_per_build,
-                "tokensPerDay": s.budget.tokens_per_day,
+                "tokensPerDay": s.identity.dataset_tokens_per_day.unwrap_or(s.budget.tokens_per_day),
             });
+            if s.identity.is_named() {
+                out["budget"]["configuration"] = json!({ "tokensPerDay": s.budget.tokens_per_day });
+            }
             // left out when it is not known, since the member is an integer
-            if let Some(used) = used {
-                out["budget"]["usedToday"] = json!(used);
+            if let Some((dataset, own)) = used {
+                out["budget"]["usedToday"] = json!(dataset);
+                if s.identity.is_named() {
+                    out["budget"]["configuration"]["usedToday"] = json!(own);
+                }
             }
         }
         Ok(out)
@@ -354,19 +528,37 @@ async fn get_status(
     Ok(Json(v).into_response())
 }
 
+/// The configurations a caller may know of: every one for an administrator, and for
+/// another reader those whose reports are proven for them.
+fn listed(doc: &Document, ds: &Dataset, p: &Principal, admin: bool) -> Value {
+    doc.all()
+        .iter()
+        .filter_map(|s| {
+            let available = proven(ds, p, &s.reports_graph);
+            (admin || available).then(|| {
+                let mut v = s.identity.json();
+                v["enabled"] = s.enabled.into();
+                v["available"] = available.into();
+                v
+            })
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
 async fn get_communities(
     State(st): State<Arc<AppState>>,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    Query(config): Query<Selector>,
 ) -> ApiResult<Response> {
     let ds = dataset(&st, &name)?;
     let st2 = st.clone();
     let v = blocking(move || {
-        let s = settings_of(&st2, &ds);
-        let graph = s.reports_graph;
-        if !proven(&ds, &p, &graph) {
+        let Some(s) = readable(&st2, &ds, &p, &config) else {
             return Ok(json!({ "available": false, "communities": [] }));
-        }
+        };
+        let graph = &s.reports_graph;
         let opts = caller_options(&st, &ds, &p);
         let q = format!(
             "SELECT ?c ?l ?parent ?n ?r ?title ?status ?rating WHERE {{ GRAPH <{graph}> {{ ?c a <{community}> ; <{level}> ?l ; <{count}> ?n . OPTIONAL {{ ?c <{broader}> ?parent }} OPTIONAL {{ ?c <{report}> ?r . OPTIONAL {{ ?r <{label}> ?title }} OPTIONAL {{ ?r <{status}> ?status }} OPTIONAL {{ ?r <{rating}> ?rating }} }} }} }} ORDER BY ?l DESC(?rating) ?c LIMIT 100000",
@@ -396,7 +588,9 @@ async fn get_communities(
                 })
             })
             .collect();
-        Ok(json!({ "available": true, "reportsGraph": graph, "communities": list }))
+        let mut out = json!({ "available": true, "reportsGraph": graph, "communities": list });
+        name_configuration(&mut out, &s, &config);
+        Ok(out)
     })
     .await?;
     Ok(Json(v).into_response())
@@ -405,6 +599,7 @@ async fn get_communities(
 #[derive(Deserialize)]
 struct CommunityQuery {
     iri: String,
+    config: Option<String>,
 }
 
 /// The most members listed for one community.
@@ -420,12 +615,10 @@ async fn get_community(
     let c = oxrdf::NamedNode::new(q.iri.as_str()).map_err(|_| bad("iri is not an IRI"))?;
     let st2 = st.clone();
     let v = blocking(move || {
-        let s = settings_of(&st2, &ds);
-        let graph = s.reports_graph;
         let none = || err(StatusCode::NOT_FOUND, "no such community");
-        if !proven(&ds, &p, &graph) {
-            return Err(none());
-        }
+        let config = Selector { config: q.config };
+        let s = readable(&st2, &ds, &p, &config).ok_or_else(none)?;
+        let graph = &s.reports_graph;
         let opts = caller_options(&st, &ds, &p);
         let head = rows(
             &ds,
@@ -478,8 +671,9 @@ async fn get_community(
         .collect();
         out["children"] = children.into();
         if let Some(rep) = iri(&h[4]) {
-            out["report"] = report_json(&ds, &opts, &graph, &rep)?;
+            out["report"] = report_json(&ds, &opts, graph, &rep)?;
         }
+        name_configuration(&mut out, &s, &config);
         Ok(out)
     })
     .await?;
@@ -506,6 +700,7 @@ async fn post_memberships(
     State(st): State<Arc<AppState>>,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    Query(config): Query<Selector>,
     QueryBody(b): QueryBody,
 ) -> ApiResult<Response> {
     let ds = dataset(&st, &name)?;
@@ -538,10 +733,10 @@ async fn post_memberships(
     }
     let st2 = st.clone();
     let v = blocking(move || {
-        let graph = settings_of(&st2, &ds).reports_graph;
-        if !proven(&ds, &p, &graph) {
+        let Some(s) = readable(&st2, &ds, &p, &config) else {
             return Ok(json!({ "available": false, "memberships": [], "communities": [] }));
-        }
+        };
+        let graph = &s.reports_graph;
         let opts = caller_options(&st, &ds, &p);
         let level = req
             .level
@@ -584,12 +779,14 @@ async fn post_memberships(
                 }));
             }
         }
-        Ok(json!({
+        let mut out = json!({
             "available": true,
             "reportsGraph": graph,
             "memberships": memberships,
             "communities": list,
-        }))
+        });
+        name_configuration(&mut out, &s, &config);
+        Ok(out)
     })
     .await?;
     Ok(Json(v).into_response())
@@ -725,6 +922,7 @@ async fn post_review(
     State(st): State<Arc<AppState>>,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    Query(config): Query<Selector>,
     AdminBody(b): AdminBody,
 ) -> ApiResult<Response> {
     if st.read_only {
@@ -765,12 +963,9 @@ async fn post_review(
     let author = crate::http::author(&p);
     let st2 = st.clone();
     let v = blocking(move || {
-        let s = settings_of(&st2, &ds);
-        let graph = s.reports_graph.clone();
         let none = || err(StatusCode::NOT_FOUND, "no such report");
-        if !proven(&ds, &p, &graph) {
-            return Err(none());
-        }
+        let s = readable(&st2, &ds, &p, &config).ok_or_else(none)?;
+        let graph = s.reports_graph.clone();
         // only an unrestricted writer writes a guarded graph (§6.2): a restricted one
         // could otherwise write past its grants, or copy a report it sees only in part
         // a read-only grant on the update endpoint also has no restrictions, so the
@@ -827,16 +1022,19 @@ async fn post_review(
         let counts = statuses(&ds, &QueryOptions::default(), &graph)?;
         crate::graphrag::runtime(&st2)
             .update_if_live(&st2, &ds.name, super::runtime::owner_id(&ds), |f| {
-                f.reports = Status::ALL
+                let reports = Status::ALL
                     .iter()
                     .map(|s| (s.as_str(), counts.get(s.as_str()).copied().unwrap_or(0)))
                     .collect();
+                f.set(s.identity.id, reports, None);
             });
-        Ok(json!({
+        let mut out = json!({
             "report": b.report,
             "status": status.as_str(),
             "commit": stats.commit.map(|c| c.commit.seq),
-        }))
+        });
+        name_configuration(&mut out, &s, &config);
+        Ok(out)
     })
     .await?;
     Ok(Json(v).into_response())
@@ -978,14 +1176,22 @@ const MAX_INBOX_REPORTS: usize = 50;
 /// The `communities` member of the review inbox (§2.3): the current unreviewed reports,
 /// for a caller for whom the reports graph is proven, and for a dataset admin the
 /// accounting anomalies (§3.5). A part that cannot be read is left out and named in
-/// `errors`. `None` when GraphRAG is off for the dataset.
+/// `errors`. `None` when GraphRAG is off for the dataset. It reads the default report
+/// configuration.
 pub fn inbox_member(st: &AppState, ds: &Dataset, p: &Principal) -> Option<Value> {
-    let s = settings_of(st, ds);
+    let s = configurations::selected(st, ds);
     if !s.enabled {
         return None;
     }
-    let mut out = json!({ "reportsGraph": s.reports_graph });
-    if p.can(&ds.name, Level::Admin) {
+    let admin = p.can(&ds.name, Level::Admin);
+    let proven = proven(ds, p, &s.reports_graph);
+    let mut out = json!({ "reportsGraph": "" });
+    // a reader learns of a named configuration only from reports they may read
+    if proven || admin || !s.identity.is_named() {
+        out["reportsGraph"] = s.reports_graph.clone().into();
+        name_configuration(&mut out, &s, &Selector::default());
+    }
+    if admin {
         match ledger_of(st, ds) {
             Ok((_, anomalies)) => {
                 out["anomalies"] = serde_json::to_value(anomalies).unwrap_or_default();
@@ -993,7 +1199,7 @@ pub fn inbox_member(st: &AppState, ds: &Dataset, p: &Principal) -> Option<Value>
             Err(e) => report_error(&mut out, ds, LEDGER_UNREADABLE, &e),
         }
     }
-    if !proven(ds, p, &s.reports_graph) {
+    if !proven {
         out["available"] = false.into();
         return Some(out);
     }

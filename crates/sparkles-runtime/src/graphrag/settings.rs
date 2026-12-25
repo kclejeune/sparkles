@@ -1,10 +1,10 @@
-//! The `graphrag` settings of a dataset (spec C22 §2.1), kept in `<db>/graphrag.json`.
+//! The settings of one report configuration (spec C22 §2.1), kept in
+//! `<db>/graphrag.json`, alone or in the named form of [`super::configurations`].
 //!
 //! The file carries the settings layer's `format` member, registered in
 //! `sparkles::formats`, so a file of a newer format is refused rather than misread.
 //! Every number has a range so that a build cannot be asked for unbounded work.
 
-use crate::settings::{Providers, Typed};
 use serde::{Deserialize, Serialize};
 
 /// The file in a dataset's directory that keeps the runtime layer.
@@ -24,6 +24,9 @@ pub const MEMBERS: &[&str] = &[
     "refresh",
     "budget",
     "reviewPolicy",
+    // the named form of spec C22b
+    "configurations",
+    "defaultConfiguration",
 ];
 
 /// The namespace of reports graphs. Every graph under it is guarded by the disclosure
@@ -243,6 +246,9 @@ pub struct GraphragSettings {
     /// the reports read (spec C25, "Reports on accepted evidence")
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_policy: Option<String>,
+    /// the configuration these settings are of (spec C22b)
+    #[serde(skip)]
+    pub identity: super::configurations::Identity,
 }
 
 impl Default for GraphragSettings {
@@ -260,6 +266,7 @@ impl Default for GraphragSettings {
             refresh: Refresh::default(),
             budget: Budget::default(),
             review_policy: None,
+            identity: Default::default(),
         }
     }
 }
@@ -377,12 +384,6 @@ impl GraphragSettings {
     }
 }
 
-impl Typed for GraphragSettings {
-    fn validate(&self, _providers: Providers) -> Result<(), String> {
-        self.check()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,8 +440,8 @@ mod tests {
 
     #[test]
     fn newer_formats_are_refused() {
-        assert!(sparkles::formats::check_settings(GRAPHRAG_FILE, &json!({ "format": 1 })).is_ok());
-        let e = sparkles::formats::check_settings(GRAPHRAG_FILE, &json!({ "format": 2 }))
+        assert!(sparkles::formats::check_settings(GRAPHRAG_FILE, &json!({ "format": 2 })).is_ok());
+        let e = sparkles::formats::check_settings(GRAPHRAG_FILE, &json!({ "format": 3 }))
             .unwrap_err()
             .to_string();
         assert!(e.contains("newer release"), "{e}");

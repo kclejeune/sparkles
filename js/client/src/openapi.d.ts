@@ -1273,7 +1273,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Read the state of the community reports
-         * @description The settings in force, the reports by status, the communities by level and the last build. A caller for whom the reports graph is not proven gets `available: false` and nothing derived from the reports. A dataset admin also gets the budget and the accounting anomalies.
+         * @description The settings in force, the reports by status, the communities by level and the last build. A caller for whom the reports graph is not proven gets `available: false` and nothing derived from the reports. A dataset admin also gets the budget and the accounting anomalies. A dataset with named configurations lists those whose reports the caller may read. A configuration that is hidden from the caller answers as one that does not exist.
          */
         get: operations["getGraphrag"];
         put?: never;
@@ -1335,7 +1335,7 @@ export interface paths {
         put?: never;
         /**
          * Answer a build's estimate
-         * @description Confirms or refuses the estimate of a task that waits for it. Needs `admin` on the dataset.
+         * @description Confirms or refuses the estimate of a task that waits for it. The task keeps the report configuration it was started for, and a `config` that names another one is a `409`. Needs `admin` on the dataset.
          */
         post: operations["confirmGraphrag"];
         delete?: never;
@@ -1353,6 +1353,21 @@ export interface paths {
          * @description The communities of the reports graph that hold each listed node, at the given level or at every level, with each community's member count and report title. Read on main only and through the caller's view. A caller for whom the reports graph is not proven, or a request on a branch, gets `available: false`.
          */
         post: operations["listCommunityMemberships"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/graphrag/{ds}/migrate": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Name the report configurations
+         * @description Turns the dataset's GraphRAG settings into named configurations with the present one as `default`, which keeps its reports, build state and daily charges. A dataset whose configurations are named already is left alone. Calls no model. Settings that the settings file declares are a `409` with `declared-settings`. Needs `admin` on the dataset.
+         */
+        post: operations["migrateGraphrag"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3846,7 +3861,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Get every settings kind
-         * @description Each kind's effective object with its layers, sources and locks. The `evidence` kind is included only for callers with `admin` on the dataset.
+         * @description Each kind's effective object with its layers, sources and locks. The `evidence` kind is included only for callers with `admin` on the dataset, and so is the `graphrag` kind when it names report configurations.
          */
         get: operations["getDatasetSettings"];
         put?: never;
@@ -3876,7 +3891,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Get a settings kind
-         * @description The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. The `gate` kind reports the effective `GateSettings`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.
+         * @description The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. So does the `graphrag` kind when it names report configurations. The `gate` kind reports the effective `GateSettings`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.
          */
         get: operations["getSettings"];
         /**
@@ -9949,6 +9964,7 @@ export interface components {
                     title?: string;
                 } | null;
             }[];
+            configuration?: components["schemas"]["GraphragConfiguration"];
             reportsGraph?: string;
         };
         /** @description A community with its members, children and report. */
@@ -9957,6 +9973,7 @@ export interface components {
                 iri: string;
                 title?: string | null;
             }[];
+            configuration?: components["schemas"]["GraphragConfiguration"];
             factCount?: number;
             iri: string;
             level?: number;
@@ -10005,6 +10022,19 @@ export interface components {
                 title?: string | null;
             };
         };
+        /** @description A named report configuration. */
+        GraphragConfiguration: {
+            /** @description Whether the caller may read its reports graph. */
+            available?: boolean;
+            /** @description Whether requests that name no configuration read this one. */
+            default: boolean;
+            enabled?: boolean;
+            /** @description The identity, a UUID that a rename keeps. */
+            id: string;
+            name: string;
+            /** @description The digest of the configuration's content, which every material change replaces. */
+            revision: string;
+        };
         /** @description The answer to a build's estimate. */
         GraphragConfirmRequest: {
             /** @description `true` (the default) starts the run, and `false` ends it without sending anything. */
@@ -10020,6 +10050,8 @@ export interface components {
             }[];
             /** @description Whether the caller may read the reports graph. When it is `false`, nothing else derived from the reports is listed. */
             available: boolean;
+            /** @description The default configuration, in a dataset with named configurations. */
+            configuration?: components["schemas"]["GraphragConfiguration"];
             /** @description The parts of the answer that could not be read and are left out. Absent when every part was read. */
             errors?: string[];
             /** @description Up to 50 unreviewed reports, highest rating first. */
@@ -10030,6 +10062,7 @@ export interface components {
                 report: string;
                 title?: string | null;
             }[];
+            /** @description Empty when a named configuration is hidden from the caller. */
             reportsGraph: string;
             truncated?: boolean;
             unreviewed?: number;
@@ -10043,6 +10076,7 @@ export interface components {
                 memberCount?: number;
                 title?: string | null;
             }[];
+            configuration?: components["schemas"]["GraphragConfiguration"];
             memberships: {
                 community: string;
                 level?: number;
@@ -10056,6 +10090,13 @@ export interface components {
             level?: number;
             nodes: string[];
         };
+        /** @description The report configurations after a migration. */
+        GraphragMigration: {
+            configurations: components["schemas"]["GraphragConfiguration"][];
+            dataset: string;
+            /** @description `false` when the configurations were named already. */
+            migrated: boolean;
+        };
         /** @description A review of a community report. */
         GraphragReviewRequest: {
             /** @description The report's IRI. */
@@ -10068,6 +10109,7 @@ export interface components {
         };
         GraphragReviewResult: {
             commit?: number | null;
+            configuration?: components["schemas"]["GraphragConfiguration"];
             report: string;
             /** @enum {string} */
             status: "unreviewed" | "reviewed" | "rejected" | "stale" | "failed";
@@ -10082,12 +10124,24 @@ export interface components {
             available: boolean;
             /** @description For a dataset admin only. */
             budget?: {
+                /** @description The named configuration's own cap and use within the dataset's. */
+                configuration?: {
+                    tokensPerDay?: number;
+                    /** @description Absent when the token ledger cannot be read. */
+                    usedToday?: number;
+                };
                 tokensPerBuild?: number;
+                /** @description The dataset's cap, which every configuration shares. */
                 tokensPerDay?: number;
                 /** @description Absent when the token ledger cannot be read. */
                 usedToday?: number;
             };
+            /** @description The configuration the answer is about, in a dataset with named configurations or when the request names one. */
+            configuration?: components["schemas"]["GraphragConfiguration"];
+            /** @description In a dataset with named configurations, those whose reports the caller may read, and every one for a dataset admin. */
+            configurations?: components["schemas"]["GraphragConfiguration"][];
             dataset: string;
+            /** @description `false` as well when a configuration is hidden from the caller or does not exist. */
             enabled: boolean;
             /** @description The parts of the answer that could not be read and are left out. Absent when every part was read. */
             errors?: string[];
@@ -10111,6 +10165,7 @@ export interface components {
             reports?: {
                 [key: string]: number;
             };
+            /** @description Empty when a configuration is hidden from the caller or does not exist. */
             reportsGraph: string;
         };
         /** @description The recorded changes that match a history query, in N-Triples syntax. */
@@ -15411,6 +15466,8 @@ export interface components {
         SettingsKind: {
             /** @description The index settings inherited from the selected generation, server invocation and declared settings before runtime overrides. */
             base?: components["schemas"]["IndexSettings"];
+            /** @description The `graphrag` kind only: the named report configurations with their identities. */
+            configurations?: components["schemas"]["GraphragConfiguration"][];
             dataset: string;
             /** @description The settings file's `defaults` and dataset entry for this kind, merged. */
             declared: {
@@ -22295,7 +22352,10 @@ export interface operations {
     };
     getGraphrag: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place. */
+                config?: string;
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -22322,7 +22382,10 @@ export interface operations {
     };
     buildGraphrag: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place. */
+                config?: string;
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -22356,7 +22419,10 @@ export interface operations {
     };
     listCommunities: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place. */
+                config?: string;
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -22386,6 +22452,8 @@ export interface operations {
             query?: {
                 /** @description The community's IRI. */
                 iri?: string;
+                /** @description The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place. */
+                config?: string;
             };
             header?: never;
             path: {
@@ -22414,7 +22482,10 @@ export interface operations {
     };
     confirmGraphrag: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The name of the report configuration the task has to be of. Without it, the task alone decides. */
+                config?: string;
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -22445,7 +22516,10 @@ export interface operations {
     };
     listCommunityMemberships: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place. */
+                config?: string;
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -22476,9 +22550,42 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
-    refreshGraphrag: {
+    migrateGraphrag: {
         parameters: {
             query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The configurations. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GraphragMigration"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
+    refreshGraphrag: {
+        parameters: {
+            query?: {
+                /** @description The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place. */
+                config?: string;
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -22512,7 +22619,10 @@ export interface operations {
     };
     reviewCommunityReport: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place. */
+                config?: string;
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */

@@ -584,6 +584,9 @@ pub(super) fn assist(p: &mut Paths) {
             .errors(&[400, 403, 404, 408, 413, 507]);
     }}
 
+    let graphrag_config = |o: Op| {
+        o.q_str("config", "The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place.")
+    };
     routes! { p, tag = "Datasets" => {
         GET "/$/assistant/{ds}" => "getAssistantSettings", "Get the assistant settings"
             .doc("The dataset's effective assistant settings with a `status` that says whether asking works, and why not when it does not.")
@@ -591,8 +594,9 @@ pub(super) fn assist(p: &mut Paths) {
             .ok("The settings and their status.", "AssistantSettings");
 
         GET "/$/graphrag/{ds}" => "getGraphrag", "Read the state of the community reports"
-            .doc("The settings in force, the reports by status, the communities by level and the last build. A caller for whom the reports graph is not proven gets `available: false` and nothing derived from the reports. A dataset admin also gets the budget and the accounting anomalies.")
+            .doc("The settings in force, the reports by status, the communities by level and the last build. A caller for whom the reports graph is not proven gets `available: false` and nothing derived from the reports. A dataset admin also gets the budget and the accounting anomalies. A dataset with named configurations lists those whose reports the caller may read. A configuration that is hidden from the caller answers as one that does not exist.")
             .see("graphrag")
+            .pipe(graphrag_config)
             .ok("The state.", "GraphragStatus")
             .errors(&[404]);
     }}
@@ -615,6 +619,7 @@ pub(super) fn assist(p: &mut Paths) {
             op(POST, path, id, "Datasets", summary)
                 .doc(&format!("Starts a task of kind `graphrag` that {what}. Without `confirm` the task records its estimate in its `detail` and waits for `POST /$/graphrag/{{ds}}/confirm`. Needs `admin` on the dataset, and GraphRAG enabled in its settings."))
                 .see("graphrag")
+                .pipe(graphrag_config)
                 .json_opt("GraphragBuildRequest")
                 .accepted("The task.", "Task")
                 .errors(&[400, 403, 404, 409, 503]),
@@ -623,30 +628,40 @@ pub(super) fn assist(p: &mut Paths) {
 
     routes! { p, tag = "Datasets", see = "graphrag" => {
         POST "/$/graphrag/{ds}/confirm" => "confirmGraphrag", "Answer a build's estimate"
-            .doc("Confirms or refuses the estimate of a task that waits for it. Needs `admin` on the dataset.")
+            .doc("Confirms or refuses the estimate of a task that waits for it. The task keeps the report configuration it was started for, and a `config` that names another one is a `409`. Needs `admin` on the dataset.")
+            .q_str("config", "The name of the report configuration the task has to be of. Without it, the task alone decides.")
             .json_req("GraphragConfirmRequest")
             .resp("200", "The answer was recorded.", None)
             .errors(&[400, 403, 404, 409]);
 
+        POST "/$/graphrag/{ds}/migrate" => "migrateGraphrag", "Name the report configurations"
+            .doc("Turns the dataset's GraphRAG settings into named configurations with the present one as `default`, which keeps its reports, build state and daily charges. A dataset whose configurations are named already is left alone. Calls no model. Settings that the settings file declares are a `409` with `declared-settings`. Needs `admin` on the dataset.")
+            .ok("The configurations.", "GraphragMigration")
+            .errors(&[400, 403, 404, 409, 412]);
+
         GET "/$/graphrag/{ds}/communities" => "listCommunities", "List the communities"
             .doc("The communities of the reports graph with their reports' titles, statuses and ratings, read through the caller's view.")
+            .pipe(graphrag_config)
             .ok("The communities.", "GraphragCommunities")
             .errors(&[404]);
 
         GET "/$/graphrag/{ds}/community" => "getCommunity", "Read a community and its report"
             .q_str("iri", "The community's IRI.")
+            .pipe(graphrag_config)
             .doc("A community with its members, its children and its report with findings and citations, read through the caller's view. A community the caller may not read is a `404`.")
             .ok("The community.", "GraphragCommunity")
             .errors(&[400, 404]);
 
         POST "/$/graphrag/{ds}/memberships" => "listCommunityMemberships", "Read the communities of nodes"
             .doc("The communities of the reports graph that hold each listed node, at the given level or at every level, with each community's member count and report title. Read on main only and through the caller's view. A caller for whom the reports graph is not proven, or a request on a branch, gets `available: false`.")
+            .pipe(graphrag_config)
             .json_req("GraphragMembershipsRequest")
             .ok("The memberships.", "GraphragMemberships")
             .errors(&[400, 404, 413]);
 
         POST "/$/graphrag/{ds}/review" => "reviewCommunityReport", "Review a community report"
             .doc("Sets a report's status to `reviewed` or `rejected`, or supersedes it with a person's edit of its title or summary. Needs `write` on the dataset and a reports graph the caller may read.")
+            .pipe(graphrag_config)
             .json_req("GraphragReviewRequest")
             .ok("The review.", "GraphragReviewResult")
             .errors(&[400, 403, 404]);
@@ -675,7 +690,7 @@ pub(super) fn assist(p: &mut Paths) {
     };
     routes! { p, tag = "Datasets", see = "settings" => {
         GET "/$/settings/{ds}" => "getDatasetSettings", "Get every settings kind"
-            .doc("Each kind's effective object with its layers, sources and locks. The `evidence` kind is included only for callers with `admin` on the dataset.")
+            .doc("Each kind's effective object with its layers, sources and locks. The `evidence` kind is included only for callers with `admin` on the dataset, and so is the `graphrag` kind when it names report configurations.")
             .ok("The kinds.", "DatasetSettings")
             .errors(&[503]);
 
@@ -687,7 +702,7 @@ pub(super) fn assist(p: &mut Paths) {
             .errors(&[400, 403, 404]);
 
         GET "/$/settings/{ds}/{kind}" => "getSettings", "Get a settings kind"
-            .doc("The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. The `gate` kind reports the effective `GateSettings`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.")
+            .doc("The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. So does the `graphrag` kind when it names report configurations. The `gate` kind reports the effective `GateSettings`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.")
             .ok("The kind.", "SettingsKind")
             .errors(&[401, 403, 404, 503])
             .pipe(index_branch);

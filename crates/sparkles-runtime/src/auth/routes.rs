@@ -211,6 +211,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/graphrag/{ds}/community", &["GET"]),
     ("/$/graphrag/{ds}/memberships", &["POST"]),
     ("/$/graphrag/{ds}/review", &["POST"]),
+    ("/$/graphrag/{ds}/migrate", &["POST"]),
     // layered dataset settings (C19 §6)
     ("/$/settings", &["GET"]),
     ("/$/settings/{ds}", &["GET"]),
@@ -629,7 +630,10 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/graphrag/{ds}/community"
         | "/$/graphrag/{ds}/memberships" => Dataset(Read),
         // a build sends the dataset to a provider and spends the dataset's budget
-        "/$/graphrag/{ds}/build" | "/$/graphrag/{ds}/refresh" | "/$/graphrag/{ds}/confirm" => {
+        "/$/graphrag/{ds}/build"
+        | "/$/graphrag/{ds}/refresh"
+        | "/$/graphrag/{ds}/confirm"
+        | "/$/graphrag/{ds}/migrate" => {
             Dataset(Admin)
         }
         "/$/graphrag/{ds}/review" => Dataset(Write),

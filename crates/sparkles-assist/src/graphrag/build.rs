@@ -15,6 +15,7 @@
 //! facts it reads now, rather than reading the change feed (§5).
 
 use super::budget::{BuildAdmission, Ledger, Tokenizers, cache_write_tier, checked_byte_bound};
+use super::configurations;
 use super::evidence::{Evidence, EvidenceCheck, Limits, RunPolicy, TripleKey};
 use super::guard::{CaptureInput, Footprint, capture};
 use super::hierarchy;
@@ -1507,9 +1508,10 @@ impl Run<'_> {
         evidence: Option<&EvidenceCheck>,
         evidence_guard: Option<&(u64, Option<String>)>,
     ) -> Result<(), RunError> {
-        let live: GraphragSettings =
-            crate::settings::effective(self.st, &self.ds, &crate::settings::GRAPHRAG);
-        if live != self.settings {
+        // by identity, so a renamed configuration goes on and another one that took its
+        // name does not take its place (spec C22b)
+        let live = configurations::document(self.st, &self.ds).by_id(self.settings.identity.id);
+        if live.as_ref() != Some(&self.settings) {
             return Err(RunError::Refused(
                 "the GraphRAG settings changed during the run; start a new run".into(),
             ));
@@ -1585,9 +1587,21 @@ impl Run<'_> {
 
     fn load_state(&self) -> Result<BuildState, RunError> {
         match self.ds.store.root() {
-            Some(db) => BuildState::load(db).map_err(failed),
-            None => Ok(crate::graphrag::runtime(self.st).state(super::runtime::owner_id(&self.ds))),
+            Some(db) => BuildState::load_of(db, self.settings.identity.id).map_err(failed),
+            None => Ok(crate::graphrag::runtime(self.st).state_of(
+                super::runtime::owner_id(&self.ds),
+                self.settings.identity.id,
+            )),
         }
+    }
+
+    /// `detail` with the named configuration the run was started for, as a task records
+    /// it from its first step to its end (spec C22b).
+    fn detail(&self, mut detail: Value) -> Value {
+        if self.settings.identity.is_named() {
+            detail["configuration"] = self.settings.identity.json();
+        }
+        detail
     }
 
     fn save_state(&self, s: BuildState) -> Result<(), RunError> {
@@ -1766,12 +1780,14 @@ impl Run<'_> {
                 members: n.members.clone(),
             })
             .collect();
-        let assigned = identity::assign(
-            &self.ds.name,
-            &previous.previous(),
-            &fresh,
-            uuid::Uuid::new_v4,
-        );
+        // two configurations over the same members have communities of their own
+        let id = self.settings.identity.id;
+        let scope = if id == configurations::default_id() {
+            self.ds.name.clone()
+        } else {
+            format!("{}:{id}", self.ds.name)
+        };
+        let assigned = identity::assign(&scope, &previous.previous(), &fresh, uuid::Uuid::new_v4);
         for (n, a) in nodes.iter_mut().zip(assigned) {
             n.iri = a.iri;
             n.inherited = a.inherited;
@@ -3279,7 +3295,12 @@ impl Run<'_> {
             "model": format!("{}/{}", pair.provider, pair.model),
             "outputLimit": out,
             "tokensPerBuild": self.settings.budget.tokens_per_build,
-            "tokensPerDay": self.settings.budget.tokens_per_day,
+            // the lower of the configuration's cap and the dataset's
+            "tokensPerDay": self
+                .settings
+                .budget
+                .tokens_per_day
+                .min(self.settings.identity.dataset_tokens_per_day.unwrap_or(u64::MAX)),
             "communities": prep.nodes.len(),
         })
     }
@@ -3287,6 +3308,12 @@ impl Run<'_> {
     /// The ledger of the run.
     fn ledger(&self) -> Result<Arc<Ledger>, RunError> {
         let b = &self.settings.budget;
+        let identity = &self.settings.identity;
+        let day_cap = identity.dataset_tokens_per_day.unwrap_or(b.tokens_per_day);
+        let charged = |l: Ledger| match identity.is_named() {
+            true => l.for_configuration(identity.id, b.tokens_per_day),
+            false => l,
+        };
         // the daily budget belongs to the dataset, so every branch shares main's ledger
         let main = self.ds.main();
         let owner: &Dataset = main.as_deref().unwrap_or(&self.ds);
@@ -3305,15 +3332,20 @@ impl Run<'_> {
                         a.provider, a.reported, a.reserved
                     );
                 }));
-                Ledger::new(b.tokens_per_build, b.tokens_per_day, dl.day.clone(), today)
-                    .persisted(dl)
+                charged(Ledger::new(
+                    b.tokens_per_build,
+                    day_cap,
+                    dl.day.clone(),
+                    today,
+                ))
+                .persisted(dl)
             }
-            None => Ledger::new(
+            None => charged(Ledger::new(
                 b.tokens_per_build,
-                b.tokens_per_day,
+                day_cap,
                 crate::graphrag::runtime(self.st).day_if_live(self.st, owner),
                 today,
-            ),
+            )),
         }))
     }
 
@@ -3605,7 +3637,14 @@ pub fn spawn(
     if is_auto {
         crate::graphrag::runtime(st).set_auto_task(&ds_name, &id);
     }
+    let configuration = settings
+        .identity
+        .is_named()
+        .then(|| settings.identity.json());
     let task = st.start_task_opts(id, TASK_KIND, &ds_name, None, true, move |h| {
+        if let Some(c) = &configuration {
+            h.set_detail(json!({ "phase": "starting", "configuration": c }));
+        }
         let _auto_guard = auto_guard;
         let cancel = h.cancel_flag();
         let r = Run {
@@ -3625,7 +3664,7 @@ pub fn spawn(
         };
         match run(&r) {
             Ok(o) => {
-                let mut detail = serde_json::to_value(&o).unwrap_or(Value::Null);
+                let mut detail = r.detail(serde_json::to_value(&o).unwrap_or(Value::Null));
                 if let Some(t) = &trigger {
                     detail["trigger"] = t.clone().into();
                 }
@@ -3648,12 +3687,24 @@ pub fn spawn(
     Ok(task)
 }
 
-/// The persisted state of a dataset's builds.
-pub fn state_of(st: &AppState, ds: &Dataset) -> Result<BuildState, String> {
+/// The persisted state of the builds of one configuration of a dataset.
+pub fn state_for(
+    st: &AppState,
+    ds: &Dataset,
+    configuration: uuid::Uuid,
+) -> Result<BuildState, String> {
     match ds.store.root() {
-        Some(db) => BuildState::load(db).map_err(|e| e.to_string()),
-        None => Ok(crate::graphrag::runtime(st).state(super::runtime::owner_id(ds))),
+        Some(db) => BuildState::load_of(db, configuration).map_err(|e| e.to_string()),
+        None => {
+            Ok(crate::graphrag::runtime(st).state_of(super::runtime::owner_id(ds), configuration))
+        }
     }
+}
+
+/// The persisted state of the default identity's builds.
+#[cfg(test)]
+pub fn state_of(st: &AppState, ds: &Dataset) -> Result<BuildState, String> {
+    state_for(st, ds, configurations::default_id())
 }
 
 /// What a run under a review policy records about a written report: the claims of
@@ -3783,14 +3834,17 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
     // the estimate, and the confirmation when the caller did not give it beforehand
     let estimate = r.estimate(&models, &pairs, &prep, &plans);
     if let Some(t) = r.task {
-        t.set_detail(json!({ "phase": "estimate", "estimate": estimate }));
+        t.set_detail(r.detail(json!({ "phase": "estimate", "estimate": estimate })));
     }
     if !r.confirmed {
         r.progress(0.15, "waiting for the estimate to be confirmed");
         if let Some(t) = r.task {
-            t.set_detail(json!({ "phase": "awaiting-confirmation", "estimate": estimate }));
+            t.set_detail(
+                r.detail(json!({ "phase": "awaiting-confirmation", "estimate": estimate })),
+            );
         }
-        let w = crate::graphrag::runtime(r.st).wait_for(&r.task_id, &r.ds.name);
+        let w =
+            crate::graphrag::runtime(r.st).wait_for(&r.task_id, &r.ds.name, r.settings.identity.id);
         let ok = w.wait(CONFIRM_WAIT, &|| {
             r.cancel.load(std::sync::atomic::Ordering::Relaxed)
         });
@@ -4292,8 +4346,9 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
         .collect();
     #[cfg(test)]
     fire_build_hook(BuildHookPoint::SaveState, &r.ds.name);
-    r.save_state(BuildState {
-        last_build: Some(BuildRecord {
+    r.save_state(BuildState::after(
+        &r.settings.identity,
+        BuildRecord {
             source_commit: prep.source_commit,
             branch: branch_name(&r.ds),
             finished_at: now_rfc3339(),
@@ -4308,10 +4363,9 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
                 version: e.policy.version,
             }),
             pairs: table,
-        }),
-        ..BuildState::default()
-    })?;
-    super::refresh::after_build(r.st, &r.ds, prep.source_commit);
+        },
+    ))?;
+    super::refresh::after_build(r.st, &r.ds, r.settings.identity.id, prep.source_commit);
     let phase = r.mode.as_str();
     let tokens = outcome.tokens;
     let stale = pending.len() as u64;
@@ -4320,9 +4374,8 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
         &r.ds.name,
         super::runtime::owner_id(&r.ds),
         |f| {
-            f.reports = statuses;
+            f.set(r.settings.identity.id, statuses, Some(stale));
             *f.tokens.entry(phase).or_default() += tokens;
-            f.stale = stale;
         },
     );
     Ok(outcome)

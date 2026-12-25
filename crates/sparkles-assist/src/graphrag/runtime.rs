@@ -108,6 +108,33 @@ pub struct Figures {
     pub tokens: BTreeMap<&'static str, u64>,
     pub stale: u64,
     pub anomalies: u64,
+    /// what `reports` and `stale` sum up, by configuration
+    configurations: HashMap<uuid::Uuid, (BTreeMap<&'static str, u64>, u64)>,
+}
+
+impl Figures {
+    /// Replace one configuration's reports by status, and its pending communities when a
+    /// run counted them. The dataset's figures are the sums over its configurations.
+    pub fn set(
+        &mut self,
+        configuration: uuid::Uuid,
+        reports: BTreeMap<&'static str, u64>,
+        stale: Option<u64>,
+    ) {
+        let own = self.configurations.entry(configuration).or_default();
+        own.0 = reports;
+        if let Some(n) = stale {
+            own.1 = n;
+        }
+        self.reports.clear();
+        self.stale = 0;
+        for (reports, stale) in self.configurations.values() {
+            for (status, n) in reports {
+                *self.reports.entry(status).or_default() += n;
+            }
+            self.stale += stale;
+        }
+    }
 }
 
 /// Canonical dataset UUID for `ds` (a branch shares its `main` dataset's identity).
@@ -141,17 +168,28 @@ impl Drop for PrivateCheckGuard {
     }
 }
 
+/// A dataset and one of its report configurations.
+type StateKey = (uuid::Uuid, uuid::Uuid);
+
+/// A run that waits for an answer to its estimate. It names its configuration by
+/// identity, so that a rename cannot redirect the answer (spec C22b).
+struct WaitingRun {
+    dataset: String,
+    configuration: uuid::Uuid,
+    waiting: Arc<Waiting>,
+}
+
 /// The server's GraphRAG state in memory.
 #[derive(Default)]
 pub struct Runtime {
-    /// builds waiting for confirmation, by task id, with their dataset
-    waiting: Mutex<HashMap<String, (String, Arc<Waiting>)>>,
+    /// builds waiting for confirmation, by task id
+    waiting: Mutex<HashMap<String, WaitingRun>>,
     /// per-dataset figures keyed by dataset UUID so renames carry figures atomically and
     /// delayed cleanup never overwrites or removes another owner's figures
     figures: Mutex<HashMap<uuid::Uuid, Figures>>,
-    /// the build state and the daily ledger of datasets without a directory, keyed by
-    /// dataset UUID so renames carry state atomically and deletes never cross owners
-    states: Mutex<HashMap<uuid::Uuid, super::state::BuildState>>,
+    /// the build states, by configuration, and the daily ledger of datasets without a
+    /// directory, keyed by dataset UUID so renames carry state atomically and deletes never cross owners
+    states: Mutex<HashMap<StateKey, super::state::BuildState>>,
     days: Mutex<HashMap<uuid::Uuid, Arc<Mutex<super::budget::DayLedger>>>>,
     /// the accounting anomalies of datasets without a directory, keyed by dataset UUID
     anomalies: Mutex<HashMap<uuid::Uuid, Vec<super::budget::Anomaly>>>,
@@ -170,11 +208,16 @@ pub struct Runtime {
 
 impl Runtime {
     /// Register a build that waits for confirmation.
-    pub fn wait_for(&self, task: &str, dataset: &str) -> Arc<Waiting> {
+    pub fn wait_for(&self, task: &str, dataset: &str, configuration: uuid::Uuid) -> Arc<Waiting> {
         let w = Arc::new(Waiting::default());
-        self.waiting
-            .lock()
-            .insert(task.to_string(), (dataset.to_string(), w.clone()));
+        self.waiting.lock().insert(
+            task.to_string(),
+            WaitingRun {
+                dataset: dataset.to_string(),
+                configuration,
+                waiting: w.clone(),
+            },
+        );
         w
     }
 
@@ -183,7 +226,7 @@ impl Runtime {
         self.waiting
             .lock()
             .get(task)
-            .is_some_and(|(d, _)| d == dataset)
+            .is_some_and(|w| w.dataset == dataset)
     }
 
     /// Forget a build's confirmation.
@@ -194,10 +237,25 @@ impl Runtime {
     /// Confirm or refuse the waiting build `task` of `dataset`. `false` when no build
     /// of that dataset waits under that id.
     pub fn answer(&self, dataset: &str, task: &str, confirm: bool) -> bool {
+        self.answer_of(dataset, None, task, confirm)
+    }
+
+    /// [`Runtime::answer`], for a run of the configuration `configuration` only when one
+    /// is given.
+    pub fn answer_of(
+        &self,
+        dataset: &str,
+        configuration: Option<uuid::Uuid>,
+        task: &str,
+        confirm: bool,
+    ) -> bool {
         let w = self.waiting.lock();
         match w.get(task) {
-            Some((d, waiting)) if d == dataset => {
-                waiting.answer(confirm);
+            Some(run)
+                if run.dataset == dataset
+                    && configuration.is_none_or(|c| c == run.configuration) =>
+            {
+                run.waiting.answer(confirm);
                 true
             }
             _ => false,
@@ -220,11 +278,20 @@ impl Runtime {
         f(map.entry(dataset_id).or_default());
     }
 
-    /// The build state of an in-memory dataset instance.
+    /// The build state of an in-memory dataset instance's default identity.
     pub fn state(&self, dataset_id: uuid::Uuid) -> super::state::BuildState {
+        self.state_of(dataset_id, super::configurations::default_id())
+    }
+
+    /// The build state of one configuration of an in-memory dataset instance.
+    pub fn state_of(
+        &self,
+        dataset_id: uuid::Uuid,
+        configuration: uuid::Uuid,
+    ) -> super::state::BuildState {
         self.states
             .lock()
-            .get(&dataset_id)
+            .get(&(dataset_id, configuration))
             .cloned()
             .unwrap_or_default()
     }
@@ -242,7 +309,7 @@ impl Runtime {
         if !is_registered_owner(st, &ds.name, id) {
             return;
         }
-        map.insert(id, s);
+        map.insert((id, s.configuration_id()), s);
     }
 
     /// A snapshot of an in-memory dataset's daily ledger without allocating an entry.
@@ -250,7 +317,7 @@ impl Runtime {
         self.days
             .lock()
             .get(&dataset_id)
-            .map(|l| *l.lock())
+            .map(|l| l.lock().clone())
             .unwrap_or_default()
     }
 
@@ -418,7 +485,8 @@ impl Runtime {
     ) -> Option<sparkles::incr::InternalCircuit> {
         let mut map = self.circuits.lock();
         let c = map.get_mut(dataset)?;
-        if !c.matches(ds, spec, access_fp) {
+        // the counts of another default configuration start at another build
+        if c.settings.identity.id != settings.identity.id || !c.matches(ds, spec, access_fp) {
             return None;
         }
         c.settings = settings.clone();
@@ -574,7 +642,7 @@ impl Runtime {
             return;
         };
         self.detach_circuit_for_id(dataset, id);
-        self.states.lock().remove(&id);
+        self.states.lock().retain(|(d, _), _| *d != id);
         self.days.lock().remove(&id);
         self.anomalies.lock().remove(&id);
         self.figures.lock().remove(&id);

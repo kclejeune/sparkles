@@ -219,8 +219,7 @@ pub fn brief_reports(
     r: &Reader,
     reviewed_only: bool,
 ) -> Result<Vec<CommunityReportSummary>, Error> {
-    let settings: crate::graphrag::settings::GraphragSettings =
-        crate::settings::effective(&server.state, ds, &crate::settings::GRAPHRAG);
+    let settings = crate::graphrag::configurations::selected(&server.state, ds);
     if !settings.enabled {
         return Ok(Vec::new());
     }
@@ -260,8 +259,7 @@ pub fn seed_communities(
     level: Option<u32>,
     review_policy_iri: Option<&str>,
 ) -> Result<SeedCommunities, Error> {
-    let settings: crate::graphrag::settings::GraphragSettings =
-        crate::settings::effective(&server.state, ds, &crate::settings::GRAPHRAG);
+    let settings = crate::graphrag::configurations::selected(&server.state, ds);
     if !settings.enabled {
         return Ok(SeedCommunities {
             unavailable: Some("off"),
@@ -742,8 +740,7 @@ impl CommunityTools<'_> {
             review_policy_name,
         } = params;
         let eng = |e| ctx.engine(e);
-        let settings: crate::graphrag::settings::GraphragSettings =
-            crate::settings::effective(&self.server.state, ds, &crate::settings::GRAPHRAG);
+        let settings = crate::graphrag::configurations::selected(&self.server.state, ds);
         if !settings.enabled {
             return Ok(Selection::Unavailable(
                 "off",

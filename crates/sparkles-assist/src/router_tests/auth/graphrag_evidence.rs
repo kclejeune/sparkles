@@ -2337,7 +2337,7 @@ async fn private_check_preparation_is_ordered_with_restore_reservation() {
         withdraw(&ds, &a);
         let state_ds = e.s.state.get("ev").unwrap();
         let eff_s: GraphragSettings =
-            crate::settings::effective(&e.s.state, &state_ds, &crate::settings::GRAPHRAG);
+            crate::graphrag::configurations::selected(&e.s.state, &state_ds);
         let direct_cancel = Arc::new(AtomicBool::new(false));
         let direct_cancel_hook = direct_cancel.clone();
         let direct_res: Arc<parking_lot::Mutex<Option<sparkles::catalog::Reservation>>> =

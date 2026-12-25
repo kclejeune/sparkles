@@ -26,6 +26,9 @@ pub struct GraphragArgs {
     /// A database directory to open in this process instead of a server
     #[arg(long, global = true)]
     pub loc: Option<PathBuf>,
+    /// The report configuration by name (default: the dataset's defaultConfiguration)
+    #[arg(long, global = true, value_name = "NAME")]
+    pub config: Option<String>,
     /// Allow plain http to a server other than localhost
     #[arg(long, global = true)]
     pub insecure_http: bool,
@@ -54,6 +57,9 @@ pub enum GraphragCmd {
         #[arg(long, value_parser = ["unreviewed", "reviewed", "rejected", "stale", "failed"])]
         status: Option<String>,
     },
+    /// Turn the dataset's graphrag settings into named configurations, with the present
+    /// one as `default`, without a model call
+    Migrate,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -146,16 +152,51 @@ pub fn run(args: GraphragArgs, opts: StoreOptions) -> Result<()> {
 fn dispatch(args: GraphragArgs, opts: StoreOptions) -> Result<(Value, String), CmdError> {
     let conn = connect(&args, opts)?;
     let base = format!("/$/graphrag/{}", enc(&conn.dataset));
+    // every route but the migration takes the configuration, so that none of them falls
+    // back to the default one
+    let query = args
+        .config
+        .as_deref()
+        .map(|c| format!("?config={}", enc(c)))
+        .unwrap_or_default();
     match &args.cmd {
-        GraphragCmd::Build(f) => start(&conn, &base, "build", f, args.json),
-        GraphragCmd::Refresh(f) => start(&conn, &base, "refresh", f, args.json),
+        GraphragCmd::Build(f) => start(&conn, &base, "build", &query, f, args.json),
+        GraphragCmd::Refresh(f) => start(&conn, &base, "refresh", &query, f, args.json),
+        GraphragCmd::Migrate => {
+            if args.config.is_some() {
+                return Err(CmdError::usage(
+                    "migrate turns the whole dataset's settings into configurations and takes no --config",
+                ));
+            }
+            let v = conn
+                .post_json(&format!("{base}/migrate"), &json!({}))?
+                .check()?
+                .json()?;
+            let names: Vec<&str> = v["configurations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["name"].as_str())
+                .collect();
+            let t = format!(
+                "/{}: {}, configurations: {}",
+                conn.dataset,
+                if v["migrated"] == true {
+                    "migrated to named configurations"
+                } else {
+                    "the configurations are named already"
+                },
+                names.join(", ")
+            );
+            Ok((v, t))
+        }
         GraphragCmd::Status => {
-            let v = conn.get_json(&base)?;
+            let v = conn.get_json(&format!("{base}{query}"))?;
             let t = status_text(&v);
             Ok((v, t))
         }
         GraphragCmd::Reports { status } => {
-            let mut v = conn.get_json(&format!("{base}/communities"))?;
+            let mut v = conn.get_json(&format!("{base}/communities{query}"))?;
             if let (Some(s), Some(list)) = (status, v["communities"].as_array_mut()) {
                 list.retain(|c| c["report"]["status"].as_str() == Some(s.as_str()));
             }
@@ -175,11 +216,15 @@ fn start(
     conn: &Conn,
     base: &str,
     route: &str,
+    query: &str,
     f: &RunFlags,
     json_mode: bool,
 ) -> Result<(Value, String), CmdError> {
     let mut task = conn
-        .post_json(&format!("{base}/{route}"), &json!({ "confirm": f.confirm }))?
+        .post_json(
+            &format!("{base}/{route}{query}"),
+            &json!({ "confirm": f.confirm }),
+        )?
         .check()?
         .json()?;
     let id = task["id"]
@@ -201,7 +246,7 @@ fn start(
                 String::new()
             } else {
                 format!(
-                    "; it waits for confirmation (POST {base}/confirm {{\"task\":\"{id}\"}} or the Communities tab)"
+                    "; it waits for confirmation (POST {base}/confirm{query} {{\"task\":\"{id}\"}} or the Communities tab)"
                 )
             }
         );
@@ -218,7 +263,7 @@ fn start(
             asked = true;
             let yes = confirm(&task["detail"]["estimate"], json_mode)?;
             conn.post_json(
-                &format!("{base}/confirm"),
+                &format!("{base}/confirm{query}"),
                 &json!({ "task": id, "confirm": yes }),
             )?
             .check()?;
@@ -235,8 +280,16 @@ fn start(
     }
     let d = &task["detail"];
     let mut t = format!(
-        "GraphRAG {route}: {} communities, {} reports written, {} kept, {} failed, {} tokens",
-        d["communities"], d["written"], d["kept"], d["failed"], d["tokens"]
+        "GraphRAG {route}{}: {} communities, {} reports written, {} kept, {} failed, {} tokens",
+        match d["configuration"]["name"].as_str() {
+            Some(c) => format!(" of {c}"),
+            None => String::new(),
+        },
+        d["communities"],
+        d["written"],
+        d["kept"],
+        d["failed"],
+        d["tokens"]
     );
     if let Some(why) = d["stopped"].as_str() {
         t.push_str(&format!("\n  stopped with {} pending: {why}", d["pending"]));
@@ -272,16 +325,37 @@ fn confirm(estimate: &Value, json_mode: bool) -> Result<bool, CmdError> {
 }
 
 fn status_text(v: &Value) -> String {
-    let mut t = format!(
-        "/{}: GraphRAG {}, reports graph {}",
-        v["dataset"].as_str().unwrap_or(""),
-        if v["enabled"] == true {
-            "enabled"
-        } else {
-            "disabled"
-        },
-        v["reportsGraph"].as_str().unwrap_or("")
-    );
+    let mut t = format!("/{}: GraphRAG", v["dataset"].as_str().unwrap_or(""));
+    if let Some(c) = v["configuration"]["name"].as_str() {
+        t.push_str(&format!(" configuration {c}"));
+    }
+    // empty when the caller may not know of the configuration
+    if let Some(graph) = v["reportsGraph"].as_str().filter(|g| !g.is_empty()) {
+        t.push_str(&format!(
+            " {}, reports graph {graph}",
+            if v["enabled"] == true {
+                "enabled"
+            } else {
+                "disabled"
+            },
+        ));
+    }
+    let names: Vec<String> = v["configurations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let n = c["name"].as_str()?;
+            Some(if c["default"] == true {
+                format!("{n} (default)")
+            } else {
+                n.to_string()
+            })
+        })
+        .collect();
+    if !names.is_empty() {
+        t.push_str(&format!("\n  configurations: {}", names.join(", ")));
+    }
     if v["available"] == false {
         t.push_str(&format!(
             "\n  {}",
@@ -315,6 +389,12 @@ fn status_text(v: &Value) -> String {
         t.push_str(&format!(
             "\n  budget: {used} of {} tokens used today, {} per build",
             v["budget"]["tokensPerDay"], v["budget"]["tokensPerBuild"]
+        ));
+    }
+    if let Some(b) = v["budget"]["configuration"].as_object() {
+        t.push_str(&format!(
+            "\n  configuration budget: {} of {} tokens used today",
+            b["usedToday"], b["tokensPerDay"]
         ));
     }
     let anomalies = v["anomalies"].as_array().map_or(0, Vec::len);

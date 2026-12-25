@@ -22,6 +22,8 @@ mod audit;
 mod evidence;
 mod graphrag;
 #[cfg(feature = "mcp")]
+mod graphrag_configurations;
+#[cfg(feature = "mcp")]
 mod mcp_oauth;
 #[cfg(feature = "mcp")]
 mod oidc {

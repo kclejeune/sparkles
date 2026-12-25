@@ -37,6 +37,7 @@
 //! a configured review policy.
 
 use super::build::{self, Mode};
+use super::configurations::selected;
 use super::runtime::RefreshCircuit;
 use super::settings::{GraphragSettings, RefreshMode};
 use super::state::BuildState;
@@ -91,6 +92,8 @@ pub struct Watch {
     /// the dataset instance this watch tracks, so an in-place restore or recreate resets it
     dataset_id: Option<uuid::Uuid>,
     runtime: Option<Weak<sparkles::incr::Runtime>>,
+    /// the default configuration it follows, so that choosing another one resets it
+    configuration: Option<uuid::Uuid>,
     /// the head commit seen last
     seen: Option<u64>,
     /// when the last new commit was seen
@@ -398,8 +401,8 @@ pub fn tick_once(st: &Arc<AppState>, watches: &mut HashMap<String, Watch>, now: 
             detach_if_not_live(st, &ds);
             continue;
         }
-        let settings: GraphragSettings =
-            crate::settings::effective(st, &ds, &crate::settings::GRAPHRAG);
+        // only the default configuration refreshes by itself (spec C22b)
+        let settings = selected(st, &ds);
         fire_tick_hook(TickHookPoint::AfterSettings, &name);
         if !settings.enabled || settings.refresh.mode != RefreshMode::Auto {
             watches.remove(&name);
@@ -417,6 +420,12 @@ pub fn tick_once(st: &Arc<AppState>, watches: &mut HashMap<String, Watch>, now: 
                     is_live_owner(st, n, dataset_id, runtime)
                 });
         }
+        // what the loop knows of one configuration's builds says nothing of another's
+        let id = settings.identity.id;
+        if w.configuration.is_some_and(|c| c != id) {
+            *w = Watch::for_dataset(&ds);
+        }
+        w.configuration = Some(id);
         // Keep the internal F13 accumulator attached ahead of the debounce window so
         // commits arriving after startup, settings updates or policy reloads are counted
         // incrementally rather than falling back.
@@ -892,7 +901,7 @@ fn detach_if_not_auto(st: &AppState, ds: &Dataset) {
         crate::graphrag::runtime(st).detach_circuit_for_locked(&ds.name, ds);
         return;
     }
-    let live: GraphragSettings = crate::settings::effective(st, ds, &crate::settings::GRAPHRAG);
+    let live = selected(st, ds);
     if !live.enabled || live.refresh.mode != RefreshMode::Auto {
         crate::graphrag::runtime(st).detach_circuit_for_locked(&ds.name, ds);
     }
@@ -1043,7 +1052,9 @@ fn ensure_circuit_locked(
 /// discarding counts that the completed run already covers. Always reads live settings,
 /// access epoch and review policy under the per-dataset circuit lock so a finishing
 /// build never clobbers a newer projection or re-attaches during a restore or delete.
-pub fn after_build(st: &AppState, ds: &Dataset, source_commit: u64) {
+/// A build of a `configuration` that is not the live default covers nothing of the
+/// default's changes, so it leaves the circuit alone.
+pub fn after_build(st: &AppState, ds: &Dataset, configuration: uuid::Uuid, source_commit: u64) {
     if ds.branch.is_some() {
         return;
     }
@@ -1053,7 +1064,10 @@ pub fn after_build(st: &AppState, ds: &Dataset, source_commit: u64) {
         crate::graphrag::runtime(st).detach_circuit_for_locked(&ds.name, ds);
         return;
     }
-    let settings: GraphragSettings = crate::settings::effective(st, ds, &crate::settings::GRAPHRAG);
+    let settings = selected(st, ds);
+    if settings.enabled && settings.identity.id != configuration {
+        return;
+    }
     let epoch = st.access_epoch();
     if !settings.enabled || settings.refresh.mode != RefreshMode::Auto {
         crate::graphrag::runtime(st).detach_circuit_for_locked(&ds.name, ds);
@@ -1157,8 +1171,7 @@ fn ensure_attached(
     // Re-read live settings, access epoch, head and build state under the circuit lock so
     // an older tick snapshot never clobbers or detaches a circuit published by a newer
     // build or settings change.
-    let live_settings: GraphragSettings =
-        crate::settings::effective(st, ds, &crate::settings::GRAPHRAG);
+    let live_settings = selected(st, ds);
     if !live_settings.enabled || live_settings.refresh.mode != RefreshMode::Auto {
         crate::graphrag::runtime(st).detach_circuit_for_locked(&ds.name, ds);
         w.clear_attached();
@@ -1166,7 +1179,7 @@ fn ensure_attached(
     }
     let epoch = st.access_epoch();
     let head = ds.store.head_commit().seq;
-    let Ok(state) = build::state_of(st, ds) else {
+    let Ok(state) = build::state_for(st, ds, live_settings.identity.id) else {
         return AttachState::Active(Box::new(live_settings), head);
     };
     let Some(b) = state
@@ -1276,8 +1289,7 @@ fn due_outcome(
             w.clear_attached();
             return Ok(DueOutcome::NotLive);
         }
-        let live_settings: GraphragSettings =
-            crate::settings::effective(st, ds, &crate::settings::GRAPHRAG);
+        let live_settings = selected(st, ds);
         if !live_settings.enabled
             || (require_auto && live_settings.refresh.mode != RefreshMode::Auto)
         {
@@ -1285,7 +1297,7 @@ fn due_outcome(
             w.clear_attached();
             return Ok(DueOutcome::NotAuto);
         }
-        let state = build::state_of(st, ds)?;
+        let state = build::state_for(st, ds, live_settings.identity.id)?;
         let Some(b) = &state.last_build else {
             return Ok(DueOutcome::None(Box::new(live_settings)));
         };

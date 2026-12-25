@@ -626,3 +626,279 @@ async fn the_inbox_reports_community_reports_it_cannot_read() {
     );
     assert!(member.get("unreviewed").is_none(), "{member}");
 }
+
+/// Two configurations of the `org` dataset, `external` by default.
+fn two(budget: Value, internal: Value) -> Value {
+    let entry = |graph: &str, extra: &Value| {
+        let mut v = json!({
+            "principal": "reports",
+            "projection": { "graphs": [ORG] },
+            "levels": 1,
+            "minCommunitySize": 2,
+            "reportsGraph": graph,
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    json!({
+        "defaultConfiguration": "external",
+        "budget": budget,
+        "configurations": {
+            "external": entry("urn:x-sparkles:graphrag:external", &json!({})),
+            "internal": entry("urn:x-sparkles:graphrag:internal", &internal),
+        }
+    })
+}
+
+async fn put(app: &axum::Router, v: Value) -> (StatusCode, Value) {
+    call(app, "PUT", "/$/settings/org/graphrag", Some(v)).await
+}
+
+async fn build(app: &axum::Router, query: &str) -> Value {
+    let (s, task) = call(
+        app,
+        "POST",
+        &format!("/$/graphrag/org/build{query}"),
+        Some(json!({ "confirm": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{task}");
+    finished(app, task["id"].as_str().unwrap()).await
+}
+
+/// Every configuration charges one daily budget, and a configuration's own cap holds
+/// within it (spec C22b §4, A4).
+#[tokio::test(flavor = "multi_thread")]
+async fn configurations_share_the_datasets_daily_budget() {
+    let f = fixture(4);
+    f.allow_rows().await;
+    let (s, b) = put(&f.app, two(json!({ "tokensPerDay": 2_000_000 }), json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let t = build(&f.app, "").await;
+    assert_eq!(t["state"], "done", "{t}");
+    assert_eq!(t["detail"]["configuration"]["name"], "external", "{t}");
+    assert_eq!(t["detail"]["written"], 2, "{t}");
+    let (_, st) = call(&f.app, "GET", "/$/graphrag/org", None).await;
+    let used = st["budget"]["usedToday"].as_u64().unwrap();
+    assert!(used > 0, "{st}");
+    assert_eq!(st["budget"]["configuration"]["usedToday"], used, "{st}");
+
+    // the day is spent for the other configuration as well, though it has used nothing
+    let (s, b) = put(&f.app, two(json!({ "tokensPerDay": used + 1 }), json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let sent = f.mock.requests().len();
+    let t = build(&f.app, "?config=internal").await;
+    assert_eq!(t["detail"]["written"], 0, "{t}");
+    let why = t["detail"]["stopped"].as_str().unwrap();
+    assert!(
+        why.contains("budget.tokensPerDay") && !why.contains("configuration's"),
+        "{why}"
+    );
+    assert_eq!(f.mock.requests().len(), sent, "nothing was sent");
+
+    // the dataset has room again, and the configuration's own cap stops it
+    let own = json!({ "budget": { "tokensPerDay": 1 } });
+    put(&f.app, two(json!({ "tokensPerDay": 2_000_000 }), own)).await;
+    let t = build(&f.app, "?config=internal").await;
+    let why = t["detail"]["stopped"].as_str().unwrap();
+    assert!(
+        why.contains("the configuration's budget.tokensPerDay"),
+        "{why}"
+    );
+    assert_eq!(f.mock.requests().len(), sent);
+
+    // with room in both, its charges add to the dataset's and stay apart from the other's
+    put(&f.app, two(json!({ "tokensPerDay": 2_000_000 }), json!({}))).await;
+    let t = build(&f.app, "?config=internal").await;
+    assert_eq!(t["detail"]["written"], 2, "{t}");
+    let (_, i) = call(&f.app, "GET", "/$/graphrag/org?config=internal", None).await;
+    let (_, e) = call(&f.app, "GET", "/$/graphrag/org?config=external", None).await;
+    let own = |v: &Value| v["budget"]["configuration"]["usedToday"].as_u64().unwrap();
+    assert_eq!(own(&e), used);
+    assert!(own(&i) > 0);
+    assert_eq!(i["budget"]["usedToday"], own(&i) + own(&e));
+    assert_eq!(e["budget"]["usedToday"], i["budget"]["usedToday"]);
+}
+
+/// A run keeps the configuration it was started for while that one is renamed and
+/// another becomes the default (spec C22b §3, §6).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_run_keeps_its_configuration_through_a_rename() {
+    let f = fixture(4);
+    f.allow_rows().await;
+    put(&f.app, two(json!({}), json!({}))).await;
+    let (s, task) = call(&f.app, "POST", "/$/graphrag/org/build", None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{task}");
+    let id = task["id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let before = loop {
+        let (_, t) = call(&f.app, "GET", &format!("/$/tasks/{id}"), None).await;
+        if t["detail"]["phase"] == "awaiting-confirmation" {
+            break t["detail"]["configuration"].clone();
+        }
+        assert!(Instant::now() < deadline, "{t}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(before["name"], "external");
+    // external becomes partners with its id, internal takes over as the default, and a
+    // third configuration takes the freed name
+    let mut v = two(json!({}), json!({}));
+    let mut moved = v["configurations"]["external"].clone();
+    moved["id"] = before["id"].clone();
+    let mut fresh = moved.clone();
+    fresh["id"] = json!("6f1e4e0c-8f0e-4a53-9a57-0a3f0f6f2f11");
+    fresh["reportsGraph"] = json!("urn:x-sparkles:graphrag:fresh");
+    v["configurations"]["external"] = fresh;
+    v["configurations"]["partners"] = moved;
+    v["defaultConfiguration"] = json!("internal");
+    let (s, b) = put(&f.app, v).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let confirm = |q: &'static str| {
+        let (app, id) = (f.app.clone(), id.clone());
+        async move {
+            let uri = format!("/$/graphrag/org/confirm{q}");
+            call(&app, "POST", &uri, Some(json!({ "task": id }))).await
+        }
+    };
+    // a name that is now another configuration's does not reach the run
+    for (q, status, code) in [
+        ("?config=external", StatusCode::CONFLICT, "not-waiting"),
+        ("?config=internal", StatusCode::CONFLICT, "not-waiting"),
+        (
+            "?config=gone",
+            StatusCode::NOT_FOUND,
+            "unknown-configuration",
+        ),
+    ] {
+        let (s, b) = confirm(q).await;
+        assert_eq!((s, b["code"].as_str()), (status, Some(code)), "{q}: {b}");
+    }
+    let (s, b) = confirm("?config=partners").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let t = finished(&f.app, &id).await;
+    assert_eq!(t["state"], "done", "{t}");
+    assert_eq!(t["detail"]["configuration"]["id"], before["id"], "{t}");
+    for (q, n) in [("?config=partners", 2), ("", 0), ("?config=external", 0)] {
+        let (_, v) = call(
+            &f.app,
+            "GET",
+            &format!("/$/graphrag/org/communities{q}"),
+            None,
+        )
+        .await;
+        assert_eq!(v["communities"].as_array().unwrap().len(), n, "{q}: {v}");
+    }
+}
+
+/// An edit of the configuration under a waiting run ends the run, and an edit of
+/// another configuration does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_edit_of_its_own_configuration_ends_a_run() {
+    let f = fixture(4);
+    f.allow_rows().await;
+    for (extra, state) in [(json!({ "language": "fr" }), "done"), (json!({}), "failed")] {
+        put(&f.app, two(json!({}), json!({}))).await;
+        let (_, task) = call(&f.app, "POST", "/$/graphrag/org/build", None).await;
+        let id = task["id"].as_str().unwrap().to_string();
+        let mut v = two(json!({}), extra);
+        if state == "failed" {
+            v["configurations"]["external"]["language"] = json!("fr");
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (_, t) = call(&f.app, "GET", &format!("/$/tasks/{id}"), None).await;
+            if t["detail"]["phase"] == "awaiting-confirmation" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{t}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (s, b) = put(&f.app, v).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let body = json!({ "task": id });
+        call(&f.app, "POST", "/$/graphrag/org/confirm", Some(body)).await;
+        let t = finished(&f.app, &id).await;
+        assert_eq!(t["state"], state, "{t}");
+    }
+}
+
+/// Settings that would mix two audiences are refused before anything reads them.
+#[tokio::test(flavor = "multi_thread")]
+async fn ambiguous_configurations_are_refused() {
+    let f = fixture(4);
+    let mut v = two(json!({}), json!({}));
+    v["configurations"]["internal"]["reportsGraph"] = json!("urn:x-sparkles:graphrag:external");
+    let (s, b) = put(&f.app, v).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["code"], "report-graph-conflict", "{b}");
+    let mut v = two(json!({}), json!({}));
+    v["defaultConfiguration"] = json!("nobody");
+    let (s, b) = put(&f.app, v).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let (s, b) = call(
+        &f.app,
+        "POST",
+        "/$/graphrag/org/build?config=external",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(b["code"], "unknown-configuration", "{b}");
+}
+
+/// A build of another configuration covers none of the changes that the default
+/// configuration's automatic refresh has counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_configurations_build_leaves_the_automatic_refresh_due() {
+    use crate::graphrag::refresh::{Watch, tick_once};
+    let f = fixture(5);
+    f.allow_rows().await;
+    let mut v = two(json!({}), json!({}));
+    v["configurations"]["external"]["refresh"] =
+        json!({ "mode": "auto", "debounceSeconds": 1, "minChangedFraction": 0.1 });
+    let (s, b) = put(&f.app, v).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    build(&f.app, "").await;
+    let mut now = Instant::now();
+    let mut w: std::collections::HashMap<String, Watch> = Default::default();
+    tick_once(&f.st, &mut w, now);
+    let mut t = format!("<{ORG}> {{\n");
+    for i in 0..9 {
+        t.push_str(&format!("<http://ex/x1> <http://ex/note> \"n {i}\" .\n"));
+    }
+    t.push_str("}\n");
+    let ds = f.st.get("org").unwrap();
+    ds.store
+        .load(&[sparkles::io::Source::from_bytes(
+            t.into_bytes(),
+            sparkles::io::RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+    let t = build(&f.app, "?config=internal").await;
+    assert_eq!(t["detail"]["written"], 2, "{t}");
+    let st = f.st.clone();
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..4 {
+            tick_once(&st, &mut w, now);
+            now += Duration::from_secs(1);
+        }
+    })
+    .await
+    .unwrap();
+    let auto =
+        f.st.tasks
+            .lock()
+            .iter()
+            .filter(|t| t.kind == "graphrag")
+            .map(|t| t.id.clone())
+            .next_back()
+            .unwrap();
+    let t = finished(&f.app, &auto).await;
+    assert!(t["detail"]["trigger"].is_string(), "{t}");
+    assert_eq!(t["detail"]["configuration"]["name"], "external", "{t}");
+    assert_eq!(t["detail"]["written"], 1, "{t}");
+}

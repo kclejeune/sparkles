@@ -86,8 +86,8 @@ pub(super) async fn groups(
     if req.reads_reports() {
         // the reports belong to main (spec C22 §6.5), and the settings name their graph
         req.check_branch(&ds.store.branch_name())?;
-        let settings: sparkles_runtime::graphrag::settings::GraphragSettings =
-            sparkles_runtime::settings::effective(&st, &ds, &sparkles_runtime::settings::GRAPHRAG);
+        // the default report configuration (spec C22b)
+        let settings = sparkles_runtime::graphrag::configurations::selected(&st, &ds);
         req.default_reports_graph(&settings.reports_graph);
     }
     let params = Params::from_query(&uri);

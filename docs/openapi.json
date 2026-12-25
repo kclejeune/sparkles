@@ -16360,6 +16360,9 @@
             },
             "type": "array"
           },
+          "configuration": {
+            "$ref": "#/components/schemas/GraphragConfiguration"
+          },
           "reportsGraph": {
             "type": "string"
           }
@@ -16399,6 +16402,9 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "configuration": {
+            "$ref": "#/components/schemas/GraphragConfiguration"
           },
           "factCount": {
             "type": "integer"
@@ -16651,6 +16657,43 @@
         ],
         "type": "object"
       },
+      "GraphragConfiguration": {
+        "description": "A named report configuration.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graphrag"
+        },
+        "properties": {
+          "available": {
+            "description": "Whether the caller may read its reports graph.",
+            "type": "boolean"
+          },
+          "default": {
+            "description": "Whether requests that name no configuration read this one.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "description": "The identity, a UUID that a rename keeps.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "revision": {
+            "description": "The digest of the configuration's content, which every material change replaces.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "id",
+          "revision",
+          "default"
+        ],
+        "type": "object"
+      },
       "GraphragConfirmRequest": {
         "additionalProperties": false,
         "description": "The answer to a build's estimate.",
@@ -16690,6 +16733,10 @@
           "available": {
             "description": "Whether the caller may read the reports graph. When it is `false`, nothing else derived from the reports is listed.",
             "type": "boolean"
+          },
+          "configuration": {
+            "$ref": "#/components/schemas/GraphragConfiguration",
+            "description": "The default configuration, in a dataset with named configurations."
           },
           "errors": {
             "description": "The parts of the answer that could not be read and are left out. Absent when every part was read.",
@@ -16748,6 +16795,7 @@
             "type": "array"
           },
           "reportsGraph": {
+            "description": "Empty when a named configuration is hidden from the caller.",
             "type": "string"
           },
           "truncated": {
@@ -16801,6 +16849,9 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "configuration": {
+            "$ref": "#/components/schemas/GraphragConfiguration"
           },
           "memberships": {
             "items": {
@@ -16860,6 +16911,33 @@
         ],
         "type": "object"
       },
+      "GraphragMigration": {
+        "description": "The report configurations after a migration.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graphrag"
+        },
+        "properties": {
+          "configurations": {
+            "items": {
+              "$ref": "#/components/schemas/GraphragConfiguration"
+            },
+            "type": "array"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "migrated": {
+            "description": "`false` when the configurations were named already.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dataset",
+          "migrated",
+          "configurations"
+        ],
+        "type": "object"
+      },
       "GraphragReviewRequest": {
         "additionalProperties": false,
         "description": "A review of a community report.",
@@ -16903,6 +16981,9 @@
               }
             ]
           },
+          "configuration": {
+            "$ref": "#/components/schemas/GraphragConfiguration"
+          },
           "report": {
             "type": "string"
           },
@@ -16945,10 +17026,24 @@
           "budget": {
             "description": "For a dataset admin only.",
             "properties": {
+              "configuration": {
+                "description": "The named configuration's own cap and use within the dataset's.",
+                "properties": {
+                  "tokensPerDay": {
+                    "type": "integer"
+                  },
+                  "usedToday": {
+                    "description": "Absent when the token ledger cannot be read.",
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
               "tokensPerBuild": {
                 "type": "integer"
               },
               "tokensPerDay": {
+                "description": "The dataset's cap, which every configuration shares.",
                 "type": "integer"
               },
               "usedToday": {
@@ -16958,10 +17053,22 @@
             },
             "type": "object"
           },
+          "configuration": {
+            "$ref": "#/components/schemas/GraphragConfiguration",
+            "description": "The configuration the answer is about, in a dataset with named configurations or when the request names one."
+          },
+          "configurations": {
+            "description": "In a dataset with named configurations, those whose reports the caller may read, and every one for a dataset admin.",
+            "items": {
+              "$ref": "#/components/schemas/GraphragConfiguration"
+            },
+            "type": "array"
+          },
           "dataset": {
             "type": "string"
           },
           "enabled": {
+            "description": "`false` as well when a configuration is hidden from the caller or does not exist.",
             "type": "boolean"
           },
           "errors": {
@@ -17029,6 +17136,7 @@
             "type": "object"
           },
           "reportsGraph": {
+            "description": "Empty when a configuration is hidden from the caller or does not exist.",
             "type": "string"
           }
         },
@@ -33906,6 +34014,13 @@
           "base": {
             "$ref": "#/components/schemas/IndexSettings",
             "description": "The index settings inherited from the selected generation, server invocation and declared settings before runtime overrides."
+          },
+          "configurations": {
+            "description": "The `graphrag` kind only: the named report configurations with their identities.",
+            "items": {
+              "$ref": "#/components/schemas/GraphragConfiguration"
+            },
+            "type": "array"
           },
           "dataset": {
             "type": "string"
@@ -51153,7 +51268,7 @@
     },
     "/$/graphrag/{ds}": {
       "get": {
-        "description": "The settings in force, the reports by status, the communities by level and the last build. A caller for whom the reports graph is not proven gets `available: false` and nothing derived from the reports. A dataset admin also gets the budget and the accounting anomalies.",
+        "description": "The settings in force, the reports by status, the communities by level and the last build. A caller for whom the reports graph is not proven gets `available: false` and nothing derived from the reports. A dataset admin also gets the budget and the accounting anomalies. A dataset with named configurations lists those whose reports the caller may read. A configuration that is hidden from the caller answers as one that does not exist.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graphrag"
         },
@@ -51161,6 +51276,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place.",
+            "in": "query",
+            "name": "config",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -51204,6 +51327,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place.",
+            "in": "query",
+            "name": "config",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -51285,6 +51416,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place.",
+            "in": "query",
+            "name": "config",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -51336,6 +51475,14 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place.",
+            "in": "query",
+            "name": "config",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -51374,7 +51521,7 @@
     },
     "/$/graphrag/{ds}/confirm": {
       "post": {
-        "description": "Confirms or refuses the estimate of a task that waits for it. Needs `admin` on the dataset.",
+        "description": "Confirms or refuses the estimate of a task that waits for it. The task keeps the report configuration it was started for, and a `config` that names another one is a `409`. Needs `admin` on the dataset.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graphrag"
         },
@@ -51382,6 +51529,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The name of the report configuration the task has to be of. Without it, the task alone decides.",
+            "in": "query",
+            "name": "config",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -51453,6 +51608,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place.",
+            "in": "query",
+            "name": "config",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -51521,6 +51684,76 @@
         "x-sparkles-permission": "read"
       }
     },
+    "/$/graphrag/{ds}/migrate": {
+      "post": {
+        "description": "Turns the dataset's GraphRAG settings into named configurations with the present one as `default`, which keeps its reports, build state and daily charges. A dataset whose configurations are named already is left alone. Calls no model. Settings that the settings file declares are a `409` with `declared-settings`. Needs `admin` on the dataset.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graphrag"
+        },
+        "operationId": "migrateGraphrag",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphragMigration"
+                }
+              }
+            },
+            "description": "The configurations."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Name the report configurations",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "admin"
+      }
+    },
     "/$/graphrag/{ds}/refresh": {
       "post": {
         "description": "Starts a task of kind `graphrag` that rewrites the reports of communities that changed. Without `confirm` the task records its estimate in its `detail` and waits for `POST /$/graphrag/{ds}/confirm`. Needs `admin` on the dataset, and GraphRAG enabled in its settings.",
@@ -51531,6 +51764,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place.",
+            "in": "query",
+            "name": "config",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -51612,6 +51853,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The name of a report configuration of the dataset. The default is its `defaultConfiguration`, and no other one takes its place.",
+            "in": "query",
+            "name": "config",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -73712,7 +73961,7 @@
     },
     "/$/settings/{ds}": {
       "get": {
-        "description": "Each kind's effective object with its layers, sources and locks. The `evidence` kind is included only for callers with `admin` on the dataset.",
+        "description": "Each kind's effective object with its layers, sources and locks. The `evidence` kind is included only for callers with `admin` on the dataset, and so is the `graphrag` kind when it names report configurations.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#settings"
         },
@@ -73921,7 +74170,7 @@
         "x-sparkles-permission": "admin"
       },
       "get": {
-        "description": "The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. The `gate` kind reports the effective `GateSettings`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.",
+        "description": "The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. So does the `graphrag` kind when it names report configurations. The `gate` kind reports the effective `GateSettings`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#settings"
         },

@@ -418,7 +418,11 @@ fn concurrent_reservations_never_pass_the_cap() {
 
 #[test]
 fn a_new_utc_day_starts_an_empty_day_ledger() {
-    let day = Arc::new(Mutex::new(DayLedger { day: 1, used: 90 }));
+    let day = Arc::new(Mutex::new(DayLedger {
+        day: 1,
+        used: 90,
+        ..Default::default()
+    }));
     let clock = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let c = clock.clone();
     let l = Ledger::new(1_000, 100, day.clone(), move || {
@@ -427,7 +431,14 @@ fn a_new_utc_day_starts_an_empty_day_ledger() {
     assert!(l.reserve(20).is_err());
     clock.store(2, std::sync::atomic::Ordering::SeqCst);
     assert!(l.reserve(20).is_ok());
-    assert_eq!(*day.lock(), DayLedger { day: 2, used: 20 });
+    assert_eq!(
+        *day.lock(),
+        DayLedger {
+            day: 2,
+            used: 20,
+            ..Default::default()
+        }
+    );
 }
 
 /// A tokenizer that counts every request as 100 tokens.
@@ -664,10 +675,21 @@ fn overflow_cannot_authorize_an_unpriced_request_even_with_maximum_caps() {
 
 #[test]
 fn clock_rollback_does_not_reset_the_shared_daily_cap() {
-    let day = Arc::new(Mutex::new(DayLedger { day: 8, used: 100 }));
+    let day = Arc::new(Mutex::new(DayLedger {
+        day: 8,
+        used: 100,
+        ..Default::default()
+    }));
     let l = Ledger::new(100, 100, day.clone(), || 7);
     assert!(l.reserve(1).is_err());
-    assert_eq!(*day.lock(), DayLedger { day: 8, used: 100 });
+    assert_eq!(
+        *day.lock(),
+        DayLedger {
+            day: 8,
+            used: 100,
+            ..Default::default()
+        }
+    );
     assert_eq!(l.build_used(), 0);
 }
 

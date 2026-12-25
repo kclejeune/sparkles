@@ -1,0 +1,646 @@
+//! Named report configurations (spec C22b): several independently configured report
+//! builds within one dataset, with an explicit default and one shared daily budget.
+//!
+//! `graphrag.json` holds one of two forms. The single form is the object of
+//! [`GraphragSettings`], and it reads as one configuration named [`DEFAULT_NAME`]. The
+//! named form holds `configurations`, `defaultConfiguration` and the dataset's `budget`,
+//! and it is settings format 2.
+//!
+//! A configuration's identity is a UUID that a rename keeps. An entry without an `id`
+//! takes the one [`derived_id`] computes from its name, so that every server and every
+//! restart gives it the same one, and a rename states the `id` that the settings API
+//! returned. A revision names the content of an entry, so every material edit has
+//! another one and a rename has the same one.
+
+use super::settings::{Budget, ByteBound, GraphragSettings, RefreshMode};
+use crate::settings::{Providers, Typed};
+use crate::state::{AppState, Dataset};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::LazyLock;
+use uuid::Uuid;
+
+/// The name of the one configuration that the single form declares.
+pub const DEFAULT_NAME: &str = "default";
+/// The most configurations of one dataset.
+pub const MAX_CONFIGURATIONS: usize = 64;
+/// The longest configuration name, in bytes.
+pub const MAX_NAME_BYTES: usize = 64;
+/// The start of the message, and the error code, of two configurations that would write
+/// the same reports graph.
+pub const REPORT_GRAPH_CONFLICT: &str = "report-graph-conflict";
+
+const NAMED_MEMBERS: [&str; 2] = ["configurations", "defaultConfiguration"];
+
+/// The identity of an entry that states none, from its name.
+pub fn derived_id(name: &str) -> Uuid {
+    let mut h = Sha256::new();
+    h.update(b"sparkles:graphrag:configuration:v1\0");
+    h.update(name.as_bytes());
+    let digest = h.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+/// The identity of the single form's configuration. It keeps the files that a dataset
+/// had before configurations were named.
+pub fn default_id() -> Uuid {
+    static ID: LazyLock<Uuid> = LazyLock::new(|| derived_id(DEFAULT_NAME));
+    *ID
+}
+
+/// Which configuration a [`GraphragSettings`] value came from. It is not part of the
+/// stored settings.
+#[derive(Clone, Debug)]
+pub struct Identity {
+    pub id: Uuid,
+    pub name: String,
+    /// the digest of the configuration's content
+    pub revision: String,
+    pub is_default: bool,
+    /// the dataset's daily cap in the named form, where `budget.tokensPerDay` of the
+    /// settings is the configuration's own share. `None` in the single form, whose
+    /// `budget.tokensPerDay` is the dataset's.
+    pub dataset_tokens_per_day: Option<u64>,
+}
+
+impl Default for Identity {
+    fn default() -> Identity {
+        Identity {
+            id: default_id(),
+            name: DEFAULT_NAME.into(),
+            revision: String::new(),
+            is_default: true,
+            dataset_tokens_per_day: None,
+        }
+    }
+}
+
+/// A rename and a change of the default leave a run's configuration the same, so neither
+/// takes part in the comparison. A content change differs in the settings themselves.
+impl PartialEq for Identity {
+    fn eq(&self, o: &Identity) -> bool {
+        self.id == o.id && self.dataset_tokens_per_day == o.dataset_tokens_per_day
+    }
+}
+
+impl Identity {
+    /// Whether the dataset's settings are in the named form.
+    pub fn is_named(&self) -> bool {
+        self.dataset_tokens_per_day.is_some()
+    }
+
+    /// The configuration as responses, task details and the settings API record it.
+    pub fn json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "id": self.id,
+            "revision": self.revision,
+            "default": self.is_default,
+        })
+    }
+}
+
+/// The digest of a configuration's content, without its name and identity.
+fn revision_of(s: &GraphragSettings) -> String {
+    let bytes = serde_json::to_vec(s).expect("serializable");
+    Sha256::digest(&bytes)
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Entry {
+    id: Uuid,
+    settings: GraphragSettings,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Named {
+    default: String,
+    budget: Budget,
+    entries: BTreeMap<String, Entry>,
+}
+
+/// The value of the `graphrag` settings kind in either form.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Document(Form);
+
+#[derive(Clone, Debug, PartialEq)]
+enum Form {
+    Single(Box<GraphragSettings>),
+    Named(Named),
+}
+
+impl Default for Document {
+    fn default() -> Document {
+        Document(Form::Single(Box::default()))
+    }
+}
+
+fn is_set(v: Option<&Value>) -> bool {
+    v.is_some_and(|v| !v.is_null())
+}
+
+/// Whether a value of the kind is in the named form.
+pub fn is_named_form(v: &Value) -> bool {
+    NAMED_MEMBERS.iter().any(|m| match v.get(m) {
+        Some(Value::Object(o)) => !o.is_empty(),
+        other => is_set(other),
+    })
+}
+
+fn valid_name(name: &str) -> bool {
+    name.len() <= MAX_NAME_BYTES
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+impl Document {
+    fn from_value(v: Value) -> Result<Document, String> {
+        let named = is_named_form(&v);
+        let Value::Object(mut m) = v else {
+            return Err("the graphrag settings must be an object".into());
+        };
+        let entries = m.remove("configurations");
+        let default = m.remove("defaultConfiguration");
+        if !named {
+            return serde_json::from_value(Value::Object(m))
+                .map(|s| Document(Form::Single(Box::new(s))))
+                .map_err(|e| e.to_string());
+        }
+        let Some(Value::Object(entries)) = entries else {
+            return Err("configurations must be an object of named configurations".into());
+        };
+        let Some(Value::String(default)) = default else {
+            return Err(
+                "defaultConfiguration must name one of the configurations, since no other one is chosen for a request that names none"
+                    .into(),
+            );
+        };
+        let budget = match m.remove("budget") {
+            None | Some(Value::Null) => Budget::default(),
+            Some(b) => serde_json::from_value(b).map_err(|e| format!("budget: {e}"))?,
+        };
+        // the kind's built-in defaults are in the single form, and a member of it that
+        // says something else would be ignored here
+        let defaults =
+            serde_json::to_value(GraphragSettings::default()).map_err(|e| e.to_string())?;
+        for (k, v) in &m {
+            if !v.is_null() && defaults.get(k) != Some(v) {
+                return Err(format!(
+                    "{k} cannot stand beside configurations: it belongs in an entry of configurations"
+                ));
+            }
+        }
+        let mut out = BTreeMap::new();
+        for (name, v) in entries {
+            let at = |e: String| format!("configurations.{name}: {e}");
+            let Value::Object(mut e) = v else {
+                return Err(at("a configuration must be an object".into()));
+            };
+            let id = match e.remove("id") {
+                None | Some(Value::Null) => derived_id(&name),
+                Some(id) => id
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .filter(|u| !u.is_nil())
+                    .ok_or_else(|| at("id must be a UUID".into()))?,
+            };
+            // an entry is there to be built, so it is enabled unless it says otherwise
+            e.entry("enabled").or_insert(Value::Bool(true));
+            let settings =
+                serde_json::from_value(Value::Object(e)).map_err(|e| at(e.to_string()))?;
+            out.insert(name, Entry { id, settings });
+        }
+        Ok(Document(Form::Named(Named {
+            default,
+            budget,
+            entries: out,
+        })))
+    }
+
+    fn to_value(&self) -> Result<Value, serde_json::Error> {
+        match &self.0 {
+            Form::Single(s) => serde_json::to_value(s),
+            Form::Named(n) => {
+                let mut entries = Map::new();
+                for (name, e) in &n.entries {
+                    let mut v = serde_json::to_value(&e.settings)?;
+                    v["id"] = json!(e.id);
+                    entries.insert(name.clone(), v);
+                }
+                Ok(json!({
+                    "budget": n.budget,
+                    "configurations": entries,
+                    "defaultConfiguration": n.default,
+                }))
+            }
+        }
+    }
+
+    /// Whether the settings are in the named form.
+    pub fn is_named(&self) -> bool {
+        matches!(self.0, Form::Named(_))
+    }
+
+    /// Every configuration, by name.
+    pub fn all(&self) -> Vec<GraphragSettings> {
+        match &self.0 {
+            Form::Single(s) => {
+                let mut s = (**s).clone();
+                s.identity = Identity {
+                    revision: revision_of(&s),
+                    ..Identity::default()
+                };
+                vec![s]
+            }
+            Form::Named(n) => n.entries.iter().map(|(k, e)| n.compose(k, e)).collect(),
+        }
+    }
+
+    /// The configuration `name`, or the default one without a name. The default is never
+    /// replaced by another configuration.
+    pub fn select(&self, name: Option<&str>) -> Option<GraphragSettings> {
+        self.all().into_iter().find(|s| match name {
+            Some(n) => s.identity.name == n,
+            None => s.identity.is_default,
+        })
+    }
+
+    /// The configuration with this identity, whatever its name is now.
+    pub fn by_id(&self, id: Uuid) -> Option<GraphragSettings> {
+        self.all().into_iter().find(|s| s.identity.id == id)
+    }
+
+    /// The named form with the single form's configuration as its one entry, the same
+    /// identity and the same daily cap. `None` when the form is named already.
+    pub fn migrated(&self) -> Option<Document> {
+        let Form::Single(s) = &self.0 else {
+            return None;
+        };
+        Some(Document(Form::Named(Named {
+            default: DEFAULT_NAME.into(),
+            budget: s.budget.clone(),
+            entries: [(
+                DEFAULT_NAME.to_string(),
+                Entry {
+                    id: default_id(),
+                    settings: (**s).clone(),
+                },
+            )]
+            .into(),
+        })))
+    }
+
+    /// The checks of the values, of either form.
+    pub fn check(&self) -> Result<(), String> {
+        let n = match &self.0 {
+            Form::Single(s) => return s.check(),
+            Form::Named(n) => n,
+        };
+        if n.entries.len() > MAX_CONFIGURATIONS {
+            return Err(format!(
+                "a dataset has at most {MAX_CONFIGURATIONS} configurations"
+            ));
+        }
+        GraphragSettings {
+            budget: n.budget.clone(),
+            ..Default::default()
+        }
+        .check()?;
+        let mut graphs: HashMap<&str, &str> = HashMap::new();
+        let mut ids: HashMap<Uuid, &str> = HashMap::new();
+        for (name, e) in &n.entries {
+            if !valid_name(name) {
+                return Err(format!(
+                    "configurations: {name:?} is not a name of 1 to {MAX_NAME_BYTES} letters, digits, - and _ that starts with a letter or digit"
+                ));
+            }
+            e.settings
+                .check()
+                .map_err(|m| format!("configurations.{name}: {m}"))?;
+            if let Some(other) = graphs.insert(&e.settings.reports_graph, name) {
+                return Err(format!(
+                    "{REPORT_GRAPH_CONFLICT}: configurations {other} and {name} both write the reports graph {}",
+                    e.settings.reports_graph
+                ));
+            }
+            if let Some(other) = ids.insert(e.id, name) {
+                return Err(format!(
+                    "configurations {other} and {name} have the same id {}; give the new one an id of its own",
+                    e.id
+                ));
+            }
+            if *name != n.default && e.settings.refresh.mode == RefreshMode::Auto {
+                return Err(format!(
+                    "configurations.{name}: refresh.mode auto is available for the default configuration only"
+                ));
+            }
+        }
+        match n.entries.get(&n.default) {
+            Some(e) if e.settings.enabled => Ok(()),
+            Some(_) => Err(format!(
+                "defaultConfiguration names {}, which is not enabled",
+                n.default
+            )),
+            None => Err(format!(
+                "defaultConfiguration names {:?}, which configurations does not hold",
+                n.default
+            )),
+        }
+    }
+}
+
+impl Named {
+    /// The settings a run of one entry uses. The dataset's `budget` bounds every
+    /// configuration: the lower build cap applies, provider counting needs both to allow
+    /// it, and the larger allowances of a byte bound hold.
+    fn compose(&self, name: &str, e: &Entry) -> GraphragSettings {
+        let mut s = e.settings.clone();
+        s.identity = Identity {
+            id: e.id,
+            name: name.to_string(),
+            revision: revision_of(&e.settings),
+            is_default: name == self.default,
+            dataset_tokens_per_day: Some(self.budget.tokens_per_day),
+        };
+        s.budget.tokens_per_build = s.budget.tokens_per_build.min(self.budget.tokens_per_build);
+        s.budget.provider_counting &= self.budget.provider_counting;
+        for (kind, d) in &self.budget.byte_bound {
+            let b = s.budget.byte_bound_of(kind);
+            s.budget.byte_bound.insert(
+                kind.clone(),
+                ByteBound {
+                    per_message: b.per_message.max(d.per_message),
+                    per_request: b.per_request.max(d.per_request),
+                    multiplier: b.multiplier.max(d.multiplier),
+                },
+            );
+        }
+        s
+    }
+}
+
+impl Serialize for Document {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.to_value()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Document {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Document, D::Error> {
+        Document::from_value(Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Typed for Document {
+    fn validate(&self, _providers: Providers) -> Result<(), String> {
+        self.check()
+    }
+}
+
+/// Why the named form is refused under `locked`: a lock of a single-form field, such as
+/// `graphrag.principal`, would otherwise bind nothing.
+pub fn lock_conflict(v: &Value, locked: &[Vec<String>]) -> Option<String> {
+    if !is_named_form(v) {
+        return None;
+    }
+    let field = locked
+        .iter()
+        .filter_map(|p| p.first())
+        .find(|f| *f != "budget" && !NAMED_MEMBERS.contains(&f.as_str()))?;
+    Some(format!(
+        "the settings file locks {field}, which named configurations would escape; lock the field of each configuration instead"
+    ))
+}
+
+/// Remove from a runtime layer in the named form the `null`s of single-form members that
+/// the declared layers do not set, since the built-in defaults have no part in that form.
+pub fn tidy_layer(layer: &mut Value, declared: &Value) {
+    if is_named_form(layer)
+        && let Value::Object(m) = layer
+    {
+        m.retain(|k, v| !v.is_null() || is_set(declared.get(k)));
+    }
+}
+
+/// The dataset's configurations. In the named form, a document that no longer validates
+/// reads as disabled, since an ambiguous one could mix the outputs of two audiences.
+pub fn document(st: &AppState, ds: &Dataset) -> Document {
+    let d: Document = crate::settings::effective(st, ds, &crate::settings::GRAPHRAG);
+    if d.is_named()
+        && let Err(e) = d.check()
+    {
+        tracing::warn!(target: "sparkles::graphrag", dataset = %ds.name, "GraphRAG is off: {e}");
+        return Document::default();
+    }
+    d
+}
+
+/// The settings of the dataset's default configuration.
+pub fn selected(st: &AppState, ds: &Dataset) -> GraphragSettings {
+    document(st, ds).select(None).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Declared, GRAPHRAG, resolve};
+
+    fn entry(principal: &str, graph: &str) -> Value {
+        json!({
+            "principal": principal,
+            "projection": { "graphs": ["urn:g"] },
+            "reportsGraph": format!("urn:x-sparkles:graphrag:{graph}"),
+        })
+    }
+
+    fn two() -> Value {
+        json!({
+            "defaultConfiguration": "shared",
+            "budget": { "tokensPerDay": 1000 },
+            "configurations": {
+                "shared": entry("suppliers", "shared"),
+                "internal": entry("staff", "internal"),
+            }
+        })
+    }
+
+    fn parse(v: Value) -> Result<Document, String> {
+        let d: Document = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        d.check().map(|_| d)
+    }
+
+    #[test]
+    fn the_single_form_is_one_configuration_named_default() {
+        let v = json!({ "enabled": true, "principal": "p", "projection": { "graphs": ["urn:g"] } });
+        let d = parse(v.clone()).unwrap();
+        assert!(!d.is_named());
+        let s = d.select(None).unwrap();
+        assert_eq!(s.identity.name, "default");
+        assert_eq!(s.identity.id, default_id());
+        assert!(!s.identity.is_named());
+        assert_eq!(d.select(Some("default")).unwrap(), s);
+        assert!(d.select(Some("other")).is_none());
+        // it serializes exactly as the settings did before configurations were named
+        let s: GraphragSettings = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            serde_json::to_value(&d).unwrap(),
+            serde_json::to_value(&s).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_default_is_explicit_and_never_replaced() {
+        let d = parse(two()).unwrap();
+        assert_eq!(d.select(None).unwrap().principal, "suppliers");
+        assert_eq!(d.select(Some("internal")).unwrap().principal, "staff");
+        assert!(d.select(Some("absent")).is_none());
+        for default in [Value::Null, json!("absent"), json!(3)] {
+            let mut v = two();
+            v["defaultConfiguration"] = default;
+            assert!(parse(v).is_err());
+        }
+        let mut v = two();
+        v["configurations"]["shared"]["enabled"] = false.into();
+        assert!(parse(v).unwrap_err().contains("not enabled"));
+        assert!(parse(json!({ "defaultConfiguration": "shared" })).is_err());
+    }
+
+    #[test]
+    fn a_rename_keeps_the_identity_and_an_edit_changes_the_revision() {
+        let d = parse(two()).unwrap();
+        let old = d.select(Some("internal")).unwrap();
+        let mut v = serde_json::to_value(&d).unwrap();
+        let e = v["configurations"]
+            .as_object_mut()
+            .unwrap()
+            .remove("internal")
+            .unwrap();
+        v["configurations"]["staff"] = e;
+        let renamed = parse(v.clone()).unwrap();
+        let new = renamed.by_id(old.identity.id).unwrap();
+        assert_eq!(new.identity.name, "staff");
+        assert_eq!(new.identity.revision, old.identity.revision);
+        assert_eq!(new, old, "a run started before the rename goes on");
+        v["configurations"]["staff"]["language"] = "de".into();
+        let edited = parse(v).unwrap().by_id(old.identity.id).unwrap();
+        assert_ne!(edited.identity.revision, old.identity.revision);
+        assert_ne!(edited, old);
+    }
+
+    #[test]
+    fn aliased_outputs_and_identities_are_refused() {
+        let mut v = two();
+        v["configurations"]["internal"]["reportsGraph"] = "urn:x-sparkles:graphrag:shared".into();
+        assert!(parse(v).unwrap_err().starts_with(REPORT_GRAPH_CONFLICT));
+        let mut v = two();
+        v["configurations"]["internal"]["id"] = json!(derived_id("shared"));
+        assert!(parse(v).unwrap_err().contains("same id"));
+        let mut v = two();
+        v["configurations"]["internal"]["refresh"] = json!({ "mode": "auto" });
+        assert!(parse(v).unwrap_err().contains("default configuration only"));
+        let mut v = two();
+        v["configurations"]["a b"] = entry("p", "ab");
+        assert!(parse(v).unwrap_err().contains("not a name"));
+    }
+
+    #[test]
+    fn single_form_members_do_not_mix_with_configurations() {
+        let mut v = two();
+        v["principal"] = "reports".into();
+        assert!(parse(v).unwrap_err().contains("principal"));
+        let mut v = two();
+        v["surprise"] = 1.into();
+        assert!(parse(v).is_err());
+        // the built-in defaults below a runtime layer do
+        let r = resolve(
+            &GRAPHRAG,
+            &Declared::default(),
+            "org",
+            two(),
+            Providers::Unchecked,
+        );
+        r.status.clone().unwrap();
+        assert!(r.effective.get("principal").is_none());
+        assert_eq!(
+            r.effective["configurations"]["shared"]["id"],
+            json!(derived_id("shared"))
+        );
+    }
+
+    #[test]
+    fn a_single_form_lock_refuses_the_named_form() {
+        let declared = Declared::parse(
+            &json!({ "defaults": { "graphrag": { "enabled": false }, "locked": ["graphrag.enabled"] } })
+                .to_string(),
+            Providers::Unchecked,
+        )
+        .unwrap();
+        let r = resolve(&GRAPHRAG, &declared, "org", two(), Providers::Unchecked);
+        assert!(r.status.unwrap_err().contains("enabled"));
+        assert_eq!(r.effective["enabled"], false);
+        assert!(r.effective.get("configurations").is_none());
+        // a lock of the dataset's cap binds both forms
+        let declared = Declared::parse(
+            &json!({ "defaults": { "graphrag": { "budget": { "tokensPerDay": 7 } },
+                                   "locked": ["graphrag.budget.tokensPerDay"] } })
+            .to_string(),
+            Providers::Unchecked,
+        )
+        .unwrap();
+        let r = resolve(&GRAPHRAG, &declared, "org", two(), Providers::Unchecked);
+        r.status.clone().unwrap();
+        let s = r.typed::<Document>("org").select(None).unwrap();
+        assert_eq!(s.identity.dataset_tokens_per_day, Some(7));
+    }
+
+    #[test]
+    fn the_dataset_budget_bounds_every_configuration() {
+        let mut v = two();
+        v["budget"] = json!({ "tokensPerDay": 9, "tokensPerBuild": 5, "providerCounting": false,
+                              "byteBound": { "openai": { "perRequest": 4096 } } });
+        v["configurations"]["internal"]["budget"] =
+            json!({ "tokensPerDay": 8, "tokensPerBuild": 3 });
+        let d = parse(v).unwrap();
+        let shared = d.select(None).unwrap();
+        assert_eq!(shared.budget.tokens_per_build, 5);
+        assert_eq!(shared.identity.dataset_tokens_per_day, Some(9));
+        assert!(!shared.budget.provider_counting);
+        assert_eq!(shared.budget.byte_bound_of("openai").per_request, 4096);
+        let internal = d.select(Some("internal")).unwrap();
+        assert_eq!(internal.budget.tokens_per_build, 3);
+        assert_eq!(internal.budget.tokens_per_day, 8);
+    }
+
+    #[test]
+    fn migration_keeps_the_identity_and_the_cap() {
+        let d = parse(json!({
+            "enabled": true, "principal": "p", "projection": { "graphs": ["urn:g"] },
+            "budget": { "tokensPerDay": 77 }
+        }))
+        .unwrap();
+        let old = d.select(None).unwrap();
+        let m = d.migrated().unwrap();
+        m.check().unwrap();
+        assert!(m.migrated().is_none());
+        let new = m.select(None).unwrap();
+        assert_eq!(new.identity.id, old.identity.id);
+        assert_eq!(new.identity.name, "default");
+        assert_eq!(new.identity.revision, old.identity.revision);
+        assert_eq!(new.identity.dataset_tokens_per_day, Some(77));
+        assert_eq!(new.reports_graph, old.reports_graph);
+        let back: Document = serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+        assert_eq!(back, m);
+    }
+}

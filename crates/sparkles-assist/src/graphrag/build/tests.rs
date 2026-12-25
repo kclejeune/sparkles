@@ -1928,7 +1928,7 @@ async fn circuit_refresh_after_build_does_not_clobber_newer_projection() {
         tick_once(&f.st, &mut w, now);
 
         // Simulate the older build completing its hook now.
-        after_build(&f.st, &ds, source_commit);
+        after_build(&f.st, &ds, crate::graphrag::configurations::default_id(), source_commit);
 
         // Idle ticks and due checks must still observe the newer projection (`urn:g:extra`).
         tick_once(&f.st, &mut w, now + Duration::from_secs(1));
@@ -1950,7 +1950,7 @@ async fn circuit_refresh_after_build_does_not_clobber_newer_projection() {
         // of re-attaching.
         let manual = settings(json!({ "refresh": { "mode": "manual" } }));
         store_settings(&f.st, &ds, &manual);
-        after_build(&f.st, &ds, source_commit);
+        after_build(&f.st, &ds, crate::graphrag::configurations::default_id(), source_commit);
         ds.dataset.inner_state().views.settle(Duration::from_secs(10));
         assert!(!crate::graphrag::runtime(&f.st).has_refresh_circuit("org", &ds));
         assert_eq!(ds.dataset.inner_state().views.internal_count(), 0);
@@ -2226,7 +2226,7 @@ async fn circuit_refresh_stale_tick_does_not_clobber_or_detach_newer_circuit() {
             if point == TickHookPoint::AfterSettings && name == "org" && !fired {
                 fired = true;
                 store_settings(&st_hook, &ds_hook, &proj_b_hook);
-                after_build(&st_hook, &ds_hook, source_commit);
+                after_build(&st_hook, &ds_hook, crate::graphrag::configurations::default_id(), source_commit);
             }
         });
         tick_once(&f.st, &mut w, now + Duration::from_millis(100));
@@ -2267,7 +2267,7 @@ async fn circuit_refresh_stale_tick_does_not_clobber_or_detach_newer_circuit() {
                 }
                 crate::graphrag::runtime(&st_hook)
                     .set_state_if_live(&st_hook, &ds_hook, cur_state);
-                after_build(&st_hook, &ds_hook, new_head);
+                after_build(&st_hook, &ds_hook, crate::graphrag::configurations::default_id(), new_head);
             }
         });
         tick_once(&f.st, &mut w, now + Duration::from_secs(3));
@@ -2315,7 +2315,7 @@ async fn circuit_refresh_stale_tick_does_not_clobber_or_detach_newer_circuit() {
                 fired = true;
                 crate::graphrag::runtime(&st_hook)
                     .set_state_if_live(&st_hook, &ds_hook, saved_state.clone());
-                after_build(&st_hook, &ds_hook, source_commit);
+                after_build(&st_hook, &ds_hook, crate::graphrag::configurations::default_id(), source_commit);
             }
         });
         tick_once(&f.st, &mut w_nobuild, now + Duration::from_secs(5));
@@ -2341,7 +2341,7 @@ async fn circuit_refresh_stale_tick_does_not_clobber_or_detach_newer_circuit() {
                 store_settings(&st_hook, &ds_new, &proj_a_hook);
                 crate::graphrag::runtime(&st_hook)
                     .set_state_if_live(&st_hook, &ds_new, saved_for_new.clone());
-                after_build(&st_hook, &ds_new, 0);
+                after_build(&st_hook, &ds_new, crate::graphrag::configurations::default_id(), 0);
             }
         });
         tick_once(&f.st, &mut w_nobuild, now + Duration::from_secs(7));
@@ -2822,6 +2822,7 @@ async fn circuit_refresh_in_memory_delete_and_retired_build_do_not_clobber_repla
                 source: super::super::budget::Source::ByteBound,
                 reserved: 10,
                 reported: 99,
+                configuration: None,
             },
         );
         assert!(crate::graphrag::runtime(&f.st).has_refresh_circuit("org", &ds_a));
@@ -2874,6 +2875,7 @@ async fn circuit_refresh_in_memory_delete_and_retired_build_do_not_clobber_repla
                         source: super::super::budget::Source::ByteBound,
                         reserved: 20,
                         reported: 200,
+                        configuration: None,
                     },
                 );
                 *ds_b_cb.lock() = Some(ds_b);
@@ -2890,7 +2892,7 @@ async fn circuit_refresh_in_memory_delete_and_retired_build_do_not_clobber_repla
         // delayed `volatile.forget`, and the next refresh tick (before any rewrite) must
         // keep B's circuit attached and watched.
         let eff_b: GraphragSettings =
-            crate::settings::effective(&f.st, &ds_b, &crate::settings::GRAPHRAG);
+            crate::graphrag::configurations::selected(&f.st, &ds_b);
         assert!(
             eff_b.enabled && eff_b.refresh.mode == crate::graphrag::settings::RefreshMode::Auto,
             "delayed delete cleanup must not wipe replacement B's runtime GraphRAG settings: {eff_b:?}"
@@ -3066,6 +3068,7 @@ async fn circuit_refresh_in_memory_rename_preserves_runtime_settings_and_figures
                 source: super::super::budget::Source::ByteBound,
                 reserved: 10,
                 reported: 50,
+                configuration: None,
             },
         );
         let pre_tokens = crate::graphrag::runtime(&st).figures(&st)["org"].tokens["build"];
@@ -3084,7 +3087,7 @@ async fn circuit_refresh_in_memory_rename_preserves_runtime_settings_and_figures
                 let id_to = ds_to.store.dataset_id();
                 // Destination immediately sees carried runtime settings and pre-rename figures.
                 let eff_to: GraphragSettings =
-                    crate::settings::effective(&st_cb, &ds_to, &crate::settings::GRAPHRAG);
+                    crate::graphrag::configurations::selected(&st_cb, &ds_to);
                 assert!(eff_to.enabled && eff_to.refresh.debounce_seconds == 1);
                 let figs_before = crate::graphrag::runtime(&st_cb).figures(&st_cb);
                 assert_eq!(figs_before["org2"].anomalies, 1);
@@ -3117,7 +3120,7 @@ async fn circuit_refresh_in_memory_rename_preserves_runtime_settings_and_figures
 
         let ds_to = st.datasets().get("org2").cloned().unwrap();
         let eff_to: GraphragSettings =
-            crate::settings::effective(&st, &ds_to, &crate::settings::GRAPHRAG);
+            crate::graphrag::configurations::selected(&st, &ds_to);
         assert!(
             eff_to.enabled
                 && eff_to.refresh.mode == RefreshMode::Auto
@@ -3132,7 +3135,7 @@ async fn circuit_refresh_in_memory_rename_preserves_runtime_settings_and_figures
 
         let ds_reused = st.datasets().get("org").cloned().unwrap();
         let eff_reused: GraphragSettings =
-            crate::settings::effective(&st, &ds_reused, &crate::settings::GRAPHRAG);
+            crate::graphrag::configurations::selected(&st, &ds_reused);
         assert!(
             !eff_reused.enabled,
             "rename completion must not move reused source dataset's runtime settings: {eff_reused:?}"
@@ -3189,7 +3192,7 @@ async fn circuit_refresh_in_memory_rename_preserves_runtime_settings_and_figures
 
         let ds_dst = st.datasets().get("dst").cloned().unwrap();
         let eff_dst: GraphragSettings =
-            crate::settings::effective(&st, &ds_dst, &crate::settings::GRAPHRAG);
+            crate::graphrag::configurations::selected(&st, &ds_dst);
         assert_eq!(eff_dst.refresh.debounce_seconds, 5);
         let figs2 = crate::graphrag::runtime(&st).figures(&st);
         assert_eq!(figs2["dst"].stale, 11);

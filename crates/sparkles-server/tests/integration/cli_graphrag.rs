@@ -205,4 +205,31 @@ fn a_local_build_writes_reports_that_status_and_reports_read() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(json_of(&o)["detail"]["written"], 0);
     assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+    // named configurations: the migrated one keeps its reports, and --config chooses
+    let m = json_of(&graphrag(&db, &cfg, &["migrate"]));
+    assert_eq!(m["migrated"], true, "{m:#}");
+    let path = db.join("graphrag.json");
+    let mut s: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut other = s["configurations"]["default"].clone();
+    other.as_object_mut().unwrap().remove("id");
+    other["reportsGraph"] = json!("urn:x-sparkles:graphrag:other");
+    s["configurations"]["other"] = other;
+    std::fs::write(&path, s.to_string()).unwrap();
+    let o = graphrag(&db, &cfg, &["build", "--confirm", "--config", "other"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let task = json_of(&o);
+    assert_eq!(task["detail"]["configuration"]["name"], "other", "{task:#}");
+    assert_eq!(task["detail"]["written"], 2, "{task:#}");
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+    let of = |c: &str| {
+        let r = json_of(&graphrag(&db, &cfg, &["reports", "--config", c]));
+        r["communities"][0]["iri"].as_str().unwrap().to_string()
+    };
+    assert_ne!(of("default"), of("other"));
+    let st = json_of(&graphrag(&db, &cfg, &["status"]));
+    assert_eq!(st["configuration"]["name"], "default", "{st:#}");
+    let o = graphrag(&db, &cfg, &["status", "--config", "nosuch"]);
+    assert!(!o.status.success());
+    assert_eq!(json_of(&o)["code"], "unknown-configuration");
 }

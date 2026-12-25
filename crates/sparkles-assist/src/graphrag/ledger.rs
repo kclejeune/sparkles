@@ -15,8 +15,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Weak};
 
-/// The ledger format this server reads and writes.
+/// The format of a ledger that holds nothing of a named report configuration, which
+/// older releases read.
 pub const LEDGER_VERSION: u32 = 1;
+/// The format of a ledger that divides its day by configuration or names one in an
+/// anomaly (spec C22b). An older release refuses it, and so cannot lose a charge.
+pub const LEDGER_VERSION_NAMED: u32 = 2;
 /// The anomalies kept, the latest last.
 pub const MAX_ANOMALIES: usize = 32;
 /// The largest ledger file read, in bytes.
@@ -69,21 +73,30 @@ impl LedgerFile {
         }
         let p: Probe = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         match p.version.as_ref().and_then(|v| v.as_u64()) {
-            Some(v) if v == u64::from(LEDGER_VERSION) => {}
+            Some(v) if v == u64::from(LEDGER_VERSION) || v == u64::from(LEDGER_VERSION_NAMED) => {}
             Some(v) => {
                 return Err(format!(
-                    "the token ledger has format version {v}, and this server reads version {LEDGER_VERSION}"
+                    "the token ledger has format version {v}, and this server reads versions {LEDGER_VERSION} and {LEDGER_VERSION_NAMED}"
                 ));
             }
             None => return Err("the token ledger has no version".into()),
         }
         let f: LedgerFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if f.version == LEDGER_VERSION && f.names_configurations() {
+            return Err("a version 1 token ledger names report configurations".into());
+        }
+        f.day.check()?;
         if f.anomalies.len() > MAX_ANOMALIES {
             return Err(format!(
                 "the token ledger holds more than {MAX_ANOMALIES} anomalies"
             ));
         }
         Ok(f)
+    }
+
+    fn names_configurations(&self) -> bool {
+        !self.day.configurations.is_empty()
+            || self.anomalies.iter().any(|a| a.configuration.is_some())
     }
 
     /// The ledger of a database directory, empty when there is none.
@@ -105,7 +118,15 @@ impl LedgerFile {
         let tmp = dir.join("ledger.json.tmp");
         {
             let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&serde_json::to_vec(self).expect("serializable"))?;
+            let stamped = LedgerFile {
+                version: if self.names_configurations() {
+                    LEDGER_VERSION_NAMED
+                } else {
+                    LEDGER_VERSION
+                },
+                ..self.clone()
+            };
+            f.write_all(&serde_json::to_vec(&stamped).expect("serializable"))?;
             f.sync_all()?;
         }
         std::fs::rename(&tmp, &path)?;
@@ -149,7 +170,7 @@ impl DatasetLedger {
         let file = LedgerFile::load(db)?;
         let l = Arc::new(DatasetLedger {
             db: db.to_path_buf(),
-            day: Arc::new(Mutex::new(file.day)),
+            day: Arc::new(Mutex::new(file.day.clone())),
             file: Mutex::new(file),
             on_anomaly: Mutex::new(None),
         });
@@ -175,7 +196,7 @@ impl Persist for DatasetLedger {
     /// reservation's rollback is written the same way, so the file never under-counts.
     fn day(&self, d: &DayLedger) -> Result<(), String> {
         let mut f = self.file.lock();
-        f.day = *d;
+        f.day = d.clone();
         f.save(&self.db).map_err(|e| e.to_string())
     }
 
@@ -205,6 +226,7 @@ mod tests {
             source: Source::ByteBound,
             reserved: i,
             reported: i + 1,
+            configuration: None,
         }
     }
 
@@ -219,7 +241,8 @@ mod tests {
         // a new process reads the same day
         OPEN.lock().clear();
         let dl = DatasetLedger::open(dir.path()).unwrap();
-        assert_eq!(*dl.day.lock(), DayLedger { day: 9, used: 60 });
+        let day = dl.day.lock().clone();
+        assert_eq!((day.day, day.used), (9, 60));
         let l = Ledger::new(1_000, 100, dl.day.clone(), || 9).persisted(dl.clone());
         assert!(
             l.reserve_for_test(60).is_err(),
@@ -264,16 +287,100 @@ mod tests {
         std::fs::remove_dir(&tmp).unwrap();
         dl.anomaly(&anomaly(1));
         let back = LedgerFile::load(dir.path()).unwrap();
-        assert_eq!(back.day, DayLedger { day: 4, used: 150 });
+        assert_eq!((back.day.day, back.day.used), (4, 150));
     }
 
     #[test]
     fn unknown_versions_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("graphrag")).unwrap();
-        std::fs::write(path_in(dir.path()), br#"{"version": 2}"#).unwrap();
+        std::fs::write(path_in(dir.path()), br#"{"version": 3}"#).unwrap();
         let e = DatasetLedger::open(dir.path()).err().unwrap();
-        assert!(e.contains("version 2"), "{e}");
+        assert!(e.contains("version 3"), "{e}");
+    }
+
+    /// Two configurations race for one dataset's day (spec C22b, A4): whatever the order,
+    /// neither passes its own cap and their sum stays within the dataset's.
+    #[test]
+    fn configurations_share_one_day_under_a_race() {
+        use crate::graphrag::configurations::{default_id, derived_id};
+        let dir = tempfile::tempdir().unwrap();
+        let dl = DatasetLedger::open(dir.path()).unwrap();
+        let ids = [default_id(), derived_id("internal")];
+        let granted: Vec<u64> = std::thread::scope(|s| {
+            let runs: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    let dl = dl.clone();
+                    s.spawn(move || {
+                        let l = Ledger::new(10_000, 100, dl.day.clone(), || 9)
+                            .for_configuration(*id, 70)
+                            .persisted(dl);
+                        (0..40).filter(|_| l.reserve_for_test(3).is_ok()).count() as u64 * 3
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        assert!(granted.iter().all(|g| *g <= 70), "{granted:?}");
+        assert_eq!(granted.iter().sum::<u64>(), 99, "{granted:?}");
+        // the split survives a restart, in the format older releases refuse
+        let back = LedgerFile::load(dir.path()).unwrap();
+        assert_eq!(back.version, LEDGER_VERSION_NAMED);
+        assert_eq!(back.day.used, 99);
+        assert_eq!(ids.map(|i| back.day.used_by(i)).to_vec(), granted);
+    }
+
+    /// What the single form spent stays charged to the default identity and to the
+    /// dataset once configurations are named, and a new configuration adds no allowance.
+    #[test]
+    fn naming_configurations_keeps_the_days_charges() {
+        use crate::graphrag::configurations::{default_id, derived_id};
+        let dir = tempfile::tempdir().unwrap();
+        let dl = DatasetLedger::open(dir.path()).unwrap();
+        let single = Ledger::new(1_000, 100, dl.day.clone(), || 9).persisted(dl.clone());
+        single.reserve_for_test(80).unwrap();
+        assert_eq!(
+            LedgerFile::load(dir.path()).unwrap().version,
+            LEDGER_VERSION,
+            "older releases keep reading a single configuration's ledger"
+        );
+        let run = |id, share| {
+            Ledger::new(1_000, 100, dl.day.clone(), || 9)
+                .for_configuration(id, share)
+                .persisted(dl.clone())
+        };
+        let e = run(default_id(), 85).reserve_for_test(10).unwrap_err();
+        assert!(e.contains("5 remain in the configuration's"), "{e}");
+        let other = derived_id("other");
+        let e = run(other, 1_000).reserve_for_test(30).unwrap_err();
+        assert!(e.contains("20 remain in budget.tokensPerDay"), "{e}");
+        let l = run(other, 1_000);
+        let day = l.reserve_for_test(20).unwrap();
+        l.settle_for_test(20, day, 5);
+        let d = dl.day.lock().clone();
+        assert_eq!(
+            (d.used, d.used_by(other), d.used_by(default_id())),
+            (85, 5, 80)
+        );
+        // an overrun is charged to its own configuration, and names it
+        let day = l.reserve_for_test(5).unwrap();
+        l.settle_for_test(5, day, 12);
+        assert_eq!(dl.day.lock().used_by(other), 17);
+        assert_eq!(dl.anomalies()[0].configuration, Some(other));
+    }
+
+    #[test]
+    fn a_ledger_whose_parts_pass_the_whole_is_refused() {
+        let id = crate::graphrag::configurations::derived_id("a");
+        let v = |version: u32, used: u64| {
+            format!(
+                r#"{{"version": {version}, "day": {{"day": 1, "used": {used}, "configurations": {{"{id}": 5}}}}}}"#
+            )
+        };
+        assert!(LedgerFile::parse(v(2, 5).as_bytes()).is_ok());
+        assert!(LedgerFile::parse(v(2, 4).as_bytes()).is_err());
+        assert!(LedgerFile::parse(v(1, 5).as_bytes()).is_err());
     }
 
     #[test]

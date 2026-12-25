@@ -169,7 +169,8 @@ pub static INGEST: Kind = Kind {
     check: check_as::<IngestFields>,
 };
 
-/// The community summaries of spec C22 §2.1.
+/// The community summaries of spec C22 §2.1, in the single form or the named one of
+/// spec C22b.
 pub static GRAPHRAG: Kind = Kind {
     name: "graphrag",
     scope: Scope::Dataset,
@@ -177,9 +178,9 @@ pub static GRAPHRAG: Kind = Kind {
     members: crate::graphrag::settings::MEMBERS,
     removable: &[],
     shared: false,
-    defaults: defaults_of::<crate::graphrag::settings::GraphragSettings>,
-    normalize: normalize_as::<crate::graphrag::settings::GraphragSettings>,
-    check: check_as::<crate::graphrag::settings::GraphragSettings>,
+    defaults: defaults_of::<crate::graphrag::configurations::Document>,
+    normalize: normalize_as::<crate::graphrag::configurations::Document>,
+    check: check_as::<crate::graphrag::configurations::Document>,
 };
 
 /// The path finder's defaults (spec U09).
@@ -772,7 +773,15 @@ fn resolve_layers_with_base(
             }
         }
     }
-    let status = (kind.check)(&eff, providers);
+    let mut status = (kind.check)(&eff, providers);
+    // a lock that the named report configurations would escape turns the kind off, as the
+    // features read the effective object whatever its status is
+    if std::ptr::eq(kind, &GRAPHRAG)
+        && let Some(e) = crate::graphrag::configurations::lock_conflict(&eff, &locked)
+    {
+        status = Err(e);
+        eff = (kind.defaults)();
+    }
     if let Ok(n) = (kind.normalize)(&eff) {
         eff = n;
     }
@@ -918,6 +927,14 @@ impl Resolved {
         });
         if index::is(self.kind) {
             value["base"] = self.base.clone();
+        }
+        if std::ptr::eq(self.kind, &GRAPHRAG)
+            && let Ok(d) = serde_json::from_value::<crate::graphrag::configurations::Document>(
+                self.effective.clone(),
+            )
+            && d.is_named()
+        {
+            value["configurations"] = d.all().iter().map(|s| s.identity.json()).collect();
         }
         value.tap_warnings(self)
     }

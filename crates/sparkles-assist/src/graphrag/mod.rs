@@ -1,7 +1,7 @@
 //! Unified GraphRAG community summaries for global questions (spec C22).
 #![cfg_attr(not(test), allow(dead_code))]
 
-pub use sparkles_runtime::graphrag::{guard, settings};
+pub use sparkles_runtime::graphrag::{configurations, guard, settings};
 
 pub mod budget;
 pub mod build;

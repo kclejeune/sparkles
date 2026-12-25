@@ -1,5 +1,6 @@
 //! The persisted state of a dataset's GraphRAG builds (spec C22 §2.2, §3.1, §3.5), kept
-//! in `<db>/graphrag/state.json`.
+//! in `<db>/graphrag/state.json`. A named report configuration (spec C22b) other than the
+//! default identity has its own file, `graphrag/configurations/<uuid>/state.json`.
 //!
 //! It holds the communities of the last build, which the next build matches for stable
 //! identities. The daily token ledger and the anomalies live in a small file of their
@@ -10,15 +11,20 @@
 //! build allocate without limit. Writes replace the file durably through a temporary
 //! file, a flush and a rename.
 
+use super::configurations::{Identity, default_id};
 use super::identity::Previous;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 /// The state format this server writes. Version 3 adds the review policy of a build
 /// and the claim and decision pairs each report read under it (spec C25, "Reports on
 /// accepted evidence").
 pub const STATE_VERSION: u32 = 3;
+/// The format of a named report configuration's state (spec C22b), which records the
+/// configuration. The state of the single form stays version 3.
+pub const STATE_VERSION_NAMED: u32 = 4;
 /// The older format this server still reads, whose reports record no policy.
 pub const STATE_VERSION_2: u32 = 2;
 /// The most claim and decision pairs the state may hold.
@@ -62,6 +68,18 @@ impl<W: Write> Write for Limited<W> {
 /// The file of a database directory.
 pub fn path_in(db: &Path) -> PathBuf {
     db.join("graphrag").join("state.json")
+}
+
+/// The state file of a configuration. The default identity keeps the file that the
+/// single form has, so that naming configurations moves no state.
+pub fn path_of(db: &Path, configuration: Uuid) -> PathBuf {
+    if configuration == default_id() {
+        return path_in(db);
+    }
+    db.join("graphrag")
+        .join("configurations")
+        .join(configuration.hyphenated().to_string())
+        .join("state.json")
 }
 
 /// A community as the last build kept it.
@@ -131,11 +149,22 @@ pub struct StoredPolicy {
     pub version: u32,
 }
 
+/// The named report configuration of a state, and the revision its last build ran with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct StoredConfiguration {
+    pub id: Uuid,
+    pub revision: String,
+}
+
 /// `graphrag/state.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BuildState {
     pub version: u32,
+    /// the named configuration the state is of, in version 4
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<StoredConfiguration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_build: Option<BuildRecord>,
 }
@@ -144,6 +173,7 @@ impl Default for BuildState {
     fn default() -> BuildState {
         BuildState {
             version: STATE_VERSION,
+            configuration: None,
             last_build: None,
         }
     }
@@ -168,7 +198,7 @@ impl std::fmt::Display for StateError {
         match self {
             StateError::UnknownVersion(v) => write!(
                 f,
-                "the GraphRAG state has format version {v}, and this server reads version {STATE_VERSION}"
+                "the GraphRAG state has format version {v}, and this server reads versions {STATE_VERSION_2} to {STATE_VERSION_NAMED}"
             ),
             StateError::Corrupt(m) => write!(f, "the GraphRAG state cannot be read: {m}"),
             StateError::Bound { what, limit } => {
@@ -188,10 +218,39 @@ impl From<std::io::Error> for StateError {
 }
 
 impl BuildState {
+    /// The state after a build of the configuration `of`.
+    pub fn after(of: &Identity, last_build: BuildRecord) -> BuildState {
+        BuildState {
+            version: if of.is_named() {
+                STATE_VERSION_NAMED
+            } else {
+                STATE_VERSION
+            },
+            configuration: of.is_named().then(|| StoredConfiguration {
+                id: of.id,
+                revision: of.revision.clone(),
+            }),
+            last_build: Some(last_build),
+        }
+    }
+
+    /// The identity of the configuration the state is of.
+    pub fn configuration_id(&self) -> Uuid {
+        self.configuration
+            .as_ref()
+            .map_or_else(default_id, |c| c.id)
+    }
+
     /// The checks of the bounds and of the members' order.
     pub fn check(&self) -> Result<(), StateError> {
-        if self.version != STATE_VERSION {
-            return Err(StateError::UnknownVersion(self.version.into()));
+        match (self.version, &self.configuration) {
+            (STATE_VERSION, None) | (STATE_VERSION_NAMED, Some(_)) => {}
+            (STATE_VERSION | STATE_VERSION_NAMED, _) => {
+                return Err(StateError::Corrupt(
+                    "a state names its report configuration in version 4 and only there".into(),
+                ));
+            }
+            (v, _) => return Err(StateError::UnknownVersion(v.into())),
         }
         let Some(b) = &self.last_build else {
             return Ok(());
@@ -289,7 +348,8 @@ impl BuildState {
         let probe: Probe =
             serde_json::from_slice(bytes).map_err(|e| StateError::Corrupt(e.to_string()))?;
         match probe.version.as_ref().and_then(|v| v.as_u64()) {
-            Some(v) if v == u64::from(STATE_VERSION) || v == u64::from(STATE_VERSION_2) => {}
+            Some(v)
+                if (u64::from(STATE_VERSION_2)..=u64::from(STATE_VERSION_NAMED)).contains(&v) => {}
             Some(v) => return Err(StateError::UnknownVersion(v)),
             None => return Err(StateError::Corrupt("the version is missing".into())),
         }
@@ -314,7 +374,13 @@ impl BuildState {
 
     /// The state of a database directory: the default when there is none.
     pub fn load(db: &Path) -> Result<BuildState, StateError> {
-        let path = path_in(db);
+        BuildState::load_of(db, default_id())
+    }
+
+    /// The state of one configuration of a database directory. A file that names another
+    /// configuration is refused, so a moved file cannot join two audiences' histories.
+    pub fn load_of(db: &Path, configuration: Uuid) -> Result<BuildState, StateError> {
+        let path = path_of(db, configuration);
         let meta = match std::fs::metadata(&path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -328,7 +394,14 @@ impl BuildState {
                 limit: MAX_FILE_BYTES as usize,
             });
         }
-        BuildState::parse(&std::fs::read(&path)?)
+        let s = BuildState::parse(&std::fs::read(&path)?)?;
+        if s.configuration_id() != configuration {
+            return Err(StateError::Corrupt(format!(
+                "{} is the state of another report configuration",
+                path.display()
+            )));
+        }
+        Ok(s)
     }
 
     /// Write the state durably.
@@ -341,9 +414,15 @@ impl BuildState {
     /// state that would not load again is refused before the previous file is replaced.
     fn save_within(&self, db: &Path, limit: u64) -> Result<(), StateError> {
         self.check()?;
-        let path = path_in(db);
+        let path = path_of(db, self.configuration_id());
         let dir = path.parent().expect("the state file has a directory");
-        std::fs::create_dir_all(dir)?;
+        // each new directory on the way is flushed into its parent
+        let mut at = db.to_path_buf();
+        for part in dir.strip_prefix(db).expect("below the database").iter() {
+            let next = at.join(part);
+            super::ledger::create_dir_durably(&at, &next)?;
+            at = next;
+        }
         let tmp = dir.join("state.json.tmp");
         let written = (|| {
             let f = std::fs::File::create(&tmp)?;
@@ -436,8 +515,8 @@ mod tests {
 
     #[test]
     fn unknown_versions_are_refused_before_their_members() {
-        let e = BuildState::parse(br#"{"version": 4, "whatever": [1]}"#).unwrap_err();
-        assert!(matches!(e, StateError::UnknownVersion(4)), "{e}");
+        let e = BuildState::parse(br#"{"version": 5, "whatever": [1]}"#).unwrap_err();
+        assert!(matches!(e, StateError::UnknownVersion(5)), "{e}");
         // version 1 had no record of the reports graph and footprint, and is refused
         let e = BuildState::parse(br#"{"version": 1}"#).unwrap_err();
         assert!(matches!(e, StateError::UnknownVersion(1)), "{e}");
@@ -463,7 +542,50 @@ mod tests {
         };
         assert_eq!(check(STATE_VERSION).unwrap(), STATE_VERSION);
         assert!(check(STATE_VERSION_2).is_ok());
-        assert!(check(STATE_VERSION + 1).is_err());
+        assert!(check(STATE_VERSION_NAMED).is_ok());
+        assert!(check(STATE_VERSION_NAMED + 1).is_err());
+    }
+
+    /// Each named configuration has a state of its own. The default identity reads the
+    /// file the single form left, and a file moved between configurations is refused.
+    #[test]
+    fn configurations_keep_separate_states() {
+        use super::super::configurations::derived_id;
+        let dir = tempfile::tempdir().unwrap();
+        let named = |id| Identity {
+            id,
+            revision: "r".into(),
+            dataset_tokens_per_day: Some(1),
+            ..Default::default()
+        };
+        let old = state();
+        old.save(dir.path()).unwrap();
+        let other = derived_id("internal");
+        assert_eq!(
+            BuildState::load_of(dir.path(), other).unwrap(),
+            BuildState::default()
+        );
+        let mut record = old.last_build.clone().unwrap();
+        record.source_commit = 99;
+        let s = BuildState::after(&named(other), record.clone());
+        assert_eq!(s.version, STATE_VERSION_NAMED);
+        s.save(dir.path()).unwrap();
+        assert_eq!(BuildState::load_of(dir.path(), other).unwrap(), s);
+        assert_eq!(BuildState::load(dir.path()).unwrap(), old);
+        std::fs::copy(path_of(dir.path(), other), path_in(dir.path())).unwrap();
+        assert!(matches!(
+            BuildState::load(dir.path()),
+            Err(StateError::Corrupt(_))
+        ));
+        // the named form's first build of the default identity replaces the old file
+        let s = BuildState::after(&named(default_id()), record);
+        s.save(dir.path()).unwrap();
+        assert_eq!(BuildState::load(dir.path()).unwrap(), s);
+        // a version 3 file cannot name a configuration, nor a version 4 one omit it
+        let mut v = serde_json::to_value(&s).unwrap();
+        v["version"] = 3.into();
+        assert!(BuildState::parse(v.to_string().as_bytes()).is_err());
+        assert!(BuildState::parse(br#"{"version": 4}"#).is_err());
     }
 
     /// A version 2 state reads as a state without a policy, and is written as version
