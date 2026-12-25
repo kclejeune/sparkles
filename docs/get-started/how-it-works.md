@@ -7,7 +7,7 @@ description: How a Sparkles query and write pass through access control, the eng
 A query, a validation check, and a reasoning run agree only when they evaluate the same
 graph state. Sparkles executes them in one process over one versioned store, so each
 operation sees a fixed commit. Storage, durability, and SPARQL execution are implemented.
-Server tiering remains open, and some derived features remain partial (see the
+Some derived features remain partial (see the
 [feature index](../FEATURES.md) and [known limitations](../guides-limitations.md)).
 
 ![Applications and the server use the same query engine over versioned RDF](../images/architecture-overview.svg)

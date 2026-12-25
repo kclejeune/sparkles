@@ -9,7 +9,7 @@ durable on crash. Sparkles keeps immutable, compressed base generations beneath 
 delta overlay so reads stay lock-free and writes acknowledge only after durability sync.
 Durable commits are complete. Storage, loading, and compaction are core complete. New
 persistent datasets build the `partitioned` index format, `flat` stays selectable, the
-Unix-only `lsm` format is opt-in, and server tiering remains open. NFS and read-only mounts
+Unix-only `lsm` format is opt-in, and so is the [segment tier](#segment-tier) in S3. NFS and read-only mounts
 are unsupported. FSST is off by default, and live indexes, vocabulary, and WAL stay
 unencrypted on disk
 ([feature index](../FEATURES.md#storage-and-history),
@@ -151,6 +151,24 @@ sparkles map apply org-import --loc ./data/org --dry-run
 
 Bulk rebuilds verify temporary runs and row counts before swapping generations, leaving the
 previous head intact on failure.
+
+## Segment tier
+
+`serve --segment-tier-config` moves the data files of `partitioned` generations to an S3
+bucket after each compaction or load, except for the SPO order that updates read. The
+vocabulary, SPO, the statistics, the log and the delta stay local. A query that needs a
+range outside the local cache downloads the whole range, verifies it and maps it, so its
+first use waits for the download. The cache has a fixed limit, and each running transfer
+holds one range in memory. The bucket must keep object versions, and the server never
+deletes from it. The [usage guide](../USAGE.md#segment-tier) describes the file, the bucket
+and how a dataset leaves the tier, and [`/$/tiering/{ds}`](../API.md#segment-tier) reports
+the transfers.
+
+Offline commands cannot read a dataset with cold ranges, which
+[item 1798](../ROADMAP-DETAILS.md#tier-5-backlog) tracks. In-memory datasets, `flat`
+indexes, `lsm` generations with unmerged runs and replicas keep every file local. No
+timing on quiet hardware has been recorded for cold reads
+([item 455](../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)).
 
 ## Transactions and durability
 

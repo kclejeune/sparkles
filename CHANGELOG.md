@@ -218,6 +218,17 @@
   file that this release has written. A stored update with a parameter named `ifVersion`
   or `ifDigest` has to rename it, because both are request parameters now.
 
+### Segment tier on S3
+
+- `serve --segment-tier-config FILE` keeps the cold ranges of `partitioned` datasets in a
+  versioned S3 bucket behind a bounded local cache. Background tasks of kind `tier` upload
+  each new generation's ranges, verify them and then remove the local files.
+- `GET /$/tiering/{ds}` reports what has moved, what waits and why, and the Storage page of
+  the web UI shows it. Metrics count transfers, moved bytes and cache downloads.
+- A download of a cold range stops once every query that waits for it has ended, and each
+  waiting query keeps its own timeout and cancellation.
+- `sparkles_backup::S3SegmentBackend` gives library users the same backend.
+
 ### Internal errors
 
 - Unexpected failures no longer send their cause to clients. REST and MCP answer a fixed

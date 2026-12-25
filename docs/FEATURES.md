@@ -97,7 +97,8 @@ New datasets store their indexes with
 [partitioned vocabularies](storage/README.md#storage-and-indexes), the `partitioned`
 format, and `SPARKLES_INDEX_FORMAT=flat` selects the flat layout. BP128 columns, virtual
 GSPO and the log-structured delta runs of the Unix-only `lsm` format are opt-in.
-[Hot and cold segments](specs/X17-tiered-segments/README.md) are available through the library only.
+A server can keep the [cold ranges](storage/README.md#segment-tier) of `partitioned` datasets
+in a versioned S3 bucket behind a bounded local cache.
 
 ## Search and graph analysis
 

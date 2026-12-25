@@ -1,6 +1,6 @@
 # X17: Tiered segments
 
-> **Status:** The library tier and server lifecycle are opt-in. The production object backend and acceptance gates remain open.
+> **Status:** The library tier, the S3 backend, the server's transfer scheduling and the server lifecycle are available and opt-in. The timing and scale gates remain open.
 >
 > **Roadmap:** [item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -10,7 +10,7 @@ The design covers immutable generations uploaded to S3-compatible storage after 
 
 ## Problem and goal
 
-S3-compatible storage holds backups only, so a dataset must fit on local disk and
+Without a tier, S3-compatible storage holds backups only, so a dataset must fit on local disk and
 cannot share a base generation with other servers. By default, opened datasets and branches stay
 resident until the server stops.
 
@@ -130,7 +130,37 @@ includes recurring jobs, C27 outbox deliveries and retries, expiring history
 pins and Ask history retention. Even an inactive configuration can keep
 a store resident.
 
+A download into the cache runs on a thread of its own, and every reader of the range
+waits for it with its own cancellation and deadline. The last reader to leave cancels the
+download, which removes its staging file and returns its reserved space. A reader that
+arrives after that starts a new download. A query passes its cancellation to the leaves
+that Rayon runs, while a wait inside a library call without a `Control` ends only with the
+download.
+
+`S3SegmentBackend` in `sparkles-backup` implements the backend with the S3 client,
+credential sources and encryption settings of the backup repositories. It writes an object
+with a conditional PUT from memory, up to the 5 GiB limit of one PUT, and reads the exact
+version back. It refuses a bucket without versioning, resumes an interrupted download
+where it stopped, reads the credentials again after a refusal, and never lists or deletes
+objects. One buffered range for each transfer is the price of an upload that no other
+writer can replace, since multipart uploads take no such condition on every service.
+
+`serve --segment-tier-config` opens the backend and the cache for all persistent datasets.
+A compaction then publishes without transferring, and a scheduler starts a cancellable
+task for each dataset or branch whose current generation has local ranges to move. It
+waits for compactions, bulk loads and restores of the dataset, for the configured number
+of transfers and for a free task slot, and backs off after a failure. Replicas and
+read-only servers move nothing. `GET /$/tiering/{ds}`, five metric families and the
+Storage page report the state, and only a server admin sees the shared cache. The
+[usage guide](../../USAGE.md#segment-tier) gives the file and the bucket's requirements.
+
+Crash tests copy the dataset, the cache and the bucket at each step of a transfer, of a
+cold read and of a compaction that inherits receipts, and also abort a process there.
+Every image must open, answer from all sort orders, finish its transfer and pass the
+store's check.
+
+[Item 1798](../../ROADMAP-DETAILS.md#tier-5-backlog) holds offline access to a dataset
+with cold ranges, a command that brings them back and the removal of unused objects.
 [Item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)
-still covers the production S3 adapter, server backend configuration and transfer
-scheduling. Crash images for interrupted transfers and lifecycle changes, Intel
-query comparisons, the X07 cold-read gate and measurements at scale remain open.
+still covers crash images for lazy open and idle unload, Intel query comparisons, the X07
+cold-read gate and measurements at scale.

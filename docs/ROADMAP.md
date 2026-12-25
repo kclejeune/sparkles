@@ -62,8 +62,8 @@ Storage and query scale work includes memory-mapped binary planner statistics
 (`stats.bin`, Reader 17), default `partitioned` vocabularies (Reader 15),
 `bp128-columns` (Reader 18), virtual GSPO `default-gspo-v1` (Reader
 19), Unix-only opt-in `lsm` runs and single-copy delta `delta-runs-v1`
-(Reader 20), and library-level tiered hot/cold segments (Reader 16) with lazy
-open and idle unload.
+(Reader 20), and tiered hot/cold segments on S3 (Reader 16) with lazy open and
+idle unload.
 
 Remaining Wave E exit work consists of quiet Intel timing confirmations across
 `E1` (`700`, `996`, `40`, `88`, `91`, `1246`, `600`, `448`, `170` and core
@@ -126,8 +126,7 @@ combining newly scoped operational work with items promoted from later tiers.
 - **Security, authentication and tiered operations:** finish the
   client-certificate work with a PKCS#11 fixture in CI and acceptance on CAC, PIV
   and YubiKey hardware (63). Finish the encryption phases beyond repository key
-  wrapping with CNSA 2.0-aligned defaults (65), and wire X17 tiered-segment
-  server configuration, transfer scheduling and S3 storage integration (1764).
+  wrapping with CNSA 2.0-aligned defaults (65).
   Redact the failure causes that status fields retain (1792).
   Extend the advisory scan to images, vendored crates and binding releases (1793).
 
