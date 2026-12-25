@@ -42,6 +42,12 @@ test('Demo 2.1 embedded memory replay', async () => {
     assert.equal(recall.commit, receipt.commit);
     assert.ok(recall.citations.some((c) => c.reifier));
     assert.ok(recall.entities.some((e) => e.facts.some((f) => f.o === pack.expected.o)));
+    const entity = assertion.facts[0].s;
+    const timeline = await memory.entityTimeline({ entity });
+    assert.equal(timeline.commit, receipt.commit);
+    assert.ok(timeline.entries.length);
+    assert.ok(timeline.entries.every((e) => e.kind === 'fact' && e.state === 'asserted'));
+    assert.deepEqual((await memory.entityTimeline({ entity, atCommit: 1n })).entries, []);
   } finally {
     await ds.close();
   }

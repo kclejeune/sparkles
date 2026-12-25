@@ -457,6 +457,7 @@ fn writes(op: &str) -> bool {
             | "memory.recall"
             | "memory.linkEntities"
             | "memory.shapeTemplate"
+            | "memory.entityTimeline"
             | "evidence.settings"
             | "evidence.holds"
             | "evidence.projectValidity"
@@ -627,6 +628,7 @@ impl NativeDataset {
             "memory.recall" => Some(Operation::Recall),
             "memory.linkEntities" => Some(Operation::Link),
             "memory.shapeTemplate" => Some(Operation::Template),
+            "memory.entityTimeline" => Some(Operation::Timeline),
             "memory.assertFacts" => Some(Operation::Assert),
             _ => None,
         };

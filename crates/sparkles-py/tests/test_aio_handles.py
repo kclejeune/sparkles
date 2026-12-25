@@ -142,6 +142,10 @@ def test_aio_agent_memory_handle() -> None:
             assert not preview["committed"]
             recalled = await ds.agent_memory.recall(pack["recall"])
             assert isinstance(recalled, dict)
+            timeline = await ds.agent_memory.entity_timeline(
+                {"entity": draft["facts"][0]["s"]}
+            )
+            assert timeline["entries"] == []
             cancelled = CancelToken()
             cancelled.cancel()
             with pytest.raises(CancelledError):

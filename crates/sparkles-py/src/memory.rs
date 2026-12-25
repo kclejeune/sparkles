@@ -60,6 +60,16 @@ impl PyAgentMemory {
         self.run(py, Operation::Link, request, cancel, timeout)
     }
     #[pyo3(signature=(request, *, cancel=None, timeout=None))]
+    fn entity_timeline<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'py, PyAny>,
+        cancel: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.run(py, Operation::Timeline, request, cancel, timeout)
+    }
+    #[pyo3(signature=(request, *, cancel=None, timeout=None))]
     fn assert_facts<'py>(
         &self,
         py: Python<'py>,

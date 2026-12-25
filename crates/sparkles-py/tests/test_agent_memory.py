@@ -47,6 +47,12 @@ def test_demo21_agent_memory():
     assert recall["commit"] == receipt["commit"]
     assert any(c.get("reifier") for c in recall["citations"])
     assert "Review deployment" in json.dumps(recall["entities"])
+    subject = {"entity": draft["facts"][0]["s"]}
+    timeline = memory.entity_timeline(subject)
+    assert timeline["commit"] == receipt["commit"]
+    assert timeline["entries"]
+    assert {e["state"] for e in timeline["entries"]} == {"asserted"}
+    assert memory.entity_timeline(dict(subject, atCommit=1))["entries"] == []
     ds.close()
     with pytest.raises(sparkles.InvalidInputError, match="closed"):
         memory.recall(pack["recall"])

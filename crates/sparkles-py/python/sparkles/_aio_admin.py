@@ -2757,6 +2757,22 @@ class AgentMemory(_HandleBase):
             timeout=timeout,
         )
 
+    async def entity_timeline(
+        self,
+        request: Mapping[str, Any],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Return what was recorded about an entity, in recorded or valid time."""
+        return await self._controlled(
+            lambda ds, tok, _prog, rem: ds.agent_memory.entity_timeline(
+                request, cancel=tok, timeout=rem
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
     async def assert_facts(
         self,
         request: Mapping[str, Any],

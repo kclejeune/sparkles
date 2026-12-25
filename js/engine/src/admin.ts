@@ -1161,6 +1161,16 @@ export type MemoryRead = Configuration & {
   atCommit?: number | bigint;
   timeoutSeconds?: number;
 };
+export type MemoryTimeline = MemoryRead & {
+  entity: string;
+  predicates?: string[];
+  validAt?: string;
+  validBetween?: [string, string];
+  verdicts?: ('definite' | 'possible' | 'unknown' | 'outside')[];
+  includeSuperseded?: boolean;
+  order?: 'recorded' | 'valid';
+  limit?: number;
+};
 export type MemoryResult = Configuration & { dataset: string; branch?: string; commit: bigint };
 export type MemoryAssertion = Configuration & {
   graph?: string;
@@ -2384,6 +2394,23 @@ export class Administration {
             mentions: { text: string; verdict: string; candidates: Configuration[] }[];
           }
         >('memory.linkEntities', memoryArgs(request), o, false),
+      entityTimeline: (request: MemoryTimeline, o?: OperationOptions) =>
+        call<
+          MemoryResult & {
+            entity: string;
+            claims: boolean;
+            truncated: boolean;
+            entries: (Configuration & {
+              kind: 'fact' | 'claim';
+              s: string;
+              p: string;
+              o: string;
+              graph: string;
+              record: string;
+              state: string;
+            })[];
+          }
+        >('memory.entityTimeline', memoryArgs(request), o, false),
       shapeTemplate: (request: ShapeTemplateRequest = {}, o?: OperationOptions) =>
         call<
           MemoryResult & {
