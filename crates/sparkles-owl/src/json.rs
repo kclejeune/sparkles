@@ -413,30 +413,46 @@ pub fn axiom_fits_bytes(ax: &Axiom, max_bytes: usize) -> bool {
     true
 }
 
-/// [`axiom`] with `tick` called once for each class of an equivalence, the part of an
-/// axiom that can grow with the size of an ontology, and once for any other axiom, so
-/// that the caller can stop a large equivalence with its own error. The value is the
-/// same as `axiom`'s.
+/// [`axiom`] with `tick` called once for each operand of an equivalence, a disjointness or
+/// an equality, the axioms that can grow with the size of an ontology, and once for any
+/// other axiom, so that the caller can stop a large one with its own error. The value is
+/// the same as `axiom`'s.
 pub fn axiom_controlled<E>(
     ax: &Axiom,
     tick: &mut dyn FnMut(usize) -> Result<(), E>,
 ) -> Result<Value, E> {
-    let AxiomKind::EquivalentClasses(cs) = &ax.kind else {
-        tick(1)?;
-        return Ok(axiom(ax));
+    fn list<'a, T: 'a, E>(
+        items: impl ExactSizeIterator<Item = &'a T>,
+        write: impl Fn(&T) -> Value,
+        tick: &mut dyn FnMut(usize) -> Result<(), E>,
+    ) -> Result<Value, E> {
+        let mut out = Vec::with_capacity(items.len());
+        for x in items {
+            tick(1)?;
+            out.push(write(x));
+        }
+        Ok(Value::Array(out))
+    }
+    use AxiomKind as K;
+    let (key, operands) = match &ax.kind {
+        _ if !ax.annotations.is_empty() => {
+            tick(1)?;
+            return Ok(axiom(ax));
+        }
+        K::EquivalentClasses(cs) => ("classes", list(cs.iter(), class_expression, tick)?),
+        K::DisjointClasses(cs) => ("classes", list(cs.iter(), class_expression, tick)?),
+        K::EquivalentObjectProperties(ps) => ("properties", list(ps.iter(), ope, tick)?),
+        K::DisjointObjectProperties(ps) => ("properties", list(ps.iter(), ope, tick)?),
+        K::SameIndividual(is) => ("individuals", list(is.iter(), individual, tick)?),
+        K::DifferentIndividuals(is) => ("individuals", list(is.iter(), individual, tick)?),
+        _ => {
+            tick(1)?;
+            return Ok(axiom(ax));
+        }
     };
-    if !ax.annotations.is_empty() {
-        tick(1)?;
-        return Ok(axiom(ax));
-    }
-    let mut classes = Vec::with_capacity(cs.len());
-    for c in cs {
-        tick(1)?;
-        classes.push(class_expression(c));
-    }
     let mut m = Map::new();
     m.insert("type".into(), ax.axiom_type().name().into());
-    m.insert("classes".into(), Value::Array(classes));
+    m.insert(key.into(), operands);
     Ok(Value::Object(m))
 }
 
@@ -1279,7 +1295,13 @@ mod controlled_tests {
         let class = |i: usize| ClassExpression::Class(Class::new(format!("http://ex.org/C{i}")));
         let eq = Axiom::equivalent_classes((0..2000).map(class));
         let sub = Axiom::sub_class_of(Class::new("http://ex.org/A"), Class::new("http://ex.org/B"));
-        for ax in [&eq, &sub] {
+        let disjoint = Axiom::from(AxiomKind::DisjointClasses((0..3).map(class).collect()));
+        let person = |i: usize| Individual::named(format!("http://ex.org/i{i}"));
+        let same = Axiom::from(AxiomKind::SameIndividual((0..3).map(person).collect()));
+        let differ = Axiom::from(AxiomKind::DifferentIndividuals(
+            (0..3).map(person).collect(),
+        ));
+        for ax in [&eq, &sub, &disjoint, &same, &differ] {
             let v = axiom_controlled(ax, &mut |_| -> Result<(), ()> { Ok(()) }).unwrap();
             assert_eq!(v, axiom(ax));
             assert_eq!(

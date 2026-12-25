@@ -2055,7 +2055,7 @@ impl Ontologies {
             req.mode,
             opts,
             Some(&mut memory),
-            false,
+            Reading::Ordinary,
         )?;
         check(opts)?;
         // the triples of SWRL rules that a classification finds and keeps with the
@@ -3112,7 +3112,7 @@ pub(crate) fn check_terminology(
     opts: &QueryOptions,
 ) -> Result<sparkles_owl::classify::Classification> {
     let work = classify::file_working(opts);
-    let opened = open_terminology(snap, graphs, true, opts, &work)?;
+    let opened = open_terminology(snap, graphs, true, false, opts, &work)?;
     classify::check_terminology(&opened, opts, &work)
 }
 
@@ -3129,8 +3129,8 @@ pub(crate) fn check_conservativity(
     let opts = &*crate::overview::one_deadline(opts)?;
     let work = classify::file_working(opts);
     classify::conservativity::check_conservativity(
-        &|work| open_terminology(before, graphs, false, opts, work),
-        &|work| open_terminology(after, graphs, true, opts, work),
+        &|work| open_terminology(before, graphs, false, c.assertions, opts, work),
+        &|work| open_terminology(after, graphs, true, c.assertions, opts, work),
         c,
         opts,
         &work,
@@ -3140,10 +3140,16 @@ pub(crate) fn check_conservativity(
 /// Open the asserted terminology of `graphs` and their local imports with a strict read,
 /// charged to `work`. An unresolved import and a mapping error are refused, and so is a
 /// selected graph without triples when `present` asks for each to hold some.
+///
+/// With `assertions`, the ontology also holds the assertions that a stream of the store
+/// leaves out: those with annotations, those of a class expression, and those written as
+/// a structure, such as a negative property assertion. An error in one of them refuses
+/// nothing, and its triples stay unmapped, which makes a classification incomplete.
 fn open_terminology(
     snap: &Arc<Snapshot>,
     graphs: &[oxrdf::NamedNode],
     present: bool,
+    assertions: bool,
     opts: &QueryOptions,
     work: &classify::Working,
 ) -> Result<Opened> {
@@ -3183,20 +3189,42 @@ fn open_terminology(
             }
         }
     }
-    let (o, inner) = read_store(
-        snap,
-        &ids,
-        req.graphs().len(),
-        req.mode,
-        opts,
-        Some(&mut work.lock()),
-        true,
-    )?;
+    let load = |reading| {
+        read_store(
+            snap,
+            &ids,
+            req.graphs().len(),
+            req.mode,
+            opts,
+            Some(&mut work.lock()),
+            reading,
+        )
+    };
+    let base = work.lock().bytes();
+    let (mut o, mut inner) = load(Reading::Terminology)?;
     if o.error_count != 0 {
         return Err(Error::invalid(format!(
             "the terminology has {} mapping errors",
             o.error_count
         )));
+    }
+    if assertions {
+        let terminology = work.lock().bytes().saturating_sub(base);
+        let checked = std::mem::take(&mut o);
+        (o, inner) = load(Reading::Distinct)?;
+        // an assertion that shares a structure with a terminology axiom can keep this read
+        // from mapping the axiom, which the check above accounted for
+        let mut merged = false;
+        for a in checked.axioms.into_keys() {
+            o.axioms.entry(a).or_insert_with(|| {
+                merged = true;
+                Vec::new()
+            });
+        }
+        if !merged {
+            let held = work.lock().bytes();
+            work.lock().shrink_to(held.saturating_sub(terminology));
+        }
     }
     // Keep the strict mapping and the assertion partition together. A rule
     // may be in either one, even when its predicate is an annotation property.
@@ -3226,6 +3254,17 @@ fn open_terminology(
     })
 }
 
+/// How [`read_store`] maps the triples it collects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// every axiom, as an open ontology holds them
+    Ordinary,
+    /// the axioms of the terminology alone, each accounted for
+    Terminology,
+    /// every axiom, with a triple that several graphs hold read once
+    Distinct,
+}
+
 /// Read the terminology of the graphs `graph_ids` (`None`: a graph without quads or one
 /// the caller cannot read) from `snap`.
 fn read_store(
@@ -3235,7 +3274,7 @@ fn read_store(
     mode: Mode,
     opts: &QueryOptions,
     memory: Option<&mut crate::reasoning::memory::Memory>,
-    terminology_check: bool,
+    reading: Reading,
 ) -> Result<(read::Ontology, Inner)> {
     let mut memory = memory;
     let base = memory.as_ref().map_or(0, |memory| memory.bytes());
@@ -3347,7 +3386,7 @@ fn read_store(
         }
     }
     let (ontology, inner) = c.finish(
-        terminology_check,
+        reading,
         graph_ids.len(),
         requested,
         mode,
@@ -3444,7 +3483,7 @@ impl Collect<'_> {
     #[allow(clippy::type_complexity)]
     fn finish(
         self,
-        terminology_check: bool,
+        reading: Reading,
         graph_count: usize,
         requested: usize,
         mode: Mode,
@@ -3505,7 +3544,7 @@ impl Collect<'_> {
                 quads[triples.len()] = q;
                 triples.push(t);
                 graph_of.push(graph_of_id[&q[3]]);
-            } else if terminology_check {
+            } else if reading != Reading::Ordinary {
                 return Err(Error::invalid("a terminology triple cannot be decoded"));
             }
         }
@@ -3519,10 +3558,10 @@ impl Collect<'_> {
         let o = if let Some(memory) = memory {
             let memory = std::cell::RefCell::new(memory);
             let refused = std::cell::RefCell::new(None);
-            let reader = if terminology_check {
-                read::read_terminology_admitted
-            } else {
-                read::read_admitted
+            let reader = match reading {
+                Reading::Ordinary => read::read_admitted,
+                Reading::Terminology => read::read_terminology_admitted,
+                Reading::Distinct => read::read_distinct_admitted,
             };
             let admitted = reader(
                 triples,
@@ -4043,7 +4082,7 @@ pub fn rl_warnings(
         Mode::Lenient,
         opts,
         Some(&mut memory),
-        false,
+        Reading::Ordinary,
     )?;
     check(opts)?;
     let part = sparkles_owl::profiles::partition(&ontology, Profile::Rl);
@@ -4106,6 +4145,7 @@ pub mod locality;
 pub mod metrics;
 pub mod refactor;
 pub mod search;
+mod text;
 pub mod transform;
 pub mod wire;
 

@@ -783,7 +783,7 @@ pub(crate) fn read_scoped(
     opts: ReadOptions,
     scope: Scope,
 ) -> Ontology {
-    read_inner(triples, graph_of, primary, opts, scope, None).expect("unlimited read")
+    read_inner(triples, graph_of, primary, opts, scope, false, None).expect("unlimited read")
 }
 
 /// Read RDF with an admission callback for parser allocations. The caller
@@ -796,7 +796,35 @@ pub fn read_admitted(
     opts: ReadOptions,
     admit: &dyn Fn(usize) -> bool,
 ) -> Option<Ontology> {
-    read_inner(triples, graph_of, primary, opts, Scope::All, Some(admit))
+    read_inner(
+        triples,
+        graph_of,
+        primary,
+        opts,
+        Scope::All,
+        false,
+        Some(admit),
+    )
+}
+
+/// [`read_admitted`] with a triple and its copies in other graphs read as one statement of
+/// the first graph, as [`read_terminology_admitted`] reads them.
+pub fn read_distinct_admitted(
+    triples: Vec<Triple>,
+    graph_of: Vec<u32>,
+    primary: &[u32],
+    opts: ReadOptions,
+    admit: &dyn Fn(usize) -> bool,
+) -> Option<Ontology> {
+    read_inner(
+        triples,
+        graph_of,
+        primary,
+        opts,
+        Scope::All,
+        true,
+        Some(admit),
+    )
 }
 
 /// Read just the terminology under the caller's admission. Each structural
@@ -816,6 +844,7 @@ pub fn read_terminology_admitted(
         primary,
         opts,
         Scope::Terminology,
+        true,
         Some(admit),
     )
 }
@@ -984,8 +1013,10 @@ fn read_inner(
     primary: &[u32],
     opts: ReadOptions,
     scope: Scope,
+    distinct: bool,
     admit: Option<&dyn Fn(usize) -> bool>,
 ) -> Option<Ontology> {
+    let distinct = distinct || scope == Scope::Terminology;
     assert_eq!(triples.len(), graph_of.len());
     // Charge input-sized parser work before building any indexes. Axioms,
     // origins and structural expansion are charged as they are produced.
@@ -1000,7 +1031,7 @@ fn read_inner(
             }
         }
     }
-    let (triples, graph_of) = if scope == Scope::Terminology {
+    let (triples, graph_of) = if distinct {
         // a triple and its copy in another graph are one statement of the terminology,
         // and two copies of a structure's triple would make it unreadable
         // Borrow the input while identifying duplicates. Keep the first graph

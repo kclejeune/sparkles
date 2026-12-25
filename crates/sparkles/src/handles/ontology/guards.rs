@@ -86,7 +86,14 @@ pub struct GuardAnswer {
     pub listed: Vec<Unenforced>,
     /// the triples read that map to no axiom, which no shape can enforce
     pub unmapped: usize,
-    _memory: crate::reasoning::memory::Memory,
+    memory: crate::reasoning::memory::Memory,
+}
+
+impl GuardAnswer {
+    /// The bytes the answer holds of the request's memory.
+    pub(super) fn held(&self) -> u64 {
+        self.memory.bytes()
+    }
 }
 
 impl Ontologies {
@@ -127,14 +134,17 @@ impl Ontologies {
         };
         let renderer = ofn::Renderer::default();
         let name = |a: &Axiom, i: usize| -> std::result::Result<String, GuardError> {
-            let text = renderer.axiom_controlled(a, &mut |_| {
-                if keep(check(opts)) {
-                    Ok(())
-                } else {
-                    Err(GuardError::Stopped)
+            let held = work.lock().bytes();
+            let text = match text::axiom(&renderer, a, opts, &work) {
+                Ok(text) => text,
+                Err(e) => {
+                    keep(Err(e));
+                    return Err(GuardError::Stopped);
                 }
-            })?;
+            };
             let digest = Sha256::digest(text.as_bytes());
+            drop(text);
+            work.lock().shrink_to(held);
             let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
             Ok(format!("{SHAPE_PREFIX}{hex}-{i}"))
         };
@@ -181,7 +191,7 @@ impl Ontologies {
             unenforced: out.left.len(),
             listed,
             unmapped,
-            _memory: memory,
+            memory,
         })
     }
 }

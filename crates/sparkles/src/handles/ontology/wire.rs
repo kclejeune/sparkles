@@ -2781,17 +2781,157 @@ pub fn module_request_of(a: &Map<String, J>) -> Result<ModuleRequest> {
     Ok(m)
 }
 
-/// The JSON of a locality module, as `POST /$/ontology/{ds}/module` answers it.
-pub fn module_body(name: &str, m: &ModuleAnswer, req: &OntologyRequest, r: &Renderer) -> J {
-    let mut j = opened_json(name, &m.opened, req);
-    j["kind"] = json!(m.kind.name());
-    j["axioms"] = m.axioms.iter().map(|a| axiom_json(a, None, r)).collect();
-    j["logicalAxioms"] = json!(m.logical);
-    j["ontologyAxioms"] = json!(m.total);
-    j["signature"] = json!(m.signature);
-    j["unknown"] = json!(m.unknown);
-    j["unmapped"] = json!(m.unmapped);
-    j
+/// The JSON of an answer with the memory it is charged to, which a caller holds until the
+/// response is written.
+pub struct Body {
+    json: J,
+    work: super::classify::Working,
+}
+
+impl Body {
+    /// Starts the body of an answer about `o` that itself holds `held` bytes.
+    fn new(
+        name: &str,
+        o: &Opened,
+        held: u64,
+        req: &OntologyRequest,
+        opts: &QueryOptions,
+    ) -> Result<Body> {
+        super::check(opts)?;
+        let overlap = o.request_bytes.saturating_add(held);
+        let mut memory = crate::reasoning::memory::Memory::query_after(opts, overlap);
+        let json = opened_json(name, o, req);
+        memory.grow(tree_bytes(&json))?;
+        Ok(Body {
+            json,
+            work: std::sync::Arc::new(parking_lot::Mutex::new(memory)),
+        })
+    }
+
+    /// A list of `n` rows, each charged as it is added.
+    fn rows(
+        &self,
+        n: usize,
+        opts: &QueryOptions,
+        mut row: impl FnMut(usize) -> Result<J>,
+    ) -> Result<J> {
+        self.work.lock().grow((n * size_of::<J>()) as u64)?;
+        let mut rows = Vec::with_capacity(n);
+        for i in 0..n {
+            super::check(opts)?;
+            rows.push(row(i)?);
+        }
+        Ok(J::Array(rows))
+    }
+
+    /// `text` as a JSON string.
+    fn text(&self, text: &str) -> Result<J> {
+        self.work.lock().grow(text.len() as u64)?;
+        Ok(J::String(text.to_owned()))
+    }
+
+    fn texts(&self, list: &[String], opts: &QueryOptions) -> Result<J> {
+        self.work
+            .lock()
+            .grow((list.len() * size_of::<J>()) as u64)?;
+        let mut out = Vec::with_capacity(list.len());
+        for (i, s) in list.iter().enumerate() {
+            if i & 255 == 0 {
+                super::check(opts)?;
+            }
+            out.push(self.text(s)?);
+        }
+        Ok(J::Array(out))
+    }
+
+    /// The form of [`axiom_json`] without a graph. The most that the forms of the axiom can
+    /// take is admitted before they are built, and what they do take stays charged.
+    fn axiom(&self, ax: &Axiom, r: &Renderer, opts: &QueryOptions) -> Result<J> {
+        let work = &self.work;
+        let base = work.lock().bytes();
+        let ofn = super::text::axiom(r, ax, opts, work)?;
+        // an object takes a node of the map, however few members it has, where the axiom
+        // holds one expression
+        let most = sparkles_owl::classify::axiom_copy_bytes(&ax.kind)
+            .saturating_add(super::locality::annotation_bytes(ax))
+            .saturating_mul(16)
+            .saturating_add(2 * MAP_NODE);
+        work.lock().grow(most as u64)?;
+        let axiom = sparkles_owl::json::axiom_controlled(ax, &mut |_| super::check(opts))?;
+        // the values move into the row, where `json!` would copy them
+        let mut row = Map::new();
+        row.insert("type".into(), ax.axiom_type().name().into());
+        row.insert("ofn".into(), J::String(ofn));
+        row.insert("axiom".into(), axiom);
+        let row = J::Object(row);
+        let held = base.saturating_add(tree_bytes(&row));
+        let mut work = work.lock();
+        work.cover(held)?;
+        work.shrink_to(held);
+        Ok(row)
+    }
+
+    /// The JSON alone, for a caller that does not answer a request with it.
+    pub fn into_json(self) -> J {
+        self.json
+    }
+
+    /// The JSON in bytes, written under the controls of `opts` and charged with the values
+    /// it is written from.
+    pub fn into_bytes(self, opts: &QueryOptions) -> Result<Vec<u8>> {
+        let base = self.work.lock().bytes();
+        // an escape takes six bytes at most
+        let most = tree_bytes(&self.json).saturating_mul(6);
+        json_bytes_checked(&self.json, &mut |written| {
+            super::check(opts)?;
+            // the buffer that the next piece can grow and the old one it is copied from
+            let next = 3 * (written + JSON_CHUNK) as u64;
+            self.work
+                .lock()
+                .cover(base.saturating_add(next.min(3 * most)))
+        })
+    }
+}
+
+/// What the smallest map of a JSON object takes, a node with room for eleven members.
+const MAP_NODE: usize = 16 + 11 * (size_of::<String>() + size_of::<J>());
+
+/// The estimated bytes that `j` holds beside its own place.
+fn tree_bytes(j: &J) -> u64 {
+    match j {
+        J::Null | J::Bool(_) | J::Number(_) => 32,
+        J::String(s) => s.capacity() as u64,
+        J::Array(a) => {
+            (a.capacity() * size_of::<J>()) as u64 + a.iter().map(tree_bytes).sum::<u64>()
+        }
+        J::Object(m) => {
+            // a full node splits into halves
+            let nodes = 1 + m.len() / 5;
+            let members = m.iter().map(|(k, v)| k.capacity() as u64 + tree_bytes(v));
+            (nodes * MAP_NODE) as u64 + members.sum::<u64>()
+        }
+    }
+}
+
+/// The JSON of a locality module, as `POST /$/ontology/{ds}/module` answers it, under the
+/// controls and the memory budget of `opts`. Pass the options the module was extracted
+/// with, anchored to one deadline ([`Ontologies::anchored`](super::Ontologies::anchored)).
+pub fn module_body(
+    name: &str,
+    m: &ModuleAnswer,
+    req: &OntologyRequest,
+    r: &Renderer,
+    opts: &QueryOptions,
+) -> Result<Body> {
+    let mut b = Body::new(name, &m.opened, m.held(), req, opts)?;
+    b.json["kind"] = json!(m.kind.name());
+    b.json["axioms"] = b.rows(m.axioms.len(), opts, |i| b.axiom(&m.axioms[i], r, opts))?;
+    b.json["logicalAxioms"] = json!(m.logical);
+    b.json["ontologyAxioms"] = json!(m.total);
+    b.json["signature"] = b.texts(&m.signature, opts)?;
+    b.json["unknown"] = b.texts(&m.unknown, opts)?;
+    b.json["unmapped"] = json!(m.unmapped);
+    Ok(b)
 }
 
 /// The most shapes a `guards` request takes.
@@ -2812,43 +2952,56 @@ pub fn guard_request_of(a: &Map<String, J>) -> Result<GuardRequest> {
     Ok(g)
 }
 
-/// The JSON of compiled guards, as `POST /$/ontology/{ds}/guards` answers it.
-pub fn guards_body(name: &str, g: &GuardAnswer, req: &OntologyRequest) -> J {
-    let mut j = opened_json(name, &g.opened, req);
-    j["shapes"] = json!(g.turtle);
-    j["shapeCount"] = json!(g.shapes);
-    j["enforcedAxioms"] = json!(g.enforced);
-    j["unenforcedAxioms"] = json!(g.unenforced);
-    j["unenforced"] = g
-        .listed
-        .iter()
-        .map(|u| json!({"axiom": u.axiom, "reason": u.reason, "partial": u.partial}))
-        .collect();
-    j["unmapped"] = json!(g.unmapped);
-    j
+/// The JSON of compiled guards, as `POST /$/ontology/{ds}/guards` answers it, under the
+/// controls of `opts` as [`module_body`] writes a module.
+pub fn guards_body(
+    name: &str,
+    g: &GuardAnswer,
+    req: &OntologyRequest,
+    opts: &QueryOptions,
+) -> Result<Body> {
+    let mut b = Body::new(name, &g.opened, g.held(), req, opts)?;
+    b.json["shapes"] = b.text(&g.turtle)?;
+    b.json["shapeCount"] = json!(g.shapes);
+    b.json["enforcedAxioms"] = json!(g.enforced);
+    b.json["unenforcedAxioms"] = json!(g.unenforced);
+    b.json["unenforced"] = b.rows(g.listed.len(), opts, |i| {
+        let u = &g.listed[i];
+        b.work
+            .lock()
+            .grow((2 * MAP_NODE + u.axiom.len() + u.reason.len()) as u64)?;
+        Ok(json!({"axiom": u.axiom, "reason": u.reason, "partial": u.partial}))
+    })?;
+    b.json["unmapped"] = json!(g.unmapped);
+    Ok(b)
 }
 
-/// The JSON of an evaluation of slices over a seed.
-pub fn slices_body(name: &str, e: &SliceEvaluation, req: &OntologyRequest) -> J {
-    let mut j = opened_json(name, &e.opened, req);
-    j["entailments"] = json!(e.entailments);
-    j["complete"] = json!(e.complete);
-    j["slices"] = e
-        .slices
-        .iter()
-        .map(|s| {
-            json!({
-                "name": s.name,
-                "axioms": s.axioms,
-                "kept": s.kept,
-                "lost": s.lost,
-                "extra": s.extra,
-                "missing": s.missing,
-                "complete": s.complete,
-            })
-        })
-        .collect();
-    j
+/// The JSON of an evaluation of slices over a seed, under the controls of `opts` as
+/// [`module_body`] writes a module.
+pub fn slices_body(
+    name: &str,
+    e: &SliceEvaluation,
+    req: &OntologyRequest,
+    opts: &QueryOptions,
+) -> Result<Body> {
+    let mut b = Body::new(name, &e.opened, e.held(), req, opts)?;
+    b.json["entailments"] = json!(e.entailments);
+    b.json["complete"] = json!(e.complete);
+    b.json["slices"] = b.rows(e.slices.len(), opts, |i| {
+        let s = &e.slices[i];
+        b.work.lock().grow(2 * MAP_NODE as u64)?;
+        let mut row = json!({
+            "name": s.name,
+            "axioms": s.axioms,
+            "kept": s.kept,
+            "lost": s.lost,
+            "extra": s.extra,
+            "complete": s.complete,
+        });
+        row["missing"] = b.texts(&s.missing, opts)?;
+        Ok(row)
+    })?;
+    Ok(b)
 }
 
 /// The query and the list limit of a `dlQuery` request, with the expression left to

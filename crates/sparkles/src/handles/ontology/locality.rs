@@ -30,7 +30,7 @@ use super::classify::conservativity::{
     Named, Names, differences, individual_axioms, named, unmapped_count,
 };
 use super::classify::{Working, stage_assertion, stage_axioms, working};
-use super::{Ontologies, OntologyRequest, Opened, check};
+use super::{Ontologies, OntologyRequest, Opened, check, text};
 use crate::error::{Error, Result};
 use crate::sparql::QueryOptions;
 use sparkles_owl::classify::consequences::Signature;
@@ -93,7 +93,14 @@ pub struct ModuleAnswer {
     pub unknown: Vec<String>,
     /// the triples read that map to no axiom, whose meaning no module can keep
     pub unmapped: usize,
-    _memory: crate::reasoning::memory::Memory,
+    memory: crate::reasoning::memory::Memory,
+}
+
+impl ModuleAnswer {
+    /// The bytes the answer holds of the request's memory.
+    pub(super) fn held(&self) -> u64 {
+        self.memory.bytes()
+    }
 }
 
 /// How a slice answers the entailments of its ontology over a seed.
@@ -126,6 +133,14 @@ pub struct SliceEvaluation {
     /// whether the classification of the ontology used every axiom
     pub complete: bool,
     pub slices: Vec<SliceReport>,
+    memory: crate::reasoning::memory::Memory,
+}
+
+impl SliceEvaluation {
+    /// The bytes the evaluation holds of the request's memory.
+    pub(super) fn held(&self) -> u64 {
+        self.memory.bytes()
+    }
 }
 
 /// Whether an axiom counts as one of the ontology's: neither a declaration nor the typing
@@ -190,7 +205,7 @@ fn extract<'a>(
 }
 
 /// The bytes the annotations of an axiom hold, for the memory account.
-fn annotation_bytes(a: &Axiom) -> usize {
+pub(super) fn annotation_bytes(a: &Axiom) -> usize {
     fn of(a: &sparkles_owl::Annotation) -> usize {
         let value = match &a.value {
             AnnotationValue::Iri(i) => i.as_str().len(),
@@ -233,7 +248,7 @@ impl Ontologies {
             Vec::new()
         };
         let unmapped = unmapped_count(&o, &unread, opts, &work)?;
-        let given = given(&o, &assertions, &work)?;
+        let given = given(&o, m.assertions, &assertions, &work)?;
         let total = given.iter().filter(|a| is_logical(a)).count();
         let module = extract(&given, &seed, m.kind, Some(m.max_axioms), opts, &work)?;
         // the answer keeps the charge of its copies and of the module's names
@@ -301,7 +316,7 @@ impl Ontologies {
             signature,
             unknown,
             unmapped,
-            _memory: memory,
+            memory,
         })
     }
 
@@ -328,7 +343,7 @@ impl Ontologies {
         let mut unread = Unmapped::default();
         let assertions = individual_axioms(&o, &mut unread, opts, &work)?;
         let unmapped = unmapped_count(&o, &unread, opts, &work)?;
-        let given = given(&o, &assertions, &work)?;
+        let given = given(&o, true, &assertions, &work)?;
         work.lock()
             .grow(seed.iter().map(|s| 64 + 2 * s.len() as u64).sum())?;
         let names: Vec<String> = seed.iter().map(|s| s.to_string()).collect();
@@ -362,7 +377,9 @@ impl Ontologies {
             Ok(())
         })?;
         let mut slices = Vec::new();
-        let mut judge = |name: &'static str, axioms: &[&Axiom]| -> Result<()> {
+        // the bytes the lost entailments of every slice hold, which the evaluation keeps
+        let mut listed = 0u64;
+        let mut judge = |name: &'static str, axioms: &[&Axiom]| -> Result<u64> {
             let base = work.lock().bytes();
             let slice = classify(axioms)?;
             let mut report = SliceReport {
@@ -374,29 +391,35 @@ impl Ontologies {
                 missing: Vec::new(),
                 complete: slice.complete,
             };
+            let compared = work.lock().bytes();
             differences(&signature, &full, &slice, opts, &work, &mut |d| {
                 if d.added {
                     report.extra += 1;
                 } else {
                     report.lost += 1;
                     if report.missing.len() < LISTED {
-                        report.missing.push(d.consequence.to_string());
+                        // a cut text would not be functional-style syntax
+                        work.lock().grow(2 * size_of::<String>() as u64)?;
+                        let line = text::display(&d.consequence, usize::MAX, opts, &work)?;
+                        report.missing.push(line);
                     }
                 }
                 Ok(())
             })?;
             report.kept = entailments.saturating_sub(report.lost);
+            let kept = work.lock().bytes().saturating_sub(compared);
             slices.push(report);
             drop(slice);
-            work.lock().shrink_to(base);
-            Ok(())
+            work.lock().shrink_to(base.saturating_add(kept));
+            listed += kept;
+            Ok(kept)
         };
         for kind in ModuleKind::ALL {
             let base = work.lock().bytes();
             let module = extract(&given, &seed, kind, None, opts, &work)?;
-            judge(kind.name(), &module.axioms)?;
+            let kept = judge(kind.name(), &module.axioms)?;
             drop(module);
-            work.lock().shrink_to(base);
+            work.lock().shrink_to(base.saturating_add(kept));
         }
         let mut near: Vec<&Axiom> = Vec::new();
         for (i, a) in given.iter().enumerate() {
@@ -415,11 +438,13 @@ impl Ontologies {
             judge("given", &slice.iter().collect::<Vec<_>>())?;
         }
         let complete = full.complete && unmapped == 0;
+        let memory = work.lock().split(listed)?;
         Ok(SliceEvaluation {
             opened: o,
             entailments,
             complete,
             slices,
+            memory,
         })
     }
 
@@ -460,13 +485,20 @@ impl Opened {
     }
 }
 
-/// The logical axioms and declarations of the terminology, then `assertions`.
-fn given<'a>(o: &'a Opened, assertions: &'a [Axiom], work: &Working) -> Result<Vec<&'a Axiom>> {
+/// The logical axioms and declarations the ontology holds in memory, then `assertions`, the
+/// ones streamed from the store. An assertion that is annotated or names a class expression
+/// is held in memory, so without `asserted` those are left out as well.
+fn given<'a>(
+    o: &'a Opened,
+    asserted: bool,
+    assertions: &'a [Axiom],
+    work: &Working,
+) -> Result<Vec<&'a Axiom>> {
     stage_axioms(work, o.ontology.axioms.len() + assertions.len())?;
     Ok(o.ontology
         .axioms
         .keys()
-        .filter(|a| logical(&a.kind))
+        .filter(|a| logical(&a.kind) && (asserted || !a.axiom_type().is_assertion()))
         .chain(assertions)
         .collect())
 }

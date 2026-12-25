@@ -87,18 +87,27 @@ impl Ontology {
     /// The entities of `kind` the ontology declares or, in a lenient read, types by use,
     /// in IRI order. Built-in entities are listed when the ontology declares them.
     pub fn entities(&self, kind: EntityKind) -> Vec<Entity> {
-        let declared = self.typing.declared.iter();
+        sorted(
+            self.typed_iris()
+                .filter(|(_, k)| k.has(kind))
+                .map(|(i, _)| Entity::of_kind(kind, crate::model::iri(i))),
+        )
+    }
+
+    /// The IRIs the ontology declares or, in a lenient read, types by use, with the kinds
+    /// each has, in no order. An IRI that is both comes twice. The entries that
+    /// [`entities`](Self::entities) selects from, for a caller that bounds its own copy.
+    pub fn typed_iris(&self) -> impl Iterator<Item = (&str, crate::read::Kinds)> {
         let inferred = self
             .typing
             .inferred
             .iter()
             .filter(|_| self.mode == crate::read::Mode::Lenient);
-        sorted(
-            declared
-                .chain(inferred)
-                .filter(|(_, k)| k.has(kind))
-                .map(|(i, _)| Entity::of_kind(kind, crate::model::iri(i.as_str()))),
-        )
+        self.typing
+            .declared
+            .iter()
+            .chain(inferred)
+            .map(|(i, k)| (i.as_str(), *k))
     }
 
     /// The classes of [`entities`](Self::entities).

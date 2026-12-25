@@ -4,6 +4,7 @@
 //! that [`sparkles_owl::classify::consequences`] defines: the subsumptions between named
 //! classes, the unsatisfiable classes and the named types of individuals.
 
+use super::super::text;
 use super::*;
 use sparkles_owl::Class;
 use sparkles_owl::Individual;
@@ -21,6 +22,8 @@ pub struct ConservativityRequest {
     pub require_complete: bool,
     /// the most differences listed. Every difference is counted.
     pub list: usize,
+    /// the most bytes of a listed difference, past which it is cut and ends with `…`
+    pub text: usize,
 }
 
 impl Default for ConservativityRequest {
@@ -29,6 +32,7 @@ impl Default for ConservativityRequest {
             assertions: true,
             require_complete: false,
             list: 20,
+            text: 4096,
         }
     }
 }
@@ -161,8 +165,9 @@ pub(in super::super) fn named(
     Ok(named)
 }
 
-/// The differences between two sides over the names of `signature`, counted, with the
-/// first `list` of them written.
+/// Call `each` with every difference between two sides over the names of `signature`. What
+/// `each` charges to `work` stays charged when this returns, and the comparison's own
+/// memory does not.
 pub(in super::super) fn differences(
     signature: &Signature,
     before: &Named,
@@ -175,14 +180,20 @@ pub(in super::super) fn differences(
     let mut poll = || check(opts);
     let mut charge = |bytes: u64| work.lock().grow(bytes);
     let mut controls = Controls::new(&mut poll, &mut charge);
+    let mut kept = 0u64;
     compare(
         signature,
         before.side(),
         after.side(),
         &mut controls,
-        &mut |d| each(d),
+        &mut |d| {
+            let held = work.lock().bytes();
+            each(d)?;
+            kept += work.lock().bytes().saturating_sub(held);
+            Ok(())
+        },
     )?;
-    work.lock().shrink_to(base);
+    work.lock().shrink_to(base.saturating_add(kept));
     Ok(())
 }
 
@@ -211,22 +222,39 @@ pub(in super::super) fn individual_axioms(
         }
         Ok(true)
     })?;
-    for (i, e) in o
-        .ontology
-        .entities(EntityKind::NamedIndividual)
-        .into_iter()
-        .enumerate()
-    {
+    let mut names: Vec<&str> = Vec::new();
+    let mut charged = 0u64;
+    for (i, (iri, kinds)) in o.ontology.typed_iris().enumerate() {
         if i & 1023 == 0 {
             check(opts)?;
         }
-        if let Entity::NamedIndividual(i) = e {
-            let ax = Axiom::class_assertion(Class::thing(), Individual::Named(i));
-            stage_assertion(work, &ax)?;
-            stage_axioms(work, 1)?;
-            out.push(ax);
+        if !kinds.has(EntityKind::NamedIndividual) {
+            continue;
         }
+        if names.len() == names.capacity() {
+            // the old buffer stays until it is copied
+            let more = names.len().max(64);
+            let bytes = ((names.len() + more) * size_of::<&str>()) as u64;
+            work.lock().grow(bytes)?;
+            charged += bytes;
+            names.reserve_exact(more);
+        }
+        names.push(iri);
     }
+    names.sort_unstable();
+    names.dedup();
+    for (i, iri) in names.iter().enumerate() {
+        if i & 1023 == 0 {
+            check(opts)?;
+        }
+        let ax = Axiom::class_assertion(Class::thing(), Individual::named(*iri));
+        stage_assertion(work, &ax)?;
+        stage_axioms(work, 1)?;
+        out.push(ax);
+    }
+    drop(names);
+    let held = work.lock().bytes();
+    work.lock().shrink_to(held.saturating_sub(charged));
     Ok(out)
 }
 
@@ -320,7 +348,13 @@ pub(in super::super) fn check_conservativity(
         };
         *count += 1;
         if out.listed.len() < c.list {
-            out.listed.push(format!("{sign} {}", d.consequence));
+            work.lock().grow(2 * size_of::<String>() as u64)?;
+            out.listed.push(text::display(
+                &format_args!("{sign} {}", d.consequence),
+                c.text,
+                opts,
+                work,
+            )?);
         }
         Ok(())
     })?;

@@ -1142,10 +1142,15 @@ pub(super) async fn module(
     opts.cancel = Some(cancel);
     blocking(move || {
         let handle = ds.dataset.ontology();
+        // one deadline for the extraction, the rendering and the serialization
+        let opts = handle.anchored(&opts).map_err(ontology_error)?;
         let out = handle.module(&req, &m, &opts).map_err(ontology_error)?;
         let seq = out.opened.snapshot.commit;
-        let body = onto::wire::module_body(&ds.name, &out, &req, &renderer(&ds));
-        Ok(with_commit(Json(body).into_response(), &ds, seq))
+        let bytes = onto::wire::module_body(&ds.name, &out, &req, &renderer(&ds), &opts)
+            .and_then(|body| body.into_bytes(&opts))
+            .map_err(ontology_error)?;
+        let resp = ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
+        Ok(with_commit(resp, &ds, seq))
     })
     .await
 }
@@ -1175,12 +1180,17 @@ pub(super) async fn guards(
     opts.cancel = Some(cancel);
     blocking(move || {
         let handle = ds.dataset.ontology();
+        // one deadline for the compilation and the serialization
+        let opts = handle.anchored(&opts).map_err(ontology_error)?;
         let out = handle
             .shacl_guards(&req, &g, &opts)
             .map_err(ontology_error)?;
         let seq = out.opened.snapshot.commit;
-        let body = onto::wire::guards_body(&ds.name, &out, &req);
-        Ok(with_commit(Json(body).into_response(), &ds, seq))
+        let bytes = onto::wire::guards_body(&ds.name, &out, &req, &opts)
+            .and_then(|body| body.into_bytes(&opts))
+            .map_err(ontology_error)?;
+        let resp = ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
+        Ok(with_commit(resp, &ds, seq))
     })
     .await
 }

@@ -6620,7 +6620,8 @@ inconsistent and the other is not, that is the only finding.
 | `chk:requireComplete` | `true` fails the check when the classification of either state left an axiom out. The default is `false`, which reports the gap in a message. |
 
 The first message counts the added and lost consequences, and up to 18 more list them as
-`added SubClassOf(<A> <B>)` or `lost ClassAssertion(<A> <x>)`. `findings` counts every one.
+`added SubClassOf(<A> <B>)` or `lost ClassAssertion(<A> <x>)`. A longer text than a
+message holds is cut and ends with `…`. `findings` counts every one.
 Mapping errors and unresolved imports in either state fail the check, as do the check's
 deadline and memory budget. Property hierarchies, property assertions and anonymous class
 expressions are not compared.

@@ -117,6 +117,110 @@ fn a_module_reads_the_assertions_and_annotations_it_is_asked_for() {
 }
 
 #[test]
+fn a_module_of_the_terminology_holds_no_assertion_however_it_is_written() {
+    let reified = "[] a owl:Axiom ; owl:annotatedSource :n1 ;
+        owl:annotatedProperty <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ;
+        owl:annotatedTarget :Nucleus ; rdfs:comment \"seen\" .";
+    let expression = ":n1 a [ a owl:Class ; owl:complementOf :Leaf ] .";
+    let asserted = |m: &ModuleAnswer| {
+        let own = |a: &&Axiom| a.axiom_type().is_assertion();
+        m.axioms.iter().filter(own).count()
+    };
+    for (more, assertions) in [("", 1), (reified, 1), (expression, 2)] {
+        let ds = dataset(&format!("{CHAIN} {more}"));
+        let mut m = request(&["Nucleus", "n1", "Leaf"], ModuleKind::Bottom);
+        m.assertions = false;
+        let terms = module(&ds, &m);
+        assert_eq!((terms.total, asserted(&terms)), (4, 0), "{more}");
+        assert_eq!(terms.logical, 4, "{more}: {:?}", text(&terms));
+        m.assertions = true;
+        let all = module(&ds, &m);
+        // the ontology also has the type of l1
+        assert_eq!(all.total, 5 + assertions, "{more}");
+        assert!(asserted(&all) >= assertions, "{more}: {:?}", text(&all));
+    }
+}
+
+#[test]
+fn a_body_is_charged_and_can_be_stopped() {
+    use super::super::wire;
+    let mut body = String::new();
+    for i in 0..2000 {
+        body.push_str(&format!(":C{i} rdfs:subClassOf :C{} . ", i + 1));
+    }
+    let ds = dataset(&body);
+    let answer = module(&ds, &request(&["C0", "C2000"], ModuleKind::Star));
+    let (req, r) = (OntologyRequest::default(), wire::renderer(&ds));
+    let write = |opts: &QueryOptions| wire::module_body("d", &answer, &req, &r, opts);
+    let free = QueryOptions::default();
+    let j = write(&free).unwrap().into_json();
+    let rows = j["axioms"].as_array().unwrap();
+    assert_eq!(rows.len(), answer.axioms.len());
+    for (row, a) in rows.iter().zip(&answer.axioms) {
+        assert_eq!(*row, wire::axiom_json(a, None, &r));
+    }
+    let bytes = write(&free).unwrap().into_bytes(&free).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        j
+    );
+
+    // the answer is held beside its body, whose rows alone take more than their text
+    let held = answer.held() + answer.opened.request_bytes;
+    let (mut refused, mut admitted) = (0, 0);
+    for more in [0, 4096, bytes.len() as u64, 64 << 20] {
+        let opts = QueryOptions {
+            max_memory_bytes: Some(held + more),
+            ..Default::default()
+        };
+        match write(&opts).and_then(|b| b.into_bytes(&opts)) {
+            Ok(b) => {
+                assert_eq!(b, bytes);
+                admitted += 1;
+            }
+            Err(e) => {
+                assert!(matches!(e, Error::BudgetExceeded(_)), "{e}");
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!((refused, admitted), (3, 1));
+    let cancelled = QueryOptions {
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+        ..Default::default()
+    };
+    assert!(matches!(write(&cancelled).err(), Some(Error::Cancelled)));
+    let e = write(&free).unwrap().into_bytes(&cancelled).unwrap_err();
+    assert!(matches!(e, Error::Cancelled), "{e}");
+}
+
+#[test]
+fn the_declared_individuals_are_charged_as_they_are_listed() {
+    let mut body = String::new();
+    for i in 0..3000 {
+        body.push_str(&format!(":i{i} a owl:NamedIndividual . "));
+    }
+    let ds = dataset(&body);
+    let opts = QueryOptions::default();
+    let o = ds
+        .ontology()
+        .open(&OntologyRequest::default(), &opts)
+        .unwrap();
+    let list = |limit| {
+        let work: Working = Arc::new(parking_lot::Mutex::new(
+            crate::reasoning::memory::Memory::new(limit, None),
+        ));
+        individual_axioms(&o, &mut Unmapped::default(), &opts, &work)
+    };
+    let axioms = list(None).unwrap();
+    assert_eq!(axioms.len(), 3000);
+    assert!(axioms.is_sorted());
+    // the list of the names passes this budget before the first axiom is made
+    let e = list(Some(4096)).unwrap_err();
+    assert!(matches!(e, Error::BudgetExceeded(_)), "{e}");
+}
+
+#[test]
 fn a_module_names_what_it_cannot_cover() {
     // a SWRL predicate declared an annotation property leaves a triple without an axiom
     let ds = dataset(&format!(
@@ -288,6 +392,8 @@ fn an_evaluation_counts_what_each_slice_keeps() {
             .contains(&"SubClassOf(<http://ex.org/Nucleus> <http://ex.org/Part>)".to_string()),
         "{near:?}"
     );
+    let text: usize = near.missing.iter().map(String::len).sum();
+    assert!(e.held() >= text as u64, "the evaluation keeps their charge");
 
     // a slice of another strategy, with an axiom the ontology lacks
     let other = dataset(":Part rdfs:subClassOf :Nucleus .");

@@ -271,7 +271,9 @@ the other, so that one state's saturation is freed before the other is built. Th
 comparison covers the subsumptions between named classes, the unsatisfiable classes and
 the named types of individuals over the names of the first state, as the
 [F24 Outcome](../F24-owl-classification/SPEC.md#conservativity-comparison-item-1730)
-describes. Every difference is a finding and the result lists a bounded sample. The check
+describes. Every difference is a finding and the result lists a bounded sample, whose
+long texts are cut. The terminology is validated on its own and the assertions are mapped
+in a second read, so an assertion that no stream of the store carries still counts. The check
 shares the gate's deadline, cancellation and memory budget. Merge requests and vocabulary
 change requests both evaluate the target branch's suites, so one check kind serves both
 and neither has a conservativity setting of its own. The comparison of property

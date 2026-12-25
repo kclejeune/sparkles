@@ -463,6 +463,7 @@ fn conservativity(
         assertions,
         require_complete,
         list: MAX_MESSAGES - 2,
+        text: MAX_MESSAGE_BYTES,
     };
     let answer = crate::handles::ontology::check_conservativity(
         inputs.before,

@@ -169,6 +169,60 @@ fn a_request_is_refused_at_its_bounds() {
 }
 
 #[test]
+fn a_body_is_charged_and_can_be_stopped() {
+    use super::super::wire;
+    let ds = dataset(UNIVERSITY);
+    let g = guards(&ds, &QueryOptions::default()).unwrap();
+    let write = |opts: &QueryOptions| {
+        wire::guards_body("d", &g, &OntologyRequest::default(), opts)
+            .and_then(|b| b.into_bytes(opts))
+    };
+    let bytes = write(&QueryOptions::default()).unwrap();
+    let j: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(j["shapes"], g.turtle);
+    assert_eq!(j["unenforced"][0]["reason"], g.listed[0].reason);
+    let tight = QueryOptions {
+        max_memory_bytes: Some(g.held() + g.opened.request_bytes + g.turtle.len() as u64),
+        ..Default::default()
+    };
+    let e = write(&tight).unwrap_err();
+    assert!(matches!(e, Error::BudgetExceeded(_)), "{e}");
+    let cancelled = QueryOptions {
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+        ..Default::default()
+    };
+    assert!(matches!(write(&cancelled), Err(Error::Cancelled)));
+}
+
+#[test]
+fn a_large_axiom_is_named_under_the_memory_budget() {
+    // the whole text of the axiom names its shape
+    let names: String = (0..2000).map(|i| format!(" :Class{i}")).collect();
+    let ds = dataset(&format!(
+        "[] a owl:AllDisjointClasses ; owl:members ({names} ) ."
+    ));
+    let (mut refused, mut admitted) = (0, 0);
+    for step in 0..18 {
+        let opts = QueryOptions {
+            max_memory_bytes: Some(1024 << step),
+            ..Default::default()
+        };
+        match guards(&ds, &opts) {
+            Ok(g) => {
+                assert_eq!(g.shapes, 1);
+                admitted += 1;
+            }
+            Err(e) => {
+                assert!(matches!(e, Error::BudgetExceeded(_)), "{e}");
+                assert_eq!(admitted, 0);
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused > 0 && admitted > 0);
+}
+
+#[test]
 fn the_compilation_is_charged_to_the_request() {
     let mut body = String::new();
     for i in 0..400 {

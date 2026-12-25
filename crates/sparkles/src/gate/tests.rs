@@ -2119,6 +2119,13 @@ const TERMS: &str = "PREFIX owl: <http://www.w3.org/2002/07/owl#>
 /// an ontology with the classes A, B and C, where B is a C and x is an A.
 #[cfg(feature = "ontology")]
 fn conservativity_of(more: &str, setup: &str, edit: &str) -> CheckResult {
+    let [made, _] = conservativity_both_ways(more, setup, edit);
+    made
+}
+
+/// [`conservativity_of`] the change, and of the change that takes it back.
+#[cfg(feature = "ontology")]
+fn conservativity_both_ways(more: &str, setup: &str, edit: &str) -> [CheckResult; 2] {
     let ds = Dataset::memory();
     let (before, after) = states(
         &ds,
@@ -2132,7 +2139,7 @@ fn conservativity_of(more: &str, setup: &str, edit: &str) -> CheckResult {
         "<urn:s> a chk:Suite ; chk:check <urn:c> . <urn:c> a chk:ConservativityCheck {more} ."
     ))
     .unwrap();
-    run_on(&suite, &before, &after).results.remove(0)
+    [(&before, &after), (&after, &before)].map(|(b, a)| run_on(&suite, b, a).results.remove(0))
 }
 
 #[cfg(feature = "ontology")]
@@ -2198,6 +2205,76 @@ fn a_conservativity_check_reads_the_assertions_unless_told_otherwise() {
     assert_eq!((r.status, r.findings), (Status::Failed, 1), "{r:?}");
     let r = conservativity_of("; chk:assertions false", ":x a :B .", edit);
     assert_eq!(r.status, Status::Passed, "{r:?}");
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn a_conservativity_check_reads_the_assertions_no_stream_of_the_store_has() {
+    let annotated = "[] a owl:Axiom ; owl:annotatedSource :x ; owl:annotatedProperty rdf:type ;
+        owl:annotatedTarget :B ; rdfs:comment \"seen\" .";
+    let expression = ":x a [ a owl:Class ; owl:intersectionOf ( :A :B ) ] .";
+    let related = ":p a owl:ObjectProperty . :y a owl:NamedIndividual . :x :p :y .";
+    let negative = "[] a owl:NegativePropertyAssertion ; owl:sourceIndividual :x ;
+        owl:assertionProperty :p ; owl:targetIndividual :y .";
+    let types = [
+        "ClassAssertion(<urn:B> <urn:x>)",
+        "ClassAssertion(<urn:C> <urn:x>)",
+    ];
+    let complete = "; chk:requireComplete true";
+    for (more, setup, triples, consequences) in [
+        (complete, "", format!(":x a :B . {annotated}"), &types[..]),
+        (complete, "", expression.to_string(), &types[..]),
+        (
+            "",
+            related,
+            negative.to_string(),
+            &["the ontology is inconsistent"][..],
+        ),
+    ] {
+        let edit = format!("INSERT DATA {{ {triples} }}");
+        let both = conservativity_both_ways(more, setup, &edit);
+        for (r, sign) in both.iter().zip(["added", "lost"]) {
+            assert_eq!(r.status, Status::Failed, "{triples}: {r:?}");
+            let want: Vec<String> = consequences.iter().map(|c| format!("{sign} {c}")).collect();
+            assert_eq!(r.messages[1..], want, "{triples}: {r:?}");
+        }
+        // the terminology alone has none of them
+        let more = "; chk:assertions false";
+        for r in conservativity_both_ways(more, setup, &edit) {
+            assert_eq!(r.status, Status::Passed, "{triples}: {r:?}");
+        }
+    }
+    // an annotation of an assertion the ontology has changes no consequence
+    for r in conservativity_both_ways(
+        complete,
+        ":x a :B .",
+        &format!("INSERT DATA {{ {annotated} }}"),
+    ) {
+        assert_eq!(r.status, Status::Passed, "{r:?}");
+    }
+    // the terminology is validated as strictly as without the assertions
+    let r = conservativity_of("", "", "INSERT DATA { :A owl:equivalentClass [] }");
+    assert_eq!(r.status, Status::Error, "{r:?}");
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn a_conservativity_check_cuts_a_long_name() {
+    let long = format!("<urn:{}>", "n".repeat(100_000));
+    let r = conservativity_of(
+        "",
+        &format!("{long} a owl:Class ."),
+        &format!("INSERT DATA {{ :B rdfs:subClassOf {long} }}"),
+    );
+    assert_eq!(
+        (r.status, r.findings),
+        (Status::Failed, 1),
+        "{}",
+        r.findings
+    );
+    let line = &r.messages[1];
+    assert!(line.starts_with("added SubClassOf(<urn:B> <urn:nnn"));
+    assert!(line.ends_with('…') && line.len() <= super::run::MAX_MESSAGE_BYTES);
 }
 
 #[cfg(feature = "ontology")]

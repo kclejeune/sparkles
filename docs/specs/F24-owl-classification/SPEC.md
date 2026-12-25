@@ -4588,12 +4588,15 @@ modules of a seed signature, with the locality index that the classifier's cover
 already uses. The answer names the signature over which the module preserves entailments,
 which holds the seed and the module's own entities, and the seed's entities that the
 ontology lacks. An axiom that the syntactic rules do not decide stays in every module.
+The `⊤⊥*` extraction alternates the two localities until a pass removes nothing, and its
+work bound is the only limit on the passes.
 The extraction polls its caller while it indexes and grows, admits each growth of its
 state before it allocates, and answers an error and never a partial module when a bound
 ends it. `POST /$/ontology/{ds}/module`, `sparkles ontology module` and
 `Ontologies::module` read the asserted axioms of the caller's graphs. An inferred axiom
 could carry an entailment of axioms outside the module, so a read with inferences is
-refused.
+refused. A module read without assertions holds none, including those that are annotated
+or that name a class expression.
 
 `Ontologies::evaluate_slices` and `sparkles ontology module --evaluate` measure retrieval
 slices offline. They classify the ontology and each slice and count the subsumptions,
@@ -4614,7 +4617,9 @@ its unsatisfiable classes and the named types of its individuals. An unsatisfiab
 is reported once and not as a subclass of every other class, and an inconsistent side is
 reported alone. A name that a side lacks is unconstrained there, so only the classes
 equivalent to `owl:Thing` hold it. The comparison walks the ancestors of one class at a
-time, polls its caller and charges the lists it holds before they grow.
+time, polls its caller and charges the lists it holds before they grow. Both sides hold
+every assertion the mapping reads, including annotated ones, negative property assertions
+and the types that are class expressions.
 
 The gate check of
 [C31](../C31-checks-and-protected-merges/SPEC.md#outcome) takes the signature from the

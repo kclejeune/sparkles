@@ -1458,8 +1458,10 @@ fn guards(g: GuardsArgs, opts: StoreOptions) -> Result<()> {
     };
     let run_local = |ds: &sparkles::Dataset, name: &str| -> Result<J> {
         let req = g.read.request()?;
-        let out = ds.ontology().shacl_guards(&req, &request, &qopts)?;
-        Ok(onto::wire::guards_body(name, &out, &req))
+        let handle = ds.ontology();
+        let opts = handle.anchored(&qopts)?;
+        let out = handle.shacl_guards(&req, &request, &opts)?;
+        Ok(onto::wire::guards_body(name, &out, &req, &opts)?.into_json())
     };
     let j = if let Some(f) = &g.file {
         let ds = load_file_dataset(f, g.read.iri_mode)?;
@@ -1543,11 +1545,12 @@ fn module(m: ModuleArgs, opts: StoreOptions) -> Result<()> {
     let run_local = |ds: &sparkles::Dataset, name: &str| -> Result<J> {
         let req = m.read.request()?;
         let handle = ds.ontology();
-        Ok(if m.evaluate {
-            let e = handle.evaluate_slices(&req, &request.seed, slice.as_deref(), &qopts)?;
-            onto::wire::slices_body(name, &e, &req)
+        let opts = handle.anchored(&qopts)?;
+        let body = if m.evaluate {
+            let e = handle.evaluate_slices(&req, &request.seed, slice.as_deref(), &opts)?;
+            onto::wire::slices_body(name, &e, &req, &opts)?
         } else {
-            let out = handle.module(&req, &request, &qopts)?;
+            let out = handle.module(&req, &request, &opts)?;
             if format == "ofn" {
                 let header = owl::Header::default();
                 print!(
@@ -1555,8 +1558,9 @@ fn module(m: ModuleArgs, opts: StoreOptions) -> Result<()> {
                     owl::ofn::document(&renderer(ds), &header, &out.axioms)
                 );
             }
-            onto::wire::module_body(name, &out, &req, &renderer(ds))
-        })
+            onto::wire::module_body(name, &out, &req, &renderer(ds), &opts)?
+        };
+        Ok(body.into_json())
     };
     let j = if let Some(f) = &m.file {
         let ds = load_file_dataset(f, m.read.iri_mode)?;
