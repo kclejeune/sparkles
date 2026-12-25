@@ -1934,9 +1934,6 @@ class BoundedFinalizerInterrupt(unittest.TestCase):
         self.assertEqual(result,{'exit':0,'error':None,'body':{}})
 
 
-if __name__=='__main__':unittest.main()
-
-
 def op5_fixture(root):
     import boat_fixtures
     return boat_fixtures.fixture(root,OP5_CLOCKS)
@@ -2561,3 +2558,6 @@ class ResumeReply(unittest.TestCase):
             io=controller.RealIO.__new__(controller.RealIO);io.boat_path='/bin/false'
             io.boat(['resume','bx_a1']);io.boat(['info','bx_a1'])
         self.assertEqual(seen,[True,False])
+
+
+if __name__=='__main__':unittest.main()

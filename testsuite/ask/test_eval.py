@@ -1448,11 +1448,6 @@ class RecordShapes(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-
 FAKE_BATCH = r'''
 import json, os, signal, sys, time
 mode = sys.argv[1]
@@ -1998,3 +1993,7 @@ class BatchCases(unittest.TestCase):
         out, report = self.run_batch(self.runner("close-before-answer"), qs, jobs=1)
         self.assertEqual([a.get("evalFailure") for _, _, a in out], [None] * 3)
         self.assertEqual(len(report["batches"]), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -447,6 +447,9 @@ differ.
 * **Platform and shadowing fallbacks.** Parallel isolation uses Linux `/proc` and `prctl`;
   non-Linux hosts, or discovery/working directories containing files shadowing pre-loaded
   stdlib modules (such as `json.py` or `locale.py`), hand off to serial `unittest discover`.
+* **Direct runs.** `test_main_guard.py` runs `scripts/check-main-guard.py`, which fails when
+  a tracked Python file has a statement after its `if __name__ == "__main__":` block. A
+  direct run would exit in the block and skip the test classes below it.
 
 Every test module in `scripts/bench-tests` must import `git_isolation` first
 (`test_git_isolation.py` enforces this), stripping host `GIT_*` variables and global Git
