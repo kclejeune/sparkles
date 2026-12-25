@@ -215,7 +215,7 @@ impl WriteGuard {
     /// in-memory dataset, which has no directory: `validation.json`, and the copy of
     /// SHACL shapes given inline or of the ShEx schema. They are what a persistent
     /// dataset with the same configuration keeps.
-    pub fn memory_files(&self) -> Vec<(String, Vec<u8>)> {
+    pub fn memory_files(&self) -> crate::guard::SettingsFiles {
         #[cfg(any(feature = "shacl", feature = "shex"))]
         {
             // no files when the configuration cannot be written

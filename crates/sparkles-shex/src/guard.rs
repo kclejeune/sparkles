@@ -63,8 +63,8 @@ use sparkles_core::guard::generic::{
     self, Before, CheckAction, EvalContext, ExactState, GenericCommitGuard, GuardCheck, GuardEngine,
 };
 use sparkles_core::guard::{
-    Candidate, Changes, CommitGuard, GuardLanguage, GuardMode, GuardStatus, Severity,
-    SeverityCounts, Strategy, ValidationSummary, WriteOptions,
+    Candidate, Changes, CommitGuard, GuardLanguage, GuardMode, GuardStatus, SettingsFiles,
+    Severity, SeverityCounts, Strategy, ValidationSummary, WriteOptions,
 };
 use sparkles_core::id::Id;
 use sparkles_core::store::{Snapshot, Store};
@@ -1605,7 +1605,7 @@ impl CommitGuard for ShexGuard {
         self.inner.bypassed(seq);
     }
 
-    fn settings_files(&self) -> sparkles_core::Result<Option<Vec<(String, Vec<u8>)>>> {
+    fn settings_files(&self) -> sparkles_core::Result<Option<SettingsFiles>> {
         let config = serde_json::to_vec_pretty(self.config()).map_err(|e| {
             sparkles_core::Error::invalid(format!("cannot copy the ShEx configuration: {e}"))
         })?;

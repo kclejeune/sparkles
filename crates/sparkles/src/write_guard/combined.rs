@@ -6,7 +6,7 @@ use crate::guard::config::{
     CONFIG_FILE, StatusFile, remove_files, sha256_hex, write_atomic, write_config,
 };
 use crate::guard::{
-    Candidate, CommitGuard, GuardLanguage, GuardMode, GuardStatus, ValidationSummary,
+    Candidate, CommitGuard, GuardLanguage, GuardMode, GuardStatus, SettingsFiles, ValidationSummary,
 };
 use crate::store::{Snapshot, Store};
 use crate::{Error, Result};
@@ -297,7 +297,7 @@ impl CommitGuard for CombinedGuard {
         }
     }
 
-    fn settings_files(&self) -> Result<Option<Vec<(String, Vec<u8>)>>> {
+    fn settings_files(&self) -> Result<Option<SettingsFiles>> {
         let config = serde_json::to_vec_pretty(&self.config()).map_err(invalid)?;
         Ok(Some(vec![(CONFIG_FILE.to_string(), config)]))
     }

@@ -44,8 +44,8 @@ use sparkles_core::guard::generic::{
     self, Before, CheckAction, EvalContext, ExactState, GenericCommitGuard, GuardCheck, GuardEngine,
 };
 use sparkles_core::guard::{
-    Candidate, Changes, CommitGuard, GuardLanguage, GuardMode, GuardStatus, Severity,
-    SeverityCounts, Strategy, ValidationSummary, WriteOptions,
+    Candidate, Changes, CommitGuard, GuardLanguage, GuardMode, GuardStatus, SettingsFiles,
+    Severity, SeverityCounts, Strategy, ValidationSummary, WriteOptions,
 };
 use sparkles_core::id::Id;
 use sparkles_core::sparql::ctx::{DEFAULT_GRAPH_IRI, UNION_GRAPH_IRI};
@@ -1353,7 +1353,7 @@ impl CommitGuard for ShaclGuard {
         self.inner.rekey(old, new);
     }
 
-    fn settings_files(&self) -> sparkles_core::Result<Option<Vec<(String, Vec<u8>)>>> {
+    fn settings_files(&self) -> sparkles_core::Result<Option<SettingsFiles>> {
         // inline shapes become the copy that a persistent dataset keeps, always in Turtle
         let files = || -> Result<_> {
             let mut cfg = self.config().clone();

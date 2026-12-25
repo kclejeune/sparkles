@@ -16,6 +16,7 @@
 use super::Store;
 use crate::error::{Error, Result};
 use crate::formats::{DefinitionKind, MAX_DEFINITION_BYTES};
+use crate::guard::SettingsFiles;
 use crate::view_contract::views;
 use std::path::Path;
 use std::sync::{Arc, Weak};
@@ -48,17 +49,14 @@ pub trait DefinitionSource: Send + Sync {
 pub(super) struct Sources(
     parking_lot::Mutex<Vec<Weak<dyn DefinitionSource>>>,
     parking_lot::Mutex<Vec<StoredView>>,
-    parking_lot::Mutex<ClonedSettings>,
+    parking_lot::Mutex<SettingsFiles>,
     parking_lot::Mutex<Weak<crate::stored::Catalog>>,
 );
-
-/// Settings files copied into a memory clone, as a database directory would name them.
-pub type ClonedSettings = Vec<(String, Vec<u8>)>;
 
 /// The settings that a clone captures under the same writer lock as its snapshot.
 #[derive(Default)]
 pub(super) struct CapturedSettings {
-    pub files: ClonedSettings,
+    pub files: SettingsFiles,
     /// An in-memory source refuses writes for want of its guard, or has a required guard
     /// that no file describes. Its clone refuses writes too.
     pub guard_missing: bool,
@@ -112,7 +110,7 @@ impl Store {
     /// therefore makes it refuse writes until the adopting dataset installs the guard,
     /// as a persistent clone does.
     #[doc(hidden)]
-    pub fn seed_cloned_settings(&self, files: ClonedSettings) -> Result<()> {
+    pub fn seed_cloned_settings(&self, files: SettingsFiles) -> Result<()> {
         if let Some((_, bytes)) = files.iter().find(|(name, _)| name == crate::stored::FILE) {
             // nobody could repair a file that an in-memory dataset does not have
             crate::stored::Catalog::from_settings(bytes)?;
@@ -171,7 +169,7 @@ impl Store {
 
     /// Transfer the copied settings files into the adopting dataset.
     #[doc(hidden)]
-    pub fn take_cloned_settings(&self) -> ClonedSettings {
+    pub fn take_cloned_settings(&self) -> SettingsFiles {
         std::mem::take(&mut *self.definitions.2.lock())
     }
 

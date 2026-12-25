@@ -22,6 +22,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+/// Settings files with their contents, named as a database directory would name them.
+pub type SettingsFiles = Vec<(String, Vec<u8>)>;
+
 /// A check run before every commit of a store.
 pub trait CommitGuard: Send + Sync {
     /// Validate the candidate state. A summary with status [`GuardStatus::Rejected`]
@@ -64,7 +67,7 @@ pub trait CommitGuard: Send + Sync {
     /// names. `None` when the guard has no such configuration, and the copy then has no
     /// guard. An error refuses the copy. It is called with the store's writer lock held,
     /// so it must not wait for that lock.
-    fn settings_files(&self) -> Result<Option<Vec<(String, Vec<u8>)>>> {
+    fn settings_files(&self) -> Result<Option<SettingsFiles>> {
         Ok(None)
     }
     /// A short description, for errors and status.
