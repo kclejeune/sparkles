@@ -275,7 +275,7 @@ Each dataset uses local files and a single writer. Key deployment boundaries:
 | Distribution | [RDF Patch](storage/versioning.md#rdf-patch) applies atomically; [async replicas](operations/README.md#replication) follow `main` only, support `minCommit`, and need manual promotion. |
 | Recovery | No branch-family replication, continuous archiving, quorum, or auto-failover; backups cover single datasets, multi-dataset runs, and whole-server state. |
 | History | Needs retained generations; historical full-text needs text pins; pins do not auto-rebase. |
-| Encryption | [Backups](specs/F11-encryption-at-rest.md), spills (`--spill encrypted`), and secrets (`--secrets-key`) encrypt separately; live files need host encryption; opt-in FastCDC, no KMS. |
+| Encryption | [Backups](specs/F11-encryption-at-rest.md), spills (`--spill encrypted`), and secrets (`--secrets-key`) encrypt separately; live files need host encryption. Backup keys can wrap to post-quantum recipients; there is no KMS. |
 | Execution | Automatic reads use streaming cursors (including queries with initial bindings); write txns and collected results default to eager. |
 | Query languages | GraphQL caps nested cost; no [Cypher frontend](specs/F01-cypher.md). |
 | Reasoning / shapes | JVM binding exposes `SparklesOnt.model` (`OntModel`) while the native server has no Java `OntModel`; see [classification coverage](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks) and [SHACL/ShEx limits](guides-limitations.md#reasoning-and-validation). |

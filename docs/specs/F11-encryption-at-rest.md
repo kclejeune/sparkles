@@ -4,8 +4,10 @@
 >
 > **Phases:** Part of Phase 1 is built: an optional local-key/passphrase encrypted
 > repository engine in `sparkles-backup`, local provider lookup and offline key/backup
-> CLI commands, and trusted operator TOML server support. Authorized API/UI/Nix
-> integration and further operator recovery workflows remain. Phase 2 offers opt-in
+> CLI commands, and trusted operator TOML server support. Repositories use SHA-384
+> key derivation and can wrap their master key to classical, hybrid or post-quantum
+> recovery recipients. Authorized API/UI/Nix integration and further operator recovery
+> workflows remain. Phase 2 offers opt-in
 > FastCDC vocabulary chunking. Default enablement awaits the measurement in §6.4.
 > Write-only repositories, database-directory encryption and encryption of
 > full-text, vector and spatial files remain unbuilt.
@@ -105,7 +107,7 @@ The main design decisions are these.
 | Key hierarchy | A master key wraps a per-dataset data key. File and session keys are derived with HKDF. A backup repository has its own master key with several key slots. |
 | mmap | Ciphertext stays memory-mapped. Permutation columns are decrypted into the existing block cache, and paged files go through a new cache of decrypted pages (§7.3). |
 | Backups of encrypted datasets | Backups carry the logical plaintext of each file, encrypted with the repository key. Backups and at-rest keys stay independent. |
-| Blob ids | HMAC-SHA256 of the plaintext under a repository key. Convergent encryption is rejected (§5.2). |
+| Blob ids | HMAC-SHA384 of the plaintext under a repository key, cut to 256 bits. Convergent encryption is rejected (§5.2). |
 | CDC | FastCDC with a keyed gear table, 1/4/16 MiB, for the vocabulary only, adopted if it saves at least 30% (F05's gate). |
 | Default | Operating-system encryption is the recommended default. Sparkles at-rest encryption is opt-in. Encrypted repositories are recommended whenever a repository is off the host. |
 
@@ -196,9 +198,14 @@ that integrity remains unsolved and that the motivation is largely regulatory.
   It runs at about 5.8 GB/s per core on 16 KiB units on the development laptop (§10).
   `aws-lc-rs` is already in the tree through `rustls`, and its FIPS build is available to
   deployments that need a validated module (open question 4).
-* **HKDF-SHA256** (RFC 5869) derives every subkey. Each derivation names its purpose in
-  the `info` field, so no key serves two purposes.
-* **HMAC-SHA256** (RFC 2104) computes keyed blob ids and key fingerprints.
+* **HKDF-SHA384** (RFC 5869) derives every subkey of a scheme 2 repository. Each
+  derivation names its purpose in the `info` field, so no key serves two purposes.
+* **HMAC-SHA384** (RFC 2104) computes keyed blob ids and key fingerprints, and
+  authenticates the marker's descriptor.
+* **SHA-256 variants** of both serve scheme 1 repositories, which predate scheme 2, and
+  the design of the later phases as first written.
+* **ML-KEM-1024** (FIPS 203) and **ECDH on P-384** wrap a repository's master key to a
+  recovery recipient, alone or together (§5.1).
 * **Argon2id** (RFC 9106) protects passphrase key slots, through the `argon2` crate the
   server already uses for password hashes. The default parameters are RFC 9106's second
   recommended option: 64 MiB of memory, 3 passes and 4 lanes.
@@ -357,10 +364,10 @@ master key and writes it, wrapped, into one key slot. A slot is an object
 `keys/<uuid>.json`:
 
 ```json
-{ "kind": "sparkles-key-slot", "format": 2, "id": "c1d2…", "epoch": 1,
+{ "kind": "sparkles-key-slot", "format": 3, "id": "c1d2…", "epoch": 1,
   "label": "ops key file", "created": "2026-10-02T12:00:00.000Z",
   "source": "file", "kekId": "file:9f2c41d07a1e",
-  "nonce": "…", "ct": "…" }
+  "nonce": "…", "ct": "…", "scheme": "sparkles-repo-v2" }
 ```
 
 | Slot source | How the master key is unwrapped | Phase |
@@ -368,6 +375,7 @@ master key and writes it, wrapped, into one key slot. A slot is an object
 | `file`, `env`, `credential` | AES-256-GCM under a 32-byte key read from a file, an environment variable or a systemd credential | 1 |
 | `passphrase` | AES-256-GCM under Argon2id(passphrase, salt). The slot stores the salt and parameters. | 1 |
 | `command` | AES-256-GCM under 32 bytes that a configured command prints | 1 |
+| `recipient` | AES-256-GCM under a key that a recipient's private key establishes (below) | 1 |
 | `vault-transit` | Vault Transit `decrypt` of the stored ciphertext, with the repository id as context | 1 |
 | `aws-kms`, `gcp-kms` | The service's `Decrypt` of the stored ciphertext, with the repository id as encryption context or associated data | 1, behind cargo features |
 | `age` | An age X25519 stanza, opened with an age identity file | 2 |
@@ -376,9 +384,49 @@ The associated data of every local wrap starts with `repository id ‖ epoch ‖
 slot copied into another repository does not open there. Format 2 slots also bind their
 metadata: the label, the creation time, the source, the `kekId` and the Argon2
 parameters follow as length-prefixed fields. A slot whose metadata was edited fails to
-open. Format 1 slots, written before this change, bind only the first three fields and
-stay readable. Their metadata can be relabeled by anyone with bucket access. Removing
-such a slot and adding the key again writes a format 2 slot.
+open. Format 3 slots also name the repository's scheme, which must match the marker's,
+and a recipient's slot carries its key encapsulation. Both are bound in the same way.
+This release writes format 3 and reads formats 2 and 3. It refuses format 1, a
+pre-release form that bound only the first three fields.
+
+**Recovery recipients.** A recipient is a public key whose private half, the identity,
+stays offline. A slot for one has `source` `recipient` and two more fields, `kem`
+(`{ "suite": …, "enc": … }`) and `tag`. Three suites exist:
+
+| Suite | Key establishment | Kind |
+|---|---|---|
+| `ml-kem-1024` (default) | ML-KEM-1024 | post-quantum |
+| `p384-ml-kem-1024` | ML-KEM-1024 and ephemeral ECDH on P-384 | hybrid |
+| `p384` | ephemeral ECDH on P-384 | classical |
+
+The public key is the ML-KEM encapsulation key followed by the uncompressed P-384 point,
+and the encapsulation is the ML-KEM ciphertext followed by the ephemeral point, with only
+the parts that the suite uses. The wrapping key is
+`HKDF-SHA384(ML-KEM secret ‖ ECDH secret, info = "sparkles/f11/recipient/1/" ‖
+SHA-384(suite ‖ public key ‖ encapsulation))`, where each hashed field has a
+little-endian 32-bit length in front of it. AES-256-GCM then wraps the master key as in
+every other slot. `kekId` is `recipient:` and the first 12 hexadecimal digits of
+`SHA-384(suite ‖ 0x00 ‖ public key)`.
+
+Anyone who can write to the bucket and knows a public key can wrap a master key of their
+own choosing to it. Two rules contain that. A handle opened with an identity is
+read-only, so nothing is ever sealed under a key that a stranger chose, and it does not
+raise the host's epoch record. Each recipient slot also has a `tag`, the HMAC-SHA384 of
+its bound metadata, nonce and ciphertext under
+`HKDF-SHA384(master key, info = "sparkles/f11/slot-tag")`. A handle that holds the
+master key by other means checks the tag and refuses a slot that another party made. An
+identity alone cannot tell a repository from a complete forgery made for its public key,
+so the content of a restored backup is only as trustworthy as the bucket.
+
+An identity file is one line, `sparkles-identity/1 SUITE PUBLIC PRIVATE`, and a recipient
+file is `sparkles-recipient/1 SUITE PUBLIC`, with base64 keys. A reader refuses versions
+and suites it does not know.
+
+**Key policy.** A handle has one of three policies, which it applies to the scheme, to
+its key inputs and to every slot of the repository. `standard` accepts everything above.
+`post-quantum` refuses the suite `p384`. `cnsa-2.0` accepts only scheme 2, 32-byte
+symmetric keys and `ml-kem-1024`, so it refuses passphrases, hybrid and classical
+recipients.
 
 A passphrase label wraps at most one slot per epoch. Opening refuses a repository with
 two passphrase slots of the same label in one epoch before it runs any Argon2
@@ -407,6 +455,7 @@ The subkeys are derived with HKDF from the master key of the epoch:
 F05 names a blob by the SHA-256 of its plaintext. In an encrypted repository the name
 would let anyone test whether the repository holds a known file or piece, such as a
 public vocabulary dump. Encrypted repositories therefore name a blob by
+the first 256 bits of `HMAC-SHA384(id key, plaintext)`. Scheme 1 uses
 `HMAC-SHA256(id key, plaintext)`. The consequences are:
 
 * Deduplication within the repository is unchanged. Every writer that holds the key
@@ -426,7 +475,7 @@ is worth that risk.
 
 ### 5.3 Blob format
 
-The F05 blob header keeps its first eight bytes. The encryption byte becomes `1`, the
+The F05 blob header keeps its first eight bytes. The encryption byte becomes `2`, the
 plaintext length moves inside the sealed payload, and the payload is sealed:
 
 | Bytes | Field |
@@ -434,7 +483,7 @@ plaintext length moves inside the sealed payload, and the payload is sealed:
 | 0..4 | magic `SPKB` |
 | 4 | format `1` |
 | 5 | codec `0`. The real codec is inside the sealed payload. |
-| 6 | encryption `1`: AES-256-GCM, key epoch scheme 1 |
+| 6 | encryption: AES-256-GCM under scheme 1 (`1`) or scheme 2 (`2`) |
 | 7 | zero |
 | 8..12 | key epoch (u32 LE) |
 | 12..16 | zero |
@@ -458,28 +507,34 @@ The marker's `encryption` field, which F05 builds already refuse when it is not 
 names the scheme:
 
 ```json
-"encryption": { "scheme": "sparkles-repo-v1", "cipher": "aes-256-gcm", "ids": "hmac-sha256",
-                "kdf": "hkdf-sha256", "epochs": [ { "epoch": 1, "state": "active", "created": "…" } ],
+"encryption": { "scheme": "sparkles-repo-v2", "cipher": "aes-256-gcm", "ids": "hmac-sha384-256",
+                "kdf": "hkdf-sha384", "epochs": [ { "epoch": 1, "state": "active", "created": "…" } ],
                 "padding": "padme", "writeOnly": false, "mac": "9a41…" }
 ```
 
-`mac` is the hex HMAC-SHA256 of `"sparkles/f07/repo/descriptor" ‖ 0x00 ‖ repository id ‖
+Scheme 2 is the scheme of every new repository. A scheme 1 repository names
+`sparkles-repo-v1`, `hmac-sha256` and `hkdf-sha256`. It stays at scheme 1 for reads,
+writes and rotation, and `repo copy` into a new repository moves its backups to scheme 2.
+Releases that know only scheme 1 refuse a scheme 2 marker.
+
+`mac` is the hex HMAC, with the scheme's hash, of `"sparkles/f07/repo/descriptor" ‖ 0x00 ‖ repository id ‖
 descriptor JSON without mac`, under `HKDF(master key of the active epoch, info =
 "sparkles/f07/repo/descriptor")`. A reader verifies it once the active epoch is
 unlocked. The active epoch must also be the highest listed epoch. §2.3 explains why
-these checks are needed and what the per-host epoch record adds. Descriptors written
-before the field existed have no `mac`. They still open, and the next `repo key
+these checks are needed and what the per-host epoch record adds. A scheme 2 descriptor
+without `mac` is refused. Scheme 1 descriptors written
+before the field existed have none. They still open, and the next `repo key
 rotate-master` or `repo key retire` writes a tagged descriptor. Builds that predate the
 field refuse a marker that has one, and also refuse format 2 key slots.
 
 A manifest in an encrypted repository is an envelope:
 
 ```json
-{ "format": 1, "kind": "sparkles-backup-sealed", "name": "b2",
+{ "format": 2, "kind": "sparkles-backup-sealed", "name": "b2",
   "repositoryId": "7d0e5c1a-…", "epoch": 1, "salt": "…", "ct": "…" }
 ```
 
-`ct` is the F05 manifest JSON, sealed with a key derived from the manifest key and the
+`format` is the number of the repository's scheme. `ct` is the F05 manifest JSON, sealed with a key derived from the manifest key and the
 salt. The associated data is the repository id, the epoch and the name. A manifest
 renamed to another name, or copied from another repository, fails to open. The name
 remains visible in the object key, so the documentation advises names that do not reveal
@@ -492,7 +547,8 @@ server decrypts them in memory.
 
 * **Create** hashes each piece with the id key instead of plain SHA-256, encrypts it while
   it uploads, and seals the manifest. Hashing costs about the same as before, because
-  HMAC-SHA256 is one SHA-256 pass over the data plus a few extra blocks.
+  the HMAC is one hash pass over the data plus a few extra blocks. Scheme 2 makes that
+  pass with SHA-384, and its cost against scheme 1 is not measured.
 * **Restore** decrypts and authenticates each blob, checks its keyed id, and verifies each
   file's `sha256` from the manifest as before.
 * **Verify** at the `exists` level needs the key only to open manifests. At the `data`
@@ -952,6 +1008,7 @@ type KeySource =
   | { source: "env"; var: string }
   | { source: "credential"; name: string }           // $CREDENTIALS_DIRECTORY/<name> (systemd)
   | { source: "passphrase-file"; path: string }      // repositories only: Argon2id slot
+  | { source: "identity-file"; path: string }        // repositories only: a recovery identity, read-only
   | { source: "command"; argv: string[]; timeoutSecs?: number }   // prints the key on stdout
   | { source: "vault-transit"; address: string; key: string; tokenFile: string; mount?: string; namespace?: string }
   | { source: "aws-kms"; keyId: string; region?: string }         // default AWS credential chain
@@ -1021,6 +1078,8 @@ sparkles load --loc DB --encrypt FILES…                  # a new dataset, encr
 
 sparkles repo add NAME … --encrypt (--key-file F | --key-env V | --passphrase-file F
                   | --key-command CMD… | --vault … | --aws-kms ARN | --gcp-kms KEY) [--single-key-ok]
+                  [--recipient-file F]… [--key-policy standard|post-quantum|cnsa-2.0]
+sparkles repo key generate --identity-file F --recipient-file F [--suite S]
 sparkles repo key list|add|remove|rotate-master|retire|export --repo R …
 ```
 
@@ -1202,7 +1261,7 @@ file. It must find nothing.
 
 **A1. Encrypted repository.**
 * `sparkles repo add enc --path /tmp/re --encrypt --key-file /tmp/k --single-key-ok` →
-  the marker has `encryption.scheme == "sparkles-repo-v1"`, and `keys/` holds one slot.
+  the marker has `encryption.scheme == "sparkles-repo-v2"`, and `keys/` holds one slot.
 * Back up `ds` as `b1`. A plaintext scan of `/tmp/re` finds nothing, and no object name
   under `blobs/` equals the plain SHA-256 of any piece of `ds`.
 * Without `--single-key-ok`, `repo add` with one slot fails and says why. A key file
@@ -1577,6 +1636,10 @@ capabilities and remaining work are described by the spec status and Outcome.
   (MIT/Apache-2.0). The AWS and Google Cloud KMS clients would come behind cargo features
   (spec open question 11). FastCDC is to be written from the paper, because it needs a
   keyed gear table.
+- **Recipient wraps:** designed from FIPS 203 (ML-KEM), SP 800-56A (ECDH), SP 800-56C and
+  RFC 5869 (key derivation) and the public CNSA 2.0 algorithm list, cited from general
+  knowledge, and from the documentation of the pinned `aws-lc-rs`. The slot and file
+  formats are Sparkles' own. No code of `age` or of another recipient format was used.
 - **Rejected** (spec §13):
   - unauthenticated CTR or XTS modes at the file layer;
   - decrypting whole indexes into memory at open;
@@ -1588,6 +1651,36 @@ capabilities and remaining work are described by the spec status and Outcome.
   - a 7-day default rotation of data keys.
 
 ## Outcome
+
+**Classical, hybrid and post-quantum key wrapping.** New repositories use scheme 2,
+which derives every key with HKDF-SHA384 and computes blob ids, fingerprints and the
+descriptor tag with HMAC-SHA384 beside the existing AES-256-GCM. Blobs, manifest
+envelopes, key slots and the marker each carry a new version or scheme name, and older
+releases refuse them. Scheme 1 repositories and format 2 slots keep working. A master
+key can be wrapped to a recovery recipient under `ml-kem-1024`, `p384-ml-kem-1024` or
+`p384`, and the policies `post-quantum` and `cnsa-2.0` restrict what a handle accepts
+(§5.1). `sparkles repo key generate` writes a key pair, `repo add --recipient-file` and
+`repo key add --recipient-file` wrap to it, and `--repository-identity-file` restores
+with the identity alone. Vectors made with Node's OpenSSL cover both schemes, both slot
+formats and every suite, including a format 2 slot of a scheme 1 repository.
+
+The limits of this delivery are:
+
+* The algorithms come from `aws-lc-rs` in its ordinary build, which is not a
+  FIPS-validated module. The `cnsa-2.0` policy selects algorithms and claims no
+  compliance.
+* Argon2id is not an algorithm of CNSA 2.0, so that policy refuses passphrases.
+* The policy covers repository keys. The plaintext SHA-256 of each file inside a sealed
+  manifest, the runtime secrets that `--secrets-key` seals with HKDF-SHA256, and spill
+  files keep their existing primitives.
+* Rotation wraps the new epoch to the recipients of the configuration. A recipient added
+  only with `repo key add` must be added again after a rotation, because a holder of a
+  leaked master key could have planted its slot.
+* The cost of HMAC-SHA384 ids against scheme 1 on a real backup is not measured.
+
+A delayed initializer that wrote its intent after another one had published its marker,
+and cannot open that repository, now removes its own intent. The branches of
+initialization that attach to a published marker share one helper.
 
 The standard CLI and server include encrypted-repository support. macOS uses
 locked, zero-on-release pages after the host explicitly disables process core dumps
@@ -1607,7 +1700,7 @@ standard server enables repository encryption support by default. The library's
 This delivers part of the operator workflow, with further Phase 1 work remaining.
 
 Repositories use random master keys and wrapped keyslots, the specified AES-256-GCM,
-HKDF-SHA256 and HMAC-SHA256 scheme, keyed blob and append IDs, authenticated manifests,
+HKDF and HMAC schemes, keyed blob and append IDs, authenticated manifests,
 and encrypted manifest caches. Create, list, restore, verification and garbage collection
 support encrypted objects. Fixed-piece chunking remains; rotation excludes cross-epoch
 append/dedup parents. Additive key listing, addition, removal, rotation and epoch retirement
@@ -1709,7 +1802,7 @@ attachment preserves the native directory durability fence and removes the obsol
 intent without rewriting the winner. Wrong credentials, plaintext or malformed markers
 and unrelated objects in a prefix without a repository remain refused.
 
-Remaining Phase 1 work includes Vault, authorized API provider/key-management workflows,
+Remaining Phase 1 work includes a measurement of scheme 2 against scheme 1, Vault, authorized API provider/key-management workflows,
 UI/Nix wiring, paper export and operator recovery workflows, metrics/audit, non-Linux
 protected-memory backends, FIPS operational-mode evidence and representative performance
 measurements.
@@ -1720,7 +1813,8 @@ claim is made.
 
 **Key workflows in the API, UI and NixOS module, Vault and cloud KMS, recovery export,
 write-only repositories, encrypted live datasets and derived indexes** (item 65, Tier 6,
-[ROADMAP](../ROADMAP.md)). §8, §11 and §7 hold the design; this section records what
+[ROADMAP](../ROADMAP.md)). The key-wrapping schemes and the algorithm policy of that item
+are built, as the Outcome records. §8, §11 and §7 hold the design; this section records what
 is missing at `537e048` and the order of the remaining work.
 
 * **What is missing today.**
@@ -1740,6 +1834,9 @@ is missing at `537e048` and the order of the remaining work.
   * Standard server source builds and packages enable `backup-encryption`. The
     library feature remains optional. Linux and Android provide per-mapping dump
     exclusion; macOS uses locked pages after explicit process-wide core-dump refusal.
+* **Measurement.** Compare `backup create` and `verify --level data` on a scheme 1 and a
+  scheme 2 repository of the same dataset, on one host, and record the cost of
+  HMAC-SHA384 ids.
 * **Order.**
   1. **API and NixOS key workflows** (§8.3, §8.4) for repositories: `encryption` in
      `RepositoryConfig` limited to key sources the config file allows, the key slot

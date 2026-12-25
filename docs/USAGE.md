@@ -2880,7 +2880,8 @@ sparkles backup repo key retire --repo secure --epoch 1
 ```
 
 Creating an encrypted repository requires two independent keys, unless `--single-key-ok` accepts
-one. Keep a recovery key offline.
+one. Keep a recovery key offline. A [recovery identity](#recovery-identities-and-key-policies)
+is a recovery key whose private half never has to be on the host that writes backups.
 
 - `backup repo key add` gives a key access to every readable epoch without adding its
   reference to the online configuration. It requires `--key-label`. Repeating it with the
@@ -2918,9 +2919,17 @@ Sparkles detecting it.
 If a whole repository is deliberately restored from an older copy of its bucket, delete
 `.key-epoch.json` and restart before opening it.
 
-Sparkles can open a repository whose marker lacks an authentication tag, and the next
-`backup repo key rotate-master` or `backup repo key retire` adds the tag. These commands and
-`backup repo key add` use a key slot format that older builds cannot read.
+New repositories derive their keys with HKDF-SHA384 and name blobs with HMAC-SHA384, and
+older releases refuse to open them. A repository created by an older release keeps its
+SHA-256 scheme and stays readable and writable. `backup repo copy` into a new repository
+moves its backups to the current scheme. Hashing with SHA-384 instead of SHA-256 can make
+backups slower on a processor with SHA-256 instructions, and the difference has not been
+measured.
+
+Sparkles can open an older repository whose marker lacks an authentication tag, and the
+next `backup repo key rotate-master` or `backup repo key retire` adds the tag. These
+commands and `backup repo key add` write a key slot format that older releases cannot
+read.
 
 A local key can move between file, environment, credential and command providers
 without changing its bytes or adding a slot. The slot still records the original
@@ -2928,7 +2937,8 @@ source, but only the key bytes decide whether it opens.
 
 Other repository commands can override the configured references with
 `--repository-key-file`, `--repository-key-env`, `--repository-credential`,
-`--repository-passphrase-file` or `--repository-key-command-argv`.
+`--repository-passphrase-file`, `--repository-identity-file` or
+`--repository-key-command-argv`. The configured key policy and recipients still apply.
 `--repository-key-command-timeout` sets the command's timeout. Passphrase recovery also needs the original
 slot label, because it identifies the stored Argon2 salt:
 
@@ -2953,6 +2963,69 @@ refuse encrypted tables, so an encrypted repository cannot be turned into a plai
 one by accident. `backup repo list` and `backup repo show` print key references and the
 public metadata of key slots, never resolved keys or passphrases. Sparkles has no support
 for cloud KMS, Vault or encrypting the database directory.
+
+### Recovery identities and key policies
+
+A recovery identity is a key pair. The recipient file holds the public key, which any
+host can use to give the identity access to a repository. The identity file holds the
+private key and is needed only to restore, so it can stay offline.
+
+```sh
+sparkles repo key generate --identity-file recovery.identity --recipient-file recovery.recipient
+sparkles repo add secure --path /srv/backups/secure --encrypt \
+  --key-file /run/keys/backup-online --recipient-file /etc/sparkles/recovery.recipient \
+  --key-policy cnsa-2.0
+sparkles backup restore --repo secure b1 --to /srv/recovered \
+  --repository-identity-file /media/offline/recovery.identity
+```
+
+`repo key generate` never replaces an existing file, gives the identity file mode 0600
+and prints only the public fingerprint. Losing every key of a repository, including the
+identity, loses its backups. `--suite` selects how the master key is wrapped:
+
+| Suite | Kind | Key establishment |
+|---|---|---|
+| `ml-kem-1024` (default) | Post-quantum | ML-KEM-1024, the choice of CNSA 2.0 |
+| `p384-ml-kem-1024` | Hybrid | ML-KEM-1024 and ECDH on P-384. An attacker has to break both. |
+| `p384` | Classical | ECDH on P-384. A quantum computer could break it, and `repo key generate` warns about it. |
+
+`repo key add --recipient-file FILE --key-label NAME` gives an identity access to an
+existing repository. A rotation wraps the new epoch only to the keys and recipients in the
+configuration, so a recipient added this way must be added again after each rotation.
+
+An identity opens a repository read-only. It can list, verify, restore and copy backups to
+another repository, and it cannot write backups or manage keys. It cannot be combined with
+other keys. Anyone with write access to the bucket and the public key could replace the
+repository with one of their own, and the identity cannot detect that. Restore with a
+symmetric key or passphrase when the bucket itself is not trusted. A command's
+`--repository-identity-file` applies to every repository it opens, so to copy from a
+recovered repository, name the identity in the source's configuration instead.
+
+A repository's `policy` limits the algorithms that Sparkles accepts for it, both in the
+configured keys and in every key slot it finds:
+
+| Policy | Accepts |
+|---|---|
+| `standard` (default) | Every supported key, recipient suite and repository scheme. |
+| `post-quantum` | The same without the classical suite `p384`. |
+| `cnsa-2.0` | 32-byte symmetric keys, `ml-kem-1024` recipients and repositories of the current scheme. It refuses passphrases. |
+
+A policy selects algorithms and is not a compliance claim, because the standard builds do
+not use a FIPS-validated cryptographic module. It also does not cover the
+[sealed runtime secrets](API.md#model-secrets) or spill files.
+
+The backup configuration file holds the same settings:
+
+```toml
+[repositories.secure.encryption]
+policy = "cnsa-2.0"
+keys = [{ label = "online", key = { source = "file", path = "/run/keys/backup-online" } }]
+recipients = [{ label = "offline", path = "/etc/sparkles/recovery.recipient" }]
+```
+
+A repository entry for recovery uses the key source `identity-file` with a `path`. A
+recipient file must not be writable by its group or by others, and an identity file
+follows the rules for key files. Each may hold up to 16 KiB.
 
 ### Encrypted repositories in the server
 

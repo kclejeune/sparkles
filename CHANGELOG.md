@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Post-quantum key wrapping for encrypted backups
+
+- Encrypted backup repositories can wrap their master key to an offline recovery identity
+  with ML-KEM-1024, with ML-KEM-1024 and P-384 together, or with P-384 alone.
+  `sparkles repo key generate` writes the key pair, `--recipient-file` on `repo add` and
+  `repo key add` uses its public half, and `--repository-identity-file` restores
+  read-only with the private half.
+- Added the key policies `standard`, `post-quantum` and `cnsa-2.0`, set with
+  `repo add --key-policy` or `policy` in the backup configuration. They limit the
+  algorithms that Sparkles accepts for a repository and its key slots.
+- **Format.** New encrypted repositories use the scheme `sparkles-repo-v2`, with
+  HKDF-SHA384 and HMAC-SHA384, and new key slots use format 3. Older releases refuse both.
+  Existing repositories keep their scheme and stay readable and writable. Adding a key to
+  one, or rotating its master key, writes a format 3 slot, after which older releases
+  can no longer open it.
+- An initializer that loses a race for an encrypted repository and cannot open the winner
+  removes the intent object it left behind.
+
 ### Progress of running queries
 
 - `GET /$/running` reports each query's `phase`, `rowsEmitted` and `memoryBytes`, with

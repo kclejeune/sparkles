@@ -167,7 +167,9 @@ under `sparkles::audit`.
 Local or S3 repositories store deduplicated, commit-pinned backups pairing a manifest with
 referenced blobs; manifests alone cannot restore.
 [Repository encryption](../USAGE.md#encrypted-repositories) is optional and requires an
-independent recovery key; keep a separate copy and test it.
+independent recovery key; keep a separate copy and test it. A
+[recovery identity](../USAGE.md#recovery-identities-and-key-policies) keeps the private half
+of that key offline and supports post-quantum key wrapping.
 
 | Task | Command or route |
 |---|---|

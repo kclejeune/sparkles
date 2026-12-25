@@ -230,7 +230,7 @@ static musl, macOS and Windows.
 |---|---|
 | Set limits | A [deployment file](USAGE.md#deployment-limits) sets and locks server limits. [Resource limits](operations/README.md#memory-and-resource-limits) cover query memory, caches and disk, and the [memory report](API.md#query-memory-pool) shows current use. |
 | Route traffic | [Readiness checks](operations/README.md#startup-and-shutdown) report startup progress and name unavailable indexes. A dataset with a failed search index still serves RDF. |
-| Back up and restore | [Incremental backups](operations/README.md#backups) go to local disk or S3 and can be encrypted. The guide covers restore drills and [S3 Object Lock recovery](USAGE.md#recover-protected-s3-versions). |
+| Back up and restore | [Incremental backups](operations/README.md#backups) go to local disk or S3 and can be encrypted, with [post-quantum recovery keys](USAGE.md#recovery-identities-and-key-policies). The guide covers restore drills and [S3 Object Lock recovery](USAGE.md#recover-protected-s3-versions). |
 | Keep a read replica | An [asynchronous replica](operations/README.md#replication) follows one dataset's `main` branch and can lag. Failover requires an operator to promote it. |
 | Monitor | [Observability](operations/README.md#observability) covers Prometheus metrics, OpenTelemetry and access logs. |
 

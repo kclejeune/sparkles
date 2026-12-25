@@ -135,10 +135,10 @@ combining newly scoped operational work with items promoted from later tiers.
   pure ML-KEM-1024 key establishment and ML-DSA-87 signatures, with no
   NSA-deprecated defaults or recommendations. Add native CAC, PIV and YubiKey
   X.509 principal mapping, policy OID and EKU enforcement, CRL revocation and
-  opt-in CLI PKCS#11 URI support (63). Ship hybrid post-quantum, full
-  post-quantum and classical encryption with CNSA 2.0-aligned defaults (65),
-  and wire X17 tiered-segment server configuration, transfer scheduling and S3
-  storage integration (1764).
+  opt-in CLI PKCS#11 URI support (63). Finish the encryption phases
+  beyond repository key wrapping with CNSA 2.0-aligned defaults (65), and wire
+  X17 tiered-segment server configuration, transfer scheduling and S3 storage
+  integration (1764).
 
 [Pre-0.1.0 expanded release queue](ROADMAP-DETAILS.md#pre-010-expanded-release-queue)
 
