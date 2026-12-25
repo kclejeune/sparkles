@@ -4,6 +4,8 @@
 use super::*;
 use crate::auth::{Endpoint, Level, Principal, ServerPerm, on_branch};
 use crate::obs::CancelOnDrop;
+use sparkles::sparql::{QueryOptions, QueryTelemetry};
+use std::time::Duration;
 
 #[derive(Default)]
 pub struct RunningQueries {
@@ -20,6 +22,12 @@ pub struct Query {
     pub started_at: chrono::DateTime<chrono::Utc>,
     pub started: Instant,
     pub cancel: Arc<AtomicBool>,
+    /// The query's timeout, which starts when its execution does and stands still while
+    /// the query waits for its client.
+    pub timeout: Option<Duration>,
+    pub memory_limit: Option<u64>,
+    /// What the executor reports while the query runs. It holds no query text.
+    pub telemetry: Arc<QueryTelemetry>,
 }
 
 pub struct Registration {
@@ -42,13 +50,18 @@ impl Drop for Registration {
 
 impl RunningQueries {
     /// Never replace a live cancellation handle when a client reuses a request id.
+    /// The registration takes the limits of `opts` and gives the query the telemetry
+    /// that the registry reads, so `opts` must hold the request's final limits.
     pub fn register(
         self: &Arc<Self>,
         p: &Principal,
         ds: &Dataset,
         id: String,
         disconnect: CancelOnDrop,
+        opts: &mut QueryOptions,
     ) -> Registration {
+        let telemetry = Arc::new(QueryTelemetry::new());
+        opts.telemetry = Some(telemetry.clone());
         let access_id = p.access_id();
         // A server-issued discriminator lets an administrator select one of
         // several tokens of the same principal without exposing their scopes.
@@ -76,6 +89,9 @@ impl RunningQueries {
                 started_at: chrono::Utc::now(),
                 started: Instant::now(),
                 cancel: disconnect.0.clone(),
+                timeout: opts.timeout,
+                memory_limit: opts.max_memory_bytes,
+                telemetry,
             }),
         );
         Registration {

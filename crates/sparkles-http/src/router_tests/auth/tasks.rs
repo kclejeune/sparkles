@@ -194,6 +194,15 @@ async fn running_queries_follow_the_owner_and_the_stream_lifetime() {
     let list = get_as(&s.app, "/$/running?dataset=wiki", Some(&b("bob"))).await;
     assert_eq!(ids(&list), ["running-a"]);
     assert_eq!(list.json()[0]["principal"], "user:bob");
+    let entry = &list.json()[0];
+    assert!(entry["rowsEmitted"].is_u64(), "{entry}");
+    assert!(entry["memoryBytes"].is_u64(), "{entry}");
+    assert!(
+        ["planning", "executing", "streaming"].contains(&entry["phase"].as_str().unwrap()),
+        "{entry}"
+    );
+    // neither the query text nor a term of it is kept
+    assert!(!list.text().contains("urn:p"), "{}", list.text());
     assert!(ids(&get_as(&s.app, "/$/running?dataset=public", Some(&b("bob"))).await).is_empty());
     for user in [None, Some(b("carol"))] {
         assert!(ids(&get_as(&s.app, "/$/running", user.as_deref()).await).is_empty());
@@ -275,7 +284,13 @@ async fn running_query_ids_isolate_access_scopes_and_anonymous_requests() {
     };
     let register = |p: &Principal| {
         let (flag, guard) = sparkles_runtime::http::cancel_on_drop();
-        let entry = s.state.running.register(p, &ds, "same".into(), guard);
+        let entry = s.state.running.register(
+            p,
+            &ds,
+            "same".into(),
+            guard,
+            &mut sparkles::sparql::QueryOptions::default(),
+        );
         (entry, flag)
     };
     let first = user("sparkles:read");
@@ -311,4 +326,71 @@ async fn running_query_ids_isolate_access_scopes_and_anonymous_requests() {
     let (local_b, _) = register(&Principal::local());
     assert_eq!(local_a.id(), "same");
     assert_ne!(local_b.id(), local_a.id());
+}
+
+/// The list, one query and a cancellation all carry the live progress, with the limits of
+/// the request and without the ones it does not have.
+#[tokio::test]
+async fn running_queries_report_their_progress_and_limits() {
+    let s = auth_server();
+    let ds = s.state.get("wiki").unwrap();
+    let register = |id: &str, opts: &mut sparkles::sparql::QueryOptions| {
+        let (_, guard) = sparkles_runtime::http::cancel_on_drop();
+        s.state.running.register(
+            &sparkles_runtime::auth::Principal::local(),
+            &ds,
+            id.into(),
+            guard,
+            opts,
+        )
+    };
+    let mut limited = sparkles::sparql::QueryOptions {
+        timeout: Some(Duration::from_millis(2500)),
+        max_memory_bytes: Some(64 << 20),
+        ..Default::default()
+    };
+    let _limited = register("limited", &mut limited);
+    let _unlimited = register("unlimited", &mut Default::default());
+    assert!(limited.telemetry.is_some());
+    let admin = b("alice");
+    let fresh = |j: &serde_json::Value| {
+        assert_eq!(j["phase"], "planning", "{j}");
+        assert_eq!(j["rowsEmitted"], 0, "{j}");
+        assert_eq!(j["memoryBytes"], 0, "{j}");
+    };
+    let one = get_as(&s.app, "/$/running/limited", Some(&admin))
+        .await
+        .json();
+    fresh(&one);
+    assert_eq!(one["timeoutMs"], 2500);
+    assert_eq!(one["memoryLimitBytes"], 64 << 20);
+    let other = get_as(&s.app, "/$/running/unlimited", Some(&admin))
+        .await
+        .json();
+    fresh(&other);
+    assert!(other.get("timeoutMs").is_none(), "{other}");
+    assert!(other.get("memoryLimitBytes").is_none(), "{other}");
+
+    // the counters are those of the executor that runs under the registered options
+    let query = "SELECT ?n { VALUES ?n { 1 2 3 } }";
+    let result = sparkles::sparql::query_execution(
+        ds.store.snapshot(),
+        query,
+        &limited,
+        &Default::default(),
+        sparkles::sparql::ExecutionMode::Streaming,
+    )
+    .unwrap();
+    let sparkles::sparql::QueryExecution::Select(mut cursor) = result else {
+        panic!("a SELECT cursor");
+    };
+    while cursor.next_batch().unwrap().is_some() {}
+    let stopped = delete_as(&s.app, "/$/running/limited", &admin).await;
+    assert_eq!(stopped.status, StatusCode::ACCEPTED);
+    let j = stopped.json();
+    assert_eq!(j["state"], "cancelling");
+    assert_eq!(j["phase"], "streaming");
+    assert_eq!(j["rowsEmitted"], 3);
+    assert!(j["memoryBytes"].as_u64().unwrap() > 0, "{j}");
+    assert!(!stopped.text().contains("VALUES"), "{}", stopped.text());
 }

@@ -4,12 +4,24 @@ use sparkles_runtime::state::running::Query;
 use std::sync::atomic::Ordering;
 
 fn snapshot(q: &Query) -> J {
-    json!({
+    let mut j = json!({
         "registration": q.registration,
         "id": q.id, "dataset": q.dataset, "branch": q.branch, "principal": q.principal,
         "startedAt": q.started_at, "elapsedMs": q.started.elapsed().as_millis(),
         "state": if q.cancel.load(Ordering::Relaxed) { "cancelling" } else { "running" },
-    })
+        "phase": q.telemetry.phase().as_str(),
+        "rowsEmitted": q.telemetry.rows_emitted(),
+        "memoryBytes": q.telemetry.memory_bytes(),
+    });
+    if let Some(limit) = q.memory_limit {
+        j["memoryLimitBytes"] = limit.into();
+    }
+    if let Some(timeout) = q.timeout {
+        j["timeoutMs"] = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .into();
+    }
+    j
 }
 
 pub(super) async fn list(State(st): St, Extension(p): Extension<Principal>, uri: Uri) -> Json<J> {

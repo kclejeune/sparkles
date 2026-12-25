@@ -31588,12 +31588,35 @@
             "description": "The query ID. The server assigns a fresh ID for anonymous requests and concurrent reuse of X-Request-Id in one access scope.",
             "type": "string"
           },
+          "memoryBytes": {
+            "description": "Bytes charged to the query's memory budget at its last resource check.",
+            "type": "integer"
+          },
+          "memoryLimitBytes": {
+            "description": "The query's memory budget. Absent when it has none.",
+            "type": "integer"
+          },
+          "phase": {
+            "description": "What the query is doing now.",
+            "enum": [
+              "planning",
+              "executing",
+              "sorting",
+              "aggregating",
+              "streaming"
+            ],
+            "type": "string"
+          },
           "principal": {
             "type": "string"
           },
           "registration": {
             "description": "A server-issued identifier for this particular execution.",
             "type": "string"
+          },
+          "rowsEmitted": {
+            "description": "Solutions, or triples of a graph query, that the executor has handed to the response so far.",
+            "type": "integer"
           },
           "startedAt": {
             "type": "string"
@@ -31604,6 +31627,10 @@
               "cancelling"
             ],
             "type": "string"
+          },
+          "timeoutMs": {
+            "description": "The query's timeout. Absent when it has none. It counts from the start of execution and excludes time spent waiting for the client, so elapsedMs can exceed it.",
+            "type": "integer"
           }
         },
         "required": [

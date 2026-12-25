@@ -386,6 +386,7 @@ pub fn query_options_for_test(
         ds,
         crate::obs::new_request_id(),
         guard,
+        &mut options,
     );
     (options, guard)
 }
