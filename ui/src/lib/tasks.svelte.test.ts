@@ -137,18 +137,55 @@ describe('followLoad', () => {
       [load(0.1, {}, { branch: 'main' })],
       [load(0.1, {}, { branchId: 'b2' })],
       [load(0.1, { kind: 'compact' })],
-      [load(0.1, { state: 'done' })],
       [load(0.1, { detail: undefined })],
-      // Two loads that both match cannot be told apart.
-      [load(0.1), load(0.7, { id: '2' })],
     ])
       list.mockResolvedValueOnce(others);
-    list.mockResolvedValue([load(0.1, { dataset: 'other' }), load(0.4)]);
-    await vi.advanceTimersByTimeAsync(8500);
-    expect(list).toHaveBeenCalledTimes(8);
+    list.mockResolvedValue([load(0.1, { id: '3', dataset: 'other' }), load(0.4)]);
+    await vi.advanceTimersByTimeAsync(6500);
+    expect(list).toHaveBeenCalledTimes(6);
     expect(seen).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1000);
     expect(seen).toHaveBeenCalledExactlyOnceWith(load(0.4));
+    stop();
+  });
+
+  it('stays with the task it found when another one matches later', async () => {
+    const other = load(0.7, { id: '2' });
+    vi.spyOn(api, 'listTasks')
+      .mockResolvedValueOnce([load(0.2)])
+      .mockResolvedValueOnce([other, load(0.4)])
+      .mockResolvedValue([other, load(1, { state: 'done' })]);
+    const seen = vi.fn();
+    const stop = followLoad(mine, seen);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(seen.mock.calls).toEqual([[load(0.2)], [load(0.4)]]);
+    stop();
+  });
+
+  it('follows none of several matching tasks, even when one of them is left', async () => {
+    const other = load(0.7, { id: '2' });
+    const list = vi
+      .spyOn(api, 'listTasks')
+      .mockResolvedValueOnce([load(0.2), other])
+      .mockResolvedValueOnce([load(1, { state: 'done' }), other])
+      .mockResolvedValue([other]);
+    const seen = vi.fn();
+    const stop = followLoad(mine, seen);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(list.mock.calls.length).toBeGreaterThan(3);
+    expect(seen).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it('does not take another task for one that finished before it was seen running', async () => {
+    const done = load(1, { state: 'done' });
+    vi.spyOn(api, 'listTasks')
+      .mockResolvedValueOnce([done])
+      .mockResolvedValue([load(0.3, { id: '2' }), done]);
+    const seen = vi.fn();
+    const stop = followLoad(mine, seen);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(seen).not.toHaveBeenCalled();
     stop();
   });
 

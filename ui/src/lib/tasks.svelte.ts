@@ -133,7 +133,7 @@ export type LoadRequest = {
 };
 
 function isLoad(t: api.Task, load: LoadRequest): boolean {
-  if (t.kind !== 'load' || !taskActive(t) || t.dataset !== load.dataset) return false;
+  if (t.kind !== 'load' || t.dataset !== load.dataset) return false;
   const detail = t.detail as Record<string, unknown> | null | undefined;
   return (
     detail?.requestId === load.requestId &&
@@ -145,14 +145,23 @@ function isLoad(t: api.Task, load: LoadRequest): boolean {
 /**
  * Calls `fn` with the running task of `load` whenever the server reports its progress,
  * until the returned function is called. Other clients can send the same request id, so
- * several matching tasks count as none.
+ * the first list with a match decides: a single match is followed by its id from then on,
+ * and several are never told apart. A task that has finished counts as a match too, since
+ * the answer to its upload can still be on the way.
  */
 export function followLoad(load: LoadRequest, fn: (t: api.Task) => void): () => void {
   let unsubscribe: (() => void) | undefined;
+  /** The id of the followed task, or `null` when several tasks matched. */
+  let id: string | null | undefined;
   const start = setTimeout(() => {
     unsubscribe = taskFeed.search((list) => {
-      const found = list.filter((t) => isLoad(t, load));
-      if (found.length === 1) fn(found[0]);
+      if (id === undefined) {
+        const found = list.filter((t) => isLoad(t, load));
+        if (found.length === 0) return;
+        id = found.length === 1 ? found[0].id : null;
+      }
+      const task = list.find((t) => t.id === id);
+      if (task && taskActive(task)) fn(task);
     });
   }, LOAD_LISTED_MS);
   return () => {
