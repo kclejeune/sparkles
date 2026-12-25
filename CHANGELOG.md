@@ -25,6 +25,7 @@
 - A connection to the server's own HTTPS listener always counts as `https`. A client could
   claim `http` before. `server.public_url` still takes precedence for session cookies and
   origin checks.
+- The `--metrics-addr` listener decides the scheme in the same way.
 - Added `--hsts-max-age SECS`, which sends `Strict-Transport-Security` on every response of
   the HTTPS listener. It is off by default.
 

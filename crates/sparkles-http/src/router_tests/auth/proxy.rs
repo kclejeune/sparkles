@@ -208,6 +208,39 @@ async fn the_public_url_or_the_connection_secures_cookies() {
     }
 }
 
+/// The `--metrics-addr` listener settles the scheme before it looks for a session cookie,
+/// whose name depends on the scheme, as the main listener does.
+#[tokio::test]
+async fn the_metrics_listener_settles_the_scheme() {
+    let s = server_at(None);
+    let (https, http) = ("https://localhost", "http://localhost");
+    let (_, secure) = alice_logs_in(&s, trusted(), https, Some("https")).await;
+    let (_, plain) = alice_logs_in(&s, default_peer(), http, None).await;
+    assert!(secure.starts_with("__Host-") && plain.starts_with("sparkles_session="));
+    let metrics = sparkles_runtime::obs::metrics_router(s.state.clone());
+    let (ok, refused) = (StatusCode::OK, StatusCode::UNAUTHORIZED);
+    for (listener, app) in [("main", &s.app), ("metrics", &metrics)] {
+        for (peer, proto, cookie, status) in [
+            (trusted(), "https", &secure, ok),
+            // the proxy's word follows the client's
+            (trusted(), "http, https", &secure, ok),
+            (trusted(), "https, http", &secure, refused),
+            // a client that names the scheme itself is not believed
+            (default_peer(), "https", &secure, refused),
+            (default_peer(), "https", &plain, ok),
+        ] {
+            let case = format!("{listener} {peer:?} {proto} {cookie}");
+            let h = [
+                ("host", "localhost"),
+                ("x-forwarded-proto", proto),
+                ("cookie", cookie.as_str()),
+            ];
+            let r = call_from(app, peer, "GET", "/$/metrics", &h, "").await;
+            assert_eq!(r.status, status, "{case}");
+        }
+    }
+}
+
 #[test]
 fn proxy_configuration_errors_and_warnings() {
     use sparkles_runtime::auth::config::FileConfig;

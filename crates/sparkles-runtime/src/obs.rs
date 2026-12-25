@@ -3184,8 +3184,8 @@ pub async fn metrics_endpoint(State(st): State<Arc<AppState>>, uri: Uri) -> Resp
 }
 
 /// The router of `--metrics-addr`: `/$/metrics` alone, behind the same authentication,
-/// `metrics` permission and `Host` check as on the main listener. Its requests are not
-/// counted, as on the main listener.
+/// `metrics` permission, `Host` check and request scheme as on the main listener. Its
+/// requests are not counted, as on the main listener.
 pub fn metrics_router(st: Arc<AppState>) -> axum::Router {
     axum::Router::new()
         .route("/$/metrics", axum::routing::get(metrics_endpoint))
@@ -3196,6 +3196,11 @@ pub fn metrics_router(st: Arc<AppState>) -> axum::Router {
         .layer(axum::middleware::from_fn_with_state(
             st.rate_limit.clone(),
             crate::ratelimit::admit,
+        ))
+        // before authentication, which finds a session cookie by the scheme
+        .layer(axum::middleware::map_request_with_state(
+            st.clone(),
+            crate::scheme::settle,
         ))
         // a scrape keeps the server from counting as idle (see `alloc`)
         .layer(axum::middleware::from_fn(crate::alloc::track))
