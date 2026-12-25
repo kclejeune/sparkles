@@ -828,6 +828,7 @@ pub(super) fn queries(p: &mut Paths) {
             .hdr_str("Sparkles-Query-Owner", "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.");
         o = progress_header(o);
         let ver_hdr = hdr("The version run.", int());
+        let digest_hdr = hdr("The digest of the definition run.", string());
         if m == POST {
             o = write_params(o)
                 .params(&[
@@ -879,6 +880,7 @@ pub(super) fn queries(p: &mut Paths) {
                 cm.insert("application/rdf-patch".into(), text());
             }
             let headers = commit_headers()
+                .extra("Sparkles-Query-Digest", digest_hdr)
                 .extra("Sparkles-Query-Version", ver_hdr)
                 .extra("Sparkles-Read-Receipt", super::read_receipt_header());
             o = o
@@ -900,6 +902,7 @@ pub(super) fn queries(p: &mut Paths) {
                     "The results, or the values of a metric.",
                     Some(content),
                     headers! {
+                        "Sparkles-Query-Digest": digest_hdr,
                         "Sparkles-Query-Version": ver_hdr,
                         "Sparkles-Read-Receipt": super::read_receipt_header(),
                     },

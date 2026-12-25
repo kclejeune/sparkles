@@ -86515,6 +86515,12 @@
             },
             "description": "The results, or the values of a metric.",
             "headers": {
+              "Sparkles-Query-Digest": {
+                "description": "The digest of the definition run.",
+                "schema": {
+                  "type": "string"
+                }
+              },
               "Sparkles-Query-Version": {
                 "description": "The version run.",
                 "schema": {
@@ -86989,6 +86995,12 @@
               },
               "Sparkles-Dataset-Id": {
                 "description": "The dataset id.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Query-Digest": {
+                "description": "The digest of the definition run.",
                 "schema": {
                   "type": "string"
                 }

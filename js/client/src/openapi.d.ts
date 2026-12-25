@@ -36993,6 +36993,8 @@ export interface operations {
             /** @description The results, or the values of a metric. */
             200: {
                 headers: {
+                    /** @description The digest of the definition run. */
+                    "Sparkles-Query-Digest"?: string;
                     /** @description The version run. */
                     "Sparkles-Query-Version"?: number;
                     /** @description A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change. */
@@ -37156,6 +37158,8 @@ export interface operations {
                     "Sparkles-Commit"?: number;
                     /** @description The dataset id. */
                     "Sparkles-Dataset-Id"?: string;
+                    /** @description The digest of the definition run. */
+                    "Sparkles-Query-Digest"?: string;
                     /** @description The version run. */
                     "Sparkles-Query-Version"?: number;
                     /** @description A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change. */
