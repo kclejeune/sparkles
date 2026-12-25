@@ -1822,12 +1822,12 @@ fn quality_results(results: &[crate::ShapeResult], full: bool) -> Listed {
             let first = &json["appinfo"]["failures"][0];
             let result = QualityResult {
                 key,
-                group: Group {
+                group: Arc::new(Group {
                     shape,
                     component: first["kind"].as_str().unwrap_or_default().to_string(),
                     path: first["predicate"].as_str().map(str::to_string),
-                },
-                root: String::new(),
+                }),
+                root: Arc::default(),
                 severity: Severity::Violation,
                 focus,
                 json: String::new(),
@@ -2280,9 +2280,7 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShexGuard>>> {
             .restore_typing(&snap, &head_commit, g.inner.persist(), &model);
     }
     // what a crash left of a record that was turned off
-    if let Err(e) = sparkles_core::guard::quality::settle(Some(root), None, g.recorded()) {
-        tracing::warn!("cannot remove an obsolete validation record: {e}");
-    }
+    sparkles_core::guard::quality::settle(Some(root), None, g.recorded());
     g.attach_quality(None, Some(root), head);
     store.set_guard(Some(g.clone()));
     store.set_guard_required(true);
@@ -2348,32 +2346,42 @@ pub fn set_config(
     if guard.rejects_initial(&summary) {
         return Ok(SetOutcome::NotConforming(summary));
     }
+    let previous = store.guard();
+    let recorded = guard.recorded();
+    // a record that is turned on again starts anew, or the configuration is refused
+    sparkles_core::guard::quality::clear_unused(root.as_deref(), previous.as_deref(), recorded)?;
+    let mut written = None;
     if let Some(r) = &root {
-        let file = guard.config().schema.file.as_deref();
-        let mut keep = vec![CONFIG_FILE];
+        let mut files = vec![CONFIG_FILE.to_string()];
         if let Some((file, text)) = guard.schema_copy() {
-            keep.push(file);
+            files.push(file.to_string());
             write_atomic(&r.join(file), text.as_bytes())?;
         }
         let bytes = serde_json::to_vec_pretty(guard.config())?;
-        write_atomic(&r.join(CONFIG_FILE), &bytes)?;
-        sparkles_core::guard::config::remove_files(r, &keep)?;
-        StatusFile::remove(r)?;
-        if file.is_some() {
+        if guard.config().schema.file.is_some() {
             guard.inner.engine_mut().copy = None;
         }
         let hash = sha256_hex(&bytes);
-        StatusFile::of(&generic::baseline_of(&summary, view.commit), &hash).write(r)?;
+        let status = StatusFile::of(&generic::baseline_of(&summary, view.commit), &hash);
         guard.inner.set_persist(Some((r.clone(), hash)));
+        written = Some((r, bytes, files, status));
     }
-    // the record of another language goes with its configuration, and so does that of one
-    // that turns the record off
-    let previous = store.guard();
-    sparkles_core::guard::quality::settle(root.as_deref(), previous.as_deref(), guard.recorded())?;
-    guard.attach_quality(previous.as_deref(), root.as_deref(), view.commit);
     let guard = Arc::new(guard);
-    store.set_guard(Some(guard.clone()));
-    store.set_guard_required(true);
+    let publish = || {
+        // the record of another language goes with its configuration, and so does that of
+        // one that turns the record off
+        sparkles_core::guard::quality::settle(root.as_deref(), previous.as_deref(), recorded);
+        guard.attach_quality(previous.as_deref(), root.as_deref(), view.commit);
+        store.set_guard(Some(guard.clone()));
+        store.set_guard_required(true);
+    };
+    match written {
+        Some((r, bytes, files, status)) => {
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            sparkles_core::guard::config::install_config(r, &bytes, &files, &status, publish)?;
+        }
+        None => publish(),
+    }
     drop(txn);
     Ok(SetOutcome::Installed(guard, summary))
 }

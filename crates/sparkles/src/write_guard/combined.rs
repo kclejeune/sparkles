@@ -385,6 +385,9 @@ pub(crate) fn set(
             unreachable!();
         };
         let bytes = serde_json::to_vec_pretty(&combined.config()).map_err(invalid)?;
+        // a record that is turned on again starts anew, or the configuration is refused
+        let previous = store.guard();
+        crate::guard::quality::clear_unused(Some(root), previous.as_deref(), &guard.recorded())?;
         write_config(root, &bytes, publish)?;
         if let Err(e) = remove_files(root, &[CONFIG_FILE]).and_then(|()| StatusFile::remove(root)) {
             tracing::warn!("cannot remove obsolete validation files: {e}");

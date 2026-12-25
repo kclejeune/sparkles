@@ -791,7 +791,7 @@ pub fn remove_guard_config(store: &Store, root: Option<&Path>) -> Result<()> {
     if let Some(r) = root {
         remove_files(r, &[])?;
     }
-    super::quality::settle(root, previous.as_deref(), &[])?;
+    super::quality::settle(root, previous.as_deref(), &[]);
     if let Some(r) = root {
         StatusFile::remove(r)?;
     }

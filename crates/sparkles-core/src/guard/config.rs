@@ -120,6 +120,39 @@ pub fn write_config(root: &Path, bytes: &[u8], publish: impl FnOnce()) -> Result
     Ok(())
 }
 
+/// Put the configuration of one guard in force: write it, run `publish`, which installs
+/// the guard and must not fail, and then remove the validation files other than `files`
+/// and write `status`. An error means that nothing was published. From the publication on
+/// the configuration that readers see and the installed guard agree, so what is left is
+/// only logged: a file that cannot be removed is not read, and a missing status makes the
+/// state unknown.
+#[doc(hidden)]
+pub fn install_config(
+    root: &Path,
+    bytes: &[u8],
+    files: &[&str],
+    status: &StatusFile,
+    publish: impl FnOnce(),
+) -> Result<()> {
+    let mut published = false;
+    let written = write_config(root, bytes, || {
+        publish();
+        published = true;
+    });
+    match written {
+        Err(e) if !published => return Err(e),
+        Err(e) => tracing::warn!("cannot sync the validation configuration: {e}"),
+        Ok(()) => {}
+    }
+    let cleaned = remove_files(root, files)
+        .and_then(|()| StatusFile::remove(root))
+        .and_then(|()| status.write(root));
+    if let Err(e) = cleaned {
+        tracing::warn!("cannot replace the files of the previous validation: {e}");
+    }
+    Ok(())
+}
+
 /// The SHA-256 of `b` in lowercase hex (`sha256` of a copied shapes or schema file).
 pub fn sha256_hex(b: &[u8]) -> String {
     use sha2::Digest;

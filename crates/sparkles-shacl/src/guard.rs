@@ -1313,7 +1313,7 @@ fn collect_quality(
     results: &[ValidationResult],
     full: bool,
 ) {
-    let root = root_name(shapes, si);
+    let root: Arc<str> = root_name(shapes, si).into();
     for r in results {
         let named = |t: &Term| match t {
             Term::NamedNode(n) => Some(n.as_str().to_string()),
@@ -1341,11 +1341,11 @@ fn collect_quality(
         ]);
         let result = QualityResult {
             key,
-            group: Group {
-                shape: shape.unwrap_or_else(|| root.clone()),
+            group: Arc::new(Group {
+                shape: shape.unwrap_or_else(|| root.to_string()),
                 component: component.to_string(),
                 path,
-            },
+            }),
             root: root.clone(),
             severity: severity_of(r.severity.as_str()),
             focus,
@@ -1644,9 +1644,7 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShaclGuard>>> {
     ));
     let head = store.head_commit().seq;
     // what a crash left of a record that was turned off
-    if let Err(e) = sparkles_core::guard::quality::settle(Some(root), None, g.recorded()) {
-        tracing::warn!("cannot remove an obsolete validation record: {e}");
-    }
+    sparkles_core::guard::quality::settle(Some(root), None, g.recorded());
     g.attach_quality(None, Some(root), head);
     if let Some(b) = StatusFile::read(root, head, &hash) {
         g.inner.set_exact(Some(Exact {
@@ -1690,12 +1688,13 @@ pub fn set_config(store: &Store, cfg: Option<ValidationConfig>) -> Result<SetOut
     if guard.rejects_initial(&summary) {
         return Ok(SetOutcome::NotConforming(summary));
     }
-    let cfg = &mut guard.inner.engine_mut().cfg;
-    let mut persist = None;
+    let previous = store.guard();
+    let recorded = guard.recorded();
+    // a record that is turned on again starts anew, or the configuration is refused
+    sparkles_core::guard::quality::clear_unused(root.as_deref(), previous.as_deref(), recorded)?;
+    let mut written = None;
     if let Some(r) = &root {
-        // a ShEx configuration this one replaces leaves nothing behind
-        sparkles_core::guard::config::remove_files(r, &[CONFIG_FILE, SHAPES_FILE])?;
-        StatusFile::remove(r)?;
+        let cfg = &mut guard.inner.engine_mut().cfg;
         if let Some(text) = cfg.shapes.inline.take() {
             // the shapes file is Turtle, whatever the syntax given
             let syntax = inline_syntax(cfg)?;
@@ -1708,25 +1707,32 @@ pub fn set_config(store: &Store, cfg: Option<ValidationConfig>) -> Result<SetOut
             cfg.shapes.file = Some(SHAPES_FILE.into());
             cfg.shapes.sha256 = Some(sha256_hex(text.as_bytes()));
             cfg.shapes.format = None;
-        } else if cfg.shapes.file.is_none() {
-            let _ = std::fs::remove_file(r.join(SHAPES_FILE));
+        }
+        let mut files = vec![CONFIG_FILE];
+        if cfg.shapes.file.is_some() {
+            files.push(SHAPES_FILE);
         }
         let bytes = serde_json::to_vec_pretty(cfg)?;
-        write_atomic(&r.join(CONFIG_FILE), &bytes)?;
-        persist = Some((r.clone(), sha256_hex(&bytes)));
-    }
-    guard.inner.set_persist(persist);
-    // the record of another language goes with its configuration, and so does that of one
-    // that turns the record off
-    let previous = store.guard();
-    sparkles_core::guard::quality::settle(root.as_deref(), previous.as_deref(), guard.recorded())?;
-    guard.attach_quality(previous.as_deref(), root.as_deref(), head);
-    if let Some((r, hash)) = guard.inner.persist() {
-        StatusFile::of(&generic::baseline_of(&summary, head), hash).write(r)?;
+        let hash = sha256_hex(&bytes);
+        let status = StatusFile::of(&generic::baseline_of(&summary, head), &hash);
+        guard.inner.set_persist(Some((r.clone(), hash)));
+        written = Some((r, bytes, files, status));
     }
     let guard = Arc::new(guard);
-    store.set_guard(Some(guard.clone()));
-    store.set_guard_required(true);
+    let publish = || {
+        // the record of another language goes with its configuration, and so does that of
+        // one that turns the record off
+        sparkles_core::guard::quality::settle(root.as_deref(), previous.as_deref(), recorded);
+        guard.attach_quality(previous.as_deref(), root.as_deref(), head);
+        store.set_guard(Some(guard.clone()));
+        store.set_guard_required(true);
+    };
+    match written {
+        Some((r, bytes, files, status)) => {
+            sparkles_core::guard::config::install_config(r, &bytes, &files, &status, publish)?;
+        }
+        None => publish(),
+    }
     drop(txn);
     Ok(SetOutcome::Installed(guard, summary))
 }

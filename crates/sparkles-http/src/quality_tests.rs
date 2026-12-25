@@ -520,3 +520,56 @@ async fn another_configuration_at_a_commit_has_a_difference() {
         (&json!(1), &json!(0))
     );
 }
+
+/// The timeline tells two configurations at one commit apart, also with equal counts.
+#[tokio::test]
+async fn each_configuration_has_its_own_revision() {
+    let (_d, _st, app) = server(false);
+    let mut seen = std::collections::HashSet::new();
+    for path in ["name", "age", "name"] {
+        let c = json!({ "mode": "warn", "shapes": { "inline": SHAPES.replace("ex:name", &format!("ex:{path}")) } });
+        let uri = "/$/validation/v";
+        let r = send(&app, req("PUT", uri, "application/json", &c.to_string())).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let t = ok(&app, "/$/validation/v/timeline?limit=1").await;
+        assert!(seen.insert(t["revision"].as_str().unwrap().to_string()));
+        let again = ok(&app, "/$/validation/v/timeline?limit=1").await;
+        assert_eq!(again["revision"], t["revision"]);
+    }
+}
+
+/// A crash can lose the line of a new configuration. The results of the one before it are
+/// not those of the head then.
+#[tokio::test]
+async fn results_of_a_superseded_configuration_are_not_those_of_the_head() {
+    let (_d, st, app) = server(false);
+    enable(&app, "warn").await;
+    write(&app, "INSERT DATA { ex:a a ex:Person }").await;
+    write(&app, "INSERT DATA { ex:b a ex:Person }").await;
+    let r = ok(&app, "/$/validation/v/results").await;
+    let head = r["head"].as_u64().unwrap();
+    let guard = st.get("v").unwrap().store.guard().unwrap();
+    let log = guard
+        .quality(sparkles::guard::GuardLanguage::Shacl)
+        .unwrap();
+    log.set_expected("another configuration");
+    let t = ok(&app, "/$/validation/v/timeline").await;
+    assert_eq!(t["current"], false);
+    for uri in [
+        "/$/validation/v/results".to_string(),
+        format!("/$/validation/v/results?at={head}"),
+        format!("/$/validation/v/results?shape={SHAPE}"),
+    ] {
+        error(get(&app, &uri).await, StatusCode::NOT_FOUND, "not-recorded");
+    }
+    let body = json!({ "group": { "shape": SHAPE, "component": MIN_COUNT, "path": NAME } });
+    let r = post(&app, "/$/validation/v/introduced", body).await;
+    error(r, StatusCode::NOT_FOUND, "not-recorded");
+    // an earlier commit has the results of its own configuration
+    let r = ok(&app, &format!("/$/validation/v/results?at={}", head - 1)).await;
+    assert_eq!(r["groups"][0]["count"], 1);
+    // the next write validates the head and records it
+    write(&app, "INSERT DATA { ex:c a ex:Person }").await;
+    let r = ok(&app, "/$/validation/v/results").await;
+    assert_eq!(r["groups"][0]["count"], 3);
+}

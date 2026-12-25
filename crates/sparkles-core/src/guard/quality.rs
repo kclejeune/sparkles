@@ -57,8 +57,13 @@ const COMPACT_BYTES: u64 = 32 << 20;
 /// The results of the head the record follows one by one, with equal ones counted each.
 /// Past it, only their counts are recorded until a full validation finds fewer.
 pub const MAX_RESULTS: usize = 50_000;
-/// The bytes of those results: their JSON and their focus nodes.
+/// The bytes of those results: for each its JSON, its focus node and the text of its group
+/// and its shape. Results share the text of a group in memory, but each line of the record
+/// repeats it.
 const MAX_RESULT_BYTES: usize = 32 << 20;
+/// What a line takes while it is read, as a multiple of its length: the text and what it
+/// is parsed into.
+const PARSED: usize = 5;
 /// The groups one timeline entry lists.
 pub const MAX_GROUPS: usize = 200;
 /// The result keys one timeline entry lists.
@@ -92,31 +97,75 @@ fn remove_language(root: &Path, language: GuardLanguage) -> Result<()> {
     Ok(())
 }
 
-/// Before a guard replaces `previous`: end the records of the languages that are not in
-/// `keep`, the languages the new guard records, and remove their files. A record that
-/// `previous` did not keep is not continued either, so turning the record off and on
-/// again starts a new one. Without a `previous` guard, such as at the start of a store,
-/// the files of `keep` stay.
-pub fn settle(
+/// Whether the configuration in `root` keeps the record of `language`. One that cannot be
+/// read may.
+fn configured(root: &Path, language: GuardLanguage) -> bool {
+    let bytes = match std::fs::read(root.join(super::config::CONFIG_FILE)) {
+        Ok(b) => b,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return true;
+    };
+    let keeps = |e: &serde_json::Value| {
+        let named = match e["language"].as_str() {
+            Some(l) => l == language.name(),
+            // format 1
+            None => matches!(language, GuardLanguage::Shacl),
+        };
+        named && e["record"].as_bool() != Some(false)
+    };
+    match v["guards"].as_array() {
+        Some(guards) => guards.iter().any(keeps),
+        None => keeps(&v),
+    }
+}
+
+/// Before a configuration that keeps the records of `keep` is written: remove the files
+/// of those that the installed one does not keep, such as files whose removal failed when
+/// the record was turned off. A record that is turned on starts anew, so an error here
+/// must refuse the configuration. Nothing that is installed uses these files.
+pub fn clear_unused(
     root: Option<&Path>,
     previous: Option<&dyn CommitGuard>,
     keep: &[GuardLanguage],
 ) -> Result<()> {
+    let Some(root) = root else { return Ok(()) };
+    for language in keep {
+        let kept = match previous {
+            Some(g) => g.quality(*language).is_some(),
+            None => configured(root, *language),
+        };
+        if !kept {
+            remove_language(root, *language)?;
+        }
+    }
+    Ok(())
+}
+
+/// While a guard that keeps the records of `keep` replaces `previous`: end the other
+/// records and remove their files. The configuration is in force by now, so this cannot
+/// fail. Files that cannot be removed are removed when the store opens, or at the latest
+/// by [`clear_unused`].
+pub fn settle(root: Option<&Path>, previous: Option<&dyn CommitGuard>, keep: &[GuardLanguage]) {
     for language in LANGUAGES {
-        let log = previous.map(|g| g.quality(language));
-        if keep.contains(&language) && !matches!(log, Some(None)) {
+        if keep.contains(&language) {
             continue;
         }
         // the old record stops before its files go, so that a backfill that still runs
         // cannot write them again
-        if let Some(Some(log)) = log {
+        if let Some(log) = previous.and_then(|g| g.quality(language)) {
             log.retire();
         }
-        if let Some(root) = root {
-            remove_language(root, language)?;
+        if let Some(root) = root
+            && let Err(e) = remove_language(root, language)
+        {
+            tracing::warn!(
+                target: "sparkles::guard::quality",
+                "cannot remove a validation record that is turned off: {e}"
+            );
         }
     }
-    Ok(())
 }
 
 /// Whether `name` is a file of the quality record.
@@ -124,13 +173,31 @@ pub fn is_record(name: &str) -> bool {
     FILES.contains(&name)
 }
 
+/// Whether a crash can leave the end of the file `name` torn. A backfill is only ever
+/// replaced as a whole, so one with a torn end is damaged.
+fn appended(name: &str) -> bool {
+    [SHACL_FILE, SHEX_FILE].contains(&name)
+}
+
+/// What is wrong with a last line without an end, unless a crash explains it.
+fn torn(line: &[u8], first: bool, appended: bool) -> Result<()> {
+    if !appended {
+        return Err(corrupt("the last line has no end"));
+    }
+    match first.then(|| newer_header(line)).flatten() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 /// The bytes of the record file `name` for a branch that forks at `head`, without the
 /// lines of later commits. Refuses a file in a format this build does not read.
 pub fn forked(name: &str, mut bytes: Vec<u8>, head: u64) -> Result<Vec<u8>> {
-    let appended = [SHACL_FILE, SHEX_FILE].contains(&name);
+    let appended = appended(name);
     let mut kept = 0;
     for (i, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
         if line.last() != Some(&b'\n') {
+            torn(line, i == 0, appended)?;
             break;
         }
         match parse(line, i == 0) {
@@ -148,7 +215,7 @@ pub fn forked(name: &str, mut bytes: Vec<u8>, head: u64) -> Result<Vec<u8>> {
 }
 
 /// Check that this build reads the record files of a database directory, by their
-/// headers.
+/// headers, and that a backfill has its end.
 pub fn check_files(root: &Path) -> Result<()> {
     for f in FILES {
         let file = match std::fs::File::open(root.join(f)) {
@@ -156,18 +223,32 @@ pub fn check_files(root: &Path) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         };
-        let mut line = Vec::new();
-        BufReader::new(file).read_until(b'\n', &mut line)?;
-        // a file without a whole line is an empty record
-        if line.last() != Some(&b'\n') {
-            continue;
+        check_file(file, appended(f)).map_err(|e| match e {
+            Error::Unsupported(why) => Error::unsupported(format!("{f}: {why}")),
+            Error::Corrupt(why) => Error::Corrupt(format!("{f}: {why}")),
+            e => e,
+        })?;
+    }
+    Ok(())
+}
+
+fn check_file(file: std::fs::File, appended: bool) -> Result<()> {
+    let mut r = BufReader::new(file);
+    let mut line = Vec::new();
+    if r.read_until(b'\n', &mut line)? == 0 {
+        return Ok(());
+    }
+    if line.last() != Some(&b'\n') {
+        return torn(&line, true, appended);
+    }
+    header(&parse(&line, true)?)?;
+    if !appended {
+        let mut last = [0];
+        r.seek(SeekFrom::End(-1))?;
+        r.read_exact(&mut last)?;
+        if last != *b"\n" {
+            return torn(&last, false, appended);
         }
-        parse(&line, true)
-            .and_then(|l| header(&l))
-            .map_err(|e| match e {
-                Error::Unsupported(why) => Error::unsupported(format!("{f}: {why}")),
-                e => Error::Corrupt(format!("{f}: {e}")),
-            })?;
     }
     Ok(())
 }
@@ -181,20 +262,33 @@ pub struct Group {
     pub path: Option<String>,
 }
 
+impl Group {
+    fn size(&self) -> usize {
+        self.shape.len() + self.component.len() + self.path.as_ref().map_or(0, String::len)
+    }
+}
+
 /// One validation result, as a guard gives it to the record.
 #[derive(Clone, Debug)]
 pub struct QualityResult {
     /// what identifies the result across states ([`result_key`])
     pub key: u128,
-    pub group: Group,
+    pub group: Arc<Group>,
     /// the named shape with a target that was validated, empty when it is anonymous
-    pub root: String,
+    pub root: Arc<str>,
     pub severity: Severity,
     /// the focus node in N-Triples syntax
     pub focus: String,
     /// the result in the JSON of the validation routes (empty for a result of the state
     /// before a write, which the record already has)
     pub json: String,
+}
+
+impl QualityResult {
+    /// The bytes it counts with against [`MAX_RESULT_BYTES`].
+    fn size(&self) -> usize {
+        self.json.len() + self.focus.len() + self.group.size() + self.root.len()
+    }
 }
 
 /// The 128-bit key of a result: a digest of the fields that identify it, which does not
@@ -232,8 +326,8 @@ pub fn parse_key(s: &str) -> Option<u128> {
 #[derive(Clone, Debug)]
 pub enum Listed {
     Results(Vec<QualityResult>),
-    /// every group with its results
-    Counts(Vec<(Group, u64)>),
+    /// every group with its results, or nothing when the groups are too large to count
+    Counts(Vec<(Arc<Group>, u64)>),
 }
 
 impl Default for Listed {
@@ -262,49 +356,72 @@ impl Listed {
         }
     }
 
-    fn groups(&self) -> BTreeMap<Group, u64> {
+    /// The results of each group, unless the groups are not known.
+    fn groups(&self) -> Option<GroupCounts> {
         match self {
-            Listed::Counts(groups) => groups.iter().cloned().collect(),
+            Listed::Counts(groups) if groups.is_empty() => None,
+            Listed::Counts(groups) => Some(groups.iter().cloned().collect()),
             Listed::Results(results) => {
-                let mut by = BTreeMap::new();
+                let mut by = GroupCounts::new();
                 for r in results {
-                    count_group(&mut by, &r.group);
+                    count_group(&mut by, &r.group, 1);
                 }
-                by
+                Some(by)
             }
         }
     }
 }
 
-fn count_group(by: &mut BTreeMap<Group, u64>, g: &Group) {
+type GroupCounts = BTreeMap<Arc<Group>, u64>;
+
+fn count_group(by: &mut GroupCounts, g: &Arc<Group>, n: u64) {
     match by.get_mut(g) {
-        Some(n) => *n += 1,
+        Some(m) => *m += n,
         None => {
-            by.insert(g.clone(), 1);
+            by.insert(g.clone(), n);
         }
     }
 }
 
 /// Collects the results of a state one at a time. Once they are more than the record
 /// follows, it drops them and keeps only their counts, so that a validation with many
-/// results never holds the JSON of all of them.
+/// results never holds the JSON of all of them. Results of one group share it.
 #[derive(Default)]
 pub struct Collector {
     results: Vec<QualityResult>,
     bytes: usize,
-    groups: BTreeMap<Group, u64>,
+    groups: GroupCounts,
+    group_bytes: usize,
+    /// the results are more than the record follows
     over: bool,
+    /// and their groups are too large to count
+    lost: bool,
 }
 
 impl Collector {
     /// Add `r`, whose JSON is only made when the result is kept.
     pub fn push(&mut self, mut r: QualityResult, json: impl FnOnce() -> String) {
-        count_group(&mut self.groups, &r.group);
+        if self.lost {
+            return;
+        }
+        match self.groups.get_key_value(&r.group) {
+            Some((g, _)) => r.group = g.clone(),
+            None => self.group_bytes += r.group.size() + std::mem::size_of::<Group>(),
+        }
+        if self.group_bytes > MAX_RESULT_BYTES {
+            *self = Collector {
+                over: true,
+                lost: true,
+                ..Default::default()
+            };
+            return;
+        }
+        count_group(&mut self.groups, &r.group, 1);
         if self.over {
             return;
         }
         r.json = json();
-        self.bytes += r.json.len() + r.focus.len();
+        self.bytes += r.size();
         if self.results.len() >= MAX_RESULTS || self.bytes > MAX_RESULT_BYTES {
             self.over = true;
             self.results = Vec::new();
@@ -383,15 +500,43 @@ pub enum GapReason {
 
 // ------------------------------------------------------------------ lines ------
 
+/// Reads and writes a shared value as the value itself.
+mod shared {
+    use super::Arc;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<T, S>(v: &Arc<T>, s: S) -> Result<S::Ok, S::Error>
+    where
+        T: Serialize + ?Sized,
+        S: Serializer,
+    {
+        (**v).serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, T, D>(d: D) -> Result<Arc<T>, D::Error>
+    where
+        T: ?Sized,
+        Box<T>: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Box::<T>::deserialize(d).map(Arc::from)
+    }
+}
+
 /// A result in the file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Stored {
     #[serde(rename = "k")]
     key: String,
-    #[serde(rename = "g")]
-    group: Group,
-    #[serde(rename = "s", default, skip_serializing_if = "String::is_empty")]
-    root: String,
+    #[serde(rename = "g", with = "shared")]
+    group: Arc<Group>,
+    #[serde(
+        rename = "s",
+        default,
+        skip_serializing_if = "unnamed",
+        with = "shared"
+    )]
+    root: Arc<str>,
     #[serde(rename = "v")]
     severity: Severity,
     #[serde(rename = "f")]
@@ -404,8 +549,15 @@ struct Stored {
     /// the last commit observed without it, when that is not the one right before `since`
     #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
     after: Option<u64>,
+    /// [`Tracked::stale`], in a [`Line::State`]
+    #[serde(rename = "u", default, skip_serializing_if = "std::ops::Not::not")]
+    stale: bool,
     #[serde(rename = "r")]
     json: Box<RawValue>,
+}
+
+fn unnamed(root: &Arc<str>) -> bool {
+    root.is_empty()
 }
 
 fn one() -> u32 {
@@ -451,7 +603,7 @@ enum Line {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         resolved: Vec<(String, u32)>,
         /// results of the state before that stay with other details, such as another
-        /// failure of the same node and shape
+        /// failure of the same node and shape, or what is left of equal results
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         updated: Vec<Stored>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -497,12 +649,25 @@ pub struct Tracked {
     /// the last commit before `since` that was observed without it, when commits between
     /// the two were not observed. `None`: `since` introduced it.
     pub after: Option<u64>,
+    /// some of the equal results were resolved, and the record cannot tell whether this
+    /// was the one with these details
+    pub stale: bool,
     json: Box<str>,
 }
 
 impl Tracked {
     pub fn json(&self) -> &str {
         &self.json
+    }
+
+    /// [`QualityResult::size`]
+    fn size(&self) -> usize {
+        self.json.len() + self.focus.len() + self.group.size() + self.root.len()
+    }
+
+    /// The bytes a copy takes.
+    fn held(&self) -> usize {
+        self.json.len() + self.focus.len() + std::mem::size_of::<(u128, Tracked)>()
     }
 }
 
@@ -521,11 +686,13 @@ struct Replay {
     origin: u64,
     /// `None`: more results than the record follows
     results: Option<FxHashMap<u128, Tracked>>,
+    /// the size of `results`, with equal ones counted each
     result_bytes: usize,
     /// how many results `results` has, with equal ones counted each
     count: u64,
-    groups: BTreeMap<Arc<Group>, u64>,
-    roots: FxHashMap<Arc<str>, ()>,
+    groups: GroupCounts,
+    /// the shapes of `results`, with how many of them each has
+    roots: FxHashMap<Arc<str>, usize>,
 }
 
 /// What a replayed line says about its commit.
@@ -538,20 +705,45 @@ fn corrupt(what: impl std::fmt::Display) -> Error {
 }
 
 impl Replay {
-    fn root(&mut self, r: &str) -> Arc<str> {
-        if let Some((k, ())) = self.roots.get_key_value(r) {
-            return k.clone();
-        }
-        let k: Arc<str> = r.into();
-        self.roots.insert(k.clone(), ());
-        k
+    /// The shared copy of `r`, for one more result.
+    fn root(&mut self, r: Arc<str>) -> Arc<str> {
+        let r = match self.roots.get_key_value(&r) {
+            Some((k, _)) => k.clone(),
+            None => r,
+        };
+        *self.roots.entry(r.clone()).or_default() += 1;
+        r
     }
 
-    fn group(&mut self, g: Group) -> Arc<Group> {
+    /// One result fewer has the shape `r`.
+    fn unroot(&mut self, r: &Arc<str>) {
+        if let Some(n) = self.roots.get_mut(r) {
+            *n -= 1;
+            if *n == 0 {
+                self.roots.remove(r);
+            }
+        }
+    }
+
+    /// The shared copy of `g`.
+    fn group(&self, g: Arc<Group>) -> Arc<Group> {
         match self.groups.get_key_value(&g) {
             Some((k, _)) => k.clone(),
-            None => Arc::new(g),
+            None => g,
         }
+    }
+
+    /// `n` results fewer are in `g`.
+    fn ungroup(&mut self, g: &Arc<Group>, n: u64) -> Result<()> {
+        let left = self
+            .groups
+            .get_mut(g)
+            .ok_or_else(|| corrupt("a result without its group"))?;
+        *left = left.saturating_sub(n);
+        if *left == 0 {
+            self.groups.remove(g);
+        }
+        Ok(())
     }
 
     /// The bytes the state holds, to check a replay against a limit.
@@ -568,31 +760,40 @@ impl Replay {
 
     fn insert(&mut self, s: Stored, since: Option<u64>, after: Option<u64>) -> Result<Arc<Group>> {
         let key = parse_key(&s.key).ok_or_else(|| corrupt("invalid result key"))?;
-        let group = self.group(s.group);
-        *self.groups.entry(group.clone()).or_default() += u64::from(s.count);
-        self.count += u64::from(s.count);
-        let root = self.root(&s.root);
-        let json: Box<str> = s.json.into();
-        let json = String::from(json).into_boxed_str();
         let results = self
             .results
             .as_mut()
             .ok_or_else(|| corrupt("a difference without a state"))?;
-        match results.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().count += s.count,
-            std::collections::hash_map::Entry::Vacant(e) => {
-                self.result_bytes += json.len() + s.focus.len();
-                e.insert(Tracked {
-                    group: group.clone(),
-                    root,
-                    severity: s.severity,
-                    focus: s.focus.into(),
-                    count: s.count,
-                    since,
-                    after,
-                    json,
-                });
-            }
+        let n = u64::from(s.count);
+        // another result with the key: it counts under the one whose details are kept
+        if let Some(t) = results.get_mut(&key) {
+            t.count = t
+                .count
+                .checked_add(s.count)
+                .ok_or_else(|| corrupt("too many equal results"))?;
+            let (group, size) = (t.group.clone(), t.size());
+            self.result_bytes += size * s.count as usize;
+            self.count += n;
+            count_group(&mut self.groups, &group, n);
+            return Ok(group);
+        }
+        let group = self.group(s.group);
+        count_group(&mut self.groups, &group, n);
+        let t = Tracked {
+            group: group.clone(),
+            root: self.root(s.root),
+            severity: s.severity,
+            focus: s.focus.into(),
+            count: s.count,
+            since,
+            after,
+            stale: s.stale,
+            json: s.json.into(),
+        };
+        self.count += n;
+        self.result_bytes += t.size() * s.count as usize;
+        if let Some(results) = &mut self.results {
+            results.insert(key, t);
         }
         Ok(group)
     }
@@ -600,22 +801,42 @@ impl Replay {
     fn remove(&mut self, key: u128, n: u32) -> Result<Arc<Group>> {
         let missing = || corrupt("a resolved result is not in the state");
         let results = self.results.as_mut().ok_or_else(missing)?;
-        let e = results.get_mut(&key).ok_or_else(missing)?;
-        let group = e.group.clone();
-        e.count = e.count.checked_sub(n).ok_or_else(missing)?;
-        if e.count == 0 {
-            let e = results.remove(&key).expect("present");
-            self.result_bytes = self
-                .result_bytes
-                .saturating_sub(e.json.len() + e.focus.len());
+        let t = results.get_mut(&key).ok_or_else(missing)?;
+        let (group, size) = (t.group.clone(), t.size());
+        t.count = t.count.checked_sub(n).ok_or_else(missing)?;
+        t.stale = true;
+        if t.count == 0
+            && let Some(t) = results.remove(&key)
+        {
+            self.unroot(&t.root);
         }
+        self.result_bytes = self.result_bytes.saturating_sub(size * n as usize);
         self.count = self.count.saturating_sub(u64::from(n));
-        let left = self.groups.get_mut(&group).ok_or_else(missing)?;
-        *left = left.saturating_sub(u64::from(n));
-        if *left == 0 {
-            self.groups.remove(&group);
-        }
+        self.ungroup(&group, u64::from(n))?;
         Ok(group)
+    }
+
+    /// Give a result of the state the details of `s`. Its commits stay.
+    fn update(&mut self, s: Stored) -> Result<()> {
+        let missing = || corrupt("an updated result is not in the state");
+        let key = parse_key(&s.key).ok_or_else(|| corrupt("invalid result key"))?;
+        let group = self.group(s.group);
+        let root = self.root(s.root);
+        let results = self.results.as_mut().ok_or_else(missing)?;
+        let t = results.get_mut(&key).ok_or_else(missing)?;
+        let (n, before) = (t.count, t.size());
+        let old_group = std::mem::replace(&mut t.group, group.clone());
+        let old_root = std::mem::replace(&mut t.root, root);
+        t.severity = s.severity;
+        t.focus = s.focus.into();
+        t.json = s.json.into();
+        t.stale = false;
+        let after = t.size();
+        self.result_bytes =
+            self.result_bytes.saturating_sub(before * n as usize) + after * n as usize;
+        self.unroot(&old_root);
+        count_group(&mut self.groups, &group, u64::from(n));
+        self.ungroup(&old_group, u64::from(n))
     }
 
     fn set_groups(&mut self, groups: Vec<(Group, u64)>) {
@@ -737,14 +958,7 @@ impl Replay {
                         }
                     }
                     for r in updated {
-                        let k = parse_key(&r.key).ok_or_else(|| corrupt("invalid result key"))?;
-                        let (since, after) = self
-                            .results
-                            .as_ref()
-                            .and_then(|rs| rs.get(&k))
-                            .map_or((None, None), |t| (t.since, t.after));
-                        self.remove(k, r.count)?;
-                        self.insert(r, since, after)?;
+                        self.update(r)?;
                     }
                     for r in introduced {
                         let n = u64::from(r.count);
@@ -762,6 +976,7 @@ impl Replay {
                     e.introduced_groups = top(&by);
                 } else {
                     self.results = None;
+                    self.roots.clear();
                     self.result_bytes = 0;
                     self.count = 0;
                     self.set_groups(groups);
@@ -796,22 +1011,20 @@ impl Replay {
                 rs.iter()
                     .map(|(k, t)| Stored {
                         key: key_text(*k),
-                        group: (*t.group).clone(),
-                        root: t.root.to_string(),
+                        group: t.group.clone(),
+                        root: t.root.clone(),
                         severity: t.severity,
                         focus: t.focus.to_string(),
                         count: t.count,
                         since: t.since,
                         after: t.after,
+                        stale: t.stale,
                         json: raw(t.json.to_string()),
                     })
                     .collect()
             }),
             groups: if self.results.is_none() {
-                self.top_groups()
-                    .into_iter()
-                    .map(|(g, n)| ((*g).clone(), n))
-                    .collect()
+                owned(self.top_groups())
             } else {
                 Vec::new()
             },
@@ -824,12 +1037,13 @@ fn raw(json: String) -> Box<RawValue> {
         .unwrap_or_else(|_| RawValue::from_string("null".into()).expect("null is JSON"))
 }
 
-/// The largest groups, at most [`MAX_GROUPS`].
-fn top(groups: &BTreeMap<Arc<Group>, u64>) -> Vec<(Arc<Group>, u64)> {
-    let mut v: Vec<_> = groups.iter().map(|(g, n)| (g.clone(), *n)).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    v.truncate(MAX_GROUPS);
-    v
+fn top(groups: &GroupCounts) -> Vec<(Arc<Group>, u64)> {
+    largest(groups.iter().map(|(g, n)| (g.clone(), *n)).collect())
+}
+
+/// Groups as a line has them.
+fn owned(groups: Vec<(Arc<Group>, u64)>) -> Vec<(Group, u64)> {
+    groups.into_iter().map(|(g, n)| ((*g).clone(), n)).collect()
 }
 
 // ------------------------------------------------------------------ timeline ------
@@ -942,6 +1156,8 @@ pub struct Timeline {
     pub first: Option<u64>,
     /// the first commit the guard recorded itself, not a backfill
     pub recorded_from: Option<u64>,
+    /// differs from that of any other state of the record
+    pub revision: String,
 }
 
 /// The results at a recorded commit.
@@ -987,6 +1203,9 @@ pub struct QualityReader {
     live: Option<Source>,
     backfill: Option<Source>,
     older: Arc<Older>,
+    /// identifies the installed configuration
+    config: String,
+    revision: String,
 }
 
 enum Source {
@@ -1027,20 +1246,51 @@ fn parse(buf: &[u8], first: bool) -> Result<Line> {
 /// A check during a replay, with the bytes it holds. It ends the replay with its error.
 pub type Check<'a> = &'a dyn Fn(u64) -> Result<()>;
 
-/// Read lines until `f` returns `None`. Otherwise it returns the bytes held so far.
+/// Read the next line into `buf`, and return whether there is one. The line and what it is
+/// parsed into are checked before they are made, on top of the `held` bytes.
+fn read_line(
+    lines: &mut dyn BufRead,
+    buf: &mut Vec<u8>,
+    held: usize,
+    check: Check<'_>,
+) -> Result<bool> {
+    buf.clear();
+    // one long line does not keep its room for the rest of the replay
+    buf.shrink_to(1 << 20);
+    loop {
+        let chunk = match lines.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let end = memchr::memchr(b'\n', chunk);
+        let n = end.map_or(chunk.len(), |i| i + 1);
+        if n == 0 {
+            return Ok(!buf.is_empty());
+        }
+        check((held + PARSED * (buf.len() + n)) as u64)?;
+        buf.extend_from_slice(&chunk[..n]);
+        lines.consume(n);
+        if end.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
+/// Read lines until `f` returns `None`. Otherwise it returns the bytes held so far, which
+/// are `held` before the first line.
 fn replay(
     source: Source,
+    mut held: usize,
     check: Check<'_>,
     mut f: impl FnMut(Line) -> Result<Option<usize>>,
 ) -> Result<()> {
     let mut lines = source.lines()?;
     let mut buf = Vec::new();
     let mut first = true;
-    let mut held = 0;
     loop {
         check(held as u64)?;
-        buf.clear();
-        if lines.read_until(b'\n', &mut buf)? == 0 {
+        if !read_line(&mut *lines, &mut buf, held, check)? {
             return Ok(());
         }
         let line = parse(&buf, first)?;
@@ -1056,9 +1306,9 @@ fn replay(
 }
 
 /// The state after the lines of `source` up to `head`, with the bytes and the number of
-/// those lines. A torn last line is left out. With `appended`, so is everything from a
+/// those lines. With `appended`, a torn last line is left out, and so is everything from a
 /// line that cannot be read, which a crash can leave behind. A file that is only ever
-/// replaced as a whole has none, so there it is an error.
+/// replaced as a whole has neither, so there it is an error.
 fn scan(source: Source, head: u64, appended: bool) -> Result<(Replay, u64, usize)> {
     let mut lines = source.lines()?;
     let mut state = Replay::default();
@@ -1066,7 +1316,11 @@ fn scan(source: Source, head: u64, appended: bool) -> Result<(Replay, u64, usize
     let (mut len, mut n) = (0, 0);
     loop {
         buf.clear();
-        if lines.read_until(b'\n', &mut buf)? == 0 || buf.last() != Some(&b'\n') {
+        if lines.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        if buf.last() != Some(&b'\n') {
+            torn(&buf, n == 0, appended)?;
             break;
         }
         let line = match parse(&buf, n == 0) {
@@ -1102,14 +1356,16 @@ fn header(line: &Line) -> Result<()> {
 impl QualityReader {
     /// The entries of a range, from the backfill and the record.
     pub fn timeline(self, r: &TimelineRange, check: Check<'_>) -> Result<Timeline> {
-        let live_first = self.live.as_ref().map(first_commit).transpose()?.flatten();
-        let old_first = self.backfill.as_ref().map(first_commit).transpose()?;
-        let old_first = old_first
-            .flatten()
-            .filter(|c| live_first.is_none_or(|l| *c < l));
+        let first = |s: &Option<Source>| match s {
+            Some(s) => first_commit(s, check),
+            None => Ok(None),
+        };
+        let live_first = first(&self.live)?;
+        let old_first = first(&self.backfill)?.filter(|c| live_first.is_none_or(|l| *c < l));
         let mut out = Timeline {
             recorded_from: live_first,
             first: old_first.or(live_first),
+            revision: self.revision,
             ..Default::default()
         };
         let mut kept: VecDeque<TimelineEntry> = VecDeque::new();
@@ -1127,11 +1383,11 @@ impl QualityReader {
             held
         };
         // the commits before the record's own first one come from the backfill
+        let mut entries = 0;
         for (backfilled, source) in [(true, self.backfill), (false, self.live)] {
             let Some(source) = source else { continue };
             let mut state = Replay::default();
-            let mut entries = 0;
-            replay(source, check, |line| {
+            replay(source, entries, check, |line| {
                 if line
                     .commit()
                     .is_some_and(|c| c > r.to || (backfilled && live_first.is_some_and(|f| c >= f)))
@@ -1153,12 +1409,24 @@ impl QualityReader {
 
     /// The results at `commit`, or `None` when the record does not cover it.
     pub fn results_at(self, commit: u64, check: Check<'_>) -> Result<Option<Results>> {
-        let older = self.older;
-        let mut found = None;
+        self.find(commit, false, |_| true, check)
+    }
+
+    /// The results at `commit` that `keep` accepts. With `installed`, they must be of the
+    /// installed configuration.
+    fn find(
+        self,
+        commit: u64,
+        installed: bool,
+        keep: impl Fn(&Tracked) -> bool,
+        check: Check<'_>,
+    ) -> Result<Option<Results>> {
+        let mut found: Option<(bool, Replay)> = None;
         for (backfill, source) in [(true, self.backfill), (false, self.live)] {
             let Some(source) = source else { continue };
+            let base = found.as_ref().map_or(0, |(_, s)| s.held());
             let mut state = Replay::default();
-            replay(source, check, |line| {
+            replay(source, base, check, |line| {
                 if line.commit().is_some_and(|c| c > commit) {
                     // a compacted run of commits without changes is one line, for the
                     // last of them
@@ -1168,27 +1436,32 @@ impl QualityReader {
                     return Ok(None);
                 }
                 state.apply(line, false)?;
-                Ok(Some(state.held()))
+                Ok(Some(base + state.held()))
             })?;
             // a commit after the backfill's last one is only covered by the record
             if state.synced && state.covered == Some(commit) {
                 found = Some((backfill, state));
             }
         }
-        Ok(found.and_then(|(backfill, state)| {
-            state.results_of(commit, (!backfill).then_some(&*older), |_| true)
-        }))
+        let Some((backfill, state)) = found else {
+            return Ok(None);
+        };
+        if installed && state.config != self.config {
+            return Ok(None);
+        }
+        let older = (!backfill).then_some(&*self.older);
+        state.results_of(commit, older, keep, state.held(), check)
     }
 }
 
 /// The commit of the first line after the header.
-fn first_commit(source: &Source) -> Result<Option<u64>> {
+fn first_commit(source: &Source, check: Check<'_>) -> Result<Option<u64>> {
     let source = match source {
         Source::File(f, len) => Source::File(f.try_clone()?, *len),
         Source::Mem(b) => Source::Mem(b.clone()),
     };
     let mut first = None;
-    replay(source, &|_| Ok(()), |line| {
+    replay(source, 0, check, |line| {
         first = line.commit();
         Ok(None)
     })?;
@@ -1196,32 +1469,48 @@ fn first_commit(source: &Source) -> Result<Option<u64>> {
 }
 
 impl Replay {
+    /// Copy the results that `keep` accepts, on top of the `held` bytes.
     fn results_of(
         &self,
         commit: u64,
         older: Option<&Older>,
         keep: impl Fn(&Tracked) -> bool,
-    ) -> Option<Results> {
-        let (validated, totals) = self.last?;
-        Some(Results {
+        mut held: usize,
+        check: Check<'_>,
+    ) -> Result<Option<Results>> {
+        let Some((validated, totals)) = self.last else {
+            return Ok(None);
+        };
+        let results = match &self.results {
+            None => None,
+            Some(rs) => {
+                let mut out = Vec::new();
+                let mut checked = held;
+                for (k, t) in rs.iter().filter(|(_, t)| keep(t)) {
+                    held += t.held();
+                    // the clock is not read for every small result
+                    if out.is_empty() || held - checked > 1 << 16 {
+                        check(held as u64)?;
+                        checked = held;
+                    }
+                    let mut t = t.clone();
+                    if let Some(o) = older {
+                        o.fill(self.origin, *k, &mut t);
+                    }
+                    out.push((*k, t));
+                }
+                check(held as u64)?;
+                Some(out)
+            }
+        };
+        Ok(Some(Results {
             commit,
             validated,
             totals,
             origin: self.origin,
-            results: self.results.as_ref().map(|rs| {
-                rs.iter()
-                    .filter(|(_, t)| keep(t))
-                    .map(|(k, t)| {
-                        let mut t = t.clone();
-                        if let Some(o) = older {
-                            o.fill(self.origin, *k, &mut t);
-                        }
-                        (*k, t)
-                    })
-                    .collect()
-            }),
+            results,
             groups: self.top_groups(),
-        })
+        }))
     }
 }
 
@@ -1359,6 +1648,8 @@ struct Inner {
     untrimmed: bool,
     /// a write that bypassed the guard and is not published
     bypassed: Option<u64>,
+    /// when the record was opened, and how often it changed since then
+    revision: (u128, u64),
 }
 
 /// The quality record of one guard.
@@ -1397,6 +1688,12 @@ impl QualityLog {
             retired: false,
             untrimmed: false,
             bypassed: None,
+            revision: (
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos()),
+                0,
+            ),
         };
         if root.is_some()
             && let Err(e) = inner.load(head)
@@ -1469,7 +1766,7 @@ impl QualityLog {
     /// had keeps its introducing commit.
     pub fn establish(&self, commit: u64, config: &str, results: Listed, t: Totals) {
         let mut i = self.inner.lock();
-        i.config = config.to_string();
+        i.set_config(config);
         // the same configuration at the same commit, such as after a change of the mode
         let r = if !i.closed() && i.knows(commit) {
             Ok(())
@@ -1482,7 +1779,7 @@ impl QualityLog {
     /// The guard was installed with `config` and no validation. When the record was
     /// written with another configuration, the next relevant write is validated in full.
     pub fn set_expected(&self, config: &str) {
-        self.inner.lock().config = config.to_string();
+        self.inner.lock().set_config(config);
     }
 
     /// Record a published commit.
@@ -1533,34 +1830,51 @@ impl QualityLog {
 
     /// The record as it is now.
     pub fn reader(&self) -> Result<QualityReader> {
-        let i = self.inner.lock();
-        i.usable()?;
-        Ok(QualityReader {
-            live: i.sink.source()?,
-            backfill: i.backfill.source()?,
-            older: i.older.clone(),
-        })
+        self.inner.lock().reader()
     }
 
     /// The results of the head `commit` that `keep` accepts, when the record knows them.
     pub fn head(&self, commit: u64, keep: impl Fn(&Tracked) -> bool) -> Result<Option<Results>> {
         let i = self.inner.lock();
         i.usable()?;
-        Ok(if i.knows(commit) {
-            i.state.results_of(commit, Some(&i.older), keep)
+        if i.knows(commit) {
+            i.state
+                .results_of(commit, Some(&i.older), keep, 0, &|_| Ok(()))
         } else {
-            None
-        })
+            Ok(None)
+        }
+    }
+
+    /// The results at `commit` that `keep` accepts, for a store whose last commit is
+    /// `head`. Those of an earlier commit are of the configuration it was validated with.
+    /// Those of the head must be of the installed one: a crash can lose the line of a new
+    /// configuration, and the lines before it do not tell what the guard finds now.
+    pub fn results(
+        &self,
+        commit: u64,
+        head: u64,
+        keep: impl Fn(&Tracked) -> bool,
+        check: Check<'_>,
+    ) -> Result<Option<Results>> {
+        let reader = {
+            let i = self.inner.lock();
+            i.usable()?;
+            if i.knows(commit) {
+                return i.state.results_of(commit, Some(&i.older), keep, 0, check);
+            }
+            i.reader()?
+        };
+        reader.find(commit, commit == head, keep, check)
     }
 
     /// The first commit of the record itself.
-    pub fn first_commit(&self) -> Result<Option<u64>> {
+    pub fn first_commit(&self, check: Check<'_>) -> Result<Option<u64>> {
         let source = {
             let i = self.inner.lock();
             i.usable()?;
             i.sink.source()?
         };
-        source.as_ref().map_or(Ok(None), first_commit)
+        source.map_or(Ok(None), |s| first_commit(&s, check))
     }
 
     /// The configuration the record was last written with.
@@ -1590,6 +1904,7 @@ impl QualityLog {
             return Err(superseded());
         }
         i.backfill.replace(bytes)?;
+        i.revision.1 += 1;
         i.load_older(to)
     }
 }
@@ -1634,6 +1949,25 @@ impl Inner {
                 "the validation record is not used: {why}"
             ))),
             None => Ok(()),
+        }
+    }
+
+    fn reader(&self) -> Result<QualityReader> {
+        self.usable()?;
+        let (opened, changes) = self.revision;
+        Ok(QualityReader {
+            live: self.sink.source()?,
+            backfill: self.backfill.source()?,
+            older: self.older.clone(),
+            config: self.config.clone(),
+            revision: format!("{opened:x}-{changes:x}"),
+        })
+    }
+
+    fn set_config(&mut self, config: &str) {
+        if self.config != config {
+            self.config = config.to_string();
+            self.revision.1 += 1;
         }
     }
 
@@ -1724,6 +2058,7 @@ impl Inner {
             return Err(corrupt("no state to continue from"));
         }
         self.sink.append(&bytes)?;
+        self.revision.1 += 1;
         if let Err(e) = self.state.apply(line, false) {
             self.broken = Some(e.to_string());
             return Err(e);
@@ -1755,9 +2090,9 @@ impl Inner {
             return Err(corrupt("a state before the last recorded commit"));
         }
         let (stored, groups) = match results {
-            Listed::Counts(groups) => (None, largest(groups)),
+            Listed::Counts(groups) => (None, owned(largest(groups))),
             Listed::Results(results) => {
-                let mut out: Vec<Stored> = merge(results)
+                let mut out: Vec<Stored> = merge(results, |_| false)
                     .into_iter()
                     .map(|(k, (r, n))| {
                         let (since, after) = self
@@ -1799,6 +2134,7 @@ impl Inner {
             self.backfill = Sink::new(self.backfill.path.take());
             self.older = Arc::default();
             self.sink.append(&bytes)?;
+            self.revision.1 += 1;
             self.state.apply(line, false)?;
             return Ok(());
         }
@@ -1863,19 +2199,25 @@ impl Inner {
             }
         }
         let mut introduced = Vec::new();
+        // the results that stay with other details, with how many are left before the
+        // introduced ones
         let mut updated = Vec::new();
-        for (k, (r, n)) in merge(after) {
+        let recorded = |r: &QualityResult| results.get(&r.key).is_some_and(|t| *t.json == *r.json);
+        for (k, (r, n)) in merge(after, recorded) {
             let had = left.remove(&k).unwrap_or(0);
+            // When every result with the key was validated, `r` is one of those that are
+            // there now, and has the recorded details if any of them does. Otherwise the
+            // details stay, and are marked when a result goes.
+            if let Some(t) = results.get(&k)
+                && t.count == had
+                && (had > n || t.stale || *t.json != *r.json)
+            {
+                updated.push((k, r.clone(), had.min(n)));
+            }
             if n > had {
                 introduced.push((k, r, n - had));
             } else if had > n {
                 left.insert(k, had - n);
-            } else if n == 1
-                && results
-                    .get(&k)
-                    .is_some_and(|t| t.count == 1 && *t.json != *r.json)
-            {
-                updated.push((k, r));
             }
         }
         let mut resolved: Vec<_> = left.into_iter().collect();
@@ -1891,44 +2233,48 @@ impl Inner {
                 "the state before the write differs from the record",
             ));
         }
-        // the size of the state after the write: a result goes only with the last of its
-        // equals, and one with other details keeps its place
-        let size = |json: &str, focus: &str| json.len() + focus.len();
+        // the state after the write, as `Replay::apply` makes it
         let mut count = self.state.count;
         let mut bytes = self.state.result_bytes;
+        let mut by = self.state.groups.clone();
+        let uncount = |by: &mut GroupCounts, g: &Arc<Group>, n: u64| {
+            if let Some(m) = by.get_mut(g) {
+                *m = m.saturating_sub(n);
+            }
+        };
         for (k, n) in &resolved {
             let t = &results[k];
             count = count.saturating_sub(u64::from(*n));
-            if t.count == *n {
-                bytes = bytes.saturating_sub(size(&t.json, &t.focus));
-            }
+            bytes = bytes.saturating_sub(t.size() * *n as usize);
+            uncount(&mut by, &t.group, u64::from(*n));
         }
-        for (k, r) in &updated {
+        let mut fresh = FxHashMap::default();
+        for (k, r, n) in &updated {
             let t = &results[k];
-            bytes = bytes.saturating_sub(size(&t.json, &t.focus)) + size(&r.json, &r.focus);
+            bytes = bytes.saturating_sub(t.size() * *n as usize) + r.size() * *n as usize;
+            uncount(&mut by, &t.group, u64::from(*n));
+            count_group(&mut by, &r.group, u64::from(*n));
+            fresh.insert(*k, r);
         }
         for (k, r, n) in &introduced {
             count += u64::from(*n);
-            if !results.contains_key(k) {
-                bytes += size(&r.json, &r.focus);
-            }
+            // equal results count under the one whose details are kept
+            let (size, group) = match (fresh.get(k), results.get(k)) {
+                (Some(r), _) => (r.size(), &r.group),
+                (None, Some(t)) => (t.size(), &t.group),
+                (None, None) => (r.size(), &r.group),
+            };
+            bytes += size * *n as usize;
+            count_group(&mut by, group, u64::from(*n));
         }
+        drop(fresh);
         if count > MAX_RESULTS as u64 || bytes > MAX_RESULT_BYTES {
-            let mut by = self.groups();
-            for (k, n) in &resolved {
-                if let Some(m) = by.get_mut(&*results[k].group) {
-                    *m = m.saturating_sub(u64::from(*n));
-                }
-            }
-            for (_, r, n) in &introduced {
-                *by.entry(r.group.clone()).or_default() += u64::from(*n);
-            }
             by.retain(|_, n| *n > 0);
-            let line = self.counts_line(commit, totals, largest(by.into_iter().collect()))?;
+            let line = self.counts_line(commit, totals, top(&by))?;
             return self.write(line);
         }
         introduced.sort_by_key(|(k, _, _)| *k);
-        updated.sort_by_key(|(k, _)| *k);
+        updated.sort_by_key(|(k, _, _)| *k);
         let line = Line::Entry {
             commit,
             base: self.state.last.expect("checked").0,
@@ -1945,7 +2291,7 @@ impl Inner {
                 .collect(),
             updated: updated
                 .into_iter()
-                .map(|(_, r)| stored(r, 1, None, None))
+                .map(|(_, r, _)| stored(r, 1, None, None))
                 .collect(),
             groups: Vec::new(),
         };
@@ -1958,7 +2304,12 @@ impl Inner {
         self.counts_line(commit, totals, groups)
     }
 
-    fn counts_line(&self, commit: u64, totals: Totals, groups: Vec<(Group, u64)>) -> Result<Line> {
+    fn counts_line(
+        &self,
+        commit: u64,
+        totals: Totals,
+        groups: Vec<(Arc<Group>, u64)>,
+    ) -> Result<Line> {
         Ok(Line::Entry {
             commit,
             base: self
@@ -1970,41 +2321,55 @@ impl Inner {
             introduced: None,
             resolved: Vec::new(),
             updated: Vec::new(),
-            groups,
+            groups: owned(groups),
         })
-    }
-
-    fn groups(&self) -> BTreeMap<Group, u64> {
-        let groups = self.state.groups.iter();
-        groups.map(|(g, n)| ((**g).clone(), *n)).collect()
     }
 
     /// The groups after a write, or none when the record cannot tell: a difference moves
     /// the groups of the state before, which must all be known and add up to the new
     /// total.
-    fn groups_after(&self, d: &QualityDelta, totals: Totals) -> Vec<(Group, u64)> {
-        let after = d.after.groups();
+    fn groups_after(&self, d: &QualityDelta, totals: Totals) -> Vec<(Arc<Group>, u64)> {
+        let Some(after) = d.after.groups() else {
+            return Vec::new();
+        };
         if d.full {
-            return largest(after.into_iter().collect());
+            return top(&after);
         }
         if !d.roots.is_empty() {
             return Vec::new();
         }
-        let mut by = self.groups();
-        for (g, n) in d.before.groups() {
+        let before = match (&self.state.results, &d.before) {
+            // the record knows the group of each result, also when the guard does not say
+            (Some(known), Listed::Results(before)) => {
+                let mut by = GroupCounts::new();
+                for r in before {
+                    let Some(t) = known.get(&r.key) else {
+                        return Vec::new();
+                    };
+                    count_group(&mut by, &t.group, 1);
+                }
+                Some(by)
+            }
+            (_, before) => before.groups(),
+        };
+        let Some(before) = before else {
+            return Vec::new();
+        };
+        let mut by = self.state.groups.clone();
+        for (g, n) in before {
             match by.get_mut(&g) {
                 Some(m) if *m >= n => *m -= n,
                 _ => return Vec::new(),
             }
         }
         for (g, n) in after {
-            *by.entry(g).or_default() += n;
+            count_group(&mut by, &g, n);
         }
         by.retain(|_, n| *n > 0);
         if by.values().sum::<u64>() != totals.total() {
             return Vec::new();
         }
-        largest(by.into_iter().collect())
+        top(&by)
     }
 
     /// Rewrite the record without its oldest lines.
@@ -2088,21 +2453,37 @@ fn stored(r: QualityResult, count: u32, since: Option<u64>, after: Option<u64>) 
         count,
         since,
         after,
+        stale: false,
         json: raw(r.json),
     }
 }
 
-/// Equal results together, with how many there are.
-fn merge(results: Vec<QualityResult>) -> FxHashMap<u128, (QualityResult, u32)> {
+/// Equal results together, with how many there are. The one kept is one that `recorded`
+/// accepts, if there is any.
+fn merge(
+    results: Vec<QualityResult>,
+    recorded: impl Fn(&QualityResult) -> bool,
+) -> FxHashMap<u128, (QualityResult, u32)> {
     let mut out: FxHashMap<u128, (QualityResult, u32)> = FxHashMap::default();
     for r in results {
-        out.entry(r.key).and_modify(|e| e.1 += 1).or_insert((r, 1));
+        match out.entry(r.key) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((r, 1));
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let (kept, n) = e.get_mut();
+                *n += 1;
+                if recorded(&r) {
+                    *kept = r;
+                }
+            }
+        }
     }
     out
 }
 
 /// The largest groups, at most [`MAX_GROUPS`].
-fn largest(mut groups: Vec<(Group, u64)>) -> Vec<(Group, u64)> {
+fn largest(mut groups: Vec<(Arc<Group>, u64)>) -> Vec<(Arc<Group>, u64)> {
     groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     groups.truncate(MAX_GROUPS);
     groups

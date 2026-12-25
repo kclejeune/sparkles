@@ -179,19 +179,23 @@ impl WriteGuard {
         }
     }
 
+    /// The languages whose quality record the guards keep.
     #[cfg(any(feature = "shacl", feature = "shex"))]
-    fn attach(&self, store: &Store) {
-        let previous = store.guard();
-        let head = store.snapshot().commit;
+    fn recorded(&self) -> Vec<GuardLanguage> {
         let mut recorded: Vec<GuardLanguage> = Vec::new();
         #[cfg(feature = "shacl")]
         recorded.extend(self.shacl().into_iter().flat_map(|g| g.recorded()));
         #[cfg(feature = "shex")]
         recorded.extend(self.shex().into_iter().flat_map(|g| g.recorded()));
-        if let Err(e) = crate::guard::quality::settle(store.root(), previous.as_deref(), &recorded)
-        {
-            tracing::warn!("cannot remove an obsolete validation record: {e}");
-        }
+        recorded
+    }
+
+    #[cfg(any(feature = "shacl", feature = "shex"))]
+    fn attach(&self, store: &Store) {
+        let previous = store.guard();
+        let head = store.snapshot().commit;
+        let recorded = self.recorded();
+        crate::guard::quality::settle(store.root(), previous.as_deref(), &recorded);
         #[cfg(feature = "shacl")]
         if let Some(guard) = self.shacl() {
             guard.attach_quality(previous.as_deref(), store.root(), head);

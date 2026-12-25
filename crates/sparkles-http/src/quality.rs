@@ -11,8 +11,8 @@ use super::*;
 use sparkles::commit::CommitInfo;
 use sparkles::guard::introduced::Search;
 use sparkles::guard::quality::{
-    Check, GapReason, Group, Listed, QualityDelta, QualityLog, Results, Staged, TimelineEntry,
-    TimelineRange, Totals, Tracked, key_text, parse_key,
+    GapReason, Group, Listed, QualityDelta, QualityLog, Staged, TimelineEntry, TimelineRange,
+    Totals, Tracked, key_text, parse_key,
 };
 use sparkles::guard::{GuardLanguage, Severity, WriteOptions};
 use sparkles::history::At;
@@ -419,6 +419,7 @@ pub(super) async fn timeline(State(st): St, Path(name): Path<String>, uri: Uri) 
             "head": head,
             // the record has the results of the head
             "current": rec.log.knows(head),
+            "revision": t.revision,
             "firstCommit": t.first,
             "recordedFrom": t.recorded_from,
             "more": t.more,
@@ -444,14 +445,6 @@ fn json_bytes(j: &J) -> usize {
     let mut c = Count(0);
     let _ = serde_json::to_writer(&mut c, j);
     c.0
-}
-
-/// The results at `commit`: of the live state when it is the head's.
-fn results_at(rec: &Recorded, commit: u64, check: Check<'_>) -> sparkles::Result<Option<Results>> {
-    if let Some(r) = rec.log.head(commit, |_| true)? {
-        return Ok(Some(r));
-    }
-    rec.log.reader()?.results_at(commit, check)
 }
 
 /// The introducing commits of a group's results.
@@ -538,16 +531,7 @@ pub(super) async fn results(
                     .as_ref()
                     .is_none_or(|p| *p == *t.group.path.as_deref().unwrap_or_default())
         };
-        let found = match rec.log.head(commit, keep)? {
-            Some(r) => Some(r),
-            None => rec.log.reader()?.results_at(commit, &check)?.map(|mut r| {
-                if let Some(rs) = &mut r.results {
-                    rs.retain(|(_, t)| keep(t));
-                }
-                r
-            }),
-        };
-        let Some(r) = found else {
+        let Some(r) = rec.log.results(commit, head, keep, &check)? else {
             return Err(not_recorded(&ds, commit));
         };
         let mut commits = Commits::new(&ds);
@@ -633,6 +617,9 @@ pub(super) async fn results(
                 if let Some(a) = t.after {
                     r["introducedAfter"] = json!(a);
                 }
+                if t.stale {
+                    r["stale"] = json!(true);
+                }
                 out.push(r);
             }
             j["results"] = J::Array(out);
@@ -672,16 +659,11 @@ fn start(
 }
 
 /// The commits whose state can be read, as inclusive ranges in order.
-fn readable(
-    ds: &Dataset,
-    cancel: &Arc<AtomicBool>,
-    st: &AppState,
-) -> sparkles::Result<Vec<(u64, u64)>> {
-    let room = st.limits.query_memory_bytes.unwrap_or(u64::MAX);
-    let prep = sparkles::access::Preparation::new(
-        sparkles::task::Control::with_cancel(cancel.clone()),
-        room,
-    )?;
+fn readable(ds: &Dataset, b: &Bounds) -> sparkles::Result<Vec<(u64, u64)>> {
+    let room = b.room.unwrap_or(u64::MAX);
+    let mut control = sparkles::task::Control::with_cancel(b.cancel.clone());
+    control.deadline = Some(b.end);
+    let prep = sparkles::access::Preparation::new(control, room)?;
     let ranges = ds
         .store
         .published_history_ranges(&prep, room.saturating_sub(prep.used()))?;
@@ -689,15 +671,18 @@ fn readable(
     Ok(ranges)
 }
 
-/// The state of a past commit, or `None` when it aged out since the ranges were read.
+/// The state of a past commit, or `None` when it aged out since the ranges were read. A
+/// request gives its `deadline`, and a task has none.
 fn past(
     st: &AppState,
     ds: &Dataset,
     commit: u64,
     cancel: &Arc<AtomicBool>,
+    deadline: Option<std::time::Instant>,
 ) -> sparkles::Result<Option<Arc<sparkles::store::Snapshot>>> {
     let o = QueryOptions {
         cancel: Some(cancel.clone()),
+        timeout: deadline.map(|d| d.saturating_duration_since(std::time::Instant::now())),
         ..Default::default()
     };
     match history::snapshot_for_limited(
@@ -811,7 +796,8 @@ pub(super) async fn backfill(
     let (cancel, _cancel_on_drop) = cancel_on_drop();
     let bounds = Bounds::new(&st, &Params::default(), &cancel);
     blocking(move || {
-        let first = rec.log.first_commit()?.ok_or_else(|| {
+        let first = rec.log.first_commit(&|held| bounds.check(held))?;
+        let first = first.ok_or_else(|| {
             coded(
                 StatusCode::CONFLICT,
                 "nothing-to-backfill",
@@ -831,7 +817,7 @@ pub(super) async fn backfill(
             )));
         }
         let ranges = if last.is_some() {
-            readable(&ds, &cancel, &st)?
+            readable(&ds, &bounds)?
         } else {
             Vec::new()
         };
@@ -871,7 +857,7 @@ fn run_backfill(
             return Err(Error::Cancelled.into());
         }
         // a commit that aged out meanwhile is left out
-        let Some(snap) = past(st, ds, commit, &cancel)? else {
+        let Some(snap) = past(st, ds, commit, &cancel, None)? else {
             continue;
         };
         let (after, totals) = rec.validate(&snap, None, &cancel, None)?;
@@ -940,7 +926,7 @@ impl Finder {
                 return Err(Error::Cancelled);
             }
             progress(commit, self.validations);
-            let Some(snap) = past(&self.st, &self.ds, commit, cancel)? else {
+            let Some(snap) = past(&self.st, &self.ds, commit, cancel, deadline)? else {
                 self.search.unreadable(commit);
                 continue;
             };
@@ -1047,7 +1033,10 @@ pub(super) async fn introduced(
     blocking(move || {
         let check = |held| bounds.check(held);
         let head = ds.store.snapshot().commit;
-        let r = results_at(&rec, head, &check)?.ok_or_else(|| not_recorded(&ds, head))?;
+        // only the results of the group asked for are copied
+        let keep = |t: &Tracked| b.group.as_ref().is_none_or(|g| *t.group == *g);
+        let r = rec.log.results(head, head, keep, &check)?;
+        let r = r.ok_or_else(|| not_recorded(&ds, head))?;
         let origin = r.origin;
         let Some(results) = r.results else {
             return Err(coded(
@@ -1092,7 +1081,7 @@ pub(super) async fn introduced(
         let ranges = if open.is_empty() {
             Vec::new()
         } else {
-            readable(&ds, &cancel, &st)?
+            readable(&ds, &bounds)?
         };
         let mut f = Finder {
             search: Search::new(&open, origin, &ranges),

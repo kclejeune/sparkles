@@ -3,11 +3,11 @@ use super::*;
 fn r(name: &str, shape: &str) -> QualityResult {
     QualityResult {
         key: result_key(&[Some(name), Some(shape)]),
-        group: Group {
+        group: Arc::new(Group {
             shape: shape.into(),
             component: "c".into(),
             path: None,
-        },
+        }),
         root: shape.into(),
         severity: Severity::Violation,
         focus: format!("<{name}>"),
@@ -756,11 +756,11 @@ fn removing_files_keeps_those_of_one_language() {
     for f in FILES {
         std::fs::write(dir.path().join(f), "x").unwrap();
     }
-    settle(Some(dir.path()), None, &[GuardLanguage::Shex]).unwrap();
+    settle(Some(dir.path()), None, &[GuardLanguage::Shex]);
     let left = |f: &str| dir.path().join(f).exists();
     assert!(!left(SHACL_FILE) && !left(SHACL_BACKFILL_FILE));
     assert!(left(SHEX_FILE) && left(SHEX_BACKFILL_FILE));
-    settle(Some(dir.path()), None, &[]).unwrap();
+    settle(Some(dir.path()), None, &[]);
     assert!(!left(SHEX_FILE));
 }
 
@@ -771,7 +771,7 @@ fn a_result_with_other_details_keeps_its_commit() {
     q.committed(2, diff(vec![], vec![r("a", "S")], 1));
     let mut other = r("a", "S");
     other.json = "{\"n\":2}".into();
-    other.group.component = "d".into();
+    Arc::make_mut(&mut other.group).component = "d".into();
     q.committed(3, diff(vec![r("a", "S")], vec![other], 1));
     let head = q.head(3, |_| true).unwrap().unwrap();
     let (_, t) = &head.results.unwrap()[0];
@@ -779,4 +779,387 @@ fn a_result_with_other_details_keeps_its_commit() {
     assert_eq!(head.groups.len(), 1);
     assert_eq!(head.groups[0].0.component, "d");
     assert_eq!(timeline(&q).entries[2].introduced_count, Some(0));
+}
+
+#[test]
+fn the_names_of_shapes_count_against_the_limit() {
+    let half = MAX_RESULT_BYTES / 2 + 10;
+    let followed = |root: usize, shape: usize| {
+        let mut c = Collector::default();
+        for n in ["a", "b"] {
+            let mut x = r(n, "S");
+            x.root = "r".repeat(root).into();
+            x.group = Arc::new(Group {
+                shape: "s".repeat(shape),
+                component: "c".into(),
+                path: None,
+            });
+            c.push(x, || "{}".into());
+        }
+        c.finish()
+    };
+    assert!(followed(10, 10).results().is_some());
+    // the shape that was validated, which the JSON of a result leaves out
+    assert!(followed(half, 10).results().is_none());
+    // the named shape of an anonymous one, with the group of both results known
+    let Listed::Counts(groups) = followed(10, half) else {
+        panic!("followed")
+    };
+    assert_eq!((groups.len(), groups[0].1), (1, 2));
+    // a write that adds the second one
+    let long = |n: &str| QualityResult {
+        root: "r".repeat(half).into(),
+        ..r(n, "S")
+    };
+    let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    establish(&q, 1, "cfg", vec![long("a")], totals(1));
+    assert!(q.head(1, |_| true).unwrap().unwrap().results.is_some());
+    q.committed(2, diff(vec![], vec![long("b")], 2));
+    let head = q.head(2, |_| true).unwrap().unwrap();
+    assert!(head.results.is_none());
+    assert_eq!(head.groups[0].1, 2);
+}
+
+#[test]
+fn groups_too_large_to_count_are_unknown() {
+    let mut c = Collector::default();
+    let third = MAX_RESULT_BYTES / 3;
+    for i in 0..5 {
+        let mut x = r(&i.to_string(), "S");
+        x.group = Arc::new(Group {
+            shape: format!("{i}{}", "s".repeat(third)),
+            component: "c".into(),
+            path: None,
+        });
+        c.push(x, || "{}".into());
+    }
+    assert_eq!(c.groups.len(), 0, "nothing is kept");
+    let after = c.finish();
+    assert!(matches!(&after, Listed::Counts(g) if g.is_empty()));
+    let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    q.establish(1, "cfg", after, totals(5));
+    let head = q.head(1, |_| true).unwrap().unwrap();
+    assert!(head.results.is_none() && head.groups.is_empty());
+    assert_eq!(head.totals.violation, 5);
+}
+
+#[test]
+fn the_shapes_of_results_are_shared_and_released() {
+    let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    establish(&q, 1, "cfg", vec![r("a", "S"), r("b", "S")], totals(2));
+    let roots = |q: &QualityLog| {
+        let i = q.inner.lock();
+        let mut v: Vec<_> = i
+            .state
+            .roots
+            .iter()
+            .map(|(k, n)| (k.to_string(), *n))
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(roots(&q), [("S".to_string(), 2)]);
+    {
+        let i = q.inner.lock();
+        let rs: Vec<_> = i.state.results.as_ref().unwrap().values().collect();
+        assert!(Arc::ptr_eq(&rs[0].root, &rs[1].root));
+        assert!(Arc::ptr_eq(&rs[0].group, &rs[1].group));
+    }
+    // each write replaces the shape of one result
+    for c in 2..50 {
+        let old = r("x", &format!("T{}", c - 1));
+        let before = if c == 2 { vec![] } else { vec![old] };
+        let new = r("x", &format!("T{c}"));
+        q.committed(c, diff(before, vec![new], 3));
+    }
+    assert_eq!(roots(&q), [("S".to_string(), 2), ("T49".to_string(), 1)]);
+    q.committed(50, full(vec![]));
+    assert!(roots(&q).is_empty());
+    let i = q.inner.lock();
+    assert!(i.state.groups.is_empty());
+    assert_eq!((i.state.result_bytes, i.state.count), (0, 0));
+}
+
+#[test]
+fn a_lost_configuration_line_does_not_leave_results_of_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = open(dir.path(), 5);
+    establish(&q, 5, "cfg", vec![r("a", "S")], totals(1));
+    q.committed(6, diff(vec![], vec![r("b", "S")], 2));
+    drop(q);
+    // the configuration is durable, and the line of its state at commit 6 is not
+    let q = QualityLog::open(GuardLanguage::Shacl, Some(dir.path()), 6, "other");
+    assert!(!q.knows(6));
+    let results = |q: &QualityLog, commit, head| {
+        let r = q.results(commit, head, |_| true, &|_| Ok(())).unwrap();
+        r.map(|r| r.results.unwrap().len())
+    };
+    assert_eq!(results(&q, 6, 6), None);
+    // the history of the configuration before stays
+    assert_eq!(results(&q, 5, 6), Some(1));
+    // the state is recorded again
+    establish(&q, 6, "other", vec![r("c", "S")], totals(1));
+    assert_eq!(results(&q, 6, 6), Some(1));
+}
+
+#[test]
+fn a_branch_reads_its_head_from_a_backfill_of_its_configuration() {
+    let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    establish(&q, 5, "cfg", vec![r("a", "S")], totals(1));
+    let old = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    old.committed(3, full(vec![r("a", "S")]));
+    q.set_backfill(&old, 4, || true).unwrap();
+    let fork = q.fork(3);
+    assert!(!fork.knows(3));
+    let read = |q: &QualityLog| q.results(3, 3, |_| true, &|_| Ok(())).unwrap();
+    assert_eq!(read(&fork).unwrap().results.unwrap().len(), 1);
+    fork.set_expected("other");
+    assert!(read(&fork).is_none());
+}
+
+/// Refuses more than `max` bytes, and keeps the most it was asked about.
+fn within(max: u64, seen: &std::cell::Cell<u64>) -> impl Fn(u64) -> Result<()> + '_ {
+    move |held| {
+        seen.set(seen.get().max(held));
+        if held > max {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn a_line_is_checked_before_it_is_read() {
+    // one line without an end that would take 1 GiB
+    struct Endless(usize, Vec<u8>);
+    impl Read for Endless {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            unreachable!()
+        }
+    }
+    impl BufRead for Endless {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            let n = self.1.len().min(self.0);
+            Ok(&self.1[..n])
+        }
+        fn consume(&mut self, n: usize) {
+            self.0 -= n;
+        }
+    }
+    let seen = std::cell::Cell::new(0);
+    let mut lines = Endless(1 << 30, vec![b'x'; 1 << 16]);
+    let mut buf = Vec::new();
+    let r = read_line(&mut lines, &mut buf, 1_000, &within(1 << 20, &seen));
+    assert!(matches!(r, Err(Error::Cancelled)));
+    assert!(PARSED * buf.len() + 1_000 <= 1 << 20, "{}", buf.len());
+}
+
+#[test]
+fn every_read_of_the_record_is_checked() {
+    let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    let many: Vec<_> = (0..100).map(|i| sized(&format!("a{i}"), 10_000)).collect();
+    establish(&q, 1, "cfg", many, totals(100));
+    q.committed(2, Staged::Carry);
+    let seen = std::cell::Cell::new(0);
+    // the first state is one line of more than 1 MB
+    assert!(q.first_commit(&within(1 << 20, &seen)).is_err());
+    assert_eq!(q.first_commit(&|_| Ok(())).unwrap(), Some(1));
+    // the live results of the head are copied one after the other
+    seen.set(0);
+    let r = q.results(2, 2, |_| true, &within(200_000, &seen));
+    assert!(matches!(r, Err(Error::Cancelled)));
+    assert!(seen.get() < 300_000, "{}", seen.get());
+    // those that are left out take nothing
+    seen.set(0);
+    let one = |t: &Tracked| &*t.focus == "<a1>";
+    let r = q.results(2, 2, one, &within(200_000, &seen)).unwrap();
+    assert_eq!(r.unwrap().results.unwrap().len(), 1);
+    assert!(seen.get() >= 10_000);
+}
+
+/// `r` with a message.
+fn message(name: &str, text: &str) -> QualityResult {
+    QualityResult {
+        json: format!("{{\"m\":\"{text}\"}}"),
+        ..r(name, "S")
+    }
+}
+
+fn head(q: &QualityLog, commit: u64) -> (u32, bool, String) {
+    let r = q.head(commit, |_| true).unwrap().unwrap();
+    let (_, t) = &r.results.unwrap()[0];
+    (t.count, t.stale, t.json().to_string())
+}
+
+#[test]
+fn the_result_that_is_left_of_two_equal_ones_has_its_own_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = open(dir.path(), 1);
+    let two = || vec![message("a", "one"), message("a", "two")];
+    let old = || vec![r("a", "S"), r("a", "S")];
+    establish(&q, 1, "cfg", two(), totals(2));
+    let first = head(&q, 1);
+    assert_eq!((first.0, first.1), (2, false));
+    // the one whose details the record has is resolved
+    let left = if first.2.contains("one") {
+        "two"
+    } else {
+        "one"
+    };
+    q.committed(2, diff(old(), vec![message("a", left)], 1));
+    let want = (1, false, message("a", left).json);
+    assert_eq!(head(&q, 2), want);
+    // and nothing else is reported about the one that stays
+    let e = &timeline(&q).entries[1];
+    assert_eq!((e.introduced_count, e.resolved_count), (Some(0), Some(1)));
+    drop(q);
+    assert_eq!(head(&open(dir.path(), 2), 2), want);
+    // two equal results in another order keep the details
+    let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    establish(&q, 1, "cfg", two(), totals(2));
+    let first = head(&q, 1);
+    let turned = vec![message("a", "two"), message("a", "one")];
+    q.committed(2, diff(old(), turned, 2));
+    assert_eq!(head(&q, 2), first);
+}
+
+#[test]
+fn details_that_can_be_of_a_resolved_result_are_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = open(dir.path(), 1);
+    let two = vec![message("a", "one"), message("a", "two")];
+    establish(&q, 1, "cfg", two, totals(2));
+    // a write that validates one of the two and resolves it
+    q.committed(2, diff(vec![r("a", "S")], vec![], 1));
+    assert_eq!((head(&q, 2).0, head(&q, 2).1), (1, true));
+    drop(q);
+    let q = open(dir.path(), 2);
+    assert!(head(&q, 2).1);
+    // the mark is part of the state a compaction keeps
+    let line = q.inner.lock().state.state_line(true).unwrap();
+    let mut state = Replay::default();
+    state.apply(line, false).unwrap();
+    assert!(state.results.unwrap().values().all(|t| t.stale));
+    // the next write that validates the rest tells which one it is
+    q.committed(3, diff(vec![r("a", "S")], vec![message("a", "two")], 1));
+    assert_eq!(head(&q, 3), (1, false, message("a", "two").json));
+}
+
+#[test]
+fn a_write_past_the_limit_moves_updated_results_between_groups() {
+    let half = MAX_RESULT_BYTES / 2 + 10;
+    let q = QualityLog::open(GuardLanguage::Shex, None, 0, "cfg");
+    let state = vec![r("a", "S"), sized("z", half)];
+    establish(&q, 1, "cfg", state, totals(2));
+    let mut moved = r("a", "S");
+    Arc::make_mut(&mut moved.group).component = "d".into();
+    let after = vec![moved, sized("b", half)];
+    q.committed(2, diff(vec![r("a", "S")], after, 3));
+    let head = q.head(2, |_| true).unwrap().unwrap();
+    assert!(head.results.is_none());
+    let groups: Vec<_> = head
+        .groups
+        .iter()
+        .map(|(g, n)| (g.component.as_str(), *n))
+        .collect();
+    assert_eq!(groups, [("c", 2), ("d", 1)]);
+}
+
+#[test]
+fn a_backfill_without_its_end_is_refused_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = open(dir.path(), 5);
+    establish(&q, 5, "cfg", vec![r("a", "S")], totals(1));
+    let old = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    old.committed(3, full(vec![r("a", "S")]));
+    old.committed(4, full(vec![]));
+    q.set_backfill(&old, 4, || true).unwrap();
+    drop(q);
+    check_files(dir.path()).unwrap();
+    let path = dir.path().join(SHACL_BACKFILL_FILE);
+    let live = dir.path().join(SHACL_FILE);
+    let (whole, recorded) = (std::fs::read(&path).unwrap(), std::fs::read(&live).unwrap());
+    // a torn last line, a torn header and a file that never was a record
+    for text in [&whole[..whole.len() - 1], &whole[..10], b"x"] {
+        std::fs::write(&path, text).unwrap();
+        let e = check_files(dir.path()).unwrap_err();
+        assert!(matches!(&e, Error::Corrupt(why) if why.contains(SHACL_BACKFILL_FILE)));
+        assert!(forked(SHACL_BACKFILL_FILE, text.to_vec(), 5).is_err());
+        let q = open(dir.path(), 5);
+        assert!(q.broken().is_some());
+        q.committed(6, full(vec![]));
+        assert!(q.set_backfill(&old, 4, || true).is_err());
+        drop(q);
+        assert_eq!(std::fs::read(&path).unwrap(), text);
+        assert_eq!(std::fs::read(&live).unwrap(), recorded);
+    }
+    // a crash can leave the same at the end of the record itself
+    std::fs::write(&path, &whole).unwrap();
+    std::fs::write(&live, &recorded[..recorded.len() - 1]).unwrap();
+    check_files(dir.path()).unwrap();
+    assert!(forked(SHACL_FILE, recorded[..recorded.len() - 1].to_vec(), 5).is_ok());
+    assert_eq!(open(dir.path(), 5).broken(), None);
+}
+
+#[test]
+fn every_change_of_the_record_has_its_own_revision() {
+    let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    let mut seen = std::collections::HashSet::new();
+    let mut new = |q: &QualityLog| seen.insert(timeline(q).revision);
+    establish(&q, 1, "cfg", vec![r("a", "S")], totals(1));
+    assert!(new(&q) && !new(&q));
+    // configurations at the same commit with as many results
+    for (config, name) in [("one", "b"), ("two", "c"), ("one", "b")] {
+        establish(&q, 1, config, vec![r(name, "S")], totals(1));
+        assert!(new(&q), "{config}");
+    }
+    // the same one again changes nothing
+    establish(&q, 1, "one", vec![r("b", "S")], totals(1));
+    assert!(!new(&q));
+    q.committed(2, Staged::Carry);
+    assert!(new(&q));
+    let old = QualityLog::open(GuardLanguage::Shacl, None, 0, "one");
+    old.committed(0, full(vec![]));
+    q.set_backfill(&old, 0, || true).unwrap();
+    assert!(new(&q));
+}
+
+#[test]
+fn a_record_that_is_turned_on_starts_anew_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Some(dir.path());
+    let config = dir.path().join(crate::guard::config::CONFIG_FILE);
+    let shacl = dir.path().join(SHACL_FILE);
+    let keep = [GuardLanguage::Shacl];
+    // the installed configuration keeps the record
+    for c in [
+        "{\"mode\":\"warn\"}",
+        "{\"guards\":[{\"language\":\"shacl\",\"record\":true}]}",
+        // it may
+        "not JSON",
+    ] {
+        std::fs::write(&config, c).unwrap();
+        std::fs::write(&shacl, "x").unwrap();
+        clear_unused(root, None, &keep).unwrap();
+        assert!(shacl.exists(), "{c}");
+    }
+    // it does not, and a file is left over
+    for c in [
+        "{\"mode\":\"warn\",\"record\":false}",
+        "{\"language\":\"shex\"}",
+        "{\"guards\":[{\"language\":\"shacl\",\"record\":false},{\"language\":\"shex\"}]}",
+    ] {
+        std::fs::write(&config, c).unwrap();
+        std::fs::write(&shacl, "x").unwrap();
+        clear_unused(root, None, &[]).unwrap();
+        assert!(shacl.exists(), "the new one does not use it either");
+        clear_unused(root, None, &keep).unwrap();
+        assert!(!shacl.exists(), "{c}");
+    }
+    // one that cannot be removed
+    std::fs::create_dir(&shacl).unwrap();
+    assert!(clear_unused(root, None, &keep).is_err());
+    settle(root, None, &[]);
+    assert!(shacl.exists());
 }

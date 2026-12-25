@@ -15936,6 +15936,8 @@ export interface components {
                 key: string;
                 /** @description The result as in a SHACL or ShEx JSON report. */
                 result: Record<string, never>;
+                /** @description Of several results that shared the key some were resolved, and `result` can be one of those. */
+                stale?: boolean;
             }[];
             /** @description With `focus` or a group: the results that match. */
             total?: number;
@@ -16072,6 +16074,8 @@ export interface components {
             more: boolean;
             /** @description Where the record of the validated writes begins. */
             recordedFrom: number | null;
+            /** @description Differs after every change of the record, also when a new configuration is recorded for the same commit. */
+            revision: string;
         };
         /** @description What a validated commit introduced and resolved, or a gap in the record. `group` members are positions in the response's `groups`. */
         ValidationTimelineEntry: {

@@ -1120,6 +1120,38 @@ fn the_quality_record_names_introducing_commits() {
     assert!(exists(dir.path(), file));
 }
 
+/// A record that cannot be removed never makes the configuration on disk and the guard
+/// that runs differ.
+#[test]
+fn a_record_that_cannot_be_removed_leaves_no_half_installed_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    let schema = "PREFIX ex: <http://ex.org/>\nex:S { ex:p [1 2] }";
+    let mut c = cfg("warn", schema, "{FOCUS a ex:T}@ex:S");
+    let set = |c| set_config(&s, Some(c), &NoImports);
+    let (g, _) = installed(set(c.clone()).unwrap());
+    let old = g.quality().unwrap().clone();
+    let same =
+        |g: &Arc<ShexGuard>| std::ptr::addr_eq(Arc::as_ptr(&s.guard().unwrap()), Arc::as_ptr(g));
+    let log = dir.path().join(sparkles_core::guard::quality::SHEX_FILE);
+    // a directory in its place cannot be removed as a file
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    c.record = false;
+    let (g, _) = installed(set(c.clone()).unwrap());
+    assert!(same(&g) && g.quality().is_none());
+    assert!(old.reader().is_err(), "the old record has ended");
+    assert_eq!(stored_config(dir.path())["record"], false);
+    // turning it on is refused as long as the old one is there
+    c.record = true;
+    assert!(set(c.clone()).is_err());
+    assert!(same(&g));
+    assert_eq!(stored_config(dir.path())["record"], false);
+    std::fs::remove_dir(&log).unwrap();
+    let (g, _) = installed(set(c).unwrap());
+    assert!(same(&g) && log.is_file());
+}
+
 /// Grandfather mode: `reject` is enabled while carol does not conform, writes that
 /// leave her as she is pass, a write that adds a nonconformant person is rejected, and
 /// the setting survives a restart.

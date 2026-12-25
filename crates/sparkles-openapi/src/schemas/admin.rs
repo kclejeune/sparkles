@@ -754,6 +754,7 @@ fn quality(put: &mut dyn FnMut(&str, J)) {
         *"language": language(),
         *"head": int(),
         *"current": boolean() => "The record has the results of the head.",
+        *"revision": string() => "Differs after every change of the record, also when a new configuration is recorded for the same commit.",
         *"firstCommit": nullable("integer") => "The first recorded or backfilled commit, whatever the range.",
         *"recordedFrom": nullable("integer") => "Where the record of the validated writes begins.",
         *"more": boolean() => "The range has earlier entries than `limit` returns.",
@@ -794,6 +795,7 @@ fn quality(put: &mut dyn FnMut(&str, J)) {
             *"count": int() => "How many results share the key. Above 1 they can differ in what the key leaves out, and `result` is one of them.",
             *"introducedIn": nullable("integer"),
             "introducedAfter": int() => "The last commit observed without the result, when it is not the one before `introducedIn`.",
+            "stale": boolean() => "Of several results that shared the key some were resolved, and `result` can be one of those.",
             *"result": any_obj() => "The result as in a SHACL or ShEx JSON report.",
         }) => "With `focus` or a group.",
     }};

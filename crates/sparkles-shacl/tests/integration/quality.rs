@@ -262,6 +262,43 @@ fn the_record_follows_the_configuration() {
     assert!(!file(dir.path()));
 }
 
+/// A record that cannot be removed never makes the configuration on disk and the guard
+/// that runs differ.
+#[test]
+fn a_record_that_cannot_be_removed_leaves_no_half_installed_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let mut on = config(GuardMode::Warn, BaselinePolicy::Strict, SHAPES);
+    let old = set(&s, on.clone()).quality().unwrap().clone();
+    let one = upd(&s, "INSERT DATA { ex:a a ex:Person }");
+    let (log, stored) = (
+        dir.path().join(SHACL_FILE),
+        dir.path().join("validation.json"),
+    );
+    let same =
+        |g: &Arc<ShaclGuard>| std::ptr::addr_eq(Arc::as_ptr(&s.guard().unwrap()), Arc::as_ptr(g));
+    // a directory in its place cannot be removed as a file
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let mut off = on.clone();
+    off.record = false;
+    let g = set(&s, off);
+    assert!(same(&g) && g.quality().is_none());
+    assert!(old.reader().is_err(), "the old record has ended");
+    let text = std::fs::read_to_string(&stored).unwrap();
+    assert!(text.contains("\"record\": false"), "{text}");
+    // turning it on is refused as long as the old one is there
+    on.shapes.inline = Some(ANONYMOUS.into());
+    assert!(guard::set_config(&s, Some(on.clone())).is_err());
+    assert!(same(&g));
+    assert_eq!(std::fs::read_to_string(&stored).unwrap(), text);
+    let two = upd(&s, "INSERT DATA { ex:b a ex:Person }");
+    std::fs::remove_dir(&log).unwrap();
+    let g = set(&s, on);
+    assert!(same(&g) && two > one);
+    assert_eq!(since(&g, two), [at("a", None), at("b", None)]);
+}
+
 #[test]
 fn a_record_in_memory_ends_with_its_setting() {
     let s = Store::in_memory(StoreOptions::default());

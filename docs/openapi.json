@@ -36741,6 +36741,10 @@
                 "result": {
                   "description": "The result as in a SHACL or ShEx JSON report.",
                   "type": "object"
+                },
+                "stale": {
+                  "description": "Of several results that shared the key some were resolved, and `result` can be one of those.",
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -37222,6 +37226,10 @@
               "integer",
               "null"
             ]
+          },
+          "revision": {
+            "description": "Differs after every change of the record, also when a new configuration is recorded for the same commit.",
+            "type": "string"
           }
         },
         "required": [
@@ -37229,6 +37237,7 @@
           "language",
           "head",
           "current",
+          "revision",
           "firstCommit",
           "recordedFrom",
           "more",
