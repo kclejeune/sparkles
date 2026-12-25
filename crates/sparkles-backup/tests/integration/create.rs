@@ -929,7 +929,7 @@ async fn a_quality_record_of_an_unknown_format_is_never_published() {
         };
         let header = |format: u32| {
             let text = format!("{{\"header\":{{\"format\":{format},\"language\":\"shacl\"}}}}\n");
-            fs::write(db.join(name), text).unwrap();
+            std::fs::write(db.join(name), text).unwrap();
         };
         header(1);
         let (published, r) = restore("known").await;
