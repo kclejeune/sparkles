@@ -388,118 +388,127 @@ pub fn start_checked(
         .explicit()
         .cloned()
         .unwrap_or(sparkles_reasoner::Profile::Rdfs);
-    st.start_task_opts(st.next_task_id(), "reason", &name, None, true, move |h| {
-        let task = h.control();
-        let progress = task.progress.clone();
-        let ctl = sparkles::task::Control {
-            progress: sparkles::task::Progress::new(move |p, msg: &str| {
-                progress.report(p, &format!("{prefix}{msg}"))
-            }),
-            ..task.clone()
-        };
-        let req = sparkles::reasoning::ReasonRequest {
-            storage,
-            profile: fallback_profile,
-            profile_request: Some(profile_request),
-            promotion_ceiling,
-            persist_promotion_ceiling: !auto,
-            extras,
-            inputs,
-            incremental,
-            refresh_imports: refresh,
-            yield_to_writers: yields,
-            // the rules of the server's LOAD
-            load: sparkles::sparql::QueryOptions {
-                outbound: st2.outbound.clone(),
-                file_loads: st2.file_loads.clone(),
-                ..Default::default()
-            },
-            threads,
-            max_memory: None,
-            max_inferred: Some(
-                max_inferred.map_or(st2.reason_max_inferred, |n| n.min(st2.reason_max_inferred)),
-            ),
-        };
-        ds.closure.set_max_triples(st2.reason_cache_triples);
-        let current = {
-            let st2 = st2.clone();
-            let ds = ds.clone();
-            move || {
-                st2.access_epoch() == epoch
-                    && principal.as_ref().is_none_or(|p| st2.access_current(p))
-                    && !ds.offline.load(std::sync::atomic::Ordering::Acquire)
-                    && ds.dataset.query_config_revision() == revision
-                    && st2.opening_current(&ds)
-            }
-        };
-        #[cfg(not(feature = "auth"))]
-        let supported = false;
-        #[cfg(feature = "auth")]
-        let supported = st2
-            .auth
-            .as_ref()
-            .is_some_and(|auth| auth.policy().requires_witnesses(&ds.name));
-        let outcome = match sparkles::reasoning::run::run_guarded_with_support(
-            &ds.dataset,
-            &req,
-            &ctl,
-            current,
-            supported,
-        ) {
-            Ok(o) => o,
-            Err(sparkles::Error::Component(c))
-                if c.code == sparkles::reasoning::run::SUPERSEDED =>
-            {
-                return Err(anyhow::Error::new(sparkles::Error::Cancelled)
-                    .context("auto: superseded by a write"));
-            }
-            Err(sparkles::Error::Cancelled) => {
-                return Err(
-                    anyhow::Error::new(sparkles::Error::Cancelled).context("reasoning cancelled")
-                );
-            }
-            Err(e) => {
-                // the limit's code and value, for clients that read the task
-                if let sparkles::Error::Component(c) = &e
-                    && c.code == sparkles::reasoning::run::INFERRED_LIMIT
-                {
-                    h.set_detail(serde_json::json!({
-                        "code": c.code,
-                        "maxInferred": req.max_inferred,
-                    }));
+    let scope = crate::state::BranchScope::of(&ds);
+    st.start_task_on(
+        st.next_task_id(),
+        "reason",
+        &name,
+        scope,
+        None,
+        true,
+        move |h| {
+            let task = h.control();
+            let progress = task.progress.clone();
+            let ctl = sparkles::task::Control {
+                progress: sparkles::task::Progress::new(move |p, msg: &str| {
+                    progress.report(p, &format!("{prefix}{msg}"))
+                }),
+                ..task.clone()
+            };
+            let req = sparkles::reasoning::ReasonRequest {
+                storage,
+                profile: fallback_profile,
+                profile_request: Some(profile_request),
+                promotion_ceiling,
+                persist_promotion_ceiling: !auto,
+                extras,
+                inputs,
+                incremental,
+                refresh_imports: refresh,
+                yield_to_writers: yields,
+                // the rules of the server's LOAD
+                load: sparkles::sparql::QueryOptions {
+                    outbound: st2.outbound.clone(),
+                    file_loads: st2.file_loads.clone(),
+                    ..Default::default()
+                },
+                threads,
+                max_memory: None,
+                max_inferred: Some(
+                    max_inferred
+                        .map_or(st2.reason_max_inferred, |n| n.min(st2.reason_max_inferred)),
+                ),
+            };
+            ds.closure.set_max_triples(st2.reason_cache_triples);
+            let current = {
+                let st2 = st2.clone();
+                let ds = ds.clone();
+                move || {
+                    st2.access_epoch() == epoch
+                        && principal.as_ref().is_none_or(|p| st2.access_current(p))
+                        && !ds.offline.load(std::sync::atomic::Ordering::Acquire)
+                        && ds.dataset.query_config_revision() == revision
+                        && st2.opening_current(&ds)
                 }
-                let e = match rejection_text(&e) {
-                    Some(text) => crate::state::TaskFailure::error(format!("{prefix}{text}")),
-                    None if auto && !e.is_internal() => {
-                        crate::state::TaskFailure::error(format!("auto: reasoning failed: {e}"))
+            };
+            #[cfg(not(feature = "auth"))]
+            let supported = false;
+            #[cfg(feature = "auth")]
+            let supported = st2
+                .auth
+                .as_ref()
+                .is_some_and(|auth| auth.policy().requires_witnesses(&ds.name));
+            let outcome = match sparkles::reasoning::run::run_guarded_with_support(
+                &ds.dataset,
+                &req,
+                &ctl,
+                current,
+                supported,
+            ) {
+                Ok(o) => o,
+                Err(sparkles::Error::Component(c))
+                    if c.code == sparkles::reasoning::run::SUPERSEDED =>
+                {
+                    return Err(anyhow::Error::new(sparkles::Error::Cancelled)
+                        .context("auto: superseded by a write"));
+                }
+                Err(sparkles::Error::Cancelled) => {
+                    return Err(anyhow::Error::new(sparkles::Error::Cancelled)
+                        .context("reasoning cancelled"));
+                }
+                Err(e) => {
+                    // the limit's code and value, for clients that read the task
+                    if let sparkles::Error::Component(c) = &e
+                        && c.code == sparkles::reasoning::run::INFERRED_LIMIT
+                    {
+                        h.set_detail(serde_json::json!({
+                            "code": c.code,
+                            "maxInferred": req.max_inferred,
+                        }));
                     }
-                    None if auto => anyhow::Error::new(e).context("auto: reasoning failed"),
-                    None => e.into(),
-                };
-                return Err(e);
-            }
-        };
-        st2.save_registry()?;
-        let report = &outcome.report;
-        let mut detail =
-            serde_json::to_value(sparkles::reasoning::run_info(report)).unwrap_or(J::Null);
-        detail["writerHoldNanos"] = outcome.writer_hold_ns.into();
-        detail["inferred"] = report.inferred.into();
-        detail["millis"] = report.millis.into();
-        detail["iterations"] = report.iterations.into();
-        h.set_detail(detail);
-        Ok(format!(
-            "{prefix}{} inferred triples in {} ms ({}){}",
-            report.inferred,
-            report.millis,
-            run_text(report),
-            if report.warnings.is_empty() {
-                String::new()
-            } else {
-                format!("; warnings: {}", report.warnings.join("; "))
-            }
-        ))
-    })
+                    let e = match rejection_text(&e) {
+                        Some(text) => crate::state::TaskFailure::error(format!("{prefix}{text}")),
+                        None if auto && !e.is_internal() => {
+                            crate::state::TaskFailure::error(format!("auto: reasoning failed: {e}"))
+                        }
+                        None if auto => anyhow::Error::new(e).context("auto: reasoning failed"),
+                        None => e.into(),
+                    };
+                    return Err(e);
+                }
+            };
+            st2.save_registry()?;
+            let report = &outcome.report;
+            let mut detail =
+                serde_json::to_value(sparkles::reasoning::run_info(report)).unwrap_or(J::Null);
+            detail["writerHoldNanos"] = outcome.writer_hold_ns.into();
+            detail["inferred"] = report.inferred.into();
+            detail["millis"] = report.millis.into();
+            detail["iterations"] = report.iterations.into();
+            h.set_detail(detail);
+            Ok(format!(
+                "{prefix}{} inferred triples in {} ms ({}){}",
+                report.inferred,
+                report.millis,
+                run_text(report),
+                if report.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!("; warnings: {}", report.warnings.join("; "))
+                }
+            ))
+        },
+    )
 }
 
 /// The task error of a materialization rejected by write-time validation:

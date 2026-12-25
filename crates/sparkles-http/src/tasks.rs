@@ -198,6 +198,12 @@ fn task_visible(st: &AppState, p: &Principal, t: &sparkles_runtime::state::Task)
     // a name follows the branch listed under it now, so once the dataset or a branch
     // was replaced or renamed, only server admins see the task.
     if !t.branches.is_empty() {
+        // readers of the dataset that a clone or a restore creates follow it from there
+        if matches!(t.kind.as_str(), "clone" | "backup-restore")
+            && t.target.as_deref().is_some_and(sees)
+        {
+            return true;
+        }
         let same = st.get(&t.dataset).is_some_and(|ds| {
             Some(ds.store.owner_dataset_id()) == t.dataset_id
                 && t.branches.iter().all(|(b, id)| {
@@ -263,7 +269,7 @@ pub(super) async fn get_task(
 }
 
 /// `DELETE /$/tasks/{id}`: cancel a task. Needs `admin` on the task's dataset, or on its
-/// branch for a mapping run, an archive export or a validation backfill (`server-admin`
+/// branch for one that works on a single branch (`server-admin`
 /// for a server-scoped task), or for a background view-only algorithm run or a stored
 /// mapping run, to be the caller that started it. `202` with the task when it accepted,
 /// `409 not-cancellable` when it does not accept cancellation or has finished.
@@ -281,13 +287,21 @@ pub(super) async fn cancel_task(
     else {
         return Err(err(StatusCode::NOT_FOUND, "no such task"));
     };
-    // These act on a single branch, whose administrators manage them.
-    let on_one_branch = t.kind == sparkles_runtime::state::EXPORT_TASK || t.kind == "backfill";
+    // A task on a single branch, such as an index build, is managed by the branch's
+    // administrators.
+    let on_one_branch = t.branches.len() == 1
+        || t.kind == sparkles_runtime::state::EXPORT_TASK
+        || t.kind == "backfill";
     let allowed = if t.dataset.is_empty() {
         p.has(sparkles_runtime::auth::ServerPerm::ServerAdmin)
-    } else if t.kind == "introduced" && t.branches.len() == 1 {
-        // a search for introducing commits may be cancelled by anyone who could have
-        // started it: `read` on the whole branch, which is what makes it visible
+    } else if matches!(
+        t.kind.as_str(),
+        "introduced" | sparkles_runtime::projection::TASK
+    ) && t.branches.len() == 1
+    {
+        // a search for introducing commits and a projection may be cancelled by anyone
+        // who could have started them: `read` on the whole branch, which is what makes
+        // them visible
         true
     } else if t.kind == mappings::TASK {
         // Visibility already checked that this is the same branch incarnation.

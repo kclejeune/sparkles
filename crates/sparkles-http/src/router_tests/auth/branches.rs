@@ -2092,3 +2092,84 @@ branches = ["dev"]
     );
     assert!(s.state.get("copy").is_none());
 }
+
+/// An index build or a clone of a selected branch belongs to that branch: the readers of
+/// another branch, `main` included, neither see nor cancel it.
+#[tokio::test(start_paused = true)]
+async fn a_task_on_a_selected_branch_follows_the_grants_on_that_branch() {
+    let admin = |name: &str, branch: &str| {
+        format!(
+            r#"
+[[users]]
+name = "{name}"
+password = "{}"
+[[users.grants]]
+dataset = "br"
+level = "admin"
+branches = ["{branch}"]
+"#,
+            user_pw(name)
+        )
+    };
+    // a clone needs `admin` on the dataset it creates
+    let starter = format!(
+        "\n[[users]]\nname = \"starter\"\npassword = \"{}\"\ndatasets = {{ br = \"admin\", copy = \"admin\" }}\n",
+        user_pw("starter")
+    );
+    let s = br_server(&format!(
+        "{}{}{starter}",
+        admin("onmain", "main"),
+        admin("ondev", "dev")
+    ));
+    create_branches(&s.app, &["dev"]).await;
+    let release = hold_tasks(&s);
+    let mut starts = vec![("clone", "/$/datasets/br/clone", r#"{"name":"copy"}"#)];
+    if cfg!(feature = "text") {
+        starts.push(("text-rebuild", "/$/text/br", ""));
+    }
+    if cfg!(feature = "geo") {
+        starts.push(("geo-index", "/$/geo/br", ""));
+    }
+    starts.push((
+        "vector-index",
+        "/$/vector/br/v",
+        r#"{"predicate":"urn:vector","dimension":3}"#,
+    ));
+    for (kind, uri, body) in starts {
+        for (query, insider, outsider) in
+            [("?branch=dev", "ondev", "onmain"), ("", "onmain", "ondev")]
+        {
+            let uri = format!("{uri}{query}");
+            let r = if kind == "clone" {
+                post_json(&s.app, "starter", &uri, body).await
+            } else {
+                put_json(&s.app, "starter", &uri, body).await
+            };
+            assert!(r.status.is_success(), "{uri}: {}", r.text());
+            let started = r.json();
+            // a vector index answers with its status beside the task
+            let task = started.get("task").unwrap_or(&started);
+            assert_eq!(task["kind"], kind, "{uri}");
+            let id = task["id"].as_str().unwrap().to_string();
+            for (user, sees) in [(insider, true), (outsider, false), ("owner", true)] {
+                let r = get_as(&s.app, "/$/tasks", Some(&b(user))).await;
+                let tasks = r.json();
+                let listed = tasks.as_array().unwrap().iter().any(|t| t["id"] == *id);
+                assert_eq!(listed, sees, "{uri} listed for {user}");
+            }
+            let task = format!("/$/tasks/{id}");
+            assert_eq!(
+                task_statuses(&s.app, outsider, &task).await,
+                (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND),
+                "{uri} as {outsider}"
+            );
+            assert_eq!(
+                task_statuses(&s.app, insider, &task).await,
+                (StatusCode::OK, StatusCode::ACCEPTED),
+                "{uri} as {insider}"
+            );
+            assert_eq!(ended(&s, &id).state, "cancelled", "{uri}");
+        }
+    }
+    release.send(()).unwrap();
+}

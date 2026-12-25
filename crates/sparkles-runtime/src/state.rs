@@ -287,6 +287,25 @@ pub struct BranchScope {
     pub starter: Option<TaskStarter>,
 }
 
+impl BranchScope {
+    /// The scope of a task that works on `ds` alone. `None` for `main`, whose tasks a
+    /// grant on the dataset's name covers.
+    pub fn of(ds: &Dataset) -> Option<BranchScope> {
+        ds.branch.as_ref()?;
+        let (name, branch_epoch) = match ds.store.branch_identity() {
+            Some((name, epoch)) => (name, Some(epoch)),
+            // The branch is no longer listed, so only server admins see its task.
+            None => (ds.branch_name(), None),
+        };
+        Some(BranchScope {
+            dataset_id: ds.store.owner_dataset_id(),
+            branches: vec![(name, ds.store.branch_id())],
+            branch_epoch,
+            starter: None,
+        })
+    }
+}
+
 impl Serialize for Task {
     /// The Sparkles fields, then Fuseki's: `taskId` (the id), `task` (Fuseki's name for
     /// a compaction or a backup, else the kind), `started`, and once the task has ended
@@ -2654,7 +2673,34 @@ impl AppState {
         cancellable: bool,
         work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
     ) -> Task {
-        let task = Task::running(id, kind, dataset, target, cancellable);
+        self.start_task_on(id, kind, dataset, None, target, cancellable, work)
+    }
+
+    /// [`start_task_opts`](Self::start_task_opts) for a task that works on the branch of
+    /// `dataset` a request selected. With `scope` ([`BranchScope::of`]), the grants on
+    /// that branch decide who follows and cancels the task, and not those on `main`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_task_on(
+        self: &Arc<Self>,
+        id: String,
+        kind: &str,
+        dataset: &str,
+        scope: Option<BranchScope>,
+        target: Option<&str>,
+        cancellable: bool,
+        work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
+    ) -> Task {
+        let (branches, dataset_id, branch_epoch, starter) = match scope {
+            Some(s) => (s.branches, Some(s.dataset_id), s.branch_epoch, s.starter),
+            None => Default::default(),
+        };
+        let task = Task {
+            branches,
+            dataset_id,
+            branch_epoch,
+            starter,
+            ..Task::running(id, kind, dataset, target, cancellable)
+        };
         self.start_listed_task(task, None, work)
     }
 
@@ -2718,27 +2764,7 @@ impl AppState {
         scope: BranchScope,
         work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
     ) -> Task {
-        let task = Task {
-            id,
-            kind: kind.to_string(),
-            dataset: dataset.to_string(),
-            target: None,
-            state: task_state::RUNNING.into(),
-            started_at: now(),
-            finished_at: None,
-            message: None,
-            progress: Some(0.0),
-            phase: None,
-            estimated_remaining_ms: None,
-            cancellable: true,
-            detail: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-            branches: scope.branches,
-            dataset_id: Some(scope.dataset_id),
-            branch_epoch: scope.branch_epoch,
-            starter: scope.starter,
-        };
-        self.start_listed_task(task, None, work)
+        self.start_task_on(id, kind, dataset, Some(scope), None, true, work)
     }
 
     fn start_listed_task(

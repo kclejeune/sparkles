@@ -52,13 +52,26 @@ pub(super) async fn text_enable(
             .map_err(invalid_text)?
     };
     task_start_check(&st, Some("text-rebuild"), &name)?;
-    let task = st.start_task("text-rebuild", &name, move |h| {
+    let task = start_build(&st, &name, &ds.clone(), move |h| {
         let s = build_text(h, &ds, "building the full-text index", |text| {
             text.enable(cfg)
         })?;
         Ok(format!("full-text index: {} documents", s.docs))
     });
     Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+}
+
+/// Start a build task of the index of `ds`, which the grants on its branch cover.
+#[cfg(feature = "text")]
+fn start_build(
+    st: &Arc<AppState>,
+    name: &str,
+    ds: &sparkles_runtime::state::Dataset,
+    work: impl FnOnce(&sparkles_runtime::state::TaskHandle) -> anyhow::Result<String> + Send + 'static,
+) -> sparkles_runtime::state::Task {
+    let scope = sparkles_runtime::state::BranchScope::of(ds);
+    let id = st.next_task_id();
+    st.start_task_on(id, "text-rebuild", name, scope, None, false, work)
 }
 
 /// Run `build`, whose progress becomes that of task `h` in phase `what`.
@@ -108,7 +121,7 @@ pub(super) async fn text_rebuild(State(st): St, Path(name): Path<String>) -> Api
         ));
     }
     task_start_check(&st, Some("text-rebuild"), &name)?;
-    let task = st.start_task("text-rebuild", &name, move |h| {
+    let task = start_build(&st, &name, &ds.clone(), move |h| {
         let s = build_text(h, &ds, "rebuilding the full-text index", |text| {
             text.rebuild()
         })?;

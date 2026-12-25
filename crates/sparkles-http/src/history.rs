@@ -228,10 +228,11 @@ pub(super) async fn rebase_snapshot(
         return Err(err(StatusCode::NOT_FOUND, "snapshot does not exist"));
     }
     task_start_check(&st, None, &dataset_name)?;
-    let task = st.start_task_opts(
+    let task = st.start_task_on(
         st.next_task_id(),
         "rebase",
         &dataset_name,
+        sparkles_runtime::state::BranchScope::of(&ds),
         None,
         true,
         move |h| {

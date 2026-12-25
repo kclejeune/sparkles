@@ -291,20 +291,29 @@ fn start_build(
         ));
     }
     task_start_check(st, None, name)?;
-    let task = st.start_task(TASK, name, move |h| {
-        h.progress(0.0, what);
-        let geo = ds.dataset.indexes().geo();
-        let s = sparkles::progress::observed(
-            || build(&ds),
-            move || geo.build_progress(),
-            |p| h.measured(p, what),
-        )?;
-        Ok(format!(
-            "spatial index: {} rows, {}",
-            s.rows.base + s.rows.overlay + s.rows.tail,
-            s.state
-        ))
-    });
+    let scope = crate::state::BranchScope::of(&ds);
+    let task = st.start_task_on(
+        st.next_task_id(),
+        TASK,
+        name,
+        scope,
+        None,
+        false,
+        move |h| {
+            h.progress(0.0, what);
+            let geo = ds.dataset.indexes().geo();
+            let s = sparkles::progress::observed(
+                || build(&ds),
+                move || geo.build_progress(),
+                |p| h.measured(p, what),
+            )?;
+            Ok(format!(
+                "spatial index: {} rows, {}",
+                s.rows.base + s.rows.overlay + s.rows.tail,
+                s.state
+            ))
+        },
+    );
     Ok((StatusCode::ACCEPTED, Json(task)).into_response())
 }
 

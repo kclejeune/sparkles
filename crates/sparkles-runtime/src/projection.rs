@@ -641,35 +641,44 @@ pub async fn compute(
     crate::http::task_start_check(&st, Some(TASK), &ds_name)?;
     let st2 = st.clone();
     let ds2 = ds.clone();
-    let task = st.start_task_opts(st.next_task_id(), TASK, &ds_name, None, true, move |h| {
-        let progress = {
-            let h = h.clone();
-            sparkles::task::Progress::new(move |f, m| h.progress(f, m))
-        };
-        let ctl = sparkles::task::Control {
-            cancel: sparkles::task::Cancel::from_flag(h.cancel_flag()),
-            progress,
-            deadline: None,
-        };
-        // a task outlives the request and its admission grant, so it takes a grant of
-        // its own once it runs, and hands it to the kept projection
-        let flag = ctl.cancel.clone();
-        let paid = Paid::new(&st2, None, move || flag.is_cancelled());
-        let p = ds2.dataset.indexes().vector().projection_admitted(
-            &name,
-            &cfg,
-            &|b| paid.admit(b),
-            &ctl,
-        )?;
-        let n = p.len();
-        let held = keep(&st2, key, p, paid.into_grant())
-            .map_err(|e| crate::state::TaskFailure::error(e.message()))?;
-        save(&ds2, &held);
-        Ok(format!(
-            "vector index {name}: {} projection of {n} entities",
-            method.name()
-        ))
-    });
+    let scope = crate::state::BranchScope::of(&ds);
+    let task = st.start_task_on(
+        st.next_task_id(),
+        TASK,
+        &ds_name,
+        scope,
+        None,
+        true,
+        move |h| {
+            let progress = {
+                let h = h.clone();
+                sparkles::task::Progress::new(move |f, m| h.progress(f, m))
+            };
+            let ctl = sparkles::task::Control {
+                cancel: sparkles::task::Cancel::from_flag(h.cancel_flag()),
+                progress,
+                deadline: None,
+            };
+            // a task outlives the request and its admission grant, so it takes a grant of
+            // its own once it runs, and hands it to the kept projection
+            let flag = ctl.cancel.clone();
+            let paid = Paid::new(&st2, None, move || flag.is_cancelled());
+            let p = ds2.dataset.indexes().vector().projection_admitted(
+                &name,
+                &cfg,
+                &|b| paid.admit(b),
+                &ctl,
+            )?;
+            let n = p.len();
+            let held = keep(&st2, key, p, paid.into_grant())
+                .map_err(|e| crate::state::TaskFailure::error(e.message()))?;
+            save(&ds2, &held);
+            Ok(format!(
+                "vector index {name}: {} projection of {n} entities",
+                method.name()
+            ))
+        },
+    );
     let location = format!("/$/tasks/{}", task.id);
     Ok((
         StatusCode::ACCEPTED,

@@ -24,7 +24,7 @@ mod runs;
 use super::registry::{RepoEntry, no_such_repository};
 use super::{BackupState, ClaimSpec, ops};
 use crate::auth::{Level, Principal, ServerPerm};
-use crate::state::{AppState, DbType, Task};
+use crate::state::{AppState, BranchScope, DbType, Task};
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
@@ -1168,15 +1168,24 @@ async fn create_backup(State(st): St, Path(ds_name): Path<String>, body: Bytes) 
         },
     };
     let repo2 = repo.clone();
-    let task = st.start_task_opts(id, "backup-create", &ds_name, Some(&name), true, move |h| {
-        let _held = (claim, admission);
-        let s = ops::create(&st2, &ds, &repo2, args, h, Some(tx)).map_err(ops::task_error)?;
-        h.set_detail(serde_json::to_value(&s)?);
-        Ok(format!(
-            "backed up /{} at commit {} into {repo2}/{}",
-            ds.name, s.commit.seq, s.name
-        ))
-    });
+    let scope = BranchScope::of(&ds);
+    let task = st.start_task_on(
+        id,
+        "backup-create",
+        &ds_name,
+        scope,
+        Some(&name),
+        true,
+        move |h| {
+            let _held = (claim, admission);
+            let s = ops::create(&st2, &ds, &repo2, args, h, Some(tx)).map_err(ops::task_error)?;
+            h.set_detail(serde_json::to_value(&s)?);
+            Ok(format!(
+                "backed up /{} at commit {} into {repo2}/{}",
+                ds.name, s.commit.seq, s.name
+            ))
+        },
+    );
     let mut location = format!("/$/backups/{ds_name}/{repo}/{name}");
     if let Some(branch) = crate::http::branches::current().filter(|b| b != "main") {
         let query = form_urlencoded::Serializer::new(String::new())
@@ -1382,19 +1391,33 @@ async fn enqueue_restore(
         principal: p.id(),
     };
     let t2 = target.clone();
-    let task = st.start_task_opts(id, "backup-restore", &ds, Some(&target), true, move |h| {
-        let _held = (claim, admission);
-        let d = ops::restore(&st2, args, h, Some(tx)).map_err(ops::task_error)?;
-        h.set_detail(d);
-        Ok(format!(
-            "restored {name} into /{t2}{}",
-            if replace { " (replaced)" } else { "" }
-        ))
-    });
+    let scope = selected_scope(&st, &ds);
+    let task = st.start_task_on(
+        id,
+        "backup-restore",
+        &ds,
+        scope,
+        Some(&target),
+        true,
+        move |h| {
+            let _held = (claim, admission);
+            let d = ops::restore(&st2, args, h, Some(tx)).map_err(ops::task_error)?;
+            h.set_detail(d);
+            Ok(format!(
+                "restored {name} into /{t2}{}",
+                if replace { " (replaced)" } else { "" }
+            ))
+        },
+    );
     Ok(accepted(
         started_task(&st, task, rx).await,
         Some(format!("/$/datasets/{target}")),
     ))
+}
+
+/// The scope of a task on a backup of dataset `ds`, on the branch the request selected.
+fn selected_scope(st: &AppState, ds: &str) -> Option<BranchScope> {
+    crate::http::errors::selected_dataset(st, ds).and_then(|ds| BranchScope::of(&ds))
 }
 
 /// `POST /$/backups/{ds}/{repo}/{backup}/verify` (body `VerifyRequest`) → `202` task
@@ -1421,12 +1444,21 @@ async fn verify_backup(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let st2 = st.clone();
     let n2 = name.clone();
-    let task = st.start_task_opts(id, "backup-verify", &ds, Some(&name), true, move |h| {
-        let _held = (claim, admission);
-        let r = ops::verify(&st2, &repo, vec![n2.clone()], req.level, h, Some(tx))
-            .map_err(ops::task_error)?;
-        h.set_detail(serde_json::to_value(&r)?);
-        Ok(format!("{}: {n2} ({})", wire(r.status), wire(req.level)))
-    });
+    let scope = selected_scope(&st, &ds);
+    let task = st.start_task_on(
+        id,
+        "backup-verify",
+        &ds,
+        scope,
+        Some(&name),
+        true,
+        move |h| {
+            let _held = (claim, admission);
+            let r = ops::verify(&st2, &repo, vec![n2.clone()], req.level, h, Some(tx))
+                .map_err(ops::task_error)?;
+            h.set_detail(serde_json::to_value(&r)?);
+            Ok(format!("{}: {n2} ({})", wire(r.status), wire(req.level)))
+        },
+    );
     Ok(accepted(started_task(&st, task, rx).await, None))
 }

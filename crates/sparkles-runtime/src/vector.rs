@@ -240,33 +240,42 @@ fn start_wait(
     name: String,
     what: &'static str,
 ) -> crate::state::Task {
-    st.start_task(TASK, ds_name, move |h| {
-        h.progress(0.0, what);
-        let indexes = ds.dataset.indexes().vector();
-        let (sampled, of) = (indexes.clone(), name.clone());
-        let s = sparkles::progress::observed(
-            || indexes.wait(&name),
-            move || sampled.build_progress(&of),
-            |p| h.measured(p, what),
-        )
-        .ok_or_else(|| TaskFailure::error(format!("vector index {name} was dropped")))?;
-        if s.state == "over-budget" {
-            let why = s.message.unwrap_or_else(|| s.state.clone());
-            return Err(TaskFailure::error(format!("vector index {name}: {why}")));
-        }
-        if s.state == "failed" {
-            // the build's own error can name files, so only the log holds it
-            sparkles::error::report_internal(format_args!(
-                "vector index {name}: {}",
-                s.message.as_deref().unwrap_or("failed")
-            ));
-            return Err(TaskFailure::error(format!(
-                "vector index {name} could not be built; GET /$/vector/{}/{name} shows its state",
-                ds.name
-            )));
-        }
-        Ok(format!("vector index {name}: {} rows, {}", s.rows, s.state))
-    })
+    let scope = crate::state::BranchScope::of(&ds);
+    st.start_task_on(
+        st.next_task_id(),
+        TASK,
+        ds_name,
+        scope,
+        None,
+        false,
+        move |h| {
+            h.progress(0.0, what);
+            let indexes = ds.dataset.indexes().vector();
+            let (sampled, of) = (indexes.clone(), name.clone());
+            let s = sparkles::progress::observed(
+                || indexes.wait(&name),
+                move || sampled.build_progress(&of),
+                |p| h.measured(p, what),
+            )
+            .ok_or_else(|| TaskFailure::error(format!("vector index {name} was dropped")))?;
+            if s.state == "over-budget" {
+                let why = s.message.unwrap_or_else(|| s.state.clone());
+                return Err(TaskFailure::error(format!("vector index {name}: {why}")));
+            }
+            if s.state == "failed" {
+                // the build's own error can name files, so only the log holds it
+                sparkles::error::report_internal(format_args!(
+                    "vector index {name}: {}",
+                    s.message.as_deref().unwrap_or("failed")
+                ));
+                return Err(TaskFailure::error(format!(
+                    "vector index {name} could not be built; GET /$/vector/{}/{name} shows its state",
+                    ds.name
+                )));
+            }
+            Ok(format!("vector index {name}: {} rows, {}", s.rows, s.state))
+        },
+    )
 }
 
 /// `DELETE /$/vector/{ds}/{name}`

@@ -758,7 +758,8 @@ async fn clone_dataset_inner(
     let st2 = st.clone();
     let target = name.clone();
     let mut audit = sparkles_runtime::audit::PendingClone::new(actor.clone(), name.clone());
-    let task = st.start_task_opts(id, "clone", &source, Some(&name), true, move |h| {
+    let scope = sparkles_runtime::state::BranchScope::of(&src);
+    let task = st.start_task_on(id, "clone", &source, scope, Some(&name), true, move |h| {
         let ctl = h.control();
         let result = st2.catalog.clone_from_reserved(
             &src.dataset,
