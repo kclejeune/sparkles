@@ -1960,29 +1960,44 @@ query to decide which quads still hold. `SERVICE hist:periods`, `GET /{ds}/histo
 period splits it into one with an unknown end and one with an unknown start, since the
 quad can have been removed and added again. A quad that no record mentions is listed from
 the state with an unknown start when the log does not reach back to the first commit. The
-fold holds the matching changes of the whole log in memory and is refused with a budget
-error past the history cache's capacity. A streaming fold would need the log sorted by
+fold holds the matching changes of the whole log in memory. The records being decoded, the
+changes by quad, the remembered graph permissions, the unrecorded ranges, the sorted quads,
+the terms read from the state and the periods share one budget, and each is charged before
+it grows. The query is refused past the history cache's capacity, and through SPARQL also
+past the query's own memory limit. Cancellation and deadlines end the wait for a writer or
+for the log, the scan, the sort and the fold of one quad. A streaming fold would need the log sorted by
 quad, which it is not. `hist:from` and `hist:to` are outputs in `hist:periods`, so a
 range of commits is a `FILTER`, or `from` and `to` over HTTP.
 
 **Expired states.** `Store::snapshot_at` falls back to `store::reconstruct` when no
 retained generation holds the commit. It takes the next retained state and undoes the
-recorded commits in between as a delta over that state's files, charges the delta to the
-history cache's budget and keeps the result in the cache. The error for a commit out of
+recorded commits in between as a delta over that state's files and keeps the result in the
+cache. The records being decoded, the delta and the private dictionary share one budget of
+the history cache's capacity, or of the read's own limit when that is smaller, and are
+charged before they are made. The error for a commit out of
 reach names the unrecorded commits. `Store::reconstructable_from_log` lists the ranges,
 and `/$/history/{ds}`, `sparkles snapshot history` and the Python binding report them as
 `reconstructableFromLog`. `reconstructable` and `oldestReconstructable` keep their meaning,
 the states that are kept. `Accept-Datetime` and clones use the rebuilt states too. The
 change log is on by default, so many commits that answered `410` after a compaction can
-now be read. Two concurrent reads of one expired commit can both rebuild it. A follower
-that adopts another copy of the commit it is at drops its change log first, because the
-records may not fit the adopted state.
+now be read. Two concurrent reads of one expired commit can both rebuild it.
+
+Controlled reads, such as those of forms, rebuild expired states as ordinary reads do. A
+branch whose store is not open is rebuilt from its own change log without opening it, and
+that state is not cached. `prepare_bounded_view` and the evidence views, which proofs and
+comparisons use, read retained states only and still answer `history-gone`.
+
+A follower that adopts another copy of the commit it is at drops its change log first,
+because the records may not fit the adopted state. A history cursor that is open across
+the adoption fails with a conflict at its next page.
 
 **One graph's feed.** `Store::graph_changes` and `/{ds}/changes?graph=` list the commits
 that touch one graph. The index of a sealed segment already held the graph of every
 change, so the file format did not change. The feed reads the posting list of the graph
 and visits only the records it names, instead of filtering every page. A page passes over
-at most 65,536 commits. `next` and an id-only server-sent event move the cursor over
+at most 65,536 commits. A bulk commit that the log only summarizes is counted by comparing
+its two states, so its counts for the graph are exact while both are readable, and it is
+listed without counts once one is gone. `next` and an id-only server-sent event move the cursor over
 commits that the feed does not list. Shared pages are keyed by the graph as well. A graph
 the caller may not read has the feed of a graph that does not exist.
 
@@ -1991,9 +2006,11 @@ the caller may not read has the feed of a graph that does not exist.
 the newest first. It needs `admin` on the whole dataset. The first line is a header with
 the format version, 1. A file of a later version is refused, both for the listing and for
 a settings change that would have to be recorded in it, before the change is applied. The
-log keeps 1,000 changes and at most 16 MiB. Retention by age was not built. Members named
-as secrets and the user information of URLs are redacted, although dataset settings refuse
-to hold secrets in the first place. Changes of the declared settings file, the bindings'
+log keeps 1,000 changes and at most 16 MiB, both enforced before a change is appended.
+Retention by age was not built. Recording is best effort. A change whose entry cannot be
+written stays in force, and the failure is logged. Members named as secrets are redacted,
+and so is the user information of URLs in values, member names and field paths, although
+dataset settings refuse to hold secrets in the first place. Changes of the declared settings file, the bindings'
 own setters, restores and the prefixes of loaded data are not recorded (item 1805).
 
 **Tests.** `history_log.rs` compares periods with every state they cover, checks the
@@ -2001,9 +2018,12 @@ unknown bounds around unrecorded commits, access views and the budget, and compa
 feed of each graph with the filtered feed of the dataset, in pages of several sizes, with
 the log on and off. It also checks that a hidden graph and an absent one have the same
 feed. Rebuilt states are compared with the states that were live, over random histories.
+Other tests cover small memory limits, cancelled and expired reads, a log replaced between
+two pages, and the expired commits of an unopened branch.
 The HTTP tests cover the parameters, long polls and event streams of one graph, a caller
 limited to some graphs on all three reads, and the settings history with its redaction,
-retention and versions. No measurements were made. The feed of one graph and the rebuilt
+retention and versions. The Node and JVM bindings do not report `reconstructableFromLog`
+(item 1806). No measurements were made. The feed of one graph and the rebuilt
 states carry no performance claim.
 
 ### Bounded read-view preparation

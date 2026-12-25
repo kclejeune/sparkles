@@ -8047,7 +8047,8 @@ Equal timestamps and clocks clamped to the fork time do not justify inheritance.
 
 Materializing a past state is bounded by `--history-cache-mb` (default 512 for the whole
 server, `507` beyond it) and by the request timeout. A state rebuilt from the change log
-holds every quad that changed since, and counts against the same limit. Results are cached, and one materialization runs
+holds every quad that changed since, and counts against the same limit together with the
+change records being undone. Results are cached, and one materialization runs
 at a time. A state starts from the nearest known state of its generation in the
 write-ahead log: the generation's base, a cached past state before or after it, or the
 live state. Later states replay the log forward, and earlier ones undo it backward, so a
@@ -8290,11 +8291,21 @@ listed, and a page without commits can move it. A client therefore continues fro
 and not from the last commit it saw. The change log's index names the commits that touch
 the graph, and the others are not read. A page reads at most 65,536 commits.
 
-A commit whose changes are lost is listed with `"complete": false` and without counts
-for every graph, because nothing tells which graphs it touched. A commit over the budget
-keeps the counts of its changes in the graph. In a patch, `prev` names the commit's parent
+A commit over the budget is listed with the exact counts of its changes in the graph. The
+server compares the states before and after a bulk commit that the change log recorded
+with its counts only, while both states are readable, and counts the changes in the graph
+exactly however many there are. Once one of those states is gone the changes are lost.
+The commit is then listed with `"complete": false` and without counts for every graph,
+because nothing tells which graphs it touched. In a patch, `prev` names the commit's parent
 in the dataset, so the patches of one graph do not chain. A graph that the caller may not
 read has the same feed as one that does not exist.
+
+For a caller limited to some graphs, `head` and each `commit` leave out the counts and the
+digest that cover the whole dataset, also on a page without commits.
+
+A read of the feed takes the `timeout` parameter of a query and stops when its client
+disconnects. In a long poll the timeout applies to each read and not to the wait. An event
+stream reads its pages under the server's default timeout, since streams share them.
 
 **Long polling.** With `wait=N`, a request that finds no commit after `after` waits up to
 N seconds for one and then answers, with an empty list if none came. The server wakes
@@ -8412,8 +8423,9 @@ middle of a period splits it in two, one with an unknown end and one with an unk
 start, because the quad could have been removed and added again. The quads that the log
 mentions come first, and then those that it does not, in the order of the index. The
 terms of the triple and `hist:graph` can take their values from the rest of the group.
-A call keeps the matching changes of the whole log in memory until it ends. It is refused
-when they pass the budget of `--history-cache-mb`.
+A call keeps the matching changes of the whole log in memory until it ends, whether or not
+they lead to a result. It is refused when what it holds passes `--history-cache-mb`, and a
+SPARQL call also when it passes the memory limit of the query.
 
 **Over HTTP**, `GET /{ds}/history` returns the changes as JSON. It needs the same grant
 as `/{ds}/diff`.
@@ -19315,15 +19327,25 @@ needs `admin` on the whole dataset, because it names the authors and covers kind
 
 Each change has the field's path and its old and new value in the runtime layer. A value
 is absent when the layer did not set the field. The value of a member that is named as a
-secret, and the user information of a URL, are replaced by `[redacted]`. A value left out
-for its size sets `omitted`, and `moreChanges` counts the fields past the 256 that one
-entry lists. `truncated` says that `limit` left out older changes, and `damaged` counts
+secret, and the user information of a URL, are replaced by `[redacted]`, both in the file
+and in the response. The user information is also replaced in a member's name, and names
+that then coincide are told apart by a number, such as `(2)`. A value left out for its
+size sets `omitted`. One entry lists at most 256 fields, whose paths take at most 64 KiB
+together, and `moreChanges` counts the others. `truncated` says that `limit` left out older changes, and `damaged` counts
 the lines of the file that could not be read.
 
 The changes are kept in `settings-log.jsonl` in the dataset's directory, or in the process
-for an in-memory dataset. The file keeps the newest 1,000 changes and at most 16 MiB. Its
-first line holds the format version. A server that finds a newer version refuses to read
-the history, and refuses a settings change that it could not record. Only changes made
+for an in-memory dataset. The file keeps the newest 1,000 changes and at most 16 MiB. A
+change that would pass 16 MiB drops the oldest ones, down to half of that size. The first
+line holds the format version. A server that finds a newer version, or no version, refuses
+to read the history, and refuses a settings change that it could not record.
+
+The history is a best-effort record. A change is recorded after it is stored and in force,
+and its entry is synced to disk. When the entry cannot be written, such as on a full disk,
+the change stays in force, the server logs an error and the history lacks the change. A
+crash between the two steps leaves the change out as well.
+
+Only changes made
 through the server are recorded. The settings file of `serve --settings`, the bindings'
 own setters, a restore and the prefixes of loaded data change settings without an entry.
 Backups and clones do not copy the history.
