@@ -629,9 +629,12 @@ class ReleasePreflight(unittest.TestCase):
         elif target.endswith("darwin"):
             cpu = 0x01000007 if target.startswith("x86") else 0x0100000C
             binary.write_bytes(struct.pack("<II", 0xFEEDFACF, cpu))
-            debug = binary.with_suffix(".dSYM") / "Contents/Resources/DWARF/sparkles"
+            # as Cargo leaves it: a link to the bundle of the binary it linked under a hash
+            linked = self.work / "deps/sparkles-0123456789abcdef.dSYM"
+            debug = linked / "Contents/Resources/DWARF/sparkles-0123456789abcdef"
             debug.parent.mkdir(parents=True)
             debug.write_bytes(b"debug")
+            binary.with_suffix(".dSYM").symlink_to(linked)
         else:
             binary.write_bytes(b"linux")
 
@@ -692,6 +695,15 @@ class ReleasePreflight(unittest.TestCase):
         debug.write_bytes(b"replaced")
         with self.assertRaisesRegex(ValueError, "invalid artifact"):
             self.check(target)
+
+    def test_a_dsym_holds_exactly_one_symbol_file(self):
+        symbols = self.work / "sparkles.dSYM/Contents/Resources/DWARF"
+        symbols.mkdir(parents=True)
+        for count in (0, 2):
+            for i in range(count):
+                (symbols / f"sparkles-{i}").write_bytes(b"debug")
+            with self.assertRaisesRegex(ValueError, "one symbol file"):
+                artifact.copy_dsym(self.work / "sparkles.dSYM", self.work / f"copy{count}/sparkles.dSYM")
 
     def test_collector_rechecks_glibc_versions_in_supplied_reports(self):
         target = artifact.TARGET
