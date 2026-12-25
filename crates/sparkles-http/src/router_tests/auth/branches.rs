@@ -1758,6 +1758,19 @@ fn hold_tasks(s: &AuthServer) -> std::sync::mpsc::Sender<()> {
     release
 }
 
+/// The work of a task that runs until it is cancelled, for at most a minute. Backup tasks
+/// start beside the queue that [`hold_tasks`] fills, so they need this to stay active.
+fn until_cancelled(h: &sparkles_runtime::state::TaskHandle) -> anyhow::Result<String> {
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < std::time::Duration::from_secs(60) {
+        if h.is_cancelled() {
+            return Err(sparkles::Error::Cancelled.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    Ok("done".into())
+}
+
 /// The state of task `id` once it ended. The wait takes real time, since these tests
 /// pause the clock of the runtime.
 fn ended(s: &AuthServer, id: &str) -> sparkles_runtime::state::Task {
@@ -2030,16 +2043,7 @@ branches = ["dev"]
             "br",
             ds.store.owner_dataset_id(),
             vec![on],
-            |h| {
-                let t0 = std::time::Instant::now();
-                while t0.elapsed() < std::time::Duration::from_secs(30) {
-                    if h.is_cancelled() {
-                        return Err(sparkles::Error::Cancelled.into());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                Ok("done".into())
-            },
+            until_cancelled,
         );
         format!("/$/tasks/{id}")
     };
@@ -2220,7 +2224,6 @@ server = [\"server-admin\"]
         user_pw("both"),
         user_pw("operator"),
     ));
-    let release = hold_tasks(&s);
     let main = s.state.get("br").unwrap();
     for kind in ["backup-restore", "clone"] {
         create_branches(&s.app, &["dev"]).await;
@@ -2230,9 +2233,7 @@ server = [\"server-admin\"]
             assert!(scope.is_some());
             let id = s.state.next_task_id();
             s.state
-                .start_task_on(id, kind, "br", scope, Some("copy"), true, |_| {
-                    Ok("done".into())
-                })
+                .start_task_on(id, kind, "br", scope, Some("copy"), true, until_cancelled)
         };
         let (current, old) = (start(), start());
         let uri = format!("/$/tasks/{}", current.id);
@@ -2270,7 +2271,6 @@ server = [\"server-admin\"]
         assert_eq!(ended(&s, &old.id).state, "cancelled", "{kind}");
         main.store.delete_branch_with("dev", &force).unwrap();
     }
-    release.send(()).unwrap();
 }
 
 /// A task's target is a dataset only when the task creates one. A backup may have the name
