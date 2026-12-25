@@ -415,20 +415,23 @@ impl Runtime {
     }
 
     /// Stop the first evaluation of view `name`, or its rebuild: a view that is still
-    /// building is suspended as `cancelled` until it is rebuilt. With `def`, only while
-    /// that is its definition. Returns whether it was suspended, after which no round
-    /// writes its graph. A round that is already committing the graph finishes first.
-    pub fn cancel_build(&self, name: &str, def: Option<&ViewDef>) -> Result<bool> {
+    /// building is suspended as `cancelled` until it is rebuilt. With `build`, only while
+    /// that evaluation goes on, and not a later one of the view. Returns whether it was
+    /// suspended, after which no round writes its graph. A round that is already
+    /// committing the graph finishes first.
+    pub fn cancel_build(&self, name: &str, build: Option<&ViewBuild>) -> Result<bool> {
         let _operation = Operation::enter();
         let mut deferred = DeferredDrops::default();
         let cancelled = loop {
             let mut reg = self.reg.lock();
-            let info = {
+            let (info, asked) = {
                 let e = reg.view(name)?;
-                self.info(name, e, 0, &reg)
+                // a graph that was written ended its build, also while the view is
+                // evaluated again under another mode
+                let asked = build.is_none_or(|b| b.is(&e.build) && e.output.at().is_none());
+                (self.info(name, e, 0, &reg), asked)
             };
-            let building =
-                info.state == ViewState::Building && def.is_none_or(|d| *d == info.definition);
+            let building = info.state == ViewState::Building && asked;
             if building && info.output_graph.is_some() && self.committing.load(Ordering::Acquire) {
                 drop(reg);
                 drop(self.publish.lock());

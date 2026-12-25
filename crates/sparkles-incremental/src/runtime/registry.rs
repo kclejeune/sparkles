@@ -6,6 +6,8 @@ use super::*;
 pub(super) struct ViewEntry {
     /// A fresh identity for each installation, even a byte-identical replacement.
     pub(super) revision: Arc<()>,
+    /// the evaluation from scratch that the installation or the last rebuild asked for
+    pub(super) build: ViewBuild,
     pub(super) def: ViewDef,
     // Keep the failed revision in the same snapshot as the parsed entries.
     // A later put/delete can replace the disk file before the uploader runs.
@@ -107,6 +109,7 @@ impl ViewEntry {
         }
         ViewEntry {
             revision: Arc::new(()),
+            build: ViewBuild::default(),
             def,
             failed: None,
             cell: None,

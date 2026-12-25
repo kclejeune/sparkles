@@ -2,8 +2,21 @@
 
 use super::*;
 
+/// One evaluation of a view from scratch, which a definition or a rebuild asks for. A
+/// later one of the same view is another build, also with the same definition, so
+/// [`Runtime::cancel_build`] never stops it in place of this one.
+#[derive(Clone, Debug, Default)]
+pub struct ViewBuild(Arc<()>);
+
+impl ViewBuild {
+    pub(super) fn is(&self, other: &ViewBuild) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 impl ViewEntry {
     pub(super) fn resume(&mut self) {
+        self.build = ViewBuild::default();
         self.suspended = None;
         self.error = None;
         self.output.forget();
@@ -40,6 +53,20 @@ impl Runtime {
         def: ViewDef,
         authorize: impl Fn(&ViewDef) -> Result<()>,
     ) -> Result<ViewInfo> {
+        self.put_build(store, name, def, authorize)
+            .map(|(info, _)| info)
+    }
+
+    /// [`put_authorized`](Self::put_authorized), also returning the evaluation that it
+    /// started, for [`cancel_build`](Self::cancel_build).
+    #[doc(hidden)]
+    pub fn put_build(
+        &self,
+        store: &Store,
+        name: &str,
+        def: ViewDef,
+        authorize: impl Fn(&ViewDef) -> Result<()>,
+    ) -> Result<(ViewInfo, ViewBuild)> {
         // Cleanup that is queued under `publish` runs after it is released.
         let _operation = Operation::enter();
         // Only a change of a graph view waits for the store's writer, so the others keep
@@ -47,15 +74,15 @@ impl Runtime {
         // meanwhile starts again.
         loop {
             let serial = (def.is_graph() || self.is_graph_view(name)).then(|| self.publish.lock());
-            if let Some(info) =
+            if let Some(done) =
                 self.put_serialized(store, name, def.clone(), &authorize, serial.is_some())?
             {
-                return Ok(info);
+                return Ok(done);
             }
         }
     }
 
-    /// [`put_authorized`](Self::put_authorized) while `serial` says whether the caller
+    /// [`put_build`](Self::put_build) while `serial` says whether the caller
     /// holds `publish`. `None` when the change needs it and the caller does not.
     fn put_serialized(
         &self,
@@ -64,7 +91,7 @@ impl Runtime {
         def: ViewDef,
         authorize: &impl Fn(&ViewDef) -> Result<()>,
         serial: bool,
-    ) -> Result<Option<ViewInfo>> {
+    ) -> Result<Option<(ViewInfo, ViewBuild)>> {
         self.main_only()?;
         if !views::valid_name(name) {
             return Err(crate::error(
@@ -119,7 +146,7 @@ impl Runtime {
         let mut deferred = DeferredDrops::default();
         let mut need_gc = false;
         self.refresh_mode();
-        let (res, target, lagging) = {
+        let (res, build, target, lagging) = {
             let mut reg = self.reg.lock();
             let checked = reg.writable().and_then(|()| match reg.views.get(name) {
                 Some(old) => {
@@ -140,9 +167,9 @@ impl Runtime {
             }
             let (target, lagging) = self.lagging_cells(&mut reg);
             // a new definition is the operator's: it runs, and no longer waits for a check
-            let old = reg
-                .views
-                .insert(name.to_string(), ViewEntry::new(name, def, None));
+            let entry = ViewEntry::new(name, def, None);
+            let build = entry.build.clone();
+            let old = reg.views.insert(name.to_string(), entry);
             let result =
                 self.attach_persisting(store, &mut reg, name, &mut deferred.retired, |def| {
                     if let Some(root) = &self.root {
@@ -168,7 +195,7 @@ impl Runtime {
                 }
                 *self.defs.write() = reg.defs();
             }
-            (result, target, lagging)
+            (result, build, target, lagging)
         };
         let any_busy = if !lagging.is_empty() {
             self.try_switch_cells(&lagging, &target, &mut deferred)
@@ -198,7 +225,7 @@ impl Runtime {
             self.keep_output(store, name, output.as_deref());
         }
         self.kick();
-        self.get(store, name).map(Some)
+        self.get(store, name).map(|info| Some((info, build)))
     }
 
     /// Remove the table view `name` and its state. A graph view also gives up its graph,
@@ -281,6 +308,17 @@ impl Runtime {
         name: &str,
         authorize: impl Fn(&ViewDef) -> Result<()>,
     ) -> Result<()> {
+        self.rebuild_build(name, authorize).map(drop)
+    }
+
+    /// [`rebuild_authorized`](Self::rebuild_authorized), also returning the evaluation
+    /// that it asked for, for [`cancel_build`](Self::cancel_build).
+    #[doc(hidden)]
+    pub fn rebuild_build(
+        &self,
+        name: &str,
+        authorize: impl Fn(&ViewDef) -> Result<()>,
+    ) -> Result<ViewBuild> {
         self.main_only()?;
         let mut reg = self.reg.lock();
         let e = reg.views.get_mut(name).ok_or_else(|| not_found(name))?;
@@ -299,7 +337,7 @@ impl Runtime {
             e.paused = false;
         }
         e.resume();
-        let revision = e.revision.clone();
+        let (revision, build) = (e.revision.clone(), e.build.clone());
         drop(reg);
         #[cfg(test)]
         if let Some(hook) = self.before_rebuild_propagation_hook.lock().take() {
@@ -307,7 +345,7 @@ impl Runtime {
         }
         self.propagate(None, Some((name, &revision)));
         self.kick();
-        Ok(())
+        Ok(build)
     }
 
     pub(super) fn info(&self, name: &str, e: &ViewEntry, head: u64, reg: &Registry) -> ViewInfo {

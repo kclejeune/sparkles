@@ -2630,7 +2630,8 @@ impl AppState {
 
     /// [`start_task_opts`](Self::start_task_opts) for a cancellable task on `dataset` that
     /// follows work which runs without it. `cancelled` runs instead of `work` when the
-    /// task is cancelled before it starts, and before the task ends. It can block.
+    /// task is cancelled before it starts or is not admitted, and before the task ends as
+    /// `cancelled`. It can block, and so can this call when the task is not admitted.
     pub fn start_follower_task(
         self: &Arc<Self>,
         kind: &str,
@@ -2737,6 +2738,9 @@ impl AppState {
             .filter(|_| !counted || q.queued.len() < MAX_QUEUED_TASKS);
         let Some(permit) = permit else {
             drop(q);
+            if let Some(f) = cancelled {
+                f();
+            }
             task.cancellable = false;
             task.state = task_state::CANCELLED.into();
             task.finished_at = Some(now());
@@ -2757,6 +2761,8 @@ impl AppState {
             let kind = kind.to_string();
             move |waited: bool| {
                 std::thread::spawn(move || {
+                    // a request's thread can start a task, which runs on every core
+                    crate::cpus::thread_started();
                     #[cfg(any(test, feature = "failpoints"))]
                     tests::task_start_hook(&kind);
                     let handle = TaskHandle {

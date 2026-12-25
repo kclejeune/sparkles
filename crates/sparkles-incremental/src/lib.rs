@@ -61,7 +61,7 @@ pub use ops::{Mode, PlanNode};
 pub use prov::{Absence, Annotation, Atom, FactKey, Provenance, Witness};
 pub use runtime::{
     Host, InternalCircuit, OpenHost, Runtime, RuntimeOptions, RuntimeStats, ViewAccessEvent,
-    ViewAllow, ViewAuthStats, ViewDecision, ViewOp, ViewPool, WorkerPause,
+    ViewAllow, ViewAuthStats, ViewBuild, ViewDecision, ViewOp, ViewPool, WorkerPause,
 };
 pub use sparkles_core::view_contract::{VIEW_NS, VIEW_READ, error};
 pub use views::{ViewDef, ViewInfo, ViewState};

@@ -2102,10 +2102,12 @@ Item 420 delivers `mode: graph` for asynchronous views, with the reserved graphs
   main, so a view that selects other branches marks its graph when it is defined.
 - **Tasks.** The `view-build` task ends once the graph is written, fails with the reason
   when the view is suspended or failed, and can be cancelled, also while it is queued. A
-  cancelled view stays suspended until a rebuild, and a round that has not started its
-  commit drops the view's output. Three commits in a row that exceed the pass timeout suspend the view,
-  while waiting for another writer does not count. The task follows the view on main only,
-  and the suspension is not persisted, so a restart evaluates the view again.
+  task stands for one evaluation, so cancelling an old one leaves a later rebuild running,
+  and a task that the server does not admit cancels its evaluation. A cancelled view stays
+  suspended until a rebuild, and a round that has not started its commit drops the view's
+  output. Three commits in a row that exceed the pass timeout suspend the view, while
+  waiting for another writer does not count. The task follows the view on main only, and
+  the suspension is not persisted, so a restart evaluates the view again.
 
 Three points differ from the design. A CONSTRUCT view without a `mode` stays a table view,
 because format 1 definitions already have that meaning, so §2.1 now gives `table` as the

@@ -350,14 +350,17 @@ fn a_cancelled_build_waits_for_a_rebuild() {
     let s = open(dir.path());
     upd(&s, THREE);
     let rt = runtime(&s, dir.path());
-    let def = ViewDef::graph(PAIRS);
-    rt.put(&s, "pairs", def.clone()).unwrap();
+    let put = || {
+        rt.put_build(&s, "pairs", ViewDef::graph(PAIRS), |_| Ok(()))
+            .unwrap()
+            .1
+    };
+    let (first, build) = (put(), put());
     assert!(
-        !rt.cancel_build("pairs", Some(&ViewDef::table(PAIRS)))
-            .unwrap(),
-        "another definition's build goes on"
+        !rt.cancel_build("pairs", Some(&first)).unwrap(),
+        "the build of a replacement with the same definition goes on"
     );
-    assert!(rt.cancel_build("pairs", Some(&def)).unwrap());
+    assert!(rt.cancel_build("pairs", Some(&build)).unwrap());
     let head = s.head_commit().seq;
     rt.round(&s);
     assert!(suspended(&rt, &s, "pairs").starts_with("cancelled"));
@@ -366,9 +369,21 @@ fn a_cancelled_build_waits_for_a_rebuild() {
     rt.round(&s);
     assert_eq!(triples(&s, OUT).len(), 3);
     assert!(
-        !rt.cancel_build("pairs", Some(&def)).unwrap(),
+        !rt.cancel_build("pairs", None).unwrap(),
         "nothing is left to cancel"
     );
+    // a finished build's token does not stop the rebuild after it
+    let done = rt.rebuild_build("pairs", |_| Ok(())).unwrap();
+    rt.round(&s);
+    let again = rt.rebuild_build("pairs", |_| Ok(())).unwrap();
+    for old in [&build, &done] {
+        assert!(!rt.cancel_build("pairs", Some(old)).unwrap());
+    }
+    assert!(matches!(
+        rt.get(&s, "pairs").unwrap().state,
+        ViewState::Building
+    ));
+    assert!(rt.cancel_build("pairs", Some(&again)).unwrap());
     rt.close(&s);
 }
 
@@ -577,6 +592,17 @@ fn a_cancellation_after_the_commit_keeps_the_view() {
     let (early, answer) = seen.lock().unwrap().take().expect("the round committed");
     assert_eq!(early, None, "the cancellation waits for the round");
     assert!(!answer.recv_timeout(Duration::from_secs(30)).unwrap());
+    // the view does not count its own commit until the next round
+    let head = s.head_commit().seq;
+    let info = rt.get(&s, "pairs").unwrap();
+    assert!(
+        matches!(info.state, ViewState::Behind { commits: 1 }),
+        "{:?}",
+        info.state
+    );
+    assert_eq!(info.output_commit, Some(head));
+    rt.round(&s);
+    assert_eq!(s.head_commit().seq, head);
     let info = rt.get(&s, "pairs").unwrap();
     assert!(matches!(info.state, ViewState::Current), "{:?}", info.state);
     assert_eq!(triples(&s, OUT).len(), 3);

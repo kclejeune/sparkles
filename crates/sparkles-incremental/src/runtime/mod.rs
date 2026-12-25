@@ -113,6 +113,7 @@ pub(crate) fn checkpoint_fingerprint_for_compiler_with(
     h.update(errors.as_str().as_bytes());
     u64::from_le_bytes(h.finalize()[..8].try_into().expect("8 bytes"))
 }
+pub use catalog::ViewBuild;
 use stats::Counters;
 pub use stats::{RuntimeStats, ViewStat};
 pub use worker::WorkerPause;

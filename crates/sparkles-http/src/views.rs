@@ -216,13 +216,22 @@ pub(super) async fn put_view(
     let definer = p.clone();
     let ds2 = ds.clone();
     let n2 = name.clone();
-    let info = blocking(move || {
-        Ok(ds2.dataset.inner_state().views.put_authorized(
+    let state = (*st).clone();
+    let (info, task) = blocking(move || {
+        let (info, build) = ds2.dataset.inner_state().views.put_build(
             &ds2.store,
             &n2,
             def,
             authorize_branches(&p, &ds2.name, &n2),
-        )?)
+        )?;
+        // the first evaluation, as a task the caller can follow
+        let task = build_task(&state, &ds2, &n2, build);
+        // a task that was not admitted has suspended the view
+        let info = match ds2.dataset.views().get(&n2) {
+            Some(now) if !task.active() && now.definition == info.definition => now,
+            _ => info,
+        };
+        Ok((info, task))
     })
     .await?;
     tracing::info!(
@@ -235,8 +244,6 @@ pub(super) async fn put_view(
         principal = who.as_str()
     );
     declassified(&ds.name, &name, &info.definition, &definer);
-    // the first evaluation, as a task the caller can follow
-    let task = build_task(&st, &ds, &name, info.definition.clone());
     let mut out = info_json(&ds.name, &info);
     out["task"] = task.id.into();
     let code = if existed {
@@ -247,24 +254,25 @@ pub(super) async fn put_view(
     Ok((code, Json(out)).into_response())
 }
 
-/// Follow the evaluation of view `name`, as `def` defines it, in a task. Cancelling the
-/// task suspends the view until a rebuild, also while the task waits for a slot.
+/// Follow the evaluation `build` of view `name` in a task. Cancelling the task suspends
+/// the view until a rebuild, also while the task waits for a slot, and so does a server
+/// that does not admit the task. A later evaluation of the view goes on.
 fn build_task(
     st: &Arc<sparkles_runtime::state::AppState>,
     ds: &Arc<sparkles_runtime::state::Dataset>,
     name: &str,
-    def: ViewDef,
+    build: sparkles::incr::ViewBuild,
 ) -> sparkles_runtime::state::Task {
     let followed = ds.clone();
     let name = name.to_string();
-    let (queued, queued_name, queued_def) = (ds.clone(), name.clone(), def.clone());
+    let (queued, queued_name, queued_build) = (ds.clone(), name.clone(), build.clone());
     st.start_follower_task(
         "view-build",
         &ds.name,
         move || {
             let runtime = &queued.dataset.inner_state().views;
             // the evaluation runs without the task; a view deleted since has none
-            if let Err(e) = runtime.cancel_build(&queued_name, Some(&queued_def)) {
+            if let Err(e) = runtime.cancel_build(&queued_name, Some(&queued_build)) {
                 tracing::debug!(
                     target: "sparkles::incr::runtime",
                     "view {queued_name}: nothing to cancel: {e}"
@@ -281,7 +289,7 @@ fn build_task(
             });
             let v = match built {
                 Err(sparkles::Error::Cancelled) if t.is_cancelled() => {
-                    runtime.cancel_build(&name, Some(&def))?;
+                    runtime.cancel_build(&name, Some(&build))?;
                     return Err(sparkles::Error::Cancelled.into());
                 }
                 built => built?,
@@ -366,10 +374,17 @@ pub(super) async fn rebuild(
         return Err(read_only(&ds_name, &name, &p));
     }
     let ds = dataset(&st, &ds_name)?;
-    ds.dataset
-        .inner_state()
-        .views
-        .rebuild_authorized(&name, authorize_branches(&p, &ds.name, &name))?;
+    let who = p.id();
+    let (state, ds2, n2) = ((*st).clone(), ds.clone(), name.clone());
+    let task = blocking(move || {
+        let build = ds2
+            .dataset
+            .inner_state()
+            .views
+            .rebuild_build(&n2, authorize_branches(&p, &ds2.name, &n2))?;
+        Ok(build_task(&state, &ds2, &n2, build))
+    })
+    .await?;
     tracing::info!(
         target: "sparkles::audit",
         event = "view_rebuilt",
@@ -377,10 +392,8 @@ pub(super) async fn rebuild(
         decision = "allow",
         dataset = ds.name.as_str(),
         view = name.as_str(),
-        principal = p.id().as_str()
+        principal = who.as_str()
     );
-    let def = ds.dataset.views().get(&name).map(|v| v.definition);
-    let task = build_task(&st, &ds, &name, def.unwrap_or_default());
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "dataset": ds.name, "name": name, "task": task.id })),

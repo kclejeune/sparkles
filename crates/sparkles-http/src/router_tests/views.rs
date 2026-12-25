@@ -295,17 +295,110 @@ async fn a_cancelled_view_build_is_suspended() {
     assert_eq!(held(&s, OUT), 2);
 }
 
+/// Take the only task slot until the sender is dropped. The task is returned with it.
+fn take_the_slot(s: &Server) -> (std::sync::mpsc::Sender<()>, sparkles_runtime::state::Task) {
+    s.state.task_queue.set_max(1);
+    let (release, held_back) = std::sync::mpsc::channel::<()>();
+    let blocker = s.state.start_task("test-blocker", "", move |_| {
+        let _ = held_back.recv_timeout(Duration::from_secs(60));
+        Ok("released".into())
+    });
+    (release, blocker)
+}
+
+/// Cancelling the queued task of an evaluation that has finished leaves a rebuild with
+/// the same definition alone.
+#[tokio::test]
+async fn cancelling_an_old_view_build_keeps_the_rebuild() {
+    let s = server();
+    let (release, _) = take_the_slot(&s);
+    let ds = s.state.get("ds").unwrap();
+    let views = ds.dataset.inner_state().views.clone();
+    let body = serde_json::json!({ "query": COPY, "mode": "graph" }).to_string();
+    let r = send(&s.app, req("PUT", "/$/views/ds/copy", &body)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let first = r.json()["task"].as_str().unwrap().to_string();
+    // the evaluation runs without its task
+    let waiting = views.clone();
+    tokio::task::spawn_blocking(move || waiting.wait_built("copy", Duration::from_secs(30)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held(&s, OUT), 2);
+    let pause = views
+        .pause_worker(std::time::Instant::now() + Duration::from_secs(10))
+        .unwrap();
+    let r = send(&s.app, req("POST", "/$/views/ds/copy/rebuild", "")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let second = r.json()["task"].as_str().unwrap().to_string();
+    let r = send(&s.app, req("DELETE", &format!("/$/tasks/{first}"), "")).await;
+    assert_eq!(r.json()["state"], "cancelled", "{}", r.text());
+    let r = send(&s.app, req("GET", "/$/views/ds/copy", "")).await;
+    assert_eq!(r.json()["state"], "building", "{}", r.text());
+    drop(pause);
+    drop(release);
+    let task = wait_task(&s.state, &second).await;
+    assert_eq!(task.state, "done", "{:?}", task.message);
+    assert_eq!(held(&s, OUT), 2);
+}
+
+/// A task that the full queue does not admit ends as cancelled and stops the evaluation.
+#[tokio::test]
+async fn a_view_build_that_is_not_admitted_is_suspended() {
+    let s = server();
+    let (release, blocker) = take_the_slot(&s);
+    let queued: Vec<String> = (0..sparkles_runtime::state::MAX_QUEUED_TASKS)
+        .map(|_| {
+            let id = s.state.next_task_id();
+            s.state
+                .start_task_opts(id.clone(), "queued-test", "", None, true, |_| {
+                    Ok("unused".into())
+                });
+            id
+        })
+        .collect();
+    let ds = s.state.get("ds").unwrap();
+    let head = ds.store.head_commit().seq;
+    let views = ds.dataset.inner_state().views.clone();
+    let pause = views
+        .pause_worker(std::time::Instant::now() + Duration::from_secs(10))
+        .unwrap();
+    let body = serde_json::json!({ "query": COPY, "mode": "graph" }).to_string();
+    for (method, path) in [
+        ("PUT", "/$/views/ds/copy"),
+        ("POST", "/$/views/ds/copy/rebuild"),
+    ] {
+        let r = send(&s.app, req(method, path, &body)).await;
+        assert!(r.status.is_success(), "{method}: {}", r.text());
+        if method == "PUT" {
+            assert_eq!(r.json()["state"], "suspended", "{}", r.text());
+        }
+        let task = wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
+        assert_eq!(task.state, "cancelled", "{method}: {:?}", task.message);
+        let r = send(&s.app, req("GET", "/$/views/ds/copy", "")).await;
+        assert_eq!(r.json()["state"], "suspended", "{method}: {}", r.text());
+    }
+    drop(pause);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(held(&s, OUT), 0);
+    assert_eq!(ds.store.head_commit().seq, head);
+    for id in queued {
+        assert!(s.state.cancel_task(&id).unwrap().is_ok());
+    }
+    drop(release);
+    wait_task(&s.state, &blocker.id).await;
+    let r = send(&s.app, req("POST", "/$/views/ds/copy/rebuild", "")).await;
+    let task = wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
+    assert_eq!(task.state, "done", "{:?}", task.message);
+    assert_eq!(held(&s, OUT), 2);
+}
+
 /// Cancelling the task while every task slot is taken stops the evaluation too, which
 /// runs without the task.
 #[tokio::test]
 async fn a_view_build_cancelled_in_the_queue_is_suspended() {
     let s = server();
-    s.state.task_queue.set_max(1);
-    let (release, held_back) = std::sync::mpsc::channel::<()>();
-    let blocker = s.state.start_task("test-blocker", "", move |_| {
-        let _ = held_back.recv_timeout(Duration::from_secs(30));
-        Ok("released".into())
-    });
+    let (release, blocker) = take_the_slot(&s);
     let ds = s.state.get("ds").unwrap();
     let views = ds.dataset.inner_state().views.clone();
     let pause = views
