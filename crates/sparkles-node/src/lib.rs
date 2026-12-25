@@ -2211,8 +2211,9 @@ impl NativeTransaction {
     /// answer the number that changed.
     ///
     /// The write runs on the transaction's thread. On a dataset in memory, when no other
-    /// request is pending there, this thread waits for the answer, which takes a few
-    /// microseconds and leaves nothing pending when the call returns, as P05 §5.4 asks.
+    /// request is pending there, this thread waits until the write is done, so nothing is
+    /// pending when the call returns, as P05 §5.4 asks. That wait has no bound: it spins
+    /// for up to `WORKER_SPIN` and then sleeps, and its usual length is not measured yet.
     /// Otherwise it waits up to `INLINE_WAIT` before it returns a promise.
     #[napi(ts_return_type = "number | Promise<number>")]
     pub fn write<'env>(

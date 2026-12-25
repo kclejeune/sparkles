@@ -434,15 +434,20 @@ enum Msg {
 /// What a transaction's worker and its callers share about the requests sent to it.
 #[derive(Default)]
 struct Requests {
-    /// requests sent to the worker whose closures have not ended
+    /// requests sent to the worker that have not ended, counted under the lock of
+    /// `TxnWorker::jobs`, so that none is queued when a holder of the lock reads 0
     pending: std::sync::atomic::AtomicUsize,
     /// a request panicked, so the transaction must not commit
     broken: std::sync::atomic::AtomicBool,
+    /// the worker's thread, set before the transaction's first request
+    thread: std::sync::OnceLock<std::thread::ThreadId>,
+    /// runs once in `try_here`, between finding the worker idle and queueing the request
+    #[cfg(test)]
+    before_enqueue: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Requests {
-    /// Run a request's closure on the worker, and count the request as ended before its
-    /// caller can see the answer, also when the closure unwinds.
+    /// Run a request on the worker, and count it as ended when `f` returns or unwinds.
     fn run<R>(&self, f: impl FnOnce() -> R) -> R {
         struct Ended<'a>(&'a Requests);
         impl Drop for Ended<'_> {
@@ -457,11 +462,9 @@ impl Requests {
         f()
     }
 
-    /// Count a request if no other is pending.
-    fn claim_idle(&self) -> bool {
-        self.pending
-            .compare_exchange(0, 1, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
-            .is_ok()
+    /// Whether this is the worker's thread, which cannot wait for a request of its own.
+    fn on_worker(&self) -> bool {
+        self.thread.get() == Some(&std::thread::current().id())
     }
 }
 
@@ -475,7 +478,9 @@ impl Requests {
 pub struct TxnWorker {
     /// the dataset whose callbacks may not wait for this worker
     dataset: uuid::Uuid,
-    jobs: Option<Sender<Msg>>,
+    /// The lock makes counting a request and queueing it one step. It is never held while
+    /// a request runs or is waited for.
+    jobs: parking_lot::Mutex<Option<Sender<Msg>>>,
     base: u64,
     finished: parking_lot::Mutex<Receiver<()>>,
     requests: Arc<Requests>,
@@ -483,6 +488,10 @@ pub struct TxnWorker {
 
 fn ended() -> Error {
     Error::invalid("the write transaction has ended")
+}
+
+fn own_worker() -> Error {
+    Error::invalid("a request of a write transaction cannot wait for its own transaction")
 }
 
 fn panicked() -> Error {
@@ -567,7 +576,7 @@ impl TxnWorker {
         match admission {
             Ok(Ok(Some(base))) => Ok(Some(TxnWorker {
                 dataset,
-                jobs: Some(jobs_tx),
+                jobs: parking_lot::Mutex::new(Some(jobs_tx)),
                 base,
                 finished: parking_lot::Mutex::new(finished),
                 requests,
@@ -584,51 +593,62 @@ impl TxnWorker {
     }
 
     /// Run `f` in the transaction, on the worker thread, and wait for its result. A
-    /// panic in `f` ends the transaction without committing it.
+    /// panic in `f` ends the transaction without committing it. A call from a request of
+    /// this transaction, or from the reply of one, is refused, since it would wait for
+    /// itself.
     pub fn run<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Transaction<'_>) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         sparkles_core::sparql::extensions::check_dispatch(self.dataset)?;
-        // counted before it is sent, so that `try_here` does not queue behind it
-        self.requests.pending.fetch_add(1, AtomicOrdering::SeqCst);
-        self.send_counted(f)?.recv().map_err(|_| ended())?
+        if self.requests.on_worker() {
+            return Err(own_worker());
+        }
+        let (job, answer) = self.answering(f);
+        self.send(self.jobs.lock(), job)?;
+        answer.recv().map_err(|_| ended())?
     }
 
-    /// Send a request that `Requests::pending` counts already, and return the channel of
-    /// its answer, which closes without one if `f` panics or the transaction ends first.
-    fn send_counted<R: Send + 'static>(
+    /// A job that runs `f`, with the channel of its answer, which closes without one if
+    /// `f` panics or the transaction ends first. The request has ended by the time the
+    /// answer arrives, so the caller's next request finds the worker idle.
+    fn answering<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Transaction<'_>) -> Result<R> + Send + 'static,
-    ) -> Result<Receiver<Result<R>>> {
+    ) -> (Job, Receiver<Result<R>>) {
         let (tx, rx) = channel();
         let requests = self.requests.clone();
-        self.send_job(Box::new(move |t| {
+        let job: Job = Box::new(move |t| {
             let _ = tx.send(requests.run(|| f(t)));
-        }))?;
-        Ok(rx)
+        });
+        (job, rx)
     }
 
-    fn send_job(&self, job: Job) -> Result<()> {
-        if let Some(jobs) = &self.jobs
-            && jobs.send(Msg::Job(job)).is_ok()
-        {
-            return Ok(());
+    /// Count a request and queue it under the lock of `jobs`, and release the lock.
+    fn send(&self, jobs: parking_lot::MutexGuard<'_, Option<Sender<Msg>>>, job: Job) -> Result<()> {
+        self.requests.pending.fetch_add(1, AtomicOrdering::SeqCst);
+        let refused = match jobs.as_ref() {
+            Some(sender) => sender.send(Msg::Job(job)).err().map(|e| e.0),
+            None => Some(Msg::Job(job)),
+        };
+        if refused.is_some() {
+            self.requests.pending.fetch_sub(1, AtomicOrdering::SeqCst);
         }
-        self.requests.pending.fetch_sub(1, AtomicOrdering::SeqCst);
-        Err(ended())
+        // A refused closure drops without the lock, since its drop may run any code.
+        drop(jobs);
+        refused.map_or(Ok(()), |_| Err(ended()))
     }
 
     /// Run `f` in the transaction and wait here for its result, if no other request is
     /// pending, so that `f` starts at once. Gives `f` back otherwise, and the caller then
     /// uses [`run`](Self::run) or [`submit`](Self::submit). Both threads spin for up to
     /// [`WORKER_SPIN`] before they sleep, so this suits a caller that makes one small write
-    /// after another and may hold up its thread for the microseconds that one takes.
+    /// after another and may hold up its thread until that write is done.
     ///
     /// `f` always runs on the worker, since the transaction holds a writer lock and a
     /// writer registration that belong to that thread. A panic in `f` ends the transaction
     /// without committing it, and a query callback of the dataset is refused, both as in
-    /// `run`.
+    /// `run`. A request of this transaction, or the reply of one, always gets `f` back.
     pub fn try_here<R, F>(&self, f: F) -> std::result::Result<Result<R>, F>
     where
         R: Send + 'static,
@@ -640,28 +660,42 @@ impl TxnWorker {
         if self.requests.broken.load(AtomicOrdering::SeqCst) {
             return Ok(Err(panicked()));
         }
-        if !self.requests.claim_idle() {
+        if self.requests.on_worker() {
             return Err(f);
         }
-        Ok(self
-            .send_counted(f)
-            .and_then(|answer| recv_spin(&answer, WORKER_SPIN).unwrap_or_else(|_| Err(panicked()))))
+        let jobs = self.jobs.lock();
+        if self.requests.pending.load(AtomicOrdering::SeqCst) != 0 {
+            return Err(f);
+        }
+        #[cfg(test)]
+        {
+            let hook = self.requests.before_enqueue.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let (job, answer) = self.answering(f);
+        // This releases the lock, so other callers can queue requests during the wait.
+        if let Err(error) = self.send(jobs, job) {
+            return Ok(Err(error));
+        }
+        Ok(recv_spin(&answer, WORKER_SPIN).unwrap_or_else(|_| Err(panicked())))
     }
 
     /// Run `f` in the transaction without waiting: the worker thread calls `reply` with
     /// its result. A caller that waits asynchronously, such as a promise in Node.js,
     /// then needs no thread of its own to wait on. `reply` is dropped without being
-    /// called if the transaction ends first or `f` panics.
+    /// called if the transaction ends first or `f` panics. The worker is busy until
+    /// `reply` returns, and `reply` may call `submit` but may not wait for the transaction.
     pub fn submit<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Transaction<'_>) -> Result<R> + Send + 'static,
         reply: impl FnOnce(Result<R>) + Send + 'static,
     ) -> Result<()> {
         sparkles_core::sparql::extensions::check_dispatch(self.dataset)?;
-        // counted before it is sent, as in `run`
-        self.requests.pending.fetch_add(1, AtomicOrdering::SeqCst);
         let requests = self.requests.clone();
-        self.send_job(Box::new(move |t| reply(requests.run(|| f(t)))))
+        let job: Job = Box::new(move |t| requests.run(|| reply(f(t))));
+        self.send(self.jobs.lock(), job)
     }
 
     /// Whether the worker still runs a transaction.
@@ -676,9 +710,13 @@ impl TxnWorker {
     pub fn commit(mut self) -> Result<Receipt> {
         // A refusal drops `self`, which closes the channel without a commit request.
         sparkles_core::sparql::extensions::check_dispatch(self.dataset)?;
+        if self.requests.on_worker() {
+            return Err(own_worker());
+        }
         let (tx, rx) = channel();
         let sent = self
             .jobs
+            .get_mut()
             .take()
             .ok_or_else(ended)?
             .send(Msg::Commit(tx))
@@ -691,8 +729,9 @@ impl TxnWorker {
     /// Abort, and wait until the writer lock is released. In a query callback of the
     /// dataset, which the worker may be running, it does not wait, and the query fails.
     pub fn abort(mut self) {
-        let refused = sparkles_core::sparql::extensions::check_dispatch(self.dataset).is_err();
-        self.jobs = None;
+        let refused = self.requests.on_worker()
+            || sparkles_core::sparql::extensions::check_dispatch(self.dataset).is_err();
+        *self.jobs.get_mut() = None;
         if !refused {
             self.join();
         }
@@ -707,7 +746,7 @@ impl Drop for TxnWorker {
     fn drop(&mut self) {
         // closing the channel makes the worker roll back; it is not waited for, so a
         // drop on a finalizer thread does not block on a running request
-        self.jobs = None;
+        *self.jobs.get_mut() = None;
     }
 }
 
@@ -791,13 +830,14 @@ fn work(
         }
         began = true;
         let _registration = ds.store().register_transaction_caller(caller);
+        let _ = requests.thread.set(std::thread::current().id());
         let _ = started.send(Ok(Some(base)));
         loop {
             // A caller that makes one small write after another finds this thread awake.
             match recv_spin(&jobs, WORKER_SPIN) {
                 Ok(Msg::Job(f)) => {
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(tx))).is_err() {
-                        // set here as well, since a `reply` of `submit` can panic too
+                        // set here as well, since the drop of a job's captures can panic
                         requests.broken.store(true, AtomicOrdering::SeqCst);
                         return Err(panicked());
                     }
@@ -1339,8 +1379,12 @@ mod tests {
         assert!(w.try_here(|_| Ok(())).is_err());
         go.send(()).unwrap();
         finished.recv().unwrap();
-        // a request has ended by the time its answer arrives
-        assert!(matches!(w.try_here(|_| Ok(())), Ok(Ok(()))));
+        // a submitted request ends only after its reply has returned
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while w.try_here(|_| Ok(())).is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
         // a request that fails leaves the transaction open
         assert!(matches!(
             w.try_here(|_| Err::<(), _>(Error::Cancelled)),
@@ -1382,6 +1426,111 @@ mod tests {
         drop(w);
         TxnWorker::begin(&ds, None).unwrap().unwrap().abort();
         assert!(!ds.contains(quad("lost").as_ref()).unwrap());
+    }
+
+    #[test]
+    fn requests_and_replies_cannot_wait_for_their_own_worker() {
+        const PATIENCE: Duration = Duration::from_secs(10);
+        let ds = data();
+        let w = Arc::new(TxnWorker::begin(&ds, None).unwrap().unwrap());
+
+        // from a reply
+        let own = w.clone();
+        let (send, recv) = channel();
+        w.submit(
+            |_| Ok(()),
+            move |_: Result<()>| {
+                let gave_back = own.try_here(|_| Ok(())).is_err();
+                let refused = own.run(|_| Ok(())).is_err();
+                // queueing another request without waiting is allowed
+                let queued = own.submit(|_| Ok(()), |_| ()).is_ok();
+                drop(own);
+                let _ = send.send([gave_back, refused, queued]);
+            },
+        )
+        .unwrap();
+        assert_eq!(recv.recv_timeout(PATIENCE), Ok([true; 3]));
+
+        // from a request
+        let own = w.clone();
+        let (send, recv) = channel();
+        w.submit(
+            move |_| {
+                Ok([
+                    own.try_here(|_| Ok(())).is_err(),
+                    own.run(|_| Ok(())).is_err(),
+                ])
+            },
+            move |r| {
+                let _ = send.send(r.unwrap());
+            },
+        )
+        .unwrap();
+        assert_eq!(recv.recv_timeout(PATIENCE), Ok([true; 2]));
+
+        // a reply that owns the worker cannot commit it, and the transaction rolls back
+        let q = Quad::new(n("own"), n("p"), Literal::from(1), GraphName::DefaultGraph);
+        let insert = q.clone();
+        w.run(move |tx| tx.insert(insert.as_ref())).unwrap();
+        let own = w.clone();
+        let (go, wait) = channel::<()>();
+        let (send, recv) = channel();
+        w.submit(
+            |_| Ok(()),
+            move |_: Result<()>| {
+                let _ = wait.recv();
+                let refused = Arc::try_unwrap(own).ok().map(|w| w.commit().is_err());
+                let _ = send.send(refused);
+            },
+        )
+        .unwrap();
+        drop(w);
+        go.send(()).unwrap();
+        assert_eq!(recv.recv_timeout(PATIENCE), Ok(Some(true)));
+        TxnWorker::begin(&ds, None).unwrap().unwrap().abort();
+        assert!(!ds.contains(q.as_ref()).unwrap());
+    }
+
+    #[test]
+    fn a_request_that_finds_the_worker_idle_runs_before_later_ones() {
+        for waits in [false, true] {
+            let ds = data();
+            let w = TxnWorker::begin(&ds, None).unwrap().unwrap();
+            let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let (claimed, is_claimed) = channel::<()>();
+            let (overtook, has_overtaken) = channel::<()>();
+            // Hold `try_here` after it found the worker idle, and give the other caller
+            // time to queue its request first, which it must not be able to do.
+            *w.requests.before_enqueue.lock() = Some(Box::new(move || {
+                claimed.send(()).unwrap();
+                let _ = has_overtaken.recv_timeout(Duration::from_millis(200));
+            }));
+            std::thread::scope(|s| {
+                let (w, order) = (&w, &order);
+                s.spawn(move || {
+                    is_claimed.recv_timeout(Duration::from_secs(10)).unwrap();
+                    let log = order.clone();
+                    let later = move |_: &mut Transaction<'_>| {
+                        log.lock().push("later");
+                        Ok(())
+                    };
+                    if waits {
+                        w.run(later).unwrap();
+                    } else {
+                        w.submit(later, |_| ()).unwrap();
+                    }
+                    let _ = overtook.send(());
+                });
+                let log = order.clone();
+                let first = w.try_here(move |_| {
+                    log.lock().push("first");
+                    Ok(())
+                });
+                assert!(matches!(first, Ok(Ok(()))));
+            });
+            w.commit().unwrap();
+            assert_eq!(*order.lock(), ["first", "later"], "waits: {waits}");
+        }
     }
 
     #[test]
