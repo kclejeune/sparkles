@@ -563,8 +563,9 @@ query is refused, since `--progress` reads the engine directly.
 
 **Without progress.** An operator holds an empty `Option<Box<_>>`, so each pull of a batch
 tests one discriminant and reads no clock, lock or meter. A test counts the meter readings
-of a query without progress and finds none. That shows the design, and it is not a timing
-measurement. A6 and the 1% goal of §1 have not been measured.
+of a query without progress and finds none. The registry allocates no channel for such a
+query and takes only the lock of the active queries. That shows the design, and it is not
+a timing measurement. A6 and the 1% goal of §1 have not been measured.
 
 **Deviations.**
 
@@ -578,13 +579,26 @@ measurement. A6 and the 1% goal of §1 have not been measured.
   `cpuMs`, the memory and spill members and `overEstimate` are additions.
 - The `end` event can be read any number of times in the 60 seconds after the end, not
   once. At most 128 ended queries are kept.
+- §3.2 lets the caller's identity decide who reads a snapshot. The registry also records
+  the caller's view and access epoch when the query is sent. A reader needs the same view
+  under the same epoch, or a view of every quad, so narrowed grants do not leave an older
+  plan readable.
+- The planned tree and the operator ledger are charged to the query's memory budget before
+  they are allocated. The registry holds at most 32 MiB of ended queries, since their
+  queries have returned what they were charged.
+- A cursor that is closed or dropped before its end is `cancelled`. One whose consumer had
+  enough rows, such as an `ASK`, a `send` limit or a preview of the CLI, is `ok`. The
+  failure of a response replaces the outcome of its cursor.
+- A query with `provenance=why` refuses the header, because the provenance runs over
+  several queries of its own.
 - The snapshot of a caller with a limited view also leaves out the memory, spill and
   processor time, because the executed plan hides its counters from that caller.
 - The query text is in neither the list nor the snapshot. The plan names terms of the
   query, and only the owner and server administrators read it.
 - An eager kernel, such as a property path that materializes, reports the operators
   inside it when it has finished. They have rows and time and no memory or processor time.
-- `cpuMs` leaves out the work an operator gives to other threads.
+- `cpuMs` leaves out the work an operator gives to other threads. It is absent on platforms
+  without a clock of the thread's processor time, such as Windows, NetBSD and illumos.
 - A watched query is never run in place on the thread that accepted it, because that
   thread also serves its progress.
 
@@ -620,10 +634,12 @@ progress code, which has no model or rewrite in it.
 **Tests.** `progress_tests.rs` compares the counts of each operator with the executed plan
 for scans, filters, joins, sorts, groups, optional parts, unions, paths, `LIMIT` and
 `CONSTRUCT`. It also covers the fraction of a scan, the ledger's arithmetic, the hotspot of
-a slow filter, a reader on another thread, a spilling sort, each outcome, limited views and
-cached results. The router tests in `router_tests/auth/progress.rs` cover the event stream,
-the JSON snapshot, other callers, cancellation, ended queries and refused requests.
-`progress.test.ts` covers the merging of events, reconnection, the marks and the stop.
+a slow filter, a reader on another thread, a spilling sort, each outcome, abandoned
+cursors, the memory charge, limited views and cached results. The router tests in `router_tests/auth/progress.rs` cover the event stream,
+the JSON snapshot, other callers, narrowed grants, cancellation, ended queries, failed
+responses and refused requests. The tests of `state/running.rs` cover the bounds of the
+ended queries. `progress.test.ts` covers the merging of events, reconnection, the marks and
+the stop.
 `ui/tests/mock/live-plan.spec.ts` drives the query page, A18 and the server page with a
 scripted stream, and `ui/tests/e2e/live-plan.spec.ts` runs A1 and A7 against a
 server.

@@ -1073,6 +1073,13 @@ An authenticated caller owns its queries. An anonymous caller has no inventory, 
 server with access control only a server administrator can follow an anonymous query,
 under the ID that the response names.
 
+A plan and its counts tell of the data that the query read. The server records the view
+and the access policy that a query was sent under, and a caller reads its progress only
+with the same view under the same policy, or with a view that covers every quad of the
+dataset. After the caller's grants or the policy change, an active query keeps its entry
+without the plan and the counts and can still be cancelled, its stream answers `403` with
+the code `access-changed`, and an ended query answers `404`.
+
 `GET /$/running/{id}` with `Accept: application/json` returns the `RunningQuery` as it is
 at that moment. With `Accept: text/event-stream` it returns these events.
 
@@ -1081,13 +1088,24 @@ at that moment. With `Accept: text/event-stream` it returns these events.
 | `plan` | `id`, `registration`, `dataset`, `branch`, `startedAt` and the planned tree as `plan`. Sent once, before the first counts. |
 | `progress` | The members of `RunningQuery` from `nodes` on, with `elapsedMs`. `nodes` holds only the operators that changed since the last event. Sent every 250 ms while something changes. |
 | `end` | `id`, `outcome`, every operator, and the executed `plan`. The stream then closes. |
-| `error` | `error` and the code `access-changed`, when the caller lost access to the dataset. The stream then closes. |
+| `error` | `error` and the code `access-changed`, when the access policy or the caller's credential changed. The stream then closes. |
 
 A stream waits up to five seconds for a query that has not arrived, so it can be opened
 first. The query stays readable for 60 seconds after its end, with the state `ended` in
-JSON and an `end` event in a stream. The server keeps at most 128 ended queries, and the
-list `/$/running` shows none of them. A stream on a query without the header answers
-`409` with the code `no-progress`.
+JSON and an `end` event in a stream. The server keeps at most 128 ended queries, whose
+plans and counts take at most 32 MiB together, and drops the oldest first. The list
+`/$/running` shows none of them. A stream on a query without the header answers `409` with
+the code `no-progress`.
+
+`outcome` is that of the response. It is `ok` when the whole answer was written, also for
+an `ASK` or a `send` limit that needed only some of the rows, and `budget` when the
+response went over its size limit. A query that was cancelled, or whose client went away
+before the end, is `cancelled`.
+
+The planned tree and the counts of the operators are charged to the query's memory budget,
+so a query that has no room for them fails with `budget-exceeded`. Operators that the
+query adds while it runs are left out when the budget has no room for them, and the `end`
+event then has the planned tree when there is no room for the executed one.
 
 The operators have the IDs of the executed plan, and at the end their rows are the
 plan's `actualRows`. The time of a query is divided among its operators, so the `selfMs`
@@ -1102,6 +1120,8 @@ others counts for the nearest reported operator above them.
 
 A caller whose view hides graphs gets no `cpuMs`, memory, spill, `fraction` or
 `overEstimate`, as the executed plan hides its counters from the same caller.
+
+The header is not available with `provenance=why`, which answers `400`.
 
 A query with the header always runs on the server's query threads and names the patterns
 in its plan. A query without the header reads no extra clock.
