@@ -41,8 +41,24 @@ describe('the state of a profile', () => {
     expect(status(node()).state).toBe('measured');
     expect(status(node({}, [node({ complete: false })])).state).toBe('partial');
     expect(status(node({ actualRows: -1 }), false).state).toBe('estimate');
-    expect(status(node({ actualRows: -1 })).state).toBe('unavailable');
+    expect(status(node({ actualRows: -1, timeMs: 0 })).state).toBe('unavailable');
     expect(profileStatus(null, [], { executed: true }).state).toBe('unavailable');
+  });
+  it('agrees with the measures: unavailable only when none of them shows', () => {
+    const none = node({ actualRows: -1, timeMs: 0 });
+    for (const m of measuresOf(flatten(none)[0], true)) expect(m.measured).toBeNull();
+    const timed = node({ actualRows: -1, timeMs: 5 });
+    expect(status(timed)).toMatchObject({ state: 'partial' });
+    expect(status(timed).detail).toContain('no row counts');
+    expect(measure(timed, 'Total time').measured).toBe('5.0 ms');
+    const peak = node({ actualRows: -1, timeMs: 0, counters: { peakBytes: 2048 } });
+    expect(status(peak).state).toBe('partial');
+    expect(measure(peak, 'Memory').measured).toBe('2.0 KiB');
+    // a run that took no measurable time still has its rows
+    expect(measure(node({ timeMs: 0 }), 'Total time').measured).not.toBeNull();
+    // an incomplete time counts as partial beside complete rows
+    const cut = node({}, [node({ actualRows: -1, complete: false })]);
+    expect(status(cut).state).toBe('partial');
   });
   it('names the format of a plan it cannot read', () => {
     const s = profileStatus(node({ planFormat: 9 }), [], { executed: true });
@@ -162,6 +178,19 @@ describe('the components', () => {
     expect(body.match(/class="name[^>]*tabindex="0"/g)).toHaveLength(1);
     expect(body).toContain('aria-label="IndexScan, level 2, estimated 400 rows, measured 12,000');
     expect(body.match(/aria-pressed="true"/g)).toHaveLength(1);
+  });
+  it('says on the focused button whether a parent is open', () => {
+    const { body } = render(PlanView, { props: { plan } });
+    const names = body.match(/<button[^>]*class="name[^>]*>/g)!;
+    expect(names.map((b) => /aria-expanded="(\w+)"/.exec(b)?.[1])).toEqual([
+      'true',
+      undefined,
+      undefined,
+    ]);
+  });
+  it('shows no time for a node that reported none', () => {
+    const { body } = render(PlanView, { props: { plan: node({ actualRows: -1, timeMs: 0 }) } });
+    expect(body).toContain('time not reported');
   });
   it('shows a selected operator’s numbers and announces it', () => {
     const { body } = render(PlanProfile, {

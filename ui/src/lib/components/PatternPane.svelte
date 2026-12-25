@@ -50,6 +50,7 @@
     width as planWidth,
     type Overlay,
   } from '$lib/plan-pattern';
+  import { sameText } from '$lib/plan-pattern-link';
   import { LocalUnavailable, patternLocal, patternNow } from '$lib/fmt-wasm';
   import {
     announcement,
@@ -264,7 +265,7 @@
 
   /** The plan matched with the drawing, when the pane draws the text the plan is of. */
   const planLinked = $derived.by<Overlay | null>(() => {
-    if (!plan || planText == null || !answer || !drawn || error || planText !== drawnText)
+    if (!plan || planText == null || !answer || !drawn || error || !sameText(planText, drawnText))
       return null;
     try {
       return overlayOf(answer, drawn, plan, planExecuted);
@@ -276,7 +277,7 @@
   const planMatch = $derived(planNumbers ? planLinked : null);
   /** A plan is given but the text differs from the one that ran (A19). */
   const planStale = $derived(
-    planNumbers && !!plan && planText != null && !!drawn && planText !== drawnText,
+    planNumbers && !!plan && planText != null && !!drawn && !sameText(planText, drawnText),
   );
 
   /** The elements an operator's subtree reads: edges, their ends, chips, classes and joins. */

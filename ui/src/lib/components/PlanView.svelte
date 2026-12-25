@@ -3,7 +3,7 @@
   import { planFormatProblem, planOf, type CursorPlan, type PlanNode } from '$lib/api';
   import type { Severity } from '$lib/explain';
   import { misestimate as misestimateOf } from '$lib/plan-pattern';
-  import { partialNode, treeMove } from '$lib/plan-pattern-profile';
+  import { partialNode, reportedOf, treeMove } from '$lib/plan-pattern-profile';
   import { fmtCompact, fmtInt, fmtMs } from '$lib/format';
   import { shorten, type PrefixMap } from '$lib/rdf';
   import Icon from './Icon.svelte';
@@ -200,6 +200,8 @@
     if ('toggle' in move) toggle(move.toggle);
     else tree?.querySelector<HTMLElement>(`[data-node="${CSS.escape(move.focus)}"] .name`)?.focus();
   }
+  /** Whether the run reported a time for the node. */
+  const timed = (n: PlanNode) => reportedOf(n, executed).timeMs != null;
   /** What a screen reader says of a node after its operator. */
   function spokenNode(r: Flat): string {
     const n = r.node;
@@ -211,7 +213,7 @@
         n.actualRows < 0
           ? 'measured rows not reported'
           : `measured ${fmtInt(n.actualRows)}${partial(n) ? ', partial' : ''}`,
-        `own time ${fmtMs(r.self)}`,
+        timed(n) ? `own time ${fmtMs(r.self)}` : 'time not reported',
       );
     return parts.join(', ');
   }
@@ -321,6 +323,7 @@
                 aria-label="{r.node.operator}, {spokenNode(r)}"
                 aria-describedby="{uid}-keys"
                 aria-pressed={selected === r.id}
+                aria-expanded={r.hasKids ? !collapsed.has(r.id) : undefined}
                 onclick={() => onselect?.(r.id)}
                 onfocus={() => {
                   current = r.id;
@@ -370,8 +373,8 @@
                     title="Partial: counted until the query stopped">p</sup
                   >{/if}
               </span>
-              <span class="num">{fmtMs(r.self)}</span>
-              <span class="num faint">{fmtMs(r.node.timeMs)}</span>
+              <span class="num">{timed(r.node) ? fmtMs(r.self) : '—'}</span>
+              <span class="num faint">{timed(r.node) ? fmtMs(r.node.timeMs) : '—'}</span>
             {/if}
             <div
               class="bar"

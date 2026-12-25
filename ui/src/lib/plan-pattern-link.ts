@@ -50,6 +50,34 @@ export function merged(ranges: Range[]): Range[] {
   return out;
 }
 
+/**
+ * A text as the editor holds it, where every line ends in one `\n`. CodeMirror reads `\r\n`
+ * and a lone `\r` as line ends too.
+ */
+export const editorText = (text: string): string =>
+  text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text;
+
+/** Whether two texts are the same in the editor, whichever line ends they have. */
+export const sameText = (a: string, b: string): boolean =>
+  a === b || editorText(a) === editorText(b);
+
+/** An offset of the text in the editor's document, which drops the `\r` of each `\r\n`. */
+export function toEditor(text: string, offset: number): number {
+  if (!text.includes('\r')) return offset;
+  let dropped = 0;
+  for (let i = text.indexOf('\r\n'); i >= 0 && i < offset; i = text.indexOf('\r\n', i + 2))
+    dropped++;
+  return offset - dropped;
+}
+
+/** An offset of the editor's document in the text, the inverse of `toEditor`. */
+export function fromEditor(text: string, offset: number): number {
+  if (!text.includes('\r')) return offset;
+  let at = offset;
+  for (let i = text.indexOf('\r\n'); i >= 0 && i < at; i = text.indexOf('\r\n', i + 2)) at++;
+  return at;
+}
+
 /** Match a plan with the pattern of the text it is of. Throws for an unknown plan format. */
 export function linkPlan(
   answer: PatternOk,

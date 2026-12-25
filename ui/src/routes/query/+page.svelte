@@ -57,6 +57,7 @@
   import { selection } from '$lib/selection.svelte';
   import { brushEdits, composeEdits, VALUES_CAP, type Brush } from '$lib/facets';
   import type { AnyEdit } from '$lib/pattern-edits';
+  import { sameText } from '$lib/plan-pattern-link';
   import { PlanTrace } from '$lib/plan-pattern-trace.svelte';
   import { toSparql } from '$lib/rdf';
   import { lintCounts, lintSummary } from '$lib/lint-view';
@@ -374,7 +375,8 @@
   /** The plan of the active tab's outcome and the text it is of, when there is one: the
    * plan of a failed query while **Explain why** is open, the explanation when the Explain
    * view is open or there is no result's plan, since an Explain keeps the result of the run
-   * before it, and else the result's. */
+   * before it, and else the result's. A saved query's run has a plan but no text here, so its
+   * numbers show and nothing is highlighted. */
   const planSource = $derived.by(() => {
     const o = outcomes[activeId];
     if (!o) return null;
@@ -388,7 +390,7 @@
         header: `${typeof failed.commit === 'number' ? `commit ${failed.commit}` : 'the head'}${o.branch ? ` on ${o.branch}` : ''}`,
       };
     const explained = !!(o.explain?.plan && o.explainQuery);
-    const ran = !!(o.result?.meta?.plan && o.query);
+    const ran = !!o.result?.meta?.plan;
     if (explained && (o.view === 'explain' || !ran))
       return {
         kind: 'explain' as const,
@@ -401,7 +403,7 @@
       return {
         kind: 'result' as const,
         plan: o.result!.meta.plan!,
-        text: o.query!,
+        text: o.query ?? null,
         executed: true,
         header: resultHeader(o),
       };
@@ -422,15 +424,17 @@
     () => planSource,
     () => active.query,
   );
-  /** A plan tree is on screen, or its numbers are on the pattern. */
-  const planOpen = $derived(
-    !!planSource &&
-      (planOnPattern ||
-        planSource.kind === 'error' ||
-        // an error covers the tree of the run before it
-        (outcomes[activeId]?.status !== 'error' &&
-          ['plan', 'explain'].includes(outcomes[activeId]?.view ?? ''))),
-  );
+  /** The tree of the plan is on screen, or a pattern that draws its numbers. The switch
+   * alone is a preference, which outlives both. */
+  const planOpen = $derived.by(() => {
+    const o = outcomes[activeId];
+    if (!o || !planSource) return false;
+    if (planSource.kind === 'error' || (planOnPattern && patternShown)) return true;
+    // an error covers the views of the run before it
+    if (o.status === 'error') return false;
+    if (planSource.kind === 'explain') return o.view === 'explain';
+    return o.view === 'plan' || (o.view === 'pattern' && planOnPattern && !!o.query);
+  });
   const planFocus = $derived(planOpen ? (planHover ?? planPoint ?? planSel) : null);
   /** An operator chosen in the tree: its first pattern scrolls into view in the editor. */
   function selectOperator(id: string) {
@@ -4290,7 +4294,7 @@
             onplanselect={(id) => (planSel = id)}
             onplanhover={(id) => (planPoint = id)}
             onshowplan={showInPlan}
-            planSwitch={planSource && planSource.text === active.query
+            planSwitch={planSource?.text != null && sameText(planSource.text, active.query)
               ? { on: planOnPattern, set: (on) => (planOnPattern = on) }
               : null}
           />

@@ -4327,13 +4327,14 @@ showing zero. The peak memory of the whole query is shown apart from the operato
 | State | Meaning |
 |---|---|
 | **Measured** | The plan ran to its end. |
-| **Partial** | The query stopped early, so some counts are incomplete. |
+| **Partial** | The query stopped early, so some numbers are incomplete, or the server sent times or memory without row counts. |
 | **Estimate only** | The plan comes from **Explain** and did not run. |
-| **Unavailable** | The plan ran, but the server sent no measurements with it. |
+| **Unavailable** | The plan ran, but the server sent no rows, times or memory with it. |
 | **Stale** | The editor's text differs from the text the plan is of. The numbers stay and the marks in the editor go. |
 
 A pattern that the pane draws only as part of a locked block, such as one inside a
-`UNION`, is not marked by itself, and the strip counts it as not highlighted.
+`UNION`, is not marked by itself, and the strip counts it as not highlighted. A saved query runs from
+the text on the server, so its plan shows the numbers without marks.
 
 ## Lenses on the graph
 

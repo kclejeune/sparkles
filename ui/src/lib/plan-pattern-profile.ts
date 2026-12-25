@@ -8,9 +8,9 @@ import { ratioText, type Op } from './plan-pattern';
 
 /**
  * - `measured`: the plan ran to its end.
- * - `partial`: a failure or a stop cut some counts short.
+ * - `partial`: a failure or a stop cut some numbers short, or no row counts were sent.
  * - `estimate`: the plan did not run.
- * - `unavailable`: there is no plan this client can read, or it ran without counts.
+ * - `unavailable`: there is no plan this client can read, or it ran and reported nothing.
  */
 export type ProfileState = 'measured' | 'partial' | 'estimate' | 'unavailable';
 
@@ -28,10 +28,43 @@ export const partialNode = (n: PlanNode, executed: boolean): boolean =>
 
 const STATES: Record<ProfileState, [string, string]> = {
   measured: ['Measured', 'The rows and times are from the run.'],
-  partial: ['Partial', 'The query stopped early, so some counts are incomplete.'],
+  partial: ['Partial', 'The query stopped early, so some numbers are incomplete.'],
   estimate: ['Estimate only', 'The query did not run, so nothing was measured.'],
   unavailable: ['Unavailable', 'The server sent no measurements for this plan.'],
 };
+
+const NO_ROWS = 'The server sent times or memory for this plan, but no row counts.';
+
+const count = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+
+/** What a run reported for one operator: null where it sent nothing. */
+export type Reported = {
+  rows: number | null;
+  timeMs: number | null;
+  peakBytes: number | null;
+  spilledBytes: number | null;
+};
+
+/**
+ * The measurements of one operator, which the state of the profile, the strip and the tree
+ * all read. A time of zero without a row count is the plan's default and no measurement.
+ */
+export function reportedOf(n: PlanNode, executed: boolean): Reported {
+  if (!executed || n.skipped)
+    return { rows: null, timeMs: null, peakBytes: null, spilledBytes: null };
+  const rows = count(n.actualRows);
+  const time = count(n.timeMs);
+  return {
+    rows,
+    timeMs: rows == null && !time ? null : time,
+    // operators report memory only through their counters, and few of them do
+    peakBytes: count(n.counters?.peakBytes),
+    spilledBytes: count(n.counters?.spilledBytes) || null,
+  };
+}
+
+const anything = (r: Reported) => Object.values(r).some((v) => v != null);
 
 /** The state of a plan's numbers. `ops` is the plan flattened, empty when it is unreadable. */
 export function profileStatus(
@@ -40,13 +73,21 @@ export function profileStatus(
   o: { executed: boolean; stale?: boolean },
 ): ProfileStatus {
   const problem = plan ? planFormatProblem(plan) : 'The server did not return a plan.';
+  const reported = ops.map((x) => ({ node: x.node, r: reportedOf(x.node, o.executed) }));
   let state: ProfileState;
+  let why = problem;
   if (problem || !ops.length) state = 'unavailable';
   else if (!o.executed) state = 'estimate';
-  else if (!ops.some((x) => x.node.actualRows >= 0)) state = 'unavailable';
-  else state = ops.some((x) => partialNode(x.node, true)) ? 'partial' : 'measured';
+  else if (!reported.some((x) => anything(x.r))) state = 'unavailable';
+  else if (!reported.some((x) => x.r.rows != null)) {
+    state = 'partial';
+    why = NO_ROWS;
+  } else
+    state = reported.some((x) => x.node.complete === false && anything(x.r))
+      ? 'partial'
+      : 'measured';
   const [label, detail] = STATES[state];
-  return { state, stale: !!o.stale, label, detail: problem ?? detail };
+  return { state, stale: !!o.stale, label, detail: why ?? detail };
 }
 
 /** One measure of an operator. A null side was not sent, and a reason shows in its place. */
@@ -64,26 +105,15 @@ export type Measure = {
   partial?: boolean;
 };
 
-const count = (v: unknown): number | null =>
-  typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
-
 /** An operator's estimates and measurements side by side. */
 export function measuresOf(op: Op, executed: boolean): Measure[] {
   const n = op.node;
-  const ran = executed && !n.skipped;
+  const { rows, timeMs, peakBytes, spilledBytes } = reportedOf(n, executed);
   const missing = !executed ? 'did not run' : n.skipped ? 'skipped' : 'not reported';
   const est = count(n.estimatedRows);
-  const actual = ran ? count(n.actualRows) : null;
-  const time = (v: unknown) => {
-    const t = ran ? count(v) : null;
-    return t == null ? null : fmtMs(t);
-  };
-  // operators report memory only through their counters, and few of them do
-  const peak = ran ? count(n.counters?.peakBytes) : null;
-  const spilled = ran ? count(n.counters?.spilledBytes) : null;
   const memory = [
-    peak != null ? fmtBytes(peak) : null,
-    spilled ? `${fmtBytes(spilled)} spilled` : null,
+    peakBytes != null ? fmtBytes(peakBytes) : null,
+    spilledBytes != null ? `${fmtBytes(spilledBytes)} spilled` : null,
   ].filter((x) => x != null);
   const partial = partialNode(n, executed);
   // the planner estimates rows alone
@@ -92,14 +122,14 @@ export function measuresOf(op: Op, executed: boolean): Measure[] {
     {
       name: 'Rows',
       estimated: est == null ? null : `${n.estimateGuessed ? '~' : ''}${fmtInt(est)}`,
-      measured: actual == null ? null : fmtInt(actual),
+      measured: rows == null ? null : fmtInt(rows),
       unestimated: 'hidden',
       missing,
       ratio: ratioText(n, executed),
-      partial: partial && actual != null,
+      partial: partial && rows != null,
     },
-    { ...only, name: 'Own time', measured: time(n.timeMs) && fmtMs(op.self) },
-    { ...only, name: 'Total time', measured: time(n.timeMs) },
+    { ...only, name: 'Own time', measured: timeMs == null ? null : fmtMs(op.self) },
+    { ...only, name: 'Total time', measured: timeMs == null ? null : fmtMs(timeMs) },
     { ...only, name: 'Memory', measured: memory.length ? memory.join(', ') : null },
   ];
 }

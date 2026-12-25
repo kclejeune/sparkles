@@ -5,18 +5,28 @@ import type { CursorPlan, PlanNode } from './api';
 import { patternLocal, patternNow } from './fmt-wasm';
 import { MAX_TEXT, type PatternAnswer, type PatternOk, type Range } from './pattern';
 import { flatten, type Op } from './plan-pattern';
-import { linkPlan, operatorAt, rangesUnder, spansUnder, unmatchedOf } from './plan-pattern-link';
+import {
+  fromEditor,
+  linkPlan,
+  operatorAt,
+  rangesUnder,
+  sameText,
+  spansUnder,
+  toEditor,
+  unmatchedOf,
+} from './plan-pattern-link';
 import { profileStatus, type ProfileStatus } from './plan-pattern-profile';
 
 export type TraceSource = {
   plan: PlanNode | CursorPlan;
-  /** the text the plan is of */
-  text: string;
+  /** the text the plan is of, or null when the page does not have it (a saved query) */
+  text: string | null;
   executed: boolean;
 };
 
 type Parsed = { text: string; answer: PatternOk | null; problem: string | null };
 
+const NO_TEXT = 'This saved query ran from the server, so its patterns are not highlighted.';
 const NO_MODULE = "The formatter's browser module did not load, so the query is not highlighted.";
 
 function parsedOf(text: string, a: PatternAnswer): Parsed {
@@ -86,7 +96,7 @@ export class PlanTrace {
   });
 
   /** The editor holds another text than the plan's. */
-  stale = $derived.by(() => this.#text != null && this.#text !== this.#current());
+  stale = $derived.by(() => this.#text != null && !sameText(this.#text, this.#current()));
 
   status = $derived.by<ProfileStatus>(() => {
     const s = this.#source();
@@ -94,7 +104,10 @@ export class PlanTrace {
   });
 
   /** Why no pattern can be highlighted at all, or null. */
-  problem = $derived.by(() => (this.#parsed?.text === this.#text ? this.#parsed!.problem : null));
+  problem = $derived.by(() => {
+    if (this.#source() && this.#text == null) return NO_TEXT;
+    return this.#parsed?.text === this.#text ? (this.#parsed?.problem ?? null) : null;
+  });
 
   op(id: string | null): Op | null {
     return id == null ? null : (this.#byId.get(id) ?? null);
@@ -102,7 +115,13 @@ export class PlanTrace {
 
   /** What to mark in the editor: nothing once its text differs from the plan's. */
   marks(id: string | null): Range[] {
-    return id != null && this.#link && !this.stale ? rangesUnder(this.#link, id) : [];
+    const text = this.#text;
+    if (id == null || text == null || !this.#link || this.stale) return [];
+    // the parser's offsets are of the text that ran, which can have other line ends
+    return rangesUnder(this.#link, id).map((r) => ({
+      from: toEditor(text, r.from),
+      to: toEditor(text, r.to),
+    }));
   }
 
   /** How many elements of the query the operator evaluates, or null when it is not known. */
@@ -117,6 +136,8 @@ export class PlanTrace {
 
   /** The operator of the element at a place in the editor, or null. */
   at(offset: number): string | null {
-    return this.#link && !this.stale ? operatorAt(this.#link, offset) : null;
+    const text = this.#text;
+    if (text == null || !this.#link || this.stale) return null;
+    return operatorAt(this.#link, fromEditor(text, offset));
   }
 }
