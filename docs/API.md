@@ -1020,7 +1020,7 @@ start again with each of them.
 |---|---|---|
 | Backup repository tasks (`backup-*`) | Bytes uploaded or downloaded, manifests read, blobs checked or deleted, and backups copied | Planning, listing blobs, publishing the manifest and the check after a restore |
 | `backup` | Quads written | Finishing the file |
-| `compact` and rebases of a snapshot | Quads read and rows merged by a full compaction, and quads of a rebase | Partial compactions, statistics and publication |
+| `compact` and rebases of a snapshot | Rows merged by a full compaction of a `flat` index, and quads of a rebase | Partial compactions, compactions of `partitioned` and `lsm` indexes, statistics and publication |
 | `clone` | Quads or bytes copied | Full-text index and publication |
 | `text-rebuild`, `geo-index` and vector index builds | Quads or vectors indexed | None |
 | `algo-run` with a write | Batches written | The computation of the algorithm |
