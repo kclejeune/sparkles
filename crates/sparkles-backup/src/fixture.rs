@@ -169,7 +169,8 @@ pub fn backup_files(root: &Path) -> Vec<(String, FileKind)> {
 }
 
 /// Back up the closed database `root` as `name` by laying out its blobs and manifest
-/// directly (every file stored whole, as pieces).
+/// directly (every file stored whole, as pieces). The manifest records the index format
+/// of the generation, which a compaction can change.
 pub async fn put_backup(repo: &Repository, root: &Path, name: &str) -> Manifest {
     let (id, head) = {
         let s = Store::open(root, StoreOptions::default()).unwrap();
@@ -179,6 +180,13 @@ pub async fn put_backup(repo: &Repository, root: &Path, name: &str) -> Manifest 
         .unwrap()
         .trim()
         .to_string();
+    let meta = std::fs::read(root.join(&generation).join("meta.json")).unwrap();
+    let meta = sparkles_core::builder::parse_index_meta(&meta, &generation, None).unwrap();
+    let requires = if meta.format_version == 7 {
+        vec!["delta-runs/1".to_string()]
+    } else {
+        Vec::new()
+    };
     let t0 = crate::now_rfc3339();
     let mut stats = ManifestStats::default();
     let mut files = Vec::new();
@@ -239,8 +247,8 @@ pub async fn put_backup(repo: &Repository, root: &Path, name: &str) -> Manifest 
         },
         commit: ManifestCommit::from(&head),
         generation,
-        index_format: sparkles_core::builder::FORMAT_VERSION,
-        index_features: Vec::new(),
+        index_format: meta.format_version,
+        index_features: meta.features,
         created: t0,
         completed: crate::now_rfc3339(),
         millis: 1,
@@ -260,7 +268,7 @@ pub async fn put_backup(repo: &Repository, root: &Path, name: &str) -> Manifest 
         },
         encryption: None,
         branches_omitted: 0,
-        requires: Vec::new(),
+        requires,
     };
     put_manifest(repo, &m).await;
     m
