@@ -56,7 +56,12 @@ const summaries = new Map([
   ["Cold query", "Prefetching and read hints prepare data for a cold query."],
   ["Raw Run Records", "The catalog identifies the raw records behind generated results and manual reports."],
   ["Museum sources and passages", "Deterministic source assessment, claim review, valid-time and last-support checks stay separate from optional model-backed retrieval and generation."],
-  ["ops:ledger-db", "Checkout depends on billing-api, which depends on ledger-db, a PII store. Shared IRIs join the triples into one graph."],
+  ["Asserted Facts (RDF Graphs)", "Asserted RDF facts and OWL axioms feed the reasoner to produce derived facts, proof trees, and contradiction checks alongside SPARQL queries and shape validation."],
+  ["Subject (Source Node)", "An RDF triple links a subject node through a directed predicate label to an object node or literal value."],
+  ['checkout["ops:checkout"] -->|"rdf:type"| service["ops:Service"]', "Checkout depends on billing-api, which depends on ledger-db, a PII store. Shared IRIs join the triples into one graph."],
+  ["Named graph: ops:telemetry-feed", "The default graph stores the platform catalog while the named graph ops:telemetry-feed isolates the alias link and active incident from live telemetry."],
+  ["SPARQL pattern", "Evaluating a triple pattern matches its fixed subject and predicate against stored edges and binds the variable ?dep to each matching target node."],
+  ["Asserted facts across graphs", "OWL 2 RL combines the default catalog with the telemetry alias via transitivity to infer ops:RequiresHumanApproval, which then conflicts with an asserted ops:AutoDeployEligible claim."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.

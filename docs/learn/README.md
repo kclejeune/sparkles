@@ -1,133 +1,119 @@
 ---
-description: Why formal graphs matter for evolving software and agent memory, and a three-part path through RDF 1.2, SPARQL, OWL reasoning, and SHACL validation in Sparkles.
+description: What a semantic graph is, why W3C standards matter for evolving knowledge, and a three-part path through RDF 1.2, SPARQL, OWL reasoning, and SHACL validation in Sparkles.
 ---
 
-# Learn the Semantic Web with Sparkles
+# The Semantic Web with Sparkles
 
-An operations assistant is asked whether `refund-worker` is safe to auto-deploy. The
-service catalog lists `refund-worker` as depending on `payments-gateway`, with no mention of
-sensitive customer data. A separate telemetry feed records that `payments-gateway` is an
-alias for `billing-api`, and the catalog records that `billing-api` queries `ledger-db`, a
-customer PII database. Answering that one question safely requires connecting facts across
-sources, resolving aliases, and catching a conflicting auto-deploy policy before the
-deployment runs.
+A graph models entities as nodes and relationships as directed, labeled edges. Connections
+are stored as first-class records beside the entities they link, so new facts and multi-hop
+relationships join directly without foreign-key tables or custom join code.
 
-The Semantic Web is a stack of open W3C standards built for that kind of multi-source
-knowledge problem. Rather than packing records into isolated schemas or raw text chunks, it
-represents facts as a directed labeled graph with globally unique names, a pattern-matching
-query language, and machine-checkable logical rules.
+The Semantic Web builds a stack of open W3C standards on top of that graph model. Global
+identifiers prevent name collisions across sources, shared vocabularies store meaning beside
+the data, a pattern language queries paths of any depth, and logical rules turn domain
+policy into checked deductions and structural validation.
 
-This track teaches the stack from the ground up for readers with a math or computer science
-background and no prior Semantic Web familiarity. Every piece of syntax, prefix shorthand,
-and standard predicate is defined the first time it appears, and every example runs locally
-against the `sparkles` binary without a server or language model.
+This track is written for readers with a math or computer science background and no prior
+Semantic Web familiarity. Every piece of syntax, prefix shorthand, and standard predicate is
+defined on first use, and every command runs locally against the `sparkles` binary without a
+server or language model.
 
-## Why graphs, and why the Semantic Web
+## Graphs and the Semantic Web
 
-A graph models entities as nodes and relationships as directed labeled edges. Many data
-structures look like graphs, yet ordinary databases and retrieval pipelines hit predictable
-walls once knowledge crosses team or tool boundaries, especially when autonomous agents read
-and write shared state.
+Ordinary databases and retrieval pipelines work well inside one schema or one document
+collection, then hit predictable walls once operational knowledge crosses team, tool, or
+agent boundaries.
 
-### Where relational tables hit walls
+### Limits of relational tables
 
-Relational tables work well when one application owns a stable schema and uniform rows.
-They resist the messy edge cases of evolving operational knowledge.
+- **Local keys collide:** an auto-increment ID in a billing table means nothing in an
+  incident tracker or wiki without hand-built reconciliation tables.
+- **Schema changes lag behind new facts:** recording a legacy service alias or an audit
+  citation on one dependency edge forces migrations or untyped JSON columns.
+- **Variable-depth traversal stays awkward:** finding transitive dependencies requires
+  recursive queries that every caller must write and maintain.
 
-- **Local keys collide across sources.** An auto-increment `service_id = 42` in a billing
-  database means nothing to an incident tracker or an architecture wiki without a hand-built
-  reconciliation table.
-- **Schema changes lag behind new facts.** Recording that one service depends on a legacy
-  alias, or attaching an audit citation to a single dependency edge, forces migrations or
-  untyped JSON columns.
-- **Variable-depth traversal stays awkward.** Finding every service that transitively
-  depends on a regulated database requires recursive common table expressions that every
-  query author must write and maintain.
+### Limits of raw vector stores
 
-### Where raw vector stores hit walls
+- **Similarity is not entailment:** top-k text retrieval does not reliably chain facts split
+  across an ownership catalog, a telemetry feed, and a deployment policy.
+- **Answers carry no proof:** a language model reading snippets produces guesses that are
+  hard to verify across prompts and silent when a newer fact overrides an older one.
+- **Contradictions go unnoticed:** two passages can assert opposite policies for the same
+  service without raising an error before an automated action runs.
 
-Vector indexes excel at finding text passages with similar wording or topic. They are poor
-substitutes for structured memory when correctness matters.
+### The Semantic Web stack
 
-- **Similarity is not entailment.** Retrieving top-k chunks around a service name does not
-  reliably chain three facts across separate documents, such as an ownership catalog, a
-  service-mesh alias, and a deployment policy.
-- **Answers carry no formal proof.** A language model reading retrieved snippets can guess
-  that a service touches sensitive customer data, yet that guess is hard to verify, hard to
-  reproduce across prompts, and silent when a newer fact overrides an older one.
-- **Contradictions go unnoticed.** Two passages in a vector store can assert opposite
-  policies about the same service without raising an error before an agent acts.
+Four W3C layers address those gaps together. RDF, SPARQL, RDFS, OWL, and SHACL are W3C
+Recommendations, and ShEx is a W3C Community Group specification.
 
-### What formal graphs and semantics unlock
+```mermaid
+flowchart LR
+    data["Asserted Facts (RDF Graphs)"] --> reasoner["Reasoner (RDFS / OWL)"]
+    vocab["Vocabulary and Axioms"] --> reasoner
+    reasoner --> derived["Derived Facts and Proofs"]
+    reasoner --> checks["Contradiction Checks"]
+    data --> query["SPARQL Queries"]
+    derived --> query
+    data --> shapes["SHACL / ShEx Validation"]
+    derived --> shapes
+```
 
-The Semantic Web addresses those three gaps with four interlocking layers. RDF, SPARQL,
-RDFS, OWL, and SHACL are W3C Recommendations, and ShEx is a W3C Community Group
-specification.
+Asserted graphs and domain axioms feed the same engine, so queries and validation see both
+explicit facts and their logical consequences.
 
-- **RDF gives facts global identity and mergeability.** Every statement is an atomic edge
-  linking a subject, a predicate, and an object. Naming resources with globally scoped
-  identifiers means two independent feeds that name the same service connect automatically
-  when loaded into one store, while named graphs and statement annotations preserve which
-  source made each claim.
-- **SPARQL queries patterns and paths across sources.** Queries match graph patterns with
-  variables, follow paths of arbitrary length, isolate or combine named sources, and edit
-  the graph atomically. In Sparkles, every commit is versioned, so queries can also compare
-  current answers against historical snapshots.
-- **RDFS and OWL turn domain policy into checked deductions.** Domain rules live in the
-  graph beside the data. A reasoner derives implied edges deterministically, produces a
-  step-by-step proof tree for supported conclusions, and reports logical contradictions with
-  a non-zero diagnostic exit status so a caller can halt before acting on stale or
-  conflicting beliefs.
-- **SHACL and ShEx verify that required fields are present.** Shapes declare structural
-  contracts over a graph, returning validation reports that identify failing nodes — and the
-  failing path when a constraint specifies one — and rejecting non-conforming writes before
-  commit when configured as a write guard or merge gate.
+- **RDF:** stores every statement as an atomic edge with global identifiers, merging
+  independent feeds automatically while named graphs and annotations preserve provenance.
+- **SPARQL:** matches graph patterns with variables, follows paths of arbitrary length,
+  scopes reads across named graphs, updates atomically, and queries historical commits in
+  Sparkles.
+- **RDFS and OWL:** store domain rules as triples beside the data so a reasoner derives
+  implied edges deterministically, prints step-by-step proofs, and exits non-zero on
+  contradictions.
+- **SHACL and ShEx:** verify closed-world structural contracts, returning reports with each
+  failing node and constraint path and blocking invalid writes when enabled as a guard.
 
-## The motivating scenario
+## The running example
 
-All three pages follow the operations assistant scenario introduced above, tracking
-services, owners, dependencies, live telemetry, and deployment policies.
+All three pages follow an operations assistant managing a local store named `ops-memory`
+with services, dependencies, live telemetry, and deployment policy. In the platform catalog,
+`checkout` depends on `billing-api`, which queries `ledger-db`, a customer personally
+identifiable information (PII) store.
 
-In the platform catalog, `checkout` depends on `billing-api`, and `billing-api` depends on
-`ledger-db`, a database holding customer personally identifiable information (PII). Another
-service, `refund-worker`, has no documented runbook and depends on `payments-gateway`. In a
-separate live telemetry feed, the service mesh records that `payments-gateway` is an alias
-for `billing-api`, alongside an active incident.
+Another catalog service, `refund-worker`, lacks a documented runbook and depends on
+`payments-gateway`. In a separate telemetry feed, the service mesh records an active
+incident and links `payments-gateway` as an alias for `billing-api`.
 
-Nobody manually tagged `refund-worker` as touching PII. Over the next three pages, the
-assistant loads both sources into one graph, queries multi-hop dependencies and historical
-snapshots, derives via formal reasoning that `refund-worker` requires human deployment
-approval, prints the proof chain crossing both graphs, flags a conflicting auto-deploy
-assertion with a non-zero diagnostic exit status so a deployment step can halt before
-acting, and catches the missing runbook. Rejecting an invalid write before it commits
-requires configuring a write guard or merge gate.
+No catalog entry tags `refund-worker` as touching PII. Across the three lessons, Sparkles
+loads both sources into one graph, queries multi-hop paths and past snapshots, derives that
+`refund-worker` requires human deployment approval, prints the cross-graph proof, flags a
+conflicting auto-deploy write with a non-zero exit status, and catches the missing runbook.
+Blocking non-conforming writes before commit requires a configured write guard or merge
+gate.
 
 ## The learning path
 
-The three pages move from this deployment problem to concrete syntax and commands, layering
-one concept at a time until the complete agent-memory workflow runs end to end.
+Each lesson builds on the previous one until the complete operations workflow runs end to
+end:
 
-1. **[RDF graphs](rdf-graphs.md)** starts from plain subject-predicate-object statements with
-   full identifiers, introduces prefix shorthand from scratch, explains all four RDF 1.2 term
-   kinds and named graphs, provides a cheat sheet of standard predicates, and maps out the
-   vocabulary stack from RDF and RDFS through SKOS, OWL, and upper ontologies.
-2. **[SPARQL](sparql.md)** queries and updates the operations graph from simple triple
-   patterns through filters, optional edges, unions, property paths, named graphs,
-   aggregates, multi-resource `DESCRIBE`, `CONSTRUCT`, atomic updates, time travel, and
-   Sparkles search extensions.
-3. **[Ontologies and reasoning](ontologies-and-reasoning.md)** turns deployment policy into
-   OWL axioms, materializes inferred facts with step-by-step proofs, catches a contradictory
-   agent write before action, contrasts open-world reasoning with closed-world SHACL
-   validation, and maps out when to choose RDFS, OWL 2 RL, EL, QL, DL, or SWRL.
+1. **[RDF graphs](rdf-graphs.md):** builds triples from full identifiers, introduces Turtle
+   prefixes, all four RDF 1.2 term kinds, statement annotations, named graphs, common
+   predicates, and the vocabulary stack.
+2. **[SPARQL](sparql.md):** queries and updates the graph from basic triple patterns through
+   filters, optional edges, unions, property paths, named graphs, aggregates, `CONSTRUCT`,
+   `DESCRIBE`, atomic updates, snapshots, and search extensions.
+3. **[Ontologies and reasoning](ontologies-and-reasoning.md):** turns deployment policy into
+   OWL axioms, materializes inferred facts with proofs, catches a contradictory write,
+   contrasts open-world reasoning with SHACL validation, and compares RDFS, OWL 2 profiles,
+   and SWRL.
 
-Every command requires only the `sparkles` CLI run from an empty working directory. See
-[Source build](../get-started/install.md#source-build) if `sparkles` is not yet
-installed.
+Every command requires only the `sparkles` CLI in an empty working directory. See
+[Source build](../get-started/install.md#source-build) if `sparkles` is not installed.
 
-## Where to go next
+## Next steps
 
 - The [museum catalog tutorial](../examples/museum/README.md) applies branches, write-time
-  SHACL guards, cited claim replacement, and snapshot comparisons to a disputed attribution.
+  SHACL guards, cited claim replacement, and snapshot diffs to a disputed attribution.
 - [AI and agents](../ai/README.md#mcp-server) covers the Sparkles MCP server, cited
   [agent memory](../ai/README.md#agent-memory), and
   [questions in plain language](../ai/README.md#questions-in-plain-language) grounded in
