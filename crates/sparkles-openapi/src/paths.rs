@@ -588,6 +588,10 @@ fn protocol(p: &mut Paths) {
             .errors(&[403, 405]),
     );
     let warn_hdr = headers! { "Sparkles-License-Warning": license_warning() };
+    let read_hdr = headers! {
+        "Sparkles-License-Warning": license_warning(),
+        "Sparkles-Read-Receipt": read_receipt_header(),
+    };
     p.add(
         op(
             HEAD,
@@ -605,10 +609,11 @@ fn protocol(p: &mut Paths) {
             "gspGraph",
             "gspDefault",
             "at",
+            "receipt",
             "ifNoneMatch",
             "licensePolicy",
         ])
-        .resp_h("200", "The headers of the read.", None, warn_hdr.clone())
+        .resp_h("200", "The headers of the read.", None, read_hdr)
         .resp_h("304", "Not modified.", None, warn_hdr)
         .errors(&[403]),
     );

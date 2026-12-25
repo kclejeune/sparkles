@@ -33946,6 +33946,8 @@ export interface operations {
                 default?: components["parameters"]["gspDefault"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
             };
             header?: {
                 /** @description Entity tags, or `*`. */
@@ -33966,6 +33968,8 @@ export interface operations {
                 headers: {
                     /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
                     "Sparkles-License-Warning"?: "license-policy-warning";
+                    /** @description A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change. */
+                    "Sparkles-Read-Receipt"?: string;
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -36109,6 +36113,8 @@ export interface operations {
                 version?: number;
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
             };
             header?: {
                 /** @description Run only the saved read with this digest. A mismatch or an update returns 412. */
@@ -36131,6 +36137,8 @@ export interface operations {
                 headers: {
                     /** @description The version run. */
                     "Sparkles-Query-Version"?: number;
+                    /** @description A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change. */
+                    "Sparkles-Read-Receipt"?: string;
                     [name: string]: unknown;
                 };
                 content: {

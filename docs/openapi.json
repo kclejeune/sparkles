@@ -78305,6 +78305,9 @@
             "$ref": "#/components/parameters/at"
           },
           {
+            "$ref": "#/components/parameters/receipt"
+          },
+          {
             "$ref": "#/components/parameters/ifNoneMatch"
           },
           {
@@ -78321,6 +78324,12 @@
                   "enum": [
                     "license-policy-warning"
                   ],
+                  "type": "string"
+                }
+              },
+              "Sparkles-Read-Receipt": {
+                "description": "A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change.",
+                "schema": {
                   "type": "string"
                 }
               }
@@ -84379,6 +84388,9 @@
           },
           {
             "$ref": "#/components/parameters/timeout"
+          },
+          {
+            "$ref": "#/components/parameters/receipt"
           }
         ],
         "responses": {
@@ -84469,6 +84481,12 @@
                 "description": "The version run.",
                 "schema": {
                   "type": "integer"
+                }
+              },
+              "Sparkles-Read-Receipt": {
+                "description": "A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change.",
+                "schema": {
+                  "type": "string"
                 }
               }
             }
