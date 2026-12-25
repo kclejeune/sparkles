@@ -48,6 +48,7 @@ pub mod reload;
 pub mod remote;
 pub mod replication;
 pub mod resources;
+pub mod scheme;
 pub mod server_memory;
 pub mod settings;
 #[cfg(feature = "shacl")]

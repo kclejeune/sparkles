@@ -267,19 +267,6 @@ impl Accept for TlsListener {
     }
 }
 
-/// Requests that arrived over TLS say so to the code that derives the scheme from
-/// `X-Forwarded-Proto` (cookie attributes, the server's own origin, external URLs):
-/// the header is set to `https` unless a proxy in front already set it.
-pub async fn mark_https(mut req: axum::extract::Request) -> axum::extract::Request {
-    if !req.headers().contains_key("x-forwarded-proto") {
-        req.headers_mut().insert(
-            "x-forwarded-proto",
-            axum::http::HeaderValue::from_static("https"),
-        );
-    }
-    req
-}
-
 fn report(what: &str, result: Result<()>) {
     match result {
         Ok(()) => tracing::info!(target: "sparkles::tls", "{what} reloaded"),
@@ -396,15 +383,8 @@ mod tests {
                 axum::routing::get(
                     |axum::extract::ConnectInfo(p): axum::extract::ConnectInfo<Peer>,
                      req: axum::extract::Request| async move {
-                        format!(
-                            "{:?} {} {}",
-                            req.version(),
-                            p.tcp_addr().is_some(),
-                            req.headers()
-                                .get("x-forwarded-proto")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("-")
-                        )
+                        let tls = matches!(p, Peer::Tls(..));
+                        format!("{:?} {tls}", req.version())
                     },
                 ),
             )
@@ -415,8 +395,7 @@ mod tests {
                         p.client_cert().map_or("none".into(), |c| c.cert.subject())
                     },
                 ),
-            )
-            .layer(axum::middleware::map_request(mark_https));
+            );
         tokio::spawn(async move {
             crate::transport::serve(l, app, limits, stats, std::future::pending())
                 .await
@@ -457,10 +436,10 @@ mod tests {
         let r = client(false).get(&url).send().await.unwrap();
         assert_eq!(r.version(), reqwest::Version::HTTP_11);
         assert_eq!(peer_cert(&r), der(CERT_A).to_vec());
-        assert_eq!(r.text().await.unwrap(), "HTTP/1.1 true https");
+        assert_eq!(r.text().await.unwrap(), "HTTP/1.1 true");
         let r = client(true).get(&url).send().await.unwrap();
         assert_eq!(r.version(), reqwest::Version::HTTP_2);
-        assert_eq!(r.text().await.unwrap(), "HTTP/2.0 true https");
+        assert_eq!(r.text().await.unwrap(), "HTTP/2.0 true");
         // a renewal: new connections get the new certificate
         std::fs::write(&cert, CERT_B).unwrap();
         std::fs::write(&key, KEY_B).unwrap();

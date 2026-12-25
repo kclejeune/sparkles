@@ -176,10 +176,15 @@ key, is logged as an error, and the server keeps the pair it has. Connections th
 open keep their certificate. Handshakes run beside the accept loop, at most 1024 at once
 and each for at most 10 seconds, so slow clients cannot hold up others.
 
-Over TLS, the server sets `X-Forwarded-Proto: https` on requests that do not carry the
-header, so session cookies get `Secure` and the `__Host-` prefix, and origin checks see
-`https`. The `--metrics-addr` listener and `--unix-socket` stay plain HTTP, and
-`--tls-cert` cannot be combined with `--unix-socket`.
+Requests to this listener always count as `https`, whatever `X-Forwarded-Proto` they carry.
+Session cookies therefore get `Secure` and the `__Host-` prefix, and origin checks see
+`https`. `--hsts-max-age 31536000` adds `Strict-Transport-Security` to every response of the
+listener, errors included, so that browsers use only HTTPS for the host for a year. It is
+off by default because browsers remember it, and `--hsts-max-age 0` makes them forget it.
+The header covers one host name and not its subdomains.
+
+The `--metrics-addr` listener and `--unix-socket` stay plain HTTP, and `--tls-cert` cannot
+be combined with `--unix-socket`.
 
 #### TLS profiles
 
@@ -321,6 +326,28 @@ module runs as code inside the process, so it must come from a trusted source. A
 that cannot be used from several threads is refused. RSA, P-256 and P-384 keys on a card
 are supported on Unix. The `pkcs11` Cargo feature is on by default in the `sparkles` binary
 and off in the Rust client crate.
+
+### Behind a proxy
+
+When a reverse proxy terminates TLS, the server learns the scheme from `X-Forwarded-Proto`.
+It reads the header only from a trusted proxy, because any client can send one. A proxy is
+trusted when `--rate-limit-trusted-proxy`, `trustedProxies` in the rate limit configuration
+or `proxy.trusted` in the auth configuration names its address, or `unix` for the Unix
+socket.
+
+```sh
+sparkles serve --unix-socket /run/sparkles/http.sock --rate-limit-trusted-proxy unix \
+  --auth-config /etc/sparkles/auth.toml --loc wiki=db/wiki
+```
+
+When the header holds several values, the last one counts. The proxy should overwrite the
+header, as nginx does with `proxy_set_header X-Forwarded-Proto $scheme`. From any other peer
+the server ignores the header and logs a warning once. `server.public_url` in the auth
+configuration takes precedence over the header.
+
+Without either setting, session cookies are not marked `Secure`, and service descriptions
+and graph names use `http`. HSTS belongs in the proxy's configuration in this case, since
+`--hsts-max-age` applies only to `--tls-cert`.
 
 ### Connection limits
 
@@ -495,8 +522,9 @@ Fuseki's direct Graph Store naming, where the request URL names the graph, is of
 default. `sparkles serve --gsp-direct-naming` turns it on for every dataset, so that
 `curl -X PUT -H 'Content-Type: text/turtle' --data-binary @g.ttl
 http://localhost:3030/ds/graphs/one` writes the graph
-`<http://localhost:3030/ds/graphs/one>`. Behind a proxy, the graph IRI takes its scheme
-and host from `X-Forwarded-Proto` and `X-Forwarded-Host`.
+`<http://localhost:3030/ds/graphs/one>`. Behind a [trusted proxy](#behind-a-proxy), the
+graph IRI takes its scheme from `X-Forwarded-Proto`. It takes its host from
+`X-Forwarded-Host` when a request carries one.
 
 Use `--gsp-direct-naming=books=read` to restrict direct naming to reads on
 `books`. A write through that route returns `405`. Repeat the flag for other
@@ -692,6 +720,7 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 | `--tls-client-crl PATH` | | Check client certificates against this CRL file or directory. Repeat for more. |
 | `--tls-client-crl-mode MODE` | `require` | `best-effort` accepts a certificate whose issuer has no current CRL. |
 | `--tls-client-min-rsa-bits N` | `3072` | The smallest RSA key in a client's chain, at least 2048. |
+| `--hsts-max-age SECS` | off | With `--tls-cert`, send `Strict-Transport-Security` with this `max-age` on every response. |
 | `--cors-origin ORIGIN` | none | Allow this browser origin. Repeat for additional origins and review the [access implications](#network-exposure). |
 
 #### Connections
@@ -826,7 +855,7 @@ grandfather baseline can retain existing violations.
 |---|---|---|
 | `--rate-limit SPEC` | off (`preauth=30/min,burst=60` with `--auth-config`) | Limit a request class per client, for example `query=100/s,burst=200,concurrency=64` or `auth=10/min,burst=5`. `preauth=…` limits authentication failures per address before credentials are checked. Repeatable; see [API.md](API.md), Rate limiting. |
 | `--rate-limit-config FILE` | | JSON rate-limit configuration, re-read on SIGHUP. `--rate-limit` applies on top. |
-| `--rate-limit-trusted-proxy CIDR` | | Trust client addresses from this proxy. List only proxies that overwrite or append to `X-Forwarded-For`. Repeat as needed or use `unix` for the socket. |
+| `--rate-limit-trusted-proxy CIDR` | | Trust client addresses and [`X-Forwarded-Proto`](#behind-a-proxy) from this proxy. List only proxies that overwrite or append to `X-Forwarded-For`. Repeat as needed or use `unix` for the socket. |
 | `--rate-limit-trusted-proxy-header H` | `x-forwarded-for` | The one header in which trusted proxies name the client: `x-forwarded-for` or `forwarded` (RFC 7239). The other is ignored. |
 
 #### Outbound requests and remote caches

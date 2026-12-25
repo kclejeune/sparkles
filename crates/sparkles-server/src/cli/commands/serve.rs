@@ -1867,7 +1867,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         };
         #[cfg(feature = "tls")]
         if let Some(l) = tls {
-            let app = app.layer(axum::middleware::map_request(tls::mark_https));
+            let app = match tls_args.hsts_max_age {
+                Some(max_age) => sparkles_runtime::scheme::with_hsts(app, max_age),
+                None => app,
+            };
             let serve = transport::serve(l, app, limits, stats, shutdown);
             let drained = shutdown::drain(serve, draining, grace).await?;
             if drained == shutdown::Drained::GraceElapsed {

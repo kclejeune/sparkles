@@ -1559,12 +1559,13 @@ TLS and sessions. Grants and their evaluation are unchanged.
   fast enough for ACME renewals, which happen days before expiry. Each new connection
   gets the current pair through a certificate resolver, and open connections keep theirs.
 - The accept loop never waits for a handshake. Each handshake runs in its own task, at
-  most 1024 at once and for at most 10 seconds, and finished connections reach axum
-  through a channel. A client that opens connections and never sends a ClientHello
+  most 1024 at once and for at most 10 seconds, and finished connections reach the
+  server through a channel. A client that opens connections and never sends a ClientHello
   therefore delays nobody.
-- Code that derives the scheme reads `X-Forwarded-Proto`. Over TLS the server sets that
-  header to `https` when it is absent, so cookies get `Secure` and `__Host-`, and the
-  server's own origin is `https`. HTTP/2 requests carry their host as `:authority`, so the
+- Code that derives the scheme reads `X-Forwarded-Proto`, which the router settles before
+  anything reads it. Over the server's own TLS the header is always `https`, so cookies get
+  `Secure` and `__Host-`, and the server's own origin is `https`. A trusted proxy names the
+  scheme otherwise, and the router removes the header when any other peer sent it. HTTP/2 requests carry their host as `:authority`, so the
   router copies it into `Host` when `Host` is absent, and the origin and host checks see
   it for both versions.
 - `--unix-socket` and `--metrics-addr` stay plain HTTP, and `--tls-cert` with

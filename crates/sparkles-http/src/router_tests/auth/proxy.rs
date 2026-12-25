@@ -130,6 +130,19 @@ async fn admission_and_precedence() {
     assert_eq!(who["principal"]["kind"], "anonymous");
 }
 
+/// The proxies that name the user also name the scheme, without a rate limit's list.
+#[tokio::test]
+async fn trusted_proxies_name_the_scheme() {
+    use sparkles_runtime::{auth::trusted_proxy, ratelimit::PeerAddr};
+    let s = proxy_server();
+    let trusts = |ip: &str| trusted_proxy(&s.state, PeerAddr::Ip(ip.parse().unwrap()));
+    assert!(trusts("127.0.0.1"));
+    assert!(!trusts("127.0.0.2"));
+    assert!(trusted_proxy(&s.state, PeerAddr::Unix));
+    let plain = build_extra("");
+    assert!(!trusted_proxy(&plain.state, PeerAddr::Unix));
+}
+
 #[test]
 fn proxy_configuration_errors_and_warnings() {
     use sparkles_runtime::auth::config::FileConfig;

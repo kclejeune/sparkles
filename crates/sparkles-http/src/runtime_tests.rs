@@ -32,6 +32,7 @@ mod ratelimit;
 mod rdfs;
 mod replication;
 mod resources;
+mod scheme;
 mod settings;
 mod settings_evidence;
 mod settings_prefix;

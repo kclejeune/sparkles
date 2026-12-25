@@ -15,6 +15,10 @@ pub struct ListenerArgs {
     /// The PEM private key of --tls-cert (PKCS#8, PKCS#1 or SEC1)
     #[arg(long, value_name = "FILE", requires = "tls_cert")]
     pub tls_key: Option<PathBuf>,
+    /// Send `Strict-Transport-Security: max-age=SECS` on every HTTPS response of --tls-cert,
+    /// so that browsers use only HTTPS for this host (0: forget an earlier one)
+    #[arg(long, value_name = "SECS", requires = "tls_cert")]
+    pub hsts_max_age: Option<u64>,
     /// PEM CA bundle verifying mutual-TLS client certificates, which name
     /// principals ([tls] in the auth configuration) and replication peers (the roster)
     #[arg(long, value_name = "FILE", requires = "tls_cert")]

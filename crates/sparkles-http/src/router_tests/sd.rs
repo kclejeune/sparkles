@@ -125,7 +125,7 @@ async fn sparql_endpoints_describe_themselves() {
     let r = get(&s.app, "/ds", Some("application/n-quads")).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(!r.text().contains(SD), "{}", r.text());
-    // the base URL comes from Host and X-Forwarded-Proto
+    // the base URL comes from Host, and a client's X-Forwarded-Proto changes nothing
     let r = send(
         &s.app,
         Request::get("/ds/sparql")
@@ -137,7 +137,7 @@ async fn sparql_endpoints_describe_themselves() {
     )
     .await;
     assert!(
-        r.text().contains("<https://127.0.0.1:3030/ds/sparql>"),
+        r.text().contains("<http://127.0.0.1:3030/ds/sparql>"),
         "{}",
         r.text()
     );

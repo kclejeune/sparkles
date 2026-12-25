@@ -1694,9 +1694,7 @@ endpoints = ["replication"]
     );
     let admission = transport::Admission::new(&limits, stats.clone(), Box::new(|_| false));
     let tls_listener = sparkles_runtime::tls::TlsListener::new(tcp, tls_cfg, admission);
-    let app = crate::router(st.clone()).layer(axum::middleware::map_request(
-        sparkles_runtime::tls::mark_https,
-    ));
+    let app = crate::router(st.clone());
     let server_handle = tokio::spawn(async move {
         let _ = transport::serve(tls_listener, app, limits, stats, std::future::pending()).await;
     });
@@ -1906,9 +1904,7 @@ async fn p1_1_and_p1_2_mtls_without_auth_policy_inline_sighup_revocation_and_ano
     );
     let admission = transport::Admission::new(&limits, stats.clone(), Box::new(|_| false));
     let tls_listener = sparkles_runtime::tls::TlsListener::new(tcp, tls_cfg, admission);
-    let app = crate::router(st.clone()).layer(axum::middleware::map_request(
-        sparkles_runtime::tls::mark_https,
-    ));
+    let app = crate::router(st.clone());
     let server_handle = tokio::spawn(async move {
         let _ = transport::serve(tls_listener, app, limits, stats, std::future::pending()).await;
     });

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### HTTPS and forwarded schemes
+
+- `sparkles serve` now believes `X-Forwarded-Proto` only from a trusted proxy, which
+  `--rate-limit-trusted-proxy`, the rate limit configuration's `trustedProxies` or the auth
+  configuration's `proxy.trusted` names. It ignores the header from any other peer and logs
+  a warning once. A deployment behind a proxy that none of them names, and that does not
+  set `server.public_url`, must do one of the two. Otherwise its session cookies lose
+  `Secure` and its service descriptions and graph names use `http`.
+- A connection to the server's own HTTPS listener always counts as `https`. A client could
+  claim `http` before.
+- Added `--hsts-max-age SECS`, which sends `Strict-Transport-Security` on every response of
+  the HTTPS listener. It is off by default.
+
 ### Connection limits
 
 - `sparkles serve` now limits its connections before any request is read. It keeps at most

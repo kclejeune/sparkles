@@ -272,8 +272,9 @@ async fn direct(
     super::gsp_on(st, Path(name), p, method, uri, headers, body, Some(iri)).await
 }
 
-/// The request URL without its query. The scheme and host are those a proxy forwarded
-/// (`X-Forwarded-Proto`, `X-Forwarded-Host`), else `http` and the `Host` header.
+/// The request URL without its query. The scheme is that of the server's TLS listener or of
+/// a trusted proxy ([`sparkles_runtime::scheme`]), else `http`. The host is the forwarded
+/// one (`X-Forwarded-Host`), else the `Host` header.
 fn direct_iri(uri: &Uri, headers: &axum::http::HeaderMap) -> String {
     let first = |h: &str| {
         headers
@@ -284,9 +285,8 @@ fn direct_iri(uri: &Uri, headers: &axum::http::HeaderMap) -> String {
             .filter(|v| !v.is_empty())
             .map(str::to_string)
     };
-    let scheme = first("x-forwarded-proto")
-        .or_else(|| uri.scheme_str().map(str::to_string))
-        .unwrap_or_else(|| "http".into());
+    // not the scheme of an absolute request target, which the client chooses
+    let scheme = first("x-forwarded-proto").unwrap_or_else(|| "http".into());
     let host = first("x-forwarded-host")
         .or_else(|| first("host"))
         .or_else(|| uri.authority().map(|a| a.as_str().to_string()))

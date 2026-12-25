@@ -750,6 +750,10 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
             sparkles_runtime::obs::observe,
         ))
         .layer(axum::middleware::map_request(authority_host))
+        .layer(axum::middleware::map_request_with_state(
+            state.clone(),
+            sparkles_runtime::scheme::settle,
+        ))
         .with_state(state.clone());
     // the branch a request chooses, before the routes above see it: the path form
     // `/{ds}@{branch}/…` is routed as `/{ds}/…` (an outer router sends every request
