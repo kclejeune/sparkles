@@ -581,6 +581,10 @@ pub struct OidcCfg {
     /// `client_id` or `azp` name the client of a client-credentials grant
     #[serde(default)]
     pub api_name_claim: Option<String>,
+    /// how old the provider's keys may get while it cannot be reached; older keys verify
+    /// nothing
+    #[serde(default = "default_jwks_max_stale_age")]
+    pub jwks_max_stale_age: String,
 }
 
 impl OidcCfg {
@@ -617,8 +621,19 @@ pub struct CloudflareAccessCfg {
     /// a claim of the assertion that lists the user's groups; absent: no groups
     #[serde(default)]
     pub groups_claim: Option<String>,
+    /// as `oidc.jwks_max_stale_age`, for the team's keys
+    #[serde(default = "default_jwks_max_stale_age")]
+    pub jwks_max_stale_age: String,
 }
 
+fn default_jwks_max_stale_age() -> String {
+    "24h".into()
+}
+/// The `jwks_max_stale_age` of `[oidc]` or `[cloudflare_access]`.
+pub fn jwks_max_stale_age(s: &str) -> Result<std::time::Duration> {
+    let secs = parse_duration(s)?;
+    Ok(std::time::Duration::from_secs(secs.unsigned_abs()))
+}
 fn default_scopes() -> Vec<String> {
     vec!["openid".into(), "profile".into(), "email".into()]
 }
@@ -1085,6 +1100,7 @@ impl FileConfig {
             for a in &o.algorithms {
                 super::oidc::parse_algorithm(a)?;
             }
+            jwks_max_stale_age(&o.jwks_max_stale_age).context("oidc.jwks_max_stale_age")?;
             if o.api_audience.iter().any(|a| a.is_empty()) {
                 bail!("oidc.api_audience has an empty audience");
             }
@@ -1103,6 +1119,8 @@ impl FileConfig {
             }
         }
         if let Some(c) = &self.cloudflare_access {
+            jwks_max_stale_age(&c.jwks_max_stale_age)
+                .context("cloudflare_access.jwks_max_stale_age")?;
             check_public_url(&c.team_domain).map_err(|_| {
                 anyhow::anyhow!(
                     "cloudflare_access.team_domain must be https://<team>.cloudflareaccess.com"

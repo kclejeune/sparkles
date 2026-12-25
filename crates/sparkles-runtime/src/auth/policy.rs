@@ -2130,6 +2130,11 @@ impl Auth {
                 get(&m.reloads[i])
             );
         }
+        let (oidc, cloudflare) = (self.oidc.client(), self.cloudflare_client());
+        let providers: Vec<_> = (oidc.iter().map(|c| ("oidc", c.keys().stats())))
+            .chain(cloudflare.iter().map(|c| ("cloudflare", c.keys().stats())))
+            .collect();
+        super::jwt::render_jwks_metrics(o, &providers);
     }
 }
 
@@ -2150,10 +2155,12 @@ fn rebuild_cloudflare(
     slot: &parking_lot::RwLock<Option<(String, Arc<CloudflareAccess>)>>,
     policy: &Policy,
 ) -> Result<()> {
-    let key = policy
-        .cloudflare
-        .as_ref()
-        .map(|c| format!("{}|{:?}|{:?}", c.team_domain, c.audience, c.groups_claim));
+    let key = policy.cloudflare.as_ref().map(|c| {
+        format!(
+            "{}|{:?}|{:?}|{}",
+            c.team_domain, c.audience, c.groups_claim, c.jwks_max_stale_age
+        )
+    });
     let mut slot = slot.write();
     if slot.as_ref().map(|(k, _)| k) == key.as_ref() {
         return Ok(());
@@ -2165,6 +2172,7 @@ fn rebuild_cloudflare(
                 &c.team_domain,
                 c.audience.clone(),
                 c.groups_claim.clone(),
+                config::jwks_max_stale_age(&c.jwks_max_stale_age)?,
             )?),
         )),
         _ => None,

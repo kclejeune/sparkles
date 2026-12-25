@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Identity provider outages
+
+- Keys of an OpenID Connect provider or a Cloudflare Access team now verify tokens for at
+  most 24 hours after the server last fetched them. They used to verify for as long as the
+  provider was unreachable. Older keys are refused with `503`, and `jwks_max_stale_age` in
+  `[oidc]` and `[cloudflare_access]` changes the limit.
+- After a failed fetch of the keys, the server waits from one second up to a minute before
+  the next one, and requests no longer wait for a provider that is down while cached keys
+  are usable.
+- Added the `sparkles_auth_jwks_*` metrics, which report the age of the keys and failed
+  fetches.
+
 ### HTTPS and forwarded schemes
 
 - `sparkles serve` now believes `X-Forwarded-Proto` only from a trusted proxy, which

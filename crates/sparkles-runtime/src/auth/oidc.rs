@@ -66,6 +66,8 @@ pub struct OidcSettings {
     pub api_audiences: Vec<String>,
     /// scopes an API access token must all grant
     pub api_scopes: Vec<String>,
+    /// how old the provider's keys may get while it cannot be reached
+    pub jwks_max_stale_age: Duration,
 }
 
 /// The parts of the provider's discovery document the flow uses.
@@ -157,13 +159,17 @@ impl Oidc {
         // requests elsewhere), and `idp_client` documents the proxy rule
         let http = jwt::idp_client(&settings.issuer)?;
         Ok(Oidc {
+            keys: jwt::Jwks::new(http.clone(), settings.jwks_max_stale_age),
             settings,
-            keys: jwt::Jwks::new(http.clone()),
             http,
             metadata: OnceCell::new(),
             discovery_failed: Mutex::new(None),
             seen_jti: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn keys(&self) -> &jwt::Jwks {
+        &self.keys
     }
 
     /// The discovery document, fetched on first use (and again after a failure).
@@ -558,6 +564,7 @@ fn settings_of(p: &super::policy::Policy) -> Result<Option<OidcSettings>> {
             .collect::<Result<_>>()?,
         api_audiences: o.api_audience.clone(),
         api_scopes: o.api_scopes.clone(),
+        jwks_max_stale_age: super::config::jwks_max_stale_age(&o.jwks_max_stale_age)?,
     }))
 }
 
@@ -577,7 +584,7 @@ impl OidcState {
         let settings = settings_of(p)?;
         let key = settings.as_ref().map(|s| {
             format!(
-                "{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
+                "{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
                 s.issuer,
                 s.client_id,
                 s.redirect_url,
@@ -585,6 +592,7 @@ impl OidcState {
                 s.algorithms,
                 s.api_audiences,
                 s.api_scopes,
+                s.jwks_max_stale_age,
                 s.client_secret.as_deref().map_or("", |x| x)
             )
         });

@@ -11,17 +11,26 @@
 use anyhow::{Context, Result, bail};
 use jsonwebtoken::jwk::{Jwk, JwkSet, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use parking_lot::Mutex;
 use serde_json::{Map, Value as J};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// Clock skew tolerated on `exp`, `nbf` and `iat`.
 pub const LEEWAY_SECS: u64 = 60;
-/// The key set is fetched again after this long.
-pub const JWKS_MAX_AGE: Duration = Duration::from_secs(3600);
+/// The key set is fetched again after this long, or after half of its largest stale age
+/// when that is shorter.
+pub const JWKS_REFRESH: Duration = Duration::from_secs(3600);
 /// A token signed with a key the cached set does not hold fetches the set again, at
 /// most this often (keys rotate; random key ids must not make the server hammer the
 /// provider).
 pub const JWKS_MIN_REFRESH: Duration = Duration::from_secs(300);
+/// After a failed fetch the provider is left alone for this long, twice as long after each
+/// further one, up to [`JWKS_MAX_BACKOFF`].
+pub const JWKS_BACKOFF: Duration = Duration::from_secs(1);
+pub const JWKS_MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Longest token accepted (a few KiB in practice).
 pub const MAX_TOKEN_LEN: usize = 16 << 10;
 
@@ -61,66 +70,318 @@ pub fn looks_like_jwt(s: &str) -> bool {
         })
 }
 
-/// A provider's key set, fetched on first use, kept for [`JWKS_MAX_AGE`] and fetched
-/// again for an unknown key id at most once per [`JWKS_MIN_REFRESH`]. Concurrent
-/// requests share one fetch.
-pub struct Jwks {
+/// What a fetch of the key set ended with. The error is a text, since every request that
+/// waited for the fetch gets a copy.
+type Fetched = Result<Arc<JwkSet>, Arc<str>>;
+
+/// A provider's key set, fetched on first use and again after [`JWKS_REFRESH`].
+///
+/// * At most one fetch runs at a time, in a task of its own. Requests that need its result
+///   wait for it together, and one that goes away does not stop it.
+/// * A failed fetch starts a backoff ([`JWKS_BACKOFF`]) during which no request starts
+///   another.
+/// * While fetches fail, the keys of the last successful one verify until they are
+///   `max_stale` old. After that every token is refused ([`JwtError::Unavailable`]), since
+///   the provider may have withdrawn a key in the meantime.
+/// * An unknown key id fetches the set early, at most once per [`JWKS_MIN_REFRESH`].
+pub struct Jwks(Arc<Inner>);
+
+struct Inner {
     http: reqwest::Client,
-    cache: tokio::sync::RwLock<Option<(JwkSet, Instant)>>,
-    /// when an unknown key id last caused a fetch
-    forced: parking_lot::Mutex<Option<Instant>>,
-    fetching: tokio::sync::Mutex<()>,
+    max_stale: Duration,
+    state: Mutex<KeyState>,
+    fetched: AtomicU64,
+    failed: AtomicU64,
+    /// added to the clock, so that tests need not wait
+    #[cfg(test)]
+    skew: Mutex<Duration>,
+}
+
+#[derive(Default)]
+struct KeyState {
+    /// the last set fetched, and when
+    keys: Option<(Arc<JwkSet>, Instant)>,
+    /// fetches that failed since the last success
+    failures: u32,
+    /// when the backoff of the last failure ends
+    retry_at: Option<Instant>,
+    /// when an unknown key id last caused a fetch that succeeded
+    forced: Option<Instant>,
+    /// the fetch in progress
+    fetch: Option<watch::Receiver<Option<Fetched>>>,
+}
+
+impl KeyState {
+    fn waits(&self, now: Instant) -> Option<Duration> {
+        self.retry_at
+            .and_then(|t| t.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+}
+
+fn backoff(failures: u32) -> Duration {
+    JWKS_BACKOFF
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(JWKS_MAX_BACKOFF)
+}
+
+/// Wait for a fetch that [`Inner::fetch`] returned.
+async fn finished(mut fetch: watch::Receiver<Option<Fetched>>) -> Fetched {
+    match fetch.wait_for(Option::is_some).await {
+        Ok(r) => r.clone().expect("waited for a result"),
+        Err(_) => Err("the fetch of the key set was abandoned".into()),
+    }
+}
+
+impl Inner {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            Instant::now() + *self.skew.lock()
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+
+    /// Join the fetch in progress, or start one.
+    fn fetch(
+        self: &Arc<Self>,
+        st: &mut KeyState,
+        url: &str,
+        unknown_kid: bool,
+    ) -> watch::Receiver<Option<Fetched>> {
+        // a sender that is gone without a result belonged to a runtime that stopped
+        if let Some(f) = &st.fetch
+            && f.has_changed().is_ok()
+        {
+            return f.clone();
+        }
+        let (tx, rx) = watch::channel(None);
+        st.fetch = Some(rx.clone());
+        let (this, url) = (self.clone(), url.to_string());
+        tokio::spawn(async move {
+            let r = get_json::<JwkSet>(&this.http, &url).await;
+            let r = this.finish(&url, r, unknown_kid);
+            // the requests that waited may all be gone
+            let _ = tx.send(Some(r));
+        });
+        rx
+    }
+
+    fn finish(&self, url: &str, r: Result<JwkSet>, unknown_kid: bool) -> Fetched {
+        let now = self.now();
+        let mut st = self.state.lock();
+        st.fetch = None;
+        match r {
+            Ok(set) => {
+                self.fetched.fetch_add(1, Ordering::Relaxed);
+                if std::mem::take(&mut st.failures) > 0 {
+                    tracing::info!(target: "sparkles::auth::jwt", "the key set {url} is available again");
+                }
+                st.retry_at = None;
+                if unknown_kid {
+                    st.forced = Some(now);
+                }
+                let set = Arc::new(set);
+                st.keys = Some((set.clone(), now));
+                Ok(set)
+            }
+            Err(e) => {
+                self.failed.fetch_add(1, Ordering::Relaxed);
+                st.failures = st.failures.saturating_add(1);
+                let wait = backoff(st.failures);
+                st.retry_at = Some(now + wait);
+                let keys = match &st.keys {
+                    Some((_, at)) => {
+                        let age = now.saturating_duration_since(*at);
+                        match self.max_stale.checked_sub(age).filter(|d| !d.is_zero()) {
+                            Some(left) => format!("the cached keys verify for {left:.0?} more"),
+                            None => "the cached keys are too old to verify tokens".into(),
+                        }
+                    }
+                    None => "no keys are cached".into(),
+                };
+                tracing::warn!(target: "sparkles::auth::jwt", "cannot fetch the key set {url}: {e:#}; {keys}, next attempt in {wait:?} at the earliest");
+                Err(format!("{e:#}").into())
+            }
+        }
+    }
 }
 
 impl Jwks {
-    pub fn new(http: reqwest::Client) -> Jwks {
-        Jwks {
+    /// `max_stale`: how old the keys may get while the provider cannot be reached.
+    pub fn new(http: reqwest::Client, max_stale: Duration) -> Jwks {
+        Jwks(Arc::new(Inner {
             http,
-            cache: tokio::sync::RwLock::new(None),
-            forced: parking_lot::Mutex::new(None),
-            fetching: tokio::sync::Mutex::new(()),
+            max_stale,
+            state: Mutex::default(),
+            fetched: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            #[cfg(test)]
+            skew: Mutex::default(),
+        }))
+    }
+
+    /// The cached set, unless it is older than `max_stale`.
+    fn usable(&self, st: &KeyState) -> Option<(Arc<JwkSet>, Duration)> {
+        let (set, at) = st.keys.as_ref()?;
+        let age = self.0.now().saturating_duration_since(*at);
+        (age < self.0.max_stale).then(|| (set.clone(), age))
+    }
+
+    fn backing_off(wait: Duration) -> Arc<str> {
+        format!(
+            "the last fetch of the key set failed; the next attempt is in {} s",
+            wait.as_secs() + 1
+        )
+        .into()
+    }
+
+    /// The key set at `url`: the cached one, or a fresh one when it is due.
+    async fn get(&self, url: &str) -> Fetched {
+        let fetch = {
+            let mut st = self.0.state.lock();
+            let waits = st.waits(self.0.now());
+            match self.usable(&st) {
+                Some((set, age)) => {
+                    let due = age >= JWKS_REFRESH.min(self.0.max_stale / 2);
+                    if !due && st.failures == 0 {
+                        return Ok(set);
+                    }
+                    // in an outage no request waits for the provider while keys are left
+                    if st.failures > 0 {
+                        if waits.is_none() {
+                            self.0.fetch(&mut st, url, false);
+                        }
+                        return Ok(set);
+                    }
+                }
+                None => {
+                    if let Some(wait) = waits {
+                        return Err(Self::backing_off(wait));
+                    }
+                }
+            }
+            self.0.fetch(&mut st, url, false)
+        };
+        match finished(fetch).await {
+            Ok(set) => Ok(set),
+            // the keys may have become too old in the meantime
+            Err(e) => match self.usable(&self.0.state.lock()) {
+                Some((set, _)) => Ok(set),
+                None => Err(e),
+            },
         }
     }
 
-    /// The key set at `url`. With `unknown_kid`, a fresh copy unless one was fetched for
-    /// that reason within [`JWKS_MIN_REFRESH`] (`None`: no fresher copy may be fetched).
-    async fn get(&self, url: &str, unknown_kid: bool) -> Result<Option<JwkSet>> {
-        let fresh = |c: &Option<(JwkSet, Instant)>| {
-            c.as_ref()
-                .filter(|(_, at)| at.elapsed() < JWKS_MAX_AGE)
-                .map(|(s, _)| s.clone())
-        };
-        if !unknown_kid && let Some(s) = fresh(&*self.cache.read().await) {
-            return Ok(Some(s));
-        }
-        let _one = self.fetching.lock().await;
-        let started = Instant::now();
-        if unknown_kid {
-            let mut f = self.forced.lock();
-            if f.is_some_and(|t| t.elapsed() < JWKS_MIN_REFRESH) {
-                return Ok(None);
+    /// A set newer than `seen`, which lacks a token's key id: the provider may have rotated
+    /// its keys. `None`: it was asked for that reason within [`JWKS_MIN_REFRESH`].
+    async fn newer(&self, url: &str, seen: &Arc<JwkSet>) -> Result<Option<Arc<JwkSet>>, Arc<str>> {
+        let fetch = {
+            let mut st = self.0.state.lock();
+            let now = self.0.now();
+            if let Some((set, _)) = self.usable(&st)
+                && !Arc::ptr_eq(&set, seen)
+            {
+                // another request fetched it since
+                return Ok(Some(set));
             }
-            *f = Some(started);
-        } else if let Some(s) = fresh(&*self.cache.read().await) {
-            // another request fetched it while this one waited
-            return Ok(Some(s));
-        }
-        match get_json::<JwkSet>(&self.http, url).await {
-            Ok(set) => {
-                *self.cache.write().await = Some((set.clone(), Instant::now()));
-                Ok(Some(set))
-            }
-            Err(e) => {
-                // a provider that is briefly down: the keys it published an hour ago
-                // still verify its tokens
-                if !unknown_kid && let Some((set, _)) = &*self.cache.read().await {
-                    tracing::warn!(target: "sparkles::auth::jwt", "cannot refresh the key set {url}, using the cached one: {e:#}");
-                    return Ok(Some(set.clone()));
+            if st.fetch.is_none() {
+                if let Some(wait) = st.waits(now) {
+                    return Err(Self::backing_off(wait));
                 }
-                Err(e)
+                if st
+                    .forced
+                    .is_some_and(|t| now.saturating_duration_since(t) < JWKS_MIN_REFRESH)
+                {
+                    return Ok(None);
+                }
             }
+            self.0.fetch(&mut st, url, true)
+        };
+        finished(fetch).await.map(Some)
+    }
+
+    pub fn stats(&self) -> JwksStats {
+        let st = self.0.state.lock();
+        let now = self.0.now();
+        JwksStats {
+            age: st
+                .keys
+                .as_ref()
+                .map(|(_, at)| now.saturating_duration_since(*at)),
+            max_stale: self.0.max_stale,
+            failing: st.failures > 0,
+            fetched: self.0.fetched.load(Ordering::Relaxed),
+            failed: self.0.failed.load(Ordering::Relaxed),
         }
     }
+}
+
+/// The state of a key cache for the metrics.
+#[derive(Clone, Debug)]
+pub struct JwksStats {
+    /// since the last successful fetch; `None` before the first
+    pub age: Option<Duration>,
+    pub max_stale: Duration,
+    /// the last fetch failed
+    pub failing: bool,
+    pub fetched: u64,
+    pub failed: u64,
+}
+
+/// The `sparkles_auth_jwks_*` metric families, one series per provider.
+pub fn render_jwks_metrics(o: &mut String, providers: &[(&str, JwksStats)]) {
+    use std::fmt::Write;
+    if providers.is_empty() {
+        return;
+    }
+    let mut family =
+        |name: &str, kind: &str, help: &str, value: &dyn Fn(&JwksStats) -> Vec<(&str, String)>| {
+            let _ = writeln!(o, "# HELP {name} {help}");
+            let _ = writeln!(o, "# TYPE {name} {kind}");
+            for (provider, s) in providers {
+                for (labels, v) in value(s) {
+                    let _ = writeln!(o, "{name}{{provider=\"{provider}\"{labels}}} {v}");
+                }
+            }
+        };
+    family(
+        "sparkles_auth_jwks_age_seconds",
+        "gauge",
+        "Seconds since the identity provider's keys were last fetched.",
+        &|s| {
+            s.age
+                .iter()
+                .map(|a| ("", a.as_secs().to_string()))
+                .collect()
+        },
+    );
+    family(
+        "sparkles_auth_jwks_max_stale_seconds",
+        "gauge",
+        "The age from which the keys no longer verify tokens.",
+        &|s| vec![("", s.max_stale.as_secs().to_string())],
+    );
+    family(
+        "sparkles_auth_jwks_failing",
+        "gauge",
+        "1 while the last fetch of the identity provider's keys failed.",
+        &|s| vec![("", u8::from(s.failing).to_string())],
+    );
+    family(
+        "sparkles_auth_jwks_fetches_total",
+        "counter",
+        "Fetches of the identity provider's keys by result.",
+        &|s| {
+            vec![
+                (",result=\"ok\"", s.fetched.to_string()),
+                (",result=\"error\"", s.failed.to_string()),
+            ]
+        },
+    );
 }
 
 /// The largest response body read from an identity provider. Discovery documents, key
@@ -248,20 +509,14 @@ pub async fn verify(
         return Err(JwtError::Invalid("an encrypted token".into()));
     }
     let kid = header.kid.as_deref();
-    let set = jwks
-        .get(jwks_url, false)
-        .await
-        .map_err(|e| JwtError::Unavailable(format!("{e:#}")))?
-        .unwrap_or(JwkSet { keys: Vec::new() });
+    let unavailable = |e: Arc<str>| JwtError::Unavailable(e.to_string());
+    let set = jwks.get(jwks_url).await.map_err(unavailable)?;
     let jwk = match pick(&set, kid, header.alg) {
         Some(k) => k.clone(),
         None => {
             // the provider may have rotated its keys since the set was fetched
-            let fresh = jwks
-                .get(jwks_url, true)
-                .await
-                .map_err(|e| JwtError::Unavailable(format!("{e:#}")))?;
-            fresh
+            let newer = jwks.newer(jwks_url, &set).await.map_err(unavailable)?;
+            newer
                 .as_ref()
                 .and_then(|s| pick(s, kid, header.alg))
                 .cloned()
@@ -361,14 +616,19 @@ impl CloudflareAccess {
         team_domain: &str,
         audiences: Vec<String>,
         groups_claim: Option<String>,
+        max_stale: Duration,
     ) -> Result<CloudflareAccess> {
         let http = idp_client(team_domain)?;
         Ok(CloudflareAccess {
             team_domain: team_domain.trim_end_matches('/').to_string(),
             audiences,
             groups_claim,
-            keys: Jwks::new(http),
+            keys: Jwks::new(http, max_stale),
         })
+    }
+
+    pub fn keys(&self) -> &Jwks {
+        &self.keys
     }
 
     fn certs_url(&self) -> String {
@@ -405,6 +665,7 @@ impl CloudflareAccess {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     /// A body over the cap fails, with or without a `Content-Length`.
     #[tokio::test]
@@ -433,6 +694,238 @@ mod tests {
                 .unwrap_err();
             assert!(format!("{e:#}").contains("larger than"), "{path}: {e:#}");
         }
+    }
+
+    /// A provider of an empty key set that can be down or slow, and a cache of its keys.
+    struct Provider {
+        url: String,
+        down: Arc<AtomicBool>,
+        hits: Arc<AtomicUsize>,
+        keys: Arc<Jwks>,
+    }
+
+    const MAX_STALE: Duration = Duration::from_secs(24 * 3600);
+
+    async fn provider(delay: Duration) -> Provider {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (down, hits) = (Arc::<AtomicBool>::default(), Arc::<AtomicUsize>::default());
+        let (d, h) = (down.clone(), hits.clone());
+        let answer = move || {
+            h.fetch_add(1, Ordering::Relaxed);
+            let down = d.load(Ordering::Relaxed);
+            async move {
+                tokio::time::sleep(delay).await;
+                if down {
+                    Err(axum::http::StatusCode::BAD_GATEWAY)
+                } else {
+                    Ok(axum::Json(json!({ "keys": [] })))
+                }
+            }
+        };
+        let app = axum::Router::new().route("/jwks", axum::routing::get(answer));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Provider {
+            url: format!("{base}/jwks"),
+            down,
+            hits,
+            keys: Arc::new(Jwks::new(idp_client(&base).unwrap(), MAX_STALE)),
+        }
+    }
+
+    impl Provider {
+        fn down(&self, down: bool) {
+            self.down.store(down, Ordering::Relaxed);
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(Ordering::Relaxed)
+        }
+
+        fn advance(&self, d: Duration) {
+            *self.keys.0.skew.lock() += d;
+        }
+
+        async fn get(&self) -> Fetched {
+            self.keys.get(&self.url).await
+        }
+
+        /// Wait for a fetch that runs beside the requests.
+        async fn settled(&self) {
+            let fetch = self.keys.0.state.lock().fetch.clone();
+            if let Some(f) = fetch {
+                let _ = finished(f).await;
+            }
+        }
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_a_minute() {
+        let secs: Vec<u64> = (1..=8).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(backoff(u32::MAX), JWKS_MAX_BACKOFF);
+    }
+
+    #[tokio::test]
+    async fn stale_keys_expire_and_recover() {
+        let p = provider(Duration::ZERO).await;
+        let first = p.get().await.unwrap();
+        p.advance(JWKS_REFRESH - Duration::from_secs(60));
+        assert!(Arc::ptr_eq(&p.get().await.unwrap(), &first));
+        assert_eq!(p.hits(), 1);
+        // the refresh fails, and the keys go on verifying
+        p.down(true);
+        p.advance(Duration::from_secs(120));
+        assert!(Arc::ptr_eq(&p.get().await.unwrap(), &first));
+        assert_eq!(p.hits(), 2);
+        let s = p.keys.stats();
+        assert!(s.failing && s.failed == 1 && s.fetched == 1, "{s:?}");
+        assert!(s.age.unwrap() > JWKS_REFRESH);
+        // right up to the limit, and not beyond it
+        p.advance(MAX_STALE - s.age.unwrap() - Duration::from_secs(60));
+        assert!(Arc::ptr_eq(&p.get().await.unwrap(), &first));
+        p.settled().await;
+        p.advance(Duration::from_secs(61));
+        assert!(p.get().await.is_err());
+        assert!(p.keys.newer(&p.url, &first).await.is_err());
+        // the provider is back: the first attempt after the backoff finds out
+        p.down(false);
+        p.advance(JWKS_MAX_BACKOFF);
+        let again = p.get().await.unwrap();
+        assert!(!Arc::ptr_eq(&again, &first));
+        let s = p.keys.stats();
+        assert!(
+            !s.failing && s.age.unwrap() < Duration::from_secs(60),
+            "{s:?}"
+        );
+    }
+
+    /// Without the fetch, the limit alone refuses the keys.
+    #[tokio::test]
+    async fn a_failed_refresh_does_not_revive_expired_keys() {
+        let p = provider(Duration::ZERO).await;
+        p.get().await.unwrap();
+        p.down(true);
+        p.advance(MAX_STALE);
+        assert!(p.get().await.is_err());
+        assert_eq!(p.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn failures_back_off() {
+        let p = provider(Duration::ZERO).await;
+        p.down(true);
+        for n in 1..=4 {
+            // one attempt, and nothing more until its backoff is over
+            for _ in 0..5 {
+                assert!(p.get().await.is_err());
+            }
+            assert_eq!(p.hits(), n);
+            p.advance(backoff(n as u32));
+        }
+        p.down(false);
+        p.get().await.unwrap();
+        assert_eq!(p.hits(), 5);
+        // a success ends the backoff: the next failure waits a second again
+        p.down(true);
+        p.advance(JWKS_REFRESH);
+        p.get().await.unwrap();
+        let st = p.keys.0.state.lock();
+        assert_eq!(st.failures, 1);
+        assert!(st.waits(p.keys.0.now()).unwrap() <= JWKS_BACKOFF);
+    }
+
+    /// In an outage requests get the cached keys at once, and the fetch that finds the
+    /// provider again runs beside them.
+    #[tokio::test]
+    async fn an_outage_does_not_hold_requests_up() {
+        let p = provider(Duration::from_millis(500)).await;
+        let first = p.get().await.unwrap();
+        p.down(true);
+        p.advance(JWKS_REFRESH);
+        p.get().await.unwrap();
+        p.down(false);
+        p.advance(JWKS_MAX_BACKOFF);
+        assert!(Arc::ptr_eq(&p.get().await.unwrap(), &first));
+        assert!(p.keys.0.state.lock().fetch.is_some());
+        p.settled().await;
+        assert!(!Arc::ptr_eq(&p.get().await.unwrap(), &first));
+        assert!(!p.keys.stats().failing);
+        assert_eq!(p.hits(), 3);
+    }
+
+    #[tokio::test]
+    async fn requests_share_a_fetch() {
+        for down in [false, true] {
+            let p = provider(Duration::from_millis(300)).await;
+            p.down(down);
+            // the request that starts the fetch goes away
+            let started = tokio::time::timeout(Duration::from_millis(50), p.get()).await;
+            assert!(started.is_err());
+            let mut all = tokio::task::JoinSet::new();
+            for _ in 0..50 {
+                let (keys, url) = (p.keys.clone(), p.url.clone());
+                all.spawn(async move { keys.get(&url).await.is_err() });
+            }
+            while let Some(failed) = all.join_next().await {
+                assert_eq!(failed.unwrap(), down);
+            }
+            assert_eq!(p.hits(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_key_ids_are_throttled() {
+        let p = provider(Duration::ZERO).await;
+        let first = p.get().await.unwrap();
+        // a fetch that fails backs off, and does not count as the one of five minutes
+        p.down(true);
+        assert!(p.keys.newer(&p.url, &first).await.is_err());
+        assert!(p.keys.newer(&p.url, &first).await.is_err());
+        assert_eq!(p.hits(), 2);
+        // the cached keys verify what they can
+        assert!(p.get().await.is_ok());
+        p.down(false);
+        p.advance(JWKS_BACKOFF);
+        let second = p.keys.newer(&p.url, &first).await.unwrap().unwrap();
+        assert_eq!(p.hits(), 3);
+        // a request that still holds the first set gets the new one without a fetch
+        let same = p.keys.newer(&p.url, &first).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&same, &second));
+        assert!(p.keys.newer(&p.url, &second).await.unwrap().is_none());
+        assert_eq!(p.hits(), 3);
+        p.advance(JWKS_MIN_REFRESH);
+        assert!(p.keys.newer(&p.url, &second).await.unwrap().is_some());
+        assert_eq!(p.hits(), 4);
+    }
+
+    #[test]
+    fn key_metrics() {
+        let mut o = String::new();
+        render_jwks_metrics(&mut o, &[]);
+        assert_eq!(o, "");
+        let stats = JwksStats {
+            age: Some(Duration::from_secs(90)),
+            max_stale: MAX_STALE,
+            failing: true,
+            fetched: 2,
+            failed: 3,
+        };
+        let never = JwksStats {
+            age: None,
+            ..stats.clone()
+        };
+        render_jwks_metrics(&mut o, &[("oidc", stats), ("cloudflare", never)]);
+        for line in [
+            "sparkles_auth_jwks_age_seconds{provider=\"oidc\"} 90",
+            "sparkles_auth_jwks_max_stale_seconds{provider=\"oidc\"} 86400",
+            "sparkles_auth_jwks_failing{provider=\"cloudflare\"} 1",
+            "sparkles_auth_jwks_fetches_total{provider=\"oidc\",result=\"ok\"} 2",
+            "sparkles_auth_jwks_fetches_total{provider=\"oidc\",result=\"error\"} 3",
+        ] {
+            assert!(o.lines().any(|l| l == line), "{line}\n{o}");
+        }
+        assert!(!o.contains("age_seconds{provider=\"cloudflare\"}"), "{o}");
     }
 
     #[test]

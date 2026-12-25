@@ -14703,11 +14703,24 @@ The account comes from `api_name_claim`, which defaults to `name_claim`. `client
 access tokens as well as ID tokens. A token that does not identify a person at the UI
 cannot mint Sparkles tokens, and `POST /$/auth/tokens` answers `403`.
 
-The JWKS is fetched on first use and kept for an hour. When a token names a key id that
+The JWKS is fetched on first use and again after an hour. When a token names a key id that
 the cached set lacks, the set is fetched again, at most once every five minutes, so
-rotated keys are picked up and random key ids cause no extra requests. Concurrent
-requests share one fetch. While the provider is unreachable, the keys fetched before
-keep verifying. Without any keys the answer is `503`.
+rotated keys are picked up and random key ids cause no extra requests. Requests that need
+a fetch at the same time share one.
+
+While the provider is unreachable, the keys fetched before keep verifying for up to
+`jwks_max_stale_age` after the last successful fetch, which is `24h` by default. From then
+on the server fails closed. It accepts no token of the provider and answers `503`, because
+the provider may have withdrawn a key that the server still holds. It also answers `503`
+when it has no keys at all. Sessions and Sparkles tokens that exist already do not depend on
+the keys and stay valid.
+
+After a failed fetch the server waits one second before the next one, and twice as long
+after each further failure, up to a minute. Requests do not wait for the provider in the
+meantime. A shorter `jwks_max_stale_age` limits how long a withdrawn key can be used during
+an outage, and a longer one keeps logins working through longer outages. With a value under
+two hours, the server fetches the keys again after half of it. `[cloudflare_access]` has the
+same setting for its team's keys.
 
 Choose an `api_audience` that names the API, not the web UI's `client_id`, so that an
 ID token cannot stand in for an access token. The server warns when the list contains
@@ -14842,6 +14855,7 @@ algorithms = ["RS256", "ES256"]
 # api_audience = "https://sparql.example.org"   # a string or a list
 # api_scopes = ["sparkles"]                     # all required
 # api_name_claim = "email"                      # default: name_claim; or client_id, azp
+# jwks_max_stale_age = "24h"                    # oldest usable keys in a provider outage
 
 [external]                                   # OIDC and proxy identities
 allowed_groups = ["sparkles"]                # empty lists admit everyone
@@ -14968,6 +14982,20 @@ the policy sizes `sparkles_auth_policy_{users,tokens,roles}`. Audit events are l
 INFO under `sparkles::audit`. They cover logins, logouts, back-channel logouts, minted,
 reissued and revoked tokens, refreshed groups, device approvals and reloads. A failure to
 fetch the identity provider's keys counts as `reason="idp"`.
+
+Four series describe the cached keys of each identity provider, where `provider` is `oidc`
+or `cloudflare`. They carry no key ids, keys or tokens.
+
+| Series | Meaning |
+|---|---|
+| `sparkles_auth_jwks_age_seconds{provider}` | Time since the keys were last fetched. Absent before the first fetch. |
+| `sparkles_auth_jwks_max_stale_seconds{provider}` | The configured `jwks_max_stale_age`, from which the keys verify nothing. |
+| `sparkles_auth_jwks_failing{provider}` | `1` while the last fetch failed, else `0`. |
+| `sparkles_auth_jwks_fetches_total{provider,result}` | Fetches with the `result` `ok` or `error`. |
+
+The age grows past an hour on a server that nobody signs in to, since keys are fetched only
+when a token needs them. An alert on an outage should therefore use
+`sparkles_auth_jwks_failing`.
 
 ## MCP server
 

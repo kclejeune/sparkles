@@ -298,7 +298,8 @@ The flow has three steps:
 - Discovery runs at startup. When the IdP is down, the server still starts, logs a WARN,
   and retries on the next login, with a 30 s backoff. Until then, login answers
   `error=idp_unavailable`.
-- JWKS is re-fetched hourly, and on an unknown `kid` at most once per 5 min.
+- JWKS is re-fetched hourly, and on an unknown `kid` at most once per 5 min. Keys older
+  than `jwks_max_stale_age` (default 24 hours) verify nothing.
 - The metadata `issuer` must equal the configured one exactly.
 
 `[server] public_url` is **required** with `[oidc]`. It fixes the redirect URI, the
@@ -1594,9 +1595,10 @@ TLS and sessions. Grants and their evaluation are unchanged.
 - The key set is cached for an hour. A token whose key id the cache lacks makes the
   server fetch the set again, but only once per 5 minutes, so rotation works and random
   key ids do not turn the server into a request amplifier. Fetches are single-flight.
-  When a refresh fails, the cached set keeps verifying. Without any keys the answer is
-  `503 identity provider unavailable`, which is counted as `reason="idp"` and not charged
-  to the client's failure budget.
+  When a refresh fails, the cached set keeps verifying until it is `jwks_max_stale_age`
+  old, and further fetches back off from one second to a minute. Without usable keys the
+  answer is `503 identity provider unavailable`, which is counted as `reason="idp"` and
+  not charged to the client's failure budget.
 - The principal is `oidc:{name}` with the token's groups, and §2.7 admits it and maps it
   to roles, as for a UI login. Its scheme is `bearer`, so it is not ambient and needs no
   CSRF token.

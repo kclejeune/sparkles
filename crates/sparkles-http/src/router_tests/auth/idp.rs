@@ -287,6 +287,39 @@ async fn keys_rotate() {
     assert_eq!(m.jwks_fetches.load(Ordering::Relaxed), fetches);
 }
 
+/// Wait until the token `t` verifies again.
+async fn recovers(s: &AuthServer, t: &str) {
+    let t0 = std::time::Instant::now();
+    loop {
+        let r = whoami(s, t).await;
+        if r.status == StatusCode::OK {
+            return;
+        }
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+        assert!(t0.elapsed().as_secs() < 20, "still refused");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Keys older than `jwks_max_stale_age` verify nothing while the provider is down.
+#[tokio::test]
+async fn stale_provider_keys_fail_closed() {
+    let (s, m) = oidc_server_with(&format!("{API}\njwks_max_stale_age = \"2s\"\n")).await;
+    let t = m.sign(&at_claims(&m));
+    assert_eq!(whoami(&s, &t).await.status, StatusCode::OK);
+    m.behavior.lock().jwks_down = true;
+    let failing = "sparkles_auth_jwks_failing{provider=\"oidc\"}";
+    assert_eq!(metric(&s.app, failing).await, 0);
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let r = whoami(&s, &t).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert_eq!(r.json()["error"], "identity provider unavailable");
+    assert_eq!(metric(&s.app, failing).await, 1);
+    m.behavior.lock().jwks_down = false;
+    recovers(&s, &t).await;
+    assert_eq!(metric(&s.app, failing).await, 0);
+}
+
 #[tokio::test]
 async fn provider_keys_unavailable() {
     let (s, m) = oidc_server_with(API).await;
@@ -296,8 +329,9 @@ async fn provider_keys_unavailable() {
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
     assert_eq!(r.json()["error"], "identity provider unavailable");
     assert!(!r.header("retry-after").is_empty());
+    // the provider is back, and is asked again after a backoff of a second
     m.behavior.lock().jwks_down = false;
-    assert_eq!(whoami(&s, &t).await.status, StatusCode::OK);
+    recovers(&s, &t).await;
     // once fetched, the keys outlive a provider outage
     m.behavior.lock().jwks_down = true;
     assert_eq!(whoami(&s, &t).await.status, StatusCode::OK);
@@ -665,6 +699,10 @@ fn cloudflare_access_settings() {
             "[cloudflare_access]\nteam_domain = \"https://team.cloudflareaccess.com\"\naudience = \"a\"\n[proxy]\npreset = \"cloudflare-access\"\ntrusted = [\"127.0.0.1\"]\n",
             "preset",
         ),
+        (
+            "[cloudflare_access]\nteam_domain = \"https://team.cloudflareaccess.com\"\naudience = \"a\"\njwks_max_stale_age = \"0s\"\n",
+            "jwks_max_stale_age",
+        ),
     ] {
         let e = parse(bad).unwrap_err().to_string();
         assert!(e.contains(why), "{bad}: {e}");
@@ -680,6 +718,10 @@ fn cloudflare_access_settings() {
     .unwrap_err()
     .to_string();
     assert!(e.contains("api_name_claim"), "{e}");
+    let e = parse(&format!("{oidc}jwks_max_stale_age = \"never\"\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("jwks_max_stale_age"), "{e}");
     let cfg = parse(&format!("{oidc}api_audience = [\"x\", \"api\"]\n")).unwrap();
     assert!(
         cfg.warnings().iter().any(|w| w.contains("api_audience")),
