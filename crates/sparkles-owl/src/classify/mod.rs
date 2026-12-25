@@ -15880,8 +15880,10 @@ impl Saturation {
             self.worlds = PhysHashMap::default();
             self.el_deps.clear();
         }
+        // The patch counts only the cleared classes whose superclasses changed against
+        // its bound, so the list has room for every class (roadmap item 1365).
         let mut tax_dirty_cap = prev_taxonomy.as_ref().map_or(0, |t| {
-            (t.class_count() / 8)
+            t.class_count()
                 .max(taxonomy::PATCH_FLOOR)
                 .min(self.interner.classes.len().saturating_add(64))
                 .saturating_add(1)
@@ -25382,7 +25384,7 @@ impl Scratch<'_> {
 /// Fixed-capacity, pre-admitted buffer of dirty named-class/`TOP` expression ids for
 /// incremental taxonomy patching. Never reallocates during invalidation or bit draining;
 /// deduplicates in place when full and marks `overflow` to trigger a clean full rebuild
-/// if distinct dirty classes exceed the patch threshold.
+/// if distinct dirty classes exceed the capacity.
 struct TaxDirty {
     items: Vec<Ex>,
     overflow: bool,

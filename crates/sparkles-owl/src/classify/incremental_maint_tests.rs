@@ -844,6 +844,8 @@ fn taxonomy_patch_and_capture_memory_refusal_at_growth_sites() {
             .position(|c| *c == cls("S0002"))
             .and_then(|cid| k_dir.sat.interner.get(&index::Node::Class(cid as u32)))
             .expect("interned S0002");
+        // the class did not change, and the budgets below are those of its recomputation
+        let _all = retained_norm::Scoped::set(&retained_norm::TAXONOMY_ALL_CHANGED, true);
         let ret_only_cap = ret.bytes() + 128;
         let res_ref = ret.patch(&k_dir.sat, true, &[s2_ex], 1, &|| false, &|used| {
             used <= ret_only_cap
@@ -3083,4 +3085,162 @@ fn adding_and_removing_a_universal_matches_cold_classification_after_each_edit()
         assert_exact_classification(&out, &cold, "universal restriction");
         assert_eq!(out.taxonomy.is_subclass(&cls("A"), &cls("D")), entails);
     }
+}
+
+/// Removing an axiom that thousands of classes derived through clears all of them, and
+/// the taxonomy patch counts only those whose superclasses changed: a redundant axiom
+/// reuses the snapshot, a class that lost a superclass is patched alone, and an edit
+/// that changes more classes than the bound builds the taxonomy again (roadmap item
+/// 1365).
+#[test]
+fn a_large_removal_patches_the_classes_whose_superclasses_changed() {
+    const LEAVES: usize = taxonomy::PATCH_FLOOR + 200;
+    let is_a = |a: &str, b: &str| ax(AxiomKind::SubClassOf(ce(a), ce(b)));
+    for (threads, individual) in [(1, false), (4, false), (4, true)] {
+        let label = format!("{threads} threads, individual {individual}");
+        let limits = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let mut held: Vec<Axiom> = (0..LEAVES)
+            .map(|i| is_a(&format!("Leaf{i}"), "Mid"))
+            .collect();
+        let up = is_a("Up", "Root");
+        let redundant = is_a("Mid", "Root");
+        let own = is_a("Leaf7", "Side");
+        held.extend([
+            is_a("Mid", "Up"),
+            up.clone(),
+            redundant.clone(),
+            own.clone(),
+        ]);
+        held.push(eq_ax([ce("Leaf8"), ce("Twin")]));
+        held.push(disj_ax([ce("Leaf9"), ce("Root")]));
+        if individual {
+            held.push(ax(AxiomKind::ClassAssertion(ce("Side"), ind("a"))));
+        }
+        let mut k = Classifier::of(&held);
+        k.classify(&limits).unwrap();
+        // the first edit keeps the taxonomy for the next ones
+        let warm = is_a("Extra", "Side");
+        add_one(&mut k, &mut held, &warm);
+        k.classify(&limits).unwrap();
+
+        let (patched, reused) = (tax_patches(), tax_zero_change_reuses());
+        let kept_rows = retained_norm::TAXONOMY_ROWS_KEPT.with(|c| c.get());
+        remove_one(&mut k, &mut held, &redundant);
+        let out = k.classify(&limits).unwrap();
+        assert!(out.stats.incremental, "{label}");
+        assert!(out.stats.cleared > LEAVES, "{label}: every leaf is cleared");
+        assert_eq!(tax_patches(), patched + 1, "{label}: redundant");
+        assert_eq!(tax_zero_change_reuses(), reused + 1, "{label}: redundant");
+        assert!(
+            retained_norm::TAXONOMY_ROWS_KEPT.with(|c| c.get()) >= kept_rows + LEAVES,
+            "{label}: the leaves keep their superclasses"
+        );
+        assert_exact_classification(&out, &fresh_classify(&held, &limits), &label);
+
+        // the same axiom goes in a batch with one that a class needs
+        add_one(&mut k, &mut held, &redundant);
+        k.classify(&limits).unwrap();
+        let (patched, reused) = (tax_patches(), tax_zero_change_reuses());
+        remove_one(&mut k, &mut held, &redundant);
+        remove_one(&mut k, &mut held, &own);
+        let out = k.classify(&limits).unwrap();
+        assert!(out.stats.cleared > LEAVES, "{label}");
+        assert_eq!(tax_patches(), patched + 1, "{label}: one class changed");
+        assert_eq!(
+            tax_zero_change_reuses(),
+            reused,
+            "{label}: one class changed"
+        );
+        assert!(!out.taxonomy.is_subclass(&cls("Leaf7"), &cls("Side")));
+        assert_exact_classification(&out, &fresh_classify(&held, &limits), &label);
+
+        // every leaf loses a superclass
+        let patched = tax_patches();
+        remove_one(&mut k, &mut held, &up);
+        let out = k.classify(&limits).unwrap();
+        assert!(out.stats.incremental, "{label}");
+        assert_eq!(tax_patches(), patched, "{label}: the taxonomy is built");
+        assert_exact_classification(&out, &fresh_classify(&held, &limits), &label);
+        add_one(&mut k, &mut held, &up);
+        let out = k.classify(&limits).unwrap();
+        assert_exact_classification(&out, &fresh_classify(&held, &limits), &label);
+    }
+}
+
+/// Batches that remove and restore axioms of a random hierarchy with equivalences,
+/// existential restrictions and unsatisfiable classes leave the kept taxonomy equal to a
+/// fresh one, which the classes left out of the affected set must not change (roadmap
+/// item 1365).
+#[test]
+fn randomized_removal_batches_keep_the_taxonomy_exact() {
+    let mut kept_rows = 0;
+    for seed in 1..=12u64 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let limits = Limits {
+            threads: if seed % 2 == 0 { 1 } else { 4 },
+            ..Limits::default()
+        };
+        const N: usize = 60;
+        let name = |i: usize| ce(&format!("T{i}"));
+        let mut pool: Vec<Axiom> = Vec::new();
+        for i in 1..N {
+            for _ in 0..1 + next(3) {
+                pool.push(ax(AxiomKind::SubClassOf(name(i), name(next(i)))));
+            }
+        }
+        for _ in 0..6 {
+            let (a, b) = (next(N), next(N));
+            pool.push(ax(AxiomKind::SubClassOf(name(a), name(b))));
+            pool.push(ax(AxiomKind::SubClassOf(
+                name(b),
+                ClassExpression::some(prop("p"), name(a)),
+            )));
+            pool.push(ax(AxiomKind::SubClassOf(
+                ClassExpression::some(prop("p"), name(next(N))),
+                name(next(N)),
+            )));
+        }
+        pool.push(disj_ax([name(N - 1), name(N - 2)]));
+        pool.push(disj_ax([name(3), name(N / 2)]));
+        pool.sort();
+        pool.dedup();
+        let mut held = pool.clone();
+        let mut k = Classifier::of(&held);
+        k.classify(&limits).unwrap();
+        for step in 0..12 {
+            let missing: Vec<Axiom> = pool.iter().filter(|a| !held.contains(a)).cloned().collect();
+            for a in &missing {
+                if next(2) == 0 {
+                    add_one(&mut k, &mut held, a);
+                }
+            }
+            for _ in 0..next(12) {
+                if held.len() > 1 {
+                    let a = held[next(held.len())].clone();
+                    remove_one(&mut k, &mut held, &a);
+                }
+            }
+            let before = retained_norm::TAXONOMY_ROWS_KEPT.with(|c| c.get());
+            let out = k.classify(&limits).unwrap();
+            kept_rows += retained_norm::TAXONOMY_ROWS_KEPT.with(|c| c.get()) - before;
+            assert_exact_classification(
+                &out,
+                &fresh_classify(&held, &limits),
+                &format!("seed {seed} step {step}"),
+            );
+        }
+    }
+    assert!(
+        kept_rows > 100,
+        "the batches left classes out ({kept_rows})"
+    );
 }

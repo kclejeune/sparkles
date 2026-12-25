@@ -8,6 +8,9 @@
 //! set `E` and its former direct children. All retained growth, scratch structures,
 //! copied subsumer rows, and multi-chunk materialization overlap are admitted against
 //! `budget` before allocation via [`PatchMeter`], and every inner row scan polls `stop`.
+//! A class whose context was cleared and derived again with the superclasses that the
+//! taxonomy already gives it is left out of the affected set first, since an edit clears
+//! every context that may depend on it (roadmap item 1365).
 //! Whenever global structure changes (inconsistency, `owl:Thing` subsumers changing,
 //! or affected classes exceeding threshold), it falls back cleanly to full [`super::build`].
 
@@ -23,7 +26,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::hash::Hash;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Floor on the number of affected classes permitted in incremental patching before
 /// falling back to a full taxonomy build.
@@ -599,6 +602,18 @@ impl RetainedTaxonomy {
         dirty_named.dedup();
 
         let threshold = (self.classes.len() / 8).max(PATCH_FLOOR);
+        // An edit clears every context that may depend on it, and most of them derive
+        // what they held again, so only the classes whose superclasses changed count.
+        let compare = removed_classes.len() <= threshold && k.top_row_closed();
+        #[cfg(test)]
+        let compare =
+            compare && !super::super::retained_norm::TAXONOMY_ALL_CHANGED.with(|c| c.get());
+        if compare {
+            let most = threshold - removed_classes.len();
+            if !self.retain_changed(k, &mut dirty_named, most, threads, stop, &meter)? {
+                return Ok(None);
+            }
+        }
         if dirty_named.len().saturating_add(removed_classes.len()) > threshold {
             return Ok(None);
         }
@@ -1388,6 +1403,148 @@ impl RetainedTaxonomy {
     /// Materializes an owned [`Taxonomy`] from this retained integer representation,
     /// admitting the output bytes, index vector, and multi-chunk `joined` overlap against
     /// `meter` (which already holds `self.bytes()`) before allocating `Node`s.
+    /// Drops from `dirty`, which is sorted, the classes that have now the superclasses
+    /// that this taxonomy gives them, and answers `false` as soon as more than `most`
+    /// have others (roadmap item 1365).
+    ///
+    /// Every row of `k` must be closed, so that it holds the row of each of its members
+    /// ([`Saturation::top_row_closed`]). A class that this leaves out then keeps its
+    /// equivalent classes and direct superclasses unless one of them is itself a class
+    /// whose row changed: a class between it and a changed superclass kept that
+    /// superclass and its place below it. The patch recomputes the members of the nodes
+    /// of the changed classes and the direct parents of their former children, which are
+    /// the classes left out that a change can still reach.
+    ///
+    /// Each worker marks the nodes above a class with the class's number, so the scan
+    /// allocates two entries for each node and worker, and a budget that refuses them
+    /// leaves `dirty` as it is.
+    fn retain_changed(
+        &self,
+        k: &Saturation,
+        dirty: &mut Vec<Ex>,
+        most: usize,
+        threads: usize,
+        stop: &(dyn Fn() -> bool + Sync),
+        meter: &PatchMeter<'_>,
+    ) -> Result<bool, Halt> {
+        if dirty.is_empty() {
+            return Ok(true);
+        }
+        let nodes = self.node_members.len();
+        let workers = threads.clamp(1, dirty.len().div_ceil(super::super::MIN_CLASSES).max(1));
+        let scratch = nodes
+            .saturating_mul(2 * std::mem::size_of::<u32>())
+            .saturating_add(std::mem::size_of::<Vec<Ex>>())
+            .saturating_mul(workers)
+            .saturating_add(dirty.len().saturating_mul(std::mem::size_of::<Ex>()));
+        match meter.grow(scratch) {
+            Ok(()) => {}
+            Err(Halt::Memory(_)) => return Ok(true),
+            Err(halt) => return Err(halt),
+        }
+        let stopped = AtomicBool::new(false);
+        let changed = AtomicUsize::new(0);
+        let parts = super::super::par_map(dirty, threads, super::super::MIN_CLASSES, |_, chunk| {
+            let mut out: Vec<Ex> = Vec::with_capacity(chunk.len());
+            let mut above: Vec<u32> = vec![0; nodes];
+            let mut stack: Vec<u32> = Vec::with_capacity(nodes);
+            let mut steps = 0usize;
+            let mut tick = || {
+                if steps.is_multiple_of(POLL_EVERY) && (stopped.load(Ordering::Relaxed) || stop()) {
+                    stopped.store(true, Ordering::Relaxed);
+                    return Err(Halt::Stopped);
+                }
+                steps += 1;
+                Ok(())
+            };
+            for (i, &e) in chunk.iter().enumerate() {
+                if changed.load(Ordering::Relaxed) > most {
+                    break;
+                }
+                let mark = i as u32 + 1;
+                match self.keeps_row(k, e, mark, &mut above, &mut stack, &mut tick) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        changed.fetch_add(1, Ordering::Relaxed);
+                        out.push(e);
+                    }
+                    Err(_) => break,
+                }
+            }
+            out
+        });
+        if stopped.load(Ordering::Relaxed) {
+            return Err(Halt::Stopped);
+        }
+        let few = changed.load(Ordering::Relaxed) <= most;
+        #[cfg(test)]
+        super::super::retained_norm::TAXONOMY_ROWS_KEPT
+            .with(|c| c.set(c.get() + dirty.len() - changed.load(Ordering::Relaxed)));
+        dirty.clear();
+        for part in parts {
+            // the chunks are in order, and hold no more classes than `dirty` did
+            dirty.extend(part);
+        }
+        meter.free(scratch);
+        Ok(few)
+    }
+
+    /// Whether the superclasses of `e`, with itself, are those that this taxonomy gives
+    /// it, and `e` is unsatisfiable when it was. `above` holds a number below `mark` for
+    /// each node, and `stack` has room for every node.
+    fn keeps_row(
+        &self,
+        k: &Saturation,
+        e: Ex,
+        mark: u32,
+        above: &mut [u32],
+        stack: &mut Vec<u32>,
+        tick: &mut impl FnMut() -> Result<(), Halt>,
+    ) -> Result<bool, Halt> {
+        tick()?;
+        let node = self.node_of_ex.get(e as usize).copied().unwrap_or(NONE);
+        if node == NONE {
+            return Ok(false);
+        }
+        if node == BOTTOM_NODE as u32 {
+            return Ok(k.is_bottom(e));
+        }
+        let mut held = 0usize;
+        stack.clear();
+        // the classes equivalent to `owl:Thing` are in every row
+        for n in [TOP_NODE as u32, node] {
+            if above[n as usize] != mark {
+                above[n as usize] = mark;
+                stack.push(n);
+            }
+        }
+        while let Some(n) = stack.pop() {
+            tick()?;
+            held += self.node_members[n as usize].len();
+            for &p in &self.node_parents[n as usize] {
+                tick()?;
+                if above[p as usize] != mark {
+                    above[p as usize] = mark;
+                    stack.push(p);
+                }
+            }
+        }
+        let mut found = 0usize;
+        let mut others = false;
+        let bottom = k.visit_all_named_subsumers(e, tick, |x| {
+            if k.is_visible_class(x) {
+                let n = self.node_of_ex.get(x as usize).copied().unwrap_or(NONE);
+                if n != NONE && above[n as usize] == mark {
+                    found += 1;
+                } else {
+                    others = true;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(bottom == Some(false) && !others && found == held)
+    }
+
     fn materialize(
         &mut self,
         k: &Saturation,
