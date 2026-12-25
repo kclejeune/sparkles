@@ -636,3 +636,98 @@ fn load_reports_progress_on_stderr_unless_quiet() {
     assert!(!status.success());
     assert!(!err.contains("100%"), "{err}");
 }
+
+/// Ctrl-C ends the line that the bar is drawn on, and still stops a load at once.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_load_ends_its_progress_line() {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    // A terminal for stderr.
+    // SAFETY: the calls take a descriptor that this test owns, and `name` outlives the
+    // open. `ptsname` is not called by another thread of this test process.
+    let (terminal, slave) = unsafe {
+        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let terminal = OwnedFd::from_raw_fd(fd);
+        assert_eq!(libc::grantpt(terminal.as_raw_fd()), 0);
+        assert_eq!(libc::unlockpt(terminal.as_raw_fd()), 0);
+        let name = libc::ptsname(terminal.as_raw_fd());
+        assert!(!name.is_null());
+        let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
+        assert!(slave >= 0, "{}", std::io::Error::last_os_error());
+        (terminal, OwnedFd::from_raw_fd(slave))
+    };
+
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // The command holds the other end of the terminal until it is dropped here.
+    let mut child = Running(
+        Command::new(BIN)
+            .current_dir(dir.path())
+            .env_remove("RUST_LOG")
+            .args(["load", "--create", "--loc", "db", "--format", "nt", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(slave)
+            .spawn()
+            .unwrap(),
+    );
+    // The input stays open, so the load waits for more of it.
+    let mut input = child.0.stdin.take().unwrap();
+    input.write_all(b"<urn:s> <urn:p> <urn:o> .\n").unwrap();
+    input.flush().unwrap();
+
+    let (send, shown) = channel();
+    let reader = std::thread::spawn(move || {
+        let mut terminal = std::fs::File::from(terminal);
+        let mut all = Vec::new();
+        let mut buf = [0; 1024];
+        // Linux answers EIO once the other end is closed.
+        while let Ok(n) = terminal.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+            if all.contains(&b'[') {
+                let _ = send.send(());
+            }
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    shown
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the bar is drawn before the input ends");
+    // The bar is written in one piece or a few. Let the rest arrive.
+    std::thread::sleep(Duration::from_millis(200));
+    // SAFETY: this signals only the child that this test owns, which has not been reaped.
+    assert_eq!(
+        unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "still running");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let shown = reader.join().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{shown:?}");
+    assert!(shown.contains("] parsing"), "{shown:?}");
+    // The terminal turns the newline into a carriage return and a newline.
+    assert!(shown.ends_with("\r\n"), "{shown:?}");
+    assert_eq!(shown.matches('\n').count(), 1, "{shown:?}");
+    drop(input);
+}

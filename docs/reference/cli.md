@@ -117,8 +117,9 @@ remaining time. The messages that the loader logs for each phase are then hidden
 When standard error is a file or a pipe, `load` prints a new line after two seconds or 5%
 of progress instead. The percentage and the prediction are left out while standard input
 is parsed, since its size is not known. `--quiet` (`-q`) turns the progress and the loader's
-messages off and keeps warnings, errors and the final summary line. A remote load prints
-no progress. Its server lists the load as a [task](../API.md#load-progress).
+messages off and keeps warnings, errors and the final summary line. Ctrl-C ends the line
+before it stops the command. A remote load prints no progress. Its server lists the load
+as a [task](../API.md#load-progress).
 
 ## Versioning, history, and backups
 

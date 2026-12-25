@@ -3,6 +3,7 @@
 
 use sparkles::task::{LoadObserver, LoadPhase, LoadProgress, human_count};
 use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,14 +19,58 @@ pub fn in_place() -> bool {
     std::io::stderr().is_terminal()
 }
 
+/// Whether the terminal shows a line that no newline has ended.
+static LINE_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// End an open line when Ctrl-C or SIGTERM stops the process, so that the shell's prompt
+/// starts on its own line. The signal then takes its default action, which stops a load
+/// that waits for its input as well. A signal that is ignored or handled stays so.
+#[cfg(unix)]
+fn end_line_on_interrupt() {
+    extern "C" fn end_line(signal: libc::c_int) {
+        if LINE_OPEN.swap(false, Ordering::Relaxed) {
+            // SAFETY: `write` is async-signal-safe and the byte is static. A failure
+            // changes nothing, since the process is about to stop.
+            let _ = unsafe { libc::write(libc::STDERR_FILENO, c"\n".as_ptr().cast(), 1) };
+        }
+        // SAFETY: `raise` is async-signal-safe. The signal is blocked until this handler
+        // returns, and `SA_RESETHAND` has restored its default action by then.
+        unsafe { libc::raise(signal) };
+    }
+    let handler: extern "C" fn(libc::c_int) = end_line;
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: both structs are valid for the calls, all zeroes is a valid value of
+        // `sigaction`, and the handler has the signature that a handler without
+        // `SA_SIGINFO` needs.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
+                || old.sa_sigaction != libc::SIG_DFL
+            {
+                continue;
+            }
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = handler as *const () as libc::sighandler_t;
+            new.sa_flags = libc::SA_RESETHAND;
+            libc::sigemptyset(&mut new.sa_mask);
+            libc::sigaction(signal, &new, std::ptr::null_mut());
+        }
+    }
+}
+
 /// Prints the progress of one load to stderr.
 pub(super) struct Reporter(Arc<Mutex<Printer<std::io::Stderr>>>);
 
 impl Reporter {
     pub(super) fn stderr() -> Reporter {
+        let in_place = in_place();
+        #[cfg(unix)]
+        if in_place {
+            end_line_on_interrupt();
+        }
         Reporter(Arc::new(Mutex::new(Printer::new(
             std::io::stderr(),
-            in_place(),
+            in_place,
         ))))
     }
 
@@ -69,6 +114,7 @@ impl<W: Write> Printer<W> {
             let line = bar_line(p);
             let width = line.chars().count();
             let pad = self.drawn.saturating_sub(width);
+            LINE_OPEN.store(true, Ordering::Relaxed);
             let _ = write!(self.out, "\r{line}{:pad$}\r", "");
             self.drawn = width;
             if p.phase == LoadPhase::Done {
@@ -95,6 +141,7 @@ impl<W: Write> Printer<W> {
         if self.drawn > 0 {
             let _ = writeln!(self.out);
             self.drawn = 0;
+            LINE_OPEN.store(false, Ordering::Relaxed);
         }
     }
 }
