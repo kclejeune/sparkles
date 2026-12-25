@@ -38,8 +38,9 @@ Describe the output, then the exit statuses or response codes.
 State the bounds, unsupported input and errors that a caller must handle.
 ```
 
-## Before publishing
+## Publication checklist
 
 - Compare every option and default with the command help or the OpenAPI document.
 - Keep the headings stable, since other pages and tools link to them.
 - Leave tutorials and motivation beyond the first paragraph to the guides.
+- Follow the [heading and prose rules](../style-guide.md#structure).

@@ -4,7 +4,7 @@ description: Template for a tutorial that builds one result from an empty store.
 
 # Tutorial template
 
-Copy the outline below. Title the page after what the reader builds, such as "Trace a
+Copy the outline below. Title the page after what the reader builds, such as "Tracing a
 disputed attribution". Use the imperative for steps.
 
 ```markdown
@@ -12,29 +12,31 @@ disputed attribution". Use the imperative for steps.
 description: One sentence that names the result.
 ---
 
-# Build the result
+# Result name
 
 Say what problem the reader has and what will work by the last step. Mention the dataset
 and how long the tutorial takes.
 
-## Before starting
+## Prerequisites
 
 - List the build, tools and files the steps need.
 - Say which directory the commands run in.
 
-## Load the data
+## Steps
 
-Say why this step comes first. Give one command.
+### Data load
+
+Say in plain English what this step does and why it comes first. Give one command.
 
     sparkles load --create --loc ./db data.ttl
 
 Show the output, and point at the line that matters.
 
-## Ask the first question
+### First question
 
 Continue with one action per section. Explain a new term when the step uses it.
 
-## Change something and see the effect
+### Effect of a change
 
 Include one step where an edit changes an earlier answer.
 
@@ -43,8 +45,10 @@ Include one step where an edit changes an earlier answer.
 Link to the how-to guide or concept that follows from this result.
 ```
 
-## Before publishing
+## Publication checklist
 
+- Show only commands that a reader would run for this result.
 - Run every command in order from an empty directory and compare the output.
 - Keep choices out of the steps. Link to a how-to guide for alternatives.
 - Remove any step that does not change what the reader sees.
+- Follow the [heading and prose rules](../style-guide.md#structure).

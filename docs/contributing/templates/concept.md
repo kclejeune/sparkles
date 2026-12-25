@@ -12,23 +12,23 @@ Write plain technical prose, and leave steps to the guides.
 description: One sentence that names the idea and the question it answers.
 ---
 
-# Name the idea
+# Idea name
 
 Start with a situation in which the idea matters, then say in one sentence what it is.
 
-## See it in an example
+## Example
 
 Show one small case, with data or a diagram, before the general rule.
 
-## How it works
+## Mechanism
 
-Explain the mechanism from the outside in. Define each term at its first use.
+Explain the mechanism from the outside in, in plain English and without command syntax. Define each term at its first use.
 
-## What follows from it
+## Consequences
 
 Describe the consequences a reader will notice, such as cost, ordering or visibility.
 
-## Limits and alternatives
+## Limits
 
 Say where the idea stops applying and what to use instead.
 
@@ -37,8 +37,9 @@ Say where the idea stops applying and what to use instead.
 Link to the guide that uses the idea and the reference that specifies it.
 ```
 
-## Before publishing
+## Publication checklist
 
 - Check that the first paragraph makes sense without the rest of the page.
-- Give each diagram a sentence that states its point.
+- Raise the question a diagram answers before it, and give the consequence after it.
 - Move option lists to a reference page.
+- Follow the [heading and prose rules](../style-guide.md#structure).
