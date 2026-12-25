@@ -1194,9 +1194,11 @@ characteristic sets. Local vector and spatial index creation can also compact th
 dataset when its base is empty.
 
 A local load shows its phase, the percentage done and the predicted remaining time on
-standard error, and `--quiet` turns this off. The
+standard error, and `--quiet` turns this off. With several files, a terminal also shows a
+bar for each file, or for up to eight of them and a count of the rest. The
 [command reference](reference/cli.md#data-queries-and-updates) describes the output. A
-load over HTTP appears in the [task list](API.md#load-progress) with the same fields.
+load over HTTP appears in the [task list](API.md#load-progress) with the same fields, and
+the **Upload data** panel of the web console shows the progress of each file.
 
 Standard input streams through the local parser or into a single remote request.
 The local parser refuses `--parse-mode buffered` for stdin. A second pass for

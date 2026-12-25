@@ -623,6 +623,17 @@ fn load_reports_progress_on_stderr_unless_quiet() {
     // stderr is a pipe here, so nothing is drawn in place
     assert!(!err.contains('\r'), "{err}");
 
+    // Several files are counted, and a pipe still gets no cursor movements.
+    std::fs::write(dir.path().join("more.nt"), "<urn:s> <urn:p> <urn:o2> .\n").unwrap();
+    let (status, err) = load(&["--loc", "two", "data.nt", "more.nt"]);
+    assert!(status.success(), "{err}");
+    assert!(err.contains("  0% parsing · 0 of 2 files\n"), "{err}");
+    assert!(err.contains("100% done · 2 quads\n"), "{err}");
+    assert!(!err.contains(['\r', '\x1b']), "{err}");
+    let (status, err) = load(&["--quiet", "--loc", "silent", "data.nt", "more.nt"]);
+    assert!(status.success(), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+
     for quiet in ["--quiet", "-q"] {
         let (status, err) = load(&[quiet, "--loc", quiet.trim_matches('-'), "data.nt"]);
         assert!(status.success(), "{err}");

@@ -161,11 +161,28 @@ remaining time. The messages that the loader logs for each phase are then hidden
 [========>           ] 42% · indexing · 1.2M quads · eta 14s
 ```
 
+A load of several files adds a line for each file above the line of the load. At most eight
+files are shown, and fewer on a low terminal. Files that failed or are being parsed come
+before waiting ones, and one more line counts all the files. The lines are replaced by the
+line of the load when it is done.
+
+```text
+part-07.nt.gz [===============>    ] 78% · 9.1M quads · eta 3s
+part-08.nt.gz [====>               ] 21% · 2.4M quads · eta 11s
+part-09.nt.gz waiting
+7 of 40 files done · 31 waiting
+[=>                  ] 9% · parsing · 82.5M quads · eta 2m 05s
+```
+
+A terminal narrower than 50 columns or lower than 6 lines, or one whose `TERM` is `dumb` or
+not set, shows the line of the load alone. Platforms other than Unix do the same.
+
 When standard error is a file or a pipe, `load` prints a new line after two seconds or 5%
-of progress instead. The percentage and the prediction are left out while standard input
+of progress instead. While several files are parsed, the line counts the files that are
+done. The percentage and the prediction are left out while standard input
 is parsed, since its size is not known. `--quiet` (`-q`) turns the progress and the loader's
 messages off and keeps warnings, errors and the final summary line. Ctrl-C and
-SIGTERM stop the command at once, and end the line first when the terminal takes output.
+SIGTERM stop the command at once, and end the lines first when the terminal takes output.
 A remote load prints no progress. Its server lists the load as a
 [task](../API.md#load-progress).
 
