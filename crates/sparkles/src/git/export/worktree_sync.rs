@@ -124,14 +124,7 @@ pub(super) fn verify_stale_absences(
     Ok(())
 }
 
-/// Synchronize `HEAD`, `.git/index`, and `clean_repo`'s working tree to `commit_sha` on
-/// `git_branch` while holding `.git/index.lock`.
-///
-/// Verifies `.git/index` and every affected working-tree path against raw Git blobs (never
-/// running `.gitattributes` clean or smudge filters) via streaming `cat-file --batch`,
-/// enforces mutation-boundary ownership (no-clobber install for absent targets, atomic
-/// receipt-backed move-out for existing targets and removals), updates `HEAD`, and atomically swaps
-/// `.git/index` while holding `.git/index.lock`.
+/// Inputs of [`sync_worktree_to_commit_no_filters`].
 pub(super) struct WorktreeSyncRequest<'a> {
     pub(super) clean_repo: &'a Path,
     pub(super) git_dir: &'a Path,
@@ -143,6 +136,14 @@ pub(super) struct WorktreeSyncRequest<'a> {
     pub(super) mode: SyncMode,
 }
 
+/// Synchronize `HEAD`, `.git/index`, and `clean_repo`'s working tree to `commit_sha` on
+/// `git_branch` while holding `.git/index.lock`.
+///
+/// Verifies `.git/index` and every affected working-tree path against raw Git blobs (never
+/// running `.gitattributes` clean or smudge filters) via streaming `cat-file --batch`,
+/// enforces mutation-boundary ownership (no-clobber install for absent targets, atomic
+/// receipt-backed move-out for existing targets and removals), updates `HEAD`, and atomically swaps
+/// `.git/index` while holding `.git/index.lock`.
 pub(super) fn sync_worktree_to_commit_no_filters(req: WorktreeSyncRequest<'_>) -> GitResult<()> {
     let WorktreeSyncRequest {
         clean_repo,

@@ -583,7 +583,6 @@ async fn backup_failures_repeat_and_clear() {
     );
 }
 
-/// A6, A7: locks from the settings file, inline credentials and unknown channels.
 /// The Notifications section switches a declared webhook from its URL to a URL secret
 /// with a `PUT` of the whole configuration, since a merge patch cannot remove the declared
 /// `url` (C21 §11).
@@ -624,6 +623,7 @@ async fn a_put_switches_a_declared_webhook_to_a_url_secret() {
     assert_eq!(v["effective"]["routes"]["*"], json!(["ops"]));
 }
 
+/// A6, A7: locks from the settings file, inline credentials and unknown channels.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_settings_kind_has_layers_and_locks() {
     let f = fixture(

@@ -2746,15 +2746,15 @@ impl Asking<'_, '_> {
         }
     }
 
-    /// `recall` of `seeds` at hop 0 with the ask's policies, in JSON. A refused
-    /// policy keeps its code. Without seeds, the policies are still checked and the
-    /// claims are empty.
     /// Whether the authority the caller's grants were read under still holds, so that
     /// claims read with them may still be sent and published (C22 §6.3).
     fn authority_current(&self) -> bool {
         self.server.state.access_current(self.principal)
     }
 
+    /// `recall` of `seeds` at hop 0 with the ask's policies, in JSON. A refused
+    /// policy keeps its code. Without seeds, the policies are still checked and the
+    /// claims are empty.
     fn claims_recall(&self, seeds: &[String]) -> Result<Value, ToolError> {
         let mut args = json!({ "hops": 0, "maxTriples": 50, "format": "json" });
         if !seeds.is_empty() {

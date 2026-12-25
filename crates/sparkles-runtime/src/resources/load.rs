@@ -489,8 +489,6 @@ impl Write for ManifestBuffer {
     }
 }
 
-/// Operator-provisioned tokens are bound to the exact catalog URL. Never
-/// deserialize a credential from a recipe, or copy one to a manifest or error.
 /// Archive credentials are scoped to the exact source dataset URL and the
 /// operator's chosen name. No request string becomes a file path.
 pub fn archive_credential(data: &Path, url: &str, name: &str) -> ApiResult<String> {
@@ -504,6 +502,8 @@ pub fn archive_credential(data: &Path, url: &str, name: &str) -> ApiResult<Strin
     })
 }
 
+/// Operator-provisioned tokens are bound to the exact catalog URL. Never
+/// deserialize a credential from a recipe, or copy one to a manifest or error.
 fn credential(data: &Path, key: &str, required: bool) -> ApiResult<Option<String>> {
     let path = data
         .join(".source-credentials")

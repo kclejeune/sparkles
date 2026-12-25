@@ -742,8 +742,6 @@ struct ColumnDesc2 {
     is_virtual: bool,
 }
 
-/// Build the columns of `desc` for a table whose header gave `titles` (one list per
-/// cell) and whose rows have `width` cells.
 /// Whether two language tags match: `und` matches any, and otherwise the subtags are
 /// equal up to the length of the shorter tag.
 fn languages_match(a: &str, b: &str) -> bool {
@@ -755,6 +753,8 @@ fn languages_match(a: &str, b: &str) -> bool {
         .all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
+/// Build the columns of `desc` for a table whose header gave `titles` (one list per
+/// cell) and whose rows have `width` cells.
 fn columns(
     desc: &TableDesc,
     titles: &[Vec<String>],

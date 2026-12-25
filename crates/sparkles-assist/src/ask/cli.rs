@@ -433,7 +433,6 @@ fn line_error(id: Value, code: &str, message: String) -> Value {
     })
 }
 
-/// `base` with each NAME=SOURCE of `own` in place of the one with the same NAME.
 /// The models of a batch line that names its own secrets: a view of `models` with
 /// those secrets in place of the `--model-secret` flags of the same names. The view
 /// shares the providers' state, so the line's requests count against the same
@@ -447,6 +446,7 @@ fn line_view(
     Ok(Arc::new(models.with_secrets(secrets)))
 }
 
+/// `base` with each NAME=SOURCE of `own` in place of the one with the same NAME.
 fn merged_secrets(base: &[String], own: &[String]) -> Vec<String> {
     let name = |s: &String| s.split_once('=').map_or(s.clone(), |(n, _)| n.to_string());
     let mut out: Vec<String> = base

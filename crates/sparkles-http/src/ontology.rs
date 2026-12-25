@@ -1909,11 +1909,7 @@ fn tagged(
     Ok(with_commit(resp, ds, seq))
 }
 
-/// `GET /$/ontology/{ds}/hierarchy`: one level of the class, property or concept
-/// hierarchy (item 607): the children of `iri`, or the roots, a page at a time
-/// (`limit`, `offset`), with their own numbers of children and parents, and the
-/// ancestors of `iri` with `ancestors=true`. `kind`, `scheme`, `deprecated` and `lang`
-/// or `Accept-Language` refine it.
+/// Refuse unknown or repeated selectors when an inferred browse is requested.
 fn materialized_selectors(params: &Params, members: &[&str]) -> ApiResult<()> {
     if params.get("inferences").is_none() && params.get("sourceId").is_none() {
         return Ok(());
@@ -1974,6 +1970,11 @@ fn browse_tagged(
     }
 }
 
+/// `GET /$/ontology/{ds}/hierarchy`: one level of the class, property or concept
+/// hierarchy (item 607): the children of `iri`, or the roots, a page at a time
+/// (`limit`, `offset`), with their own numbers of children and parents, and the
+/// ancestors of `iri` with `ancestors=true`. `kind`, `scheme`, `deprecated` and `lang`
+/// or `Accept-Language` refine it.
 pub(super) async fn hierarchy(
     State(st): St,
     Path(name): Path<String>,

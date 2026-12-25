@@ -591,9 +591,6 @@ impl Access {
         Some(l)
     }
 
-    /// The graph view of `ds` through endpoint `e`: `None` when it covers every graph
-    /// the level allows (or the dataset is not granted at all), and no graph when other
-    /// endpoints are granted but not `e`.
     /// Whether the grants show only some graphs of `ds` through endpoint `e` (for
     /// reading, or for writing at a level that writes).
     pub fn graphs_limited(&self, ds: &str, e: Endpoint) -> bool {
@@ -604,6 +601,9 @@ impl Access {
             && (l < Level::Write || self.grants.graphs(ds, e, Level::Write).is_all()))
     }
 
+    /// The graph view of `ds` through endpoint `e`: `None` when it covers every graph
+    /// the level allows (or the dataset is not granted at all), and no graph when other
+    /// endpoints are granted but not `e`.
     pub fn view(
         &self,
         ds: &str,

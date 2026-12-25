@@ -860,6 +860,15 @@ fn git_command() -> Command {
     Command::new("git")
 }
 
+/// The branches, commit and policy of one [`merge_tracking`].
+struct MergeStep<'a> {
+    tracking: &'a str,
+    target: &'a str,
+    source_seq: u64,
+    policy: GitMergePolicy,
+    sha: &'a str,
+}
+
 /// Merge the tracking branch at commit `source_seq` into `target`.
 ///
 /// F09 records a fast-forward as a merge commit on the target, so the next import's
@@ -869,14 +878,6 @@ fn git_command() -> Command {
 /// under the target's writer and by stored quad identity, that the target holds the
 /// merge base's quads, and then runs the three-way merge, which equals the tracking
 /// branch.
-struct MergeStep<'a> {
-    tracking: &'a str,
-    target: &'a str,
-    source_seq: u64,
-    policy: GitMergePolicy,
-    sha: &'a str,
-}
-
 fn merge_tracking(
     dataset: &Dataset,
     step: &MergeStep<'_>,

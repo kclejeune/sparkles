@@ -18,7 +18,6 @@ use sparkles::commit::DatasetId;
 use sparkles::guard::Precondition;
 use sparkles::store::Snapshot;
 
-/// Request header: a message recorded with the write's commit.
 /// Graph Store Protocol target graph selection.
 #[derive(Clone, Debug)]
 pub enum Target {
@@ -29,6 +28,7 @@ pub enum Target {
     Dataset,
 }
 
+/// Request header: a message recorded with the write's commit.
 pub const SPARKLES_COMMIT_MESSAGE: &str = "sparkles-commit-message";
 
 /// The serializations a tag can name, `owl`, the tag of the ontology summary

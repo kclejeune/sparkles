@@ -707,13 +707,7 @@ struct Pending {
     facts: Facts,
 }
 
-/// Append `decisions` about identity proposals under the matching policy `r.name`, as
-/// one commit of the evidence owner, and change the policy's resolution map to follow
-/// them. The preconditions and refusals are those of a claim review. The caller also
-/// needs update and read grants on the policy's maps and output graphs, and read access
-/// to every effective proposal of the clusters the operation reads, and an operation
-/// whose final decisions would join two entities that an effective separation keeps
-/// apart answers `identity-conflict`.
+/// The datasets, policy and decisions of an identity review, with its limits.
 pub(super) struct IdentityReviewInput<'a> {
     pub(super) catalog: Option<&'a Catalog>,
     pub(super) main: &'a Dataset,
@@ -760,6 +754,13 @@ pub(super) fn review(
     .map(|receipt| receipt.reviewed)
 }
 
+/// Append `input.decisions` about identity proposals under the matching policy that
+/// `input.request` names, as one commit of the evidence owner, and change the policy's
+/// resolution map to follow them. The preconditions and refusals are those of a claim review. The caller also
+/// needs update and read grants on the policy's maps and output graphs, and read access
+/// to every effective proposal of the clusters the operation reads, and an operation
+/// whose final decisions would join two entities that an effective separation keeps
+/// apart answers `identity-conflict`.
 pub(super) fn review_with_stamp(
     input: IdentityReviewInput<'_>,
     stamp: IdentityReviewStamp<'_>,
