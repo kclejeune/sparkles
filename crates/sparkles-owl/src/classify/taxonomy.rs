@@ -2355,7 +2355,6 @@ pub(super) fn build_from_rows(
             for (ci, chunk) in key.chunks_mut(chunk_len).enumerate() {
                 let start = ci * chunk_len;
                 let at_top = &at_top;
-                let stopped = &stopped;
                 scope.spawn(move || {
                     for (j, slot) in chunk.iter_mut().enumerate() {
                         if halt(j) {
@@ -2374,7 +2373,6 @@ pub(super) fn build_from_rows(
                             .unwrap_or(i32)
                             .min(i32);
                     }
-                    let _ = stopped;
                 });
             }
         });

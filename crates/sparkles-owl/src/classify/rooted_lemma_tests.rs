@@ -2307,7 +2307,7 @@ mod rule_cases {
     fn rooted_edge_eq_and_factor_recover_via_root_return_and_mixed_root_join() {
         let _observe = Observe::start(ARMS[0].1);
         let mut sig = Sig::new();
-        let [a, b, g1, g2, r1, q] = ["A", "B", "G1", "G2", "R1", "Q"].map(|n| sig.class(n));
+        let [a, b, _, g2, r1, q] = ["A", "B", "G1", "G2", "R1", "Q"].map(|n| sig.class(n));
         let [u, v1, v2, w1, w2] = ["u", "v1", "v2", "w1", "w2"].map(|n| sig.ind(n));
         let r = sig.role("r");
         let e = sig.some_h(r, a);
@@ -2329,7 +2329,6 @@ mod rule_cases {
         // Role atom > class atom under `ground_total`, so `g1_lit` is maximal in `-> g1_lit ∨ r1_lit`.
         let g1_lit = l(XLit::Role(r, v1_t, v2_t));
         let g2_lit = l(XLit::Atom(g2, v2_t));
-        let _ = g1;
         let r1_lit = l(XLit::Atom(r1, lo));
         let b_fc = l(XLit::Atom(b, fc));
         let b_hi = l(XLit::Atom(b, hi));
@@ -2548,7 +2547,7 @@ mod rule_cases {
         let _observe = Observe::start(ARMS[0].1);
         with_ground_total(true, || {
             let mut sig = Sig::new();
-            let [q, b, g, r_cls] = ["Q", "B", "G", "R"].map(|n| sig.class(n));
+            let [q, b, _, r_cls] = ["Q", "B", "G", "R"].map(|n| sig.class(n));
             let [u, v, w] = ["u", "v", "w"].map(|n| sig.ind(n));
             let rel = sig.role("rel");
             // Make R unsatisfiable so empty-body Hyper falsifies the dominating residue.
@@ -2581,7 +2580,6 @@ mod rule_cases {
                     || cq.live(&[], &[Lit::x(b)]).is_some(),
                 "reverse query Eq on recovered empty-body x ≈ u must derive B(x)"
             );
-            let _ = g;
         });
     }
 
@@ -2759,7 +2757,6 @@ mod rule_cases {
         use crate::classify::dl_clause::Rooted;
         let mut sig = Sig::new();
         let b = sig.class("B");
-        let _u = sig.ind("u");
         let (ix, _) = probe_ix(sig);
         let dx = dix(&ix);
         let run = DlRun::new(false, Default::default());

@@ -1,6 +1,4 @@
 //! Counter regressions over actual Interner insertion and public serial saturation.
-//! This file is byte-identical on K and candidate. Values are prepared through the
-//! common Ranges::literal API; no new-number representation is assumed by the probe.
 use super::*;
 use crate::classify::a1_probe_alloc::{Sample, measure};
 use crate::classify::{Classifier, Limits};
@@ -201,9 +199,6 @@ fn semantic_control(axioms: &[Axiom], n: usize, limits: &Limits) {
             .collect();
         assert_eq!(parents, vec![Class::thing()]);
     }
-    println!(
-        "A1_R3_SEMANTICS n={n} complete=true consistent=true exclusions=0 unsatisfiable=0 all_A_have_only_B_parent=true B_and_C_have_only_Thing_parent=true"
-    );
 }
 
 #[test]

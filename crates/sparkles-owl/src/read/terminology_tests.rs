@@ -93,7 +93,6 @@ fn a_terminology_read_maps_what_a_full_read_maps() {
     assert_eq!(t.error_count, 0, "{:?}", t.diagnostics);
     assert_eq!(tbox(&t), tbox(&full));
     assert!(!tbox(&t).is_empty());
-    // the full read is unchanged by the option's existence: no errors, same axioms
     assert_eq!(full.error_count, 0, "{:?}", full.diagnostics);
 }
 

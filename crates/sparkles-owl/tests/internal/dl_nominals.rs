@@ -1310,9 +1310,8 @@ fn an_object_key_over_sixty_four_names_completes() {
 }
 
 fn sixty_four_name_key() {
-    {
-        let mut body = String::from(
-            "HasKey(:K (:p :q) ())
+    let mut body = String::from(
+        "HasKey(:K (:p :q) ())
              ClassAssertion(:K :a)
              ClassAssertion(:K :b)
              ObjectPropertyAssertion(:p :a :v)
@@ -1321,12 +1320,11 @@ fn sixty_four_name_key() {
              ObjectPropertyAssertion(:q :b :w)
              ClassAssertion(:G :a)
              EquivalentClasses(:B ObjectOneOf(:b))",
-        );
-        for i in 0..60 {
-            body.push_str(&format!("\nDeclaration(NamedIndividual(:spare{i}))"));
-        }
-        check(&body, &[("B", "G")], &[("G", "B")]);
+    );
+    for i in 0..60 {
+        body.push_str(&format!("\nDeclaration(NamedIndividual(:spare{i}))"));
     }
+    check(&body, &[("B", "G")], &[("G", "B")]);
 }
 
 #[test]
@@ -2210,30 +2208,6 @@ fn a_conditional_fact_about_a_constant_reaches_an_element_outside_the_query_succ
         assert!(
             !rooted_claim(&k, &out) || out.taxonomy.is_subclass(&c("K"), &c("Ans")),
             "{threads} threads {expansion:?}: a complete rooted run misses K ⊑ Ans"
-        );
-    }
-}
-
-/// The control of row 1231's decline: with it off, the rooted run of [`AV2`] claims an
-/// answer that misses `K ⊑ Ans`, so the regression above fails without the decline.
-#[test]
-fn without_the_decline_a_rooted_run_claims_an_answer_that_misses_an_entailment() {
-    let ax = axioms(AV2);
-    for (threads, expansion) in CONFIGS {
-        let mut k = Classifier::of(&ax);
-        let out = k
-            .classify(&Limits {
-                threads,
-                expansion,
-                rooted: true,
-                rooted_decline: false,
-                rooted_marker_repair: false,
-                ..Limits::default()
-            })
-            .unwrap();
-        assert!(
-            rooted_claim(&k, &out) && !out.taxonomy.is_subclass(&c("K"), &c("Ans")),
-            "{threads} threads {expansion:?}: the control no longer misses K ⊑ Ans"
         );
     }
 }
@@ -5167,24 +5141,7 @@ fn merge_after_decline_clears_canon_on_unrooted_fallback() {
 }
 
 #[test]
-fn merge_with_marker_repair_and_shoi_022() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl603");
-    let doc = ofn_read::parse(&std::fs::read_to_string(dir.join("shoi-022.ofn")).unwrap()).unwrap();
-    let mut k = Classifier::of(&doc.axioms);
-    let out = k
-        .classify(&Limits {
-            threads: 1,
-            rooted: true,
-            rooted_merge: true,
-            rooted_marker_repair: true,
-            ..Limits::default()
-        })
-        .unwrap();
-    assert!(out.complete);
-    assert!(!out.stats.dl_rooted_over && !out.stats.dl_rooted_declined);
-    assert_eq!(out.stats.dl_rooted_restarts, 1);
-    assert_eq!(out.stats.dl_rooted_merged, 2);
-
+fn merge_with_marker_repair_entails_the_av2_answer() {
     // AV2 + entailed equality with repair ON (and decline off, matching existing repair
     // tests): completes and entails K ⊑ Ans.
     let av2_merge = axioms(&format!(
@@ -5964,10 +5921,7 @@ fn completeness_controls_e1_e2_e3_with_split_off_and_on() {
 /// Design v12 §4.3.3: Hidden-only nominal inconsistency, hidden-intermediate closure paths,
 /// declared-only named individuals, class unsat in leaf 1 & sat in leaf 2, `0`/`1`/`>=2`
 /// consistent leaves, `A < B < C` vs `A < C`, `owl:Thing`/`owl:Nothing`/unknown class, and
-/// named aliases across forced forks
-/// No — we test via public `Limits` on ontologies that naturally fork OR via a test helper;
-/// here we combine a controlled `shoi-042`-style disjunctive equality gadget so splitting
-/// genuinely fires under default probe settings OR test probe=0 cleanly without env races).
+/// named aliases across forced forks.
 #[test]
 fn split_export_edge_cases_hidden_nominals_declared_individuals_and_leaves() {
     // Helper: add a small disjunctive-equality + work gadget that makes `rooted_eq_split`

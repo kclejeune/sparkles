@@ -6497,14 +6497,12 @@ Ontology(
                             "instances mismatch for {cls:?} on {name} (defer={defer_mode:?}, threads={threads})"
                         );
                     }
-                    let _ = Class::thing();
 
                     // Shadow-set equality on every named class & individual context:
                     // decoded `alls` and `props` sets from Holder Blocks must match the
                     // legacy `alls` and `props` sets identically (eager mode, single-thread
                     // deterministic state, and deferred mode).
                     let b_ix = blocks_sat.index.as_ref().expect("blocks index");
-                    let l_ix = legacy_sat.index.as_ref().expect("legacy index");
                     let b_hi = b_ix.horn.as_ref().expect("blocks horn index");
                     assert!(
                         !b_hi.blocks.is_empty(),
@@ -6653,7 +6651,6 @@ Ontology(
                                 l_alls.insert((role_name(&legacy_sat, s), fnm));
                             }
                         }
-                        let _ = l_ix;
                         assert_eq!(
                             b_alls, l_alls,
                             "decoded R3 alls mismatch for {label} on {name} (defer={defer_mode:?}, threads={threads})"
@@ -6793,7 +6790,7 @@ Ontology(
     #[test]
     fn holder_block_preadmits_holder_log_growth_and_advances_flushed_holders() {
         use super::super::horn::HolderBlocks;
-        use super::super::index::{Axioms, Index, Interner, Node};
+        use super::super::index::{Axioms, Index, Interner};
 
         let mut it = Interner::new();
         let c0 = it.class(&crate::model::Class::new("http://ex.org/hblog#C0"));
@@ -6894,7 +6891,6 @@ Ontology(
         assert!(out.sent.contains(&(nom, Concl::Sub(c1))));
         assert_eq!(hs(&mut st).flushed_holders, 1);
         assert_eq!(hs(&mut st).flushed_succ, 1);
-        let _ = Node::Top;
     }
 
     #[test]
@@ -6955,8 +6951,6 @@ Ontology(
             live: usize,
             peak: usize,
             refused: bool,
-            polls: usize,
-            cancel_on_poll: usize,
         }
         impl Sink for CappedSink {
             fn me(&mut self, _: Concl) {}
@@ -6991,8 +6985,6 @@ Ontology(
             live: 0,
             peak: 0,
             refused: false,
-            polls: 0,
-            cancel_on_poll: usize::MAX,
         };
         holder_block(&ix, hi, &mut st, h_node, &mut sink);
         assert!(
@@ -7047,8 +7039,6 @@ Ontology(
             100,
             "cancelled membership scan must not push past the first 32-step poll"
         );
-        let _ = sink.polls;
-        let _ = sink.cancel_on_poll;
 
         // 2. End-to-end check: 1,500 subclasses inheriting a holder with 2,000 non-absorbed
         //    pure-universal roles under a 5 MB cap must refuse the Horn run before exceeding

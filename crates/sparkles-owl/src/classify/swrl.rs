@@ -2639,8 +2639,6 @@ fn ordinary_args(atom: &SwrlAtom) -> ([Option<&SwrlIArg>; 2], Option<&SwrlDArg>)
 
 // ------------------------------------------------------------------ Stage 2: rolled-up upper bound ------
 
-/// Attempts to strengthen every rule into sound pure-OWL `SubClassOf` axioms.
-///
 /// Finds a simple path in `edges` from `start` to `goal` via BFS, returning its directed
 /// property steps together with the live reservation holding the returned `Vec` and its
 /// property IRI heap bytes so ownership transfers cleanly into chain emission. Drops any
@@ -3459,47 +3457,24 @@ fn path_axioms_sound_for_owl2_dl<'a>(
                     }
                     held.push(&mut ce_stack, (f, pol, false), s.limits)?;
                 }
-                C::ObjectMinCardinality(n, p, opt_f) => {
+                C::ObjectMinCardinality(_, p, opt_f) => {
                     if is_non_simple(p) {
-                        return Ok(false);
-                    }
-                    if *n == 1
-                        && pol.neg
-                        && !bare
-                        && opt_f.as_deref().is_none_or(is_horn_top_filler)
-                        && is_chain_affected(p)
-                    {
                         return Ok(false);
                     }
                     if let Some(f) = opt_f {
                         held.push(&mut ce_stack, (f, pol, false), s.limits)?;
                     }
                 }
-                C::ObjectMaxCardinality(n, p, opt_f) => {
+                C::ObjectMaxCardinality(_, p, opt_f) => {
                     if is_non_simple(p) {
-                        return Ok(false);
-                    }
-                    if *n == 0
-                        && pol.pos
-                        && opt_f.as_deref().is_none_or(is_horn_top_filler)
-                        && is_chain_affected(p)
-                    {
                         return Ok(false);
                     }
                     if let Some(f) = opt_f {
                         held.push(&mut ce_stack, (f, pol.flip(), false), s.limits)?;
                     }
                 }
-                C::ObjectExactCardinality(n, p, opt_f) => {
+                C::ObjectExactCardinality(_, p, opt_f) => {
                     if is_non_simple(p) {
-                        return Ok(false);
-                    }
-                    if *n == 1
-                        && pol.neg
-                        && !bare
-                        && opt_f.as_deref().is_none_or(is_horn_top_filler)
-                        && is_chain_affected(p)
-                    {
                         return Ok(false);
                     }
                     if let Some(f) = opt_f {
@@ -11453,8 +11428,6 @@ mod tests {
                 }
             }
         }
-        // Keep NamedIndividual import used for type check clarity.
-        let _ = NamedIndividual::new(ex("c1"));
     }
 
     #[test]

@@ -469,17 +469,6 @@ pub(crate) struct AdaptiveSnapshot {
     pub oracle_queue: usize,
 }
 
-#[cfg(test)]
-impl AdaptiveSnapshot {
-    pub(crate) fn overshoot(&self) -> usize {
-        if self.stop_guard != dl_rules::WorkStopGuard::None {
-            self.final_work.saturating_sub(self.stop_requested_at)
-        } else {
-            0
-        }
-    }
-}
-
 /// Final public classification/saturation outcome recorded when adaptive diagnostics run.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -666,7 +655,6 @@ fn split_max_leaves() -> usize {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 fn with_split_knobs<R>(
     probe: Option<usize>,
     child_eager: Option<bool>,
@@ -698,7 +686,6 @@ fn with_split_knobs<R>(
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 fn with_merge_hub<R>(on: bool, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<bool>);
     impl Drop for Reset {
@@ -4187,18 +4174,6 @@ const KEPT_SLACK: usize = 4096;
 /// Contexts or edges visited between cooperative deadline/cancellation polls in
 /// incremental invalidation, shifting, and orphan pruning.
 const POLL_INVALIDATE: usize = 4096;
-
-/// Pushes `e` onto `queue`, growing geometrically via `reserve_exact` without exceeding
-/// `cap_limit` elements so worklist capacity never outgrows pre-admitted scratch.
-#[cfg(test)]
-fn push_bounded(queue: &mut Vec<Ex>, e: Ex, cap_limit: usize) {
-    if queue.len() == queue.capacity() {
-        let remaining = cap_limit.saturating_sub(queue.len());
-        let grow = queue.capacity().max(8).min(remaining).max(1);
-        queue.reserve_exact(grow);
-    }
-    queue.push(e);
-}
 
 impl Default for Saturation {
     fn default() -> Saturation {
@@ -15910,7 +15885,7 @@ impl Saturation {
                 .min(self.interner.classes.len().saturating_add(64))
                 .saturating_add(1)
         });
-        let mut tax_dirty_reserved = tax_dirty_cap.saturating_mul(std::mem::size_of::<Ex>());
+        let tax_dirty_reserved = tax_dirty_cap.saturating_mul(std::mem::size_of::<Ex>());
         let mut prev_tax_bytes = prev_taxonomy
             .as_ref()
             .map_or(0, |t| t.unleased_bytes().saturating_add(tax_dirty_reserved));
@@ -15934,16 +15909,13 @@ impl Saturation {
                 if floor.saturating_add(prev_tax_bytes) > cap {
                     prev_taxonomy = None;
                     tax_dirty_cap = 0;
-                    tax_dirty_reserved = 0;
                     prev_tax_bytes = 0;
                 }
             }
         }
-        let _ = tax_dirty_reserved;
         // Allocated only AFTER `build_with` admits `prev_tax_bytes` (which includes
         // `tax_dirty_reserved`) against `limits.max_memory` and `limits.charge`.
         let mut tax_dirty = TaxDirty::empty();
-        self.clear_query_cache();
         if full {
             self.interner = Interner::default();
             #[cfg(test)]
@@ -18008,7 +17980,6 @@ impl Saturation {
                 prev_taxonomy = None;
                 tax_dirty = TaxDirty::empty();
                 base = base.saturating_sub(prev_tax_bytes);
-                let _ = prev_tax_bytes;
             }
         }
         let observer = if self.skip_dl
@@ -21377,9 +21348,7 @@ impl Saturation {
             }
             tax_modified = Vec::new();
             totals.memory = totals.memory.saturating_sub(tax_modified_bytes);
-            tax_modified_bytes = 0;
         }
-        let _ = tax_modified_bytes;
         // A patched run holds the normalized axioms it keeps, which a run that starts
         // again does not, so its memory stop goes back as the error that the kept run's
         // fresh retry takes instead of a partial answer (roadmap item 1254).
@@ -22093,8 +22062,6 @@ impl Saturation {
         drop(reseed_real);
         drop(universal);
         totals.memory = totals.memory.saturating_sub(universal_in_totals);
-        universal_in_totals = 0;
-        let _ = universal_in_totals;
         let retained_world_bytes = if el_indiv_reuse || stats.worlds_reused > 0 {
             self.worlds_bytes().max(world_bytes)
         } else {
@@ -26886,7 +26853,6 @@ pub(super) fn check_chain_ranges<'a, B: ScratchBudget>(
 /// The axioms normalized between two polls of the run's deadline and cancellation.
 const POLL_AXIOMS: usize = 65_536;
 
-/// The run's deadline and cancellation, as an error when either has come.
 /// Why the worlds stopped.
 const WORLD_MEMORY: u8 = 1;
 const WORLD_TIMEOUT: u8 = 2;

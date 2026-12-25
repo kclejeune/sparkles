@@ -861,9 +861,7 @@ fn a_functional_link_joins_the_atoms_of_its_targets() {
     );
     let (sat, ax) = run(&cover);
     assert!(!sub(&sat, "C", "E") && !sub(&sat, "C", "F"));
-    if Limits::default().counting {
-        assert!(sat.excluded().is_empty(), "{:?}", sat.excluded());
-    }
+    assert!(sat.excluded().is_empty(), "{:?}", sat.excluded());
     let mut horn_sat = Saturation::new();
     let all: Vec<&AxiomKind> = ax.iter().collect();
     horn_sat
@@ -2636,23 +2634,6 @@ fn dtix_align_ignores_reordered_unchanged_body_axioms() {
     let want = fresh.classify(&refs2, None, &limits).unwrap();
     assert_eq!(second.taxonomy, want.taxonomy);
     assert_eq!(sat.excluded(), fresh.excluded());
-}
-
-#[test]
-fn push_bounded_never_exceeds_cap_limit() {
-    for cap_limit in [1usize, 7, 8, 9, 4096, 4097, 4100, 8193] {
-        let mut q = Vec::new();
-        for i in 0..cap_limit as index::Ex {
-            push_bounded(&mut q, i, cap_limit);
-            assert!(
-                q.capacity() <= cap_limit,
-                "cap {} exceeded cap_limit {cap_limit} at len {}",
-                q.capacity(),
-                q.len()
-            );
-        }
-        assert_eq!(q.len(), cap_limit);
-    }
 }
 
 #[test]

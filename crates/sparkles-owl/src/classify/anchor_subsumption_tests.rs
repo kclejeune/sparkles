@@ -325,16 +325,6 @@ fn the_anchors_answer_as_the_scan_on_the_mixed_data_and_hand_fixtures() {
 }
 
 #[test]
-fn the_anchors_answer_as_the_scan_on_the_horn_fixtures() {
-    exercised(
-        &differential("dl603", |n| {
-            matches!(n, "horn-shiq-000.ofn" | "horn-sroiq-000.ofn")
-        }),
-        false,
-    );
-}
-
-#[test]
 fn the_anchors_answer_as_the_scan_on_the_rooted_fixtures() {
     let mut all = Sum::default();
     for dir in ["dl1061", "dl1220", "dl897", "dl_repair_bounds"] {

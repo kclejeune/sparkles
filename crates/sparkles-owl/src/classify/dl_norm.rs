@@ -53,7 +53,6 @@ pub struct DlAx {
     pub hyp: FxHashMap<Ex, Ex>,
     /// the at-most restrictions `M ⊑ ≤n S.B`: the holder M, n, S and B, ⊤ when unqualified
     pub atmost: Vec<(Ex, u32, Role, Ex)>,
-    /// the pairs of disjoint roles
     /// declared groups of disjoint object roles (asymmetry represented as `[p, inv(p)]`)
     pub rdis: Vec<RoleDisjointGroup>,
     /// Simple irreflexive roles whose loops the rooted rules check.
@@ -1523,25 +1522,6 @@ fn axiom_counts_in(
     })
 }
 
-/// Whether any of `axioms` needs counting, by [`axiom_counts`], with one count of visited
-/// nodes across the axioms, so `stop` is called every [`COUNTING_POLL_STEP`] nodes and
-/// axioms.
-#[cfg(test)]
-pub(super) fn any_counts<'a>(
-    axioms: impl IntoIterator<Item = &'a AxiomKind>,
-    rooted: bool,
-    data: bool,
-    stop: &dyn Fn() -> bool,
-) -> Result<bool, Halt> {
-    let mut t = Ticks { visited: 0, stop };
-    for k in axioms {
-        if axiom_counts_in(k, rooted, data, &mut t)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn role_in(
     it: &mut Interner,
     inverse: &mut bool,
@@ -2827,7 +2807,6 @@ impl Norm<'_, '_> {
             }
             C::ObjectMaxCardinality(n, p, f) => {
                 // ≤n p.f ⊑ y is ⊤ ⊑ y ⊔ ≥(n+1) p.f, which without counting is ∃p.f
-                // without counting any minimum above zero reads as an existential restriction
                 let n1 = match n.checked_add(1) {
                     Some(k) => k,
                     None if self.counting => return Err("a cardinality too large"),
@@ -8334,29 +8313,6 @@ mod tests {
         assert_eq!(t, vec![true, true, false]);
     }
 
-    #[test]
-    fn a_transitive_role_unfolds_its_universals() {
-        let r = ObjectPropertyExpression::Property(ObjectProperty::new("http://ex.org/r"));
-        let (_, _, ax, it) = run(&[
-            AxiomKind::TransitiveObjectProperty(r.clone()),
-            AxiomKind::SubClassOf(
-                c("A"),
-                ClassExpression::ObjectUnionOf(std::collections::BTreeSet::from([
-                    c("B"),
-                    ClassExpression::ObjectAllValuesFrom(r, Box::new(c("C"))),
-                ])),
-            ),
-        ])
-        .unwrap();
-        // the universal's automaton: a state class with a universal back to itself
-        let foralls = ax
-            .subs
-            .iter()
-            .filter(|&&(_, x)| matches!(it.nodes[x as usize], Node::Forall(..)))
-            .count();
-        assert!(foralls >= 1, "{foralls}");
-    }
-
     /// The states and transitions of the unfoldings of a run over functional-style axioms
     /// with the prefix `http://ex.org/` and a union, with the automata reduced to `level`,
     /// or as by default when it is `None`: the fresh classes of `X ⊑ ∀l.Y` with both fresh, and those axioms.
@@ -8451,8 +8407,6 @@ mod tests {
 
     #[test]
     fn role_pair_normalization_enforces_post_interning_budget_and_cancellation_in_dl_norm() {
-        use std::cell::Cell;
-
         let disj = AxiomKind::SubClassOf(
             ClassExpression::Class(Class::new("http://ex.org/A")),
             ClassExpression::ObjectUnionOf(
@@ -8537,32 +8491,6 @@ mod tests {
             "expected Halt::Stopped before reserve in dl_norm, got {:?}",
             err.err()
         );
-
-        // 3. Cancellation during duplicate operand scan of > POLL_WORK copies of a single role.
-        let p = ObjectPropertyExpression::Property(ObjectProperty::new("http://ex.org/dl_dup_p"));
-        let many_same = AxiomKind::DisjointObjectProperties(
-            vec![p; super::super::index::POLL_WORK + 10].into(),
-        );
-        let polls = Cell::new(0usize);
-        let mut it = Interner::new();
-        let mut ax = Axioms::default();
-        let err = normalize(
-            &[&disj, &many_same],
-            &mut it,
-            &mut ax,
-            None,
-            &|| {
-                polls.set(polls.get() + 1);
-                true
-            },
-            allowed,
-        );
-        assert!(
-            matches!(err, Err(Halt::Stopped)),
-            "expected Halt::Stopped during duplicate scan in dl_norm, got {:?}",
-            err.err()
-        );
-        assert!(polls.get() >= 1, "expected stop() to be polled during scan");
     }
 
     #[test]

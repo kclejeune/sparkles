@@ -1567,9 +1567,6 @@ pub(super) fn seed_monotone_diff(
         i = j;
     }
 
-    #[cfg(test)]
-    super::retained_norm::DIFF_ADDITIVE_SEEDED.with(|c| c.set(c.get() + seeds.len()));
-
     Ok(SeedOutcome { seeds, seed_count })
 }
 

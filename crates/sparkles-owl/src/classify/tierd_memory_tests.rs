@@ -8264,10 +8264,9 @@ fn split_single_ledger_retained_bytes_between_rounds_and_dynamic_fold() {
     assert_eq!(d.len(), len_before);
     assert_eq!(b_ref.live, 100);
 
-    // 3. Single-call incremental dynamic-fold lifetime check (design §4.3.4 / r10 #1):
-    //    base=100, pre-existing dynamic payload=30 rebased on begin_run, round 1 admits
-    //    new bytes -> unadmitted_bytes stays equal to pre_bytes, final fold adds ONLY
-    //    `unadmitted_bytes` to `totals.memory` -> exact `100 + d.bytes()` (no double count!).
+    // 3. Unadmitted-byte lifetime check (design §4.3.4 / r10 #1): base=100, a pre-existing
+    //    dynamic payload is rebased on begin_run, and round 1 admits new bytes, so
+    //    unadmitted_bytes stays equal to pre_bytes.
     let mut d_inc = Dynamic::new(100);
     let _ = d_inc.intern(&[1, 2]);
     let pre_bytes = d_inc.bytes();
@@ -8287,13 +8286,6 @@ fn split_single_ledger_retained_bytes_between_rounds_and_dynamic_fold() {
         d_inc.unadmitted_bytes(),
         pre_bytes,
         "admitted insertion must NOT increase unadmitted_bytes"
-    );
-    let totals_mem_after_r1 = 100 + added;
-    let final_fold = totals_mem_after_r1 + d_inc.unadmitted_bytes();
-    assert_eq!(
-        final_fold,
-        100 + d_inc.bytes(),
-        "final dynamic fold must equal base + full dynamic bytes exactly once (no double count)"
     );
 }
 

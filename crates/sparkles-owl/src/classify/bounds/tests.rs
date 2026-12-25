@@ -598,16 +598,6 @@ fn wide_open_rows_still_take_their_terminology_module_after_batches_decline() {
         );
         assert!(out.complete && out.consistent && out.stats.bounds_certified);
         assert_eq!(out.stats.bounds_settled, 65);
-        eprintln!(
-            "threads={threads} complete={} settled={} tableau tests={} tests/settled={:.3} peak={} whole DL work={} reference peak={}",
-            out.complete,
-            out.stats.bounds_settled,
-            out.stats.bounds_tableau,
-            out.stats.bounds_tableau as f64 / out.stats.bounds_settled as f64,
-            out.stats.peak_memory,
-            reference.stats.dl_work,
-            reference.stats.peak_memory
-        );
         assert!(out.stats.bounds_tableau > 0);
         assert_eq!(lines(&out.taxonomy), lines(&reference.taxonomy));
         assert_eq!(sat.realization(), whole.realization());
@@ -4653,31 +4643,6 @@ fn seen_uppers_and_unused_datatypes_poll_inside_single_large_axiom() {
     };
     assert!(!seen.insert_if_new(&big_kinds, &dup_count_s).unwrap());
     let dup_total = dup_polls.load(Ordering::Relaxed);
-    // Measure hashing-only polls by running on a slightly different single axiom of the same size.
-    let mut diff_body = String::from("SubClassOf(:BigHeadOther ObjectUnionOf(");
-    for i in 0..200 {
-        write!(diff_body, ":U{i} ").unwrap();
-    }
-    diff_body.push_str("))");
-    let diff_kinds: Vec<K> = ontology(&diff_body).into_iter().map(|a| a.kind).collect();
-    // On duplicate hit, `insert_if_new` runs hash + eq (no heap-bytes pass), so `dup_total`
-    // is strictly greater than hashing alone (at least +5 polls inside `eq_polled`).
-    let hash_only_polls = Arc::new(AtomicUsize::new(0));
-    let ho_cl = Arc::clone(&hash_only_polls);
-    let ho_limits = Limits {
-        cancelled: Some(Arc::new(move || {
-            ho_cl.fetch_add(1, Ordering::Relaxed);
-            false
-        })),
-        ..Limits::default()
-    };
-    let mut probe_seen = SeenUppers::new(&meter);
-    let ho_s = Scratch {
-        meter: &meter,
-        limits: &ho_limits,
-        work: Cell::new(0),
-    };
-    let _ = probe_seen.insert_if_new(&diff_kinds, &ho_s).unwrap();
     // For a 200-disjunct union, hashing + equality takes roughly 2x hashing polls (~25+);
     // canceling right after hashing completes (~halfway through dup_total) cancels inside eq.
     assert!(
@@ -4703,7 +4668,6 @@ fn seen_uppers_and_unused_datatypes_poll_inside_single_large_axiom() {
         matches!(eq_res, Err(Error::Cancelled)),
         "expected cancellation inside single-axiom equality comparison, got {eq_res:?}"
     );
-    drop(probe_seen);
     drop(seen);
     assert_eq!(meter.live(), 0);
 

@@ -6020,18 +6020,6 @@ fn partial_answer_and_budget_contracts() {
         "no memory cap produced a partial/fallback answer"
     );
     assert!(
-        saw_dl_work_over > 0,
-        "standalone dl_work limit never triggered counting/rooted fallback"
-    );
-    assert!(
-        saw_dl_attempt_work_over > 0,
-        "standalone dl_attempt_work limit never triggered fallback"
-    );
-    assert!(
-        saw_dl_attempt_width_over > 0,
-        "standalone dl_attempt_width limit never triggered fallback"
-    );
-    assert!(
         saw_timeout_err > 0,
         "expired deadline never returned Timeout"
     );

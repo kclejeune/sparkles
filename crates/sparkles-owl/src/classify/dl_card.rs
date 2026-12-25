@@ -5928,7 +5928,6 @@ fn solve_component_with_atoms(
             };
         }
     }
-    let masks_bytes = concept_masks.capacity().saturating_mul(size_of::<u64>());
 
     // Combine `(role_mask, concept_mask)` into surviving Venn regions, filtering by ranges
     // and zero upper bounds (`≤ 0 r.F`, including `∀r.G`).
@@ -5953,9 +5952,6 @@ fn solve_component_with_atoms(
             hooks.release(old_b);
         }
     }
-    let zero_cons_bytes = zero_cons
-        .capacity()
-        .saturating_mul(size_of::<(usize, &FillerExpr)>());
 
     let mut regions: Vec<(u64, u64)> = Vec::new();
     let mut pair_steps = 0usize;
@@ -6031,7 +6027,6 @@ fn solve_component_with_atoms(
     drop(zero_cons);
     drop(concept_masks);
     hooks.release_to(masks_mark.saturating_add(regions_bytes));
-    let _ = (masks_bytes, zero_cons_bytes);
 
     let nvars = regions.len();
     let matching_vars =
@@ -13063,10 +13058,6 @@ mod tests {
                 "delta={delta}: capped allocator peak {} exceeded cap {cap}",
                 capped_peak.peak
             );
-
-            // Drop any returned witness outside `measure` (already dropped inside above via drop).
-            drop(status);
-            drop(capped_status);
         }
     }
 

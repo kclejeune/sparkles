@@ -4996,7 +4996,6 @@ struct CountPlanState {
     children: Vec<(usize, u32)>,
     anchor_slots: Vec<AnchorSlot>,
     enum_complete: bool,
-    plan_dep: u32,
     interface_sig: u64,
     bytes: usize,
     live: Rc<Cell<usize>>,
@@ -9711,14 +9710,6 @@ impl<'m> Search<'_, '_, 'm> {
             list.dedup();
         }
 
-        // Drop temporary scratch before returning so `build_count_told` releases scratch credit.
-        drop((
-            pred_of,
-            atom_to_pred,
-            super_hits,
-            unique_supers,
-            wide_group_hits,
-        ));
         Ok((told, retained))
     }
 
@@ -9922,7 +9913,6 @@ impl<'m> Search<'_, '_, 'm> {
             children,
             anchor_slots,
             enum_complete,
-            plan_dep: dep,
             interface_sig,
             bytes: state_bytes,
             live,
@@ -9999,7 +9989,6 @@ impl<'m> Search<'_, '_, 'm> {
         if !plan.enum_complete {
             return Ok(false);
         }
-        let _plan_dep = plan.plan_dep;
         for &(ci, child) in &plan.children {
             self.s.scan_step()?;
             if (child as usize) >= self.st.nodes.len()
@@ -12679,7 +12668,6 @@ fn clear_state_deps(st: &mut State, s: &Scratch<'_>) -> Result<bool, ScanStop> {
             let Some(plan) = Rc::get_mut(plan_rc) else {
                 return Ok(false);
             };
-            plan.plan_dep = 0;
             for slot in &mut plan.anchor_slots {
                 s.scan_step()?;
                 slot.dep = 0;

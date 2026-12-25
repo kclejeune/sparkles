@@ -1136,9 +1136,6 @@ fn ilp_result_memory_stays_live_through_rc_install_undo_and_drop() {
             "dropping Choice must release shared payload, pending plan, and support keys cleanly"
         );
 
-        // 2. Direct installation without choice alternatives (`undecided.is_empty()`):
-        // Mark all enumerated columns `Positive` via a fresh solve_counted after extracting one
-        // column from a single-region interface (`>= 2 r.Top` -> 1 column).
         drop(search);
         kb.mem.free(s);
         assert_eq!(s.meter.mark(), mark);

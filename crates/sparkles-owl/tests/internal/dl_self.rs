@@ -441,8 +441,6 @@ fn an_at_most_one_loop_merges_with_a_qualified_successor() {
 
 #[test]
 fn a_loop_equates_the_predecessor_with_the_current_element() {
-    // A rooted run refuses an inverse property with a maximum (the Nom rule), so this
-    // case runs without the root.
     for (role, back) in [(":s", "ObjectInverseOf(:s)"), ("ObjectInverseOf(:s)", ":s")] {
         let out = disjunctive(
             &format!(

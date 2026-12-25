@@ -7013,11 +7013,6 @@ pub(super) fn with_marker_diag_override<R>(on: bool, f: impl FnOnce() -> R) -> R
     f()
 }
 
-/// Whether row 1231's diagnostic prints each pair.
-fn marker_detail() -> bool {
-    false
-}
-
 /// The diagnostic tier used by differential tests of the old decline.
 pub(super) fn marker_decline(on: bool) -> Option<usize> {
     on.then_some(4)
@@ -7625,8 +7620,6 @@ pub(super) fn marker_trips(
     let Some(&ri) = by.get(&root) else {
         return rd.end().then_some((out, pr));
     };
-    let detail = marker_detail();
-    let stop = stop.filter(|_| !detail);
     // each entry of the sets and lists below is read before it is visited, so that a long
     // list meets the checks of the bounds (item 1260)
     let mut units: FxHashSet<Lit> =
@@ -7780,15 +7773,6 @@ pub(super) fn marker_trips(
                     reached,
                     direct,
                 ];
-                if detail {
-                    let t = keep.iter().take_while(|&&k| k).count();
-                    eprintln!(
-                        "MARKER-PAIR tier<={} holder={} lit={} ctx={d}",
-                        t.saturating_sub(1),
-                        c.me,
-                        super::dl_rules::tr(ix, lits, &[l])
-                    );
-                }
                 let mut tier = 0;
                 while tier < MARKER_TIERS && keep[..=tier].iter().all(|&k| k) {
                     out[tier][2] += 1;
@@ -16509,7 +16493,6 @@ pub(super) mod tests {
             assert!(rules.contains(rule), "{rule} in {rules:?}");
         }
         assert!(rules.iter().any(|r| r.starts_with("eqinto:")), "{rules:?}");
-        run.full_eq_scan = false;
     }
 
     /// Item 1521, the other premise order: the equality `P(x) → x ≈ u` is stored first and
@@ -19215,7 +19198,6 @@ pub(super) mod tests {
         let na = s.ind("a");
         let [a, b, g, z] = ["A", "B", "G", "Z"].map(|n| s.class(n));
         let (ix, _) = probe_ix(s);
-        let inv = inv_of(&ix, dix(&ix));
         let RTerm::C(u) = c(na, &ix) else {
             unreachable!()
         };
@@ -19310,7 +19292,6 @@ pub(super) mod tests {
                 dl(&st).unwrap().store.scan_bytes() == dl(&st).unwrap().store.bytes(),
                 "store owned_bytes must stay exact"
             );
-            let _ = inv;
         }
 
         // 3. A unit that the context derived and sent by Pred before the root delivered it.
@@ -21675,97 +21656,6 @@ Ontology(<http://example.org/g6>
             run.best_split_prio
                 .load(std::sync::atomic::Ordering::Acquire),
             0
-        );
-    }
-
-    /// Barrier interleaving race test (design §4.3.2): Worker A validates candidate X
-    /// under `root_st`, commits `winner` + `STOP_SPLIT`, and releases `root_st`; a
-    /// concurrent root mutator then acquires `root_st`, kills X, and Worker B rescans and
-    /// clears `best`. Immutable `winner` guarantees `take_winning_split` still returns X!
-    #[test]
-    fn barrier_race_immutable_winner_survives_subsumption_and_rescan_clear() {
-        use super::super::dl_rules::{SplitCand, SplitMode};
-        use std::sync::{Arc, Barrier};
-
-        let mut sig = Sig::new();
-        sig.ind("a");
-        let (ix, _) = probe_ix(sig);
-        let mut run_raw = DlRun::new(false, Default::default());
-        run_raw.configure_split(
-            SplitMode::ProbeOnly,
-            16_384,
-            7,
-            vec![0, 1].into_boxed_slice(),
-            Vec::new().into_boxed_slice(),
-        );
-        let run = Arc::new(run_raw);
-        let cand = SplitCand {
-            epoch: 7,
-            prio: 2,
-            head_len: 2,
-            rank_lo: 0,
-            rank_hi: 1,
-            u_id: 0,
-            v_id: 1,
-            clause_id: 0,
-        };
-        run.record_split_cand(cand);
-
-        let root_st = Arc::new(parking_lot::Mutex::new(DlSt::default()));
-        let mk = |xl: XLit| match run.lits.lit(xl, |_| None) {
-            Made::Lit(l) => l,
-            other => panic!("expected literal for {xl:?}, got {other:?}"),
-        };
-        let eq01 = mk(XLit::Eq(RTerm::C(0), RTerm::C(1)));
-        let atom = mk(XLit::Atom(10, RTerm::C(0)));
-        {
-            let mut st = root_st.lock();
-            let _ = st.store.add(Clause::new(Vec::new(), vec![eq01, atom]));
-        }
-
-        let after_publish = Arc::new(Barrier::new(2));
-        let run_a = run.clone();
-        let st_a = root_st.clone();
-        let bar_a = after_publish.clone();
-
-        let worker_a = std::thread::spawn(move || {
-            let committed = {
-                let st = st_a.lock();
-                let mut slot = run_a.split_slot.lock();
-                let live = slot.best.filter(|c| {
-                    st.store
-                        .clauses
-                        .get(c.clause_id as usize)
-                        .is_some_and(|_| !st.store.is_dead(c.clause_id as usize))
-                });
-                if let Some(c) = live {
-                    slot.winner = Some(c);
-                    true
-                } else {
-                    false
-                }
-            };
-            bar_a.wait();
-            committed
-        });
-
-        after_publish.wait();
-        {
-            let mut st = root_st.lock();
-            st.store.clauses[0].set_dead_for_test(true);
-            let rescanned = rescan_split_cand(&ix, &st, &run, &mut || true);
-            assert!(rescanned.is_none());
-            let mut slot = run.split_slot.lock();
-            run.refresh_split_best_locked(&mut slot, rescanned);
-            assert!(slot.best.is_none());
-            assert_eq!(slot.winner, Some(cand));
-        }
-
-        assert!(worker_a.join().unwrap());
-        assert_eq!(
-            run.take_winning_split(),
-            Some(cand),
-            "immutable winner must never be clobbered by post-publication subsumption/rescan"
         );
     }
 

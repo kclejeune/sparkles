@@ -434,7 +434,6 @@ pub(super) fn record(
         if (TOP as usize) < total
             && dl_rules::has_pending_candidate(ix, ctx, TOP, refuted, &mut cand_admit)
         {
-            drop((rev_edges, offsets, stack, bad_bits));
             return (OpenClasses::All, Consistency::Consistent);
         }
         for &r in roots {
@@ -450,7 +449,6 @@ pub(super) fn record(
         if !stack.is_empty() {
             propagate_backward(&mut stack, &mut bad_bits);
             if bad_bits.contains(TOP as usize) {
-                drop((rev_edges, offsets, stack, bad_bits));
                 return (OpenClasses::All, Consistency::Consistent);
             }
         }
@@ -487,7 +485,6 @@ pub(super) fn record(
             incomplete.push(r);
         }
     }
-    drop(bad_bits);
 
     (OpenClasses::Some(incomplete), Consistency::Consistent)
 }

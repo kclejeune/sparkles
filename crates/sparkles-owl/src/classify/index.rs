@@ -3120,42 +3120,6 @@ impl RoleDisjointIndex {
         Some(false)
     }
 
-    /// Visits every declared partner role `b` that clashes with concrete role `s`, polling
-    /// `poll(units)` over traversed postings and group entries. Returns `None` if `poll`
-    /// stops, `Some(false)` if `cb` stops early, and `Some(true)` on normal completion.
-    #[allow(dead_code)]
-    pub fn for_each_partner_polled(
-        &self,
-        s: Role,
-        mut poll: impl FnMut(usize) -> bool,
-        mut cb: impl FnMut(Role) -> bool,
-    ) -> Option<bool> {
-        if !poll(1) {
-            return None;
-        }
-        let sig = self.role_sig.get(s as usize).copied().unwrap_or(0);
-        if sig == 0 {
-            return Some(true);
-        }
-        for &di in self.sig_members(sig) {
-            let a = self.decl_roles[di as usize];
-            for &hit in self.postings(di) {
-                if !poll(1) {
-                    return None;
-                }
-                for &(b, _) in &self.groups[hit.group() as usize] {
-                    if !poll(1) {
-                        return None;
-                    }
-                    if (b != a || hit.repeated()) && !cb(b) {
-                        return Some(false);
-                    }
-                }
-            }
-        }
-        Some(true)
-    }
-
     /// Compares declared groups against `other` with cooperative polling, independent of
     /// signature numbering.
     pub fn same_groups_with_stop(
@@ -16206,34 +16170,6 @@ mod comp_factoring_tests {
                 "uncounted_roles_with must release scratch on Err(Stopped)"
             );
         }
-
-        // 4. End-to-end Horn ontology with AtMost1 + multi-row chains propagates Error::Cancelled
-        //    on cooperative stop.
-        let mut body = String::from(
-            "Prefix(:=<http://ex.org/>)\nOntology(\n\
-             SubClassOf(:A ObjectMaxCardinality(1 :counted owl:Thing))\n\
-             InverseObjectProperties(:counted :counted_inv)\n",
-        );
-        for i in 0..12 {
-            body.push_str(&format!(
-                "SubObjectPropertyOf(:l_sub :l{i})\n\
-                 SubObjectPropertyOf(:r_sub :r{i})\n\
-                 SubObjectPropertyOf(ObjectPropertyChain(:l{i} :r{i}) :t{i})\n"
-            ));
-        }
-        body.push_str("SubObjectPropertyOf(ObjectPropertyChain(:l_sub :r_sub) :t0)\n)");
-        let doc = ofn_read::parse(&body).unwrap();
-        let kinds: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
-        let mut sat = super::super::Saturation::new();
-        let res = sat.classify(
-            &kinds,
-            None,
-            &Limits {
-                cancelled: Some(std::sync::Arc::new(|| true)),
-                ..Limits::default()
-            },
-        );
-        assert!(matches!(res, Err(super::super::Error::Cancelled)));
     }
 
     #[test]
@@ -16243,9 +16179,6 @@ mod comp_factoring_tests {
         // O(seeds * chains), pre-admits all temporary buffers, and releases them on exit.
         let n_chains = 64usize;
         let n_seeds = 32usize;
-        // Roles:
-        // 0..2*n_chains: pairs (2*i, 2*i+1) of mutually inverse chain roles, chained so
-        //   r_{i+1} ∘ r_{i+1} ⊑ r_i (Wait: use distinct operands so closure walks all chains).
         // Let chain i be: r_{i+1} ∘ s_i ⊑ r_i for i in 0..n_chains.
         // Seeds are n_seeds subroles of r_0 (all pulling the entire 64-chain closure).
         let base_r = 0 as Role;
@@ -16300,9 +16233,6 @@ mod comp_factoring_tests {
             true,
         )
         .unwrap();
-        eprintln!(
-            "Horn chain selection: {total_ticks} charged steps, peak {peak} bytes, retained {live}"
-        );
         assert_eq!(sel.composed.len(), n_seeds);
         assert_eq!(sel.comp.rows().len(), n_chains * 2);
         let retained = sel

@@ -1,4 +1,4 @@
-//! Equivalence, regression, memory-budget, and local micro-benchmark tests for
+//! Equivalence, regression, memory-budget, and scale tests for
 //! incremental OWL 2 EL/DL coverage ([`crate::transform::RetainedCoverage`]),
 //! incremental taxonomy patching ([`taxonomy::RetainedTaxonomy`]), and warm
 //! index maintenance with excluded axioms.
@@ -509,7 +509,7 @@ fn incremental_caches_shed_cleanly_under_memory_cap_and_pool() {
 }
 
 #[test]
-fn incremental_local_microbenchmark_speedup() {
+fn incremental_local_edits_patch_and_match_a_fresh_run() {
     // Realistic 4,000-class EL ontology with 1 excluded InverseObjectProperties axiom
     // (mirroring GO / ChEBI lite's partial EL + coverage + taxonomy profile).
     const N_GROUPS: usize = 80;
@@ -554,21 +554,15 @@ fn incremental_local_microbenchmark_speedup() {
     };
 
     let mut k = Classifier::of(&held);
-    let t0 = Instant::now();
     let cold = k.classify(&limits).unwrap();
-    let cold_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     // Edit 1 (warms RetainedNorm + RetainedTaxonomy; RetainedCoverage already patches).
     let edit_a = ax(AxiomKind::SubClassOf(ce("C010_049"), ce("G011")));
     add_one(&mut k, &mut held, &edit_a);
-    let t1 = Instant::now();
     let warm1 = k.classify(&limits).unwrap();
-    let warm1_ms = t1.elapsed().as_secs_f64() * 1e3;
 
-    // Fresh classification on the edited ontology for exact equivalence & baseline timing.
-    let tf = Instant::now();
+    // Fresh classification on the edited ontology for exact equivalence.
     let fresh = fresh_classify(&held, &limits);
-    let fresh_ms = tf.elapsed().as_secs_f64() * 1e3;
     assert_exact_classification(&warm1, &fresh, "bench warm1");
 
     // Edit 2 (remove) and Edit 3 (restore) exercise all three incremental paths together.
@@ -577,15 +571,11 @@ fn incremental_local_microbenchmark_speedup() {
     let ip_before = idx_patches();
 
     remove_one(&mut k, &mut held, &edit_a);
-    let t2 = Instant::now();
     let warm_rem = k.classify(&limits).unwrap();
-    let warm_rem_ms = t2.elapsed().as_secs_f64() * 1e3;
     assert_exact_classification(&warm_rem, &cold, "bench warm_rem");
 
     add_one(&mut k, &mut held, &edit_a);
-    let t3 = Instant::now();
     let warm_add = k.classify(&limits).unwrap();
-    let warm_add_ms = t3.elapsed().as_secs_f64() * 1e3;
     assert_exact_classification(&warm_add, &fresh, "bench warm_add");
 
     assert!(
@@ -599,24 +589,6 @@ fn incremental_local_microbenchmark_speedup() {
     assert!(
         idx_patches() >= ip_before + 2,
         "expected index patches on warm edits"
-    );
-
-    let warm_avg_ms = (warm_rem_ms + warm_add_ms) * 0.5;
-    let speedup = fresh_ms / warm_avg_ms.max(0.001);
-    eprintln!(
-        "OWL incremental microbench (4,081 classes, 1 excluded InverseObjectProperties):\n\
-         cold={cold_ms:.2}ms  fresh={fresh_ms:.2}ms  warm1={warm1_ms:.2}ms  \
-         warm_rem={warm_rem_ms:.2}ms (idx={:.2}ms sat={:.2}ms tax={:.2}ms cov={:.2}ms)  \
-         warm_add={warm_add_ms:.2}ms (idx={:.2}ms sat={:.2}ms tax={:.2}ms cov={:.2}ms)  \
-         speedup={speedup:.1}x",
-        warm_rem.stats.index.as_secs_f64() * 1e3,
-        warm_rem.stats.saturation.as_secs_f64() * 1e3,
-        warm_rem.stats.taxonomy.as_secs_f64() * 1e3,
-        warm_rem.stats.coverage.as_secs_f64() * 1e3,
-        warm_add.stats.index.as_secs_f64() * 1e3,
-        warm_add.stats.saturation.as_secs_f64() * 1e3,
-        warm_add.stats.taxonomy.as_secs_f64() * 1e3,
-        warm_add.stats.coverage.as_secs_f64() * 1e3,
     );
 }
 
@@ -1726,7 +1698,7 @@ fn zero_change_immutable_taxonomy_reuse_and_snapshot_isolation() {
     // Warm RetainedTaxonomy (and its cached immutable Arc snapshot) on Edit #1.
     let warm_edit = ax(AxiomKind::SubClassOf(ce("C1"), ce("A2")));
     add_one(&mut k, &mut held, &warm_edit);
-    let mut out1 = k.classify(&limits).unwrap();
+    let out1 = k.classify(&limits).unwrap();
     assert_exact_classification(&out1, &fresh_classify(&held, &limits), "o1 step1 warm");
     {
         let ret = k
@@ -1804,9 +1776,6 @@ fn zero_change_immutable_taxonomy_reuse_and_snapshot_isolation() {
         out1.taxonomy.estimated_bytes(),
         out_restored.taxonomy.estimated_bytes()
     );
-    // Independent lease attachment on one handle does not affect sibling handles.
-    out1.taxonomy.keep_memory(None);
-    assert_eq!(out_zero.taxonomy.nodes(), out1_nodes_before.as_slice());
 
     // Another zero-change edit after restore reuses the newly cached snapshot in O(1).
     let reuses_after_restore = tax_zero_change_reuses();

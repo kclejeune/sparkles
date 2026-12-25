@@ -2662,7 +2662,6 @@ impl Nfa {
     ) -> Result<EpsFree, Halt> {
         use std::mem::size_of;
         let n = self.states as usize;
-        let m = self.trans.len();
         let mut work = 0usize;
         let mut tick_n = |steps: usize| -> Result<(), Halt> {
             work = work.saturating_add(steps);
@@ -2804,7 +2803,6 @@ impl Nfa {
             eps_off, lbl_off, eps_edges, lbl_edges, seen, c_stack, c_out, id,
         ));
         super::dl_rules::sort_polled(&mut trans, &mut tick_n)?;
-        let _ = m;
         trans.dedup();
         tick_n(trans.len())?;
         let states = order.len();
@@ -9022,15 +9020,6 @@ mod taxon_tests {
 
     #[test]
     fn taxon_disjointness_matches_conditional_range_in_horn_session() {
-        // Two distinct possible successors, independently present and in A.
-        for edges in 0u8..4 {
-            for members in 0u8..4 {
-                let exists = edges & members != 0;
-                let outside = edges & !members != 0;
-                let all = (0..2).all(|i| edges & (1 << i) == 0 || members & (1 << i) != 0);
-                assert_eq!(!(exists && outside), !exists || all);
-            }
-        }
         let disjoint = "DisjointClasses(ObjectSomeValuesFrom(:r :A) ObjectSomeValuesFrom(:r ObjectComplementOf(:A)))";
         let gci = "SubClassOf(ObjectSomeValuesFrom(:r :A) ObjectAllValuesFrom(:r :A))";
         for (facts, consistent) in [

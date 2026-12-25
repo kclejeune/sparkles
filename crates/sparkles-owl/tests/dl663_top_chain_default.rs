@@ -126,7 +126,6 @@ fn default_all_top_borrowed_classify() {
             want,
         );
     });
-    eprintln!("dl663 ok: default all-Top Thing subclass of D");
 }
 
 #[test]
@@ -143,7 +142,6 @@ fn default_all_top_clash_borrowed_classify() {
         assert!(out.taxonomy.is_unsatisfiable(&Class::thing()));
         assert_partial(&out, sat.excluded(), want);
     });
-    eprintln!("dl663 ok: default all-Top clash");
 }
 
 #[test]
@@ -158,7 +156,6 @@ fn default_trailing_superroles_owned_classify() {
         assert_isolated_classes(&out);
         assert_partial(&out, &classifier.excluded(), want);
     });
-    eprintln!("dl663 ok: default trailing superroles A subclass of D");
 }
 
 #[test]
@@ -178,7 +175,6 @@ fn default_trailing_abox_borrowed_saturate() {
         assert_eq!(out.stats.tier, Tier::El);
         assert_eq!(sat.excluded(), want);
     });
-    eprintln!("dl663 ok: default borrowed trailing D(a)");
 }
 
 #[test]
@@ -198,7 +194,6 @@ fn default_trailing_abox_owned_saturate() {
         assert_eq!(out.stats.tier, Tier::El);
         assert_eq!(classifier.excluded(), want);
     });
-    eprintln!("dl663 ok: default owned trailing D(a)");
 }
 
 #[test]
@@ -221,7 +216,6 @@ fn default_trailing_conditional_owned_classify() {
         );
         assert_partial(&out, &classifier.excluded(), want);
     });
-    eprintln!("dl663 ok: default conditional A and Q subclass of D without D(a)");
 }
 
 #[test]
@@ -237,7 +231,6 @@ fn default_direct_bottom_domain_owned_saturate() {
         assert_eq!(out.stats.tier, Tier::El);
         assert_eq!(classifier.excluded(), want);
     });
-    eprintln!("dl663 ok: default direct bottom-domain clash");
 }
 
 #[test]
@@ -263,7 +256,6 @@ fn reflexive_prefix_is_a_legacy_control() {
         assert!(default.taxonomy.is_subclass(&class("C"), &class("D")));
         assert_partial(&el_only, sat.excluded(), want);
     });
-    eprintln!("dl663 ok: reflexive prefix in default and EL-only");
 }
 
 #[test]
@@ -313,7 +305,6 @@ fn explicit_el_only_retains_legacy_answers() {
         [individual("c")]
     );
     assert_eq!(sat.excluded(), [chain_gap(&axioms[0])]);
-    eprintln!("dl663 ok: explicit EL-only legacy class, individual and clash answers");
 }
 
 #[test]
@@ -344,7 +335,6 @@ fn ordinary_vacuous_and_tautological_defaults() {
             assert!(out.complete && out.complete_for_taken && out.incomplete.is_empty());
         }
     }
-    eprintln!("dl663 ok: ordinary, vacuous and tautological defaults");
 }
 
 #[test]
@@ -367,7 +357,6 @@ fn default_without_matching_domain_retains_prefix_answers() {
         [individual("a")]
     );
     assert_partial(&out, &classifier.excluded(), &[chain_gap(&axioms[0])]);
-    eprintln!("dl663 ok: default without matching domain retains prefix answers");
 }
 
 fn assert_strict_refusal(error: Error, want: &[Excluded]) {
@@ -414,7 +403,6 @@ fn strict_and_raw_keep_sorted_original_partial_gaps() {
     assert_eq!(raw.stats.coverage, Duration::ZERO);
     assert!(classifier.describe(&class("A")).unwrap().satisfiable);
     assert_eq!(classifier.excluded(), want);
-    eprintln!("dl663 ok: strict refusal and raw saturation retain sorted original gaps");
 }
 
 #[test]
@@ -473,7 +461,6 @@ fn coverage_modes_keep_the_taxonomy_and_original_gap() {
     assert_eq!(deferred.taxonomy, full.taxonomy);
     assert_eq!(deferred.incomplete, full.incomplete);
     assert_eq!(deferred.consistency, full.consistency);
-    eprintln!("dl663 ok: full, disabled, bounded and deferred coverage");
 }
 
 #[test]
@@ -510,7 +497,6 @@ fn borrowed_all_top_can_switch_default_and_el_only() {
         }
         assert_partial(&out, sat.excluded(), &want);
     }
-    eprintln!("dl663 ok: borrowed all-Top default to EL-only to default");
 }
 
 #[test]
@@ -532,7 +518,6 @@ fn owned_abox_can_switch_default_and_el_only() {
         }
         assert_eq!(classifier.excluded(), [chain_gap(&axioms[0])]);
     }
-    eprintln!("dl663 ok: owned ABox default to EL-only to default");
 }
 
 #[test]
@@ -582,7 +567,6 @@ fn owned_edits_install_and_remove_the_last_matching_domain() {
     check(&mut classifier, true, true);
     classifier.remove([domain]);
     check(&mut classifier, false, true);
-    eprintln!("dl663 ok: owned domain and edge edits agree with fresh answers");
 }
 
 #[test]
@@ -625,5 +609,4 @@ fn cancelled_owned_edit_hides_descriptions_until_retry() {
             .is_empty()
     );
     assert_eq!(classifier.excluded(), [chain_gap(&axioms[0])]);
-    eprintln!("dl663 ok: cancelled owned edit hides descriptions until retry");
 }

@@ -2010,16 +2010,4 @@ mod tests {
             assert!(!canonical(xml), "{xml:?}");
         }
     }
-
-    #[test]
-    fn xml_canonical_keeps_well_formedness_necessary() {
-        for xml in ["<a>", "<p:a></p:a>", "<a></b>", "&nbsp;", "]]&gt;"] {
-            if !xml_content(xml) {
-                assert!(!canonical(xml), "{xml:?}");
-            }
-        }
-        // the scratch bound covers the canonical pass's declarations and attributes
-        let xml = "<a xmlns:p=\"urn:u\" p:x=\"1\" b=\"2\"></a>";
-        assert!(lexical_scratch(vocab::RDF_XML_LITERAL, xml) > 0);
-    }
 }

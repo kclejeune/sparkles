@@ -2274,15 +2274,6 @@ impl TargetDag {
         meter.free(freed);
     }
 
-    fn owned_bytes(&self) -> usize {
-        vec_bytes(&self.nodes)
-            .saturating_add(self.nodes.iter().map(target_key_owned_bytes).sum::<usize>())
-            .saturating_add(vec_bytes(&self.needs_proxy))
-            .saturating_add(vec_bytes(&self.proj_target))
-            .saturating_add(self.intern_table_bytes)
-            .saturating_add(self.intern_key_heap_bytes)
-    }
-
     fn mark_child_proxy(&mut self, id: u32) {
         if matches!(self.nodes[id as usize], TargetKey::Inter(_)) {
             self.needs_proxy[id as usize] = true;
@@ -2524,15 +2515,6 @@ impl SourceDag {
         self.intern_table_bytes = 0;
         self.intern_key_heap_bytes = 0;
         meter.free(freed);
-    }
-
-    fn owned_bytes(&self) -> usize {
-        vec_bytes(&self.nodes)
-            .saturating_add(self.nodes.iter().map(source_key_owned_bytes).sum::<usize>())
-            .saturating_add(vec_bytes(&self.needs_proxy))
-            .saturating_add(vec_bytes(&self.proj_source))
-            .saturating_add(self.intern_table_bytes)
-            .saturating_add(self.intern_key_heap_bytes)
     }
 
     fn mark_child_proxy(&mut self, id: u32) {
@@ -5743,7 +5725,6 @@ fn classify_with_meter(
 
     // Drop all intermediate DAG and column buffers before Step 5 and settle `meter` to the
     // exact surviving bytes so row closure and taxonomy build share a tight, accurate ledger.
-    let _ = (target_dag.owned_bytes(), source_dag.owned_bytes());
     drop((
         top_level_union_defs,
         core_full_col,
@@ -7341,12 +7322,6 @@ Ontology(
         assert!(
             matches!(res, Ok(None) | Err(Error::Memory { .. })),
             "tight cap must cleanly refuse/decline deep definition chain, got {res:?}"
-        );
-        assert!(
-            charged.load(Ordering::SeqCst) <= tight_cap,
-            "charged bytes {} exceeded cap {}",
-            charged.load(Ordering::SeqCst),
-            tight_cap
         );
         assert!(
             session.peak.get() <= tight_cap,

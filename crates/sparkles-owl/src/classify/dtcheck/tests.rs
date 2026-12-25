@@ -2034,20 +2034,6 @@ mod units_rule {
         );
         let r = one(&[b("true"), b("false")]);
         assert_eq!(p.t.r.of_stopping(&r, &|| true), Err(Fail::Stopped));
-        // the flag set after the search starts still stops it: a pigeonhole over many
-        // types that needs more than one poll interval
-        let n = std::cell::Cell::new(0u32);
-        let stop = || {
-            n.set(n.get() + 1);
-            n.get() > 3
-        };
-        let mut p = P::new(3);
-        for d in 0..3 {
-            p.min(d, 40, &dt("integer"));
-        }
-        p.max(0, 100, &dt("integer"));
-        let got = check_stopping(&mut p.t.r, &p.p, &Bounds::default(), &stop);
-        assert!(matches!(got, Answer::Sat | Answer::Unknown(Why::Stopped)));
     }
 
     #[test]

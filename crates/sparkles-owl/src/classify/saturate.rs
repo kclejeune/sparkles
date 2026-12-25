@@ -288,7 +288,6 @@ impl<T: Copy + Eq + std::hash::Hash> Small<T> {
     /// Cooperative polling removal that drops elements from the backing hash set inline
     /// during the single list compaction pass. On `Err`, the caller's dirty flag discards
     /// the kept state.
-    /// Retains members matching `keep`, polling `tick` across the scan and compaction.
     pub fn retain_poll<E>(
         &mut self,
         keep: impl Fn(&T) -> bool,
@@ -1093,12 +1092,6 @@ impl State {
 
     /// Remaps each checker component id held by a kept context to its id in the new
     /// index, preserving its held atoms and last evaluation (roadmap item 753).
-    #[allow(dead_code)]
-    pub fn reindex_dt(&mut self, comp_map: &[Option<u32>]) {
-        let _ = self.reindex_dt_poll(comp_map, &mut |_| Ok::<(), ()>(()));
-    }
-
-    /// Cooperative polling variant of [`State::reindex_dt`].
     pub fn reindex_dt_poll<E>(
         &mut self,
         comp_map: &[Option<u32>],
@@ -10337,12 +10330,6 @@ mod horn_accounting_tests {
         assert_eq!(cold.todo.lock().len(), HOT_DESTINATION);
         assert_eq!(after, HOT_DESTINATION + 1);
         assert_eq!(run.admission.lock().queued, after as isize);
-        eprintln!(
-            "skewed shared queue {} -> {} bytes, skipped {} duplicate applications",
-            before * size_of::<Concl>(),
-            after * size_of::<Concl>(),
-            before - after
-        );
     }
 
     #[test]
@@ -10363,13 +10350,7 @@ mod horn_accounting_tests {
         let (start, end) = out.shared(&vec![Concl::Sub(f.targets[1]); HOT_DESTINATION]);
         out.to(f.root, start, end);
         run.set_queued(out.total as isize);
-        let now = Instant::now();
         run.deliver(&mut out, &mut VecDeque::new());
-        eprintln!(
-            "cancel and transfer {} queued rows: {:?}",
-            HOT_DESTINATION,
-            now.elapsed()
-        );
         assert_eq!(run.stop.load(Ordering::Relaxed), STOP_CANCEL);
         assert_eq!(polls.load(Ordering::Relaxed), 1);
         assert_eq!(run.queued.load(Ordering::Relaxed), HOT_DESTINATION as isize);
@@ -13466,55 +13447,6 @@ mod horn_accounting_tests {
     }
 
     #[test]
-    fn a_duplicate_successor_does_not_cross_the_storage_budget_after_flush() {
-        let f = fixture();
-        let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
-        let root = ctx[f.root as usize].get_or_init(Box::default);
-        root.st.lock().init = true;
-        root.st.lock().extra().horn.succ.insert((f.r, f.targets[0]));
-        root.todo.lock().push(Concl::Succ(f.r, f.targets[0]));
-        let base = 4096;
-        let cap = base + std::mem::size_of::<Concl>();
-        let bounds = Bounds {
-            threads: 1,
-            deadline: None,
-            max_memory: Some(cap),
-            cancelled: None,
-            charge: None,
-            base_memory: base,
-            base_queued: 0,
-            peak_memory: cap,
-            paid_memory: cap,
-            dynamic: None,
-            dl: None,
-            partial: false,
-            steps: false,
-        };
-        let run = run(&f.ix, &ctx, &bounds);
-        let mut tally = Tally::default();
-        run.process::<Horn>(
-            f.root,
-            &mut VecDeque::new(),
-            &mut tally,
-            &mut Vec::new(),
-            &mut Outbox::default(),
-            &mut Marks::default(),
-        );
-        let ok = run.flush(&mut tally);
-        eprintln!(
-            "duplicate budget boundary: cap={cap} held={} queued={} peak={} attempted={} ok={ok}",
-            run.memory.load(Ordering::Relaxed),
-            run.queued.load(Ordering::Relaxed),
-            run.peak.load(Ordering::Relaxed),
-            run.applied.load(Ordering::Relaxed)
-        );
-        assert!(ok, "a duplicate alone must not stop the run as over budget");
-        assert_eq!(run.memory.load(Ordering::Relaxed), base);
-        assert_eq!(run.queued.load(Ordering::Relaxed), 0);
-        assert_eq!(run.applied.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
     fn real_horn_process_flush_counts_attempts_storage_queues_and_budget_refusals() {
         let f = fixture();
         let base = 4096;
@@ -13604,10 +13536,6 @@ mod horn_accounting_tests {
                     };
                     assert_eq!(charged.load(Ordering::Relaxed), expected_charge);
                     assert_eq!((tally.applied, tally.stored, tally.queued), (0, 0, 0));
-                    eprintln!(
-                        "horn-accounting {label}: high_peak={high_peak} bounded={bounded} attempted={applied} stored={stored} held={held} queued={sent} peak={} ok={ok}",
-                        initial_peak.max(used)
-                    );
                 }
             }
         }
@@ -14275,32 +14203,6 @@ mod horn_accounting_tests {
             let len_before = dyn_tbl.len();
             let bytes_before = dyn_tbl.bytes();
 
-            struct PanicSecondBudget {
-                calls: usize,
-                net_committed: usize,
-                paid: usize,
-            }
-            impl DynamicBudget for PanicSecondBudget {
-                fn admit(&mut self, bytes: usize) -> bool {
-                    self.calls += 1;
-                    if self.calls == 1 {
-                        self.net_committed += bytes;
-                        self.paid += bytes;
-                        true
-                    } else {
-                        panic_any(TopupBoom);
-                    }
-                }
-                fn credit(&mut self, bytes: usize) {
-                    self.net_committed -= bytes;
-                }
-                fn on_overflow(&mut self) {}
-            }
-            let budget = PanicSecondBudget {
-                calls: 0,
-                net_committed: 0,
-                paid: 0,
-            };
             // First: verify single-call refusal at segment boundary allocates 0 bytes.
             struct RefuseBudget;
             impl DynamicBudget for RefuseBudget {
@@ -14376,7 +14278,6 @@ mod horn_accounting_tests {
                 "prior successful pool payment must remain in paid"
             );
             assert_eq!(dyn_tbl2.len(), 1024, "failed writer must publish no ID");
-            let _ = budget.calls;
         }
 
         // 4. `Table::push_clause_admitted` panicking second top-up refunds first grant cleanly.

@@ -2679,8 +2679,6 @@ impl<'a> Parser<'a> {
                     offer(s, EntityKind::ObjectProperty);
                 }
             }
-            v::OWL_HAS_VALUE | v::OWL_SOME_VALUES_FROM | v::OWL_ALL_VALUES_FROM => {}
-            v::OWL_SOURCE_INDIVIDUAL => {}
             v::OWL_ASSERTION_PROPERTY => {
                 let x = tr.subject.as_ref();
                 if self.inference_one(x, v::OWL_TARGET_VALUE).is_some() {

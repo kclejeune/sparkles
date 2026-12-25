@@ -21,10 +21,6 @@ struct VirtSink<'a> {
     work_limit: Option<usize>,
     mem_used: usize,
     mem_budget: Option<usize>,
-    mem_reserved: usize,
-    mem_released: usize,
-    dl_admitted: usize,
-    dl_committed: usize,
     stopped: bool,
     core_map: FxHashMap<Ex, Vec<Ex>>,
 }
@@ -39,10 +35,6 @@ impl<'a> VirtSink<'a> {
             work_limit: None,
             mem_used: 0,
             mem_budget: None,
-            mem_reserved: 0,
-            mem_released: 0,
-            dl_admitted: 0,
-            dl_committed: 0,
             stopped: false,
             core_map: FxHashMap::default(),
         }
@@ -105,13 +97,11 @@ impl Sink for VirtSink<'_> {
             return false;
         }
         self.mem_used += bytes;
-        self.mem_reserved += bytes;
         true
     }
 
     fn release_data(&mut self, bytes: usize) {
         self.mem_used = self.mem_used.saturating_sub(bytes);
-        self.mem_released += bytes;
     }
 
     fn admit_dl(&mut self, bytes: usize) -> bool {
@@ -126,13 +116,11 @@ impl Sink for VirtSink<'_> {
             return false;
         }
         self.mem_used += bytes;
-        self.dl_admitted += bytes;
         true
     }
 
     fn commit_dl(&mut self, reserved: usize, actual: usize) {
         self.mem_used = self.mem_used.saturating_sub(reserved) + actual;
-        self.dl_committed += actual;
     }
 
     fn worked(&mut self, n: usize) {
@@ -290,8 +278,6 @@ struct DirectFixture {
     guards: Vec<Ex>,
     guards2: Vec<Ex>,
     exists: Vec<Ex>,
-    #[allow(dead_code)]
-    fillers: Vec<Ex>,
 }
 
 impl DirectFixture {
@@ -318,7 +304,6 @@ impl DirectFixture {
 
         let mut guards = Vec::with_capacity(n);
         let mut guards2 = Vec::with_capacity(n);
-        let mut fillers = Vec::with_capacity(n);
         let mut exists = Vec::with_capacity(n);
         let mut hyp_map: FxHashMap<Ex, Ex> = FxHashMap::default();
         let mut ax = Axioms::default();
@@ -346,7 +331,6 @@ impl DirectFixture {
             ax.subs.push((g2, g));
             guards.push(g);
             guards2.push(g2);
-            fillers.push(f);
             exists.push(e);
         }
         ax.dl = Some(Box::new(DlAx {
@@ -370,7 +354,6 @@ impl DirectFixture {
             guards,
             guards2,
             exists,
-            fillers,
         }
     }
 

@@ -1048,8 +1048,6 @@ fn partial_true_stop_capture_and_publication_order() {
     assert!(s.stop_requested_at >= 16);
     assert!(s.final_work >= s.stop_requested_at);
     assert_eq!(s.raw_queue, s.oracle_queue);
-    // Cooperative poll overshoot must be recorded cleanly.
-    let _ = s.overshoot();
 
     // (b) Strict non-vacuous `partial = true` + memory refusal winning AFTER `stop_guard`
     //     latched: refuse the very next positive saturation debit once `RootWork` latches,

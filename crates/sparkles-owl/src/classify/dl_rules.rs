@@ -7844,7 +7844,6 @@ pub fn join_exempt() -> u8 {
 
 /// Whether the restriction leaves out the conclusion `c` of a Join whose premise on the
 /// side of the head has the body `hb`.
-/// Zero-allocation equivalent of `join_restricted` over borrowed body/head slices.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn join_restricted_parts(
     lits: &Lits,
@@ -22780,14 +22779,10 @@ mod tests {
                 for _ in 0..4_000 {
                     // Add directly via dead-marked distinct-body clauses so every entry sits in by_lit[G1].
                     let cl = Clause::new(vec![Lit::x(p)], vec![Lit::x(q), Lit::x(r), Lit::x(g1)]);
-                    let id = x.store.clauses.len() as u32;
-                    let sig = cl.sig();
                     x.store.add(cl);
                     if let Some(last) = x.store.clauses.last_mut() {
                         last.set_dead_for_test(true);
                     }
-                    // Ensure dead clauses keep growing `by_lit[G1]` even if identical.
-                    let _ = (id, sig);
                 }
                 // `Store::add` inserts whenever existing duplicates are dead; confirm 4,000 entries.
                 assert!(

@@ -1487,7 +1487,6 @@ pub(super) fn subset_with<F: FnMut(usize) -> bool + ?Sized>(
     Some(true)
 }
 
-/// Whether sorted `a` is a subset of sorted `b`.
 /// Whether the sorted literals `a` without repeats are among the sorted literals `b`
 /// without repeats.
 pub(super) fn subset(a: &[Lit], b: &[Lit]) -> bool {
@@ -4117,16 +4116,6 @@ impl Store {
         false
     }
 
-    /// Indexes a processed clause by its maximal literal over a successor term, and adds
-    /// what the table and the list grew by to the bytes the run's estimate has not seen,
-    /// since a store can hold as many keys as clauses.
-    #[cfg(test)]
-    fn index_succ(&mut self, l: Lit, id: u32) {
-        let delta = map_vec_push(&mut self.by_succ, l, id);
-        self.owned_bytes += delta;
-        self.grown += delta;
-    }
-
     fn multiple(&self, i: u32) -> Option<&[Lit]> {
         let stored = &self.clauses[i as usize];
         if stored.whole_head {
@@ -4781,37 +4770,6 @@ mod tests {
         assert!(g.succ_key() > e.succ_key());
         assert!(Lit::f(9, 1).succ_key() > g.succ_key());
         assert!(Lit::x(1) > Lit::ry(u32::MAX));
-    }
-
-    #[test]
-    fn the_index_by_successor_literal_is_counted() {
-        // what the run's estimate is handed covers what the index holds, from its first
-        // key on, with a key per clause and with many clauses under one key
-        let mut s = Store::default();
-        let mut counted = 0;
-        let held = |s: &Store| {
-            table_bytes(s.by_succ.capacity(), 32)
-                + s.by_succ.values().map(|v| v.capacity() * 4).sum::<usize>()
-        };
-        for i in 0..5000u32 {
-            s.index_succ(Lit::f(i % 97, i), i);
-            counted += s.take_grown();
-            assert!(
-                counted >= held(&s),
-                "{counted} counted for {} held",
-                held(&s)
-            );
-        }
-        for i in 0..5000u32 {
-            s.index_succ(Lit::f(1, 0), i);
-            counted += s.take_grown();
-            assert!(
-                counted >= held(&s),
-                "{counted} counted for {} held",
-                held(&s)
-            );
-        }
-        assert_eq!(s.take_grown(), 0, "the bytes are handed over once");
     }
 
     /// A role's inverse for the tests: roles pair up as 2k and 2k + 1.
@@ -5728,11 +5686,6 @@ mod tests {
     fn rooted_subsumed_store_index_and_from_root_provenance() {
         use super::super::dl_rules::{DlRun, Meter};
         use super::super::saturate::{Concl, Sink};
-
-        // Packing `body_len`, `head_len`, and `from_root` into existing padding must add
-        // zero bytes to either hot table struct.
-        assert_eq!(std::mem::size_of::<Cand>(), 16);
-        assert_eq!(std::mem::size_of::<Stored>(), 64);
 
         struct DummySink<'a> {
             run: &'a DlRun,

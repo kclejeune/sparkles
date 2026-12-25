@@ -1543,7 +1543,6 @@ mod span_tests {
         );
         // Crossing u32::MAX by 1 (even though start fits in u32) is rejected.
         assert!(checked_span(max - 31, 32).is_none());
-        // Sol P2-2 scenario: flat_len = u32::MAX - 15, new = 32.
         assert!(checked_span(max - 15, 32).is_none());
         // Zero-length span normalizes start to 0 when start fits in u32.
         assert_eq!(checked_span(max, 0).map(|s| (s.start, s.len)), Some((0, 0)));

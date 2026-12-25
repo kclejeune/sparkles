@@ -1081,7 +1081,6 @@ fn classify_inner<'m>(
         }
     }
     if !all_exist_named {
-        exist_specs_vec.clear();
         drop(exist_specs_vec);
         drop(exist_specs_held);
         exist_specs_vec = Vec::new();

@@ -1328,51 +1328,13 @@ fn cross_chunk_sibling_exact_headroom() {
     );
     let exit = trace.exit.as_ref().unwrap();
     assert_eq!(trace.collected.unwrap().0, Err(LOCAL));
-    if trace.admitted.contains_key(&SECOND_CHUNK) {
-        assert_eq!(
-            trace.admitted[&SECOND_CHUNK],
-            trace.workers[&SECOND_CHUNK].1
-        );
-        assert_eq!(exit.stop, Ok(()));
-        let more = cap.saturating_sub(sibling.before.paid);
-        assert_eq!(trace.requests, if more == 0 { vec![] } else { vec![more] });
-    } else {
-        // This is the exact Batch 55 failure signature. The cap is implemented
-        // by the caller, so the typed error still names the configured limit.
-        let inflated = cap + first_rows_cap + first.subs_bytes + first.dep_bytes + first_deps_vec;
-        assert_eq!(
-            sibling.before.live,
-            trace.independent
-                + (first_rows_cap
-                    + first.subs_bytes
-                    + first.dep_bytes
-                    + first_deps_vec
-                    + sibling.subs_bytes
-                    + sibling.dep_bytes) as isize
-        );
-        assert_eq!(trace.requests, [sibling.grow_bytes]);
-        assert_eq!(
-            exit.stop,
-            Err(Error::Memory {
-                limit: usize::MAX,
-                used: inflated
-            })
-        );
-        assert_eq!(error, exit.stop.clone().unwrap_err());
-        assert_eq!(exit.before_release.paid, sibling.before.paid);
-        assert_eq!(exit.before_release.peak, sibling.before.peak.max(inflated));
-        assert_eq!(
-            exit.before_release.live,
-            trace.independent
-                + (first_rows_cap
-                    + first.subs_bytes
-                    + first.dep_bytes
-                    + first_deps_vec
-                    + sibling.subs_bytes
-                    + sibling.dep_bytes
-                    + sibling.grow_bytes) as isize
-        );
-    }
+    assert_eq!(
+        trace.admitted[&SECOND_CHUNK],
+        trace.workers[&SECOND_CHUNK].1
+    );
+    assert_eq!(exit.stop, Ok(()));
+    let more = cap.saturating_sub(sibling.before.paid);
+    assert_eq!(trace.requests, if more == 0 { vec![] } else { vec![more] });
     assert_eq!(
         error,
         local_error(),

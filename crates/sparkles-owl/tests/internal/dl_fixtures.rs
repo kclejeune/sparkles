@@ -681,8 +681,6 @@ fn the_rooted_run_is_exact_on_the_shoi_fixtures_within_its_bound() {
 
 #[test]
 fn rooted_irreflexivity_clashes_only_when_an_edge_closes() {
-    use sparkles_owl::classify::Consistency;
-
     let classify = |case: &str| {
         let text =
             format!("Prefix(:=<urn:test:>) Ontology(SubClassOf(:D ObjectUnionOf(:E :F)) {case})");
@@ -735,8 +733,6 @@ fn rooted_irreflexivity_clashes_only_when_an_edge_closes() {
 /// so the role hierarchy also holds the inverse edges.
 #[test]
 fn rooted_irreflexivity_reaches_an_inverse_subrole_through_an_intermediate() {
-    use sparkles_owl::classify::Consistency;
-
     let edge = "SubClassOf(:A ObjectHasValue(ObjectInverseOf(:s) :a))";
     let equality = "SubClassOf(:A ObjectOneOf(:a))";
     for (first, second) in [(edge, equality), (equality, edge)] {
@@ -775,8 +771,6 @@ fn rooted_irreflexivity_reaches_an_inverse_subrole_through_an_intermediate() {
 /// Check the public dl603 ontologies with individuals and an irreflexive role.
 #[test]
 fn rooted_irreflexivity_agrees_with_hermit_on_dl603() {
-    use sparkles_owl::classify::Consistency;
-
     let mut cases: Vec<_> = std::fs::read_dir(fixtures())
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -881,7 +875,6 @@ fn rooted_irreflexivity_agrees_with_hermit_on_dl603() {
 /// satisfiable, and a known consistency is HermiT's.
 #[test]
 fn the_classes_outside_incomplete_have_hermits_answer() {
-    use sparkles_owl::classify::Consistency;
     let dir = fixtures();
     let mut cases: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap()

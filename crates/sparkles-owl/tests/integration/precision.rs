@@ -307,7 +307,6 @@ fn horn_numeric_pool_refusal_reports_memory_and_reuses_the_classifier() {
     assert!(unrestricted.complete && unrestricted.consistent);
     assert!(classifier.excluded().is_empty());
     assert!(!unrestricted.stats.horn_over_budget && !unrestricted.stats.dl_over_budget);
-    println!("A1_R1_POOL_REUSE complete=true consistent=true exclusions=0 fallback=false");
 }
 
 #[test]
@@ -383,9 +382,6 @@ fn ordinary_normalization_before_numeric_refusal_keeps_accounting_and_reuse() {
         ),
         other => panic!("mixed numeric refusal must return original Memory, actual={other:?}"),
     }
-    println!(
-        "A1_MIXED_REFRESH ordinary={N} prior_grants={at} accepted={accepted_bytes} refused={refused_bytes} original_memory=true"
-    );
     drop(observed);
     let out = classifier
         .classify(
@@ -445,7 +441,4 @@ fn ordinary_normalization_before_numeric_refusal_keeps_accounting_and_reuse() {
         assert_eq!(parents, vec![parent]);
     }
     assert!(!out.taxonomy.is_subclass(&class("A"), &class("D")));
-    println!(
-        "A1_MIXED_REFRESH_REUSE ordinary={N} complete=true consistent=true exclusions=0 full_hierarchy=true"
-    );
 }

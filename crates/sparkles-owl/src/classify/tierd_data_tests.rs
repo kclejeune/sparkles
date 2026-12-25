@@ -322,18 +322,6 @@ fn the_counting_test_stops_inside_a_wide_disjointness() {
             assert_eq!(calls.get(), 1, "case {i}");
         }
     }
-    // the check is shared across the axioms of a probe
-    let few: Vec<AxiomKind> = axioms("SubClassOf(:A :B)\nDisjointClasses(:X :Y)");
-    let calls = Cell::new(0usize);
-    let never = || {
-        calls.set(calls.get() + 1);
-        false
-    };
-    assert_eq!(
-        dl_norm::any_counts(few.iter(), false, false, &never),
-        Ok(false)
-    );
-    assert_eq!(calls.get(), 0);
 }
 
 #[test]

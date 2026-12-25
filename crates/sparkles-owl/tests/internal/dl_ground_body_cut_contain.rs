@@ -336,7 +336,6 @@ fn ground_body_cut_and_m_return_cf_contain_growth_without_losing_answers() {
         let classes = declared_classes(&ax);
         let want = oracle_pairs(f, &classes);
 
-        // Compare: (repair_off, default_cf_129, unfiltered_1) against the HermiT oracle.
         for (label, marker_mode, repair) in [
             ("repair_off", 0u8, false),
             ("repair_default_cf", 0u8, true),

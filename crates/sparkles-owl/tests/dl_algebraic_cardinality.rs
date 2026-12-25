@@ -548,10 +548,6 @@ fn rooted_individuals_inconsistency_incremental_edits_and_multithreaded_parity()
     assert!(o4.taxonomy.is_subclass(&c("K"), &c("AtLeast60k")));
 }
 
-// ============================================================================
-// Regression tests for all 12 Sol review round-1 P1 findings
-// ============================================================================
-
 #[test]
 fn p1_1_core_clash_survives_query_clutter_and_region_overflow_marks_incomplete() {
     // Core clash `>=100 r.B, <=99 r.B` plus 8 unrelated query qualifiers `C0..C7`:

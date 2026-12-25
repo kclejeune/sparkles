@@ -1223,7 +1223,6 @@ fn sroiq_settle_full_and_limits() {
     let ind2 = NamedIndividual::new("urn:t:ind2");
     let inds: Vec<&NamedIndividual> = vec![&ind1, &ind2];
     scratch(|s| {
-        let mark = s.meter.mark();
         let low_rows = closure(&low.taxonomy, false, s).unwrap().unwrap();
         let low_types = super::super::types(&sat, &low.taxonomy, &inds, false, s)
             .unwrap()
@@ -1243,7 +1242,6 @@ fn sroiq_settle_full_and_limits() {
         assert!(matches!(ans, FullAnswer::Consistent(_, _)));
         drop(low_types);
         drop(low_rows);
-        assert!(s.meter.mark() >= mark);
     });
 
     // Inconsistent ABox detected by settle_full.
