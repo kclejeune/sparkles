@@ -46,11 +46,13 @@ sparkles reason query --loc db --profile owl-ql 'ASK { ?x a <urn:Person> }'
 
 Without an explicit profile, materialization inspects snapshots and picks simple RDFS, RDFS, or OWL 2 RL; `promotionCeiling` caps upward promotion. Explicit profiles add SHACL-AF and custom Jena or Datalog rules. Classification defaults to the tiered OWL classifier, and QL checks conformance without storing inferences.
 
-## Reasoning
+## Reasoning, validation and schema
+
+### Reasoning
 
 Rule inference lives in `sparkles-reasoner` and keeps derived triples separate from asserted facts.
 
-### Materialization and incremental maintenance
+#### Materialization and incremental maintenance
 
 Materialization computes parallel closures over compressed indexes, defaulting to a 50 million derived-triple limit ([status API](../API.md#reasoning-status-and-diagnostics), [OWL 2 RL/QL benchmarks](../benchmarks/owl-rl-ql.md)).
 
@@ -69,7 +71,7 @@ stateDiagram-v2
     [*] --> Fresh: Closure built
     Fresh --> Check: Commit lands
     Check --> Fresh: Unrelated graph
-    Check --> Stale: Watched graph changed?
+    Check --> Stale: Watched graph changed
     Stale --> Debounce: Auto-reasoning on
     Debounce --> Yielding: Snapshot pinned
     Yielding --> Stale: Conflict (up to 3)
@@ -77,7 +79,7 @@ stateDiagram-v2
     Yielding --> Update: Snapshot stable
     Locked --> Update: Writer tx held
     Update --> Incremental: Monotonic and small delta
-    Update --> Full: Non-monotonic, list, blank node, or large delete
+    Update --> Full: Non-monotonic, list, blank node, input graph, or large delete
     Incremental --> Fresh: Replace inferred state
     Full --> Fresh: Replace inferred state
 ```
@@ -86,7 +88,7 @@ The auto-refresh worker reconciles the catalog at startup and every minute. Afte
 
 On graph storage, edits to a watched named graph mark the closure stale even if reversed later; unverifiable history also reports stale. Directed cycles take a bounded-batch unique-successor path; other inputs use the general component algorithm.
 
-### Separate storage for derived triples
+#### Separate storage for derived triples
 
 Layered storage (`--storage layer` or `"storage":"layer"`) keeps the same virtual graph name backed by a separate canonical-equality index.
 
@@ -100,14 +102,14 @@ Clear existing inferences before switching modes; writes to the active virtual g
 - **Restricted reads:** callers with restrictions exclude the layer unless the evidence contract verifies proofs under `reviewedOnly`. Demand reasoning evaluates from visible premises instead.
 - **Exclusions:** SHACL-AF, generated default geometries, and signed inference deltas require graph storage. Vector and text indexes cover asserted triples only; spatial queries over a layer scan visible triples.
 
-### DL-safe SWRL rules
+#### DL-safe SWRL rules
 
 OWL 2 RL loads `swrl:Imp` RDF rules from selected input graphs and resolved imports (caller-visible only at query time). Rules join the OWL RL fixpoint alongside inverse, transitive, and chain properties, including cycles via inferred equalities.
 
 - **Binding and built-ins:** individual variables bind IRIs and named blank-node aliases; `owl:Thing(?x)` matches asserted or derived named individuals. Data variables match by OWL value (ill-typed literals refused), and `swrlb:` built-ins put the result argument first.
 - **Limits and refresh:** rules require a nonempty assertion head, bound equality components, at most 256 head atoms, 256 body clauses, and 128 call arguments. Unsafe or unsupported constructs are refused. RDF rules force full rebuilds (incremental-only reports a blocker), and query sessions bypass shared derived tables while charging the run budget.
 
-### Query-time reasoning and Datalog rules
+#### Query-time reasoning and Datalog rules
 
 Query-time modes run per request without storing closures across HTTP, CLI, MCP, Rust, Fuseki `jr:ruleMode`, and the [Query UI selector](../visualization/explore-and-query.md#reasoning-selector). Disabling reasoning turns off both the inferred overlay and RDFS on read; omitting it follows the dataset mode, including on historical reads. The [server lock](../API.md#automatic-choice) freezes stored mode and profile while permitting per-query overrides.
 
@@ -139,7 +141,7 @@ chain(?x, ?h, ?r2, ?z) :- chain(?x, ?h, ?r, ?y), (?r rdf:first ?p), (?r rdf:rest
 (?x ?h ?y) :- chain(?x, ?h, rdf:nil, ?y).
 ```
 
-### Explanations, entailment diffs, and justifications
+#### Explanations, entailment diffs, and justifications
 
 Explanations return derivation trees across materialized, RDFS-on-read, and demand modes ([API](../API.md#explanations)). `whyNot` lists blocked rules and missing premises; `why_demand` omits witnesses for `owl-ql`.
 
@@ -165,8 +167,8 @@ An explicit parent bounds a run across workers. Standalone runs default to 70% o
 
 | Area | Status | Current boundaries |
 |---|---|---|
-| Rule reasoning | Core complete | RDFS, OWL 2 RL, Jena, Datalog, layers, maintained demand, and QL rewriting work today. |
-| Explanations | Partial | Trees, `whyNot`, diffs, and `reviewedOnly` work today; `why_empty` omits unbound targets. |
+| Rule reasoning | Core complete | RDFS, OWL 2 RL, Jena, Datalog, layers, maintained demand, and QL rewriting. |
+| Explanations | Partial | Trees, `whyNot`, diffs, and `reviewedOnly`; `why_empty` omits unbound targets. |
 
 - **Datalog and compaction:** omits existential heads, standalone `?-` queries, generalized-fact proofs, and custom relations beside included OWL rules. History-less compaction forces a rebuild.
 - **Query-time and provenance:** auto skips cost comparison, and demand invalidates per commit outside positive stable-seed programs. Witnesses rebuild on reload and may truncate under budget.

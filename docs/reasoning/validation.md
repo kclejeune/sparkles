@@ -146,10 +146,11 @@ sparkles schema --loc db --draft-shapes --support 0.95 --closed > shapes.ttl
 
 | Area | Status | Current boundaries |
 |---|---|---|
-| SHACL and ShEx validation | Core complete | Write guards, SHACLC, and gates work today; endpoints refuse restricted callers. |
-| SHACL-AF and SPIN rules | Core complete | Maintained order groups work today; lacks query-time reasoning, explanations, and witnesses. |
-| Schema discovery | Complete | Reports, diffs, and drafted shapes work today; check drafting limits before enforcing. |
+| SHACL and ShEx validation | Core complete | Write guards, SHACLC, and gates; endpoints refuse restricted callers. |
+| SHACL-AF and SPIN rules | Core complete | Maintained order groups; lacks query-time reasoning, explanations, and witnesses. |
+| Schema discovery | Complete | Reports, diffs, and drafted shapes; check drafting limits before enforcing. |
 
-- **Language exclusions:** SHACL 1.2 omits reifier constraints, custom functions, and several property keywords listed in [known limitations](../guides-limitations.md#reasoning-and-validation). ShEx 2.2 omits `RESTRICTS` and `EXACTLY`.
+- **SHACL 1.2 exclusions:** omits reifier constraints, custom functions, and property keywords `sh:uniqueValuesFor`, `sh:subsetOf`, and `sh:someValue` (see [known limitations](../guides-limitations.md#reasoning-and-validation) for the rest).
+- **Additional SHACL 1.2 and ShEx 2.2 exclusions:** SHACL 1.2 also omits `sh:rootClass` and `sh:singleLine`; ShEx 2.2 omits `RESTRICTS` and `EXACTLY`.
 - **Guard persistence:** only standalone ShEx guards with copied schemas restore cached typing after clean shutdown. A matching disconnected SHACL-SPARQL read can trigger a full check.
 - **Drafting limits:** cross-class links require support 1, patterns need all-string properties, ranges use inline numbers/dates, and sequence paths stop at one hop (comments only in ShEx).

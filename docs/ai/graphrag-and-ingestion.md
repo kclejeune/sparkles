@@ -8,8 +8,9 @@ Raw documents cannot feed graph queries or auditable AI answers until claims sta
 
 ```mermaid
 flowchart TD
-    doc["Source file (PDF, HTML, Office, MD)"] --> conv["Child-process convert and redact"]
-    conv --> claims["Span-verified claims and valid time"]
+    doc["Source file (PDF, HTML, Office, MD)"] --> conv["Child-process convert"]
+    conv --> redact["Server redact"]
+    redact --> claims["Span-verified claims and valid time"]
     claims --> proj["Accepted projection (reviewPolicy)"]
     proj --> comm["Leiden communities and reports (prov:used)"]
     comm --> ask["Global map-reduce or local Ask"]
@@ -29,7 +30,7 @@ Agents register text, read chunks, and assert span-verified facts with stale-ret
 
 Sparkles clusters a projection with Leiden and runs the `community` role to generate cited hierarchical summaries ([spec](../specs/C22-graph-rag-community-summaries.md), [guide](../USAGE.md#community-reports-graphrag), [API](../API.md#graphrag)). Reading reports requires grants covering the build footprint; policy-scoped reports require unrestricted read access.
 
-In `auto` mode, themes, gaps, and cross-community questions route globally; single-query counts, rankings, and exact entity links stay local. Builds enforce query, spill, daily, and per-build token budgets, updating changed communities incrementally when auto-refresh is enabled. Under `reviewPolicy`, reports read the accepted projection, attach `prov:used` links, and mark deferred runs `stale` when a daily cap stops over ended evidence ([spec](../specs/C25-evidence-and-assessments.md#reports-on-accepted-evidence)).
+In `auto` mode, themes, gaps, and cross-community questions route globally; single-query counts, rankings, and exact entity links stay local. Builds enforce query, spill, daily, and per-build token budgets, updating changed communities incrementally when auto-refresh is enabled. Under `reviewPolicy`, reports read the accepted projection, attach `prov:used` links, and mark deferred reports `stale` when a daily token cap stops a run over ended claims or decisions ([spec](../specs/C25-evidence-and-assessments.md#reports-on-accepted-evidence)).
 
 ![Communities tab treemap sized by members and coloured by report status](../images/communities-map.png)
 
@@ -62,9 +63,9 @@ Admins configure six graph roles (sources, proposals, decisions, supports, ident
 
 Version 1 [valid-time resources](../../crates/sparkles/resources/valid-time/v1/README.md) (`sparkles::valid_time::profile(1)`) add vocabulary, shapes, normalization, and half-open temporal queries without altering `at` history reads. Proposals stamp server-owned `ev:firstAvailableAt`, reject caller availability with HTTP 400, and attach validated validity records ([spec](../specs/C27-valid-time-profiles.md#43-local-availability-and-backdating)). With temporal settings enabled, `POST /{ds}/temporal/select` streams bounded NDJSON projections for a pinned stored SELECT ([temporal API](../API.md#temporal-select)).
 
-- **UI controls:** under History, **Recorded state**, and **Valid time**, pick a stored SELECT with `?claim`, pass JSON parameters, and choose an instant or half-open interval (seconds and UTC offset required). Results cap at 1,000 rows within 4 MiB, showing possible and unknown states explicitly; shareable links embed parameters, IDs, commit, and digests.
+- **UI controls:** under History, **Recorded state**, and **Valid time**, pick a stored SELECT with `?claim`, pass JSON parameters, and choose an instant or half-open interval (seconds and UTC offset required). Results cap at 1,000 rows within 4 MiB, showing possible and unknown states explicitly; shareable links embed parameters, IDs, commit, and digests. Share the link only with readers allowed to see the embedded parameter values.
 - **Bindings:** Python, Node.js, and Jena expose `project_validity` (camelCase in Node.js and Jena) matching the HTTP request plus `claimGraphs` (1 to 64 distinct graph IRIs) and an optional branch. Cursor and rows share a 64 MiB budget (100,000 candidates, 1 million lookups).
-- **Expiry fencing:** maintained analyses expire at the earlier of `validForMs` and the next `vt:expiresAt` (offset `xsd:dateTime`) even offline, triggering refresh without deleting observations. After upgrade from v1 manifests, automatic analyses refresh once; manual ones stay stale until resubmitted.
+- **Expiry fencing:** maintained analyses become stale at the earlier of `validForMs` and the next `vt:expiresAt` (offset `xsd:dateTime`) even while offline, without deleting observations; automatic analyses refresh once a worker runs. After upgrade from v1 manifests, automatic analyses refresh once; manual ones stay stale until resubmitted.
 
 ## Shared entity representation
 
@@ -81,8 +82,8 @@ Maintained `analysis` runs record immutable input manifests, conservative read d
 | Area | Status | Current boundaries |
 |---|---|---|
 | Evidence, valid-time, and entity profiles | Complete | Protected graphs, temporal projections, expiry fencing, and managed resolution work today; offline replay does not publish. |
-| GraphRAG reports | Core complete | Leiden summaries and refresh budgets work today; no per-audience report configs per dataset. |
-| Durable jobs and analyses | Partial | Quads, classify, analysis, and Git sync work today; binding worker leases, batch jobs, and CLI analysis commands remain open. |
+| GraphRAG reports | Core complete | Leiden summaries and refresh budgets; no per-audience report configs per dataset. |
+| Durable jobs and analyses | Partial | Quads, classify, analysis, and Git sync; binding worker leases, batch jobs, and CLI analysis commands remain open. |
 
 - **Ingestion limits:** omits images and audio; scanned PDFs need external OCR; office conversion runs outside the query pool; spreadsheet IRI suggestions need exact or folded labels.
 - **GraphRAG limits:** daily token caps can delay refreshes and mark deferred reports with ended evidence `stale`; auto-routing can send global questions to local Ask ([study](../benchmarks/natural-language/RESULTS.md#global-answering)).

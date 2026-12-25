@@ -75,8 +75,8 @@ flowchart TD
 ```
 
 - **Adaptive Horn allowance:** inputs with at least 1 million axioms raise the default Horn allowance from 2 GiB to 4 GiB unless overridden; the overall memory cap still applies.
-- **Shared prefix cache:** repeated Horn passes reuse normalization and name indexes for simple inclusions and assertions (up to one eighth of budget, max 384 MiB). Cancelled, deadline-bound, or externally charged runs skip it.
-- **Refined lower-bound retention:** budgets of at least 4 GiB without an explicit or automatic Horn allowance keep up to 768 MiB of refined lower-bound state while live scratch stays under one quarter of budget.
+- **Shared prefix cache:** repeated Horn passes reuse normalization and name indexes for simple inclusions and assertions (up to one eighth of budget, max 384 MiB). Runs with a cancellation callback, deadline, or external memory charge skip this cache.
+- **Refined lower-bound retention:** budgets of at least 4 GiB without an explicit or automatic Horn allowance keep up to 768 MiB of refined lower-bound state; retained state and other live scratch together stay within one quarter of the budget.
 - **Definition projection:** keeps the core taxonomy while checking source and target classes; a common superclass proved for every disjunct bounds their union per batch.
 
 Module checks past limits report incomplete coverage ([module comparisons](../benchmarks/el-classification/RESULTS.md#split-upper-bounds-and-the-sriqd-module-tableau), [ORE DL sweeps](../benchmarks/el-classification/RESULTS.md#classification-coverage)). Verify `complete` instead of exit code.

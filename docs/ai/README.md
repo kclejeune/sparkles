@@ -16,7 +16,7 @@ flowchart TD
 
 ## MCP server
 
-Sparkles serves MCP over stdio, Streamable HTTP at `/$/mcp` (revisions `2026-07-28`, `2025-11-25`, and `2025-06-18` with completions, subscriptions, and tasks), and a stdio bridge ([USAGE.md](../USAGE.md#mcp-server-llm-agents)).
+Sparkles serves MCP over stdio, Streamable HTTP via `serve --mcp` at `/$/mcp` (revisions 2026-07-28, 2025-11-25, and 2025-06-18 with completions, subscriptions, and tasks), and a stdio bridge ([USAGE.md](../USAGE.md#mcp-server-llm-agents)).
 
 - **Profiles:** CLI and server flags select `all` (default), `explore`, `memory`, or admin subsets spanning schemas, SPARQL, plans, paths, semantic search, Ask, validation, algorithms, GraphQL, OWL 2, views, gates, and catalog tools ([tool profiles](../API.md#tool-profiles)).
 - **Grounding and auth:** grounding checks (query verification, entity linking, recall, and similar-query lookup) run bounded with `SERVICE` disabled. HTTP runs as the authenticated caller; OAuth 2.1 publishes RFC 9728 metadata and enforces sign-in with `--mcp-require-auth` ([OAuth guide](../USAGE.md#connecting-with-oauth)).
@@ -53,7 +53,8 @@ Ask pins one snapshot across the pipeline. History re-checks Query and Info gran
 
 - **Providers and caching:** Ollama, OpenAI-compatible, and Anthropic providers configure named secrets and ordered role lists via `--model-config` and `/$/models` ([providers API](../API.md#model-providers)). Anthropic caches system, grounding, repair, and vocabulary prefixes by default; OpenAI sends repairs as follow-up turns.
 - **Grounding and linking:** exact matches follow up to three visible redirect or alias links (cycles, multiple targets, or incomplete lookups stay unchanged). Enabling `groundAbout` (default `false`) grounds the `about` page IRI in local and auto modes. Ask shares common schema terms, demotes unlabelled Wikidata and DUL ties, keeps top-two plus 2%+ object kinds on predicates with 100+ triples, and declares missing familiar prefixes in drafts.
-- **Named graphs and repair:** when readable, Ask supplies a bounded named-graph inventory (labels and comments only if the provider may receive rows) and flags missing `GRAPH` patterns on empty default-graph results. Four repair switches (with `explore` on by default) steer repair and voting ([repair benchmarks](../benchmarks/natural-language/RESULTS.md#ask-repair-options)), escalating on verified signals (`why_empty`, errors, failed repairs, or **Try harder**). Assistant settings at `/$/settings/{ds}/assistant` set egress, budgets, deadlines, and retention.
+- **Named graphs and repair:** when readable, Ask supplies a bounded named-graph inventory (labels and comments only if the provider may receive rows) and flags missing `GRAPH` patterns on empty default-graph results. Assistant settings at `/$/settings/{ds}/assistant` set egress, budgets, deadlines, and retention.
+- **Repair switches and escalation:** four switches (`explore` default on, `shapeCheck`, `drafts`, and `typeHints`) steer repair and voting ([repair benchmarks](../benchmarks/natural-language/RESULTS.md#ask-repair-options)). Escalation runs only on verified signals such as empty-result diagnostics, errors, failed repairs, or **Try harder**.
 
 ### The Ask thread
 
@@ -61,7 +62,9 @@ The UI thread lives at `/ui/ask` and `Shift+A`. Pages attach active resources an
 
 ### Ask stage diagnostics
 
-The OpenAI preset enables prompt caching. Debug logging for `sparkles::models::cache` reports token counts and cache hits without prompt text (Anthropic diagnostics add prior-message comparison). Debug logging for `sparkles::ask::profile` emits bounded JSON stage timings without questions, IRIs, prompts, or errors ([logging](../ENVIRONMENT.md#logging-and-opentelemetry), [cost and accuracy](../benchmarks/natural-language/RESULTS.md#ask-on-the-cheapest-models)).
+The OpenAI preset enables prompt caching. Running with `RUST_LOG=warn,sparkles::models::cache=debug` logs token counts and a cache-hit flag without prompt text; `scripts/eval-ask-paid --anthropic-cache-diagnostics` compares Anthropic requests against the prior successful message for the same model.
+
+Running with `RUST_LOG=warn,sparkles::ask::profile=debug` emits bounded JSON stage timings without questions, IRIs, prompts, or errors ([logging](../ENVIRONMENT.md#logging-and-opentelemetry), [cost and accuracy](../benchmarks/natural-language/RESULTS.md#ask-on-the-cheapest-models)).
 
 ## Agent memory
 
@@ -74,9 +77,9 @@ Sparkles stores cited facts in per-source graphs with RDF 1.2 PROV-O reifiers, r
 | `assert_facts` | `assertFacts` | `assert --file request.json` | `POST /facts` |
 | `recall` | `recall` | `recall --seed IRI --json` | `POST /recall` |
 
-Embedded calls default to 30 s (max 60 s, bounded by any earlier binding deadline) and return JSON for recall; pass `branch` on the main handle for scratch branches. The `memory` profile includes shape templates ([replay fixture](../../testsuite/memory/demo21-core.json)); omitting the file lists write-guard target classes. The `explore` profile adds read-only impact analysis, recommendations, and path explanations.
+Embedded calls default to 30 s (max 60 s, bounded by any earlier binding deadline) and return JSON for recall; finish manual transactions before selecting a historical revision or branch, and pass `branch` on the main handle for scratch branches. The `memory` profile includes shape templates ([replay fixture](../../testsuite/memory/demo21-core.json)); omitting the file lists write-guard target classes. The `explore` profile adds read-only impact analysis, recommendations, and path explanations.
 
-The **Service operations and agent memory** preset loads a superseded runbook claim, its replacement ticket claim with PROV-O reifiers and quotes, four starter queries, and a direct link to Explore's Memory tab without a model or heredoc. Start the server and open [http://localhost:3030/ui/datasets?demo=ops-demo](http://localhost:3030/ui/datasets?demo=ops-demo) (source builds need the optional UI build):
+The **Service operations and agent memory** preset loads a superseded runbook claim, its replacement ticket claim with PROV-O reifiers and quotes, four starter queries, and a direct link to Explore's Memory tab without a model or API key. Start the server and open [http://localhost:3030/ui/datasets?demo=ops-demo](http://localhost:3030/ui/datasets?demo=ops-demo) (source builds need the optional UI build):
 
 ```sh
 sparkles serve
@@ -93,9 +96,9 @@ Programmatic callers post JSON citations to `POST /{ds}/facts` and retrieve them
 
 | Area | Status | Current boundaries |
 |---|---|---|
-| MCP server | Core complete | Profiles, OAuth 2.1, review redirects, and scratch branches work today; deleting a broken branch without admin scope returns `503`. |
+| MCP server | Core complete | Profiles, OAuth 2.1, review redirects, and scratch branches; deleting a broken branch without admin scope returns `503`. |
 | Ask | Core complete | Needs a configured model provider; valid SPARQL can still misread questions, and homonyms can collide. |
-| Agent memory | Core complete | Embedded handles, PROV-O citations, and review inboxes work today without a model. |
+| Agent memory | Core complete | Embedded handles, PROV-O citations, and review inboxes without a model. |
 
 - **Ask limits:** fresh CLI runs rebuild schema context, ChatGPT plans cannot replace API keys, and [benchmarks](../benchmarks/natural-language/RESULTS.md#ask-across-providers) omit local models, LC-QuAD 2.0, and Anthropic cache hit rates.
 - **Memory limits:** import skips Cursor SQLite and Copilot Chat, and Sparkles ships no framework adapters or A2A skills.

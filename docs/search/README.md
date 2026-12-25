@@ -8,14 +8,23 @@ Keyword lookup, semantic similarity, shortest paths, graph analytics, and spatia
 
 ```mermaid
 flowchart TD
-    snap["Authorized snapshot and grants"] --> text["BM25 and BM25F text"]
-    snap --> ent["Entity typeahead (Levenshtein)"]
-    snap --> vec["Filtered HNSW index (.spkv v2)"]
-    text --> hyb["Hybrid RRF (spk:hybridSearch)"]
-    vec --> hyb
-    snap --> path["Path search (SERVICE path:search)"]
-    snap --> algo["Graph algorithms (SERVICE algo:)"]
-    snap --> geo["GeoSPARQL Hilbert R-tree"]
+    snap["Authorized snapshot and grants"] --> retrieval
+    subgraph retrieval["Retrieval indexes"]
+        direction TB
+        text["BM25 and BM25F text"]
+        ent["Entity typeahead (Levenshtein)"]
+        vec["Filtered HNSW index (.spkv v2)"]
+        hyb["Hybrid RRF (spk:hybridSearch)"]
+        text --> hyb
+        vec --> hyb
+    end
+    retrieval --> graph
+    subgraph graph["Graph and spatial"]
+        direction TB
+        path["Path search (SERVICE path:search)"]
+        algo["Graph algorithms (SERVICE algo:)"]
+        geo["GeoSPARQL Hilbert R-tree"]
+    end
 ```
 
 ## Search
@@ -54,13 +63,27 @@ In the web UI, Similar, Text search, and Recall hits expand to show text rank, v
 
 In `candidates:join` mode, only bound input subjects enter vector ranking (hybrid calls leave full-text unrestricted), returning compatible hits per input row in rank order. Two identical input rows with three matching vectors produce six solutions, bounded by row limit and memory pool.
 
-The **Document question answering** preset includes a full-text index on passage quotes without CLI setup. Start the server and open [http://localhost:3030/ui/datasets?demo=docqa-demo](http://localhost:3030/ui/datasets?demo=docqa-demo) (source builds need the optional UI build):
+The **Document question answering** preset includes a full-text index on passage quotes (no vectors) without CLI setup. Start the server and open [http://localhost:3030/ui/datasets?demo=docqa-demo](http://localhost:3030/ui/datasets?demo=docqa-demo) (source builds need the optional UI build):
 
 ```sh
 sparkles serve
 ```
 
-For local hybrid search without an embedding model, build text and vector indexes from the CLI ([CLI reference](../reference/cli.md)) and run `spk:hybridSearch`:
+For local hybrid search without an embedding model, save this Turtle as `freight.ttl`:
+
+```turtle
+@prefix ex: <http://example.org/> .
+ex:shipment ex:title "Cold chain freight" ;
+    ex:emb "[0.1, -0.2, 0.3]"^^<urn:x-sparkles:vector> .
+```
+
+Load the file, build both indexes, and run `spk:hybridSearch` ([CLI reference](../reference/cli.md)):
+
+```sh
+sparkles load --create --loc ./freight freight.ttl
+sparkles index text build --loc ./freight --predicate http://example.org/title
+sparkles index vector create --loc ./freight --name emb --predicate http://example.org/emb --dim 3
+```
 
 ```sparql
 PREFIX ex: <http://example.org/>
@@ -82,7 +105,7 @@ The UI [embedding map](../visualization/explore-and-query.md#embedding-map) proj
 
 `SERVICE path:search` finds one, all, k-shortest (Yen), or length-bounded paths over predicates, all triples, or nested patterns ([path API](../API.md#path-search), [spec outcome](../specs/U09-path-finder.md#outcome)). Unweighted pairs run bidirectional BFS; weighted RDF 1.2 reifiers run Dijkstra or Pareto-pruned search within a 2^28 weight ratio, honoring exclusions, degree caps, and grants.
 
-To try weighted shortest paths in the UI, start `sparkles serve` and open [http://localhost:3030/ui/datasets?demo=geo-demo](http://localhost:3030/ui/datasets?demo=geo-demo).
+To try weighted shortest paths in the UI, start `sparkles serve` and open [http://localhost:3030/ui/datasets?demo=geo-demo](http://localhost:3030/ui/datasets?demo=geo-demo) (source builds need the optional UI build).
 
 ```sparql
 PREFIX path: <urn:x-sparkles:path#>
@@ -136,9 +159,9 @@ LIMIT 10
 | Area | Status | Current boundaries |
 |---|---|---|
 | Full-text and entity search | Core complete | Facets, synonyms, and suggestions are separate extensions; restricted BM25F builds a private index. |
-| Vector and hybrid search | Core complete | Exact and filtered HNSW work today; rescoring cannot recover missed graph candidates. |
+| Vector and hybrid search | Core complete | Exact and filtered HNSW; rescoring cannot recover missed graph candidates. |
 | Paths and graph algorithms | Core complete | Six Graphalytics algorithms match reference examples; larger sets are unrun. |
-| GeoSPARQL | Complete | Spatial joins, k-NN, and shift grids work today; omits GML solids, 3D, and exact curves. |
+| GeoSPARQL | Complete | Spatial joins, k-NN, and shift grids; omits GML solids, 3D, and exact curves. |
 
 - **Text and vector tradeoffs:** Thai ICU segmentation can differ from Java's dictionary. Large common offsets can erase differences in half precision, falling back to `f32`.
 - **Path and algorithm bounds:** unbounded multi-target paths and cycle-closing Yen spurs run one-sided, weight ratios above 2^28 can hide ties, and weighted betweenness needs finite positive weights. Sparkles omits openCypher.
