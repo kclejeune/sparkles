@@ -871,6 +871,17 @@ class OntologyTest {
         )
         assertFalse(ClassifyQuery::class.java.getDeclaredConstructor().isSynthetic)
         assertFalse(KeptClassificationQuery::class.java.getDeclaredConstructor().isSynthetic)
+        assertFalse(
+            KeptClassificationQuery::class.java.getConstructor(
+                String::class.java,
+                String::class.java,
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                List::class.java,
+                Boolean::class.javaPrimitiveType,
+            ).isSynthetic,
+        )
     }
 
     /**
