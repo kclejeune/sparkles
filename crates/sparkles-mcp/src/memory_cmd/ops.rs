@@ -2226,11 +2226,12 @@ fn brief(env: &Env, b: BriefArgs) -> Result<i32, CmdError> {
     // refuse before any request to overwrite a file without the marker
     if let Some(w) = &b.write {
         match std::fs::read(w) {
-            Ok(t) if !sparkles_memory_import::is_generated(&String::from_utf8_lossy(&t)) => {
+            // the command writes UTF-8 only, so a file with other bytes is not its own
+            Ok(t) if !std::str::from_utf8(&t).is_ok_and(sparkles_memory_import::is_generated) => {
                 return Err(CmdError::error(
                     "not-generated",
                     format!(
-                        "{}: the file does not start with the generated marker; it is not overwritten",
+                        "{}: the file is not UTF-8 text that starts with the generated marker; it is not overwritten",
                         w.display()
                     ),
                 ));

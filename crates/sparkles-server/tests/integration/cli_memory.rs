@@ -1636,19 +1636,27 @@ fn memory_import_sync_and_brief() {
     let e: Value = serde_json::from_slice(&refused.stdout).unwrap();
     assert_eq!(e["code"], "not-generated");
 
-    // a file that is not UTF-8 has no marker either
+    // a file that is not UTF-8 is not a brief, with the marker or without it
     let latin1 = b"caf\xe9 notes\n";
-    std::fs::write(&out, latin1).unwrap();
-    let refused = mem(
-        &f,
-        &s,
-        "ana",
-        &["brief", "--project", p, "--write", o, "--json"],
-    );
-    assert_eq!(std::fs::read(&out).unwrap(), latin1);
-    assert_eq!(refused.status.code(), Some(1));
-    let e: Value = serde_json::from_slice(&refused.stdout).unwrap();
-    assert_eq!(e["code"], "not-generated");
+    let marked = [
+        written.lines().next().unwrap().as_bytes(),
+        b"\n".as_slice(),
+        latin1,
+    ]
+    .concat();
+    for bytes in [latin1.as_slice(), &marked] {
+        std::fs::write(&out, bytes).unwrap();
+        let refused = mem(
+            &f,
+            &s,
+            "ana",
+            &["brief", "--project", p, "--write", o, "--json"],
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), bytes);
+        assert_eq!(refused.status.code(), Some(1));
+        let e: Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(e["code"], "not-generated");
+    }
 
     // A74: a hook for a file that is neither memory nor instructions sends no request
     let post = |file: &Path, server: &str| {
