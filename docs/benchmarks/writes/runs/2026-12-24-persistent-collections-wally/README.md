@@ -28,5 +28,22 @@ harness. The runs alternated as base, tip, tip, base.
 
 The variant runs use the harness in `variants.rs.txt`, which times every arm in one process
 in rotating order. Its case names give the map, `p` for predicates and `c` for control
-entries, and the operation. The harness checks no answers. The unit tests of `pmap.rs`
+entries, and the operation. `harness/variants-gen.sh.txt` writes the sources of the arms, and
+takes the leaf capacity of the control map as its own field. These arguments give the node
+sizes of two of the runs.
+
+| File | Arguments |
+|---|---|
+| `variants-node-sizes.txt` | `l16b16:16:16:16 l32b16:32:16:32 l24b16:24:16:24 l31b16:31:16:31 l32b12:32:12:32 l12b12:12:12:12` |
+| `variants-routing.txt` | `fin2:32:16:16 fin1:32:16:16:FILE`, where `FILE` is the tip with the last child's bound kept |
+
+The runs used an earlier generator without that field. The source behind
+`variants-node-sizes.txt` had one leaf capacity for both maps, so its control map had the
+leaves that each arm's name gives. The source behind the routing runs had the capacity as a
+parameter, and the generator fixed the control map at 16. The generator here was corrected
+after the runs and has not been used for a timing. The intermediate sources were not kept in
+this record, so a repeat of the node sizes varies the tip and its times can differ from the
+output here.
+
+The harness checks no answers. The unit tests of `pmap.rs`
 compare the map with `BTreeMap`.

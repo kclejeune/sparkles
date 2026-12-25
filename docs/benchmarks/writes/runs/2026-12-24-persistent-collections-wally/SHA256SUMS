@@ -2,7 +2,7 @@
 b625bda3a4de9435f5cb7d6e509f8dbac0b95da871747ee8ada2aa91810760a1  ./harness/bulk.rs.txt
 021a792cc7290a5a67e6227207165766f8ac89548f684def08e9d0b461880c43  ./harness/Cargo.toml.txt
 2c485f6c64ea297cf2a27d676d8887b9aa2151019b5cd466b8b0c114e4335e87  ./harness/main.rs.txt
-15bfcdb89e43258f433d2a01fc50dae5e42dc8a1c203aac1058a8a22ae647f90  ./harness/variants-gen.sh.txt
+f60840fc3b899ca4e1d3d81dedd8f41d1a68f7b4bc27dd4ba97f54018800a3c7  ./harness/variants-gen.sh.txt
 0807f1ac992158cd41bd6a6ef55818c49a4bba67421ee703a298c1d183c70a3b  ./harness/variants.rs.txt
 356656f8fa48aae70a34a2cabb2bfe73dacf4e84846c244ed8deb0fdd00c5bda  ./load.txt
 b5022f782ac500c4b4a30139f85e960cca6ab5516d48fcedd92ffdcc09d60576  ./run-1-base.tsv

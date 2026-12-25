@@ -23,6 +23,7 @@
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
+use std::convert::Infallible;
 use std::mem::{MaybeUninit, needs_drop, size_of};
 use std::ops::{Bound, Deref, DerefMut, RangeBounds};
 use std::ptr;
@@ -41,6 +42,9 @@ const BRANCH_CAP: usize = 16;
 /// capacity, so a deeper tree would hold more than 4^31 entries.
 const MAX_DEPTH: usize = 32;
 
+/// The most nodes a build from sorted entries makes between two calls of its check.
+const CHECK_NODES: usize = 64;
+
 /// Up to `N` values stored in place, so that a node is one allocation and a descent
 /// follows one pointer for each level.
 struct Slots<T, const N: usize> {
@@ -52,6 +56,8 @@ struct Slots<T, const N: usize> {
 impl<T, const N: usize> Slots<T, N> {
     #[inline]
     fn new() -> Self {
+        // both halves of a full node that splits must hold an item
+        const { assert!(N >= 2, "a node holds at least two entries") };
         Slots {
             len: 0,
             items: [const { MaybeUninit::uninit() }; N],
@@ -190,7 +196,10 @@ struct Branch<K, V, const L: usize> {
 /// The bytes of the one allocation that holds a node of a `PMap<K, V, L>` with its reference
 /// counts, not counting what its keys and values own on the heap.
 pub(crate) const fn node_bound<K, V, const L: usize>() -> usize {
-    2 * size_of::<usize>() + size_of::<Node<K, V, L>>()
+    // A node aligned past its counts starts after padding. Its size is a multiple of its
+    // alignment, which is at least that of a `usize`, so none follows it.
+    let counts = 2 * size_of::<usize>();
+    counts.next_multiple_of(align_of::<Node<K, V, L>>()) + size_of::<Node<K, V, L>>()
 }
 
 /// The node behind `node`, copied first when another map shares it.
@@ -199,14 +208,25 @@ fn own<K: Clone, V: Clone, const L: usize>(node: &mut Arc<Node<K, V, L>>) -> &mu
     if Arc::strong_count(node) != 1 {
         *node = copy(node);
     }
+    // SAFETY: the count was one or the node is new.
+    unsafe { unshared(node) }
+}
+
+/// The node behind `node`.
+///
+/// # Safety
+///
+/// `node` must be the only strong reference to it.
+#[inline(always)]
+unsafe fn unshared<K, V, const L: usize>(node: &mut Arc<Node<K, V, L>>) -> &mut Node<K, V, L> {
     // This pairs with the release of a clone that another thread dropped last, as
     // `Arc::get_mut` does. That function also locks the weak count, with two atomic
     // writes for each level of a descent, which cost a write to an unshared map more than
     // the rest of its descent.
     fence(AtomicOrdering::Acquire);
-    // SAFETY: the count was one or the node is new, and no weak reference to a node is
-    // ever made. The one reference is thus `node`, which is borrowed mutably for as long
-    // as the result lives, so no other reference to the node can exist or appear.
+    // SAFETY: the caller holds the one strong reference, and no weak reference to a node is
+    // ever made. That reference is borrowed mutably for as long as the result lives, so no
+    // other reference to the node can exist or appear.
     unsafe { &mut *Arc::as_ptr(node).cast_mut() }
 }
 
@@ -235,18 +255,22 @@ fn new_leaf<K, V, const L: usize>(fill: impl FnOnce(&mut Leaf<K, V, L>)) -> Arc<
 }
 
 /// A node that starts as the empty node `empty` and that `fill` completes in its
-/// allocation, since a node filled on the stack would be copied twice. The entries of a
-/// node leak when `fill` panics.
+/// allocation, since a node filled on the stack would be copied twice. When `fill` panics,
+/// the node drops the entries it has.
 #[inline(always)]
 fn new_node<K, V, const L: usize>(
     empty: Node<K, V, L>,
     fill: impl FnOnce(&mut Node<K, V, L>),
 ) -> Arc<Node<K, V, L>> {
     let mut new = Arc::new_uninit();
-    let slot = Arc::get_mut(&mut new).expect("the node is new");
-    fill(slot.write(empty));
-    // SAFETY: `write` initialized the node, and `fill` changed it through a reference.
-    unsafe { new.assume_init() }
+    Arc::get_mut(&mut new)
+        .expect("the node is new")
+        .write(empty);
+    // SAFETY: `write` initialized the node.
+    let mut new = unsafe { new.assume_init() };
+    // SAFETY: the node is new, and nothing has cloned its reference.
+    fill(unsafe { unshared(&mut new) });
+    new
 }
 
 /// Whether keys of type `K` compare cheaply, as integers do. Counting the lesser keys of a
@@ -810,6 +834,24 @@ impl<K: Ord + Clone, V: Clone, const L: usize> PMap<K, V, L> {
     ///
     /// When a key is not greater than the one before it.
     pub fn from_sorted_iter(iter: impl IntoIterator<Item = (K, V)>) -> Self {
+        match Self::try_from_sorted_iter(iter, || Ok::<(), Infallible>(())) {
+            Ok(map) => map,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Like [`from_sorted_iter`](Self::from_sorted_iter), stopping at the first error of
+    /// `check`. The build calls it at the start, at the start of each level of branches
+    /// and after every [`CHECK_NODES`] nodes of a level.
+    ///
+    /// # Panics
+    ///
+    /// When a key is not greater than the one before it.
+    pub(crate) fn try_from_sorted_iter<E>(
+        iter: impl IntoIterator<Item = (K, V)>,
+        mut check: impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        check()?;
         let mut len = 0;
         let mut level: Vec<Arc<Node<K, V, L>>> = Vec::new();
         let mut leaf = Leaf::new();
@@ -819,6 +861,9 @@ impl<K: Ord + Clone, V: Clone, const L: usize> PMap<K, V, L> {
                     &mut leaf,
                     Slots::new(),
                 ))));
+                if level.len().is_multiple_of(CHECK_NODES) {
+                    check()?;
+                }
             }
             let prev = leaf
                 .last()
@@ -829,11 +874,12 @@ impl<K: Ord + Clone, V: Clone, const L: usize> PMap<K, V, L> {
             len += 1;
         }
         if leaf.is_empty() {
-            return PMap::new();
+            return Ok(PMap::new());
         }
         level.push(Arc::new(Node::Leaf(leaf)));
         even_tail(&mut level, L);
         while level.len() > 1 {
+            check()?;
             let mut above = Vec::with_capacity(level.len().div_ceil(BRANCH_CAP));
             let mut below = level.into_iter().peekable();
             while below.peek().is_some() {
@@ -843,14 +889,17 @@ impl<K: Ord + Clone, V: Clone, const L: usize> PMap<K, V, L> {
                     b.children.push(child);
                 }
                 above.push(Arc::new(Node::Branch(b)));
+                if above.len().is_multiple_of(CHECK_NODES) {
+                    check()?;
+                }
             }
             even_tail(&mut above, BRANCH_CAP);
             level = above;
         }
-        PMap {
+        Ok(PMap {
             root: level.pop(),
             len,
-        }
+        })
     }
 
     /// Set `k` to `value`, and return the value it had. The descent copies the nodes on
@@ -1583,34 +1632,26 @@ mod tests {
 
     impl Clone for Bomb {
         fn clone(&self) -> Self {
-            FUSE.with(|f| match f.get() {
-                0 => {}
-                1 => {
-                    f.set(0);
-                    panic!("the clone of a bomb");
-                }
-                n => f.set(n - 1),
-            });
+            burn();
             Bomb(self.0.clone())
         }
     }
 
-    /// Run `op` on a copy of `m` that shares every node with `m`, with the `n`th clone of
-    /// a value panicking, and return the copy and whether `op` finished.
-    fn with_fuse(
-        m: &PMap<u64, Bomb, 16>,
-        n: usize,
-        op: &dyn Fn(&mut PMap<u64, Bomb, 16>),
-    ) -> (PMap<u64, Bomb, 16>, bool) {
-        let mut w = m.clone();
-        FUSE.with(|f| f.set(n));
-        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&mut w))).is_ok();
-        FUSE.with(|f| f.set(0));
-        (w, done)
+    /// Count down [`FUSE`], and panic when it runs out.
+    fn burn() {
+        FUSE.with(|f| match f.get() {
+            0 => {}
+            1 => {
+                f.set(0);
+                panic!("the clone of a bomb");
+            }
+            n => f.set(n - 1),
+        });
     }
 
-    #[test]
-    fn a_panicking_value_clone_leaves_the_map_as_it_was() {
+    /// Run `op` with the `n`th clone that burns the fuse panicking, and return whether it
+    /// finished.
+    fn finishes(n: usize, op: impl FnOnce()) -> bool {
         // keep the expected panics out of the test output
         static QUIET: std::sync::Once = std::sync::Once::new();
         QUIET.call_once(|| {
@@ -1621,6 +1662,125 @@ mod tests {
                 }
             }));
         });
+        FUSE.with(|f| f.set(n));
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)).is_ok();
+        FUSE.with(|f| f.set(0));
+        done
+    }
+
+    /// Run `op` on a copy of `m` that shares every node with `m`, with the `n`th clone of
+    /// a value panicking, and return the copy and whether `op` finished.
+    fn with_fuse(
+        m: &PMap<u64, Bomb, 16>,
+        n: usize,
+        op: &dyn Fn(&mut PMap<u64, Bomb, 16>),
+    ) -> (PMap<u64, Bomb, 16>, bool) {
+        let mut w = m.clone();
+        let done = finishes(n, || op(&mut w));
+        (w, done)
+    }
+
+    /// A key or value that counts its live copies through its second field, and whose
+    /// clone burns [`FUSE`].
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Counted(u64, Arc<()>);
+
+    impl Clone for Counted {
+        fn clone(&self) -> Self {
+            burn();
+            Counted(self.0, self.1.clone())
+        }
+    }
+
+    #[test]
+    fn a_panicking_clone_drops_the_clones_before_it() {
+        let live = Arc::new(());
+        let entry = |k| (Counted(k, live.clone()), Counted(k, live.clone()));
+        let m: PMap<Counted, Counted, 16> = PMap::from_sorted_iter((0..100).map(entry));
+        let root = m.root.as_ref().expect("the map has entries");
+        let Node::Branch(b) = &**root else {
+            panic!("the map has two levels");
+        };
+        let leaf = &b.children[0];
+        let held = Arc::strong_count(&live);
+        let copy_branch = || drop(copy(root));
+        let copy_leaf = || drop(copy(leaf));
+        let remove = || drop(m.clone().remove(&Counted(3, live.clone())));
+        let ops: [&dyn Fn(); 3] = [&copy_branch, &copy_leaf, &remove];
+        for op in ops {
+            let mut panics = 0;
+            while !finishes(panics + 1, op) {
+                assert_eq!(Arc::strong_count(&live), held);
+                panics += 1;
+            }
+            assert_eq!(Arc::strong_count(&live), held);
+            assert!(panics > 5, "{panics} panics");
+        }
+    }
+
+    #[test]
+    fn a_checked_sorted_build_stops_at_every_level() {
+        use std::cell::Cell;
+        let n = 20_000u64;
+        // the build with its check failing at call `stop`, the calls it made, and those
+        // after it had read every entry
+        let build = |stop: usize| {
+            let (calls, late, left) = (Cell::new(0usize), Cell::new(0usize), Cell::new(n));
+            let entries = (0..n).map(|k| {
+                left.set(n - k - 1);
+                (k, k)
+            });
+            let built = PMap::<u64, u64, 2>::try_from_sorted_iter(entries, || {
+                calls.set(calls.get() + 1);
+                late.set(late.get() + (left.get() == 0) as usize);
+                if calls.get() == stop { Err(()) } else { Ok(()) }
+            });
+            (built, calls.get(), late.get())
+        };
+        let (built, calls, late) = build(usize::MAX);
+        let built = built.expect("no check failed");
+        check(&built, &(0..n).map(|k| (k, k)).collect());
+        assert!(calls >= nodes(&built) / CHECK_NODES);
+        // each level of branches is checked at least once
+        assert!(late >= depth(&built) - 1, "{late} late checks");
+        for stop in 1..=calls {
+            let (built, made, _) = build(stop);
+            assert!(built.is_err(), "the check failed at call {stop}");
+            assert_eq!(made, stop);
+        }
+    }
+
+    #[test]
+    fn the_node_bound_is_the_size_of_the_shared_allocation() {
+        // only its layout is used
+        #[allow(dead_code)]
+        #[repr(align(64))]
+        struct Wide(u8);
+        fn shared<K, V, const L: usize>() -> usize {
+            // the counts and the value of an `Arc`, laid out in order
+            let counts = std::alloc::Layout::new::<[usize; 2]>();
+            let node = std::alloc::Layout::new::<Node<K, V, L>>();
+            counts
+                .extend(node)
+                .expect("a small layout")
+                .0
+                .pad_to_align()
+                .size()
+        }
+        assert_eq!(
+            node_bound::<u64, [u64; 3], 32>(),
+            shared::<u64, [u64; 3], 32>()
+        );
+        assert_eq!(
+            node_bound::<Box<[u8]>, Arc<[u8]>, 16>(),
+            shared::<Box<[u8]>, Arc<[u8]>, 16>()
+        );
+        assert_eq!(node_bound::<u64, Wide, 2>(), shared::<u64, Wide, 2>());
+        assert!(node_bound::<u64, Wide, 2>() > 16 + size_of::<Node<u64, Wide, 2>>());
+    }
+
+    #[test]
+    fn a_panicking_value_clone_leaves_the_map_as_it_was() {
         let mut rng = Rng(7);
         let mut m: PMap<u64, Bomb, 16> = PMap::new();
         let mut model: BTreeMap<u64, Bomb> = BTreeMap::new();

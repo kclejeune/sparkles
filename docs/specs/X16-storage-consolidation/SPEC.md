@@ -1133,8 +1133,9 @@ descent follows one pointer for each level. The map no longer uses the node-copy
 * Integer keys are searched by counting the lesser keys of a node, and a branch is searched
   without the bound of its last child.
 * `from_sorted_iter` builds a map from strictly ascending entries, filling each node, and
-  panics at a key that does not ascend. Shared overlays and the decoder of `control.bin`
-  use it.
+  panics at a key that does not ascend. The decoder of `control.bin` uses it. Shared
+  overlays use `try_from_sorted_iter`, which also polls for cancellation at each level and
+  after every 64 nodes of a level.
 * The leaf capacity is a parameter of the type. Maps of plain entries keep 32-entry leaves
   and the control keyspace keeps 16. Every branch holds at most 16 children, since the copy
   of a branch counts a reference to each child.

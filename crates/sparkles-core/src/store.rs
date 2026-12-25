@@ -1325,15 +1325,7 @@ impl SharedOverlay {
         delta_bytes = delta_bytes.saturating_add(b);
 
         // `preds` ascends strictly, as `facts` is ordered by predicate first
-        let mut checked = Ok(());
-        let predicates =
-            pmap::PMap::from_sorted_iter(preds.iter().enumerate().map_while(|(i, entry)| {
-                if i.is_multiple_of(4096) {
-                    checked = check();
-                }
-                checked.is_ok().then_some(*entry)
-            }));
-        checked?;
+        let predicates = pmap::PMap::try_from_sorted_iter(preds, &mut *check)?;
         delta_bytes = delta_bytes.saturating_add(predicates.retained_bytes());
 
         Ok(Some(SharedOverlay {

@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
-# gen.sh: variants from the live pmap.rs. args: name:LEAF:BRANCH ...
+# gen.sh: variants of pmap.rs for variants.rs. Each argument is
+# name:LEAF:BRANCH[:CONTROL[:FILE]], where CONTROL is the leaf capacity of the control map
+# (LEAF when empty) and FILE the source to vary (the live pmap.rs when empty).
 set -euo pipefail
 cd "$(dirname "$0")"
 live=../../../crates/sparkles-core/src/store/pmap.rs
 cp ../base/pmap.rs src/base.rs; echo "pub type Ctl<K, V> = PMap<K, V>;" >> src/base.rs
 mods="base"
-for a in "$@"; do IFS=: read -r n l b f <<<"$a"
- sed -E "s/^const LEAF_CAP: usize = .*/const LEAF_CAP: usize = $l;/; s/^const BRANCH_CAP: usize = .*/const BRANCH_CAP: usize = $b;/" "${f:-$live}" > src/$n.rs
- if grep -q "const L: usize" src/$n.rs; then sed -i -E "s/const LEAF_CAP: usize = [0-9]+/const LEAF_CAP: usize = $l/" src/$n.rs; echo "pub type Ctl<K, V> = PMap<K, V, ${c:-16}>;" >> src/$n.rs; else echo "pub type Ctl<K, V> = PMap<K, V>;" >> src/$n.rs; fi
+for a in "$@"; do IFS=: read -r n l b c f <<<"$a"
+ sed -E "s/^(pub\(crate\) )?const LEAF_CAP: usize = .*/\1const LEAF_CAP: usize = $l;/; s/^const BRANCH_CAP: usize = .*/const BRANCH_CAP: usize = $b;/" "${f:-$live}" > "src/$n.rs"
+ if grep -q "const L: usize" "src/$n.rs"; then
+  echo "pub type Ctl<K, V> = PMap<K, V, ${c:-$l}>;" >> "src/$n.rs"
+ elif [ "${c:-$l}" = "$l" ]; then
+  echo "pub type Ctl<K, V> = PMap<K, V>;" >> "src/$n.rs"
+ else
+  echo "$n: this source has one leaf capacity, so CONTROL must equal LEAF" >&2; exit 1
+ fi
  mods="$mods $n"; done
 { echo "pub mod keyset { pub(crate) fn with_room<T: Clone>(v: &[T], cap: usize) -> Vec<T> { let mut o = Vec::with_capacity(cap + 1); o.extend_from_slice(v); o }
  pub(crate) fn split_with_room<T>(v: &mut Vec<T>, at: usize, cap: usize) -> Vec<T> { let mut r = Vec::with_capacity(cap + 1); r.extend(v.drain(at..)); v.shrink_to(cap + 1); r } }"
