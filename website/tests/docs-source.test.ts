@@ -369,7 +369,7 @@ describe("link rewriting", () => {
   test("BENCHMARKING.md is published at /benchmarks/methodology/ and linked internally", () => {
     const methodology = DOC_PAGES.find((p) => p.id === "benchmarks/methodology");
     assert.ok(methodology, "benchmarks/methodology must be listed in docs-manifest.ts");
-    assert.equal(methodology.label, "Run the benchmarks");
+    assert.equal(methodology.label, "Running benchmarks");
     assert.deepEqual(methodology.sources, ["BENCHMARKING.md"]);
     assert.equal(routeOf(methodology.id), "/benchmarks/methodology/");
     assert.ok(methodology.description && methodology.description.length > 0);

@@ -23,18 +23,20 @@ Rules:
   table-row     a table row above 80 words
   table-shape   a table that is a list in disguise, or a column that argues for each row
   private-link  a link to, or a mention of, the private notes in docs/plans/
-  heading       a missing or repeated H1, or a skipped level
+  local-path    a home directory of one machine, or a file:// address outside code
+  no-title      a page without an H1
+  heading       a repeated H1, or a skipped level
   outline       six or more H2 sections, or a single H3 under an H2
   contrast      more than one "rather than" or ", not" in 100 lines, above two on a page
   budget        a page above its word budget
 
 Fenced code, inline code, HTML comments and frontmatter are exempt from every rule except
-private-link and the code rules, which read inline code. Reference pages and benchmark
+private-link, local-path and the code rules, which read inline code. Reference pages and benchmark
 reports are exempt from the code rules, and file paths do not count towards the density. The word counts leave out link targets.
 
 --changed compares the working tree, untracked files included, with the merge base of HEAD
 and BASE (origin/main by default). It reports the findings on added or edited lines, so an
-older page can be edited before all of it meets the guide. Heading, outline, contrast and
+older page can be edited before all of it meets the guide. No-title, outline, contrast and
 budget findings belong to the page and are always reported for a changed page. The outline
 and contrast rules apply only to the pages that already meet the guide.
 
@@ -81,8 +83,7 @@ LANDING_WORDS = 300
 TASK_WORDS = 1200
 BUDGETS = {
     "docs/README.md": LANDING_WORDS,
-    # The landing page of Get started is also the page on the engineering philosophy.
-    "docs/get-started/README.md": 600,
+    "docs/get-started/README.md": LANDING_WORDS,
     "docs/use-cases/README.md": LANDING_WORDS,
     "docs/guides/README.md": LANDING_WORDS,
     "docs/deploy/README.md": LANDING_WORDS,
@@ -106,8 +107,11 @@ COMMAND_WORDS = 3
 SUBTITLE_WORDS = 12
 
 PRIVATE = "docs/plans/"
-PAGE_RULES = {"heading", "outline", "contrast", "budget"}
+PAGE_RULES = {"no-title", "outline", "contrast", "budget"}
 MAX_SECTIONS = 5
+# /home/user and /home/<user> are placeholders. A file:// address in code can be an example.
+HOME_PATH = re.compile(r"(?<![\w.])/(?:home|Users)/(?!(?:user|you|me|username|USER)\b)[\w.-]+")
+FILE_URL = re.compile(r"\bfile://", re.IGNORECASE)
 
 # The start of a sentence, list item, cell or quotation. A paragraph starts after two spaces,
 # since a line break reads as one space.
@@ -182,10 +186,11 @@ SECTION_NAMES = {"get started", "learn", "compare", "deploy"}
 QUESTION = re.compile(r"(?:what|why|how(?!-)|when|where|who|which|whether|is|are|does|can|should)\b|.*\?$", re.IGNORECASE)
 # The second list holds verbs that are also nouns, so an article or preposition decides.
 INSTRUCTION = re.compile(
-    r"(?:add|avoid|begin|choose|configure|connect|convert|create|decide|enable|explain|find|follow|get|give|install"
-    r"|keep|learn|make|migrate|prefer|protect|remove|restore|see|understand)\b"
-    r"|(?:adapt|ask|break|build|call|change|check|compare|deploy|do|format|load|move|name|open|query|rank|read|retire"
-    r"|review|run|search|set|start|state|tour|trace|update|use|work|write) (?:a|an|each|every|for|from|it|one|plain\w*|the|up|with|your)\b",
+    r"(?:add|avoid|begin|choose|configure|convert|decide|enable|explain|get|give"
+    r"|keep|learn|make|migrate|prefer|protect|remove|see|understand)\b"
+    r"|(?:adapt|ask|break|browse|build|call|change|check|compare|connect|create|deploy|do|find|follow|format|install|load"
+    r"|move|name|open|pick|preview|query|rank|read|restore|retire|review|run|schedule|search|set|start|state|test|tour"
+    r"|trace|update|use|work|write) (?:a|an|each|every|for|from|it|one|plain\w*|the|up|with|your)\b",
     re.IGNORECASE)
 ARGUMENT_COLUMN = re.compile(r"why\b|rationale$|justification$", re.IGNORECASE)
 
@@ -434,6 +439,10 @@ def check_text(name, text):
     for number, line in enumerate(text.splitlines(), 1):
         if PRIVATE in line:
             findings.add((number, "private-link", "mentions the private notes"))
+        if match := HOME_PATH.search(line):
+            findings.add((number, "local-path", f"{match.group(0)} exists on one machine, use a relative path"))
+    for match in FILE_URL.finditer(bare):
+        findings.add((line_of(match.start()), "local-path", "a file:// address, use a relative link"))
     targets = [(m.start(), m.group(1) or m.group(2) or "") for m in LINK_TARGET.finditer(bare)]
     targets += [(m.start(), m.group(1)) for m in DEFINITION.finditer(bare)]
     for offset, target in targets:
@@ -462,7 +471,7 @@ def check_text(name, text):
             findings.add((number, "heading", f"H{depth} follows H{level}"))
         level = depth
     if not seen_title:
-        findings.add((1, "heading", "no H1"))
+        findings.add((1, "no-title", "no H1"))
 
     if conforming(name):
         for number, message in check_outline(headings):
@@ -577,11 +586,13 @@ def main(argv=None, root=ROOT):
                       help="check the lines changed since BASE (default: origin/main)")
     mode.add_argument("--all", action="store_true", help="check every public page")
     arguments = parser.parse_args(argv)
-    if arguments.paths and (arguments.changed or arguments.all):
+    if arguments.paths and (arguments.changed is not None or arguments.all):
         parser.error("give paths, --changed or --all, not two of them")
     lines = None
     try:
-        if arguments.changed:
+        if arguments.changed is not None:
+            if not arguments.changed.strip():
+                raise Unusable("--changed needs a base, such as origin/main")
             lines = changed_lines(root, arguments.changed)
             pages = sorted(lines)
         elif arguments.all:

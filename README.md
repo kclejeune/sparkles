@@ -113,8 +113,8 @@ Browse all 77 screenshots in the [interactive Web UI gallery](https://sparkles.k
 ## Getting started
 
 Building from source requires Git, the [pinned Rust toolchain](rust-toolchain.toml),
-and system CA certificates on Linux. To bundle the optional [web UI](#web-ui), follow
-the [Node.js and pnpm steps](docs/GETTING-STARTED.md#build-from-source) before `cargo build`.
+and system CA certificates on Linux. The optional [web UI](#web-ui) needs Node.js and pnpm,
+and the [source build guide](docs/get-started/install.md#source-build) shows when to build it.
 
 ```sh
 git clone https://github.com/kclejeune/sparkles

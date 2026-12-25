@@ -32,7 +32,7 @@ In the scenario, a museum learns that artist Mira Vale (1908-1948) signed her pl
 ## Load the collection
 
 Sparkles is experimental. Keep the input files so the store can be rebuilt.
-This exercise uses the [Sparkles CLI](../../GETTING-STARTED.md#build-from-source)
+This exercise uses the [Sparkles CLI](../../get-started/install.md#source-build)
 on `PATH`, a POSIX shell, `mktemp`, and `jq`. Start at the repository root and
 run the steps in order in the same shell. Each run uses a fresh temporary
 directory.

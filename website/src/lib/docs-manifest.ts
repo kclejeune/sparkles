@@ -107,16 +107,16 @@ const GET_STARTED: TopSection = {
   icon: "ph:rocket-launch",
   summary: "See what it is and run a first query.",
   pages: [
-    page("get-started/index", "What is Sparkles", "get-started/README.md"),
+    page("get-started/index", "Sparkles overview", "get-started/README.md"),
     page("getting-started", "Quick start", "GETTING-STARTED.md"),
-    page("get-started/install", "Install", "get-started/install.md"),
-    page("get-started/how-it-works", "How it works", "get-started/how-it-works.md"),
+    page("get-started/install", "Installation", "get-started/install.md"),
+    page("get-started/how-it-works", "Architecture overview", "get-started/how-it-works.md"),
   ],
 };
 
 const USE_CASES: DocSection = {
   label: "Use cases",
-  pages: [page("use-cases/index", "Find a use case", "use-cases/README.md")],
+  pages: [page("use-cases/index", "Use cases", "use-cases/README.md")],
   groups: [{ label: "Archived example", collapsed: true, pages: MUSEUM_PAGES }],
 };
 
@@ -137,7 +137,7 @@ const GUIDES: TopSection = {
   label: "Guides",
   icon: "ph:book-open-text",
   summary: "Load, query, reason, validate and connect agents.",
-  pages: [page("guides/index", "Choose a guide", "guides/README.md")],
+  pages: [page("guides/index", "Guides", "guides/README.md")],
   groups: [
     {
       label: "Model and load",
@@ -187,7 +187,7 @@ const GUIDES: TopSection = {
       label: "CLI & Developer Tooling",
       pages: [
         page("guides/developer-tooling", "Command line and tools", "guides/developer-tooling.md"),
-        page("editors", "Set up an editor", "editors.md"),
+        page("editors", "Editor integration", "editors.md"),
         page("querying/formats-and-tooling", "Formats and tooling", "querying/formats-and-tooling.md"),
       ],
     },
@@ -199,7 +199,7 @@ const DEPLOY: TopSection = {
   icon: "ph:hard-drives",
   summary: "Run, secure, back up and upgrade a server.",
   pages: [
-    page("deploy/index", "Run a server", "deploy/README.md"),
+    page("deploy/index", "Deploy", "deploy/README.md"),
     page("operations/index", "Server operations", "operations/README.md"),
     page("reference/deployment", "Server & deployment options", "reference/deployment.md"),
     page("server/index", "Access control and protocols", "server/README.md"),
@@ -220,7 +220,7 @@ const REFERENCE: TopSection = {
   icon: "ph:code",
   summary: "Look up commands, endpoints, settings and limits.",
   pages: [
-    page("reference/index", "Find a reference", "reference/README.md"),
+    page("reference/index", "Reference", "reference/README.md"),
     page("reference/cli", "CLI reference", "reference/cli.md"),
     page("reference/http-api", "HTTP API", "reference/http-api.md"),
     page("environment", "Environment variables", "ENVIRONMENT.md"),
@@ -265,8 +265,8 @@ const BENCHMARKS: TopSection = {
   summary: "See the charts, then the workloads behind them.",
   pages: [
     page("benchmarks/index", "Benchmark results", "BENCHMARKS.md", { title: "Benchmarks" }),
-    page("benchmarks/reference", "How comparisons work", "benchmarks/reference/README.md"),
-    page("benchmarks/workloads", "Choose a workload", "benchmarks/README.md", "Benchmark workloads"),
+    page("benchmarks/reference", "Reference setup", "benchmarks/reference/README.md"),
+    page("benchmarks/workloads", "Benchmark workloads", "benchmarks/README.md", "Benchmark workloads"),
   ],
   groups: [
     {
@@ -319,7 +319,7 @@ const BENCHMARKS: TopSection = {
     },
   ],
   afterGroups: [
-    page("benchmarks/methodology", "Run the benchmarks", "BENCHMARKING.md", {
+    page("benchmarks/methodology", "Running benchmarks", "BENCHMARKING.md", {
       description: "Choose a host, build comparison engines, run the benchmark harnesses and verify records.",
     }),
   ],
@@ -330,8 +330,8 @@ const COMPARE: TopSection = {
   icon: "ph:scales",
   summary: "Weigh other engines and plan a migration.",
   pages: [
-    page("comparison", "Compare engines", "COMPARISON.md"),
-    page("compare/migration", "Migrate to Sparkles", "compare/migration.md"),
+    page("comparison", "Engine comparison", "COMPARISON.md"),
+    page("compare/migration", "Migration to Sparkles", "compare/migration.md"),
   ],
 };
 

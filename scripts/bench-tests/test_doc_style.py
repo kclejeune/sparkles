@@ -91,10 +91,10 @@ class PageRules(unittest.TestCase):
 
     def test_titles(self):
         for title in ("What it does", "Why branches exist", "How it works", "Is it safe?", "Choose a mode",
-                      "Configure", "Load the data", "Use it with Jena"):
+                      "Configure", "Load the data", "Test the query", "Install a server", "Browse the guides", "Use it with Jena"):
             with self.subTest(title=title):
                 self.assertEqual(found(page(f"## {title}\n")), [(3, "title")])
-        for title in ("Get started", "Limits", "Use cases", "How-to guides", "Load balancing", "Write previews",
+        for title in ("Get started", "Limits", "Use cases", "How-to guides", "Load balancing", "Install", "Test suites", "Preview limits", "Restore points", "Find results", "Write previews",
                       "Open standards", "Restoring a backup", "Query path", "Compare"):
             with self.subTest(title=title):
                 self.assertEqual(found(page(f"## {title}\n")), [])
@@ -185,9 +185,17 @@ class PageRules(unittest.TestCase):
                          [(5, "private-link")])
         self.assertEqual(found(page("See [x](https://example.org/docs/a) and [y](plans.md).\n")), [])
 
+    def test_local_paths(self):
+        for body in ("See /home/ana/notes.md.\n", "[x](/Users/ana/a.md)\n", "`/home/ana/db`\n",
+                     "[x](file:///srv/a.md)\n", "See file:///srv/a.md.\n"):
+            with self.subTest(body=body):
+                self.assertEqual([rule for _, rule in found(page(body))], ["local-path"])
+        self.assertEqual(found(page("Use `/home/user/db`, `/home/<user>/db` or `file:///srv/a`.\n"
+                                    "See https://example.org/home/ana/.\n")), [])
+
     def test_headings(self):
-        self.assertEqual(found("Text.\n"), [(1, "heading")])
-        self.assertEqual(found("## Two\n"), [(1, "heading"), (1, "heading")])
+        self.assertEqual(found("Text.\n"), [(1, "no-title")])
+        self.assertEqual(found("## Two\n"), [(1, "heading"), (1, "no-title")])
         self.assertEqual(found("# One\n\n### Three\n"), [(3, "heading")])
         self.assertEqual(found("# One\n\n## Two\n\n### Three\n\n## Two again\n"), [])
         self.assertEqual(found("# One\n\n# Two\n"), [(3, "heading")])
@@ -281,7 +289,18 @@ class Modes(unittest.TestCase):
         self.assertEqual(self.run_check("--changed", "main")[0], 0)
         self.write("docs/renamed.md", (self.root / "docs/renamed.md").read_text().replace("# Moved", "## Moved"))
         _, findings, _ = self.run_check("--changed", "main")
-        self.assertTrue(findings and all(": heading" in f for f in findings), findings)
+        self.assertTrue(findings and any(": no-title" in f for f in findings), findings)
+
+    def test_changed_ignores_old_heading_problems(self):
+        old = "# Old\n\n### Skipped\n\n# Again\n\nPlain.\n"
+        self.write("docs/skips.md", old)
+        self.commit()
+        self.git("checkout", "-q", "-b", "lane")
+        self.write("docs/skips.md", old + "\nAn unrelated edit.\n")
+        self.assertEqual(self.run_check("--changed", "main")[:2], (0, []))
+        self.write("docs/skips.md", old + "\n### New skip\n")
+        _, findings, _ = self.run_check("--changed", "main")
+        self.assertEqual([f.split(": ")[:2] for f in findings], [["docs/skips.md:9", "heading"]])
 
     def test_an_added_line_that_looks_like_a_diff_header(self):
         self.write("docs/old.md", "# Old\n\n<br>\n\nPlain.\n++ b/docs/other.md\nThen <hr>.\n")
@@ -295,7 +314,7 @@ class Modes(unittest.TestCase):
         self.assertEqual(len(findings), 2)
 
     def test_unusable_arguments_exit_2(self):
-        for arguments in (["--changed", "missing-branch"], [str(self.root / "docs/none.md")], [os.devnull]):
+        for arguments in (["--changed", "missing-branch"], ["--changed", ""], [str(self.root / "docs/none.md")], [os.devnull]):
             with self.subTest(arguments=arguments):
                 code, _, err = self.run_check(*arguments)
                 self.assertEqual(code, 2)

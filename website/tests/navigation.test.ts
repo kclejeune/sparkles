@@ -147,3 +147,11 @@ test("homepage keeps the hero, lists the sections and shows the preview of a cha
     assert.notEqual(chart.href, chart.methodHref, `${chart.id} methods and results links should be distinct`);
   }
 });
+
+test("sidebar pages use noun phrases, not questions or instructions", () => {
+  // The lesson overview keeps the name of its section.
+  const kept = new Set(["Learn the Semantic Web"]);
+  const lead = /^(?:what|why|how|when|where|which|choose|find|learn|migrate|run|set up|compare|install)\b/i;
+  const labels = DOC_PAGES.map((page) => page.label).filter((label) => lead.test(label) && !kept.has(label));
+  assert.deepEqual(labels, []);
+});

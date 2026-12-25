@@ -12,6 +12,22 @@ Sparkles is a high-performance RDF database, OWL 2 reasoner, and ontology workbe
 
 [Install Sparkles](get-started/install.md) with Docker Compose, Kubernetes, Nix or a library, then start a server on port 3030.
 
+### Docker Compose
+
+[Start a container](get-started/install.md#docker-compose) with a named volume for the data.
+
+### Kubernetes (Helm)
+
+[Install the Helm chart](get-started/install.md#kubernetes-helm) with a persistent volume.
+
+### Nix and NixOS
+
+[Run the flake or the NixOS module](get-started/install.md#nix-and-nixos).
+
+### Embedded libraries and HTTP clients
+
+[Open a store from Rust, Python, the JVM or JavaScript](get-started/install.md#embedded-libraries-and-http-clients).
+
 ### Build from source
 
 [The install guide](get-started/install.md#source-build) lists the toolchain and the build commands.

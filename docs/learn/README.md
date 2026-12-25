@@ -121,7 +121,7 @@ one concept at a time until the complete agent-memory workflow runs end to end.
    validation, and maps out when to choose RDFS, OWL 2 RL, EL, QL, DL, or SWRL.
 
 Every command requires only the `sparkles` CLI run from an empty working directory. See
-[Build from source](../GETTING-STARTED.md#build-from-source) if `sparkles` is not yet
+[Source build](../get-started/install.md#source-build) if `sparkles` is not yet
 installed.
 
 ## Where to go next

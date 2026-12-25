@@ -250,18 +250,18 @@ const overview = getBenchmarkCharts("benchmarks/index")?.tabs?.flatMap((tab) => 
 const speed = [
   {
     id: "overview-elk-go",
-    title: "Classify while editing",
-    body: "The Gene Ontology's 51,986 classes are classified in this time, so an editor can see the effect of each change.",
+    title: "Ontology classification",
+    body: "An editor can see the effect of a change to the Gene Ontology's 51,986 classes. The time excludes parsing and uses 8 threads on an Intel Core i5-13500.",
   },
   {
     id: "overview-load-dbpedia",
-    title: "Rebuild a large graph on demand",
-    body: "English DBpedia, 1.24 billion triples, loads in this time under a 14 GiB memory cap.",
+    title: "Large graph load",
+    body: "English DBpedia, 1.24 billion input triples, loads on the same 16 GiB host under a 14 GiB memory cap.",
   },
   {
     id: "overview-watdiv",
-    title: "Ask as part of the work",
-    body: "This is the geometric mean of 20 WatDiv query templates over HTTP on 10.97 million triples.",
+    title: "Query latency",
+    body: "This is the geometric mean of 20 WatDiv query templates over HTTP on 10.97 million triples, measured on the same host.",
   },
 ].map((item) => {
   const chart = overview?.find((entry) => entry.id === item.id);
@@ -271,17 +271,17 @@ const speed = [
 
 const consequences = [
   {
-    title: "Preview the edit",
+    title: "Edit preview",
     body: "See the axioms and triples a change adds or removes before it is written.",
     href: "/visualization/ontology-workbench/#ontology-editor",
   },
   {
-    title: "Ask what follows",
+    title: "Inferred consequences",
     body: "Compare the inferred facts and trace each one to the rules behind it.",
     href: "/reasoning/#explanations-entailment-diffs-and-justifications",
   },
   {
-    title: "Merge when it holds",
+    title: "Gated merge",
     body: "Work on a branch, and let shapes and queries gate the merge.",
     href: "/storage/versioning/#branches-and-merges",
   },
@@ -475,7 +475,7 @@ const conformance = [
       <section aria-labelledby="consequence-heading" class="border-b border-border">
         <div class="mx-auto grid max-w-6xl gap-8 px-4 py-12 sm:px-6 sm:py-16 lg:grid-cols-[1fr_1.35fr] lg:items-center">
           <div>
-            <h2 id="consequence-heading" class="sp-h2">See what a change implies before it lands</h2>
+            <h2 id="consequence-heading" class="sp-h2">Change preview</h2>
             <ol class="mt-6 grid gap-5">
               {consequences.map((step, idx) => (
                 <li class="flex gap-3.5">
@@ -638,7 +638,7 @@ const conformance = [
       <section aria-labelledby="results-heading" class="border-b border-border">
         <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
           <div class="flex flex-wrap items-end justify-between gap-4">
-            <h2 id="results-heading" class="sp-h2">What speed makes possible</h2>
+            <h2 id="results-heading" class="sp-h2">Benchmark highlights</h2>
             <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-sm">
               <a href={href("/benchmarks/")} class="sp-link">All benchmarks →</a>
               <a href={href("/benchmarks/#known-tradeoffs")} class="sp-link">Known tradeoffs →</a>
@@ -854,7 +854,7 @@ const conformance = [
 
           <div class="mt-10 flex flex-col gap-6 rounded-2xl border border-border bg-card p-8 sm:p-10 lg:flex-row lg:items-center lg:justify-between">
             <div class="max-w-2xl">
-              <h2 class="sp-h2">Run Sparkles locally or in production</h2>
+              <h2 class="sp-h2">Project status</h2>
               {/* MDX partial (src/content/partials/status.mdx), so `nimbus-docs lint` checks its links into docs/. */}
               <div class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground sp-status">
                 <Render file="status" />

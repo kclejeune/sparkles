@@ -161,7 +161,7 @@ The reasoning reference lists the other profiles.
 - Write one `# Title`, and do not skip heading levels.
 - Use Markdown headings, links, images and tables. Raw HTML does not render everywhere.
 - Name the language of every code fence. Keep prompts out of commands.
-- Never link to private working notes.
+- Never link to private working notes, or to a path that exists on one machine.
 
 ## Evidence and visuals
 

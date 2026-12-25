@@ -1,5 +1,5 @@
 ---
-description: What Sparkles is, the principles behind it, and where to begin.
+description: What Sparkles is, the idea behind it, and where to begin.
 ---
 
 # Sparkles overview
@@ -28,37 +28,6 @@ that load it, since formats and APIs can change without a migration path.
 ## Engineering philosophy
 
 A shared model is useful when people can change it without guessing at the consequences.
-
-### Shared engine
-
-The command line, the server and the language bindings call the same Rust core, so they
-share its query and reasoning rules. The JVM binding can still hand a query to Jena's own
-engine. [Architecture](../ARCHITECTURE.md) shows where the layers meet.
-
-### Versioned meaning
-
-An edit to a class can change an answer as surely as an edit to a fact. Axioms, shapes and
-data move through the same commits and branches, so a reviewer can
-[compare all of them](../storage/versioning.md) before a merge.
-
-### Interactive checks
-
-A check that takes a minute runs before a release. A check that finishes during an edit
-becomes part of the edit. The [benchmarks](../BENCHMARKS.md) record the gains and the costs.
-
-### Streaming scale
-
-A workflow built on a sample should keep working on the full graph. Sparkles prefers
-streaming execution and explicit memory limits, and
-[eligible operators spill to disk](../querying/README.md#planning-and-execution).
-
-### Explainable answers
-
-A derived fact can lead back to the
-[rules and statements behind it](../reasoning/README.md#explanations-entailment-diffs-and-justifications),
-and a claim can lead back to [its source](../ai/graphrag-and-ingestion.md#evidence-profile).
-
-### Open standards
-
-Data and models enter and leave in [standard formats](../querying/formats-and-tooling.md),
-so existing clients keep working and a dataset can move to another tool.
+Sparkles therefore versions the model with the data and aims to answer checks while an edit
+is still open. The [design principles](../FEATURES.md#design-principles) explain the choices
+behind the engine and its tools.
