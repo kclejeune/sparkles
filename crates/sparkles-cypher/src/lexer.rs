@@ -291,7 +291,26 @@ pub fn tokens(c: &mut Chars<'_>, meter: &mut Meter) -> Result<Vec<Token>> {
                 }
                 Tok::Param(name)
             }
-            Some(x) if x.is_ascii_digit() => number(c)?,
+            Some(x) if x.is_ascii_digit() => {
+                let key = matches!(
+                    out.last(),
+                    Some(Token {
+                        tok: Tok::Punct("{"),
+                        ..
+                    })
+                );
+                match number(c) {
+                    // the brace opens a map, whose key has to be a name
+                    Err(_) if key => {
+                        return Err(syntax(
+                            pos,
+                            "UnexpectedSyntax",
+                            "the key of a map cannot start with a digit",
+                        ));
+                    }
+                    n => n?,
+                }
+            }
             Some('.') if c.rest()[1..].starts_with(|x: char| x.is_ascii_digit()) => number(c)?,
             Some(x) if x.is_alphabetic() || x == '_' => Tok::Ident(c.word().to_string()),
             Some(x) => {
@@ -302,9 +321,14 @@ pub fn tokens(c: &mut Chars<'_>, meter: &mut Meter) -> Result<Vec<Token>> {
                     .copied()
                     .find(|p| rest.starts_with(p))
                     .ok_or_else(|| {
+                        let detail = if x.is_ascii() {
+                            "UnexpectedSyntax"
+                        } else {
+                            "InvalidUnicodeCharacter"
+                        };
                         syntax(
                             pos,
-                            "InvalidUnicodeCharacter",
+                            detail,
                             format!("the character '{x}' is not part of Cypher"),
                         )
                     })?;

@@ -2,7 +2,6 @@
 //! which equality ignores, so that two spellings of one expression compare equal.
 
 use crate::error::Pos;
-use crate::value::Const;
 
 /// A label, a relationship type, a property key or an alias as it was written.
 #[derive(Clone, Debug)]
@@ -79,8 +78,6 @@ pub enum Op {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
-    /// a value of a parameter, which the compiler puts in place of a map's entry
-    Const(Const),
     Null,
     Bool(bool),
     /// decimal digits, with a sign only after folding
@@ -136,8 +133,7 @@ impl Expr {
 
     pub fn children(&self) -> Vec<&Expr> {
         match &self.kind {
-            Kind::Const(_)
-            | Kind::Null
+            Kind::Null
             | Kind::Bool(_)
             | Kind::Int(_)
             | Kind::Float(_)

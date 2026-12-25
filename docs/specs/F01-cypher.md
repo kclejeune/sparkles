@@ -352,6 +352,14 @@ compares an integer or a decimal with an `xsd:float` as floats, so the integer `
 equals the float `16777216`. A property with `xsd:float` values therefore has a second key
 at that precision.
 
+Two lists are equal when they have the same length and equal elements. The comparison is
+false when the lengths or two elements differ, and otherwise null when an element is
+compared with null, so `[1, null] = [1, null]` is null and `[1, null] = [2, null]` is
+false. `<` and `>` compare lists by their first elements that differ, and a list is
+greater than its own beginning. They are null when those elements do not compare.
+`ORDER BY`, `min()` and `max()` order lists in the same way, but use the order of types
+between elements of different types and place null after every value.
+
 `DISTINCT`, grouping keys and `UNION` compare values as RDF terms, as SPARQL does. Where
 Cypher's equivalence and RDF term identity differ, as they can for numerically equal
 values of different number types, Sparkles follows RDF. The difference shows only when
@@ -439,6 +447,9 @@ a query.
 | array of scalars | a list, usable with `IN` and `UNWIND` (§5.1) |
 | array of objects | rows for `UNWIND`, whose keys become columns (§6.2) |
 | object | a map, usable through `$map.key` |
+
+A parameter cannot be the property map of a pattern. `MATCH (n $props)` is a syntax error
+in openCypher, and `MATCH (n {name: $props.name})` names the keys that it reads.
 
 A parameter cannot be a node. `WHERE elementId(n) = $iri` and `WHERE id(n) = $iri`
 compile to a binding of `?n` to that IRI, which is a single index lookup. For a
@@ -544,7 +555,8 @@ has two strategies, and refuses the cases neither covers.
   `cypher-unbounded-path`. A bound above `max-path-length` fails with
   `cypher-path-too-long`. Both messages suggest an upper bound. Phase 2 adds a path
   enumeration operator in the engine that walks trails under the budgets of §10, which
-  removes these refusals.
+  removes these refusals. A mistake elsewhere in the query, such as one name for a node
+  and a relationship, is reported before them.
 
 Relationship uniqueness reaches across a variable-length pattern too. A bounded expansion
 adds inequalities between its steps and the other relationships of the clause that could
@@ -582,10 +594,18 @@ relationship's starts with `<<(`, which no IRI or blank-node label does. A node 
 reifier of two relationships therefore gives three different identifiers, one for the node
 and one for each relationship.
 
+A pattern such as `(a)-->(b)` is a condition. It can stand in `WHERE`, under `NOT`, `AND`,
+`OR` and `XOR`, in a `WHEN` and in `exists()`. As a value in `RETURN` or `WITH` it is a
+syntax error, as in openCypher.
+
 ### 5.5 Aggregation
 
 Grouping is implicit, as in Cypher. The non-aggregate expressions of a `RETURN` or `WITH`
 that contains an aggregate are the grouping keys, and they compile to SPARQL `GROUP BY`.
+An expression that contains an aggregate can also read the grouping keys that are
+variables or properties. `RETURN a.x, a.x + count(*)` is therefore valid, and
+`RETURN a.x + a.y, a.x + a.y + count(*)` fails with the openCypher detail
+`AmbiguousAggregationExpression`.
 
 | Cypher | SPARQL | Difference handled |
 |---|---|---|
@@ -976,6 +996,7 @@ sees it.
 | Parameters | the same ceiling, for the whole JSON body | A `VALUES` block from a parameter also counts toward the `rows` budget. |
 | Nesting | the nesting limits of SPARQL | The parser has a depth limit, and the generated algebra passes the existing depth check. |
 | `max-path-length` | 10 relationships, `--cypher-max-path-length` | Each extra hop multiplies the work of a bounded expansion by the fan-out. |
+| `range()` | 2,000,000 numbers | The list is built while the query compiles, and `memory` admits it first. |
 | Expansion branches | 256 `UNION` branches per query | Several variable-length patterns multiply their branches. More fails with `cypher-path-too-long`. |
 
 A client disconnect cancels a Cypher query, as it cancels a SPARQL query.

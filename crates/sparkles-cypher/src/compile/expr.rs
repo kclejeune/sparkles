@@ -12,13 +12,23 @@ use crate::value::{Const, TEXT};
 use oxrdf::Variable;
 use spargebra::algebra::{AggregateExpression, AggregateFunction, Function, OrderExpression};
 use spargebra::term::GroundTerm;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// The longest list that `range()` makes at compile time.
-const MAX_RANGE: i128 = 1_000_000;
+const MAX_RANGE: i128 = 2_000_000;
 
 fn wrong_type(pos: Pos, message: impl Into<String>) -> crate::error::CypherError {
     semantic(pos, "InvalidArgumentType", message)
+}
+
+/// A name that DISTINCT or an aggregate took out of the scope of ORDER BY and WHERE.
+pub(super) fn out_of_scope(pos: Pos, name: &str) -> crate::error::CypherError {
+    semantic(
+        pos,
+        "UndefinedVariable",
+        format!("'{name}' is not a column, and DISTINCT or an aggregate has replaced the rows"),
+    )
 }
 
 fn no_properties(pos: Pos) -> crate::error::CypherError {
@@ -40,6 +50,47 @@ impl Compiler<'_> {
             Const::Null => Some(Ex::null()),
             c => c.literal().map(|l| Ex::new(E::Literal(l), Ty::of(c), true)),
         })
+    }
+
+    /// The first variable outside of aggregates that is neither one of `names` nor in one
+    /// of `keys`. Only a variable or a property counts as a key inside a larger
+    /// expression, as in openCypher: `a.x + a.y` does not, however often it is written.
+    pub(super) fn ungrouped<'e>(
+        &mut self,
+        e: &'e Expr,
+        keys: &[&Expr],
+        names: &HashSet<&str>,
+    ) -> Result<Option<(&'e str, Pos)>> {
+        self.meter.tick()?;
+        if e.is_aggregate() {
+            return Ok(None);
+        }
+        if matches!(e.kind, Kind::Var(_) | Kind::Prop(..)) {
+            for k in keys {
+                self.meter.tick()?;
+                if *k == e {
+                    return Ok(None);
+                }
+            }
+        }
+        if let Kind::Var(v) | Kind::Projection(Var { name: v, .. }, _) = &e.kind
+            && !names.contains(v.as_str())
+        {
+            let bare = matches!(&e.kind, Kind::Var(_));
+            let key = !bare
+                && keys
+                    .iter()
+                    .any(|k| matches!(&k.kind, Kind::Var(name) if name == v));
+            if !key {
+                return Ok(Some((v.as_str(), e.pos)));
+            }
+        }
+        for c in e.children() {
+            if let Some(found) = self.ungrouped(c, keys, names)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
     }
 
     /// The value of a parameter, converted once.
@@ -64,11 +115,7 @@ impl Compiler<'_> {
     pub(super) fn lookup<'t>(&self, t: &'t Table, name: &str, pos: Pos) -> Result<&'t Binding> {
         find(&t.scope, name).ok_or_else(|| {
             if t.dropped.contains(name) {
-                semantic(
-                    pos,
-                    "AmbiguousAggregationExpression",
-                    format!("'{name}' is neither a grouping key nor inside an aggregate"),
-                )
+                out_of_scope(pos, name)
             } else {
                 semantic(
                     pos,
@@ -82,7 +129,6 @@ impl Compiler<'_> {
     /// The value of an expression that is known before the query runs.
     pub(super) fn constant(&mut self, t: &Table, e: &Expr) -> Result<Option<Const>> {
         Ok(Some(match &e.kind {
-            Kind::Const(c) => c.clone(),
             Kind::Null => Const::Null,
             Kind::Bool(b) => Const::Bool(*b),
             Kind::Int(n) => Const::Int(n.as_str().into()),
@@ -393,8 +439,7 @@ impl Compiler<'_> {
                 self.check(t, e)?;
                 Err(later(e.pos, "a map as a value outside the final RETURN"))
             }
-            Kind::Const(_)
-            | Kind::Null
+            Kind::Null
             | Kind::Bool(_)
             | Kind::Int(_)
             | Kind::Float(_)
@@ -436,6 +481,7 @@ impl Compiler<'_> {
                         None => Ok(Ex::null()),
                     };
                 }
+                Binding::Path(_) => return Err(wrong_type(e.pos, "a path has no properties")),
                 _ => {}
             }
         }
@@ -555,7 +601,9 @@ impl Compiler<'_> {
 
     /// Cypher's `=`: false for values of different types, null with a null.
     pub(super) fn equality(&self, a: Ex, b: Ex) -> Ex {
-        let some = a.some && b.some;
+        // lists that hold a null can compare as null
+        let lists = [a.ty, b.ty].iter().all(|t| matches!(t, Ty::List | Ty::Any));
+        let some = a.some && b.some && !lists;
         let graph = |t: Ty| matches!(t, Ty::Node | Ty::Rel);
         let e = if a.ty == Ty::Null || b.ty == Ty::Null {
             return Ex::null();
@@ -839,7 +887,10 @@ impl Compiler<'_> {
                 None => return Err(later(b.pos, "a map inside a list value")),
             });
         }
-        let some = x.some && !items.contains(&Const::Null);
+        // a list that holds a null can compare as null with another list
+        let lists =
+            matches!(x.ty, Ty::List | Ty::Any) && items.iter().any(|c| matches!(c, Const::List(_)));
+        let some = x.some && !lists && !items.contains(&Const::Null);
         let e = if plain {
             E::In(Box::new(x.e), list)
         } else {

@@ -1422,3 +1422,153 @@ fn looking_ahead_stops_with_the_request() {
         Err(CypherError::Engine(Error::Timeout))
     ));
 }
+
+/// Each query and the openCypher detail of its refusal.
+fn refusals(db: &Db, cases: &[(&str, &str)]) {
+    for (q, detail) in cases {
+        let e = db.refusal(q, &Options::default());
+        assert_eq!(e["openCypher"]["detail"], *detail, "{q}: {e}");
+    }
+}
+
+/// A mistake in the query is reported before a pattern that Sparkles cannot run.
+#[test]
+fn a_mistake_comes_before_a_refused_path() {
+    let db = db("");
+    refusals(
+        &db,
+        &[
+            ("MATCH (r)-[r*]-(b) RETURN b", "VariableTypeConflict"),
+            ("MATCH (a)-[r*]->(b), (r) RETURN a", "VariableTypeConflict"),
+            (
+                "MATCH p = (a)-[*]->(b), (p) RETURN a",
+                "VariableTypeConflict",
+            ),
+            ("MATCH (a)-[:KNOWS*..99]->(b) RETURN c", "UndefinedVariable"),
+        ],
+    );
+    for (q, code) in [
+        ("MATCH (a)-[r*]->(b) RETURN r", "cypher-unbounded-path"),
+        ("MATCH p = (a)-[*]->(b) RETURN p", "cypher-unbounded-path"),
+        (
+            "MATCH (a)-[:KNOWS*..99]->(b) RETURN b",
+            "cypher-path-too-long",
+        ),
+    ] {
+        let e = db.refusal(q, &Options::default());
+        assert_eq!(e["code"], code, "{q}: {e}");
+    }
+}
+
+#[test]
+fn syntax_errors_have_the_details_of_opencypher() {
+    refusals(
+        &db(""),
+        &[
+            ("MATCH (n $props) RETURN n", "InvalidParameterUse"),
+            (
+                "MATCH ()-[r:KNOWS $props]->() RETURN r",
+                "InvalidParameterUse",
+            ),
+            (
+                "MATCH (a)-[:KNOWS..]->(b) RETURN b",
+                "InvalidRelationshipPattern",
+            ),
+            ("MATCH (n) RETURN (n)-[:KNOWS]->()", "UnexpectedSyntax"),
+            (
+                "MATCH (n) WITH [(n)-->()] AS x RETURN x",
+                "UnexpectedSyntax",
+            ),
+            ("RETURN {1a: 1}", "UnexpectedSyntax"),
+            ("RETURN 1 # 2", "UnexpectedSyntax"),
+            // the other side of a comparison with an unknown property is still read
+            (
+                "MATCH (n) WHERE n.nothing = m.name RETURN n",
+                "UndefinedVariable",
+            ),
+        ],
+    );
+    // a pattern in a condition is no value
+    let db = db("");
+    assert_eq!(
+        db.rows(
+            "MATCH (p:Person) WHERE NOT (p)-[:KNOWS]->() AND ((p)<-[:KNOWS]-() OR false) RETURN p.name"
+        ),
+        [json!(["Dave"])]
+    );
+}
+
+#[test]
+fn an_aggregate_stands_beside_grouping_keys_alone() {
+    let db = db("");
+    refusals(
+        &db,
+        &[
+            (
+                "MATCH (p:Person) RETURN p.age + count(*)",
+                "AmbiguousAggregationExpression",
+            ),
+            (
+                "MATCH (p:Person) RETURN p.age + p.height, p.age + p.height + count(*)",
+                "AmbiguousAggregationExpression",
+            ),
+            (
+                "MATCH (p:Person) WITH p.name AS n, p.age + count(*) AS c RETURN n, c",
+                "AmbiguousAggregationExpression",
+            ),
+            (
+                "MATCH (p:Person) RETURN q.age + count(*)",
+                "UndefinedVariable",
+            ),
+            (
+                "MATCH (p:Person) RETURN count(*) AS c ORDER BY p.age + count(*)",
+                "UndefinedVariable",
+            ),
+            (
+                "MATCH (p:Person) RETURN DISTINCT p.name AS n ORDER BY p.age",
+                "UndefinedVariable",
+            ),
+        ],
+    );
+    let bob = "MATCH (p:Person {age: 41})";
+    for q in [
+        "RETURN p.age, p.age + count(*)",
+        "WITH p.age AS age RETURN age, age + count(*)",
+        "RETURN p.age, p.age + count(*) ORDER BY p.age + count(*)",
+    ] {
+        assert_eq!(db.rows(&format!("{bob} {q}")), [json!([41, 42])], "{q}");
+    }
+}
+
+#[test]
+fn lists_compare_and_sort_by_their_elements() {
+    let db = db("");
+    assert_eq!(
+        db.rows(
+            "RETURN [1, 2] = [1, 2], [1] = [1.0], [1] = [1, 2], [1, null] = [1, null], [1, null] = [2, null], [1] = 1"
+        ),
+        [json!([true, true, false, null, false, false])]
+    );
+    assert_eq!(
+        db.rows("RETURN [1, 2] < [1, 3], [1, 2] > [1], [1, 2] < [1, null], [1] < ['a']"),
+        [json!([true, true, null, null])]
+    );
+    let lists = "UNWIND [[2], ['a'], [], [1, 'b'], null, [1], [null, 1], [10]] AS l";
+    let mut up = vec![
+        json!([[]]),
+        json!([["a"]]),
+        json!([[1]]),
+        json!([[1, "b"]]),
+        json!([[2]]),
+        json!([[10]]),
+        json!([[null, 1]]),
+        json!([null]),
+    ];
+    assert_eq!(db.rows(&format!("{lists} RETURN l ORDER BY l")), up);
+    up.reverse();
+    assert_eq!(db.rows(&format!("{lists} RETURN l ORDER BY l DESC")), up);
+    assert_eq!(
+        db.rows(&format!("{lists} RETURN min(l), max(l)")),
+        [json!([[], [null, 1]])]
+    );
+}

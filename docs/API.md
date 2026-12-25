@@ -6260,7 +6260,8 @@ fails the query with `422` instead. A returned node or relationship lists all th
 - **Aggregates:** `count`, `sum`, `avg`, `min`, `max`, `stDev`, `stDevP` and `collect`.
 
 Values follow SPARQL where the two languages differ. Numbers are equal by value across
-datatypes, and a string with a language tag equals only a string with the same tag. A type
+datatypes, and a string with a language tag equals only a string with the same tag. Lists
+compare element by element, and a null element can make the comparison null. A type
 error at run time and integer division by zero are null, integers have no 64-bit limit,
 and `DISTINCT` and grouping keep the datatypes of numbers apart. `id(n)` is a string, the
 same one as `elementId(n)`.

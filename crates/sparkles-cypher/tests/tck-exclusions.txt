@@ -23,8 +23,8 @@ Return3[2] list-property returns a list property
 Return5[5] list-property returns a list property
 WithOrderBy1[31]#* list-property sorts by a list property
 WithOrderBy1[32]#* list-property sorts by a list property
-WithOrderBy2[9]#* list-property sorts by a list property
-WithOrderBy2[10]#* list-property sorts by a list property
+WithOrderBy2[9]#* later-phase a list index
+WithOrderBy2[10]#* later-phase a list index
 
 Literals2[9] integer-overflow expects an error for a literal past 64 bits
 Literals2[10] integer-overflow expects an error for a literal past 64 bits
@@ -33,9 +33,12 @@ Literals3[17] integer-overflow expects an error for a literal past 64 bits
 Literals4[9] integer-overflow expects an error for a literal past 64 bits
 Literals4[10] integer-overflow expects an error for a literal past 64 bits
 
+Match7[12] path-multiplicity two paths reach one node
+
 Match4[4] setup the setup aggregates nodes
 
 Match4[5] later-phase an unbounded pattern with properties
+Match5[18] later-phase an unbounded pattern with a lower bound above 1
 Match4[8] later-phase a bound list of relationships in a pattern
 Match9[6] later-phase a bound list of relationships in a pattern
 Match9[7] later-phase a bound list of relationships in a pattern
@@ -46,7 +49,6 @@ Match7[20] later-phase an unbounded pattern that binds a path or a list
 Match9[5] later-phase an unbounded pattern that binds a path or a list
 Match9[8] later-phase an unbounded pattern that binds a path or a list
 Match9[9] later-phase an unbounded pattern that binds a path or a list
-MatchWhere1[14] later-phase an unbounded pattern that binds a path or a list
 Return6[8] later-phase an unbounded pattern that binds a path or a list
 Return6[13] later-phase an unbounded pattern that binds a path or a list
 ReturnOrderBy2[12] later-phase an unbounded pattern that binds a path or a list
@@ -59,7 +61,6 @@ With4[6] later-phase head() of a collected list
 Return5[1] later-phase DISTINCT over maps
 Return5[3] later-phase DISTINCT over maps
 Return5[4] later-phase DISTINCT over maps
-With5[2] later-phase DISTINCT over maps
 With6[4] later-phase an unbounded pattern that binds a path
 ReturnOrderBy1[11] later-phase UNWIND of a computed list
 ReturnOrderBy1[12] later-phase UNWIND of a computed list
@@ -77,26 +78,26 @@ WithOrderBy1[17] later-phase temporal values
 WithOrderBy1[18] later-phase temporal values
 WithOrderBy1[19] later-phase temporal values
 WithOrderBy1[20] later-phase temporal values
-WithOrderBy1[33]#* later-phase temporal values
-WithOrderBy1[34]#* later-phase temporal values
-WithOrderBy1[35]#* later-phase temporal values
-WithOrderBy1[36]#* later-phase temporal values
-WithOrderBy1[37]#* later-phase temporal values
-WithOrderBy1[38]#* later-phase temporal values
-WithOrderBy1[39]#* later-phase temporal values
-WithOrderBy1[40]#* later-phase temporal values
-WithOrderBy1[41]#* later-phase temporal values
-WithOrderBy1[42]#* later-phase temporal values
-WithOrderBy2[11]#* later-phase temporal values
-WithOrderBy2[12]#* later-phase temporal values
-WithOrderBy2[13]#* later-phase temporal values
-WithOrderBy2[14]#* later-phase temporal values
-WithOrderBy2[15]#* later-phase temporal values
-WithOrderBy2[16]#* later-phase temporal values
-WithOrderBy2[17]#* later-phase temporal values
-WithOrderBy2[18]#* later-phase temporal values
-WithOrderBy2[19]#* later-phase temporal values
-WithOrderBy2[20]#* later-phase temporal values
+WithOrderBy1[33]#* setup the setup writes temporal values
+WithOrderBy1[34]#* setup the setup writes temporal values
+WithOrderBy1[35]#* setup the setup writes temporal values
+WithOrderBy1[36]#* setup the setup writes temporal values
+WithOrderBy1[37]#* setup the setup writes temporal values
+WithOrderBy1[38]#* setup the setup writes temporal values
+WithOrderBy1[39]#* setup the setup writes temporal values
+WithOrderBy1[40]#* setup the setup writes temporal values
+WithOrderBy1[41]#* setup the setup writes temporal values
+WithOrderBy1[42]#* setup the setup writes temporal values
+WithOrderBy2[11]#* setup the setup writes temporal values
+WithOrderBy2[12]#* setup the setup writes temporal values
+WithOrderBy2[13]#* setup the setup writes temporal values
+WithOrderBy2[14]#* setup the setup writes temporal values
+WithOrderBy2[15]#* setup the setup writes temporal values
+WithOrderBy2[16]#* setup the setup writes temporal values
+WithOrderBy2[17]#* setup the setup writes temporal values
+WithOrderBy2[18]#* setup the setup writes temporal values
+WithOrderBy2[19]#* setup the setup writes temporal values
+WithOrderBy2[20]#* setup the setup writes temporal values
 Unwind1[3] later-phase UNWIND of a computed list
 Unwind1[4] later-phase UNWIND of a computed list
 Unwind1[5] later-phase UNWIND of a computed list

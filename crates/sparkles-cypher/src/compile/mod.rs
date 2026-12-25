@@ -252,7 +252,7 @@ pub(crate) struct Table {
     keys: HashMap<Variable, Variable>,
     /// expressions that an aggregation or DISTINCT has already computed
     subst: Vec<(Expr, Binding)>,
-    /// names that an aggregation took out of scope
+    /// names that an aggregation or DISTINCT took out of scope
     dropped: HashSet<String>,
     /// the rows that this table is matched against: the left side of an OPTIONAL MATCH
     /// or the row that a pattern predicate tests
@@ -468,6 +468,8 @@ pub(crate) struct Compiler<'a> {
     strict_reads: Vec<Expr>,
     /// whether the next projection hides how often a row occurs
     dedup: bool,
+    /// a pattern that Sparkles cannot run, reported when the rest of the query is sound
+    refused: Option<Diagnostic>,
 }
 
 /// Compile a parsed query. The meter pays for the constants of the plan, which keeps it.
@@ -501,6 +503,7 @@ pub fn compile(
         shared: HashSet::new(),
         strict_reads: Vec::new(),
         dedup: false,
+        refused: None,
     };
     for pos in &query.hints {
         c.note(
@@ -935,7 +938,94 @@ impl Compiler<'_> {
         Ok(out)
     }
 
+    /// Check the grouping of a projection with an aggregate. Beside an aggregate, an
+    /// expression can read the grouping keys that are variables or properties, and an
+    /// ORDER BY can read the columns too.
+    fn grouping(&mut self, t: &Table, body: &Projection) -> Result<()> {
+        let items: Vec<&Expr> = body.items.iter().map(|i| &i.expr).collect();
+        if !items.iter().any(|e| e.aggregates()) {
+            return Ok(());
+        }
+        let star: Vec<Expr> = if body.star {
+            t.scope
+                .iter()
+                .map(|(n, _)| Expr {
+                    kind: Kind::Var(n.clone()),
+                    pos: body.pos,
+                    depth: 1,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (grouped, mut keys): (Vec<&Expr>, Vec<&Expr>) =
+            items.iter().copied().partition(|e| e.aggregates());
+        keys.extend(&star);
+        let ambiguous = |name: &str, pos: Pos| {
+            semantic(
+                pos,
+                "AmbiguousAggregationExpression",
+                format!(
+                    "'{name}' stands beside an aggregate, and neither it nor its property is a grouping key of its own"
+                ),
+            )
+        };
+        // ORDER BY comes first, since a name in it can be wrong whatever the columns are
+        let mut names: HashSet<&str> = HashSet::new();
+        for i in &body.items {
+            match (&i.alias, &i.expr.kind) {
+                (Some(a), _) => names.insert(&a.name),
+                (None, Kind::Var(v)) => names.insert(v),
+                _ => false,
+            };
+        }
+        let mut calls = Vec::new();
+        for e in &grouped {
+            outermost_aggregates(e, &mut calls);
+        }
+        for (e, _) in &body.order {
+            if items.contains(&e) || !e.aggregates() {
+                continue;
+            }
+            let mut own = Vec::new();
+            outermost_aggregates(e, &mut own);
+            for call in own {
+                if calls.contains(&call) {
+                    continue;
+                }
+                // an aggregate that is no column sees the columns alone
+                for arg in call.children() {
+                    if let Some((name, pos)) = self.ungrouped(arg, &keys, &names)? {
+                        self.lookup(t, name, pos)?;
+                        return Err(expr::out_of_scope(pos, name));
+                    }
+                }
+            }
+            let Some((name, pos)) = self.ungrouped(e, &keys, &names)? else {
+                continue;
+            };
+            self.lookup(t, name, pos)?;
+            let mut whole = false;
+            e.walk(&mut |x| {
+                whole |= !matches!(x.kind, Kind::Var(_) | Kind::Prop(..)) && keys.contains(&x);
+            });
+            return Err(if whole {
+                ambiguous(name, pos)
+            } else {
+                expr::out_of_scope(pos, name)
+            });
+        }
+        for e in grouped {
+            if let Some((name, pos)) = self.ungrouped(e, &keys, &HashSet::new())? {
+                self.lookup(t, name, pos)?;
+                return Err(ambiguous(name, pos));
+            }
+        }
+        Ok(())
+    }
+
     fn with(&mut self, t: &mut Table, body: &Projection, filter: Option<&Expr>) -> Result<()> {
+        self.grouping(t, body)?;
         let items = self.items(t, body, true)?;
         let skip = self.count(t, body.skip.as_ref(), "SKIP")?.unwrap_or(0);
         let limit = self.count(t, body.limit.as_ref(), "LIMIT")?;
@@ -1358,6 +1448,7 @@ impl Compiler<'_> {
         body: &Projection,
         dedupe: bool,
     ) -> Result<(Vec<(String, Pos)>, Vec<Shape>)> {
+        self.grouping(t, body)?;
         let items = self.items(t, body, false)?;
         let skip = self.count(t, body.skip.as_ref(), "SKIP")?.unwrap_or(0) as usize;
         let limit = self
@@ -1812,6 +1903,9 @@ impl Compiler<'_> {
                     "the parts of a UNION must return the same column names in one order",
                 ));
             }
+        }
+        if let Some(d) = self.refused.take() {
+            return Err(d.into());
         }
         let mut seen = Seen::default();
         for p in &parts {

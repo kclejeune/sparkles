@@ -498,55 +498,9 @@ impl Compiler<'_> {
                 core.scope.push((h.clone(), Binding::Node(v.clone())));
                 h
             });
-            self.inline(t, core, props, &name)?;
+            core.inline(props, &name);
         }
         Ok(v)
-    }
-
-    /// The conditions of an inline property map.
-    fn inline(&mut self, t: &Table, core: &mut Core, props: &Expr, name: &str) -> Result<()> {
-        for (key, value) in self.entries(t, props)? {
-            let read = plain(
-                Kind::Prop(Box::new(plain(Kind::Var(name.into()), props.pos)), key),
-                props.pos,
-            );
-            core.conditions.push(plain(
-                Kind::Binary(Op::Eq, Box::new(read), Box::new(value)),
-                props.pos,
-            ));
-        }
-        Ok(())
-    }
-
-    /// The entries of a property map in a pattern: a map literal or a parameter.
-    fn entries(&mut self, t: &Table, props: &Expr) -> Result<Vec<(Name, Expr)>> {
-        if let Kind::Map(m) = &props.kind {
-            return Ok(m.clone());
-        }
-        match self.constant(t, props)? {
-            Some(Const::Map(m)) => {
-                self.meter.many(m.len(), 2 * size_of::<(Name, Expr)>())?;
-                m.iter()
-                    .map(|(k, v)| {
-                        self.meter.add(k.len() as u64)?;
-                        let name = Name {
-                            text: k.to_string(),
-                            form: Form::Bare,
-                            pos: props.pos,
-                        };
-                        Ok((name, plain(Kind::Const(v.clone()), props.pos)))
-                    })
-                    .collect()
-            }
-            _ => Err(Diagnostic::new(
-                Code::Parameter,
-                "InvalidParameterUse",
-                "the properties of a pattern are a map",
-            )
-            .kind("SyntaxError")
-            .at(props.pos)
-            .into()),
-        }
     }
 
     /// The IRIs of a relationship pattern's types, or `None` for any type.
@@ -677,7 +631,7 @@ impl Compiler<'_> {
             core.scope.push((name.clone(), Binding::Rel(r.clone())));
         }
         if let Some(props) = &rel.props {
-            self.inline(t, core, props, &name)?;
+            core.inline(props, &name);
         }
         Ok(vec![Segment::Rel(r), Segment::Node(to.clone())])
     }
@@ -809,15 +763,22 @@ impl Compiler<'_> {
                     "a bound list of relationships in a pattern",
                 ));
             }
+            let taken = find(&core.scope, &name.name).or_else(|| find(&t.scope, &name.name));
+            if matches!(taken, Some(Binding::Node(_) | Binding::Path(_))) {
+                return Err(rel_conflict(name));
+            }
             self.declare(t, core, name, mode)?;
         }
         let Some(max) = max else {
-            self.reachable(t, core, &one, min, mode)?;
-            return Ok(vec![Segment::Node(to.clone())]);
+            return Ok(if self.reachable(t, core, &one, min, mode)? {
+                vec![Segment::Node(to.clone())]
+            } else {
+                self.unmatched(core, &one)
+            });
         };
         let limit = u64::from(self.config.max_path_length);
         if max > limit {
-            return Err(Diagnostic::new(
+            self.refuse(Diagnostic::new(
                 Code::PathTooLong,
                 "PathTooLong",
                 format!(
@@ -825,8 +786,8 @@ impl Compiler<'_> {
                 ),
             )
             .at(rel.pos)
-            .with("maxPathLength", limit)
-            .into());
+            .with("maxPathLength", limit));
+            return Ok(self.unmatched(core, &one));
         }
         if max < min {
             core.sink.filters.push(alg::boolean(false));
@@ -835,15 +796,15 @@ impl Compiler<'_> {
             .branches
             .saturating_mul((max + 1).saturating_sub(min).max(1));
         if self.branches > MAX_BRANCHES {
-            return Err(Diagnostic::new(
+            self.refuse(Diagnostic::new(
                 Code::PathTooLong,
                 "PathTooLong",
                 format!(
                     "the variable-length patterns of the query expand to more than {MAX_BRANCHES} branches. Lower their upper bounds."
                 ),
             )
-            .at(rel.pos)
-            .into());
+            .at(rel.pos));
+            return Ok(self.unmatched(core, &one));
         }
         let hint = rel
             .var
@@ -987,6 +948,27 @@ impl Compiler<'_> {
         })
     }
 
+    /// Remember why the query cannot run. The rest of it is still compiled, so that a
+    /// mistake in it, such as a name used for two things, is reported first.
+    fn refuse(&mut self, d: Diagnostic) {
+        self.refused.get_or_insert(d);
+    }
+
+    /// The names of a variable-length pattern that is refused, for the checks of the rest
+    /// of the query. Nothing binds their variables, since the query does not run.
+    fn unmatched(&mut self, core: &mut Core, one: &Relationship<'_>) -> Vec<Segment> {
+        if let Some(name) = &one.pattern.var {
+            let v = self.var(&name.name);
+            core.scope
+                .push((name.name.clone(), Binding::Cell(v, Ty::List)));
+        }
+        if one.named {
+            vec![Segment::Steps(self.var("steps"))]
+        } else {
+            vec![Segment::Node(one.to.clone())]
+        }
+    }
+
     /// The branch of length zero: both ends are one node.
     fn zero_length(&mut self, core: &Core, from: &Variable, to: &Variable) -> P {
         let labelled = |v: &Variable| {
@@ -1014,14 +996,14 @@ impl Compiler<'_> {
         props: &Expr,
     ) -> Result<Vec<(Option<NamedNode>, Const)>> {
         let mut out = Vec::new();
-        for (key, value) in self.entries(t, props)? {
-            let Some(c) = self.constant(t, &value)? else {
+        for (key, value) in entries(props) {
+            let Some(c) = self.constant(t, value)? else {
                 return Err(later(
                     value.pos,
                     "a variable-length relationship with a computed property",
                 ));
             };
-            out.push((self.resolve(Role::Key, &key)?, c));
+            out.push((self.resolve(Role::Key, key)?, c));
         }
         Ok(out)
     }
@@ -1049,7 +1031,8 @@ impl Compiler<'_> {
         )))
     }
 
-    /// An unbounded pattern as a property path (spec F01 §5.3).
+    /// An unbounded pattern as a property path (spec F01 §5.3). Returns false when no
+    /// property path has the answer, which refuses the query.
     fn reachable(
         &mut self,
         t: &Table,
@@ -1057,48 +1040,48 @@ impl Compiler<'_> {
         one: &Relationship<'_>,
         min: u64,
         mode: Mode,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let rel = one.pattern;
         let (from, to) = (one.from, one.to);
         let types = &one.types[one.index];
-        let refuse = |why: &str| -> Result<()> {
-            Err(Diagnostic::new(
-                Code::UnboundedPath,
-                "UnboundedPath",
-                format!(
-                    "an unbounded variable-length pattern {why}. Give it an upper bound, such as *1..{}.",
-                    self.config.max_path_length
-                ),
-            )
-            .at(rel.pos)
-            .into())
-        };
-        if rel.direction == Direction::Both {
-            return refuse("needs a direction");
-        }
-        if min > 1 {
-            return refuse("cannot start above length 1");
-        }
-        if rel.var.is_some() || one.named {
-            return refuse("cannot bind a variable or a path");
-        }
-        if rel.props.is_some() {
-            return refuse("cannot have properties");
-        }
-        if one
+        let shared = one
             .types
             .iter()
             .enumerate()
-            .any(|(i, other)| i != one.index && overlap(types, other))
-        {
-            return refuse("cannot share a relationship type with another pattern of its clause");
+            .any(|(i, other)| i != one.index && overlap(types, other));
+        let once = mode != Mode::Exists && !self.dedup;
+        let why = if rel.direction == Direction::Both {
+            Some("needs a direction")
+        } else if min > 1 {
+            Some("cannot start above length 1")
+        } else if rel.var.is_some() || one.named {
+            Some("cannot bind a variable or a path")
+        } else if rel.props.is_some() {
+            Some("cannot have properties")
+        } else if shared {
+            Some("cannot share a relationship type with another pattern of its clause")
+        } else if once && self.config.strict {
+            Some(
+                "gives one row for each pair of nodes and not for each path, which strict=true refuses",
+            )
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            let limit = self.config.max_path_length;
+            self.refuse(
+                Diagnostic::new(
+                    Code::UnboundedPath,
+                    "UnboundedPath",
+                    format!(
+                        "an unbounded variable-length pattern {why}. Give it an upper bound, such as *1..{limit}."
+                    ),
+                )
+                .at(rel.pos),
+            );
+            return Ok(false);
         }
-        if mode != Mode::Exists && !self.dedup {
-            if self.config.strict {
-                return refuse(
-                    "gives one row for each pair of nodes and not for each path, which strict=true refuses",
-                );
-            }
+        if once {
             self.note(
                 "path-multiplicity",
                 "INFORMATION",
@@ -1147,7 +1130,7 @@ impl Compiler<'_> {
             path,
             object: o.clone().into(),
         });
-        Ok(())
+        Ok(true)
     }
 
     // ------------------------------------------------------------ conditions ------
@@ -1334,9 +1317,10 @@ impl Compiler<'_> {
             return Ok(false);
         };
         let Some(p) = self.resolve(Role::Key, key)? else {
-            // an unknown property is null, which equals nothing
+            // An unknown property is null, which equals nothing. The condition is still
+            // compiled, which reports what is wrong with its other side.
             core.sink.filters.push(alg::boolean(false));
-            return Ok(true);
+            return Ok(false);
         };
         let alone = !self.shared.contains(&(v.clone(), p.clone()));
         // with a language preference, only some values of the property count
@@ -1730,7 +1714,8 @@ impl Compiler<'_> {
             // where null and false are alike, SPARQL's `=` is Cypher's
             Kind::Binary(Op::Eq, a, b) => {
                 let (a, b) = (self.expr(t, a)?, self.expr(t, b)?);
-                if matches!(a.ty, Ty::Node | Ty::Rel) || matches!(b.ty, Ty::Node | Ty::Rel) {
+                let own = |t: Ty| matches!(t, Ty::Node | Ty::Rel | Ty::List);
+                if own(a.ty) || own(b.ty) {
                     self.equality(a, b)
                 } else {
                     Ex::new(alg::equal(a.e, b.e), Ty::Bool, false)
@@ -1858,7 +1843,32 @@ struct Relationship<'a> {
     named: bool,
 }
 
+/// The entries of the property map of a pattern.
+fn entries(props: &Expr) -> &[(Name, Expr)] {
+    match &props.kind {
+        Kind::Map(m) => m,
+        _ => &[],
+    }
+}
+
 impl Core {
+    /// The conditions of an inline property map.
+    fn inline(&mut self, props: &Expr, name: &str) {
+        for (key, value) in entries(props) {
+            let read = plain(
+                Kind::Prop(
+                    Box::new(plain(Kind::Var(name.into()), props.pos)),
+                    key.clone(),
+                ),
+                props.pos,
+            );
+            self.conditions.push(plain(
+                Kind::Binary(Op::Eq, Box::new(read), Box::new(value.clone())),
+                props.pos,
+            ));
+        }
+    }
+
     fn label(&mut self, v: &Variable, class: &NamedNode) {
         self.sink.bgp.push(alg::typed(v, class));
         self.anchored.insert(v.clone());

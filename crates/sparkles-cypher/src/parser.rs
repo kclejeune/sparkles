@@ -401,6 +401,13 @@ impl Parser<'_> {
     fn item(&mut self) -> Result<Item> {
         let first = self.at;
         let expr = self.expr()?;
+        if let Some(pos) = pattern_value(&expr, false) {
+            return Err(syntax(
+                pos,
+                "UnexpectedSyntax",
+                "a pattern is a condition and not a value. Write exists((a)-->(b)) for a boolean.",
+            ));
+        }
         let (start, end) = (self.toks[first].start, self.toks[self.at - 1].end);
         let text = self.text[start..end].trim().to_string();
         let alias = if self.keyword("AS") {
@@ -508,9 +515,16 @@ impl Parser<'_> {
         Ok(Part { path, start, chain })
     }
 
-    /// The property map of a pattern. A parameter stands for a map of its entries.
+    /// The property map of a pattern.
     fn props(&mut self) -> Result<Option<Expr>> {
-        if self.at_punct("{") || matches!(self.peek(), Tok::Param(_)) {
+        if matches!(self.peek(), Tok::Param(_)) {
+            return Err(syntax(
+                self.pos(),
+                "InvalidParameterUse",
+                "a parameter cannot be the property map of a pattern. Write the keys, such as {name: $map.name}.",
+            ));
+        }
+        if self.at_punct("{") {
             self.atom().map(Some)
         } else {
             Ok(None)
@@ -574,6 +588,12 @@ impl Parser<'_> {
             }
             if self.punct("*") {
                 rel.length = Some(self.range()?);
+            } else if matches!(self.peek(), Tok::Punct("..") | Tok::Int(_)) {
+                return Err(syntax(
+                    self.pos(),
+                    "InvalidRelationshipPattern",
+                    "the length of a path starts with *, such as *1..5",
+                ));
             }
             rel.props = self.props()?;
             if self.at_keyword("WHERE") {
@@ -849,6 +869,10 @@ impl Parser<'_> {
                 let key = self.name()?;
                 e = self.make(Kind::Prop(Box::new(e), key), pos)?;
             } else if self.at_punct("[") {
+                if *self.ahead(1) == Tok::Punct("]") {
+                    self.next();
+                    return Err(self.unexpected("an index"));
+                }
                 return Err(later(pos, "list indexing and slicing"));
             } else if self.at_punct(":") && matches!(e.kind, Kind::Var(_)) {
                 let mut labels = Vec::new();
@@ -865,9 +889,14 @@ impl Parser<'_> {
         }
     }
 
-    /// Whether the parenthesis at the cursor starts a pattern: a relationship follows it.
-    fn at_pattern(&self) -> bool {
-        let close = self.closing[self.at];
+    /// Whether the token `ahead` of the cursor is a parenthesis that starts a pattern: a
+    /// relationship follows it.
+    fn at_pattern(&self, ahead: usize) -> bool {
+        let open = self.at + ahead;
+        if *self.ahead(ahead) != Tok::Punct("(") {
+            return false;
+        }
+        let close = self.closing[open];
         if close == usize::MAX {
             return false;
         }
@@ -901,7 +930,7 @@ impl Parser<'_> {
                 self.make(Kind::Param(p), pos)
             }
             Tok::Punct("(") => {
-                if self.at_pattern() {
+                if self.at_pattern(0) {
                     let part = self.element(None)?;
                     return self.make(Kind::Pattern(Box::new(part)), pos);
                 }
@@ -930,7 +959,10 @@ impl Parser<'_> {
             // comprehension
             return Err(later(pos, "list comprehensions"));
         }
-        if self.at_punct("(") && self.at_pattern() {
+        // `[(a)-->(b) | …]` and `[p = (a)-->(b) | …]`
+        let named = matches!(self.peek(), Tok::Ident(_) | Tok::Quoted(_))
+            && *self.ahead(1) == Tok::Punct("=");
+        if self.at_pattern(if named { 2 } else { 0 }) {
             return Err(later(pos, "pattern comprehensions"));
         }
         let mut items = Vec::new();
@@ -1107,6 +1139,34 @@ impl Parser<'_> {
             },
             pos,
         )
+    }
+}
+
+/// The place of a pattern that an expression uses as a value. `test` says whether the
+/// expression itself is a condition.
+fn pattern_value(e: &Expr, test: bool) -> Option<Pos> {
+    match &e.kind {
+        Kind::Pattern(_) => (!test).then_some(e.pos),
+        Kind::Not(a) => pattern_value(a, true),
+        Kind::Binary(Op::And | Op::Or | Op::Xor, a, b) => {
+            pattern_value(a, true).or_else(|| pattern_value(b, true))
+        }
+        Kind::Case {
+            operand: None,
+            arms,
+            otherwise,
+        } => arms
+            .iter()
+            .find_map(|(c, v)| pattern_value(c, true).or_else(|| pattern_value(v, test)))
+            .or_else(|| otherwise.as_ref().and_then(|e| pattern_value(e, test))),
+        // the compiler has its own answer for `size()` of a pattern
+        Kind::Call { name, args, .. } if matches!(name.as_str(), "exists" | "size") => {
+            args.iter().find_map(|a| pattern_value(a, true))
+        }
+        _ => e
+            .children()
+            .into_iter()
+            .find_map(|c| pattern_value(c, false)),
     }
 }
 
