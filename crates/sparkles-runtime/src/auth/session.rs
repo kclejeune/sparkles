@@ -7,7 +7,7 @@
 //! at graceful shutdown.
 
 use super::store::{self, parse_rfc3339, rfc3339};
-use super::{Identity, crypto};
+use super::{Identity, Kind, crypto};
 use anyhow::{Context, Result, bail};
 use axum::http::{HeaderMap, HeaderValue, header};
 use base64::Engine;
@@ -163,12 +163,6 @@ impl SessionRecord {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct SessionFile {
-    format: u32,
-    sessions: Vec<SessionRecord>,
-}
-
 pub struct SessionStore {
     path: PathBuf,
     authority: Arc<AuthorityRegistry>,
@@ -236,25 +230,15 @@ impl SessionStore {
         authority: Arc<AuthorityRegistry>,
     ) -> Result<SessionStore> {
         let mut map = HashMap::new();
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let f: SessionFile = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("{} is corrupt", path.display()))?;
-                if f.format != 1 {
-                    bail!("{}: unknown format {}", path.display(), f.format);
-                }
-                // the file lists them by creation
-                for (seq, mut s) in f.sessions.into_iter().enumerate() {
-                    let d = digest_of(&s.id)
-                        .with_context(|| format!("{}: bad session id", path.display()))?;
-                    s.seq = seq as u64;
-                    if s.expires_at() > now {
-                        map.insert(d, s);
-                    }
-                }
+        // the file lists them by creation
+        let records = store::read_records::<SessionRecord>(&path, "sessions")?;
+        for (seq, mut s) in records.into_iter().enumerate() {
+            let d =
+                digest_of(&s.id).with_context(|| format!("{}: bad session id", path.display()))?;
+            s.seq = seq as u64;
+            if s.expires_at() > now {
+                map.insert(d, s);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
         let next = map.values().map(|s| s.seq + 1).max().unwrap_or(0);
         Ok(SessionStore {
@@ -283,14 +267,11 @@ impl SessionStore {
                 r.last_seen = Some(rfc3339(t));
             }
         }
-        let mut sessions: Vec<SessionRecord> = map.values().cloned().collect();
+        let mut sessions: Vec<&SessionRecord> = map.values().collect();
         sessions.sort_by_key(|s| s.seq);
-        let f = SessionFile {
-            format: 1,
-            sessions,
-        };
+        let certs = sessions.iter().any(|s| s.principal.kind == Kind::Cert);
         self.unsaved.store(true, Ordering::Relaxed);
-        store::write_private(&self.path, &serde_json::to_vec_pretty(&f)?)?;
+        store::write_records(&self.path, "sessions", &sessions, certs)?;
         self.unsaved.store(false, Ordering::Relaxed);
         Ok(())
     }
@@ -846,6 +827,43 @@ mod tests {
         assert!(sessions.get(&replacement, 100, None).is_some());
         let reopened = SessionStore::open(path, 100).unwrap();
         assert!(reopened.get(&replacement, 100, None).is_some());
+    }
+
+    /// A session opened with a token that a client certificate minted belongs to the
+    /// certificate's name.
+    #[test]
+    fn a_certificates_session_needs_format_two() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("sessions.json");
+        let format = || {
+            let v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            v["format"].as_u64().unwrap()
+        };
+        let who = |kind| Identity {
+            kind,
+            name: "jane".into(),
+            groups: vec![],
+            display_name: None,
+        };
+        let s = SessionStore::open(path.clone(), 0).unwrap();
+        s.create(Method::Password, who(Kind::User), None, 100, 1000)
+            .unwrap();
+        assert_eq!(format(), 1);
+        let token = Some("tok_a".to_string());
+        let (_, k) = s
+            .create(Method::Token, who(Kind::Cert), token, 100, 200)
+            .unwrap();
+        assert_eq!(format(), 2);
+        let s = SessionStore::open(path.clone(), 100).unwrap();
+        assert_eq!(s.active(100), 2);
+        assert_eq!(s.get(&k, 100, None).unwrap().principal, who(Kind::Cert));
+        s.prune(300, None).unwrap();
+        assert_eq!(format(), 1);
+        assert_eq!(
+            SessionStore::open(path.clone(), 300).unwrap().active(300),
+            1
+        );
     }
 
     #[test]

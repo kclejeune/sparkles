@@ -1,6 +1,8 @@
 //! Private files under `<data>/auth/` (directory 0700, files 0600) and time helpers.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use serde::de::DeserializeOwned;
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use std::io::Write;
 use std::path::Path;
 
@@ -77,6 +79,76 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     )
 }
 
+/// The member that holds the records of a format 2 file.
+const RECORDS: &str = "records";
+
+/// The records of a token or session file. Format 1 holds them in `member`. Format 2 is
+/// written when a client certificate owns one of them, a kind of identity that earlier
+/// releases do not know. Those releases parse `member` before they look at the format, so
+/// format 2 leaves it empty and holds the records in [`RECORDS`], and they refuse the file
+/// by its format instead of calling it corrupt.
+struct RecordFile<'a, T> {
+    member: &'static str,
+    records: &'a [T],
+    certs: bool,
+}
+
+impl<T: Serialize> Serialize for RecordFile<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if self.certs {
+            let none: &[T] = &[];
+            map.serialize_entry("format", &2)?;
+            map.serialize_entry(self.member, none)?;
+            map.serialize_entry(RECORDS, self.records)?;
+        } else {
+            map.serialize_entry("format", &1)?;
+            map.serialize_entry(self.member, self.records)?;
+        }
+        map.end()
+    }
+}
+
+/// Write `records` in the lowest format that holds them. `certs` says whether a client
+/// certificate owns one of them.
+pub fn write_records<T: Serialize>(
+    path: &Path,
+    member: &'static str,
+    records: &[T],
+    certs: bool,
+) -> Result<()> {
+    let file = RecordFile {
+        member,
+        records,
+        certs,
+    };
+    write_private(path, &serde_json::to_vec_pretty(&file)?)
+}
+
+/// The records that [`write_records`] wrote, or none when there is no file. The format is
+/// checked before the records are parsed. A corrupt file is an error.
+pub fn read_records<T: DeserializeOwned>(path: &Path, member: &str) -> Result<Vec<T>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let corrupt = || format!("{} is corrupt", path.display());
+    let mut file: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes).with_context(corrupt)?;
+    let format = file.get("format").and_then(serde_json::Value::as_u64);
+    let member = match format.with_context(corrupt)? {
+        1 => member,
+        2 => RECORDS,
+        n => bail!(
+            "{}: unknown format {n}, written by a newer release",
+            path.display()
+        ),
+    };
+    let records = file.remove(member).with_context(corrupt)?;
+    serde_json::from_value(records).with_context(corrupt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +170,45 @@ mod tests {
             assert_eq!(mode(&dir), 0o700);
         }
         assert_eq!(parse_rfc3339(&rfc3339(1_800_000_000)), Some(1_800_000_000));
+    }
+
+    #[test]
+    fn record_files_have_the_lowest_format() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("tokens.json");
+        let read = || read_records::<u32>(&f, "tokens");
+        assert!(read().unwrap().is_empty());
+        let json = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap()
+        };
+        write_records(&f, "tokens", &[1, 2], false).unwrap();
+        assert_eq!(json(), serde_json::json!({ "format": 1, "tokens": [1, 2] }));
+        assert_eq!(read().unwrap(), [1, 2]);
+        write_records(&f, "tokens", &[1, 2], true).unwrap();
+        // an earlier release needs `tokens` before it refuses the format
+        assert_eq!(
+            json(),
+            serde_json::json!({ "format": 2, "tokens": [], "records": [1, 2] })
+        );
+        assert_eq!(read().unwrap(), [1, 2]);
+
+        // the format is refused before records that this release cannot parse
+        std::fs::write(&f, r#"{"format": 3, "tokens": ["new"]}"#).unwrap();
+        let e = read().unwrap_err().to_string();
+        assert!(e.contains("unknown format 3"), "{e}");
+        for corrupt in [
+            "{not json",
+            "[]",
+            "{}",
+            r#"{"format": 1}"#,
+            r#"{"format": 2, "tokens": [1]}"#,
+        ] {
+            std::fs::write(&f, corrupt).unwrap();
+            let e = read().unwrap_err().to_string();
+            assert!(e.contains("is corrupt"), "{corrupt}: {e}");
+        }
+        for name in ["tokens.json", "sessions.json"] {
+            assert_eq!(sparkles::formats::settings_file(name).unwrap().writes, 2);
+        }
     }
 }

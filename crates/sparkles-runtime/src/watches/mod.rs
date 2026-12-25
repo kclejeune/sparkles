@@ -94,9 +94,9 @@ impl Owner {
         }
     }
 
-    /// The owner of `p`'s watches: a minted token's owner, a configured user, an OIDC
-    /// or proxy account, or `local` without auth. Anonymous callers and static tokens
-    /// own none.
+    /// The owner of `p`'s watches: a minted token's owner, a configured user, an
+    /// OIDC or proxy account, a client certificate's name, or `local` without auth.
+    /// Anonymous callers and static tokens own none.
     pub fn of(p: &Principal) -> Option<Owner> {
         if let Some(o) = &p.info.owner
             && !p.info.static_token
@@ -105,7 +105,9 @@ impl Owner {
         }
         match p.kind {
             Kind::Local => Some(Owner::named(Kind::Local, "")),
-            Kind::User | Kind::Oidc | Kind::Proxy => Some(Owner::named(p.kind, &p.name)),
+            Kind::User | Kind::Oidc | Kind::Proxy | Kind::Cert => {
+                Some(Owner::named(p.kind, &p.name))
+            }
             Kind::Anonymous | Kind::Token => None,
         }
     }
@@ -901,4 +903,25 @@ pub fn install(st: &Arc<AppState>) {
     }
     #[cfg(not(feature = "auth"))]
     let _ = st;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Releases before the kind `cert` read format 1 and would call the file corrupt.
+    #[test]
+    fn a_certificate_owner_needs_format_two() {
+        let format = |kind| {
+            let owner = Owner::named(kind, "jane");
+            let body = serde_json::json!({ "cursors": {}, "watches": [{ "owner": owner }] });
+            let bytes = sparkles::formats::settings_to_vec(FILE, &body).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            v["format"].as_u64().unwrap()
+        };
+        assert_eq!(format(Kind::User), 1);
+        assert_eq!(format(Kind::Cert), 2);
+        let newer = parse(br#"{"format": 3}"#).err().unwrap();
+        assert!(newer.contains("format 3"), "{newer}");
+    }
 }

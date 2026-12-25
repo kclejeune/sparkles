@@ -2,8 +2,8 @@
 //! `lastUsed` kept in memory until the next write.
 
 use super::store::{self, parse_rfc3339, rfc3339};
-use super::{Identity, Scope, crypto};
-use anyhow::{Context, Result, bail};
+use super::{Identity, Kind, Scope, crypto};
+use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sparkles::access::authority::AuthorityRegistry;
@@ -51,12 +51,6 @@ impl TokenRecord {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct TokenFile {
-    format: u32,
-    tokens: Vec<TokenRecord>,
-}
-
 #[derive(Clone, Default)]
 struct Inner {
     by_id: BTreeMap<String, TokenRecord>,
@@ -96,22 +90,11 @@ impl TokenStore {
         authority: Arc<AuthorityRegistry>,
     ) -> Result<TokenStore> {
         let mut inner = Inner::default();
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let f: TokenFile = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("{} is corrupt", path.display()))?;
-                if f.format != 1 {
-                    bail!("{}: unknown format {}", path.display(), f.format);
-                }
-                for t in f.tokens {
-                    let d = super::config::parse_token_hash(&t.hash)
-                        .with_context(|| format!("{}: bad hash of {}", path.display(), t.id))?;
-                    inner.by_digest.insert(d, t.id.clone());
-                    inner.by_id.insert(t.id.clone(), t);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        for t in store::read_records::<TokenRecord>(&path, "tokens")? {
+            let d = super::config::parse_token_hash(&t.hash)
+                .with_context(|| format!("{}: bad hash of {}", path.display(), t.id))?;
+            inner.by_digest.insert(d, t.id.clone());
+            inner.by_id.insert(t.id.clone(), t);
         }
         Ok(TokenStore {
             path,
@@ -135,11 +118,9 @@ impl TokenStore {
                 r.last_used = Some(rfc3339(t));
             }
         }
-        let f = TokenFile {
-            format: 1,
-            tokens: inner.by_id.values().cloned().collect(),
-        };
-        store::write_private(&self.path, &serde_json::to_vec_pretty(&f)?)
+        let tokens: Vec<&TokenRecord> = inner.by_id.values().collect();
+        let certs = tokens.iter().any(|t| t.owner.kind == Kind::Cert);
+        store::write_records(&self.path, "tokens", &tokens, certs)
     }
 
     /// Write pending `lastUsed` times (graceful shutdown).
@@ -407,6 +388,40 @@ mod tests {
                 .unwrap()
                 .is_match(&id),
             "{id}"
+        );
+    }
+
+    /// The file is format 2 exactly while a client certificate owns a token.
+    #[test]
+    fn a_certificates_token_needs_format_two() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("tokens.json");
+        let format = || {
+            let v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            v["format"].as_u64().unwrap()
+        };
+        let s = TokenStore::open(path.clone()).unwrap();
+        let (a, b) = (
+            super::super::policy::new_token(),
+            super::super::policy::new_token(),
+        );
+        s.insert(rec("tok_a", None, &a), 0).unwrap();
+        assert_eq!(format(), 1);
+        let mut card = rec("tok_b", None, &b);
+        card.owner.kind = Kind::Cert;
+        s.insert(card.clone(), 0).unwrap();
+        assert_eq!(format(), 2);
+        let s = TokenStore::open(path.clone()).unwrap();
+        assert_eq!(s.get("tok_b").unwrap(), card);
+        assert!(s.get("tok_a").is_some());
+        s.remove(&["tok_b".into()]).unwrap();
+        assert_eq!(format(), 1);
+        assert!(
+            TokenStore::open(path.clone())
+                .unwrap()
+                .get("tok_a")
+                .is_some()
         );
     }
 

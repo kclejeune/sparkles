@@ -196,8 +196,9 @@ Tokens come from two sources and share one lookup:
 | Expiry | optional | Required. Defaults to `tokens_policy.default_ttl` (30d), and is at most `tokens_policy.max_ttl` (90d). |
 | Revoked by | editing the config and SIGHUP | `DELETE /$/auth/tokens/{id}`, the UI, or `sparkles auth token revoke` / `auth logout` |
 
-A minted token's record in `tokens.json` (format 1) looks like this. The file is written
-with `write_file_atomic`, mode 0600, in a 0700 directory:
+A minted token's record in `tokens.json` (format 1, or format 2 with a token of a client
+certificate) looks like this. The file is written with `write_file_atomic`, mode 0600, in
+a 0700 directory:
 
 ```json
 { "id": "tok_3k9x2m4q7p1z", "name": "laptop (sparkles CLI)", "hash": "sha256:…",
@@ -2350,7 +2351,8 @@ PKCS#11 client keys and front-channel logout. Five points differ from the plan.
   still carries the server-wide `X-Frame-Options: DENY`, which browsers ignore beside
   `frame-ancestors`.
 
-CRLs fail closed by default. A CRL set that fails to load leaves the earlier one in force
+Revocation is checked once `--tls-client-crl` names a CRL, and then a missing or expired CRL
+fails closed by default. A CRL set that fails to load leaves the earlier one in force
 until its `nextUpdate`. Verified certificates are checked again at most every 60 seconds, so
 revocation reaches open connections and streams. TLS sessions are not resumed when client
 certificates are in use, because a resumed session would skip the check.
@@ -2358,8 +2360,17 @@ certificates are in use, because a resumed session would skip the check.
 The default profile is TLS 1.3 only for the listener, the CLI, the Rust client and
 replication. Earlier versions also accepted TLS 1.2, which `--tls-profile legacy` restores.
 Existing replication peers with RSA-2048 certificates need `--tls-client-min-rsa-bits
-2048`. A token store that holds a token minted by a certificate cannot be read by an earlier
-version of the server.
+2048`.
+
+`tokens.json`, `sessions.json` and `watches.json` are format 2 while a `cert` identity owns
+one of their entries and format 1 otherwise, so a server that does not use client
+certificates can still be downgraded. Format 2 of the first two keeps the member `tokens` or
+`sessions` empty and holds the entries in `records`. Earlier versions parse the entries
+before they check the format, so this layout makes them refuse the format instead of
+reporting a corrupt file.
+
+A PKCS#11 module has to support calls from several threads (`CKF_OS_LOCKING_OK`). A module
+that does not, or that other code of the process has already initialized, is refused.
 
 ### Scope changes
 

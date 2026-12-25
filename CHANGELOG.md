@@ -46,14 +46,17 @@
   reads the subject, common name, email, UPN, Kerberos principal, FASC-N, EDIPI, serial
   number, DNS name or URI, and can require extended key usages and certificate policies.
 - Added `--tls-client-auth`, and `--tls-client-crl` for CRL files and directories that are
-  read again when they change. A certificate without a current CRL is refused unless
-  `--tls-client-crl-mode best-effort` is set.
-- The CLI and the MCP bridge can present a client certificate from a file, or from a CAC, a
-  PIV card or a YubiKey through a PKCS#11 module, with `--tls-identity`,
+  read again when they change. Once a CRL path is configured, a certificate whose issuer has
+  no current CRL is refused unless `--tls-client-crl-mode best-effort` is set. Without one,
+  revocation is not checked.
+- The CLI, `sparkles ping` and the MCP bridge can present a client certificate from a file,
+  or from a CAC, a PIV card or a YubiKey through a PKCS#11 module, with `--tls-identity`,
   `--tls-pkcs11-module` and `--tls-pkcs11-uri`.
 - Added OpenID Connect front-channel logout at `/$/auth/oidc/frontchannel-logout`.
-- `whoami` can answer the principal kind `cert` and the method `mtls`. Earlier versions of
-  the server cannot read a token store that holds a token minted by a certificate.
+- `whoami` can answer the principal kind `cert` and the method `mtls`.
+- `tokens.json`, `sessions.json` and `watches.json` are written as format 2 while a client
+  certificate owns one of their entries, and as format 1 otherwise. Older releases refuse
+  format 2 as an unknown format.
 
 ### GraphQL mutations
 

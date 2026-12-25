@@ -1113,14 +1113,17 @@ pub const SETTINGS: &[SettingsFile] = &[
     server("models.json", 1),
     server("notifications.json", 1),
     server("notifications-state.json", 1),
-    // watches on entities and their matched commits (`sparkles-runtime`'s `watches`)
-    server("watches.json", 1),
+    // watches on entities and their matched commits (`sparkles-runtime`'s `watches`):
+    // format 2 adds owners of kind `cert`
+    server("watches.json", 2),
     // governed vocabularies and change requests (`sparkles-runtime`'s `governance`):
     // format 2 adds `pendingForgets` and slot-bound merge intents (`targetBound`)
     server("governance.json", 2),
     server("connections.json", 1),
-    server("tokens.json", 1),
-    server("sessions.json", 1),
+    // tokens and sessions of client certificates are format 2. `sparkles-runtime`'s
+    // `auth::store` reads and writes both files.
+    server("tokens.json", 2),
+    server("sessions.json", 2),
     server("device-grants.json", 1),
     named(server("repositories.json", 1), "version"),
     server("policies.json", 1),
@@ -1447,6 +1450,7 @@ fn settings_max_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
 /// releases. `memory.json` is format 2 when it holds `scratchBranches` with `ttl` only,
 /// format 3 when `scratchBranches` holds `maxPerPrincipal` or `notifyBefore`, format 4
 /// when it holds `redaction`, and format 5 when any agent policy sets `sparqlUpdates`.
+/// `watches.json` is format 2 when a client certificate owns one of them.
 fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
     if s.name == "reasoning.json" && v.get("storage").is_none() && v.get("equality").is_none() {
         return 3;
@@ -1498,6 +1502,17 @@ fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
         } else {
             1
         };
+    }
+    if s.name == "watches.json" {
+        let has_cert_owner = v
+            .get("watches")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|watches| {
+                watches
+                    .iter()
+                    .any(|w| w.pointer("/owner/kind").is_some_and(|k| k == "cert"))
+            });
+        return if has_cert_owner { 2 } else { 1 };
     }
     settings_max_format(s, v)
 }

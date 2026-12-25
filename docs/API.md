@@ -14185,11 +14185,12 @@ and at shutdown, so after a crash a session may end up to an hour of use earlier
 would have.
 
 Sessions are kept in `<data>/auth/sessions.json`, with hashed ids and mode 0600, and
-survive restarts. Replacing `<data>/auth/session.key` signs everyone out. An owner keeps
-at most 50 sessions, and a new session ends the owner's oldest. An owner is a user, or an
-OIDC or proxy identity. A token login counts for the token's owner. The server keeps at
-most 10,000 sessions. When it is full, the owner that holds the most loses its oldest
-session, so that no one can sign the others out by opening sessions.
+survive restarts. Its format follows the same rule as that of [`tokens.json`](#api-tokens).
+Replacing `<data>/auth/session.key` signs everyone out. An owner keeps at most 50 sessions,
+and a new session ends the owner's oldest. An owner is a user, or an OIDC or proxy
+identity. A token login counts for the token's owner. The server keeps at most 10,000
+sessions. When it is full, the owner that holds the most loses its oldest session, so that
+no one can sign the others out by opening sessions.
 
 The server's requests to the provider follow no redirects and time out after 10 seconds.
 It reads at most 1 MiB of each answer, whether that is the discovery document, the key
@@ -14263,7 +14264,9 @@ signature is checked, the assertion is honored from any peer.
 ### API tokens
 
 Tokens are `spk_` plus 43 base64url characters (256 random bits). The server stores only
-their SHA-256, in `<data>/auth/tokens.json` with mode 0600.
+their SHA-256, in `<data>/auth/tokens.json` with mode 0600. The file is format 1, or format 2
+while a client certificate's token is in it, which releases without client certificates
+refuse.
 
 * `POST /$/auth/tokens` with `{"name", "datasets": {"wiki": "read"}, "server": [],
   "expiresIn": "30d"}` returns `201` with `token`, `id` (`tok_…`), `scope`, `created` and
@@ -18431,7 +18434,8 @@ watches of a deleted branch or dataset are removed. A branch made again under an
 is another branch.
 
 Watches and their matches are kept in `<dataDir>/watches.json`, outside every dataset,
-with mode 0600. A file that a newer release wrote, one without its `format` member, or one
+with mode 0600. The file is format 2 while a client certificate owns a watch, and format 1
+otherwise. A file that a newer release wrote, one without its `format` member, or one
 that does not parse, is left as it is, and the routes answer `503` with
 `watches-unavailable` until it is fixed. A watch whose graph the caller can no longer read
 on its branch's current name answers `403` with `watch-access-lost` to every route that

@@ -137,10 +137,10 @@ classical and legacy sets.
 
 [Client certificates](../API.md#client-certificates) sign in holders of a CAC, a PIV card
 or a YubiKey. The configuration selects the name to read, such as the DoD ID number or the
-user principal name, and can require extended key usages and certificate policies.
-[CRL files](../USAGE.md#client-certificates) revoke certificates and fail closed when they
-are missing or expired. OCSP, opaque-token introspection and Cloudflare group lookup are
-not implemented (roadmap item [63](../ROADMAP-DETAILS.md)).
+user principal name, and can require extended key usages and certificate policies. [CRL
+files](../USAGE.md#client-certificates) revoke certificates. Once a CRL path is
+configured, a missing or expired CRL fails closed. OCSP, opaque-token introspection and
+Cloudflare group lookup are not implemented (roadmap item [63](../ROADMAP-DETAILS.md)).
 
 Policy changes during auth can return `503 authority-changed`, and revoking a credential
 closes its streams. Inspect [effective permissions](../API.md#permissions) before editing
