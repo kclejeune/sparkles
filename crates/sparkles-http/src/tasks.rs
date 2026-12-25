@@ -256,10 +256,10 @@ pub(super) async fn get_task(
 }
 
 /// `DELETE /$/tasks/{id}`: cancel a task. Needs `admin` on the task's dataset, or on its
-/// branch for a mapping run or an archive export (`server-admin` for a server-scoped
-/// task), or for a background view-only algorithm run, to be the caller that started it.
-/// `202` with the task when it accepted, `409 not-cancellable` when it does not accept
-/// cancellation or has finished.
+/// branch for a mapping run, an archive export or a validation backfill (`server-admin`
+/// for a server-scoped task), or for a background view-only algorithm run, to be the
+/// caller that started it. `202` with the task when it accepted, `409 not-cancellable`
+/// when it does not accept cancellation or has finished.
 pub(super) async fn cancel_task(
     State(st): St,
     Path(id): Path<String>,
@@ -275,9 +275,15 @@ pub(super) async fn cancel_task(
         return Err(err(StatusCode::NOT_FOUND, "no such task"));
     };
     // These act on a single branch, whose administrators manage them.
-    let on_one_branch = t.kind == "mapping" || t.kind == sparkles_runtime::state::EXPORT_TASK;
+    let on_one_branch = t.kind == "mapping"
+        || t.kind == sparkles_runtime::state::EXPORT_TASK
+        || t.kind == "backfill";
     let allowed = if t.dataset.is_empty() {
         p.has(sparkles_runtime::auth::ServerPerm::ServerAdmin)
+    } else if t.kind == "introduced" && t.branches.len() == 1 {
+        // a search for introducing commits may be cancelled by anyone who could have
+        // started it: `read` on the whole branch, which is what makes it visible
+        true
     } else if on_one_branch {
         // Visibility already checked that this is the same branch incarnation.
         // Fail closed if such a task does not identify exactly one branch.

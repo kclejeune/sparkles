@@ -1719,6 +1719,63 @@ graphs = ["http://ex/secret"]
     }
 }
 
+/// The validation tasks of a branch are cancelled with what starting them needs on it.
+#[tokio::test]
+async fn an_admin_of_one_branch_cancels_its_validation_tasks() {
+    let s = br_server(&format!(
+        r#"
+[[users]]
+name = "keeper"
+password = "{}"
+[[users.grants]]
+dataset = "br"
+level = "admin"
+branches = ["dev"]
+"#,
+        user_pw("keeper")
+    ));
+    create_branches(&s.app, &["dev", "other"]).await;
+    let ds = s.state.get("br").unwrap();
+    let start = |kind: &str, branch: &str| {
+        let id = s.state.next_task_id();
+        let on = (branch.to_string(), ds.store.branch_id_of(branch).unwrap());
+        s.state.start_task_branches(
+            id.clone(),
+            kind,
+            "br",
+            ds.store.owner_dataset_id(),
+            vec![on],
+            |h| {
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < std::time::Duration::from_secs(30) {
+                    if h.is_cancelled() {
+                        return Err(sparkles::Error::Cancelled.into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Ok("done".into())
+            },
+        );
+        format!("/$/tasks/{id}")
+    };
+    let dev = start("backfill", "dev");
+    // `write` on the branch shows the task and does not cancel it
+    let r = delete_as(&s.app, &dev, &b("devs")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = delete_as(&s.app, &dev, &b("keeper")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    // another branch's task is not shown
+    let other = start("backfill", "other");
+    let r = delete_as(&s.app, &other, &b("keeper")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    let r = delete_as(&s.app, &other, &b("owner")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    // a reader starts a search, and so cancels it
+    let search = start("introduced", "dev");
+    let r = delete_as(&s.app, &search, &b("devs")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+}
+
 #[tokio::test]
 async fn archive_import_requires_admin_on_destination_main() {
     let s = br_server(&format!(

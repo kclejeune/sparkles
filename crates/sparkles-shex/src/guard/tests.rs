@@ -1094,14 +1094,30 @@ fn the_quality_record_names_introducing_commits() {
         .unwrap()
         .0;
     let (all, t) = g
-        .quality_results(&snap, None, &WriteOptions::default())
+        .quality_results(&g.quality_model(), &snap, None, &WriteOptions::default())
         .unwrap();
+    let all = all.results().unwrap();
     assert_eq!((all.len(), t.violation), (1, 1));
     let node = Term::NamedNode(NamedNode::new_unchecked("http://ex.org/a"));
     let (one, _) = g
-        .quality_results(&snap, Some(&[node]), &WriteOptions::default())
+        .quality_results(
+            &g.quality_model(),
+            &snap,
+            Some(&[node]),
+            &WriteOptions::default(),
+        )
         .unwrap();
-    assert_eq!(one[0].key, all[0].key);
+    assert_eq!(one.results().unwrap()[0].key, all[0].key);
+    // turning the record off removes it, and turning it on again starts a new one
+    let mut c = cfg("warn", schema, "{FOCUS a ex:T}@ex:S");
+    c.record = false;
+    let set = |c| installed(set_config(&s, Some(c), &NoImports).unwrap());
+    set(c.clone());
+    let file = sparkles_core::guard::quality::SHEX_FILE;
+    assert!(!exists(dir.path(), file));
+    c.record = true;
+    set(c);
+    assert!(exists(dir.path(), file));
 }
 
 /// Grandfather mode: `reject` is enabled while carol does not conform, writes that

@@ -313,15 +313,6 @@ pub fn shapes_for_class(
 /// The id of a focus node named by a caller: a blank node with the label of a stored one
 /// (`b…`) is that stored node, whatever the scope of the shapes' own blank nodes, and any
 /// other term resolves as the shapes' terms do.
-/// Select `nodes` for every shape: the terms of the data, or labels of its blank nodes.
-pub(crate) fn select_nodes(data: &mut DataGraph, shapes: &Shapes, nodes: &[Term]) -> Vec<Sel> {
-    let ids: Vec<Id> = nodes
-        .iter()
-        .map(|n| resolve_focus(data, n, shapes))
-        .collect();
-    vec![Sel::Nodes(ids); shapes.len()]
-}
-
 pub(crate) fn resolve_focus(data: &mut DataGraph, node: &Term, shapes: &Shapes) -> Id {
     if let Term::BlankNode(b) = node
         && let Some(id) = sparkles_core::store::parse_bnode_label(b.as_str())
@@ -329,6 +320,15 @@ pub(crate) fn resolve_focus(data: &mut DataGraph, node: &Term, shapes: &Shapes) 
         return id;
     }
     data.resolve(node, shapes.bnodes_in_store)
+}
+
+/// Select `nodes` for every shape: the terms of the data, or labels of its blank nodes.
+pub(crate) fn select_nodes(data: &mut DataGraph, shapes: &Shapes, nodes: &[Term]) -> Vec<Sel> {
+    let ids: Vec<Id> = nodes
+        .iter()
+        .map(|n| resolve_focus(data, n, shapes))
+        .collect();
+    vec![Sel::Nodes(ids); shapes.len()]
 }
 
 /// The focus nodes a shape is validated on (see [`validate_selected`]).

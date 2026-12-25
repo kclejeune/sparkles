@@ -15826,11 +15826,8 @@ export interface components {
             language?: "shacl" | "shex";
             /** @enum {string} */
             mode: "reject" | "warn" | "off";
-            /**
-             * @description Record the results each validated commit introduced and resolved.
-             * @default true
-             */
-            record: boolean;
+            /** @description Record the results each validated commit introduced and resolved. On when absent. */
+            record?: boolean;
             reportLimit?: number;
             /** @description ShEx: set `inline`, `graphs`, or both. Copied schemas store `file`, `format`, original-source `sha256` and verified-copy `copySha256`. Guards in a list keep the copy inline. */
             schema?: {
@@ -15862,11 +15859,8 @@ export interface components {
             language?: "shacl" | "shex";
             /** @enum {string} */
             mode?: "reject" | "warn" | "off";
-            /**
-             * @description Record the results each validated commit introduced and resolved.
-             * @default true
-             */
-            record: boolean;
+            /** @description Record the results each validated commit introduced and resolved. On when absent. */
+            record?: boolean;
             reportLimit?: number;
             /** @description ShEx: set `inline`, `graphs`, or both. Copied schemas store `file`, `format`, original-source `sha256` and verified-copy `copySha256`. Guards in a list keep the copy inline. */
             schema?: {
@@ -15910,6 +15904,8 @@ export interface components {
                 count: number;
                 /** @description The latest 100 introducing commits with their results. */
                 introducedIn: {
+                    /** @description The last commit observed without these results, when it is not the one before `commit`. They were introduced after it and no later than `commit`. */
+                    after?: number;
                     author?: string;
                     commit: number;
                     count: number;
@@ -15932,8 +15928,10 @@ export interface components {
             origin: number;
             /** @description With `focus` or a group. */
             results?: {
-                /** @description How many results share the key. */
+                /** @description How many results share the key. Above 1 they can differ in what the key leaves out, and `result` is one of them. */
                 count: number;
+                /** @description The last commit observed without the result, when it is not the one before `introducedIn`. */
+                introducedAfter?: number;
                 introducedIn: number | null;
                 key: string;
                 /** @description The result as in a SHACL or ShEx JSON report. */
@@ -16064,7 +16062,7 @@ export interface components {
             current: boolean;
             dataset: string;
             entries: components["schemas"]["ValidationTimelineEntry"][];
-            /** @description The first recorded or backfilled commit. */
+            /** @description The first recorded or backfilled commit, whatever the range. */
             firstCommit: number | null;
             groups: components["schemas"]["ValidationGroup"][];
             head: number;
@@ -16077,6 +16075,8 @@ export interface components {
         };
         /** @description What a validated commit introduced and resolved, or a gap in the record. `group` members are positions in the response's `groups`. */
         ValidationTimelineEntry: {
+            /** @description The last commit observed before this one, when the one before was not. The introduced results come from one of the commits after it, up to this one. */
+            after?: number;
             author?: string;
             /** @description Validated by a backfill. */
             backfilled?: boolean;
@@ -16115,7 +16115,7 @@ export interface components {
             message?: string;
             /** @description Commits before this one were not recorded. */
             missedBefore?: boolean;
-            /** @description The validation configuration changed since the entry before. */
+            /** @description The validation configuration changed since the entry before, which can be of the same commit. The counts compare with the results of the configuration before. */
             reconfigured?: boolean;
             /** @description With `keys=true`: the resolved results, 1,000 at most. */
             resolved?: {
@@ -31615,7 +31615,10 @@ export interface operations {
     };
     backfillValidation: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -31643,6 +31646,8 @@ export interface operations {
     findIntroducingCommits: {
         parameters: {
             query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
             };
@@ -31684,6 +31689,8 @@ export interface operations {
             query?: {
                 /** @description The guard of combined validation. SHACL by default. */
                 language?: "shacl" | "shex";
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description List the results of these focus nodes. Each is an IRI, a prefixed name, a blank node label or a literal, and the parameter may repeat up to 1,000 times. */
@@ -31731,6 +31738,8 @@ export interface operations {
             query?: {
                 /** @description The guard of combined validation. SHACL by default. */
                 language?: "shacl" | "shex";
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description List the results of these focus nodes. Each is an IRI, a prefixed name, a blank node label or a literal, and the parameter may repeat up to 1,000 times. */
@@ -31783,6 +31792,8 @@ export interface operations {
             query?: {
                 /** @description The guard of combined validation. SHACL by default. */
                 language?: "shacl" | "shex";
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
                 /** @description The first commit, as a number or an `at` selector. */
                 from?: string;
                 /** @description The last commit, as a number or an `at` selector. */

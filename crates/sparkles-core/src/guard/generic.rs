@@ -18,7 +18,7 @@ use super::config::{
     Baseline, BaselinePolicy, CONFIG_FILE, CheckHistory, Counters, DecisionCounts, STATUS_FILE,
     StatusFile, remove_files,
 };
-use super::quality::{QualityDelta, QualityLog, QualityResult, Staged, Totals};
+use super::quality::{Listed, QualityDelta, QualityLog, Staged, Totals};
 use super::{
     Candidate, CommitGuard, GuardLanguage, GuardMode, GuardStatus, Severity, ValidationSummary,
     WriteOptions,
@@ -210,7 +210,7 @@ pub struct GenericCommitGuard<E: GuardEngine> {
     /// the results of each validated commit, unless the configuration turns them off
     quality: OnceLock<Arc<QualityLog>>,
     /// the results the guard was established with, until it has a record
-    established: Mutex<Option<(u64, Vec<QualityResult>, Totals)>>,
+    established: Mutex<Option<(u64, Listed, Totals)>>,
 }
 
 impl<E: GuardEngine> GenericCommitGuard<E> {
@@ -280,7 +280,7 @@ impl<E: GuardEngine> GenericCommitGuard<E> {
     }
 
     /// Keep the results the guard was established with at `commit` for its record.
-    pub fn establish_quality(&self, commit: u64, results: Vec<QualityResult>, totals: Totals) {
+    pub fn establish_quality(&self, commit: u64, results: Listed, totals: Totals) {
         *self.established.lock() = Some((commit, results, totals));
     }
 
@@ -785,11 +785,14 @@ pub fn read_config_hashed<C, E: From<std::io::Error>>(
 
 /// Remove a store's guard and its persisted validation and status files.
 pub fn remove_guard_config(store: &Store, root: Option<&Path>) -> Result<()> {
+    let previous = store.guard();
     store.set_guard(None);
     store.set_guard_required(false);
     if let Some(r) = root {
         remove_files(r, &[])?;
-        super::quality::remove_files(r, None)?;
+    }
+    super::quality::settle(root, previous.as_deref(), &[])?;
+    if let Some(r) = root {
         StatusFile::remove(r)?;
     }
     Ok(())

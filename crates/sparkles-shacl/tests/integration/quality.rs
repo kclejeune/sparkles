@@ -2,7 +2,9 @@
 
 use super::incremental::config;
 use sparkles_core::guard::config::BaselinePolicy;
-use sparkles_core::guard::quality::{GapReason, SHACL_FILE, Timeline, TimelineRange};
+use sparkles_core::guard::quality::{
+    GapReason, SHACL_BACKFILL_FILE, SHACL_FILE, Timeline, TimelineRange,
+};
 use sparkles_core::guard::{GuardMode, WriteOptions};
 use sparkles_core::sparql::QueryOptions;
 use sparkles_core::sparql::update::update;
@@ -66,7 +68,7 @@ fn timeline(g: &ShaclGuard) -> Timeline {
         keys: true,
     };
     let q = g.quality().unwrap();
-    q.reader().unwrap().timeline(&r, &|| Ok(())).unwrap()
+    q.reader().unwrap().timeline(&r, &|_| Ok(())).unwrap()
 }
 
 /// The focus nodes of the results at the head, with their introducing commits.
@@ -197,9 +199,9 @@ fn a_past_state_validates_to_the_recorded_keys() {
         .0;
     let keys = |focus: Option<&[oxrdf::Term]>| {
         let (rs, _) = g
-            .quality_results(&snap, focus, &WriteOptions::default())
+            .quality_results(&g.quality_model(), &snap, focus, &WriteOptions::default())
             .unwrap();
-        let mut v: Vec<u128> = rs.iter().map(|r| r.key).collect();
+        let mut v: Vec<u128> = rs.results().unwrap().iter().map(|r| r.key).collect();
         v.sort_unstable();
         v
     };
@@ -208,7 +210,7 @@ fn a_past_state_validates_to_the_recorded_keys() {
         .unwrap()
         .reader()
         .unwrap()
-        .results_at(one, &|| Ok(()))
+        .results_at(one, &|_| Ok(()))
         .unwrap()
         .unwrap()
         .results
@@ -235,12 +237,94 @@ fn the_record_follows_the_configuration() {
     let g = set(&s, c.clone());
     assert_eq!(since(&g, one), [at("a", Some(one))]);
     // no record
+    std::fs::write(dir.path().join(SHACL_BACKFILL_FILE), "x").unwrap();
     c.record = false;
-    assert!(set(&s, c).quality().is_none());
+    let old = g.quality().unwrap().clone();
+    assert!(set(&s, c.clone()).quality().is_none());
+    assert!(!file(dir.path()));
+    assert!(!dir.path().join(SHACL_BACKFILL_FILE).exists());
+    // a task that still has the old record cannot bring it back
+    assert!(old.reader().is_err());
     let text = std::fs::read_to_string(dir.path().join("validation.json")).unwrap();
     assert!(text.contains("\"record\": false"));
+    // files that a crash left behind go when the store opens
+    drop(s);
+    std::fs::write(dir.path().join(SHACL_FILE), "x").unwrap();
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    guard::install(&s).unwrap().unwrap();
+    assert!(!file(dir.path()));
+    // the record starts again, without the commits before it was turned off
+    c.record = true;
+    let g = set(&s, c);
+    assert_eq!(since(&g, one), [at("a", None)]);
+    assert_eq!(timeline(&g).entries.len(), 1);
     guard::set_config(&s, None).unwrap();
     assert!(!file(dir.path()));
+}
+
+#[test]
+fn a_record_in_memory_ends_with_its_setting() {
+    let s = Store::in_memory(StoreOptions::default());
+    let g = enable(&s, SHAPES);
+    let one = upd(&s, "INSERT DATA { ex:a a ex:Person }");
+    assert_eq!(since(&g, one), [at("a", Some(one))]);
+    let mut c = config(GuardMode::Warn, BaselinePolicy::Strict, SHAPES);
+    c.record = false;
+    set(&s, c.clone());
+    c.record = true;
+    assert_eq!(since(&set(&s, c), one), [at("a", None)]);
+}
+
+/// Two anonymous shapes of one shape with a target, which differ in their severity.
+#[test]
+fn anonymous_shapes_of_two_severities_have_two_results() {
+    let s = Store::in_memory(StoreOptions::default());
+    let g = enable(
+        &s,
+        r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex.org/> .
+ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
+  sh:property [ sh:path ex:name ; sh:minCount 1 ] ,
+    [ sh:path ex:name ; sh:minCount 1 ; sh:severity sh:Warning ] .
+"#,
+    );
+    let one = upd(&s, "INSERT DATA { ex:a a ex:Person }");
+    let r = g.quality().unwrap().head(one, |_| true).unwrap().unwrap();
+    let results = r.results.unwrap();
+    assert_eq!(results.len(), 2);
+    for (_, t) in &results {
+        assert_eq!(t.count, 1);
+        let severity = format!("{:?}", t.severity);
+        assert!(t.json().contains(&severity), "{severity}: {}", t.json());
+    }
+}
+
+/// A model that was read before a write changed the shapes graph is not the guard's.
+#[test]
+fn a_model_is_one_reading_of_the_shapes() {
+    let s = Store::in_memory(StoreOptions::default());
+    upd(
+        &s,
+        "PREFIX sh: <http://www.w3.org/ns/shacl#> INSERT DATA { GRAPH ex:shapes {
+            ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ; sh:nodeKind sh:IRI } }",
+    );
+    let mut c = config(GuardMode::Warn, BaselinePolicy::Strict, SHAPES);
+    c.shapes = guard::ShapesSource {
+        graphs: Some(vec!["http://ex.org/shapes".into()]),
+        ..Default::default()
+    };
+    let g = set(&s, c);
+    let model = g.quality_model();
+    upd(&s, "INSERT DATA { ex:a a ex:Person }");
+    assert!(g.quality_model().same(&model));
+    upd(
+        &s,
+        "PREFIX sh: <http://www.w3.org/ns/shacl#> INSERT DATA { GRAPH ex:shapes {
+            ex:PersonShape sh:message \"another\" } }",
+    );
+    let now = g.quality_model();
+    assert_eq!(now.config(), model.config());
+    assert!(!now.same(&model));
 }
 
 #[test]

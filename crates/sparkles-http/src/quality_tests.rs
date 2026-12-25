@@ -205,6 +205,28 @@ async fn gaps_and_missing_records() {
         last["base"].as_u64().unwrap() + 2,
         last["commit"].as_u64().unwrap()
     );
+    // either of the two commits since the last validated one can have introduced them
+    assert_eq!(last["after"], last["base"]);
+    let r = ok(&app, &format!("/$/validation/v/results?shape={SHAPE}")).await;
+    let latest = &r["groups"][0]["introducedIn"][0];
+    assert_eq!(
+        (&latest["commit"], &latest["after"], &latest["count"]),
+        (&last["commit"], &last["base"], &json!(2))
+    );
+    let uncertain = r["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["introducedIn"] == last["commit"])
+        .unwrap();
+    assert_eq!(uncertain["introducedAfter"], last["base"]);
+    let keys = json!({ "keys": [uncertain["key"]] });
+    let r = post(&app, "/$/validation/v/introduced", keys).await.json();
+    assert_eq!(
+        (&r["results"][0]["exact"], &r["results"][0]["after"]),
+        (&json!(false), &last["base"]),
+        "{r}"
+    );
     for bad in [
         "from=5&to=1",
         "limit=0",
@@ -225,6 +247,11 @@ async fn gaps_and_missing_records() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = get(&app, "/$/validation/v/timeline").await;
     error(r, StatusCode::NOT_FOUND, none);
+    // and on again: the record starts with the state it is turned on with
+    enable(&app, "warn").await;
+    let t = ok(&app, "/$/validation/v/timeline").await;
+    assert_eq!(t["entries"].as_array().unwrap().len(), 1, "{t}");
+    assert_eq!(t["firstCommit"], t["head"]);
 }
 
 /// A6: the commits before the guard are validated by a task and join the record.
@@ -382,5 +409,114 @@ async fn a_branch_continues_the_record_of_its_upstream() {
             .unwrap()
             .iter()
             .any(|e| e["commit"] == head)
+    );
+}
+
+/// A backfill that skips commits says between which ones a result was introduced.
+#[tokio::test]
+async fn a_sampled_backfill_names_a_range_of_commits() {
+    let (_d, st, app) = server(false);
+    for n in ["a", "b", "c", "d"] {
+        write(&app, &format!("INSERT DATA {{ ex:{n} a ex:Person }}")).await;
+    }
+    let last = st.get("v").unwrap().store.head_commit().seq;
+    write(&app, "INSERT DATA { ex:a ex:name 'A' }").await;
+    enable(&app, "warn").await;
+    let body = json!({ "from": last - 2, "to": last, "every": 2 });
+    let r = post(&app, "/$/validation/v/backfill", body).await;
+    let detail = finished(&app, r).await;
+    assert_eq!(
+        (&detail["from"], &detail["to"], &detail["validated"]),
+        (&json!(last - 2), &json!(last), &json!(2))
+    );
+    let t = ok(&app, "/$/validation/v/timeline").await;
+    let e = &t["entries"][1];
+    assert_eq!(
+        (&e["commit"], &e["after"], &e["introducedCount"]),
+        (&json!(last), &json!(last - 2), &json!(2)),
+        "{t}"
+    );
+    // the first commit is that of the backfill, whatever the range
+    let t = ok(&app, "/$/validation/v/timeline?to=0").await;
+    assert_eq!(t["firstCommit"], last - 2);
+    let r = ok(&app, "/$/validation/v/results").await;
+    let by = &r["groups"][0]["introducedIn"][0];
+    assert_eq!(
+        (&by["commit"], &by["after"], &by["count"]),
+        (&json!(last), &json!(last - 2), &json!(2)),
+        "{r}"
+    );
+}
+
+/// A branch from an earlier commit has no result of a later commit of its upstream.
+#[tokio::test]
+async fn a_branch_from_an_earlier_commit_ends_its_record_there() {
+    let (_d, st, app) = server(false);
+    for n in ["a", "b", "c"] {
+        write(&app, &format!("INSERT DATA {{ ex:{n} a ex:Person }}")).await;
+    }
+    let head = st.get("v").unwrap().store.head_commit().seq;
+    write(&app, "INSERT DATA { ex:d a ex:Person }").await;
+    enable(&app, "warn").await;
+    let r = post(&app, "/$/validation/v/backfill", json!({})).await;
+    finished(&app, r).await;
+    let body = json!({ "name": "old", "at": format!("commit:{}", head - 1) });
+    let r = post(&app, "/$/branches/v", body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let results = |at: u64| format!("/$/validation/v/results?branch=old&at=commit:{at}");
+    let r = ok(&app, &results(head - 1)).await;
+    assert_eq!(r["groups"][0]["count"], 2, "{r}");
+    let r = get(&app, &results(head)).await;
+    assert_ne!(r.status, StatusCode::OK, "{}", r.text());
+    let t = ok(&app, "/$/validation/v/timeline?branch=old").await;
+    let commits: Vec<_> = t["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["commit"].as_u64().unwrap())
+        .collect();
+    assert_eq!(commits.last(), Some(&(head - 1)), "{t}");
+    // its own commit of the same number has its own results
+    let u = "INSERT DATA { <http://ex.org/x> <http://ex.org/p> 1 }";
+    let r = send(
+        &app,
+        req("POST", "/v@old/update", "application/sparql-update", u),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let r = ok(&app, "/$/validation/v/results?branch=old").await;
+    assert_eq!(
+        (&r["head"], &r["groups"][0]["count"]),
+        (&json!(head), &json!(2))
+    );
+}
+
+/// Another configuration at the same commit is an entry of its own, with a difference.
+#[tokio::test]
+async fn another_configuration_at_a_commit_has_a_difference() {
+    let (_d, _st, app) = server(false);
+    enable(&app, "warn").await;
+    write(&app, "INSERT DATA { ex:a a ex:Person }").await;
+    let more = format!(
+        "{SHAPES}\n<{SHAPE}> <http://www.w3.org/ns/shacl#property> [ <http://www.w3.org/ns/shacl#path> <http://ex.org/age> ; <http://www.w3.org/ns/shacl#minCount> 1 ] ."
+    );
+    let c = json!({ "mode": "warn", "shapes": { "inline": more } });
+    let r = send(
+        &app,
+        req("PUT", "/$/validation/v", "application/json", &c.to_string()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let t = ok(&app, "/$/validation/v/timeline").await;
+    let e = t["entries"].as_array().unwrap();
+    let (before, last) = (&e[e.len() - 2], &e[e.len() - 1]);
+    assert_eq!(before["commit"], last["commit"]);
+    assert_eq!(
+        (&last["reconfigured"], &last["base"]),
+        (&json!(true), &before["commit"])
+    );
+    assert_eq!(
+        (&last["introducedCount"], &last["resolvedCount"]),
+        (&json!(1), &json!(0))
     );
 }

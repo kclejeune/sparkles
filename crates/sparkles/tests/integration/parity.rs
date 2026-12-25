@@ -1007,7 +1007,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("getValidationTimeline", "validation.guard.quality", |ds| {
             let guard = ds.validation().guard().get().unwrap();
             let record = guard.quality(any()).unwrap().reader().unwrap();
-            record.timeline(&any(), &|| Ok(()));
+            record.timeline(&any(), &|_| Ok(()));
         }),
         op!("getValidationResults", "validation.guard.quality", |ds| {
             let guard = ds.validation().guard().get().unwrap();

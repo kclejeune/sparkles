@@ -11,12 +11,12 @@ use super::*;
 use sparkles::commit::CommitInfo;
 use sparkles::guard::introduced::Search;
 use sparkles::guard::quality::{
-    GapReason, Group, QualityDelta, QualityLog, QualityResult, Results, Staged, TimelineEntry,
+    Check, GapReason, Group, Listed, QualityDelta, QualityLog, Results, Staged, TimelineEntry,
     TimelineRange, Totals, Tracked, key_text, parse_key,
 };
 use sparkles::guard::{GuardLanguage, Severity, WriteOptions};
 use sparkles::history::At;
-use sparkles::write_guard::WriteGuard;
+use sparkles::write_guard::QualityModel;
 use sparkles_runtime::state::TaskHandle;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,10 +57,11 @@ fn not_recorded(ds: &Dataset, commit: u64) -> ApiError {
     )
 }
 
-/// A dataset's guard with the record of one of its languages.
+/// The record of one language of a dataset's guard, and what the guard validates with.
+/// Every validation of a request or a task uses this one reading of the shapes.
 #[derive(Clone)]
 struct Recorded {
-    guard: WriteGuard,
+    model: QualityModel,
     language: GuardLanguage,
     log: Arc<QualityLog>,
 }
@@ -81,8 +82,8 @@ impl Recorded {
         let found = [GuardLanguage::Shacl, GuardLanguage::Shex]
             .into_iter()
             .filter(|l| language.is_none_or(|x| x == *l))
-            .find_map(|l| Some((l, guard.quality(l)?)));
-        let Some((language, log)) = found else {
+            .find_map(|l| Some((l, guard.quality(l)?, guard.quality_model(l)?)));
+        let Some((language, log, model)) = found else {
             return Err(none(format!(
                 "the write-time validation of /{} keeps no {}record",
                 ds.name,
@@ -90,41 +91,32 @@ impl Recorded {
             )));
         };
         Ok(Recorded {
-            guard,
+            model,
             language,
             log,
         })
     }
 
-    /// Validate `snap` with the guard's configuration as it is now.
+    /// Whether the guard of `ds` still keeps this record and validates as it did.
+    fn current(&self, ds: &Dataset) -> bool {
+        Recorded::of(ds, Some(self.language.name()))
+            .is_ok_and(|now| Arc::ptr_eq(&now.log, &self.log) && now.model.same(&self.model))
+    }
+
+    /// Validate `snap`.
     fn validate(
         &self,
         snap: &Arc<sparkles::store::Snapshot>,
         focus: Option<&[oxrdf::Term]>,
         cancel: &Arc<AtomicBool>,
         deadline: Option<std::time::Instant>,
-    ) -> sparkles::Result<(Vec<QualityResult>, Totals)> {
+    ) -> sparkles::Result<(Listed, Totals)> {
         let o = WriteOptions {
             cancel: Some(cancel.clone()),
             deadline,
             ..Default::default()
         };
-        let run = || match self.language {
-            #[cfg(feature = "shex")]
-            GuardLanguage::Shex => self
-                .guard
-                .shex()
-                .expect("the guard of the record")
-                .quality_results(snap, focus, &o),
-            #[cfg(feature = "shacl")]
-            GuardLanguage::Shacl => self
-                .guard
-                .shacl()
-                .expect("the guard of the record")
-                .quality_results(snap, focus, &o),
-            #[allow(unreachable_patterns)]
-            _ => Err(Error::unsupported("no validator for this language")),
-        };
+        let run = || self.model.results(snap, focus, &o);
         // half the cores, as for the validation routes
         match sparkles_runtime::validation_common::validation_pool() {
             Some(pool) => pool.install(run),
@@ -199,6 +191,8 @@ impl<'a> Commits<'a> {
 struct Groups {
     index: HashMap<Arc<Group>, usize>,
     list: Vec<Arc<Group>>,
+    /// the bytes of the groups added since the last [`Groups::added`]
+    added: usize,
 }
 
 impl Groups {
@@ -207,6 +201,7 @@ impl Groups {
             return *i;
         }
         let i = self.list.len();
+        self.added += json_bytes(&json!(**g));
         self.list.push(g.clone());
         self.index.insert(g.clone(), i);
         i
@@ -222,6 +217,10 @@ impl Groups {
         v.iter()
             .map(|(k, g)| json!({ "key": key_text(*k), "group": self.of(g) }))
             .collect()
+    }
+
+    fn added(&mut self) -> usize {
+        std::mem::take(&mut self.added)
     }
 
     fn json(&self) -> J {
@@ -285,6 +284,9 @@ fn entry_json(e: &TimelineEntry, keys: bool, groups: &mut Groups) -> J {
     if let Some(b) = e.base {
         j["base"] = json!(b);
     }
+    if let Some(a) = e.after {
+        j["after"] = json!(a);
+    }
     if let Some(t) = &e.totals {
         j["conforms"] = json!(t.conforms);
         j["strategy"] = json!(if t.incremental { "incremental" } else { "full" });
@@ -302,25 +304,65 @@ fn entry_json(e: &TimelineEntry, keys: bool, groups: &mut Groups) -> J {
     j
 }
 
+/// When a request ends, and how much it may hold.
+struct Bounds {
+    cancel: Arc<AtomicBool>,
+    end: std::time::Instant,
+    /// `--query-memory-mb`
+    room: Option<u64>,
+}
+
+impl Bounds {
+    fn new(st: &AppState, params: &Params, cancel: &Arc<AtomicBool>) -> Bounds {
+        Bounds {
+            cancel: cancel.clone(),
+            end: std::time::Instant::now() + timeout_param(st, params),
+            room: st.limits.query_memory_bytes,
+        }
+    }
+
+    /// Check a request that holds `held` bytes.
+    fn check(&self, held: u64) -> sparkles::Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if std::time::Instant::now() >= self.end {
+            return Err(Error::Timeout);
+        }
+        match self.room {
+            Some(limit) if held > limit => Err(Error::BudgetExceeded(sparkles::Budget {
+                kind: BudgetKind::Memory,
+                limit,
+                requested: held,
+            })),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// The commit number a selector names.
-fn commit_of(ds: &Dataset, at: &At) -> ApiResult<u64> {
+fn commit_of(ds: &Dataset, at: &At, b: &Bounds) -> ApiResult<u64> {
     Ok(match at {
         At::Head => ds.store.snapshot().commit,
         At::Commit(n) => *n,
         at => {
-            history::snapshot_for(ds, Some(at), &QueryOptions::default())?
-                .0
-                .commit
+            let o = QueryOptions {
+                cancel: Some(b.cancel.clone()),
+                timeout: Some(b.end.saturating_duration_since(std::time::Instant::now())),
+                ..Default::default()
+            };
+            let (snap, _, _) = history::snapshot_for_limited(ds, Some(at), &o, b.room)?;
+            snap.commit
         }
     })
 }
 
-fn selector(ds: &Dataset, params: &Params, k: &str) -> ApiResult<Option<u64>> {
+fn selector(ds: &Dataset, params: &Params, k: &str, b: &Bounds) -> ApiResult<Option<u64>> {
     params
         .get(k)
         .map(|v| {
             let at = v.parse::<At>().map_err(|e| bad(format!("{k}: {e}")))?;
-            commit_of(ds, &at)
+            commit_of(ds, &at, b)
         })
         .transpose()
 }
@@ -334,19 +376,6 @@ fn limit(params: &Params, default: usize, max: usize) -> ApiResult<usize> {
     })
 }
 
-fn check(cancel: &Arc<AtomicBool>, end: std::time::Instant) -> impl Fn() -> sparkles::Result<()> {
-    let cancel = cancel.clone();
-    move || {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
-        if std::time::Instant::now() >= end {
-            return Err(Error::Timeout);
-        }
-        Ok(())
-    }
-}
-
 /// `GET /$/validation/{ds}/timeline`.
 pub(super) async fn timeline(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiResult {
     let ds = dataset(&st, &name)?;
@@ -355,20 +384,21 @@ pub(super) async fn timeline(State(st): St, Path(name): Path<String>, uri: Uri) 
     let keys = params.get("keys").is_some_and(truthy);
     let max = if keys { MAX_KEYED_ENTRIES } else { MAX_ENTRIES };
     let limit = limit(&params, DEFAULT_ENTRIES, max)?;
-    let end = std::time::Instant::now() + timeout_param(&st, &params);
     let (cancel, _cancel_on_drop) = cancel_on_drop();
+    let bounds = Bounds::new(&st, &params, &cancel);
     let mut meter = Meter::new(&st);
     blocking(move || {
-        let from = selector(&ds, &params, "from")?.unwrap_or(0);
-        let to = selector(&ds, &params, "to")?.unwrap_or(u64::MAX);
+        let from = selector(&ds, &params, "from", &bounds)?.unwrap_or(0);
+        let to = selector(&ds, &params, "to", &bounds)?.unwrap_or(u64::MAX);
         if from > to {
             return Err(bad("from is after to"));
         }
-        let check = check(&cancel, end);
+        let check = |held| bounds.check(held);
         let head = ds.store.snapshot().commit;
         let range = TimelineRange {
             from,
-            to,
+            // a record never tells about a commit this branch does not have
+            to: to.min(head),
             limit,
             keys,
         };
@@ -377,10 +407,10 @@ pub(super) async fn timeline(State(st): St, Path(name): Path<String>, uri: Uri) 
         let mut groups = Groups::default();
         let mut entries = Vec::with_capacity(t.entries.len());
         for e in &t.entries {
-            check()?;
+            check(0)?;
             let mut j = entry_json(e, keys, &mut groups);
             commits.describe(e.commit, &mut j);
-            meter.add(json_bytes(&j))?;
+            meter.add(json_bytes(&j) + groups.added())?;
             entries.push(j);
         }
         Ok(Json(json!({
@@ -417,11 +447,7 @@ fn json_bytes(j: &J) -> usize {
 }
 
 /// The results at `commit`: of the live state when it is the head's.
-fn results_at(
-    rec: &Recorded,
-    commit: u64,
-    check: &dyn Fn() -> sparkles::Result<()>,
-) -> sparkles::Result<Option<Results>> {
+fn results_at(rec: &Recorded, commit: u64, check: Check<'_>) -> sparkles::Result<Option<Results>> {
     if let Some(r) = rec.log.head(commit, |_| true)? {
         return Ok(Some(r));
     }
@@ -433,7 +459,9 @@ fn results_at(
 struct Introducing {
     count: u64,
     severity: Option<Severity>,
-    by: BTreeMap<u64, u64>,
+    /// how many each commit introduced, with the last commit observed before it when others
+    /// were not
+    by: BTreeMap<(u64, Option<u64>), u64>,
     older: u64,
 }
 
@@ -443,7 +471,7 @@ impl Introducing {
         self.count += n;
         self.severity = self.severity.max(Some(t.severity));
         match t.since {
-            Some(c) => *self.by.entry(c).or_default() += n,
+            Some(c) => *self.by.entry((c, t.after)).or_default() += n,
             None => self.older += n,
         }
     }
@@ -488,13 +516,19 @@ pub(super) async fn results(
     } else {
         limit(&params, MAX_LISTED, MAX_LISTED)?
     };
-    let end = std::time::Instant::now() + timeout_param(&st, &params);
     let (cancel, _cancel_on_drop) = cancel_on_drop();
+    let bounds = Bounds::new(&st, &params, &cancel);
     let mut meter = Meter::new(&st);
     blocking(move || {
-        let check = check(&cancel, end);
+        let check = |held| bounds.check(held);
         let head = ds.store.snapshot().commit;
-        let commit = at.as_ref().map_or(Ok(head), |a| commit_of(&ds, a))?;
+        let commit = at
+            .as_ref()
+            .map_or(Ok(head), |a| commit_of(&ds, a, &bounds))?;
+        // a record never tells about a commit this branch does not have
+        if commit > head {
+            return Err(not_recorded(&ds, commit));
+        }
         let keep = |t: &Tracked| {
             (focus.is_empty() || focus.contains(&*t.focus))
                 && shape.as_ref().is_none_or(|s| *s == t.group.shape)
@@ -530,16 +564,6 @@ pub(super) async fn results(
         });
         let Some(mut list) = r.results else {
             // too many results to follow one by one
-            j["groups"] = r
-                .groups
-                .iter()
-                .map(|(g, n)| {
-                    json!({
-                        "shape": g.shape, "component": g.component, "path": g.path,
-                        "count": n, "introducedIn": [], "older": null,
-                    })
-                })
-                .collect();
             if !focus.is_empty() || one_group {
                 return Err(coded(
                     StatusCode::NOT_FOUND,
@@ -547,6 +571,16 @@ pub(super) async fn results(
                     "the state has more results than the validation record follows",
                 ));
             }
+            let mut groups = Vec::with_capacity(r.groups.len());
+            for (g, n) in &r.groups {
+                let g = json!({
+                    "shape": g.shape, "component": g.component, "path": g.path,
+                    "count": n, "introducedIn": [], "older": null,
+                });
+                meter.add(json_bytes(&g))?;
+                groups.push(g);
+            }
+            j["groups"] = J::Array(groups);
             return Ok(with_commit(Json(j).into_response(), &ds, commit));
         };
         let mut by: BTreeMap<Arc<Group>, Introducing> = BTreeMap::new();
@@ -557,15 +591,18 @@ pub(super) async fn results(
         groups.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
         let mut out = Vec::with_capacity(groups.len());
         for (g, i) in &groups {
-            check()?;
+            check(0)?;
             // the latest commits first
             let shown: Vec<J> =
                 i.by.iter()
                     .rev()
                     .take(MAX_INTRODUCING)
-                    .map(|(c, n)| {
+                    .map(|((c, after), n)| {
                         let mut j = commits.json(*c);
                         j["count"] = json!(n);
+                        if let Some(a) = after {
+                            j["after"] = json!(a);
+                        }
                         j
                     })
                     .collect();
@@ -584,15 +621,19 @@ pub(super) async fn results(
             j["total"] = json!(list.len());
             let mut out = Vec::with_capacity(list.len().min(max));
             for (k, t) in list.iter().take(max) {
-                check()?;
+                check(0)?;
                 meter.add(t.json().len() + 100)?;
                 let result: J = serde_json::from_str(t.json())
                     .map_err(std::io::Error::other)
                     .map_err(Error::from)?;
-                out.push(json!({
+                let mut r = json!({
                     "key": key_text(*k), "count": t.count,
                     "introducedIn": t.since, "result": result,
-                }));
+                });
+                if let Some(a) = t.after {
+                    r["introducedAfter"] = json!(a);
+                }
+                out.push(r);
             }
             j["results"] = J::Array(out);
         }
@@ -681,12 +722,12 @@ struct BackfillBody {
 }
 
 /// A commit given as a number or a selector.
-fn commit_arg(ds: &Dataset, k: &str, v: Option<&J>) -> ApiResult<Option<u64>> {
+fn commit_arg(ds: &Dataset, k: &str, v: Option<&J>, b: &Bounds) -> ApiResult<Option<u64>> {
     match v {
         None | Some(J::Null) => Ok(None),
         Some(J::String(s)) => {
             let at = s.parse::<At>().map_err(|e| bad(format!("{k}: {e}")))?;
-            commit_of(ds, &at).map(Some)
+            commit_of(ds, &at, b).map(Some)
         }
         Some(v) => v
             .as_u64()
@@ -695,29 +736,49 @@ fn commit_arg(ds: &Dataset, k: &str, v: Option<&J>) -> ApiResult<Option<u64>> {
     }
 }
 
-/// The commits of `ranges` between `from` and `to` to validate: the last one, and every
-/// `every`-th readable one before it, oldest first.
-fn picked(ranges: &[(u64, u64)], from: u64, to: u64, every: u64) -> Vec<u64> {
-    let mut out = Vec::new();
-    let mut left = 0;
-    for &(a, b) in ranges.iter().rev() {
-        let (a, b) = (a.max(from), b.min(to));
-        if a > b {
-            continue;
+/// The commits a backfill validates: the last readable one of a range, and every
+/// `every`-th readable one before it. They are counted, not listed, since a history can
+/// have very many.
+struct Picks {
+    /// the readable commits, as inclusive ranges in order
+    ranges: Vec<(u64, u64)>,
+    /// how many those are
+    total: u64,
+    every: u64,
+}
+
+impl Picks {
+    fn new(mut ranges: Vec<(u64, u64)>, from: u64, to: u64, every: u64) -> Picks {
+        ranges.retain_mut(|r| {
+            *r = (r.0.max(from), r.1.min(to));
+            r.0 <= r.1
+        });
+        let total = ranges.iter().map(|(a, b)| b - a + 1).sum::<u64>();
+        Picks {
+            ranges,
+            total,
+            // a longer step picks the same single commit
+            every: every.min(total.max(1)),
         }
-        let mut c = b.checked_sub(left);
-        while let Some(x) = c.filter(|x| *x >= a) {
-            out.push(x);
-            c = x.checked_sub(every);
-        }
-        // the distance from the end of the next range that keeps the step
-        left = match out.last() {
-            Some(last) if *last >= a => (every - 1).saturating_sub(last - a),
-            _ => left.saturating_sub(b - a + 1),
-        };
     }
-    out.reverse();
-    out
+
+    fn count(&self) -> u64 {
+        self.total.div_ceil(self.every)
+    }
+
+    /// Oldest first.
+    fn commits(&self) -> impl Iterator<Item = u64> + '_ {
+        let every = self.every;
+        // the readable commits to pass over before the next one
+        let mut skip = self.total.saturating_sub(1) % every;
+        self.ranges.iter().flat_map(move |&(a, b)| {
+            let len = b - a + 1;
+            let start = skip;
+            let n = len.saturating_sub(start).div_ceil(every);
+            skip = start + n * every - len;
+            (0..n).map(move |i| a + start + i * every)
+        })
+    }
 }
 
 fn body_of<T: serde::de::DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
@@ -745,6 +806,10 @@ pub(super) async fn backfill(
         return Err(bad("every must be at least 1"));
     }
     let rec = Recorded::of(&ds, b.language.as_deref())?;
+    // before the commits are looked up, which can replay history
+    task_start_check(&st, None, &name)?;
+    let (cancel, _cancel_on_drop) = cancel_on_drop();
+    let bounds = Bounds::new(&st, &Params::default(), &cancel);
     blocking(move || {
         let first = rec.log.first_commit()?.ok_or_else(|| {
             coded(
@@ -753,9 +818,9 @@ pub(super) async fn backfill(
                 "the validation record is empty: it starts with the next validated write",
             )
         })?;
-        let from = commit_arg(&ds, "from", b.from.as_ref())?.unwrap_or(0);
+        let from = commit_arg(&ds, "from", b.from.as_ref(), &bounds)?.unwrap_or(0);
         let last = first.checked_sub(1);
-        let to = match (commit_arg(&ds, "to", b.to.as_ref())?, last) {
+        let to = match (commit_arg(&ds, "to", b.to.as_ref(), &bounds)?, last) {
             (Some(t), Some(l)) => t.min(l),
             (None, Some(l)) => l,
             (_, None) => 0,
@@ -765,13 +830,13 @@ pub(super) async fn backfill(
                 "nothing to validate: the record begins at commit {first}"
             )));
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let commits = if last.is_some() {
-            picked(&readable(&ds, &cancel, &st)?, from, to, every)
+        let ranges = if last.is_some() {
+            readable(&ds, &cancel, &st)?
         } else {
             Vec::new()
         };
-        if commits.is_empty() {
+        let picks = Picks::new(ranges, from, to, every);
+        if picks.total == 0 {
             return Err(coded(
                 StatusCode::CONFLICT,
                 "nothing-to-backfill",
@@ -780,7 +845,7 @@ pub(super) async fn backfill(
         }
         let (st2, ds2) = (st.clone(), ds.clone());
         start(&st, &ds, &name, "backfill", move |h| {
-            run_backfill(&st2, &ds2, &rec, &commits, h)
+            run_backfill(&st2, &ds2, &rec, &picks, h)
         })
     })
     .await
@@ -790,16 +855,17 @@ fn run_backfill(
     st: &AppState,
     ds: &Dataset,
     rec: &Recorded,
-    commits: &[u64],
+    picks: &Picks,
     h: &TaskHandle,
 ) -> anyhow::Result<String> {
     let cancel = h.cancel_flag();
-    let old = QualityLog::open(rec.language, None, u64::MAX, &rec.log.config());
-    let (mut done, mut last) = (0u64, None);
-    for (i, &commit) in commits.iter().enumerate() {
+    let old = QualityLog::open(rec.language, None, u64::MAX, rec.model.config());
+    let (mut done, mut validated) = (0u64, None);
+    let count = picks.count();
+    for (i, commit) in picks.commits().enumerate() {
         h.progress(
-            i as f32 / commits.len() as f32,
-            &format!("commit {commit} ({} of {})", i + 1, commits.len()),
+            i as f32 / count as f32,
+            &format!("commit {commit} ({} of {count})", i + 1),
         );
         if h.is_cancelled() {
             return Err(Error::Cancelled.into());
@@ -815,28 +881,17 @@ fn run_backfill(
             ..Default::default()
         };
         old.committed(commit, Staged::Delta(Box::new(delta), totals));
-        (done, last) = (done + 1, Some(commit));
+        done += 1;
+        validated = Some((validated.map_or(commit, |(first, _)| first), commit));
     }
-    let Some(last) = last else {
+    let Some((first, last)) = validated else {
         anyhow::bail!("the commits before the record can no longer be read");
     };
     h.begin_publication()?;
-    let same = ds
-        .validation
-        .read()
-        .as_ref()
-        .and_then(|g| g.quality(rec.language))
-        .is_some_and(|l| Arc::ptr_eq(&l, &rec.log));
-    if !same {
-        return Err(Error::Conflict(
-            "the write-time validation changed while the backfill ran".into(),
-        )
-        .into());
-    }
-    rec.log.set_backfill(&old, last)?;
+    rec.log.set_backfill(&old, last, || rec.current(ds))?;
     h.set_detail(json!({
         "language": rec.language.name(),
-        "from": commits.first(), "to": last, "validated": done,
+        "from": first, "to": last, "validated": done,
     }));
     Ok(format!("validated {done} commits up to commit {last}"))
 }
@@ -856,8 +911,9 @@ struct Finder {
     rec: Recorded,
     name: String,
     head: u64,
-    /// the results asked for, with the commit the record names
-    keys: Vec<(u128, Option<u64>)>,
+    /// the results asked for, with the commit the record names and the last one observed
+    /// before it when others were not
+    keys: Vec<(u128, Option<(u64, Option<u64>)>)>,
     /// the focus nodes of the results to search for
     focus: HashMap<u128, oxrdf::Term>,
     search: Search,
@@ -896,8 +952,14 @@ impl Finder {
                 .collect();
             let nodes: Vec<oxrdf::Term> = nodes.into_iter().cloned().collect();
             let (found, _) = self.rec.validate(&snap, Some(&nodes), cancel, deadline)?;
-            let present: HashSet<u128> = found.iter().map(|r| r.key).collect();
-            self.search.observe(commit, &present);
+            match found.results() {
+                Some(found) => {
+                    let present: HashSet<u128> = found.iter().map(|r| r.key).collect();
+                    self.search.observe(commit, &present);
+                }
+                // more results than are kept: the commit cannot answer
+                None => self.search.unreadable(commit),
+            }
             ran += 1;
             self.validations += 1;
         }
@@ -912,7 +974,12 @@ impl Finder {
             .iter()
             .map(|(k, since)| {
                 let mut j = match (since, placed.get(k)) {
-                    (Some(c), _) => json!({ "commit": c, "exact": true, "source": "record" }),
+                    (Some((c, None)), _) => {
+                        json!({ "commit": c, "exact": true, "source": "record" })
+                    }
+                    (Some((c, Some(a))), _) => json!({
+                        "commit": c, "after": a, "exact": false, "source": "record",
+                    }),
                     (None, Some(p)) if p.exact() => {
                         json!({ "commit": p.commit, "exact": true, "source": "search" })
                     }
@@ -975,10 +1042,10 @@ pub(super) async fn introduced(
         (None, Some(_)) => None,
     };
     let rec = Recorded::of(&ds, b.language.as_deref())?;
-    let end = std::time::Instant::now() + timeout_param(&st, &Params::from_query(&uri));
     let (cancel, _cancel_on_drop) = cancel_on_drop();
+    let bounds = Bounds::new(&st, &Params::from_query(&uri), &cancel);
     blocking(move || {
-        let check = check(&cancel, end);
+        let check = |held| bounds.check(held);
         let head = ds.store.snapshot().commit;
         let r = results_at(&rec, head, &check)?.ok_or_else(|| not_recorded(&ds, head))?;
         let origin = r.origin;
@@ -1034,12 +1101,15 @@ pub(super) async fn introduced(
             rec,
             name: name.clone(),
             head,
-            keys: wanted.iter().map(|(k, t)| (*k, t.since)).collect(),
+            keys: wanted
+                .iter()
+                .map(|(k, t)| (*k, t.since.map(|c| (c, t.after))))
+                .collect(),
             focus,
             validations: 0,
             more,
         };
-        if f.run(MAX_INLINE_VALIDATIONS, &cancel, Some(end), |_, _| {})? {
+        if f.run(MAX_INLINE_VALIDATIONS, &cancel, Some(bounds.end), |_, _| {})? {
             return Ok(Json(f.json()).into_response());
         }
         start(&st, &ds, &name, "introduced", move |h| {
@@ -1056,7 +1126,14 @@ pub(super) async fn introduced(
 
 #[cfg(test)]
 mod tests {
-    use super::picked;
+    use super::*;
+
+    fn picked(ranges: &[(u64, u64)], from: u64, to: u64, every: u64) -> Vec<u64> {
+        let p = Picks::new(ranges.to_vec(), from, to, every);
+        let v: Vec<u64> = p.commits().collect();
+        assert_eq!(v.len() as u64, p.count());
+        v
+    }
 
     #[test]
     fn the_last_commit_and_every_nth_before_it_are_validated() {
@@ -1065,7 +1142,32 @@ mod tests {
         assert_eq!(picked(&[(0, 9)], 0, 9, 4), [1, 5, 9]);
         // the step counts only the commits that can be read
         assert_eq!(picked(&[(0, 3), (7, 9)], 0, 9, 2), [0, 2, 7, 9]);
+        assert_eq!(picked(&[(0, 4), (7, 7), (10, 10)], 0, 10, 3), [0, 3, 10]);
         assert_eq!(picked(&[(0, 3)], 5, 9, 1), Vec::<u64>::new());
         assert_eq!(picked(&[(0, 9)], 0, 9, 100), [9]);
+        assert_eq!(picked(&[(0, 9)], 0, 9, u64::MAX), [9]);
+    }
+
+    #[test]
+    fn a_replay_ends_at_the_limits_of_its_request() {
+        let b = Bounds {
+            cancel: Arc::default(),
+            end: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            room: Some(10),
+        };
+        b.check(10).unwrap();
+        assert!(matches!(
+            b.check(11),
+            Err(Error::BudgetExceeded(b)) if b.requested == 11 && b.limit == 10
+        ));
+        b.cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(b.check(0), Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn a_long_history_is_not_listed() {
+        let p = Picks::new(vec![(0, u64::MAX - 1)], 0, u64::MAX, 1);
+        assert_eq!(p.count(), u64::MAX);
+        assert_eq!(p.commits().take(3).collect::<Vec<_>>(), [0, 1, 2]);
     }
 }

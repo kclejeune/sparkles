@@ -36369,8 +36369,7 @@
             "type": "string"
           },
           "record": {
-            "default": true,
-            "description": "Record the results each validated commit introduced and resolved.",
+            "description": "Record the results each validated commit introduced and resolved. On when absent.",
             "type": "boolean"
           },
           "reportLimit": {
@@ -36500,8 +36499,7 @@
             "type": "string"
           },
           "record": {
-            "default": true,
-            "description": "Record the results each validated commit introduced and resolved.",
+            "description": "Record the results each validated commit introduced and resolved. On when absent.",
             "type": "boolean"
           },
           "reportLimit": {
@@ -36635,6 +36633,10 @@
                   "description": "The latest 100 introducing commits with their results.",
                   "items": {
                     "properties": {
+                      "after": {
+                        "description": "The last commit observed without these results, when it is not the one before `commit`. They were introduced after it and no later than `commit`.",
+                        "type": "integer"
+                      },
                       "author": {
                         "type": "string"
                       },
@@ -36720,7 +36722,11 @@
             "items": {
               "properties": {
                 "count": {
-                  "description": "How many results share the key.",
+                  "description": "How many results share the key. Above 1 they can differ in what the key leaves out, and `result` is one of them.",
+                  "type": "integer"
+                },
+                "introducedAfter": {
+                  "description": "The last commit observed without the result, when it is not the one before `introducedIn`.",
                   "type": "integer"
                 },
                 "introducedIn": {
@@ -37184,7 +37190,7 @@
             "type": "array"
           },
           "firstCommit": {
-            "description": "The first recorded or backfilled commit.",
+            "description": "The first recorded or backfilled commit, whatever the range.",
             "type": [
               "integer",
               "null"
@@ -37237,6 +37243,10 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
         },
         "properties": {
+          "after": {
+            "description": "The last commit observed before this one, when the one before was not. The introduced results come from one of the commits after it, up to this one.",
+            "type": "integer"
+          },
           "author": {
             "type": "string"
           },
@@ -37356,7 +37366,7 @@
             "type": "boolean"
           },
           "reconfigured": {
-            "description": "The validation configuration changed since the entry before.",
+            "description": "The validation configuration changed since the entry before, which can be of the same commit. The counts compare with the results of the configuration before.",
             "type": "boolean"
           },
           "resolved": {
@@ -73628,6 +73638,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
           }
         ],
         "requestBody": {
@@ -73702,6 +73715,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
           },
           {
             "$ref": "#/components/parameters/timeout"
@@ -73804,6 +73820,9 @@
               ],
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/branch"
           },
           {
             "$ref": "#/components/parameters/at"
@@ -73918,6 +73937,9 @@
               ],
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/branch"
           },
           {
             "$ref": "#/components/parameters/at"
@@ -74063,6 +74085,9 @@
               ],
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/branch"
           },
           {
             "description": "The first commit, as a number or an `at` selector.",

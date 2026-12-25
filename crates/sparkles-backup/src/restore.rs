@@ -700,6 +700,12 @@ impl Repository {
                     e => BackupError::invalid_backup(policy, e),
                 })?;
             }
+            sparkles_core::guard::quality::check_files(&dir).map_err(|e| match e {
+                sparkles_core::Error::Unsupported(reason) => {
+                    BackupError::new(Code::IncompatibleFormat, reason)
+                }
+                e => BackupError::invalid_backup("files", e),
+            })?;
             // each definition is one this build reads, of the version its entry names,
             // and comes back paused until its principal and inputs are checked
             for (i, f) in m.files.iter().enumerate() {

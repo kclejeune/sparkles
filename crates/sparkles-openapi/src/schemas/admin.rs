@@ -624,7 +624,7 @@ fn validation(put: &mut dyn FnMut(&str, J)) {
         "baseline": string_enum(&["strict", "grandfather"]),
         "timeoutSeconds": num(),
         "reportLimit": int(),
-        "record": boolean().default_val(true) => "Record the results each validated commit introduced and resolved.",
+        "record": boolean() => "Record the results each validated commit introduced and resolved. On when absent.",
         "updated": string(),
     };
     put(
@@ -742,8 +742,9 @@ fn quality(put: &mut dyn FnMut(&str, J)) {
         "resolved": keys() => "With `keys=true`: the resolved results, 1,000 at most.",
         "truncated": boolean() => "The record has counts and not every result of this commit.",
         "base": int() => "The recorded commit this one is compared with, when it is not the one before.",
+        "after": int() => "The last commit observed before this one, when the one before was not. The introduced results come from one of the commits after it, up to this one.",
         "start": boolean() => "The first state of the record.",
-        "reconfigured": boolean() => "The validation configuration changed since the entry before.",
+        "reconfigured": boolean() => "The validation configuration changed since the entry before, which can be of the same commit. The counts compare with the results of the configuration before.",
         "backfilled": boolean() => "Validated by a backfill.",
         "missedBefore": boolean() => "Commits before this one were not recorded.",
         "gap": string_enum(&["bypassed", "unrecorded"]) => "The commit was not validated, or its results were not recorded.",
@@ -753,7 +754,7 @@ fn quality(put: &mut dyn FnMut(&str, J)) {
         *"language": language(),
         *"head": int(),
         *"current": boolean() => "The record has the results of the head.",
-        *"firstCommit": nullable("integer") => "The first recorded or backfilled commit.",
+        *"firstCommit": nullable("integer") => "The first recorded or backfilled commit, whatever the range.",
         *"recordedFrom": nullable("integer") => "Where the record of the validated writes begins.",
         *"more": boolean() => "The range has earlier entries than `limit` returns.",
         *"groups": sref_array("ValidationGroup"),
@@ -764,6 +765,7 @@ fn quality(put: &mut dyn FnMut(&str, J)) {
         json!({
             "commit": int(), "count": int(), "time": string(), "kind": string(),
             "author": string(), "message": string(),
+            "after": int().desc("The last commit observed without these results, when it is not the one before `commit`. They were introduced after it and no later than `commit`."),
         }),
     );
     put_obj! { put, "ValidationResults", "The recorded results of a commit by group, with the commits that introduced them.", "data-quality-history" => {
@@ -789,8 +791,9 @@ fn quality(put: &mut dyn FnMut(&str, J)) {
         "total": int() => "With `focus` or a group: the results that match.",
         "results": array(obj_schema! {
             *"key": string(),
-            *"count": int() => "How many results share the key.",
+            *"count": int() => "How many results share the key. Above 1 they can differ in what the key leaves out, and `result` is one of them.",
             *"introducedIn": nullable("integer"),
+            "introducedAfter": int() => "The last commit observed without the result, when it is not the one before `introducedIn`.",
             *"result": any_obj() => "The result as in a SHACL or ShEx JSON report.",
         }) => "With `focus` or a group.",
     }};

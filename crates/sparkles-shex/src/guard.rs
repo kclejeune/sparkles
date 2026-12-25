@@ -63,7 +63,7 @@ use sparkles_core::guard::generic::{
     self, Before, CheckAction, EvalContext, ExactState, GenericCommitGuard, GuardCheck, GuardEngine,
 };
 use sparkles_core::guard::quality::{
-    Group, QualityDelta, QualityLog, QualityResult, Totals, result_key,
+    Collector, Group, Listed, QualityDelta, QualityLog, QualityResult, Totals, result_key,
 };
 use sparkles_core::guard::{
     Candidate, Changes, CommitGuard, GuardLanguage, GuardMode, GuardStatus, SettingsFiles,
@@ -280,10 +280,31 @@ struct Checked {
     quality: Option<QualityDelta>,
 }
 
+/// The schema, the shape map and the configuration a guard validates with at one moment.
+/// States that are validated with the same one can be compared, whatever the guard reads
+/// later.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct QualityModel {
+    config: String,
+    model: Arc<Model>,
+}
+
+impl QualityModel {
+    pub fn config(&self) -> &str {
+        &self.config
+    }
+
+    /// Whether the two are of one configuration and one reading of its schema.
+    pub fn same(&self, other: &QualityModel) -> bool {
+        self.config == other.config && Arc::ptr_eq(&self.model, &other.model)
+    }
+}
+
 struct FullValidation {
     summary: ValidationSummary,
     /// every result, when they are recorded
-    quality: Option<Vec<QualityResult>>,
+    quality: Option<Listed>,
     typing: PairValues,
     warnings: Vec<String>,
 }
@@ -591,6 +612,16 @@ impl ShexGuard {
         self.inner.attach_quality(log, &config);
     }
 
+    /// The languages whose quality record this guard keeps.
+    #[doc(hidden)]
+    pub fn recorded(&self) -> &'static [GuardLanguage] {
+        if self.config().record {
+            &[GuardLanguage::Shex]
+        } else {
+            &[]
+        }
+    }
+
     /// Identifies what the results depend on: the schema, the shape map and the data.
     fn quality_config(&self) -> String {
         let c = self.config();
@@ -614,15 +645,25 @@ impl ShexGuard {
         self.inner.quality()
     }
 
-    /// The results of `snap` for the quality record under the guard's schema as it is
-    /// now, for the associations of the nodes `focus` names or for all of them.
+    /// What the guard validates with now.
+    #[doc(hidden)]
+    pub fn quality_model(&self) -> QualityModel {
+        QualityModel {
+            config: self.quality_config(),
+            model: self.inner.model(),
+        }
+    }
+
+    /// The results of `snap` for the quality record under the schema of `model`, for the
+    /// associations of the nodes `focus` names or for all of them.
     pub fn quality_results(
         &self,
+        model: &QualityModel,
         snap: &Arc<Snapshot>,
         focus: Option<&[oxrdf::Term]>,
         o: &WriteOptions,
-    ) -> sparkles_core::Result<(Vec<QualityResult>, Totals)> {
-        let model = self.inner.model();
+    ) -> sparkles_core::Result<(Listed, Totals)> {
+        let model = &model.model;
         let engine = self.inner.engine();
         let deadline = engine.deadline(Instant::now(), o);
         let mut rm = ResultMap::default();
@@ -649,7 +690,7 @@ impl ShexGuard {
             ..Default::default()
         };
         Ok((
-            quality_results(&rm.results, true).collect(),
+            quality_results(&rm.results, true),
             Totals::new(rm.nonconformant == 0, counts, false),
         ))
     }
@@ -835,7 +876,7 @@ impl ShexEngine {
         let warnings = std::mem::take(&mut rm.warnings);
         let quality = self
             .records(&opts)
-            .then(|| quality_results(&rm.results, true).collect());
+            .then(|| quality_results(&rm.results, true));
         let summary = self.summarize(rm, introduced, self.limit(&opts), ms);
         #[cfg(test)]
         let opts = tests::validation_checkpoint(opts, tests::ValidationCheckpoint::Finish);
@@ -1202,8 +1243,8 @@ impl ShexEngine {
             .grandfather()
             .then(|| new_nonconformant(&after.results, before));
         let quality = self.records(c.opts).then(|| QualityDelta {
-            before: quality_results(before, false).collect(),
-            after: quality_results(&after.results, true).collect(),
+            before: quality_results(before, false),
+            after: quality_results(&after.results, true),
             ..Default::default()
         });
         let mut s = self.summarize(
@@ -1761,14 +1802,10 @@ impl CommitGuard for ShexGuard {
 /// The nonconformant associations of a result map for the quality record, with their JSON
 /// when `full`. A result is the pair of node and shape. It is counted under the kind of
 /// its first failure and the predicate of that failure.
-fn quality_results(
-    results: &[crate::ShapeResult],
-    full: bool,
-) -> impl Iterator<Item = QualityResult> + '_ {
-    results
-        .iter()
-        .filter(|r| r.status == crate::Status::Nonconformant)
-        .map(move |r| {
+fn quality_results(results: &[crate::ShapeResult], full: bool) -> Listed {
+    let mut out = Collector::default();
+    for r in results {
+        if r.status == crate::Status::Nonconformant {
             let shape = match &r.shape {
                 crate::ShapeLabel::Iri(i) => i.clone(),
                 // a label the parser may choose differently after a restart
@@ -1783,7 +1820,7 @@ fn quality_results(
                 serde_json::Value::Null
             };
             let first = &json["appinfo"]["failures"][0];
-            QualityResult {
+            let result = QualityResult {
                 key,
                 group: Group {
                     shape,
@@ -1793,13 +1830,18 @@ fn quality_results(
                 root: String::new(),
                 severity: Severity::Violation,
                 focus,
-                json: if full {
+                json: String::new(),
+            };
+            out.push(result, || {
+                if full {
                     json.to_string()
                 } else {
                     String::new()
-                },
-            }
-        })
+                }
+            });
+        }
+    }
+    out.finish()
 }
 
 /// For each result of `after`: whether it is nonconformant and not among `before`
@@ -2237,6 +2279,10 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShexGuard>>> {
             .engine()
             .restore_typing(&snap, &head_commit, g.inner.persist(), &model);
     }
+    // what a crash left of a record that was turned off
+    if let Err(e) = sparkles_core::guard::quality::settle(Some(root), None, g.recorded()) {
+        tracing::warn!("cannot remove an obsolete validation record: {e}");
+    }
     g.attach_quality(None, Some(root), head);
     store.set_guard(Some(g.clone()));
     store.set_guard_required(true);
@@ -2319,10 +2365,12 @@ pub fn set_config(
         let hash = sha256_hex(&bytes);
         StatusFile::of(&generic::baseline_of(&summary, view.commit), &hash).write(r)?;
         guard.inner.set_persist(Some((r.clone(), hash)));
-        // the record of another language goes with its configuration
-        sparkles_core::guard::quality::remove_files(r, Some(GuardLanguage::Shex))?;
     }
-    guard.attach_quality(store.guard().as_deref(), root.as_deref(), view.commit);
+    // the record of another language goes with its configuration, and so does that of one
+    // that turns the record off
+    let previous = store.guard();
+    sparkles_core::guard::quality::settle(root.as_deref(), previous.as_deref(), guard.recorded())?;
+    guard.attach_quality(previous.as_deref(), root.as_deref(), view.commit);
     let guard = Arc::new(guard);
     store.set_guard(Some(guard.clone()));
     store.set_guard_required(true);

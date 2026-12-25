@@ -39,6 +39,66 @@ pub enum WriteGuard {
     Combined(Arc<CombinedGuard>),
 }
 
+/// What the guard of one language validates with at one moment: its configuration, and its
+/// shapes or schema as they were read then.
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum QualityModel {
+    #[cfg(feature = "shacl")]
+    Shacl(
+        Arc<sparkles_shacl::guard::ShaclGuard>,
+        sparkles_shacl::guard::QualityModel,
+    ),
+    #[cfg(feature = "shex")]
+    Shex(
+        Arc<sparkles_shex::guard::ShexGuard>,
+        sparkles_shex::guard::QualityModel,
+    ),
+}
+
+#[cfg_attr(
+    not(all(feature = "shacl", feature = "shex")),
+    allow(unused_variables, unreachable_patterns)
+)]
+impl QualityModel {
+    /// Identifies the configuration in the quality record.
+    pub fn config(&self) -> &str {
+        match *self {
+            #[cfg(feature = "shacl")]
+            Self::Shacl(_, ref m) => m.config(),
+            #[cfg(feature = "shex")]
+            Self::Shex(_, ref m) => m.config(),
+        }
+    }
+
+    /// Whether the two validate alike.
+    pub fn same(&self, other: &QualityModel) -> bool {
+        match (self, other) {
+            #[cfg(feature = "shacl")]
+            (Self::Shacl(_, a), Self::Shacl(_, b)) => a.same(b),
+            #[cfg(feature = "shex")]
+            (Self::Shex(_, a), Self::Shex(_, b)) => a.same(b),
+            _ => false,
+        }
+    }
+
+    /// The results of `snap` for the quality record, for the nodes `focus` names or for
+    /// all of them.
+    pub fn results(
+        &self,
+        snap: &Arc<crate::store::Snapshot>,
+        focus: Option<&[oxrdf::Term]>,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<(crate::guard::quality::Listed, crate::guard::quality::Totals)> {
+        match *self {
+            #[cfg(feature = "shacl")]
+            Self::Shacl(ref g, ref m) => g.quality_results(m, snap, focus, o),
+            #[cfg(feature = "shex")]
+            Self::Shex(ref g, ref m) => g.quality_results(m, snap, focus, o),
+        }
+    }
+}
+
 impl std::fmt::Debug for WriteGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("WriteGuard")
@@ -123,6 +183,15 @@ impl WriteGuard {
     fn attach(&self, store: &Store) {
         let previous = store.guard();
         let head = store.snapshot().commit;
+        let mut recorded: Vec<GuardLanguage> = Vec::new();
+        #[cfg(feature = "shacl")]
+        recorded.extend(self.shacl().into_iter().flat_map(|g| g.recorded()));
+        #[cfg(feature = "shex")]
+        recorded.extend(self.shex().into_iter().flat_map(|g| g.recorded()));
+        if let Err(e) = crate::guard::quality::settle(store.root(), previous.as_deref(), &recorded)
+        {
+            tracing::warn!("cannot remove an obsolete validation record: {e}");
+        }
         #[cfg(feature = "shacl")]
         if let Some(guard) = self.shacl() {
             guard.attach_quality(previous.as_deref(), store.root(), head);
@@ -188,6 +257,25 @@ impl WriteGuard {
             GuardLanguage::Shacl => self.shacl()?.quality().cloned(),
             #[cfg(feature = "shex")]
             GuardLanguage::Shex => self.shex()?.quality().cloned(),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// What the guard of `language` validates with now.
+    #[doc(hidden)]
+    pub fn quality_model(&self, language: GuardLanguage) -> Option<QualityModel> {
+        match language {
+            #[cfg(feature = "shacl")]
+            GuardLanguage::Shacl => {
+                let guard = self.shacl()?;
+                Some(QualityModel::Shacl(guard.clone(), guard.quality_model()))
+            }
+            #[cfg(feature = "shex")]
+            GuardLanguage::Shex => {
+                let guard = self.shex()?;
+                Some(QualityModel::Shex(guard.clone(), guard.quality_model()))
+            }
             #[allow(unreachable_patterns)]
             _ => None,
         }

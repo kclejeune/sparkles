@@ -903,3 +903,43 @@ async fn materialized_captures_and_over_depth_rebuilds_only_copy_assertions() {
         assert_eq!(masked.count(Perm::Gspo, &[graph.0]).unwrap(), 0);
     }
 }
+
+/// The four files of the quality record are read by their headers before a restored
+/// database is published.
+#[tokio::test]
+async fn a_quality_record_of_an_unknown_format_is_never_published() {
+    use sparkles_backup::{CheckLevel, RestoreOptions};
+    use sparkles_core::guard::quality::FILES;
+    for name in FILES {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("db");
+        make_db(&db);
+        let (repo, _) = memory_repo().await;
+        let restore = async |id: &str| {
+            let options = RestoreOptions {
+                check: CheckLevel::None,
+                ..Default::default()
+            };
+            repo.create(closed_source(&db), &opts(id, "ds"))
+                .await
+                .unwrap();
+            let target = tmp.path().join(id);
+            let r = repo.restore(id, &target, &options).await;
+            (target.exists(), r.map(|_| ()))
+        };
+        let header = |format: u32| {
+            let text = format!("{{\"header\":{{\"format\":{format},\"language\":\"shacl\"}}}}\n");
+            fs::write(db.join(name), text).unwrap();
+        };
+        header(1);
+        let (published, r) = restore("known").await;
+        r.unwrap();
+        assert!(published, "{name}");
+        header(99);
+        let (published, r) = restore("future").await;
+        let error = r.unwrap_err();
+        assert_eq!(error.code(), Code::IncompatibleFormat, "{name}");
+        assert!(error.message().contains(name), "{}", error.message());
+        assert!(!published, "{name}");
+    }
+}

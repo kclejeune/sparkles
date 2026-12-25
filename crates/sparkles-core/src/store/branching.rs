@@ -4658,6 +4658,16 @@ impl Store {
                     let Ok(mut bytes) = std::fs::read(&src) else {
                         continue;
                     };
+                    // the branch has the record of the commits it shares
+                    if crate::guard::quality::is_record(f) {
+                        bytes = match crate::guard::quality::forked(f, bytes, start.commit.seq) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                tracing::warn!("a branch starts without {f}: {err}");
+                                continue;
+                            }
+                        };
+                    }
                     // files that name their dataset name the branch
                     if f.ends_with(".json")
                         && let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&bytes)
