@@ -1358,8 +1358,8 @@ The state is `blocked` when nothing of the current generation can move. The `blo
 `linked` for a branch that reads its parent's index and `runs` for an `lsm` generation with
 runs left to merge. It is `idle` when no range is pending, also when oversized ranges stay
 local. A transfer ends with `superseded` when its generation was replaced meanwhile or the
-dataset became a replica. The `ranges` and `bytes` of `last` count what moved, whatever the
-outcome.
+dataset became a replica, which also ends the transfers of its branches. The `ranges` and
+`bytes` of `last` count what moved, whatever the outcome.
 
 The `cache` object describes the cache that all datasets share, so only a caller with
 `server-admin` gets it. Its `backend` is the `id` of the configuration file. `fills`

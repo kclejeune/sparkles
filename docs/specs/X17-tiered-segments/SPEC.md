@@ -137,12 +137,24 @@ arrives after that starts a new download. A query passes its cancellation to the
 that Rayon runs, to the preparation of its plan and to a result that is collected at once.
 A wait inside a library call without a `Control` ends only with the download. At most 16
 downloads run at the same time, each on one thread. Further readers wait for a turn on
-their own threads and can leave that wait too.
+their own threads and can leave that wait too. A read that the backend makes from inside a
+request fails instead of waiting when every turn is taken.
+
+A worker of a shared Rayon pool can run another request's job while it joins, so one
+query's controls cannot be installed there. A query called on such a worker that collects
+its whole result and can meet a cold range therefore runs in a pool of one thread of its
+own. It costs two thread starts and runs serially, and the calling worker waits for it. A
+query below an open writer, an extension callback or a view operation stays on its thread,
+and so does a cursor pulled on a Rayon worker. Both wait for a download without their
+controls, which [item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)
+tracks.
 
 `Store::tier_current_with` passes its cancellation and deadline to every remote request and
 to the waits for the writer lock and the branch fence. It checks them and the dataset's
 replication role again under the writer lock before it pins or publishes a range, so a
-cancelled transfer or a demoted dataset publishes nothing more. The caller receives the
+cancelled transfer or a demoted dataset publishes nothing more. A branch has a role of its
+own, so its transfer also checks the role of its dataset and holds that role during each
+publication. A demotion waits for the publication that is under way. The caller receives the
 ranges and bytes that moved also when the transfer fails. A range larger than the cache
 stays local, and `TierStatus` counts it as oversized.
 
@@ -160,7 +172,9 @@ task for each dataset or branch whose current generation has local ranges to mov
 waits for compactions, bulk loads and restores of the dataset, for the configured number
 of transfers and for a free task slot, and backs off after a failure. Its state follows the
 dataset and branch ids, so a rename neither loses nor repeats a transfer. The task queue
-admits a transfer only into a free slot, and never queues one. Replicas and
+admits a transfer only into a free slot, and never queues one. The scheduler lists the task
+under the lock that a restore takes to cancel transfers after it has reserved the dataset,
+so either the restore finds the task or the scheduler finds the reservation. Replicas and
 read-only servers move nothing. `GET /$/tiering/{ds}`, five metric families and the
 Storage page report the state, and only a server admin sees the shared cache. The
 [usage guide](../../USAGE.md#segment-tier) gives the file and the bucket's requirements.
