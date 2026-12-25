@@ -288,6 +288,57 @@ fn an_expired_deadline_is_a_timeout_on_every_path() {
     }
 }
 
+/// The steps of `fix` after its lint passes keep to the deadline and the cancel flag:
+/// the choice of the edits, and the parse and comparison of the documents.
+#[test]
+fn choosing_and_checking_fixes_keeps_to_the_limits() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let late = LintOptions {
+        deadline: Some(std::time::Instant::now() - std::time::Duration::from_millis(1)),
+        ..Default::default()
+    };
+    let cancelled = LintOptions {
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+        ..Default::default()
+    };
+    let none = LintOptions::default();
+    let text = "PREFIX u: <http://u/>\nASK {}";
+    let found = diags(text, Language::Sparql);
+    assert_eq!(safe_edits(&found, &none).unwrap().len(), 1);
+    let quads = [oxrdf::Quad::new(
+        oxrdf::NamedNode::new_unchecked("urn:s"),
+        oxrdf::NamedNode::new_unchecked("urn:p"),
+        oxrdf::NamedNode::new_unchecked("urn:o"),
+        oxrdf::GraphName::DefaultGraph,
+    )];
+    assert_eq!(same_data(&quads, &quads, &none), Ok(true));
+    for opts in [&late, &cancelled] {
+        assert_eq!(safe_edits(&found, opts), Err(LintError::Timeout));
+        assert_eq!(same_data(&quads, &quads, opts), Err(LintError::Timeout));
+    }
+    for (lang, text) in [
+        (Language::Sparql, "ASK {}"),
+        (Language::Turtle, "<urn:s> <urn:p> <urn:o> ."),
+        (Language::TriG, "<urn:g> { <urn:s> <urn:p> <urn:o> }"),
+        (Language::NTriples, "<urn:s> <urn:p> <urn:o> ."),
+        (Language::NQuads, "<urn:s> <urn:p> <urn:o> <urn:g> ."),
+        (
+            Language::JsonLd,
+            r#"{"@id": "urn:s", "urn:p": {"@id": "urn:o"}}"#,
+        ),
+        (Language::Shaclc, "shape <urn:s> { }"),
+    ] {
+        assert_eq!(same_meaning(text, text, lang, &none), Ok(true), "{lang:?}");
+        for opts in [&late, &cancelled] {
+            assert_eq!(
+                same_meaning(text, text, lang, opts),
+                Err(LintError::Timeout),
+                "{lang:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn positions_are_found_within_the_deadline() {
     // one 16 MiB literal with a finding at its end: placing it is a long scan

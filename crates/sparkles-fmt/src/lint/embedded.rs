@@ -673,10 +673,10 @@ pub(super) fn run(
             } else {
                 start
             };
-            let fix = d
-                .fix
-                .as_ref()
-                .and_then(|f| map_fix(f, site, &prelude, &combined));
+            let fix = match &d.fix {
+                Some(f) => map_fix(f, site, &prelude, &combined, out.opts)?,
+                None => None,
+            };
             out.report_fix(d.rule, start, end, d.message, fix);
         }
     }
@@ -685,20 +685,26 @@ pub(super) fn run(
 
 /// A fix in the query as a fix in the document, for a long string without escapes, if the
 /// edited query still means the same and the string still ends where it did.
-fn map_fix(fix: &Fix, site: &Site, prelude: &str, combined: &str) -> Option<Fix> {
+fn map_fix(
+    fix: &Fix,
+    site: &Site,
+    prelude: &str,
+    combined: &str,
+    opts: &super::LintOptions,
+) -> Result<Option<Fix>, LintError> {
     if !(site.long && site.text.plain) {
-        return None;
+        return Ok(None);
     }
     let t = &site.text;
     let mut edits: Vec<Edit> = Vec::new();
     let mut value_edits: Vec<Edit> = Vec::new();
     for e in &fix.edits {
         if e.start < prelude.len() || e.insert.contains(['\\', '"', '\'']) {
-            return None;
+            return Ok(None);
         }
         let (vs, ve) = (e.start - prelude.len(), e.end - prelude.len());
         if ve > t.value.len() {
-            return None;
+            return Ok(None);
         }
         edits.push(Edit {
             start: t.starts[vs],
@@ -715,16 +721,16 @@ fn map_fix(fix: &Fix, site: &Site, prelude: &str, combined: &str) -> Option<Fix>
     let edited = super::apply(&t.value, &value_edits);
     let delimiter: String = std::iter::repeat_n(site.quote, 3).collect();
     if edited.contains(&delimiter) || edited.ends_with(site.quote) {
-        return None;
+        return Ok(None);
     }
     let after = format!("{prelude}{edited}");
-    if !super::same_meaning(combined, &after, crate::Language::Sparql) {
-        return None;
+    if !super::same_meaning(combined, &after, crate::Language::Sparql, opts)? {
+        return Ok(None);
     }
-    Some(Fix {
+    Ok(Some(Fix {
         title: fix.title.clone(),
         edits,
-    })
+    }))
 }
 
 fn context(

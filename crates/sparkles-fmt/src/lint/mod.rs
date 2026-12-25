@@ -462,13 +462,14 @@ fn lint_embedded(
 /// Apply the safe fixes of the enabled rules, again until none is left (at most a few
 /// rounds), and lint the result. The output is refused unless it means what the input
 /// meant ([`LintError::UnsafeFix`]). A document with a syntax error is returned as it is.
+/// The deadline and the cancel flag of `opts` cover every round and the comparison.
 pub fn fix(text: &str, lang: Language, opts: &LintOptions) -> Result<Fixed, LintError> {
     let mut current = text.to_string();
     let mut applied = 0;
     let mut linted = lint(&current, lang, opts)?;
     let original = linted.diagnostics.clone();
     for _ in 0..4 {
-        let edits = safe_edits(&linted.diagnostics);
+        let edits = safe_edits(&linted.diagnostics, opts)?;
         if edits.is_empty() {
             break;
         }
@@ -476,10 +477,10 @@ pub fn fix(text: &str, lang: Language, opts: &LintOptions) -> Result<Fixed, Lint
         current = apply(&current, &edits);
         linted = lint(&current, lang, opts)?;
     }
-    if applied > 0 && !same_meaning(text, &current, lang) {
+    if applied > 0 && !same_meaning(text, &current, lang, opts)? {
         // a JSON-LD document that cannot be expanded here (it names a context by URL)
         // has no fix that could be checked, so it keeps its text
-        if lang == Language::JsonLd && jsonld_quads(text).is_none() {
+        if lang == Language::JsonLd && jsonld_quads_within(text, opts.deadline)?.is_none() {
             return Ok(Fixed {
                 text: text.to_string(),
                 applied: 0,
@@ -497,7 +498,8 @@ pub fn fix(text: &str, lang: Language, opts: &LintOptions) -> Result<Fixed, Lint
 
 /// The fixes of the safe rules among `diagnostics`, as non-overlapping edits in order.
 /// Two fixes that touch the same bytes keep the first; the next round applies the other.
-fn safe_edits(diagnostics: &[Diagnostic]) -> Vec<Edit> {
+/// Each fix is compared with the edits before it, so the clock is read for each.
+fn safe_edits(diagnostics: &[Diagnostic], opts: &LintOptions) -> Result<Vec<Edit>, LintError> {
     let mut edits: Vec<Edit> = Vec::new();
     for d in diagnostics {
         let (Some(f), Some(r)) = (&d.fix, rule(d.rule)) else {
@@ -506,6 +508,7 @@ fn safe_edits(diagnostics: &[Diagnostic]) -> Vec<Edit> {
         if !r.safe_fix {
             continue;
         }
+        opts.check()?;
         let mut fe = f.edits.clone();
         fe.sort_by_key(|e| e.start);
         let clashes = fe.iter().any(|e| {
@@ -518,7 +521,7 @@ fn safe_edits(diagnostics: &[Diagnostic]) -> Vec<Edit> {
         }
     }
     edits.sort_by_key(|e| e.start);
-    edits
+    Ok(edits)
 }
 
 /// `text` with `edits` (sorted, not overlapping) applied.
@@ -560,21 +563,6 @@ thread_local! {
     static EXPANDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The dataset of a JSON-LD document, expanded without fetching anything (relative IRIs
-/// resolve against a synthetic base); `None` when it cannot be, for example because a
-/// context is given by URL.
-fn jsonld_quads(text: &str) -> Option<Vec<oxrdf::Quad>> {
-    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    #[cfg(test)]
-    EXPANDED.with(|e| e.set(e.get() + body.len()));
-    oxjsonld::JsonLdParser::new()
-        .with_base_iri(crate::check::graph::RDF_BASE)
-        .ok()?
-        .for_slice(body)
-        .collect::<Result<_, _>>()
-        .ok()
-}
-
 /// Stream the expansion of a JSON-LD document to `each`, quad by quad, with the deadline
 /// checked every 1,024 quads and at the end. `Ok(false)` when the document cannot be
 /// expanded here.
@@ -604,7 +592,9 @@ fn jsonld_stream(
     Ok(true)
 }
 
-/// [`jsonld_quads`] within the deadline.
+/// The dataset of a JSON-LD document, expanded within the deadline and without fetching
+/// anything (relative IRIs resolve against a synthetic base); `None` when it cannot be,
+/// for example because a context is given by URL.
 fn jsonld_quads_within(
     text: &str,
     deadline: Option<Instant>,
@@ -614,20 +604,28 @@ fn jsonld_quads_within(
 }
 
 /// Whether `a` and `b` are isomorphic, by the bounded comparison: an answer the budget
-/// cannot reach counts as a difference.
-fn same_data(a: &[oxrdf::Quad], b: &[oxrdf::Quad]) -> bool {
-    crate::check::graph::isomorphic_bounded(a, b, None) == Ok(Some(true))
+/// cannot reach counts as a difference. `Err(Timeout)` once the deadline has passed.
+fn same_data(a: &[oxrdf::Quad], b: &[oxrdf::Quad], opts: &LintOptions) -> Result<bool, LintError> {
+    opts.check()?;
+    let same = crate::check::graph::isomorphic_bounded(a, b, opts.deadline)
+        .map_err(|_| LintError::Timeout)?;
+    Ok(same == Some(true))
 }
 
 /// Whether `a` and `b` parse to the same algebra (SPARQL) or isomorphic data. A prefix
 /// that is undeclared in either is declared for both parses, as the lint does, so a
-/// document with an `undefined-prefix` finding can still be fixed.
-fn same_meaning(a: &str, b: &str, lang: Language) -> bool {
-    match lang {
+/// document with an `undefined-prefix` finding can still be fixed. The deadline and the
+/// cancel flag are checked between the parses and within the comparison of data.
+fn same_meaning(a: &str, b: &str, lang: Language, opts: &LintOptions) -> Result<bool, LintError> {
+    opts.check()?;
+    let same = match lang {
         Language::Sparql => {
             let ta = lex(a, LexMode::Sparql);
             match crate::check::sparql_reference(a, &ta) {
-                Ok(r) => crate::check::sparql_equivalent(&r, b).is_ok(),
+                Ok(r) => {
+                    opts.check()?;
+                    crate::check::sparql_equivalent(&r, b).is_ok()
+                }
                 Err(_) => false,
             }
         }
@@ -639,18 +637,21 @@ fn same_meaning(a: &str, b: &str, lang: Language) -> bool {
                     undeclared.push(l);
                 }
             }
-            match (
-                turtle_quads(a, trig, &undeclared),
-                turtle_quads(b, trig, &undeclared),
-            ) {
-                (Ok(qa), Ok(qb)) => same_data(&masked(qa), &masked(qb)),
+            let qa = turtle_quads(a, trig, &undeclared);
+            opts.check()?;
+            match (qa, turtle_quads(b, trig, &undeclared)) {
+                (Ok(qa), Ok(qb)) => same_data(&masked(qa), &masked(qb), opts)?,
                 _ => false,
             }
         }
-        Language::JsonLd => match (jsonld_quads(a), jsonld_quads(b)) {
-            (Some(qa), Some(qb)) => same_data(&qa, &qb),
-            _ => false,
-        },
+        Language::JsonLd => {
+            let qa = jsonld_quads_within(a, opts.deadline)?;
+            opts.check()?;
+            match (qa, jsonld_quads_within(b, opts.deadline)?) {
+                (Some(qa), Some(qb)) => same_data(&qa, &qb, opts)?,
+                _ => false,
+            }
+        }
         Language::Shaclc => {
             let mut undeclared = shaclc::undeclared_labels(a, &lex(a, LexMode::Shaclc));
             for l in shaclc::undeclared_labels(b, &lex(b, LexMode::Shaclc)) {
@@ -658,16 +659,24 @@ fn same_meaning(a: &str, b: &str, lang: Language) -> bool {
                     undeclared.push(l);
                 }
             }
-            match (shaclc::quads(a, &undeclared), shaclc::quads(b, &undeclared)) {
-                (Ok(qa), Ok(qb)) => same_data(&qa, &qb),
+            let qa = shaclc::quads(a, &undeclared);
+            opts.check()?;
+            match (qa, shaclc::quads(b, &undeclared)) {
+                (Ok(qa), Ok(qb)) => same_data(&qa, &qb, opts)?,
                 _ => false,
             }
         }
-        _ => match crate::check::graph::rdf_reference(a, lang) {
-            Ok(r) => crate::check::graph::rdf_equivalent(&r, b).is_ok(),
-            Err(_) => false,
-        },
-    }
+        Language::NTriples | Language::NQuads => {
+            let qa = crate::check::graph::parse(a, lang);
+            opts.check()?;
+            match (qa, crate::check::graph::parse(b, lang)) {
+                (Ok(qa), Ok(qb)) => same_data(&qa, &qb, opts)?,
+                _ => false,
+            }
+        }
+    };
+    opts.check()?;
+    Ok(same)
 }
 
 // ------------------------------------------------------------------ pipeline ------

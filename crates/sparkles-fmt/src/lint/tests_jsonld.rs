@@ -357,8 +357,9 @@ fn json_ld_fixes_compare_the_whole_dataset() {
     // a query literal is part of the dataset: JSON-LD's query literals never get edits
     let a = r#"{"@id": "urn:s", "http://www.w3.org/ns/shacl#select": "SELECT * {}"}"#;
     let b = r#"{"@id": "urn:s", "http://www.w3.org/ns/shacl#select": "SELECT * { }"}"#;
-    assert!(!same_meaning(a, b, Language::JsonLd));
-    assert!(same_meaning(a, a, Language::JsonLd));
+    let same = |a, b| same_meaning(a, b, Language::JsonLd, &LintOptions::default()).unwrap();
+    assert!(!same(a, b));
+    assert!(same(a, a));
 }
 
 const BAD_QUERY: &str = "SELECT $this { FILTER(?bad) }";
@@ -622,7 +623,7 @@ fn a_probe_skips_expansion_when_the_remaining_time_is_too_short() {
         start: at,
         end,
     };
-    let quads = jsonld_quads(&doc).unwrap();
+    let quads = jsonld_quads_within(&doc, None).unwrap().unwrap();
     let target = quads
         .iter()
         .find(|q| q.predicate.as_str() == "http://www.w3.org/ns/shacl#select")
