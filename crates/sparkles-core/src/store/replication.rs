@@ -1679,6 +1679,7 @@ impl Store {
         let EnvelopeVariant::BulkCopy { commit, .. } = &env.variant else {
             return Err(Error::Invalid("expected BulkCopy envelope".into()));
         };
+        check_main_branch(env)?;
         let head = self.head_commit();
         let expected_origin = self.origin_dataset_id(commit.seq);
         if env.dataset_id != expected_origin {
@@ -1711,6 +1712,7 @@ impl Store {
             )));
         }
         let rep = self.replication.lock();
+        check_next_stream_pos(rep.file.applied_stream_pos, env.stream_pos, commit.seq)?;
         let expected_parent = match rep.file.last_hash_bytes()? {
             Some(h) => h,
             None if head.seq == 0 => [0u8; 32],
@@ -1742,17 +1744,33 @@ impl Store {
         if commits.is_empty() {
             return Ok(self.head_commit().seq);
         }
-        let mut prev_hash = self
-            .replication
-            .lock()
-            .file
-            .last_hash_bytes()?
-            .unwrap_or([0u8; 32]);
+        let head_seq = self.head_commit().seq;
+        let (mut stream_pos, mut prev_hash) = {
+            let rep = self.replication.lock();
+            (
+                rep.file.applied_stream_pos,
+                rep.file.last_hash_bytes()?.unwrap_or([0u8; 32]),
+            )
+        };
         let mut envelopes = Vec::with_capacity(commits.len());
         for rc in commits {
             let origin_id = self.origin_dataset_id(rc.commit.seq);
-            let env =
-                ReplicationEnvelope::data_commit(origin_id, rc.commit.seq, prev_hash, rc.clone());
+            let pos = if rc.commit.seq > head_seq {
+                // Settings records take positions of their own, so a new commit follows the
+                // durable cursor and its position is not its commit sequence.
+                stream_pos = stream_pos.checked_add(1).ok_or_else(|| {
+                    Error::Conflict("replication stream position is exhausted".into())
+                })?;
+                stream_pos
+            } else if stream_pos == head_seq {
+                rc.commit.seq
+            } else {
+                return Err(Error::Conflict(format!(
+                    "retried commit {} has no known streamPos on a stream with settings records; apply its original envelope",
+                    rc.commit.seq
+                )));
+            };
+            let env = ReplicationEnvelope::data_commit(origin_id, pos, prev_hash, rc.clone());
             prev_hash = env.record_hash;
             envelopes.push(env);
         }
@@ -1855,6 +1873,7 @@ impl Store {
 
         for env in envelopes {
             env.verify()?;
+            check_main_branch(env)?;
             if env.format != REPLICATION_RECORD_FORMAT {
                 return Err(Error::Unsupported(format!(
                     "replication-record format {} is not supported",
@@ -1981,12 +2000,7 @@ impl Store {
                             rc.commit.seq
                         )));
                     }
-                    if env.stream_pos <= working_stream_pos {
-                        return Err(Error::Conflict(format!(
-                            "replicated streamPos regression at commit {}: streamPos {} <= {}",
-                            rc.commit.seq, env.stream_pos, working_stream_pos
-                        )));
-                    }
+                    check_next_stream_pos(working_stream_pos, env.stream_pos, rc.commit.seq)?;
 
                     // Strict recordHash chain verification (no zero-parent bypass!).
                     let expected_parent = match working_last_hash {
@@ -3405,6 +3419,30 @@ impl Store {
     pub fn set_primary_ref(&self, primary: PrimaryRef) -> Result<()> {
         self.set_role_with_transition(Role::Replica { primary }, Some("follow"))
     }
+}
+
+/// Refuse a record that does not take the position right after the durable cursor. A
+/// position that skips ahead names a record this replica never received, even when its
+/// parent hash happens to match.
+fn check_next_stream_pos(applied: u64, found: u64, seq: u64) -> Result<()> {
+    if applied.checked_add(1) == Some(found) {
+        return Ok(());
+    }
+    Err(Error::Conflict(format!(
+        "replicated streamPos gap at commit {seq}: the record after streamPos {applied} is expected, got {found}"
+    )))
+}
+
+/// Format 1 streams main only, whose branch id is the originating dataset id. The parsers
+/// set it so, and this covers an envelope built by a library caller.
+fn check_main_branch(env: &ReplicationEnvelope) -> Result<()> {
+    if env.branch_id == env.dataset_id {
+        return Ok(());
+    }
+    Err(Error::Diverged(format!(
+        "replication-record format 1 at streamPos {} names branch {}, expected main {}",
+        env.stream_pos, env.branch_id, env.dataset_id
+    )))
 }
 
 /// Validate a proposed `(new_id, new_lineage)` transition against a replica's current

@@ -9,7 +9,7 @@ use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::patch::PatchWriter;
 use sparkles_core::replication::{
     CAPTURE_MANIFEST_FORMAT, CaptureCommitInfo, CaptureDatasetInfo, CaptureFileEntry,
-    CaptureManifest, LineageCheck, LineageEntry, PendingBatch, PendingBatchEntry,
+    CaptureManifest, EnvelopeVariant, LineageCheck, LineageEntry, PendingBatch, PendingBatchEntry,
     PendingGenerationAdoption, PendingLineageAdoption, PendingPromotion, PrimaryRef,
     REPLICATION_FORMAT, REPLICATION_RECORD_FORMAT, ReplicatedCommit, ReplicationEnvelope, Role,
     check_lineage, compute_envelope_hash, hex_encode, read_envelopes, read_replication_file,
@@ -2338,4 +2338,133 @@ fn same_head_adoption_between_two_pulls_fails_the_open_history_cursor() {
         "{error}"
     );
     assert!(seen <= FIRST, "{seen}");
+}
+
+/// A replica cloned from an empty primary, with `n` commits already on the primary and
+/// their chained envelopes.
+fn replica_with_envelopes(dir: &Path, n: u64) -> (Store, Store, Vec<ReplicationEnvelope>) {
+    let primary = Store::open(&dir.join("primary"), StoreOptions::default()).unwrap();
+    let replica = clone_via_capture(&primary, &dir.join("replica"));
+    replica
+        .set_role(Role::Replica {
+            primary: primary_ref(),
+        })
+        .unwrap();
+    let mut parent = [0u8; 32];
+    let envelopes = (1..=n)
+        .map(|seq| {
+            insert_quad(&primary, &quad(&format!("s{seq}"), "p", "v"), None);
+            let env = build_envelope_from_primary(&primary, seq, parent);
+            parent = env.record_hash;
+            env
+        })
+        .collect();
+    (primary, replica, envelopes)
+}
+
+fn data_of(env: &ReplicationEnvelope) -> ReplicatedCommit {
+    match &env.variant {
+        EnvelopeVariant::DataCommit(rc) => rc.clone(),
+        other => panic!("expected a data commit, got {other:?}"),
+    }
+}
+
+/// A record whose hash is valid and whose parent matches, but whose position skips one,
+/// names a record the replica never received. Data and bulk records are both refused.
+#[test]
+fn reject_position_holes() {
+    let dir = TempDir::new().unwrap();
+    let (primary, replica, envs) = replica_with_envelopes(dir.path(), 2);
+    let id = primary.dataset_id();
+    replica.apply_replicated_envelopes(&envs[..1]).unwrap();
+
+    let jump = ReplicationEnvelope::data_commit(id, 3, envs[0].record_hash, data_of(&envs[1]));
+    jump.verify().unwrap();
+    let before = replica.replication_file();
+    assert!(matches!(
+        replica.apply_replicated_envelopes(&[jump]),
+        Err(Error::Conflict(_))
+    ));
+    // A hole inside one page refuses the whole page.
+    let settings =
+        ReplicationEnvelope::settings_update(id, 2, envs[0].record_hash, "t".into(), vec![]);
+    let hole = ReplicationEnvelope::data_commit(id, 4, settings.record_hash, data_of(&envs[1]));
+    assert!(matches!(
+        replica.apply_replicated_envelopes(&[settings.clone(), hole]),
+        Err(Error::Conflict(_))
+    ));
+
+    let rc = data_of(&envs[1]);
+    let bulk = |pos| {
+        let mut info = rc.commit;
+        info.bulk = true;
+        ReplicationEnvelope::bulk_copy(
+            id,
+            pos,
+            envs[0].record_hash,
+            info,
+            rc.next_bnode,
+            None,
+            None,
+        )
+    };
+    assert!(matches!(
+        replica.validate_bulk_copy_envelope(&bulk(3)),
+        Err(Error::Conflict(_))
+    ));
+    replica.validate_bulk_copy_envelope(&bulk(2)).unwrap();
+    assert_eq!(replica.replication_file(), before);
+    assert_eq!(replica.head_commit().seq, 1);
+
+    // A page that carries settings between data commits stays valid.
+    let next = ReplicationEnvelope::data_commit(id, 3, settings.record_hash, data_of(&envs[1]));
+    assert_eq!(
+        replica
+            .apply_replicated_envelopes(&[settings, next])
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn format_1_records_name_main_only() {
+    let dir = TempDir::new().unwrap();
+    let (_primary, replica, envs) = replica_with_envelopes(dir.path(), 1);
+    let mut env = envs[0].clone();
+    env.branch_id = uuid::Uuid::from_u128(7);
+    env.record_hash = sparkles_core::replication::compute_envelope_hash(
+        env.format,
+        env.dataset_id,
+        env.branch_id,
+        env.stream_pos,
+        env.parent_record_hash,
+        &env.variant,
+    );
+    env.verify().unwrap();
+    assert!(matches!(
+        replica.apply_replicated_envelopes(&[env]),
+        Err(Error::Diverged(_))
+    ));
+    assert_eq!(replica.head_commit().seq, 0);
+}
+
+/// `apply_replicated` positions a fresh commit after the durable cursor, which settings
+/// records move past the commit sequence.
+#[test]
+fn unpositioned_apply_follows_a_mixed_cursor() {
+    let dir = TempDir::new().unwrap();
+    let (primary, replica, envs) = replica_with_envelopes(dir.path(), 2);
+    let id = primary.dataset_id();
+    let settings = ReplicationEnvelope::settings_update(id, 1, [0; 32], "t".into(), vec![]);
+    let first = ReplicationEnvelope::data_commit(id, 2, settings.record_hash, data_of(&envs[0]));
+    replica
+        .apply_replicated_envelopes(&[settings, first])
+        .unwrap();
+    assert_eq!(replica.apply_replicated(&[data_of(&envs[1])]).unwrap(), 2);
+    assert_eq!(replica.replication_file().applied_stream_pos, 3);
+    // The retry cannot be positioned from its sequence.
+    assert!(matches!(
+        replica.apply_replicated(&[data_of(&envs[1])]),
+        Err(Error::Conflict(_))
+    ));
 }
