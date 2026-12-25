@@ -79,8 +79,8 @@
   and the predicted remaining time, and prints occasional lines when standard error is not
   a terminal. The new `--quiet` flag turns this off. On a terminal and with `--quiet`, the
   loader's own informational messages are hidden unless `RUST_LOG` asks for them.
-- Graph Store writes and uploads that load for more than one second appear in `/$/tasks` as
-  `load` tasks. Tasks have the new optional fields `phase` and `estimatedRemainingMs`.
+- Graph Store writes and uploads whose load has not ended after one second appear in
+  `/$/tasks` as `load` tasks, also while they wait for another writer. Tasks have the new optional fields `phase` and `estimatedRemainingMs`.
 - The web console shows the percentage, the phase and the predicted remaining time of an
   upload while the server loads it, and in its task lists.
 - Added `WriteOptions::load_progress`, `task::LoadObserver`, `Store::load_with_control` and
@@ -4760,6 +4760,10 @@ clients matching the response union exhaustively need to handle that variant.
 Persisted query handlers use `describe.json` format 2. Built-in modes retain format 1.
 Rust callers that construct query or write options exhaustively must supply
 the new handler or bulk preview limit, or use the defaults.
+
+`sparkles::guard::WriteOptions` has the new public field `load_progress`. Rust callers
+that construct the struct with every field must set it to `None` or use
+`..Default::default()`.
 
 The local forms of `branch relink` and `clone` still take `--loc`. Remote relink
 takes `--server` with `--dataset`, and archive import takes `--from-archive`.

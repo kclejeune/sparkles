@@ -277,7 +277,11 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         "estimatedRemainingMs": int().min(0) => "The predicted time until a running load ends. Absent while there is no estimate.",
         "message": string(),
         *"cancellable": boolean(),
-        "detail": any_obj() => "A typed result, for task kinds that have one.",
+        "detail": obj(&[], json!({
+            "requestId": string().desc("The `X-Request-Id` of the request that waits for a `load` task."),
+            "branch": string().desc("The branch that a `load` task writes to."),
+            "branchId": uuid().desc("The id of that branch."),
+        })).open_obj() => "The task's typed detail or result, whose members depend on `kind`.",
         "taskId": string(),
         "task": string(),
         "started": string(),

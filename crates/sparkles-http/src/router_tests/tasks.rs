@@ -203,6 +203,16 @@ async fn a_long_upload_is_listed_as_a_load() {
     let writer = ds.store.write();
     let waiting = upload("long");
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The writer is still held, so the load has nothing to report yet. The short upload
+    // ended more than a second ago and is not listed.
+    let tasks = get(&s.app, "/$/tasks").await.json();
+    let [task] = tasks.as_array().unwrap().as_slice() else {
+        panic!("{tasks}");
+    };
+    assert_eq!(task["state"], "running");
+    assert_eq!(task["detail"]["requestId"], "long");
+    assert_eq!(task["detail"]["branch"], "main");
+    assert!(!waiting.is_finished());
     drop(writer);
     let r = waiting.await.unwrap();
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());

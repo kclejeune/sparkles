@@ -35106,7 +35106,23 @@
             "type": "string"
           },
           "detail": {
-            "description": "A typed result, for task kinds that have one.",
+            "additionalProperties": true,
+            "description": "The task's typed detail or result, whose members depend on `kind`.",
+            "properties": {
+              "branch": {
+                "description": "The branch that a `load` task writes to.",
+                "type": "string"
+              },
+              "branchId": {
+                "description": "The id of that branch.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "requestId": {
+                "description": "The `X-Request-Id` of the request that waits for a `load` task.",
+                "type": "string"
+              }
+            },
             "type": "object"
           },
           "estimatedRemainingMs": {

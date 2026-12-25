@@ -991,12 +991,13 @@ finished ones. An automatic compaction starts only when a slot is free, and neve
 
 ### Load progress
 
-A Graph Store `PUT` or `POST` or an upload that has loaded for more than one second is
-listed as a `load` task until the request ends. A shorter load and a dry run are not
-listed. The task does not use a task slot and is not cancellable through the task list,
-since closing the request cancels the load. Its `detail.requestId` is the request's
-`X-Request-Id`, so a client that sends a unique ID can find its own load while it waits
-for the response. Anyone who can read the whole branch sees the task.
+A Graph Store `PUT` or `POST` or an upload whose load has not ended after one second is
+listed as a `load` task. That second includes the wait for another writer. A shorter load
+and a dry run are not listed. The task does not use a task slot and is not cancellable through the task list,
+since closing the request cancels the load. Its `detail` names the `branch` and `branchId`
+that the load writes to, and `requestId` is the request's `X-Request-Id`. A client that
+sends a unique ID can find its own load while it waits for the response. The server does
+not check that IDs are unique, so the client should compare the dataset and the branch too. Anyone who can read the whole branch sees the task.
 
 `progress` never decreases during a load. A bulk load goes through the phases `parsing`,
 `vocabulary`, `sorting`, `indexing` and `writing`, and a load that commits as a

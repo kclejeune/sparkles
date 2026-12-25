@@ -15425,8 +15425,20 @@ export interface components {
             cancellable: boolean;
             /** @description Empty for a server-wide task. */
             dataset: string;
-            /** @description A typed result, for task kinds that have one. */
-            detail?: Record<string, never>;
+            /** @description The task's typed detail or result, whose members depend on `kind`. */
+            detail?: {
+                /** @description The branch that a `load` task writes to. */
+                branch?: string;
+                /**
+                 * Format: uuid
+                 * @description The id of that branch.
+                 */
+                branchId?: string;
+                /** @description The `X-Request-Id` of the request that waits for a `load` task. */
+                requestId?: string;
+            } & {
+                [key: string]: unknown;
+            };
             /** @description The predicted time until a running load ends. Absent while there is no estimate. */
             estimatedRemainingMs?: number;
             finished?: string;

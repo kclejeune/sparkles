@@ -3,8 +3,8 @@
 use super::{AppState, Dataset, Task, TaskHandle, finish, now, task_state};
 use parking_lot::Mutex;
 use sparkles::task::{LoadObserver, LoadProgress};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// A load that ends sooner is never listed, so small writes do not push the finished
@@ -15,9 +15,14 @@ const LIST_AFTER: Duration = Duration::from_secs(1);
 pub const LOAD_TASK: &str = "load";
 
 /// The task of a load that runs inside its request, such as an upload. The load becomes a
-/// `load` task once it has run for a second, and the task ends with the load. It cannot be
-/// cancelled through the task list, since closing the request cancels it.
-pub struct LoadTask(Arc<Inner>);
+/// `load` task once a second has passed, whether or not it has reported anything, since it
+/// can wait for the writer that long. The task ends with the load. It cannot be cancelled
+/// through the task list, since closing the request cancels it.
+pub struct LoadTask {
+    inner: Arc<Inner>,
+    /// lists the load when it falls due
+    timer: Option<tokio::task::AbortHandle>,
+}
 
 struct Inner {
     state: Arc<AppState>,
@@ -27,40 +32,60 @@ struct Inner {
     branch: (String, uuid::Uuid),
     request_id: Option<String>,
     started_at: String,
-    /// set once the load is listed
-    listed: Mutex<Option<TaskHandle>>,
+    entry: Mutex<Entry>,
+}
+
+/// Where the load is in the task list.
+enum Entry {
+    /// not listed yet, with its last report
+    Pending(Option<LoadProgress>),
+    Listed(TaskHandle),
+    /// the load has ended, so it is not listed any more
+    Ended,
 }
 
 impl LoadTask {
     /// The task of a load into `ds` for the request `request_id`, which the task's detail
     /// names, so that a client that chose the id can tell its own load from others.
+    /// Outside a Tokio runtime there is no timer, and only a report lists the load.
     pub fn new(state: &Arc<AppState>, ds: &Dataset, request_id: Option<&str>) -> LoadTask {
-        LoadTask(Arc::new(Inner {
+        let inner = Arc::new(Inner {
             state: state.clone(),
             dataset: ds.name.clone(),
             dataset_id: ds.store.owner_dataset_id(),
             branch: (ds.branch_name(), ds.store.branch_id()),
             request_id: request_id.map(str::to_owned),
             started_at: now(),
-            listed: Mutex::new(None),
-        }))
+            entry: Mutex::new(Entry::Pending(None)),
+        });
+        let timer = tokio::runtime::Handle::try_current().ok().map(|runtime| {
+            let due: Weak<Inner> = Arc::downgrade(&inner);
+            let list = async move {
+                tokio::time::sleep(LIST_AFTER).await;
+                if let Some(inner) = due.upgrade() {
+                    inner.due();
+                }
+            };
+            runtime.spawn(list).abort_handle()
+        });
+        LoadTask { inner, timer }
     }
 
     /// Reports the progress of the load to the task.
     pub fn observer(&self) -> LoadObserver {
-        let inner = self.0.clone();
+        let inner = self.inner.clone();
         LoadObserver::new(move |p| inner.report(p))
     }
 
     /// Report `p` to the task, listing it first when the load has run long enough.
     pub fn report(&self, p: &LoadProgress) {
-        self.0.report(p);
+        self.inner.report(p);
     }
 
     /// End the task with the number of quads read, or with the error. The error's text
     /// can quote the loaded data, so the task only says that the load failed.
     pub fn finish(self, result: Result<u64, &sparkles::Error>) {
-        self.0.finish(match result {
+        self.inner.finish(match result {
             Ok(n) => Ok(format!("loaded {n} quads")),
             Err(sparkles::Error::Cancelled) => Err(sparkles::Error::Cancelled.into()),
             Err(_) => Err(anyhow::anyhow!("load failed")),
@@ -70,22 +95,39 @@ impl LoadTask {
 
 impl Drop for LoadTask {
     fn drop(&mut self) {
-        // Nothing is listed any more after an explicit `finish`.
-        self.0.finish(Err(anyhow::anyhow!("load failed")));
+        if let Some(timer) = &self.timer {
+            timer.abort();
+        }
+        // This does nothing after an explicit `finish`.
+        self.inner.finish(Err(anyhow::anyhow!("load failed")));
     }
 }
 
 impl Inner {
     fn report(&self, p: &LoadProgress) {
-        let mut listed = self.listed.lock();
-        if listed.is_none() {
+        let mut entry = self.entry.lock();
+        if let Entry::Pending(last) = &mut *entry {
             if p.elapsed < LIST_AFTER || p.phase == sparkles::task::LoadPhase::Done {
+                *last = Some(p.clone());
                 return;
             }
-            *listed = Some(self.list());
+            *entry = Entry::Listed(self.list());
         }
-        if let Some(task) = &*listed {
+        if let Entry::Listed(task) = &*entry {
             task.load_progress(p, 0.0, 1.0);
+        }
+    }
+
+    /// The load has run for long enough to be listed.
+    fn due(&self) {
+        let mut entry = self.entry.lock();
+        if let Entry::Pending(last) = &mut *entry {
+            let last = last.take();
+            let task = self.list();
+            if let Some(p) = &last {
+                task.load_progress(p, 0.0, 1.0);
+            }
+            *entry = Entry::Listed(task);
         }
     }
 
@@ -105,10 +147,7 @@ impl Inner {
             phase: None,
             estimated_remaining_ms: None,
             cancellable: false,
-            detail: self
-                .request_id
-                .as_ref()
-                .map(|id| serde_json::json!({ "requestId": id })),
+            detail: Some(self.detail()),
             cancel: cancel.clone(),
             branches: vec![self.branch.clone()],
             dataset_id: Some(self.dataset_id),
@@ -120,8 +159,19 @@ impl Inner {
         }
     }
 
+    /// The branch is named here because `dataset` leaves it out.
+    fn detail(&self) -> serde_json::Value {
+        let (branch, branch_id) = &self.branch;
+        let mut detail = serde_json::json!({ "branch": branch, "branchId": branch_id });
+        if let Some(id) = &self.request_id {
+            detail["requestId"] = id.as_str().into();
+        }
+        detail
+    }
+
     fn finish(&self, result: anyhow::Result<String>) {
-        if let Some(task) = self.listed.lock().take() {
+        let entry = std::mem::replace(&mut *self.entry.lock(), Entry::Ended);
+        if let Entry::Listed(task) = entry {
             finish(&self.state.tasks, &task.id, result);
         }
     }
@@ -169,6 +219,8 @@ mod tests {
         assert_eq!(json["message"], "indexing · 1.2M quads");
         assert_eq!(json["estimatedRemainingMs"], 14_000);
         assert_eq!(json["detail"]["requestId"], "r1");
+        assert_eq!(json["detail"]["branch"], "main");
+        assert_eq!(json["detail"]["branchId"], ds.store.branch_id().to_string());
         assert_eq!(json["cancellable"], false);
         assert!((json["progress"].as_f64().unwrap() - 0.7).abs() < 1e-6);
 
@@ -191,6 +243,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_load_that_reports_nothing_is_listed_until_it_ends() {
+        let (_dir, state, ds) = server();
+        let short = LoadTask::new(&state, &ds, Some("short"));
+        let dropped = LoadTask::new(&state, &ds, Some("dropped"));
+        let waiting = LoadTask::new(&state, &ds, Some("waiting"));
+        waiting.report(&progress(LoadPhase::Parsing, 0.0, 0, None));
+        let late = waiting.observer();
+        short.finish(Ok(1));
+        drop(dropped);
+        tokio::time::sleep(LIST_AFTER + Duration::from_millis(300)).await;
+        {
+            let tasks = state.tasks.lock();
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].state, task_state::RUNNING);
+            assert_eq!(tasks[0].phase.as_deref(), Some("parsing"));
+            assert_eq!(tasks[0].detail.as_ref().unwrap()["requestId"], "waiting");
+        }
+        waiting.finish(Ok(2));
+        drop(late);
+        let tasks = state.tasks.lock();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].state, task_state::DONE);
+    }
+
+    #[test]
+    fn a_load_that_has_ended_is_not_listed_by_a_late_timer_or_report() {
+        let (_dir, state, ds) = server();
+        let task = LoadTask::new(&state, &ds, None);
+        let inner = task.inner.clone();
+        task.finish(Ok(0));
+        inner.due();
+        inner.report(&progress(LoadPhase::Writing, 0.9, 5, None));
+        assert!(state.tasks.lock().is_empty());
+    }
+
     #[test]
     fn a_failed_load_does_not_quote_its_error() {
         let (_dir, state, ds) = server();
@@ -205,7 +293,7 @@ mod tests {
             let last = tasks.last().unwrap();
             assert_eq!(last.state, end);
             assert!(!last.message.as_deref().unwrap().contains("secret"));
-            assert!(last.detail.is_none());
+            assert!(last.detail.as_ref().unwrap().get("requestId").is_none());
         }
         // A panic in the load drops the task.
         let task = LoadTask::new(&state, &ds, None);
