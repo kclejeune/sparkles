@@ -199,6 +199,22 @@ impl<'a> Batch<'a> {
         self.clear();
         Ok(added.is_some())
     }
+
+    /// End a group at a row whose arguments failed. The rows before it had already
+    /// reached the accumulator, so it receives them, and an accumulator that defers its
+    /// work finishes it, because a fatal error of either still ends the query.
+    fn settle(&mut self, owned: &mut OwnedAccumulator<'a>) -> Result<()> {
+        if !self.flush(owned)? {
+            return Ok(());
+        }
+        let context = AggregateContext {
+            scalar: ScalarContext { ctx: self.ctx },
+            retained: &owned.retained,
+        };
+        let accumulator = owned.inner.as_mut().expect("the group's accumulator");
+        dispatch(self.ctx, || accumulator.settle(&context))?;
+        Ok(())
+    }
 }
 
 pub(super) fn aggregate(
@@ -286,9 +302,9 @@ fn aggregate_inner(
                 ids.push(value.into_id(ctx));
             }
         }
-        if failed {
+        if failed && !domain_error {
             domain_error = true;
-            batch.clear();
+            batch.settle(&mut owned)?;
         }
         if domain_error {
             continue;
@@ -313,7 +329,7 @@ fn aggregate_inner(
         };
         let Some((terms, bytes, credit)) = decoded else {
             domain_error = true;
-            batch.clear();
+            batch.settle(&mut owned)?;
             continue;
         };
         for term in &terms {

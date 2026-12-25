@@ -273,6 +273,29 @@ fn an_error_releases_the_group() {
     assert!(total.groups.lock().unwrap().is_empty());
 }
 
+/// The batch it holds back had been added before the argument failed.
+#[test]
+fn a_failed_argument_delivers_the_rows_before_it() {
+    let ds = dataset(0);
+    let text = "SELECT (AGG <urn:test:total>(?v) AS ?t) { VALUES ?v { 1 2 UNDEF 3 } }";
+    let total = Total::default();
+    assert_eq!(
+        run(&ds, text, Double::default(), total.clone(), 1).unwrap(),
+        [[None]]
+    );
+    assert_eq!(
+        *total.events.lock().unwrap(),
+        [Event::Rows(2), Event::Discard]
+    );
+    assert!(total.groups.lock().unwrap().is_empty());
+    let total = Total {
+        fail: true,
+        ..Default::default()
+    };
+    let error = run(&ds, text, Double::default(), total.clone(), 1).unwrap_err();
+    assert!(error.to_string().contains("boom"), "{error}");
+}
+
 #[test]
 fn a_failure_is_bounded_and_printable() {
     let failure = CallbackFailure::new(&format!("a\nb{}", "x".repeat(1000)));

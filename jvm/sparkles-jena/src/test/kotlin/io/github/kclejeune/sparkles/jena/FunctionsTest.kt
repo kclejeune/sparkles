@@ -163,6 +163,8 @@ class FunctionsTest {
             assertEquals(listOf(null), text("SELECT (AGG <$join>(?a, ?b) AS ?r) { VALUES (?a ?b) {} }"))
             assertEquals(listOf(null), text("SELECT (AGG <urn:test:one>(?a) AS ?r) { VALUES ?a { 'x' 'bad' } }"))
             assertThrows(SparklesInvalidException::class.java) { text("SELECT (AGG <urn:test:one>(?a) AS ?r) { VALUES ?a { 'x' 'fatal' } }") }
+            // The solutions before a failed argument have reached the accumulator.
+            assertThrows(SparklesInvalidException::class.java) { text("SELECT (AGG <urn:test:one>(?a) AS ?r) { VALUES ?a { 'fatal' UNDEF } }") }
             assertThrows(SparklesInvalidException::class.java) { text("SELECT (AGG <$join>(?a) AS ?r) { $values }") }
             assertEquals(0, open.get(), "every accumulator is closed")
             assertEquals(0, ds.stats().fallbackQueries)

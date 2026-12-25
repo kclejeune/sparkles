@@ -105,11 +105,15 @@ worker pool. The engine does not merge equal argument rows, since a volatile fun
 answer them differently.
 
 Input batches and decoded output batches have both row and byte ceilings. The byte
-ceiling is 1 MiB. One argument row whose terms exceed it, or one returned term that
-exceeds it, aborts the query in the same way as an exhausted budget. It is not an
-expression error that leaves a BIND variable unbound, because the row never reaches
-the callback and its answer is unknown. Like other fatal failures, it prevents an
-enclosing write transaction from committing.
+ceiling is 1 MiB. An input batch ends before it would exceed the ceiling. The size of an
+output batch is known only after the function has run, and a volatile function cannot be
+called again for the same rows, so results that exceed the ceiling together end the
+query before any of them is interned. A Rust function with large results lowers
+`batch_rows`. One argument row whose terms exceed it, or one returned term that exceeds
+it, aborts the query in the same way as an exhausted budget. It is not an expression
+error that leaves a BIND variable unbound, because the row never reaches the callback
+and its answer is unknown. Like other fatal failures, it prevents an enclosing write
+transaction from committing.
 
 The engine charges input and output terms and retained property-function buffers
 against the query budget before exposing them to another operator. Accumulators charge
@@ -356,23 +360,28 @@ Registered scalar calls are evaluated by column. The executor lifts each call th
 row reaches out of its expression, evaluates the arguments for the batch, calls the
 function in chunks of at most 1024 rows and 1 MiB of argument terms, and evaluates the
 rest of the expression over the results. A row whose arguments are unbound or in error
-never reaches the callback. An expression error affects only its own row, and any other
-error ends the query. The engine checks cancellation and the deadline before and after
-each chunk, and it charges the lifted columns against the memory budget. A
-chunk ends early when its arguments hold an eighth of the memory that is still free, so
-that a small budget leads to smaller chunks and leaves room for their results. FILTER conditions joined by AND
-are lifted in order, so a later call sees only the rows that earlier conditions kept.
+never reaches the callback. In a built-in function only a call in the first argument is
+lifted, because the function may refuse that argument's value without reading the next.
+An expression error affects only its own row, and any other error ends the query. The
+engine checks cancellation and the deadline before and after each chunk, and it charges
+the lifted columns against the memory budget. A chunk ends early when its arguments hold
+an eighth of the memory that is still free, so that a small budget leads to smaller
+chunks and leaves room for their results. FILTER conditions joined by AND are lifted in
+order, so a later call sees only the rows that earlier conditions kept.
 
 Batching holds the arguments and results of a chunk at once, which takes more memory than
 single rows do. Chunks of one call also run in sequence, so a function with a batch form
 gives up the worker pool. Closures registered from Rust have no batch form and keep the
 earlier behavior.
 
-Registered aggregates take a fixed number of arguments from 0 to 128. The vendored parser
-reads `AGG <iri>()` and `AGG <iri>(e1, e2, …)`, and every algebra visitor carries the new
-form. A row reaches the accumulator in `add_row` with its arguments in order, or in
-`add_batch` with up to 1024 rows of its group. DISTINCT compares argument tuples. An
-argument in error makes the group's result unbound, as it does for one argument.
+Registered aggregates take a fixed number of arguments from 0 to 128. The vendored
+parser reads `AGG <iri>()` and `AGG <iri>(e1, e2, …)`, and every algebra visitor carries
+the new form. A row reaches the accumulator in `add_row` with its arguments in order, or
+in `add_rows` with up to 1024 rows of its group. DISTINCT compares argument tuples. An
+argument in error makes the group's result unbound, as it does for one argument. The
+rows before it still reach the accumulator, and `settle` then lets an accumulator that
+defers its work finish it, so that a fatal error in those rows ends the query. The
+adapter for foreign aggregates uses `settle` to deliver the batch it holds back.
 
 The JVM binding registers Java scalar functions and aggregates through
 `SparklesFunctions`, for a dataset or for one query. A Jena function whose class or factory

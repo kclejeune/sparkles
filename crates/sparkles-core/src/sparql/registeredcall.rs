@@ -8,13 +8,14 @@
 //! [`Plan`] takes a call out of an expression only where the evaluator would reach it
 //! before any choice: the whole expression, the operands of an arithmetic operator or
 //! comparison, the first operand of `&&`, `||`, `IN`, `IF` and `COALESCE`, the arguments
-//! of another registered call and the only computed argument of a built-in function. A
-//! later operand runs only on the rows whose earlier operands have a value, as the
-//! evaluator stops at the first error. Every other call stays in the expression and
-//! receives one row at a time. No row is deduplicated, so a volatile function is called
-//! once for every row that reaches it.
+//! of another registered call and the first argument of a built-in function. A later
+//! operand runs only on the rows whose earlier operands have a value, as the evaluator
+//! stops at the first error. A built-in function can refuse the value of one argument
+//! before it reads the next, so its later arguments are left alone. Every other call stays
+//! in the expression and receives one row at a time. No row is deduplicated, so a volatile
+//! function is called once for every row that reaches it.
 
-use super::ctx::{Charge, Ctx};
+use super::ctx::{Charge, Ctx, is_memory_refusal};
 use super::expr::{Expr, Func, Row, Val, ebv, eval};
 use super::extensions::{
     CallbackGuard, MAX_BATCH_BYTES, MAX_BATCH_ROWS, ScalarContext, ScalarDescriptor, ScalarError,
@@ -285,15 +286,17 @@ impl Plan {
                 });
                 Expr::Var(output)
             }
-            // A built-in function may read its arguments in any order, so only the one
-            // argument that can fail or call anything is taken.
-            Expr::Call(function @ (Func::Builtin(_) | Func::Cast(_)), args)
-                if args.iter().filter(|arg| !infallible(arg)).count() == 1 =>
+            // Every built-in function and cast evaluates its first argument before
+            // anything else. It may refuse that value without reading the next argument,
+            // as `SUBSTR(1, …)` does, even when the first argument is a constant.
+            Expr::Call(function, args)
+                if matches!(function, Func::Cast(_))
+                    || matches!(function, Func::Builtin(f) if !matches!(f, Function::Custom(_))) =>
             {
-                let args = args
-                    .iter()
-                    .map(|arg| self.hoist(arg, gates, steps))
-                    .collect();
+                let mut args = args.clone();
+                if let Some(first) = args.first_mut() {
+                    *first = self.hoist(first, gates, steps);
+                }
                 Expr::Call(function.clone(), args)
             }
             Expr::Call(..)
@@ -452,6 +455,16 @@ struct Pending<'c> {
     held: u64,
 }
 
+/// Whether gathering a row's arguments failed for want of memory, which a refused charge
+/// reports in its error and not through [`Ctx::fail_memory`].
+fn out_of_memory(gathered: &std::result::Result<Arguments<'_>, Refused>) -> bool {
+    matches!(
+        gathered,
+        Err(Refused::Fatal(ScalarError::BudgetExceeded(budget)))
+            if is_memory_refusal(&Error::BudgetExceeded(*budget))
+    )
+}
+
 /// Whether a batch whose arguments hold `held` bytes should run now. The rest of the
 /// free memory stays for its results and for evaluating the next row, neither of which
 /// can be tried again once the function has run.
@@ -480,12 +493,13 @@ impl Step {
             let gathered = if self.repeatable && !pending.rows.is_empty() {
                 // The rows already gathered may hold the memory this row needs, so a
                 // refusal counts only when none are left.
-                match ctx.optional_eval(|| arguments(&self.args, &row, ctx)) {
-                    (gathered, false) => gathered,
-                    (_, true) => {
-                        self.flush(ctx, &mut pending, values)?;
-                        arguments(&self.args, &row, ctx)
-                    }
+                let (gathered, refused) = ctx.optional_eval(|| arguments(&self.args, &row, ctx));
+                if refused || out_of_memory(&gathered) {
+                    drop(gathered);
+                    self.flush(ctx, &mut pending, values)?;
+                    arguments(&self.args, &row, ctx)
+                } else {
+                    gathered
                 }
             } else {
                 arguments(&self.args, &row, ctx)
@@ -532,12 +546,24 @@ impl Step {
             ..
         } = std::mem::take(pending);
         let results = call(&self.descriptor, ctx, &terms)?;
-        // The callback returned the whole output, so all of it is charged before any of
-        // it reaches the query. The first fatal result in row order is the query's error.
+        // The callback returned the whole output, so all of it is measured and charged
+        // before any of it reaches the query. The first fatal result in row order is the
+        // query's error.
         let output = ctx.charge(0)?;
+        let mut bytes = 0u64;
         for result in &results {
             match result {
-                Ok(term) => output.add(term_bytes(term)?)?,
+                Ok(term) => {
+                    let cost = term_bytes(term)?;
+                    bytes = bytes.saturating_add(cost);
+                    if bytes > MAX_BATCH_BYTES {
+                        return Err(ScalarError::Execution(
+                            "callback output exceeds batch byte ceiling".into(),
+                        )
+                        .into());
+                    }
+                    output.add(cost)?;
+                }
                 Err(ScalarError::Expression) => {}
                 Err(error) => return Err(error.clone().into()),
             }

@@ -509,6 +509,9 @@ pub trait ScalarFunction: Send + Sync + 'static {
     /// another on the query's thread, in input order. A function that answers 1 is called
     /// row by row instead, and those calls may be spread over the worker pool. A closure
     /// answers 1.
+    ///
+    /// The results of one batch may take at most [`MAX_BATCH_BYTES`] bytes together, and
+    /// more ends the query, so a function with large results answers fewer rows.
     fn batch_rows(&self) -> usize {
         MAX_BATCH_ROWS
     }
@@ -657,6 +660,15 @@ pub trait AggregateAccumulator: Send + 'static {
         for arguments in rows {
             self.add_row(context, arguments)?;
         }
+        Ok(())
+    }
+
+    /// Finish the work that earlier `add` calls deferred. The engine calls it once, in
+    /// place of [`finish`](Self::finish), when an argument of a later solution fails. The
+    /// group's value is unbound whatever the outcome, and an execution error still ends
+    /// the query. An accumulator that handles its rows in `add` needs no implementation.
+    fn settle(&mut self, context: &AggregateContext<'_>) -> std::result::Result<(), ScalarError> {
+        let _ = context;
         Ok(())
     }
 

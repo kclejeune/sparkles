@@ -171,18 +171,24 @@ impl<F: ForeignAggregate> Accumulator<F> {
         Ok(answer)
     }
 
+    /// Hand over the rows it holds, if any, when more of the group or its end follows.
+    fn deliver(&mut self, context: &AggregateContext<'_>) -> Result<(), ScalarError> {
+        let Some(held) = self.held.take() else {
+            return Ok(());
+        };
+        match self.cross(context, Some(held), false)? {
+            Accumulated::More => Ok(()),
+            Accumulated::Expression => Err(ScalarError::Expression),
+            Accumulated::Value(_) => Err(early_value()),
+        }
+    }
+
     fn hold<'r>(
         &mut self,
         context: &AggregateContext<'_>,
         mut rows: impl ExactSizeIterator<Item = &'r [Term]>,
     ) -> Result<(), ScalarError> {
-        if let Some(held) = self.held.take() {
-            match self.cross(context, Some(held), false)? {
-                Accumulated::More => {}
-                Accumulated::Expression => return Err(ScalarError::Expression),
-                Accumulated::Value(_) => return Err(early_value()),
-            }
-        }
+        self.deliver(context)?;
         let (batch, bytes) = self.foreign.encode(&mut rows);
         if bytes > self.retained {
             context.retain(bytes - self.retained)?;
@@ -225,6 +231,10 @@ impl<F: ForeignAggregate> AggregateAccumulator for Accumulator<F> {
         rows: &[Vec<Term>],
     ) -> Result<(), ScalarError> {
         self.hold(context, rows.iter().map(Vec::as_slice))
+    }
+
+    fn settle(&mut self, context: &AggregateContext<'_>) -> Result<(), ScalarError> {
+        self.deliver(context)
     }
 
     fn finish(&mut self, context: &AggregateContext<'_>) -> ScalarResult {

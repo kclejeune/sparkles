@@ -290,7 +290,24 @@ fn short_circuits_and_argument_errors_keep_their_calls() {
         &[2, 4],
     );
     check(&format!("IF(?x > 4, <{F}>(?x), 7)"), [Some(7); 4], &[], &[]);
-    // Beside constants, a call inside a built-in function takes batches too.
+    // A built-in function that refuses an earlier argument does not reach the call.
+    check(&format!("SUBSTR(1, <{F}>(?x))"), [None; 4], &[], &[]);
+    check(&format!("CONCAT(1, STR(<{F}>(?x)))"), [None; 4], &[], &[]);
+    check(
+        &format!("STRLEN(SUBSTR('abcdefghij', <{F}>(?x)))"),
+        [Some(9), Some(7), Some(5), Some(3)],
+        &[1, 2, 3, 4],
+        &[],
+    );
+    assert_eq!(f.sizes(), [1; 4]);
+    // The first argument is always reached, so a call there takes batches.
+    check(
+        &format!("STRLEN(CONCAT(STR(<{F}>(?x)), STR(?z)))"),
+        [Some(2), None, Some(2), None],
+        &[1, 2, 3, 4],
+        &[],
+    );
+    assert_eq!(f.sizes(), [4]);
     check(
         &format!("ABS(-<{F}>(?x))"),
         [Some(2), Some(4), Some(6), Some(8)],
@@ -342,6 +359,63 @@ fn a_batch_ends_at_its_byte_ceiling() {
     let rows = ints(&store(0), &text, &options(&[(F, &f)]));
     assert_eq!(rows, vec![[Some(400_001)]; 5]);
     assert_eq!(f.sizes(), [2, 2, 1]);
+}
+
+#[test]
+fn a_batch_whose_results_exceed_the_byte_ceiling_ends_the_query() {
+    let f = Batches::new(|_, _| Ok(Literal::from("x".repeat(400_000)).into()));
+    let opts = options(&[(F, &f)]);
+    let text =
+        |values: &str| format!("SELECT ?y {{ VALUES ?x {{ {values} }} BIND(<{F}>(?x) AS ?y) }}");
+    let store = store(0);
+    assert_eq!(run(&store, &text("1 2"), &opts).len(), 2);
+    // Each result is below the ceiling, and the three of one batch are not.
+    let error = query(store.snapshot(), &text("1 2 3"), &opts)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("output exceeds batch byte"), "{error}");
+    let mut pairs = f.clone();
+    pairs.rows = 2;
+    let opts = options(&[(F, &pairs)]);
+    assert_eq!(run(&store, &text("1 2 3"), &opts).len(), 3);
+}
+
+/// The arguments are plain variables, whose terms are charged directly. A refusal of that
+/// charge while an earlier row is waiting must run the earlier row and try again.
+#[test]
+fn a_waiting_row_does_not_cost_the_next_one_its_memory() {
+    let length = || {
+        Batches::new(|_, args| match &args[0] {
+            Term::Literal(l) => Ok(Literal::from(l.value().len() as i64).into()),
+            _ => Err(ScalarError::Expression),
+        })
+    };
+    let (short, long) = (60_000, 500_000);
+    let text = format!(
+        "SELECT ?y {{ VALUES ?x {{ '{}' '{}' }} BIND(<{F}>(?x) AS ?y) }}",
+        "a".repeat(short),
+        "b".repeat(long)
+    );
+    let store = store(0);
+    let answer = |f: &Batches, budget: u64| {
+        let mut opts = options(&[(F, f)]);
+        opts.max_memory_bytes = Some(budget);
+        query(store.snapshot(), &text, &opts)
+            .ok()
+            .and_then(|result| result.rows().ok().map(|rows| rows.iter().count()))
+    };
+    let mut fits = 0;
+    for budget in (500_000..4_000_000).step_by(20_000) {
+        let mut single = length();
+        single.rows = 1;
+        if answer(&single, budget).is_some() {
+            fits += 1;
+            // The batch's own columns take a little more.
+            assert_eq!(answer(&length(), budget + 16_384), Some(2), "{budget}");
+        }
+    }
+    assert!(fits > 0);
 }
 
 #[test]
@@ -521,6 +595,9 @@ impl AggregateAccumulator for Collect {
         if arguments.iter().any(|a| int(a) == Some(13)) {
             return Err(ScalarError::Expression);
         }
+        if arguments.iter().any(|a| int(a) == Some(-1)) {
+            return Err(ScalarError::Execution("a fatal row".into()));
+        }
         self.rows.push(
             arguments
                 .iter()
@@ -639,7 +716,19 @@ fn aggregates_with_several_arguments_keep_the_error_and_empty_group_rules() {
     };
     // An argument without a value, or an error of the accumulator, leaves the group unbound.
     assert_eq!(texts(run(&store, &text("(1 2) (3 UNDEF)"), &opts)), [None]);
-    assert!(batches.lock().unwrap().is_empty());
+    // The solutions before the failed one had reached the accumulator, and those after it
+    // do not.
+    assert_eq!(*batches.lock().unwrap(), [1]);
+    assert_eq!(
+        texts(run(&store, &text("(3 UNDEF) (-1 2) (4 UNDEF)"), &opts)),
+        [None]
+    );
+    assert_eq!(*batches.lock().unwrap(), [1]);
+    let error = query(store.snapshot(), &text("(-1 2) (3 UNDEF)"), &opts)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("a fatal row"), "{error}");
     assert_eq!(texts(run(&store, &text("(1 2) (13 1)"), &opts)), [None]);
     assert_eq!(texts(run(&store, &text(""), &opts)), [Some("[]".into())]);
 }

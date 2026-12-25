@@ -7627,13 +7627,16 @@ let result = ds.query_with(
 )?;
 ```
 
-The number passed to `AggregateDescriptor::new` is the aggregate's arity, from 0 to 128. A
-query writes `AGG <iri>()` or `AGG <iri>(?x, ?y)`, and a call with another number of
+The number passed to `AggregateDescriptor::new` is the aggregate's arity, from 0 to 128.
+A query writes `AGG <iri>()` or `AGG <iri>(?x, ?y)`, and a call with another number of
 arguments fails when the query is planned. An accumulator with several arguments
 implements `add_row`, which receives one solution's arguments in order. It can implement
-`add_batch` to receive up to 1024 solutions of its group at a time. DISTINCT removes
-repeated argument tuples and needs at least one argument. Without GROUP BY, empty input still creates one accumulator and finishes it.
-With GROUP BY, empty input creates none. An unbound argument or an expression error
+`add_rows` to receive up to 1024 solutions of its group at a time. An accumulator with
+one argument has `add` and `add_batch` for the same purposes. An accumulator that defers
+work from these calls implements `settle`, which runs in place of `finish` when a later
+solution's argument fails. DISTINCT removes repeated argument tuples and needs at least
+one argument. Without GROUP BY, empty input still creates one accumulator and finishes
+it. With GROUP BY, empty input creates none. An unbound argument or an expression error
 makes that group's result unbound. A group's values arrive in the order of its input
 rows in both execution modes. A streaming cursor reads the input in group-key order,
 sorting it on the keys when it does not come that way, and holds the rows of the group
