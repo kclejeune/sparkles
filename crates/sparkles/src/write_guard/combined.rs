@@ -161,6 +161,8 @@ pub(crate) fn retain(
             }
             WriteGuard::Combined(_) => unreachable!(),
         }
+        // the configuration without the other guard is durable by now
+        guard.remove_unused(store);
     } else {
         publish(guard.clone());
     }
@@ -179,18 +181,20 @@ fn persist_retained(
     for (file, data) in sources {
         write_atomic(&root.join(file), data)?;
     }
+    let mut status = None;
     write_config(root, cfg, || {
-        let (guard, status) = promote();
+        let (guard, promoted) = promote();
         publish(guard);
-        if let Err(e) = StatusFile::remove(root) {
-            tracing::warn!("cannot remove obsolete validation status: {e}");
-        }
-        if let Some(status) = status
-            && let Err(e) = status.write(root)
-        {
-            tracing::warn!("cannot write validation status: {e}");
-        }
+        status = promoted;
     })?;
+    if let Err(e) = StatusFile::remove(root) {
+        tracing::warn!("cannot remove obsolete validation status: {e}");
+    }
+    if let Some(status) = status
+        && let Err(e) = status.write(root)
+    {
+        tracing::warn!("cannot write validation status: {e}");
+    }
     let mut keep = vec![config.as_str()];
     keep.extend(sources.iter().map(|(file, _)| file.as_str()));
     if let Err(e) = remove_files(root, &keep) {
@@ -359,6 +363,7 @@ pub(super) fn install(store: &Store) -> Result<WriteGuard> {
         &Arc::new(txn.view()),
     )?;
     guard.attach(store);
+    guard.remove_unused(store);
     Ok(guard)
 }
 
@@ -389,6 +394,7 @@ pub(crate) fn set(
         let previous = store.guard();
         crate::guard::quality::clear_unused(Some(root), previous.as_deref(), &guard.recorded())?;
         write_config(root, &bytes, publish)?;
+        guard.remove_unused(store);
         if let Err(e) = remove_files(root, &[CONFIG_FILE]).and_then(|()| StatusFile::remove(root)) {
             tracing::warn!("cannot remove obsolete validation files: {e}");
         }

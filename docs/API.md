@@ -11846,15 +11846,16 @@ graph the guard reads has none, because its results are those of the commit befo
 commit written with `validate=false` is a gap, and the next validated commit is compared
 with the last recorded state across it. A result is identified by its focus node, path,
 value, source shape, component, constraint and severity under SHACL, and by its node and
-shape under ShEx. An anonymous property shape is identified by the shape with the target that it belongs to,
-its component and its path, so its results keep their identity across restarts. The
-`shape` of a group is empty when that shape is anonymous too. Results of anonymous shapes
-that these parts do not tell apart share a key, and the `count` of a listed result says how
-many there are. Their messages can differ, and `result` is one of them. When some of them are
-resolved, the next validation that covers the rest replaces `result` with one of those that
-remain. A validation that covers only part of them cannot tell which ones remain, so the
-result has `stale: true` until a later one does. The first validated state is the start of the record, and its
-results are *older than the record*.
+shape under ShEx. An anonymous property shape is identified by the shape with the target
+that it belongs to, its component and its path, so its results keep their identity
+across restarts. The `shape` of a group is empty when that shape is anonymous too.
+Results of anonymous shapes that these parts do not tell apart share a key, and the
+`count` of a listed result says how many there are. Their messages can differ, and
+`result` is the longest of them. When some of them are resolved, the next validation
+that covers the rest replaces `result` with the longest of those that remain. A
+validation that covers only part of them cannot tell which ones remain, so the result
+has `stale: true` until a later one does. The first validated state is the start of the
+record, and its results are *older than the record*.
 
 A changed data graph, shapes text or shape map starts a new comparison. Its entry has
 `reconfigured: true` and counts the results that differ from those of the configuration
@@ -11945,20 +11946,24 @@ last line has no end, because a backfill is only ever replaced as a whole. A res
 file before it publishes the dataset.
 
 A configuration with `"record": false` takes effect even when the files of the old record
-cannot be removed. The server logs the failure and tries again when the dataset opens.
+cannot be removed. The server logs the failure and tries again when the dataset opens. When
+the new configuration is written but its directory cannot be synced, the request fails with
+an error that says so. The new guard is in force then, the files of the previous
+configuration stay in case a crash brings it back, and sending the request again cleans up.
 Until the files are gone, a configuration that turns the record on again is refused and
 the installed one stays in force.
 
 The guard holds the results of the head in memory, for up to 50,000 results or 32 MiB,
-which counts equal results. The size of a result is that of its JSON, its focus node, and
-the names of its shapes, its component and its path. The names count for every result,
-although results share them in memory, so long shape IRIs use up the limit sooner. A write is measured against
-both limits before it is recorded. Beyond either limit an entry has its counts and groups
-with `truncated: true`, and the results are not followed one by one. The groups are left out
-too when their names alone pass 32 MiB. An entry lists the 200
-largest groups. The record keeps the last 10,000 commits and is rewritten when it passes
-20,000 lines. It is also rewritten past 32 MiB, and then keeps the newer half of its
-entries when the 10,000 commits do not fit.
+which counts equal results, each with the size of the largest of them. The size of a
+result is that of its JSON, its focus node, and the names of its shapes, its component
+and its path. The names count for every result, although results share them in memory,
+so long shape IRIs use up the limit sooner. A write is measured against both limits
+before it is recorded. Beyond either limit an entry has its counts and groups with
+`truncated: true`, and the results are not followed one by one. The groups are left out
+too when the names of all groups after a write together pass 32 MiB. An entry lists the
+200 largest groups. The record keeps the last 10,000 commits and is rewritten when it
+passes 20,000 lines. It is also rewritten past 32 MiB, and then keeps the newer half of
+its entries when the 10,000 commits do not fit.
 
 A request replays the record within `timeout`, and what it holds counts against
 `--query-memory-mb`. A line of the record counts with five times its length before it is

@@ -756,11 +756,11 @@ fn removing_files_keeps_those_of_one_language() {
     for f in FILES {
         std::fs::write(dir.path().join(f), "x").unwrap();
     }
-    settle(Some(dir.path()), None, &[GuardLanguage::Shex]);
+    remove_unused(Some(dir.path()), &[GuardLanguage::Shex]);
     let left = |f: &str| dir.path().join(f).exists();
     assert!(!left(SHACL_FILE) && !left(SHACL_BACKFILL_FILE));
     assert!(left(SHEX_FILE) && left(SHEX_BACKFILL_FILE));
-    settle(Some(dir.path()), None, &[]);
+    remove_unused(Some(dir.path()), &[]);
     assert!(!left(SHEX_FILE));
 }
 
@@ -1160,6 +1160,162 @@ fn a_record_that_is_turned_on_starts_anew_or_not_at_all() {
     // one that cannot be removed
     std::fs::create_dir(&shacl).unwrap();
     assert!(clear_unused(root, None, &keep).is_err());
-    settle(root, None, &[]);
+    remove_unused(root, &[]);
     assert!(shacl.exists());
+}
+
+/// A result whose group has a shape of `n` bytes.
+fn wide(name: &str, n: usize) -> QualityResult {
+    let mut x = r(name, "S");
+    x.group = Arc::new(Group {
+        shape: format!("{name}{}", "s".repeat(n)),
+        component: "c".into(),
+        path: None,
+    });
+    x
+}
+
+#[test]
+fn groups_of_a_write_and_of_the_state_together_stay_within_the_limit() {
+    let part = MAX_RESULT_BYTES / 5 * 2;
+    let read = |q: &QualityLog, c| {
+        let r = q.head(c, |_| true).unwrap().unwrap();
+        (r.results.is_some(), r.groups.len(), r.totals.violation)
+    };
+    // a followed state that a write takes past the limit
+    let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    let state = vec![wide("a", part), wide("b", part)];
+    establish(&q, 1, "cfg", state, totals(2));
+    assert_eq!(read(&q, 1), (true, 2, 2));
+    q.committed(2, diff(vec![], vec![wide("c", part)], 3));
+    assert_eq!(read(&q, 2), (false, 0, 3));
+    // a state with counts only
+    let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    let counts =
+        |names: &[&str]| Listed::Counts(names.iter().map(|n| (wide(n, part).group, 1)).collect());
+    q.establish(1, "cfg", counts(&["a", "b"]), totals(2));
+    assert_eq!(read(&q, 1), (false, 2, 2));
+    q.committed(2, diff(vec![], vec![r("x", "S")], 3));
+    assert_eq!(read(&q, 2), (false, 3, 3));
+    let before = q.inner.lock().sink.len;
+    q.committed(3, diff(vec![], vec![wide("c", part)], 4));
+    assert_eq!(read(&q, 3), (false, 0, 4));
+    assert!(q.inner.lock().sink.len - before < 1_000);
+}
+
+#[test]
+fn a_page_of_the_timeline_is_charged_for_its_groups() {
+    let size = 100_000;
+    let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    q.establish(
+        1,
+        "cfg",
+        Listed::Counts(vec![(wide("0", size).group, 1)]),
+        totals(1),
+    );
+    // each commit has a group of its own, and all of them share one
+    let both = |c: u64| {
+        let shared = wide("0", size).group;
+        Listed::Counts(vec![(shared, 1), (wide(&c.to_string(), size).group, 1)])
+    };
+    for c in 2..=20 {
+        let full = QualityDelta {
+            full: true,
+            after: both(c),
+            ..Default::default()
+        };
+        q.committed(c, Staged::Delta(Box::new(full), totals(2)));
+    }
+    let most = |limit: usize| {
+        let seen = std::cell::Cell::new(0);
+        let r = TimelineRange {
+            from: 0,
+            to: u64::MAX,
+            limit,
+            keys: false,
+        };
+        let check = within(u64::MAX, &seen);
+        let t = q.reader().unwrap().timeline(&r, &check).unwrap();
+        assert_eq!(t.entries.len(), limit);
+        seen.get() as usize
+    };
+    // 20 groups are held at the end of the whole range
+    let (all, last) = (most(20), most(1));
+    assert!(all > 20 * size, "{all}");
+    // a page gives back what its evicted entries held
+    let line = PARSED * 2 * size;
+    assert!(last < line + 7 * size, "{last}");
+    let seen = std::cell::Cell::new(0);
+    let r = TimelineRange {
+        from: 0,
+        to: u64::MAX,
+        limit: 20,
+        keys: false,
+    };
+    let few = within((line + 7 * size) as u64, &seen);
+    let t = q.reader().unwrap().timeline(&r, &few);
+    assert!(matches!(t, Err(Error::Cancelled)));
+}
+
+#[test]
+fn an_evicted_entry_releases_only_groups_no_other_names() {
+    let (a, b) = (wide("a", 1_000).group, wide("b", 1_000).group);
+    let entry = |commit, groups: &[&Arc<Group>]| TimelineEntry {
+        by_group: groups.iter().map(|g| (Arc::clone(g), 1)).collect(),
+        introduced: groups.iter().map(|g| (1, Arc::clone(g))).collect(),
+        ..TimelineEntry::at(commit)
+    };
+    let mut p = Page::default();
+    p.push(entry(1, &[&a, &b]));
+    let first = p.bytes;
+    assert!((2_000..4_000).contains(&first), "{first}");
+    p.push(entry(2, &[&a]));
+    assert!(p.bytes < first + 1_000);
+    p.pop();
+    assert_eq!(p.bytes, entry(2, &[&a]).held() + a.held());
+    p.pop();
+    assert_eq!((p.bytes, p.groups.len()), (0, 0));
+    p.pop();
+}
+
+#[test]
+fn equal_results_take_the_room_of_the_largest_in_any_order() {
+    let half = MAX_RESULT_BYTES / 2 + 10;
+    // the two together would fit, and twice the larger one does not
+    for state in [
+        vec![message("a", "x"), sized("a", half)],
+        vec![sized("a", half), message("a", "x")],
+    ] {
+        let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+        assert!(Listed::from(state.clone()).results().is_none());
+        establish(&q, 1, "cfg", state.clone(), totals(2));
+        let head = q.head(1, |_| true).unwrap().unwrap();
+        assert!(head.results.is_none());
+        assert_eq!(head.groups[0].1, 2);
+        // a write that leads to the same state
+        let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+        establish(&q, 1, "cfg", vec![state[0].clone()], totals(1));
+        q.committed(2, diff(vec![r("a", "S")], state, 2));
+        assert!(q.head(2, |_| true).unwrap().unwrap().results.is_none());
+    }
+    // below the limit, the collector, the first state and a write to it agree
+    let two = [message("a", "short"), message("a", "much longer")];
+    let want = 2 * two[1].size();
+    for (x, y) in [(0, 1), (1, 0)] {
+        let state = vec![two[x].clone(), two[y].clone()];
+        let mut c = Collector::default();
+        for s in &state {
+            c.push(s.clone(), || s.json.clone());
+        }
+        assert_eq!(c.bytes, want);
+        let bytes = |q: &QualityLog| q.inner.lock().state.result_bytes;
+        let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+        establish(&q, 1, "cfg", state.clone(), totals(2));
+        assert_eq!(bytes(&q), want);
+        assert_eq!(head(&q, 1), (2, false, two[1].json.clone()));
+        let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+        establish(&q, 1, "cfg", vec![two[x].clone()], totals(1));
+        q.committed(2, diff(vec![r("a", "S")], state, 2));
+        assert_eq!(bytes(&q), want);
+    }
 }

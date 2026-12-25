@@ -144,20 +144,25 @@ pub fn clear_unused(
 }
 
 /// While a guard that keeps the records of `keep` replaces `previous`: end the other
-/// records and remove their files. The configuration is in force by now, so this cannot
-/// fail. Files that cannot be removed are removed when the store opens, or at the latest
-/// by [`clear_unused`].
-pub fn settle(root: Option<&Path>, previous: Option<&dyn CommitGuard>, keep: &[GuardLanguage]) {
+/// records. Their files stay until [`remove_unused`], and a backfill that still runs
+/// cannot write them again.
+pub fn retire_unused(previous: Option<&dyn CommitGuard>, keep: &[GuardLanguage]) {
     for language in LANGUAGES {
-        if keep.contains(&language) {
-            continue;
-        }
-        // the old record stops before its files go, so that a backfill that still runs
-        // cannot write them again
-        if let Some(log) = previous.and_then(|g| g.quality(language)) {
+        if !keep.contains(&language)
+            && let Some(log) = previous.and_then(|g| g.quality(language))
+        {
             log.retire();
         }
-        if let Some(root) = root
+    }
+}
+
+/// Remove the files of the records that are not in `keep`, once the configuration without
+/// them is durable. Files that cannot be removed are removed when the store opens, or at
+/// the latest by [`clear_unused`].
+pub fn remove_unused(root: Option<&Path>, keep: &[GuardLanguage]) {
+    let Some(root) = root else { return };
+    for language in LANGUAGES {
+        if !keep.contains(&language)
             && let Err(e) = remove_language(root, language)
         {
             tracing::warn!(
@@ -265,6 +270,11 @@ pub struct Group {
 impl Group {
     fn size(&self) -> usize {
         self.shape.len() + self.component.len() + self.path.as_ref().map_or(0, String::len)
+    }
+
+    /// The bytes one copy takes.
+    fn held(&self) -> usize {
+        self.size() + std::mem::size_of::<Group>()
     }
 }
 
@@ -389,7 +399,11 @@ fn count_group(by: &mut GroupCounts, g: &Arc<Group>, n: u64) {
 #[derive(Default)]
 pub struct Collector {
     results: Vec<QualityResult>,
+    /// what the results take in the record, which has equal ones with the size of the
+    /// largest of them ([`merge`])
     bytes: usize,
+    /// the largest size and the number of the results with each key
+    sizes: FxHashMap<u128, (usize, usize)>,
     groups: GroupCounts,
     group_bytes: usize,
     /// the results are more than the record follows
@@ -406,7 +420,7 @@ impl Collector {
         }
         match self.groups.get_key_value(&r.group) {
             Some((g, _)) => r.group = g.clone(),
-            None => self.group_bytes += r.group.size() + std::mem::size_of::<Group>(),
+            None => self.group_bytes += r.group.held(),
         }
         if self.group_bytes > MAX_RESULT_BYTES {
             *self = Collector {
@@ -421,10 +435,15 @@ impl Collector {
             return;
         }
         r.json = json();
-        self.bytes += r.size();
+        let (largest, n) = self.sizes.entry(r.key).or_default();
+        let before = *largest * *n;
+        *largest = r.size().max(*largest);
+        *n += 1;
+        self.bytes += *largest * *n - before;
         if self.results.len() >= MAX_RESULTS || self.bytes > MAX_RESULT_BYTES {
             self.over = true;
             self.results = Vec::new();
+            self.sizes = FxHashMap::default();
         } else {
             self.results.push(r);
         }
@@ -748,8 +767,11 @@ impl Replay {
 
     /// The bytes the state holds, to check a replay against a limit.
     fn held(&self) -> usize {
-        let n = self.results.as_ref().map_or(0, FxHashMap::len);
-        self.result_bytes + n * std::mem::size_of::<(u128, Tracked)>()
+        match &self.results {
+            // with the groups of the results
+            Some(rs) => self.result_bytes + rs.len() * std::mem::size_of::<(u128, Tracked)>(),
+            None => self.groups.keys().map(|g| g.held()).sum(),
+        }
     }
 
     /// The last commit the state is known for, when the one right before `commit` was not
@@ -840,7 +862,11 @@ impl Replay {
     }
 
     fn set_groups(&mut self, groups: Vec<(Group, u64)>) {
-        self.groups = groups.into_iter().map(|(g, n)| (Arc::new(g), n)).collect();
+        // the entries of a timeline share the groups that stay
+        self.groups = groups
+            .into_iter()
+            .map(|(g, n)| (self.group(Arc::new(g)), n))
+            .collect();
     }
 
     /// Apply a line. `keys` keeps the keys of the results it changes, up to
@@ -1041,6 +1067,15 @@ fn top(groups: &GroupCounts) -> Vec<(Arc<Group>, u64)> {
     largest(groups.iter().map(|(g, n)| (g.clone(), *n)).collect())
 }
 
+/// [`top`] for a state without its results, or nothing when the groups together are too
+/// large to count, as in a [`Collector`].
+fn bounded(groups: &GroupCounts) -> Vec<(Arc<Group>, u64)> {
+    if groups.keys().map(|g| g.held()).sum::<usize>() > MAX_RESULT_BYTES {
+        return Vec::new();
+    }
+    top(groups)
+}
+
 /// Groups as a line has them.
 fn owned(groups: Vec<(Arc<Group>, u64)>) -> Vec<(Group, u64)> {
     groups.into_iter().map(|(g, n)| ((*g).clone(), n)).collect()
@@ -1125,12 +1160,60 @@ impl TimelineEntry {
         }
     }
 
+    /// The groups it names, each as often as it does.
+    fn groups(&self) -> impl Iterator<Item = &Arc<Group>> {
+        let counted = self.by_group.iter().chain(&self.introduced_groups);
+        let keyed = self.introduced.iter().chain(&self.resolved);
+        counted.map(|(g, _)| g).chain(keyed.map(|(_, g)| g))
+    }
+
+    /// The bytes it takes without the groups, which entries share.
     fn held(&self) -> usize {
         std::mem::size_of::<TimelineEntry>()
             + (self.by_group.len() + self.introduced_groups.len())
                 * std::mem::size_of::<(Arc<Group>, u64)>()
             + (self.introduced.len() + self.resolved.len())
                 * std::mem::size_of::<(u128, Arc<Group>)>()
+    }
+}
+
+/// The latest entries of a range, with the bytes they hold.
+#[derive(Default)]
+struct Page {
+    entries: VecDeque<TimelineEntry>,
+    bytes: usize,
+    /// how often the entries name each group, by its address: they keep it alive
+    groups: FxHashMap<*const Group, usize>,
+}
+
+impl Page {
+    fn push(&mut self, e: TimelineEntry) {
+        self.bytes += e.held();
+        for g in e.groups() {
+            let n = self.groups.entry(Arc::as_ptr(g)).or_default();
+            if *n == 0 {
+                self.bytes += g.held();
+            }
+            *n += 1;
+        }
+        self.entries.push_back(e);
+    }
+
+    fn pop(&mut self) {
+        let Some(e) = self.entries.pop_front() else {
+            return;
+        };
+        self.bytes -= e.held();
+        for g in e.groups() {
+            let p = Arc::as_ptr(g);
+            if let Some(n) = self.groups.get_mut(&p) {
+                *n -= 1;
+                if *n == 0 {
+                    self.groups.remove(&p);
+                    self.bytes -= g.held();
+                }
+            }
+        }
     }
 }
 
@@ -1368,26 +1451,12 @@ impl QualityReader {
             revision: self.revision,
             ..Default::default()
         };
-        let mut kept: VecDeque<TimelineEntry> = VecDeque::new();
-        let mut held = 0;
-        let mut more = false;
-        let mut push = |e: TimelineEntry| -> usize {
-            if e.commit >= r.from && e.commit <= r.to {
-                if kept.len() == r.limit {
-                    held -= kept.pop_front().map_or(0, |e| e.held());
-                    more = true;
-                }
-                held += e.held();
-                kept.push_back(e);
-            }
-            held
-        };
+        let mut page = Page::default();
         // the commits before the record's own first one come from the backfill
-        let mut entries = 0;
         for (backfilled, source) in [(true, self.backfill), (false, self.live)] {
             let Some(source) = source else { continue };
             let mut state = Replay::default();
-            replay(source, entries, check, |line| {
+            replay(source, page.bytes, check, |line| {
                 if line
                     .commit()
                     .is_some_and(|c| c > r.to || (backfilled && live_first.is_some_and(|f| c >= f)))
@@ -1397,13 +1466,18 @@ impl QualityReader {
                 if let Some(step) = state.apply(line, r.keys)? {
                     let mut e = step.entry;
                     e.backfilled = backfilled;
-                    entries = push(e);
+                    if e.commit >= r.from && e.commit <= r.to {
+                        if page.entries.len() == r.limit {
+                            page.pop();
+                            out.more = true;
+                        }
+                        page.push(e);
+                    }
                 }
-                Ok(Some(state.held() + entries))
+                Ok(Some(state.held() + page.bytes))
             })?;
         }
-        out.more = more;
-        out.entries = kept.into();
+        out.entries = page.entries.into();
         Ok(out)
     }
 
@@ -2092,7 +2166,7 @@ impl Inner {
         let (stored, groups) = match results {
             Listed::Counts(groups) => (None, owned(largest(groups))),
             Listed::Results(results) => {
-                let mut out: Vec<Stored> = merge(results, |_| false)
+                let mut out: Vec<Stored> = merge(results)
                     .into_iter()
                     .map(|(k, (r, n))| {
                         let (since, after) = self
@@ -2202,15 +2276,18 @@ impl Inner {
         // the results that stay with other details, with how many are left before the
         // introduced ones
         let mut updated = Vec::new();
-        let recorded = |r: &QualityResult| results.get(&r.key).is_some_and(|t| *t.json == *r.json);
-        for (k, (r, n)) in merge(after, recorded) {
+        for (k, (r, n)) in merge(after) {
             let had = left.remove(&k).unwrap_or(0);
-            // When every result with the key was validated, `r` is one of those that are
-            // there now, and has the recorded details if any of them does. Otherwise the
-            // details stay, and are marked when a result goes.
+            // When every result with the key was validated, the record keeps the details of
+            // `r`, as it would for a state it starts with. Otherwise its details stay, and
+            // are marked when a result goes.
             if let Some(t) = results.get(&k)
                 && t.count == had
-                && (had > n || t.stale || *t.json != *r.json)
+                && (had > n
+                    || t.stale
+                    || *t.json != *r.json
+                    || t.group != r.group
+                    || t.root != r.root)
             {
                 updated.push((k, r.clone(), had.min(n)));
             }
@@ -2270,7 +2347,7 @@ impl Inner {
         drop(fresh);
         if count > MAX_RESULTS as u64 || bytes > MAX_RESULT_BYTES {
             by.retain(|_, n| *n > 0);
-            let line = self.counts_line(commit, totals, top(&by))?;
+            let line = self.counts_line(commit, totals, bounded(&by))?;
             return self.write(line);
         }
         introduced.sort_by_key(|(k, _, _)| *k);
@@ -2333,7 +2410,7 @@ impl Inner {
             return Vec::new();
         };
         if d.full {
-            return top(&after);
+            return bounded(&after);
         }
         if !d.roots.is_empty() {
             return Vec::new();
@@ -2369,7 +2446,7 @@ impl Inner {
         if by.values().sum::<u64>() != totals.total() {
             return Vec::new();
         }
-        top(&by)
+        bounded(&by)
     }
 
     /// Rewrite the record without its oldest lines.
@@ -2458,12 +2535,12 @@ fn stored(r: QualityResult, count: u32, since: Option<u64>, after: Option<u64>) 
     }
 }
 
-/// Equal results together, with how many there are. The one kept is one that `recorded`
-/// accepts, if there is any.
-fn merge(
-    results: Vec<QualityResult>,
-    recorded: impl Fn(&QualityResult) -> bool,
-) -> FxHashMap<u128, (QualityResult, u32)> {
+/// Equal results together, with how many there are. The one kept is the largest, whatever
+/// their order, so that the size of a state does not depend on how the record got there.
+fn merge(results: Vec<QualityResult>) -> FxHashMap<u128, (QualityResult, u32)> {
+    fn rank(r: &QualityResult) -> (usize, &str, &str, &Group) {
+        (r.size(), r.json.as_str(), &*r.root, &*r.group)
+    }
     let mut out: FxHashMap<u128, (QualityResult, u32)> = FxHashMap::default();
     for r in results {
         match out.entry(r.key) {
@@ -2473,7 +2550,7 @@ fn merge(
             std::collections::hash_map::Entry::Occupied(mut e) => {
                 let (kept, n) = e.get_mut();
                 *n += 1;
-                if recorded(&r) {
+                if rank(&r) > rank(kept) {
                     *kept = r;
                 }
             }

@@ -2280,7 +2280,7 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShexGuard>>> {
             .restore_typing(&snap, &head_commit, g.inner.persist(), &model);
     }
     // what a crash left of a record that was turned off
-    sparkles_core::guard::quality::settle(Some(root), None, g.recorded());
+    sparkles_core::guard::quality::remove_unused(Some(root), g.recorded());
     g.attach_quality(None, Some(root), head);
     store.set_guard(Some(g.clone()));
     store.set_guard_required(true);
@@ -2334,6 +2334,18 @@ pub fn set_config(
     cfg: Option<ShexValidationConfig>,
     resolver: &dyn Resolver,
 ) -> Result<SetOutcome> {
+    set_config_with(store, cfg, resolver, |_| {})
+}
+
+/// [`set_config`] that hands the guard to `installed` while it is published. An error after
+/// that says that the configuration may not survive a crash, and the guard stays in force.
+#[doc(hidden)]
+pub fn set_config_with(
+    store: &Store,
+    cfg: Option<ShexValidationConfig>,
+    resolver: &dyn Resolver,
+    installed: impl FnOnce(&Arc<ShexGuard>),
+) -> Result<SetOutcome> {
     let root = store.root().map(Path::to_path_buf);
     let Some(cfg) = cfg.filter(|c| c.mode != GuardMode::Off) else {
         let _txn = store.write_as(CommitKind::Transaction);
@@ -2368,17 +2380,20 @@ pub fn set_config(
     }
     let guard = Arc::new(guard);
     let publish = || {
-        // the record of another language goes with its configuration, and so does that of
+        // the record of another language ends with its configuration, and so does that of
         // one that turns the record off
-        sparkles_core::guard::quality::settle(root.as_deref(), previous.as_deref(), recorded);
+        sparkles_core::guard::quality::retire_unused(previous.as_deref(), recorded);
         guard.attach_quality(previous.as_deref(), root.as_deref(), view.commit);
         store.set_guard(Some(guard.clone()));
         store.set_guard_required(true);
+        installed(&guard);
     };
     match written {
         Some((r, bytes, files, status)) => {
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
-            sparkles_core::guard::config::install_config(r, &bytes, &files, &status, publish)?;
+            sparkles_core::guard::config::install_config(
+                r, &bytes, &files, recorded, &status, publish,
+            )?;
         }
         None => publish(),
     }

@@ -190,12 +190,13 @@ impl WriteGuard {
         recorded
     }
 
+    /// Install the guard on `store`. The files of records it does not keep are left for
+    /// [`WriteGuard::remove_unused`].
     #[cfg(any(feature = "shacl", feature = "shex"))]
     fn attach(&self, store: &Store) {
         let previous = store.guard();
         let head = store.snapshot().commit;
-        let recorded = self.recorded();
-        crate::guard::quality::settle(store.root(), previous.as_deref(), &recorded);
+        crate::guard::quality::retire_unused(previous.as_deref(), &self.recorded());
         #[cfg(feature = "shacl")]
         if let Some(guard) = self.shacl() {
             guard.attach_quality(previous.as_deref(), store.root(), head);
@@ -214,6 +215,13 @@ impl WriteGuard {
         };
         store.set_guard(Some(guard));
         store.set_guard_required(true);
+    }
+
+    /// Remove the quality records that the guard, whose configuration is durable, does not
+    /// keep.
+    #[cfg(any(feature = "shacl", feature = "shex"))]
+    fn remove_unused(&self, store: &Store) {
+        crate::guard::quality::remove_unused(store.root(), &self.recorded());
     }
 
     #[cfg(any(feature = "shacl", feature = "shex"))]
@@ -241,6 +249,7 @@ impl WriteGuard {
         {
             let guard = self.fork_detached(&store.snapshot())?;
             guard.attach(store);
+            guard.remove_unused(store);
             Ok(guard)
         }
         #[cfg(not(any(feature = "shacl", feature = "shex")))]

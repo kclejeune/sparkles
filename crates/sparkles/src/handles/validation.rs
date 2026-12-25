@@ -71,14 +71,17 @@ impl GuardSetting {
     /// `reject` finds blocking results.
     #[cfg(feature = "shacl")]
     pub fn set_shacl(&self, cfg: sparkles_shacl::guard::ValidationConfig) -> Result<GuardOutcome> {
-        use sparkles_shacl::guard::{SetOutcome, set_config};
+        use sparkles_shacl::guard::{SetOutcome, ShaclGuard, set_config_with};
         let _update = self.ds.state().validation_update.lock();
+        // also when the configuration cannot be synced, which the store enforces by then
+        let installed = |g: &std::sync::Arc<ShaclGuard>| {
+            self.ds.set_write_guard(Some(WriteGuard::Shacl(g.clone())));
+        };
         Ok(
-            match set_config(self.ds.store(), Some(cfg)).map_err(super::from_anyhow)? {
-                SetOutcome::Installed(g, s) => {
-                    self.ds.set_write_guard(Some(WriteGuard::Shacl(g)));
-                    GuardOutcome::Installed(s)
-                }
+            match set_config_with(self.ds.store(), Some(cfg), installed)
+                .map_err(super::from_anyhow)?
+            {
+                SetOutcome::Installed(_, s) => GuardOutcome::Installed(s),
                 SetOutcome::NotConforming(s) => GuardOutcome::NotConforming(s),
                 SetOutcome::Removed => {
                     self.ds.set_write_guard(None);
@@ -96,14 +99,17 @@ impl GuardSetting {
         cfg: sparkles_shex::guard::ShexValidationConfig,
         resolver: &dyn sparkles_shex::Resolver,
     ) -> Result<GuardOutcome> {
-        use sparkles_shex::guard::{SetOutcome, set_config};
+        use sparkles_shex::guard::{SetOutcome, ShexGuard, set_config_with};
         let _update = self.ds.state().validation_update.lock();
+        // also when the configuration cannot be synced, which the store enforces by then
+        let installed = |g: &std::sync::Arc<ShexGuard>| {
+            self.ds.set_write_guard(Some(WriteGuard::Shex(g.clone())));
+        };
         Ok(
-            match set_config(self.ds.store(), Some(cfg), resolver).map_err(super::from_anyhow)? {
-                SetOutcome::Installed(g, s) => {
-                    self.ds.set_write_guard(Some(WriteGuard::Shex(g)));
-                    GuardOutcome::Installed(s)
-                }
+            match set_config_with(self.ds.store(), Some(cfg), resolver, installed)
+                .map_err(super::from_anyhow)?
+            {
+                SetOutcome::Installed(_, s) => GuardOutcome::Installed(s),
                 SetOutcome::NotConforming(s) => GuardOutcome::NotConforming(s),
                 SetOutcome::Removed => {
                     self.ds.set_write_guard(None);

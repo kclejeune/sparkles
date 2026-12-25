@@ -547,14 +547,16 @@ incremental validation, for SHACL and for ShEx, also compare the record's head w
 validation after every write. `ui/tests/e2e/quality.spec.ts` covers A3, A4, A6 and A7 in a
 browser against a real server, and `ui/tests/mock/quality.spec.ts` the error states.
 
-**Memory and cost.** Recording keeps the results of the head in memory, which the guard did
-not do before. The bound is 50,000 results or 32 MiB for each guard, and larger states are
-recorded as counts. A result counts with its JSON, its focus node and the names of its
-shapes, component and path. Results share those names in memory, so the bound is
-conservative, and a state with long names is recorded as counts sooner than its memory
-requires. Incremental writes add the grouping and hashing of the results they
-already have and one appended line. In strict mode a full validation adds a comparison with
-the state in memory. The write-path cost has not been measured, and item 1767 holds the
+**Memory and cost.** Recording keeps the results of the head in memory, which the guard
+did not do before. The bound is 50,000 results or 32 MiB for each guard, and larger
+states are recorded as counts. A result counts with its JSON, its focus node and the
+names of its shapes, component and path. Results share those names in memory, so the
+bound is conservative, and a state with long names is recorded as counts sooner than its
+memory requires. Equal results each count with the size of the largest of them, whose
+details the record keeps, so the first state, a later write and a replay agree on the
+size. Incremental writes add the grouping and hashing of the results they already have
+and one appended line. In strict mode a full validation adds a comparison with the state
+in memory. The write-path cost has not been measured, and item 1767 holds the
 measurement. `record: false` avoids the cost.
 
 **Departures from the design.**
@@ -616,7 +618,9 @@ measurement. `record: false` avoids the cost.
     has the head's results under the earlier configuration only. The routes then answer
     `not-recorded` for the head, and the next validated write is validated in full.
 16. **Turning the record off.** The new guard is published together with its configuration
-    file, and the old record's files are removed on a best-effort basis. Leftover files are
+    file, and the old record's files are removed on a best-effort basis once the directory of
+    that file is synced. A failed sync is an error for the caller, with the new guard in
+    force and every file of the previous configuration still there. Leftover files are
     removed when the store opens. A configuration that turns the record on again is refused
     while they exist, so a new record never continues an old one.
 17. **`revision`.** The timeline carries a text that differs after every change of the

@@ -112,38 +112,47 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Publish the runtime guard after its configuration is visible on disk, while the
 /// caller still holds the writer. If directory sync fails after the rename, the
-/// running store still enforces the configuration visible to readers.
+/// running store still enforces the configuration visible to readers, and the error tells
+/// the caller that a crash can bring the previous one back. Files that only the previous
+/// one needs must therefore stay until this returns `Ok`.
 #[doc(hidden)]
 pub fn write_config(root: &Path, bytes: &[u8], publish: impl FnOnce()) -> Result<()> {
     let path = root.join(CONFIG_FILE);
-    crate::fsutil::write_atomic_via_then(&path, &path.with_extension("tmp"), bytes, publish)?;
+    let mut published = false;
+    crate::fsutil::write_atomic_via_then(&path, &path.with_extension("tmp"), bytes, || {
+        publish();
+        published = true;
+    })
+    .map_err(|e| {
+        if !published {
+            return e;
+        }
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "the validation configuration is in force, but it may not survive a crash: {e}"
+            ),
+        )
+    })?;
     Ok(())
 }
 
-/// Put the configuration of one guard in force: write it, run `publish`, which installs
-/// the guard and must not fail, and then remove the validation files other than `files`
-/// and write `status`. An error means that nothing was published. From the publication on
-/// the configuration that readers see and the installed guard agree, so what is left is
-/// only logged: a file that cannot be removed is not read, and a missing status makes the
-/// state unknown.
+/// Put the configuration of one guard in force: write it and run `publish`, which installs
+/// the guard and must not fail. Once the configuration is durable, remove the validation
+/// files other than `files` and the quality records other than those of `recorded`, and
+/// write `status`. An error is one of [`write_config`]. What fails after it is only logged:
+/// a file that cannot be removed is not read, and a missing status makes the state unknown.
 #[doc(hidden)]
 pub fn install_config(
     root: &Path,
     bytes: &[u8],
     files: &[&str],
+    recorded: &[GuardLanguage],
     status: &StatusFile,
     publish: impl FnOnce(),
 ) -> Result<()> {
-    let mut published = false;
-    let written = write_config(root, bytes, || {
-        publish();
-        published = true;
-    });
-    match written {
-        Err(e) if !published => return Err(e),
-        Err(e) => tracing::warn!("cannot sync the validation configuration: {e}"),
-        Ok(()) => {}
-    }
+    write_config(root, bytes, publish)?;
+    super::quality::remove_unused(Some(root), recorded);
     let cleaned = remove_files(root, files)
         .and_then(|()| StatusFile::remove(root))
         .and_then(|()| status.write(root));
@@ -536,6 +545,69 @@ mod tests {
         c.count(GuardStatus::Bypassed);
         let got = c.get();
         assert_eq!((got.passed, got.rejected, got.bypassed), (0, 2, 1));
+    }
+
+    /// The guard that runs is that of the configuration readers see, the caller learns that
+    /// it is not durable, and what the previous one needs after a crash is still there.
+    #[cfg(unix)]
+    #[test]
+    fn an_unsynced_configuration_keeps_the_files_of_the_previous_one() {
+        use crate::guard::quality::{SHACL_BACKFILL_FILE, SHACL_FILE, SHEX_FILE};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = [
+            SHACL_SHAPES_FILE,
+            STATUS_FILE,
+            SHACL_FILE,
+            SHACL_BACKFILL_FILE,
+        ];
+        for f in old.iter().chain(&[CONFIG_FILE, SHEX_FILE]) {
+            std::fs::write(root.join(f), "old").unwrap();
+        }
+        let baseline = Baseline {
+            commit: 1,
+            conforms: Some(true),
+            blocking: 0,
+            total: 0,
+            by_severity: SeverityCounts::default(),
+            millis: 0,
+        };
+        let status = StatusFile::of(&baseline, "hash");
+        let read = |f: &str| std::fs::read_to_string(root.join(f)).ok();
+        let install = |published: &mut bool| {
+            let keep = [GuardLanguage::Shex];
+            let seen = || {
+                assert_eq!(read(CONFIG_FILE).as_deref(), Some("new"));
+                *published = true;
+            };
+            install_config(root, b"new", &[CONFIG_FILE], &keep, &status, seen)
+        };
+        let fail = |p| crate::fsutil::FAIL_DIR_SYNC.with(|f| *f.borrow_mut() = p);
+        fail(Some(root.to_path_buf()));
+        let mut published = false;
+        let r = install(&mut published);
+        fail(None);
+        let e = r.unwrap_err().to_string();
+        assert!(published && e.contains("in force"), "{e}");
+        assert_eq!(read(CONFIG_FILE).as_deref(), Some("new"));
+        for f in old {
+            assert_eq!(read(f).as_deref(), Some("old"), "{f}");
+        }
+        // a configuration that never replaced the old one is not published
+        let tmp = root.join(CONFIG_FILE).with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        published = false;
+        let e = install(&mut published).unwrap_err().to_string();
+        assert!(!published && !e.contains("in force"), "{e}");
+        std::fs::remove_dir(&tmp).unwrap();
+        // the same request again cleans up
+        install(&mut published).unwrap();
+        assert!(published);
+        for f in [SHACL_SHAPES_FILE, SHACL_FILE, SHACL_BACKFILL_FILE] {
+            assert_eq!(read(f), None, "{f}");
+        }
+        assert!(read(STATUS_FILE).unwrap().contains("hash"));
+        assert_eq!(read(SHEX_FILE).as_deref(), Some("old"));
     }
 
     #[test]
