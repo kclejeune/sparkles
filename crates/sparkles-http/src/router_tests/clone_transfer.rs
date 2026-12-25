@@ -420,7 +420,7 @@ async fn an_export_takes_the_deadline_it_is_given() {
 }
 
 /// An export waits for query memory within its own deadline, which does not start again
-/// once the memory is free.
+/// once the memory is free. A request body, which an export ignores, does not extend it.
 #[tokio::test]
 async fn an_exports_deadline_includes_its_wait_for_memory() {
     let dir = tempfile::tempdir().unwrap();
@@ -439,12 +439,17 @@ async fn an_exports_deadline_includes_its_wait_for_memory() {
 
     // the memory stays in use: the deadline ends the wait, and no export starts
     let held = pool.try_grant(pool.capacity()).unwrap();
-    let r = get_uri(&app, "/$/export/prod?timeout=0.3");
-    let r = tokio::time::timeout(WAIT, r).await.unwrap();
-    assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
-    assert_eq!(r.json()["timeoutSeconds"], 0.3);
-    assert_eq!(pool.waiting(), 0);
-    assert!(find(&st, EXPORT_TASK).is_none());
+    let unfinished = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+    for body in [Body::empty(), Body::from_stream(unfinished)] {
+        let mut request = empty_req("GET", "/$/export/prod?timeout=0.3");
+        *request.body_mut() = body;
+        let r = tokio::time::timeout(WAIT, send(&app, request));
+        let r = r.await.expect("an answer at the deadline");
+        assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
+        assert_eq!(r.json()["timeoutSeconds"], 0.3);
+        assert_eq!(pool.waiting(), 0);
+        assert!(find(&st, EXPORT_TASK).is_none());
+    }
 
     // the memory is freed after 3 of 5 seconds: the unread export has the other 2
     let start = Instant::now();

@@ -432,8 +432,10 @@ pub fn current_grant() -> Option<Arc<PoolGrant>> {
 ///
 /// A request with a body is admitted once its body is read, up to the body limit of its
 /// class, so that a slow client holds no pool memory while it sends
-/// (X08-P1-admit-after-body). Uploads and Graph Store writes stream bodies of any size
-/// and start with an empty query grant. Bulk builds reserve their own working set.
+/// (X08-P1-admit-after-body). A request with a [`RequestDeadline`] has no use for a body,
+/// so its body is not read and cannot hold it past the deadline. Uploads and Graph Store
+/// writes stream bodies of any size and start with an empty query grant. Bulk builds
+/// reserve their own working set.
 pub async fn admit(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     transfer::run(st, req, next).await
 }
@@ -461,7 +463,8 @@ async fn admit_inner(
             None => next.run(req).await,
         };
     }
-    let req = if has_body(&req) && st.catalog.pool().is_some() {
+    let bodiless = req.extensions().get::<RequestDeadline>().is_some();
+    let req = if !bodiless && has_body(&req) && st.catalog.pool().is_some() {
         read_ahead(req, limit.unwrap_or(BODY_AHEAD).min(BODY_AHEAD), queue).await
     } else {
         req
