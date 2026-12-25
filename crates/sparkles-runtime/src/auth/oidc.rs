@@ -123,6 +123,33 @@ pub fn check_url(what: &str, url: &str) -> Result<()> {
     }
 }
 
+/// Move the `email` and `email_verified` of a UserInfo answer into an ID token's
+/// `claims`. The flag speaks of the address beside it, so the two are taken together when
+/// the ID token names no address, and the flag alone only for the same address.
+fn merge_email(claims: &mut Map<String, J>, extra: &mut Map<String, J>) {
+    let email = extra.remove("email");
+    let verified = extra.remove("email_verified");
+    let own = claims.get("email").and_then(J::as_str).map(str::to_string);
+    let Some(email) = email.filter(J::is_string) else {
+        return;
+    };
+    match own {
+        None => {
+            claims.insert("email".into(), email);
+            claims.remove("email_verified");
+            if let Some(v) = verified {
+                claims.insert("email_verified".into(), v);
+            }
+        }
+        Some(own) if email.as_str() == Some(own.as_str()) => {
+            if let Some(v) = verified {
+                claims.entry("email_verified").or_insert(v);
+            }
+        }
+        Some(_) => {}
+    }
+}
+
 impl Oidc {
     pub fn new(settings: OidcSettings) -> Result<Oidc> {
         check_url("oidc.issuer", &settings.issuer)?;
@@ -211,6 +238,8 @@ impl Oidc {
     /// Redeem an authorization code; returns the validated ID token's claims and the ID
     /// token itself. When a claim of `needed` is missing from the ID token and the
     /// provider has a UserInfo endpoint, its response fills the gaps (OIDC Core 5.3).
+    /// An ID token without an `email`, when the `email` scope was asked for, also reads
+    /// UserInfo, for the address alone: a failure of that read ends no login.
     pub async fn redeem(
         &self,
         code: &str,
@@ -268,17 +297,26 @@ impl Oidc {
             .id_token
             .ok_or_else(|| anyhow!("the OIDC token response has no id_token"))?;
         let mut claims = self.verify_id_token(&id_token, nonce).await?;
-        if needed.iter().any(|c| !claims.contains_key(*c))
+        let missing = needed.iter().any(|c| !claims.contains_key(*c));
+        let no_email = claims.get("email").and_then(J::as_str).is_none()
+            && self.settings.scopes.iter().any(|s| s == "email");
+        if (missing || no_email)
             && let (Some(ui), Some(at)) = (&m.userinfo_endpoint, &tr.access_token)
         {
             match self.userinfo(ui, at).await {
                 // OIDC Core 5.3.2: the UserInfo `sub` must match the ID token's
-                Ok(extra) if extra.get("sub") == claims.get("sub") => {
-                    for (k, v) in extra {
-                        claims.entry(k).or_insert(v);
+                Ok(mut extra) if extra.get("sub") == claims.get("sub") => {
+                    merge_email(&mut claims, &mut extra);
+                    if missing {
+                        for (k, v) in extra {
+                            claims.entry(k).or_insert(v);
+                        }
                     }
                 }
-                Ok(_) => bail!("OIDC UserInfo subject differs from the ID token's"),
+                Ok(_) if missing => bail!("OIDC UserInfo subject differs from the ID token's"),
+                Ok(_) => {
+                    tracing::warn!(target: "sparkles::auth::oidc", "OIDC UserInfo subject differs from the ID token's, so its address is not used")
+                }
                 Err(e) => {
                     tracing::warn!(target: "sparkles::auth::oidc", "OIDC UserInfo request failed: {e:#}")
                 }
@@ -664,6 +702,50 @@ mod tests {
         check_claims(&multi_azp, "c", "n1").unwrap();
         let other_azp = claims(json!({ "iat": now, "nonce": "n1", "azp": "d" }));
         assert!(check_claims(&other_azp, "c", "n1").is_err());
+    }
+
+    /// `email_verified` speaks of the address beside it, so it never vouches for another.
+    #[test]
+    fn userinfo_addresses_keep_their_own_flag() {
+        use crate::auth::EmailClaim;
+        let merged = |id: J, ui: J| {
+            let (mut c, mut e) = (claims(id), claims(ui));
+            merge_email(&mut c, &mut e);
+            assert!(!e.contains_key("email") && !e.contains_key("email_verified"));
+            EmailClaim::of_claims(&c)
+        };
+        let ui = json!({ "email": "a@example.org", "email_verified": true });
+        let verified = EmailClaim::Verified("a@example.org".into());
+        assert_eq!(merged(json!({}), ui.clone()), verified);
+        assert_eq!(merged(json!({ "email": null }), ui.clone()), verified);
+        // the ID token's flag has no address of its own to speak of
+        assert_eq!(
+            merged(
+                json!({ "email_verified": true }),
+                json!({ "email": "a@example.org" })
+            ),
+            EmailClaim::Unverified
+        );
+        assert_eq!(
+            merged(json!({ "email": "a@example.org" }), ui.clone()),
+            verified
+        );
+        // another address, and an explicit refusal of the ID token
+        assert_eq!(
+            merged(json!({ "email": "b@example.org" }), ui.clone()),
+            EmailClaim::Unverified
+        );
+        assert_eq!(
+            merged(
+                json!({ "email": "a@example.org", "email_verified": false }),
+                ui
+            ),
+            EmailClaim::Unverified
+        );
+        assert_eq!(
+            merged(json!({}), json!({ "email_verified": true })),
+            EmailClaim::Unknown
+        );
     }
 
     #[test]

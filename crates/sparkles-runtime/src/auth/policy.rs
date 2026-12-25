@@ -1669,7 +1669,7 @@ impl Auth {
         self.vouched(
             &who,
             groups_claim.is_some() || cf.groups_claim.is_none(),
-            &super::EmailClaim::Unknown,
+            &super::EmailClaim::of_access(&claims),
         );
         let grants = policy
             .identity_grants(&who)

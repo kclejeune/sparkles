@@ -774,6 +774,19 @@ impl EmailClaim {
             EmailClaim::Unverified
         }
     }
+
+    /// The address of a verified Cloudflare Access assertion. Access authenticates the
+    /// user under the `email` claim of the assertion it signs and sends no
+    /// `email_verified`, so the claim itself is the verified address. A service token's
+    /// assertion names no user and has none.
+    pub fn of_access(claims: &serde_json::Map<String, serde_json::Value>) -> EmailClaim {
+        match claims.get("email").and_then(serde_json::Value::as_str) {
+            Some(e) if crate::notify::config::check_address(e).is_ok() => {
+                EmailClaim::Verified(e.to_string())
+            }
+            _ => EmailClaim::Unverified,
+        }
+    }
 }
 
 /// Details of an authenticated principal beyond its permissions.

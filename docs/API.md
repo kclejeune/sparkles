@@ -14605,7 +14605,10 @@ routes return `404`. `token` is listed only when `session.token_login` is on.
   cookie, and a `nonce`. The callback `GET /$/auth/oidc/callback` checks the state and
   redeems the code. It verifies the ID token: the JWKS signature with the configured
   algorithms, `iss`, `aud`, `azp`, `exp`, `iat` and `nonce`. It reads the name and groups,
-  from UserInfo when the ID token lacks them, and checks admission. It then answers `303`
+  from UserInfo when the ID token lacks them, and checks admission. When `scopes` has
+  `email` and the ID token names no address, it also reads `email` with its
+  `email_verified` from UserInfo. A failure to read that address does not end the
+  sign-in. The callback then answers `303`
   to `return_to` with a session cookie. Failures go to
   `/ui/login?error=state|idp|idp_unavailable|not_allowed|changed`. The code `changed`
   means policy reloads kept overlapping the sign-in, and the user can sign in again.
@@ -18983,8 +18986,12 @@ the first 1,000.
 
 The address of a configured user is the `email` member of its `[[users]]` entry. The
 address of an OIDC account is the `email` claim of its sign-in when `email_verified` is
-true. The address of a proxy account is the value of the header that `[proxy]
-verified_email_header` names, which only the administrator sets. An account name is
+true. An ID token without `email` takes both from the provider's UserInfo endpoint. An
+access token on the API gives an address only through its own claims. The address of a
+proxy account is the value of the header that `[proxy] verified_email_header` names, which
+only the administrator sets, or the `email` claim of its verified
+[Cloudflare Access](#cloudflare-access) assertion. A service token's assertion names no
+address. An account name is
 never used as an address, and a minted token's watches go to its owner's address. An OIDC
 or proxy owner is mailed only while its provider or proxy vouched for it within
 `identityMaxAgeDays`, by a sign-in, an access token or a proxied request, and the groups

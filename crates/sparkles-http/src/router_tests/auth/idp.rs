@@ -517,10 +517,18 @@ async fn cloudflare_access_assertions() {
         extra: cf_config(&m),
         ..Default::default()
     });
+    let seen = super::oidc::addresses(&s);
     let t = m.sign(&cf_claims(&m));
     // from any peer: the signature is what counts
     let w = cf_call(&s, "GET", "/$/whoami", &t, &[]).await;
     assert_eq!(w.status, StatusCode::OK, "{}", w.text());
+    // the address Access authenticated is the account's verified one
+    assert_eq!(
+        seen.lock().take(),
+        Some(sparkles_runtime::auth::EmailClaim::Verified(
+            "erin@example.org".into()
+        ))
+    );
     let w = w.json();
     assert_eq!(w["principal"]["kind"], "proxy");
     assert_eq!(w["principal"]["name"], "erin@example.org");
@@ -561,6 +569,10 @@ async fn cloudflare_access_assertions() {
     let st = m.sign(&svc);
     let w = cf_call(&s, "GET", "/$/whoami", &st, &[]).await.json();
     assert_eq!(w["principal"]["name"], "abc123.access");
+    assert_eq!(
+        seen.lock().take(),
+        Some(sparkles_runtime::auth::EmailClaim::Unverified)
+    );
     assert_eq!(w["method"], "bearer");
     assert!(w["csrfToken"].is_null());
     assert_eq!(w["canMintTokens"], false);

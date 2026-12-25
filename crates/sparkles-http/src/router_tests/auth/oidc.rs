@@ -189,7 +189,7 @@ async fn jwks_endpoint(AxState(m): AxState<Arc<Mock>>) -> axum::response::Respon
 
 async fn userinfo(AxState(m): AxState<Arc<Mock>>) -> impl IntoResponse {
     let mut u = m.behavior.lock().userinfo.clone();
-    u.insert("sub".into(), "u-1".into());
+    u.entry("sub").or_insert("u-1".into());
     axum::Json(J::Object(u))
 }
 
@@ -479,6 +479,57 @@ async fn groups_from_userinfo() {
         .await
         .json();
     assert_eq!(who["datasets"]["wiki"], "write");
+}
+
+/// What the server was last told of an identity's address.
+pub(super) fn addresses(
+    s: &AuthServer,
+) -> Arc<parking_lot::Mutex<Option<sparkles_runtime::auth::EmailClaim>>> {
+    let seen = Arc::new(parking_lot::Mutex::new(None));
+    let to = seen.clone();
+    s.state
+        .auth
+        .as_ref()
+        .unwrap()
+        .on_vouched(Arc::new(move |_, _, e| *to.lock() = Some(e.clone())));
+    seen
+}
+
+/// An ID token without `email` reads it from UserInfo, with the flag beside it, and a
+/// UserInfo answer about another subject gives no address and ends no login.
+#[tokio::test]
+async fn email_from_userinfo() {
+    use sparkles_runtime::auth::EmailClaim;
+    let (s, m) = oidc_server_with("name_claim = \"preferred_username\"").await;
+    let seen = addresses(&s);
+    {
+        let mut b = m.behavior.lock();
+        b.claims.remove("email");
+        b.claims.insert("preferred_username".into(), "alice".into());
+        b.userinfo
+            .insert("email".into(), "alice@example.org".into());
+        b.userinfo.insert("email_verified".into(), true.into());
+    }
+    let (r, _) = full_login(&s).await;
+    assert_eq!(r.header("location"), "/ui/datasets", "{}", r.text());
+    assert_eq!(
+        seen.lock().take(),
+        Some(EmailClaim::Verified("alice@example.org".into()))
+    );
+    m.behavior
+        .lock()
+        .userinfo
+        .insert("email_verified".into(), false.into());
+    full_login(&s).await;
+    assert_eq!(seen.lock().take(), Some(EmailClaim::Unverified));
+    {
+        let mut b = m.behavior.lock();
+        b.userinfo.insert("email_verified".into(), true.into());
+        b.userinfo.insert("sub".into(), "u-2".into());
+    }
+    let (r, _) = full_login(&s).await;
+    assert_eq!(r.header("location"), "/ui/datasets", "{}", r.text());
+    assert_eq!(seen.lock().take(), Some(EmailClaim::Unknown));
 }
 
 #[tokio::test]
