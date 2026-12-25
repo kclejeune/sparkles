@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use serde_json::{Value as J, json};
 use sparkles::store::AutoCompactionOptions;
 use sparkles::store::tier::{Moved, SegmentTier};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -34,13 +34,23 @@ pub fn routes() -> Router<Arc<AppState>> {
 pub struct Tiering {
     tier: Option<Arc<SegmentTier>>,
     max_running: usize,
-    states: Mutex<HashMap<String, DsState>>,
+    states: Mutex<HashMap<Key, DsState>>,
+}
+
+/// The ids of a dataset and of the branch. A rename changes neither, also not while a pass
+/// or a transfer is running.
+type Key = (uuid::Uuid, uuid::Uuid);
+
+fn key_of(ds: &Dataset) -> Key {
+    (ds.store.owner_dataset_id(), ds.store.branch_id())
 }
 
 /// What the scheduler knows of one dataset or branch.
 #[derive(Default)]
 struct DsState {
-    /// the running transfer, with an empty id until its task exists
+    /// the name when the scheduler last looked, for the metrics
+    name: String,
+    /// the running transfer
     task: Option<String>,
     /// the opening and the generation that have nothing left to move, so that a pass
     /// does not look at the files again
@@ -70,27 +80,28 @@ impl Tiering {
         self.tier.is_some()
     }
 
-    /// Carry the state of a renamed dataset and its branches over to the new name.
+    /// Show the state of a renamed dataset and its branches under the new name.
     pub fn rename(&self, from: &str, to: &str) {
-        let mut states = self.states.lock();
-        let keys: Vec<String> = states
-            .keys()
-            .filter(|k| {
-                k.strip_prefix(from)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
-            })
-            .cloned()
-            .collect();
-        for k in keys {
-            let s = states.remove(&k).expect("listed");
-            states.insert(format!("{to}{}", &k[from.len()..]), s);
+        for s in self.states.lock().values_mut() {
+            if let Some(rest) = s.name.strip_prefix(from)
+                && (rest.is_empty() || rest.starts_with('@'))
+            {
+                s.name = format!("{to}{rest}");
+            }
         }
     }
 }
 
 /// Why a dataset with something to move does not move it now.
-fn deferral(st: &AppState, ds: &Dataset, running: usize) -> Option<(&'static str, String)> {
-    if ds.store.check_writable_role().is_err() {
+fn deferral(
+    st: &AppState,
+    ds: &Dataset,
+    name: &str,
+    running: usize,
+) -> Option<(&'static str, String)> {
+    let main = ds.branch.as_ref().and_then(|b| b.main.upgrade());
+    let writable = |ds: &Dataset| ds.store.check_writable_role().is_ok();
+    if !writable(ds) || main.is_some_and(|main| !writable(&main)) {
         return Some((
             "replica",
             "a replica keeps its ranges local until it is promoted".into(),
@@ -105,7 +116,7 @@ fn deferral(st: &AppState, ds: &Dataset, running: usize) -> Option<(&'static str
         ("load", "bulk-load"),
         ("backup-restore", "restore"),
     ] {
-        if let Some(id) = st.active_task(kind, &ds.key()) {
+        if let Some(id) = st.active_task(kind, name) {
             return Some((reason, format!("a {kind} task ({id}) is running")));
         }
     }
@@ -116,12 +127,16 @@ fn deferral(st: &AppState, ds: &Dataset, running: usize) -> Option<(&'static str
         ));
     }
     if !st.task_queue.has_free_slot() {
-        return Some((
-            "slots",
-            "no task slot is free (--max-tasks); transfers do not queue".into(),
-        ));
+        return Some(no_slot());
     }
     None
+}
+
+fn no_slot() -> (&'static str, String) {
+    (
+        "slots",
+        "no task slot is free (--max-tasks); transfers do not queue".into(),
+    )
 }
 
 /// One pass of the scheduler: start the transfers that have something to move and may run.
@@ -133,19 +148,26 @@ pub fn tick(st: &Arc<AppState>, now: Instant) {
     let mut start = Vec::new();
     {
         let mut states = st.tiering.states.lock();
-        states.retain(|n, _| datasets.iter().any(|d| &d.key() == n));
-        let mut running = 0;
-        for ds in &datasets {
-            let s = states.entry(ds.key()).or_default();
-            if let Some(id) = &s.task
-                && !st.tasks.lock().iter().any(|t| &t.id == id && t.active())
-            {
-                s.task = None;
-            }
-            running += usize::from(s.task.is_some());
+        let active: HashSet<String> = {
+            let tasks = st.tasks.lock();
+            let transfers = tasks.iter().filter(|t| t.kind == TASK && t.active());
+            transfers.map(|t| t.id.clone()).collect()
+        };
+        for s in states.values_mut() {
+            s.task = s.task.take().filter(|id| active.contains(id));
         }
+        let known: HashSet<Key> = datasets.iter().map(|ds| key_of(ds)).collect();
+        // a dataset that left the catalog counts for as long as its transfer runs
+        states.retain(|key, s| s.task.is_some() || known.contains(key));
+        let mut running = states.values().filter(|s| s.task.is_some()).count();
         for ds in &datasets {
-            let s = states.get_mut(&ds.key()).expect("added above");
+            let key = key_of(ds);
+            let name = ds.key();
+            #[cfg(any(test, feature = "failpoints"))]
+            st.lifecycle_hooks
+                .run(crate::state::tests::HookPoint::TieringPass, &name);
+            let s = states.entry(key).or_default();
+            s.name.clone_from(&name);
             if s.task.is_some() {
                 continue;
             }
@@ -180,23 +202,29 @@ pub fn tick(st: &Arc<AppState>, now: Instant) {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    tracing::warn!(target: "sparkles::tiering", "/{}: {e}", ds.key());
+                    tracing::warn!(target: "sparkles::tiering", "/{name}: {e}");
                     s.failures += 1;
                     s.backoff_until = Some(now + AutoCompactionOptions::retry_delay(s.failures));
                     continue;
                 }
             }
-            s.deferred = deferral(st, ds, running);
+            s.deferred = deferral(st, ds, &name, running);
             if s.deferred.is_none() {
                 running += 1;
-                // listed before the task starts, so the next pass sees it
-                s.task = Some(String::new());
-                start.push(ds.clone());
+                let id = st.next_task_id();
+                // known before the task starts, so that its end finds the state
+                s.task = Some(id.clone());
+                start.push((key, name, id, ds.clone()));
             }
         }
     }
-    for ds in start {
-        start_transfer(st, ds);
+    for (key, name, id, ds) in start {
+        if !start_transfer(st, &name, id, ds)
+            && let Some(s) = st.tiering.states.lock().get_mut(&key)
+        {
+            s.task = None;
+            s.deferred = Some(no_slot());
+        }
     }
 }
 
@@ -210,17 +238,12 @@ pub fn spawn(st: Arc<AppState>) {
     }
 }
 
-fn start_transfer(st: &Arc<AppState>, ds: Arc<Dataset>) {
-    let name = ds.key();
-    let id = st.next_task_id();
-    st.tiering
-        .states
-        .lock()
-        .entry(name.clone())
-        .or_default()
-        .task = Some(id.clone());
+/// Start the transfer as task `id`, unless another task took the last slot since the pass
+/// looked.
+fn start_transfer(st: &Arc<AppState>, name: &str, id: String, ds: Arc<Dataset>) -> bool {
     let state = st.clone();
-    st.start_task_opts(id, TASK, &name, None, true, move |h| {
+    let task = id.clone();
+    let started = st.try_start_task(id, TASK, name, move |h| {
         let started = SystemTime::now();
         let t0 = Instant::now();
         let generation = ds.store.snapshot().generation.name.clone();
@@ -230,7 +253,7 @@ fn start_transfer(st: &Arc<AppState>, ds: Arc<Dataset>) {
         if let Err(e) = &result {
             tracing::warn!(target: "sparkles::tiering", "/{}: {e}", ds.key());
         }
-        record(&state, &ds.key(), started, t0.elapsed(), &moved, &result);
+        record(&state, &task, started, t0.elapsed(), &moved, &result);
         match result {
             Err(sparkles::Error::Conflict(_)) => Ok(format!(
                 "superseded by a newer generation after {} ranges ({} bytes)",
@@ -252,19 +275,25 @@ fn start_transfer(st: &Arc<AppState>, ds: Arc<Dataset>) {
             }
         }
     });
+    started.is_some()
 }
 
-/// Keep what a transfer did, for the status and the metrics.
+/// Keep what the transfer of `task` did, for the status and the metrics.
 fn record(
     st: &AppState,
-    name: &str,
+    task: &str,
     started: SystemTime,
     took: Duration,
     moved: &Moved,
     result: &sparkles::Result<()>,
 ) {
     let mut states = st.tiering.states.lock();
-    let s = states.entry(name.to_string()).or_default();
+    let Some(s) = states
+        .values_mut()
+        .find(|s| s.task.as_deref() == Some(task))
+    else {
+        return;
+    };
     s.task = None;
     s.ranges += moved.ranges;
     s.bytes += moved.bytes;
@@ -307,11 +336,18 @@ fn record(
     s.last = Some(last);
 }
 
-/// Cancel the running transfer of `name`, if there is one (an in-place restore needs the
-/// dataset to itself).
+/// Cancel the running transfers of dataset `name` and its branches (an in-place restore
+/// needs the dataset to itself).
 #[cfg_attr(not(any(test, feature = "backup")), allow(dead_code))]
 pub fn cancel(st: &AppState, name: &str) {
-    if let Some(id) = st.active_task(TASK, name) {
+    let running: Vec<String> = {
+        let states = st.tiering.states.lock();
+        let of_name = states
+            .values()
+            .filter(|s| s.name.split('@').next() == Some(name));
+        of_name.filter_map(|s| s.task.clone()).collect()
+    };
+    for id in running {
         let _ = st.cancel_task(&id);
     }
 }
@@ -333,7 +369,7 @@ pub fn status_json(st: &AppState, ds: &Dataset, admin: bool) -> sparkles::Result
     let status = ds.store.tier_status()?;
     let mut j = {
         let states = st.tiering.states.lock();
-        let s = states.get(&ds.key());
+        let s = states.get(&key_of(ds));
         let running = s.is_some_and(|s| s.task.is_some());
         let deferred = s.and_then(|s| s.deferred.clone()).or_else(|| {
             st.read_only.then(|| {
@@ -374,9 +410,7 @@ pub fn status_json(st: &AppState, ds: &Dataset, admin: bool) -> sparkles::Result
             j["deferred"] = reason.into();
             j["deferredDetail"] = detail.into();
         }
-        if let Some(id) = s.and_then(|s| s.task.as_ref())
-            && !id.is_empty()
-        {
+        if let Some(id) = s.and_then(|s| s.task.as_ref()) {
             j["task"] = id.clone().into();
         }
         if let Some(last) = s.and_then(|s| s.last.clone()) {
@@ -430,8 +464,8 @@ pub fn metrics(st: &AppState, out: &mut String) {
         bytes: u64,
     }
     let mut all: BTreeMap<String, Agg> = BTreeMap::new();
-    for (name, s) in st.tiering.states.lock().iter() {
-        let ds_name = name.split_once('@').map_or(name.as_str(), |(ds, _)| ds);
+    for s in st.tiering.states.lock().values() {
+        let ds_name = s.name.split_once('@').map_or(s.name.as_str(), |(ds, _)| ds);
         let a = all
             .entry(st.metrics.existing_dataset_label(ds_name))
             .or_default();

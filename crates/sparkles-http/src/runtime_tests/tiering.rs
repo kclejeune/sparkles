@@ -10,12 +10,12 @@ use serde_json::Value as J;
 use sparkles::Error;
 use sparkles::io::{RdfFormat, Source};
 use sparkles::store::tier::{SegmentBackend, SegmentTier};
-use sparkles::store::{CompactOptions, PartialMode, StoreOptions};
-use sparkles_runtime::state::{AppState, DbType, Task};
-use sparkles_runtime::tiering::{TASK, Tiering, tick};
+use sparkles::store::{CompactOptions, PartialMode, Store, StoreOptions};
+use sparkles_runtime::state::{AppState, Dataset, DbType, Task, task_state, tests::HookPoint};
+use sparkles_runtime::tiering::{TASK, Tiering, status_json, tick};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
@@ -26,6 +26,8 @@ const BACKEND: uuid::Uuid = uuid::Uuid::from_u128(0x1764);
 struct Bucket {
     objects: Mutex<HashMap<String, Vec<u8>>>,
     refuse: AtomicBool,
+    /// Creates wait while it is set.
+    hold: AtomicBool,
 }
 
 impl SegmentBackend for Bucket {
@@ -36,6 +38,9 @@ impl SegmentBackend for Bucket {
     fn create(&self, key: &str, _: u64, body: &mut dyn Read) -> sparkles::Result<String> {
         if self.refuse.load(SeqCst) {
             return Err(std::io::Error::other("secret-host refused the request").into());
+        }
+        while self.hold.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
         }
         let mut bytes = Vec::new();
         body.read_to_end(&mut bytes)?;
@@ -64,15 +69,24 @@ struct Fixture {
 
 /// A server with a segment tier and the persistent dataset `p`, whose base is local.
 fn server(set: impl FnOnce(&mut AppState, &std::path::Path)) -> Fixture {
+    server_with(1 << 24, 1, set)
+}
+
+/// [`server`] with a cache of `capacity` bytes and `running` transfers at a time.
+fn server_with(
+    capacity: u64,
+    running: usize,
+    set: impl FnOnce(&mut AppState, &std::path::Path),
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let bucket = Arc::new(Bucket::default());
-    let tier = SegmentTier::open(&dir.path().join("cache"), bucket.clone(), 1 << 24).unwrap();
+    let tier = SegmentTier::open(&dir.path().join("cache"), bucket.clone(), capacity).unwrap();
     let opts = StoreOptions {
         segment_tier: Some(tier.clone()),
         ..Default::default()
     };
     let mut st = AppState::new(dir.path(), opts, Duration::from_secs(30)).unwrap();
-    st.tiering = Tiering::new(tier, 1);
+    st.tiering = Tiering::new(tier, running);
     set(&mut st, dir.path());
     let st = Arc::new(st);
     st.create("p", DbType::Persistent).unwrap();
@@ -88,15 +102,18 @@ fn server(set: impl FnOnce(&mut AppState, &std::path::Path)) -> Fixture {
 
 /// Insert a triple and give the dataset a new `partitioned` base.
 fn compact(st: &AppState, ds: &str, tag: &str) {
-    let ds = st.get(ds).unwrap();
-    ds.store
+    rebuild(&st.get(ds).unwrap().store, tag);
+}
+
+fn rebuild(store: &Store, tag: &str) {
+    store
         .load(&[Source::from_bytes(
             format!("<urn:{tag}> <urn:p> \"{tag}\" .\n").into_bytes(),
             RdfFormat::NTriples,
             None,
         )])
         .unwrap();
-    ds.store
+    store
         .compact_with(&CompactOptions {
             format6: true,
             partial: Some(PartialMode::Off),
@@ -168,7 +185,10 @@ async fn a_new_generation_moves_once_and_reports_it() {
     assert_eq!(j["last"]["bytes"], bytes);
     assert_eq!(j["cache"]["backend"], BACKEND.to_string());
     assert_eq!(j["cache"]["capacityBytes"], 1 << 24);
-    assert_eq!(f.bucket.objects.lock().unwrap().len() as u64, pending);
+    let objects = f.bucket.objects.lock().unwrap();
+    let receipts = objects.keys().filter(|k| k.starts_with("v1/receipts/"));
+    assert_eq!(receipts.count() as u64, pending);
+    drop(objects);
 
     // nothing is left, so the next passes start no task
     tick(&f.st, Instant::now());
@@ -249,6 +269,129 @@ async fn transfers_share_the_limit_and_yield_to_a_compaction() {
     let mut both = names(&f.st);
     both.sort();
     assert_eq!(both, ["p", "q"]);
+}
+
+/// A dataset whose branch `dev` has a local base of its own.
+fn with_branch(f: &Fixture) -> (Arc<Dataset>, Arc<Dataset>) {
+    let main = f.st.datasets()["p"].clone();
+    main.store
+        .create_branch("dev", &Default::default())
+        .unwrap();
+    let dev = f.st.branch_dataset(&main, "dev").unwrap();
+    rebuild(&dev.store, "dev");
+    assert!(dev.store.tier_status().unwrap().pending_ranges > 0);
+    (main, dev)
+}
+
+#[tokio::test]
+async fn a_branch_rename_keeps_its_running_transfer() {
+    // The rename comes while the scheduler looks at the branch, or while its transfer runs.
+    for during_pass in [true, false] {
+        let f = server(|_, _| {});
+        tick(&f.st, Instant::now());
+        finish(&f.st).await;
+        let (main, dev) = with_branch(&f);
+        let rename = {
+            let (st, main) = (f.st.clone(), main.clone());
+            move || {
+                main.store.rename_branch("dev", "next").unwrap();
+                st.renamed_branch(&main, "dev", "next");
+            }
+        };
+        f.bucket.hold.store(true, SeqCst);
+        if during_pass {
+            f.st.lifecycle_hooks
+                .set(HookPoint::TieringPass, "p@dev", rename);
+            tick(&f.st, Instant::now());
+        } else {
+            tick(&f.st, Instant::now());
+            rename();
+        }
+        assert_eq!(dev.key(), "p@next");
+        assert_eq!(transfers(&f.st).len(), 2);
+        // The renamed branch still has its transfer, which counts toward the limit.
+        rebuild(&main.store, "b");
+        for _ in 0..2 {
+            tick(&f.st, Instant::now());
+            assert_eq!(transfers(&f.st).len(), 2);
+        }
+        let j = status_json(&f.st, &dev, true).unwrap();
+        assert_eq!(j["state"], "running", "{j}");
+        assert_eq!(status(&f.app, "/$/tiering/p").await["state"], "deferred");
+        f.bucket.hold.store(false, SeqCst);
+        finish(&f.st).await;
+        let j = status_json(&f.st, &dev, true).unwrap();
+        assert_eq!(j["state"], "idle", "{j}");
+        assert_eq!(j["last"]["outcome"], "done");
+        assert_eq!(j["last"]["ranges"], j["tieredRanges"]);
+        tick(&f.st, Instant::now());
+        finish(&f.st).await;
+        assert_eq!(transfers(&f.st).len(), 3);
+        assert_eq!(status(&f.app, "/$/tiering/p").await["state"], "idle");
+    }
+}
+
+#[tokio::test]
+async fn a_pass_with_more_transfers_than_slots_queues_none() {
+    let f = server_with(1 << 24, 2, |_, _| {});
+    f.st.create("q", DbType::Persistent).unwrap();
+    compact(&f.st, "q", "a");
+    f.st.task_queue.set_max(1);
+    f.bucket.hold.store(true, SeqCst);
+    // Both datasets see the one free slot in the same pass.
+    for _ in 0..2 {
+        tick(&f.st, Instant::now());
+        let listed = transfers(&f.st);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].state, task_state::RUNNING);
+        assert_eq!(f.st.task_queue.counts(), (1, 0));
+    }
+    let waiting = match transfers(&f.st)[0].dataset.as_str() {
+        "p" => "/$/tiering/q",
+        _ => "/$/tiering/p",
+    };
+    let j = status(&f.app, waiting).await;
+    assert_eq!(j["state"], "deferred", "{j}");
+    assert_eq!(j["deferred"], "slots");
+    f.bucket.hold.store(false, SeqCst);
+    finish(&f.st).await;
+    // A task leaves its slot before it is listed as finished.
+    tick(&f.st, Instant::now());
+    finish(&f.st).await;
+    assert_eq!(status(&f.app, waiting).await["state"], "idle");
+}
+
+#[tokio::test]
+async fn a_superseded_transfer_reports_what_it_moved() {
+    let f = server(|_, _| {});
+    let ds = f.st.get("p").unwrap();
+    let largest = ds.store.tier_status().unwrap().pending_bytes;
+    // A new base replaces the one in transfer after the first range has moved.
+    let uploads = AtomicUsize::new(0);
+    ds.store.set_failpoint(
+        "tier-before-publish",
+        Some(Arc::new(move |store: &Store| {
+            if uploads.fetch_add(1, SeqCst) == 1 {
+                rebuild(store, "b");
+            }
+        })),
+    );
+    tick(&f.st, Instant::now());
+    finish(&f.st).await;
+    ds.store.set_failpoint("tier-before-publish", None);
+    let j = status(&f.app, "/$/tiering/p").await;
+    assert_eq!(j["last"]["outcome"], "superseded", "{j}");
+    assert_eq!(j["last"]["ranges"], 1);
+    let bytes = j["last"]["bytes"].as_u64().unwrap();
+    assert!(bytes > 0 && bytes < largest, "{j}");
+    assert_eq!(j["tieredRanges"], 0);
+    let (_, m) = get(&f.app, "/$/metrics", None).await;
+    assert!(
+        m.contains(&format!(
+            "sparkles_segment_transferred_bytes_total{{dataset=\"p\"}} {bytes}"
+        )),
+        "{m}"
+    );
 }
 
 #[tokio::test]

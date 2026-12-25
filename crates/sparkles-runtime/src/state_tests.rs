@@ -13,6 +13,8 @@ pub enum HookPoint {
     #[cfg(feature = "otel")]
     RenamePublished,
     RenameCleanup,
+    /// The scheduler of segment transfers looks at a dataset or branch.
+    TieringPass,
     #[cfg(feature = "otel")]
     WaitingForRename,
     #[cfg(all(feature = "backup", feature = "otel"))]
@@ -194,6 +196,43 @@ mod unit_tests {
             .expect("cancelled unrun work must release its catalog before terminal status");
         release.send(()).unwrap();
         drop(reopened);
+    }
+
+    #[test]
+    fn a_task_that_never_queues_starts_only_on_a_free_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+        );
+        st.task_queue.set_max(1);
+        let try_start = || st.try_start_task(st.next_task_id(), "try", "", |_| Ok("done".into()));
+        let (finish_first, finish_first_rx) = mpsc::channel();
+        let first = st.start_task("blocker", "", move |_| {
+            finish_first_rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+            Ok("done".into())
+        });
+        assert!(try_start().is_none());
+        assert_eq!(st.tasks.lock().len(), 1, "a refused task is not listed");
+        assert_eq!(st.task_queue.counts(), (1, 0));
+        finish_first.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let active = |id: &str| st.tasks.lock().iter().any(|t| t.id == id && t.active());
+        while active(&first.id) {
+            assert!(Instant::now() < deadline, "the first task did not finish");
+            std::thread::yield_now();
+        }
+        let second = try_start().unwrap();
+        assert_eq!(second.state, task_state::RUNNING);
+        assert!(second.cancellable);
+        while active(&second.id) {
+            assert!(Instant::now() < deadline, "the second task did not finish");
+            std::thread::yield_now();
+        }
+        st.stop_tasks();
+        assert!(try_start().is_none());
+        assert_eq!(st.tasks.lock().len(), 2);
     }
 
     #[test]

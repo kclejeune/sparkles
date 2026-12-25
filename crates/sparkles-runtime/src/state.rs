@@ -368,6 +368,35 @@ pub mod task_state {
 }
 
 impl Task {
+    fn running(
+        id: String,
+        kind: &str,
+        dataset: &str,
+        target: Option<&str>,
+        cancellable: bool,
+    ) -> Task {
+        Task {
+            id,
+            kind: kind.to_string(),
+            dataset: dataset.to_string(),
+            target: target.map(str::to_string),
+            state: task_state::RUNNING.into(),
+            started_at: now(),
+            finished_at: None,
+            message: None,
+            progress: Some(0.0),
+            phase: None,
+            estimated_remaining_ms: None,
+            cancellable,
+            detail: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            branches: Vec::new(),
+            dataset_id: None,
+            branch_epoch: None,
+            starter: None,
+        }
+    }
+
     /// Still queued or running.
     pub fn active(&self) -> bool {
         matches!(
@@ -2624,26 +2653,7 @@ impl AppState {
         cancellable: bool,
         work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
     ) -> Task {
-        let task = Task {
-            id: id.clone(),
-            kind: kind.to_string(),
-            dataset: dataset.to_string(),
-            target: target.map(str::to_string),
-            state: task_state::RUNNING.into(),
-            started_at: now(),
-            finished_at: None,
-            message: None,
-            progress: Some(0.0),
-            phase: None,
-            estimated_remaining_ms: None,
-            cancellable,
-            detail: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-            branches: Vec::new(),
-            dataset_id: None,
-            branch_epoch: None,
-            starter: None,
-        };
+        let task = Task::running(id, kind, dataset, target, cancellable);
         self.start_listed_task(task, None, work)
     }
 
@@ -2658,27 +2668,21 @@ impl AppState {
         cancelled: impl FnOnce() + Send + 'static,
         work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
     ) -> Task {
-        let task = Task {
-            id: self.next_task_id(),
-            kind: kind.to_string(),
-            dataset: dataset.to_string(),
-            target: None,
-            state: task_state::RUNNING.into(),
-            started_at: now(),
-            finished_at: None,
-            message: None,
-            progress: Some(0.0),
-            phase: None,
-            estimated_remaining_ms: None,
-            cancellable: true,
-            detail: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-            branches: Vec::new(),
-            dataset_id: None,
-            branch_epoch: None,
-            starter: None,
-        };
+        let task = Task::running(self.next_task_id(), kind, dataset, None, true);
         self.start_listed_task(task, Some(Box::new(cancelled)), work)
+    }
+
+    /// Start a cancellable task that never queues: `None`, and nothing is listed or run,
+    /// when no slot is free now or the server is draining.
+    pub fn try_start_task(
+        self: &Arc<Self>,
+        id: String,
+        kind: &str,
+        dataset: &str,
+        work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
+    ) -> Option<Task> {
+        let task = Task::running(id, kind, dataset, None, true);
+        self.admit_task(task, false, None, work)
     }
 
     /// [`start_task_opts`](Self::start_task_opts) for a cancellable task on `dataset`,
@@ -2738,10 +2742,23 @@ impl AppState {
 
     fn start_listed_task(
         self: &Arc<Self>,
-        mut task: Task,
+        task: Task,
         cancelled: Option<Box<dyn FnOnce() + Send>>,
         work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
     ) -> Task {
+        self.admit_task(task, true, cancelled, work)
+            .expect("a task that may queue is always listed")
+    }
+
+    /// Run `task` now, or list it as waiting for a slot. `None` when it may not `queue` and
+    /// cannot run now, decided under the same lock that gives out the slots.
+    fn admit_task(
+        self: &Arc<Self>,
+        mut task: Task,
+        queue: bool,
+        cancelled: Option<Box<dyn FnOnce() + Send>>,
+        work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
+    ) -> Option<Task> {
         let (id, kind, dataset, cancellable) = (
             task.id.clone(),
             task.kind.clone(),
@@ -2760,12 +2777,15 @@ impl AppState {
             if let Some(f) = cancelled {
                 f();
             }
+            if !queue {
+                return None;
+            }
             task.cancellable = false;
             task.state = task_state::CANCELLED.into();
             task.finished_at = Some(now());
             task.message = Some("task admission closed".into());
             self.push_task(task.clone());
-            return task;
+            return Some(task);
         };
         let cancel = task.cancel.clone();
         let unstarted = Unstarted {
@@ -2832,12 +2852,16 @@ impl AppState {
             self.push_task(task.clone());
             drop(q);
             run(false);
-            return task;
+            return Some(task);
         }
         // decided and listed under the queue's lock, so the task is listed before a
         // finishing task can start it
         let slot = q.running < self.task_queue.max();
         let kind_slot = self.task_queue.kind_free(&q, kind);
+        if !queue && !(slot && kind_slot) {
+            drop(q);
+            return None;
+        }
         if slot && kind_slot {
             q.start(kind);
         } else {
@@ -2858,7 +2882,7 @@ impl AppState {
             q.queued
                 .push_back((id, kind.to_string(), Box::new(move || run(true))));
         }
-        task
+        Some(task)
     }
 
     /// List an archive export of `branch` of `dataset`, given with their ids, as a running
