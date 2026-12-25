@@ -83,6 +83,27 @@
   the Explore overview opens the pane on the instances of that class.
   [Usage](docs/USAGE.md#the-pattern-pane)
 
+### Security and durability fixes
+
+- **Credentials and sessions.** `POST /$/auth/logout` answers `500` when the session store
+  cannot be written, and a session removal that failed to persist is written again by the
+  next store write. `sparkles auth logout` and `auth status` use the saved login's token
+  and not `SPARKLES_TOKEN`. `rsparql` and `rupdate` apply the plain HTTP refusal to
+  credentials in the `--service` URL and no longer print them in errors.
+- **Access control.** GraphQL drafts leave out the write guard's shapes for a caller that
+  may not read all its shapes graphs, an unreadable input graph of the ontology routes
+  gives the warning of a missing one, and `describe: true` on `/{ds}/sparql/explain` no
+  longer calls a model provider for a dataset that has not enabled it.
+- **Input limits.** JSONPath filters in mappings nest at most 64 levels, and long `||` and
+  `&&` chains no longer use stack in proportion to their length.
+- **Stored data.** Retention deletes a session graph only while it is as it was judged,
+  `GraphView::clear` refuses the union graph, and turning RDFS on read off flushes the
+  directory. Writing one ingest profile keeps siblings that do not parse,
+  `infer --query-default` refuses to replace a setting it cannot read,
+  `memory brief --write` keeps existing files that are not UTF-8, the SHACLC writer
+  reports literals with a base direction as not compact, and a Claude Code project search
+  that stops early no longer retracts imported memory.
+
 ### Storage formats, Core Horn, Windows and workspace hygiene
 
 - **Opt-in Format 6 and Format 7 storage formats (`W3-O1b`, Readers 18–20).** Added
