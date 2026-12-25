@@ -681,3 +681,43 @@ fn the_switch_byte_never_doubles_the_initial_response_allocation() {
     assert_eq!(sw.buf.capacity(), allocated);
     assert_eq!(sw.response.as_ref().unwrap().bytes(), STREAM_AFTER + 1);
 }
+
+/// The error that ends a streamed body keeps the kind of the failure and its text, also
+/// below the errors of the layers around the body.
+#[tokio::test]
+async fn a_late_failure_keeps_its_kind() {
+    type Fail = fn() -> Error;
+    let budget: Fail = || {
+        Error::BudgetExceeded(sparkles::Budget {
+            kind: sparkles::BudgetKind::Memory,
+            limit: 1,
+            requested: 2,
+        })
+    };
+    let cases: [(Fail, StatusCode); 4] = [
+        (budget, StatusCode::INSUFFICIENT_STORAGE),
+        (|| Error::Timeout, StatusCode::REQUEST_TIMEOUT),
+        (|| Error::invalid("boom"), StatusCode::BAD_REQUEST),
+        (
+            || Error::Corrupt("boom".into()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ];
+    for (fail, status) in cases {
+        let (_seen, on_end) = ends();
+        let write = move |w: &mut LimitedWriter<SwitchWriter>| {
+            w.write_all(&[b'x'; 1000])?;
+            Err(fail())
+        };
+        let Ok(Serialized::Streamed(body)) = serialize_with(100, None, write, on_end).await else {
+            panic!("the body should stream");
+        };
+        let body = axum::body::Body::from_stream(body.into_data_stream());
+        let error = axum::body::to_bytes(body, usize::MAX).await.unwrap_err();
+        assert!(error.to_string().contains(&fail().to_string()), "{error}");
+        let failure = producer_failure(&error).expect("the failure of the producer");
+        assert_eq!(ApiError::from(failure).0, status);
+    }
+    let other = io::Error::other("connection reset");
+    assert!(producer_failure(&other).is_none());
+}

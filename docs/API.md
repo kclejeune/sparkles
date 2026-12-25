@@ -3771,7 +3771,10 @@ A form is built in memory after the answer is complete, so it does not stream. T
 is buffered up to the result size limit, and its memory counts against the query's budget.
 `max-result-mb` and `memory-mb` lower both limits for the form as they do for the query. Once
 the query starts to answer, reading and converting it may take the request's `timeout` again.
-The conversion stops when that expires or the client disconnects. The response has no `ETag` or `Last-Modified`, and conditional request headers are ignored.
+The conversion stops when that expires or the client disconnects. Nothing is sent before the
+form is complete, so a query that runs out of time or budget late answers with status `408`
+or `507`, unlike a plain answer that has started to stream. The response has no `ETag` or
+`Last-Modified`, and conditional request headers are ignored.
 
 | Status | Code | Cause |
 |---|---|---|

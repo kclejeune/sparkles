@@ -124,8 +124,9 @@ fn accepted(headers: &HeaderMap) -> Option<Mode> {
 /// What a request asks for.
 struct Selection {
     mode: Mode,
-    context: Option<J>,
-    frame: Option<J>,
+    /// These share a registered document until the form needs its own copy.
+    context: Option<Arc<J>>,
+    frame: Option<Arc<J>>,
     /// Named by a URL parameter rather than by `Accept`.
     explicit: bool,
 }
@@ -209,34 +210,55 @@ impl Selection {
 
     /// The form to write. Without a context of its own, a compacted document declares
     /// the prefixes of the response.
-    fn form(self, prefixes: Vec<(String, String)>) -> Form {
-        let context = |given: Option<J>| given.unwrap_or_else(|| jsonld::prefix_context(prefixes));
-        match self.mode {
+    fn form(self, prefixes: Vec<(String, String)>, options: &Options) -> Result<Form, JsonLdError> {
+        let own = |document: Arc<J>| {
+            take(options, jsonld::estimated_size(&document))?;
+            Ok::<_, JsonLdError>(Arc::unwrap_or_clone(document))
+        };
+        let context = |given: Option<Arc<J>>| match given {
+            Some(document) => own(document),
+            None => Ok(jsonld::prefix_context(prefixes)),
+        };
+        Ok(match self.mode {
             Mode::Expanded => Form::Expanded,
-            Mode::Compacted => Form::Compacted(context(self.context)),
-            Mode::Flattened => Form::Flattened(self.context),
-            Mode::FlattenedCompacted => Form::Flattened(Some(context(self.context))),
-            Mode::Framed => Form::Framed(self.frame.unwrap_or_default()),
-        }
+            Mode::Compacted => Form::Compacted(context(self.context)?),
+            Mode::Flattened => Form::Flattened(self.context.map(own).transpose()?),
+            Mode::FlattenedCompacted => Form::Flattened(Some(context(self.context)?)),
+            Mode::Framed => Form::Framed(self.frame.map(own).transpose()?.unwrap_or_default()),
+        })
+    }
+}
+
+/// Take memory from the budget of a conversion before the algorithms start.
+fn take(options: &Options, bytes: u64) -> Result<(), JsonLdError> {
+    match &options.memory {
+        Some(take) if !take(bytes) => Err(JsonLdError::Limit {
+            what: "working memory",
+            limit: options.limits.max_bytes,
+        }),
+        _ => Ok(()),
     }
 }
 
 /// A context or frame parameter: the JSON itself, or the IRI of a registered document.
-fn document(st: &AppState, params: &Params, name: &str) -> ApiResult<Option<J>> {
+/// The request has no memory budget yet, so a registered document is not copied, and what
+/// the JSON takes is bounded by the length of the request's URL.
+fn document(st: &AppState, params: &Params, name: &str) -> ApiResult<Option<Arc<J>>> {
     let Some(value) = params.get(name).map(str::trim) else {
         return Ok(None);
     };
     if value.starts_with(['{', '[']) {
-        return serde_json::from_str(value).map(Some).map_err(|e| {
-            err_code(
+        return match serde_json::from_str(value) {
+            Ok(document) => Ok(Some(Arc::new(document))),
+            Err(e) => Err(err_code(
                 StatusCode::BAD_REQUEST,
                 "invalid-jsonld",
                 format!("{name} is not JSON: {e}"),
-            )
-        });
+            )),
+        };
     }
     match st.jsonld_contexts.load(value) {
-        Ok(document) => Ok(Some(document.document.as_ref().clone())),
+        Ok(document) => Ok(Some(document.document)),
         Err(e) => Err(err_code(
             StatusCode::BAD_REQUEST,
             "invalid-jsonld",
@@ -368,6 +390,9 @@ async fn rewrite(
 /// contains.
 const BODY_CHARGE: u64 = 2;
 
+/// Charged for each prefix of the response besides its text, with a definition as a map.
+const PREFIX: usize = 1 << 10;
+
 /// The whole body, charged to the request as it arrives.
 async fn read_whole(
     body: axum::body::Body,
@@ -377,11 +402,13 @@ async fn read_whole(
     let mut stream = body.into_data_stream();
     let mut text = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| {
-            err(
+        // nothing was sent yet, so a query that fails late still answers with its status
+        let chunk = chunk.map_err(|e| match super::stream::producer_failure(&e) {
+            Some(failure) => failure.into(),
+            None => err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("the response ended early: {e}"),
-            )
+            ),
         })?;
         let size = text.len().saturating_add(chunk.len()) as u64;
         if let Some(limit) = limit
@@ -411,17 +438,23 @@ fn convert(text: &[u8], selection: Selection, options: &Options) -> Result<J, Js
     let first = parser.next();
     // the prefixes are in scope while the parser is inside the document
     let prefixes = match first {
-        Some(_) => parser
-            .prefixes()
-            .map(|(prefix, iri)| (prefix.to_string(), iri.to_string()))
-            .collect(),
+        Some(_) => {
+            let sizes = parser.prefixes().map(|(p, iri)| p.len() + iri.len());
+            // the pairs here, and the entries of a context made from them
+            let size: usize = sizes.map(|names| 2 * names + PREFIX).sum();
+            take(options, size as u64)?;
+            parser
+                .prefixes()
+                .map(|(prefix, iri)| (prefix.to_string(), iri.to_string()))
+                .collect()
+        }
         None => Vec::new(),
     };
     // one quad at a time, each charged before the next is read
     let quads = first.into_iter().chain(parser).map(|quad| {
         quad.map_err(|e| JsonLdError::Unsupported(format!("the response has no JSON-LD form: {e}")))
     });
-    jsonld::try_transform_rdf(quads, &selection.form(prefixes), options)
+    jsonld::try_transform_rdf(quads, &selection.form(prefixes, options)?, options)
 }
 
 fn jsonld_error(e: JsonLdError, late: bool) -> ApiError {
@@ -443,6 +476,34 @@ fn jsonld_error(e: JsonLdError, late: bool) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_registered_document_is_charged_before_it_is_copied() {
+        let document = Arc::new(serde_json::json!({"@context": {"t": "x".repeat(1000)}}));
+        let form = |mode: Mode, budget: u64| {
+            let shared = Some(document.clone());
+            let (context, frame) = match mode {
+                Mode::Framed => (None, shared),
+                _ => (shared, None),
+            };
+            let selection = Selection {
+                mode,
+                context,
+                frame,
+                explicit: true,
+            };
+            let options = Options {
+                memory: Some(Arc::new(move |bytes| bytes <= budget)),
+                ..Options::default()
+            };
+            selection.form(Vec::new(), &options)
+        };
+        for mode in [Mode::Compacted, Mode::Flattened, Mode::Framed] {
+            assert!(matches!(form(mode, 1000), Err(JsonLdError::Limit { .. })));
+            assert!(form(mode, 1 << 20).is_ok());
+        }
+        assert_eq!(Arc::strong_count(&document), 1);
+    }
 
     fn accept(value: &str) -> Option<Mode> {
         let mut headers = HeaderMap::new();

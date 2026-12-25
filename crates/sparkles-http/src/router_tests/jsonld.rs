@@ -217,6 +217,35 @@ async fn a_result_past_the_response_budget_is_refused() {
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
 }
 
+#[tokio::test]
+async fn a_query_that_fails_late_answers_with_its_status() {
+    // the answer passes the size after which it streams, and then the budget
+    let s = server_with(
+        StoreOptions::default(),
+        |state| state.limits.max_result_bytes = Some(2 << 20),
+        Some(("ds", DbType::Mem)),
+    );
+    let text = "x".repeat(64 << 10);
+    let data: String = (0..48)
+        .map(|i| format!("<http://example.org/{i}> <http://example.org/p> \"{text}\" .\n"))
+        .collect();
+    let ds = s.state.get("ds").unwrap();
+    load_rdf(&ds.store, &data, oxrdfio::RdfFormat::NTriples);
+    let query = "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }";
+    for params in ["jsonld=expand", "jsonld=expand&execution=streaming"] {
+        let uri = format!("/ds/sparql?{params}");
+        let kind = Some("application/sparql-query");
+        let r = send(&s.app, req("POST", &uri, kind, query)).await;
+        assert_eq!(
+            r.status,
+            StatusCode::INSUFFICIENT_STORAGE,
+            "{params}: {}",
+            r.text()
+        );
+        assert_eq!(r.json()["budget"], "result-bytes", "{params}");
+    }
+}
+
 const SMALL: &str = "CONSTRUCT { ?s <http://example.org/p> ?o } \
                      WHERE { VALUES (?s ?o) { (<http://example.org/a> 1) } }";
 

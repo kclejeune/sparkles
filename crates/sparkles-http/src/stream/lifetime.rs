@@ -1,5 +1,5 @@
 //! Request-owned finite-body timers. No timer owns an engine or an admission share.
-use super::{Chunk, copy_error};
+use super::{Chunk, body_error, copy_error};
 use futures_util::Stream;
 use parking_lot::Mutex;
 use sparkles_runtime::ratelimit::Held;
@@ -157,13 +157,10 @@ impl Shared {
             Some(sparkles::Error::Cancelled) => io::ErrorKind::ConnectionAborted,
             _ => io::ErrorKind::Other,
         };
-        io::Error::new(
-            kind,
-            state
-                .failure
-                .as_ref()
-                .map_or_else(|| "response body ended".into(), ToString::to_string),
-        )
+        match &state.failure {
+            Some(error) => body_error(kind, error),
+            None => io::Error::new(kind, "response body ended"),
+        }
     }
     fn abandoned(&self) {
         let action = {
@@ -521,7 +518,7 @@ impl Stream for Receiver {
                     if state.quiescent {
                         match state.failure.as_ref() {
                             Some(error) => {
-                                Poll::Ready(Some(Err(io::Error::other(error.to_string()))))
+                                Poll::Ready(Some(Err(body_error(io::ErrorKind::Other, error))))
                             }
                             None => Poll::Ready(None),
                         }

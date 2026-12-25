@@ -265,8 +265,55 @@ fn copy_error(error: &Error) -> Error {
         Error::Timeout => Error::Timeout,
         Error::Cancelled => Error::Cancelled,
         Error::Io(e) => Error::Io(io::Error::new(e.kind(), e.to_string())),
+        Error::Invalid(m) => Error::Invalid(m.clone()),
+        Error::Unsupported(m) => Error::Unsupported(m.clone()),
+        Error::Service(m) => Error::Service(m.clone()),
         _ => Error::Io(io::Error::other(error.to_string())),
     }
+}
+
+/// The failure of a producer on its way through a body, which reads as the failure does. A
+/// layer that holds the whole body back can still answer with the status of the failure.
+#[derive(Debug)]
+struct ProducerFailure {
+    message: String,
+    error: Error,
+}
+
+impl std::fmt::Display for ProducerFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProducerFailure {}
+
+/// The item that ends a body whose producer failed.
+fn body_error(kind: io::ErrorKind, error: &Error) -> io::Error {
+    io::Error::new(
+        kind,
+        ProducerFailure {
+            message: error.to_string(),
+            error: copy_error(error),
+        },
+    )
+}
+
+/// The failure of the producer behind an error of a body, below what other layers wrapped
+/// around it.
+pub(super) fn producer_failure(error: &(dyn std::error::Error + 'static)) -> Option<Error> {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        let failure = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .and_then(|inner| inner.downcast_ref::<ProducerFailure>());
+        if let Some(failure) = failure {
+            return Some(copy_error(&failure.error));
+        }
+        next = error.source();
+    }
+    None
 }
 
 fn gone() -> io::Error {
@@ -868,7 +915,7 @@ where
 {
     let (signal, outcome) = oneshot::channel();
     // A terminal failure does not need space in the already full data channel.
-    let terminal: Arc<std::sync::Mutex<Option<String>>> = Default::default();
+    let terminal: Arc<std::sync::Mutex<Option<io::Error>>> = Default::default();
     let body_terminal = terminal.clone();
     let span = tracing::Span::current();
     let held = sparkles_runtime::ratelimit::hold();
@@ -973,7 +1020,7 @@ fn finish_producer<D>(
     result: sparkles::Result<()>,
     control: Option<&StreamControl>,
     t0: Instant,
-    terminal: &Arc<std::sync::Mutex<Option<String>>>,
+    terminal: &Arc<std::sync::Mutex<Option<io::Error>>>,
     span: tracing::span::EnteredSpan,
     on_stream_end: D,
     #[cfg(test)] observers: impl Send + 'static,
@@ -1102,7 +1149,7 @@ fn finish_producer<D>(
             let abort = error
                 .as_ref()
                 .filter(|_| !disconnected)
-                .map(|e| e.to_string());
+                .map(|e| body_error(io::ErrorKind::Other, e));
             // reported before the client can see the end of the body
             on_stream_end(StreamEnd {
                 bytes,
@@ -1113,13 +1160,13 @@ fn finish_producer<D>(
                 committed: true,
             });
             drop(span);
-            if let Some(msg) = abort {
+            if let Some(failure) = abort {
                 // an error item aborts the response: the client sees a truncated
                 // transfer rather than a complete-looking one
                 if control.is_some() {
-                    *terminal.lock().expect("terminal error lock") = Some(msg);
+                    *terminal.lock().expect("terminal error lock") = Some(failure);
                 } else {
-                    let _ = tx.blocking_send(Err(io::Error::other(msg)));
+                    let _ = tx.blocking_send(Err(failure));
                 }
             }
             // Closing the sender publishes EOF. The next request must not
@@ -1132,7 +1179,7 @@ fn finish_producer<D>(
 
 async fn receive_outcome(
     outcome: oneshot::Receiver<Outcome>,
-    body_terminal: Arc<std::sync::Mutex<Option<String>>>,
+    body_terminal: Arc<std::sync::Mutex<Option<io::Error>>>,
     t0: Instant,
 ) -> ApiResult<Serialized> {
     match outcome.await {
@@ -1201,7 +1248,7 @@ where
     D: FnOnce(StreamEnd) + Send + 'static,
 {
     let (signal, outcome) = oneshot::channel();
-    let terminal: Arc<std::sync::Mutex<Option<String>>> = Default::default();
+    let terminal: Arc<std::sync::Mutex<Option<io::Error>>> = Default::default();
     let body_terminal = terminal.clone();
     let open_slot: Arc<parking_lot::Mutex<Option<OpenSlot<M>>>> = Default::default();
     let producer_slot = open_slot.clone();
@@ -1402,7 +1449,7 @@ where
     D: FnOnce(StreamEnd) + Send + 'static,
 {
     let (signal, outcome) = oneshot::channel();
-    let terminal: Arc<std::sync::Mutex<Option<String>>> = Default::default();
+    let terminal: Arc<std::sync::Mutex<Option<io::Error>>> = Default::default();
     let body_terminal = terminal.clone();
     let span = tracing::Span::current();
     let held = sparkles_runtime::ratelimit::hold();
@@ -1588,7 +1635,7 @@ where
 /// after the end, since the compression layer polls once more.
 struct ChunkStream {
     receiver: mpsc::Receiver<Chunk>,
-    terminal: Arc<std::sync::Mutex<Option<String>>>,
+    terminal: Arc<std::sync::Mutex<Option<io::Error>>>,
     done: bool,
 }
 
@@ -1606,7 +1653,7 @@ impl futures_util::Stream for ChunkStream {
             std::task::Poll::Ready(None) => {
                 self.done = true;
                 let error = self.terminal.lock().expect("terminal error lock").take();
-                std::task::Poll::Ready(error.map(|e| Err(io::Error::other(e))))
+                std::task::Poll::Ready(error.map(Err))
             }
             result => result,
         }
