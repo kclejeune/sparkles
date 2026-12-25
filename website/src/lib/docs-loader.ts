@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Loader, LoaderContext } from "astro/loaders";
 import { titleFromFile } from "@cloudflare/nimbus-docs/content";
 import type { DocPage } from "./docs-manifest.ts";
-import { docsSite, type DocsSite } from "./docs-source.ts";
+import { docsSite, expandInlineCharts, type DocsSite, type InlineChartId } from "./docs-source.ts";
 
 type EntryData = Record<string, unknown>;
 
@@ -37,7 +37,11 @@ interface MarkdownEntryType {
 type InternalContext = LoaderContext & { entryTypes: Map<string, MarkdownEntryType> };
 type InternalStore = LoaderContext["store"] & { addAssetImports(assets: string[], filePath: string): void };
 
-export function docsLoader(site: DocsSite = docsSite, exportIntro?: (id: string) => string): Loader {
+export function docsLoader(
+  site: DocsSite = docsSite,
+  exportIntro?: (id: string) => string,
+  exportInlineChart?: (chartId: InlineChartId, pageId: string) => string | undefined,
+): Loader {
   return {
     name: "sparkles-docs",
     async load(context: LoaderContext) {
@@ -52,7 +56,10 @@ export function docsLoader(site: DocsSite = docsSite, exportIntro?: (id: string)
         const prepared = site.preparePage(page);
         const fileUrl = pathToFileURL(prepared.filePath);
         const contents = prepared.frontmatter + prepared.render;
-        const markdown = (exportIntro?.(page.id) ?? "") + prepared.export;
+        const exported = exportInlineChart
+          ? expandInlineCharts(prepared.export, (chartId) => exportInlineChart(chartId, page.id))
+          : prepared.export;
+        const markdown = (exportIntro?.(page.id) ?? "") + exported;
         const captions = contents.includes("```mermaid") ? diagramCaptionDigest : undefined;
         const digest = generateDigest(JSON.stringify([page, contents, markdown, captions]));
         const filePath = path.relative(root, prepared.filePath).split(path.sep).join("/");

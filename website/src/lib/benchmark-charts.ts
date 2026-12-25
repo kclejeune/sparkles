@@ -13,7 +13,7 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmFromMarkdown } from "mdast-util-gfm";
 import { toString } from "mdast-util-to-string";
 import { gfm } from "micromark-extension-gfm";
-import { DOCS_DIR, splitFrontmatter } from "./docs-source.ts";
+import { DOCS_DIR, splitFrontmatter, type InlineChartId } from "./docs-source.ts";
 
 export type MetricDirection = "lower" | "higher";
 export type ChartScale = "linear" | "log";
@@ -32,6 +32,8 @@ export interface BenchmarkBar {
   readonly missing?: boolean;
   /** Optional short annotation beside the bar label (e.g. "unsynced", "1T"). */
   readonly note?: string;
+  /** Optional concise secondary line under the bar label (e.g. workload and host). */
+  readonly detail?: string;
 }
 
 export interface BenchmarkChart {
@@ -51,6 +53,8 @@ export interface BenchmarkChart {
   readonly badgeTone?: BadgeTone;
   /** Bar length mapping. Defaults to "linear"; use "log" for >18× spreads. */
   readonly scale?: ChartScale;
+  /** Optional fixed upper domain bound for linear charts (e.g. 100 for 0–100% scales). */
+  readonly maxValue?: number;
   /** Ordered bars to display. */
   readonly bars: readonly BenchmarkBar[];
   /** Optional caption noting dataset, host, or timing contract. */
@@ -65,11 +69,85 @@ export interface BenchmarkChart {
   readonly methodLabel?: string;
 }
 
+export type DotPlotShape = "circle" | "square" | "diamond" | "triangle" | "ring";
+
+export interface DotPlotSeries {
+  /** Engine identifier matching benchmark records (e.g. "sparkles", "qlever"). */
+  readonly id: string;
+  /** Human-readable series label shown in legend and tooltips. */
+  readonly label: string;
+  /** Distinct colorblind-safe geometric marker shape. */
+  readonly shape: DotPlotShape;
+  /** True for the highlighted Sparkles series. */
+  readonly highlight?: boolean;
+}
+
+export interface DotPlotPoint {
+  /** Engine id matching a `DotPlotSeries.id`. */
+  readonly seriesId: string;
+  /** Display label for tooltips and screen readers. */
+  readonly label: string;
+  /** Qualified median in the chart's unit, or null when failed/unqualified. */
+  readonly value: number | null;
+  /** Formatted display readout (e.g. "3.483 ms") or omission status ("error"). */
+  readonly display: string;
+  /** True when the result failed, was missing, or did not pass answer agreement. */
+  readonly omitted?: boolean;
+  /** Status text explaining why a point is omitted. */
+  readonly status?: string;
+}
+
+export interface DotPlotRow {
+  /** Query name (e.g. "contains", "star-join"). */
+  readonly query: string;
+  /** Points in series order, including omitted entries for screen readers and exports. */
+  readonly points: readonly DotPlotPoint[];
+}
+
+export interface DotPlotChart {
+  /** Stable id within the page. */
+  readonly id: string;
+  /** Short chart title. */
+  readonly title: string;
+  /** Concise subtitle noting direction, scale and units. */
+  readonly subtitle: string;
+  /** Whether lower or higher values are better. */
+  readonly direction: MetricDirection;
+  /** Prominent headline readout. */
+  readonly headline: string;
+  /** Optional summary badge. */
+  readonly badge?: string;
+  /** Visual tone for the badge. */
+  readonly badgeTone?: BadgeTone;
+  /** Ordered series definitions for legend and markers. */
+  readonly series: readonly DotPlotSeries[];
+  /** Ordered query rows. */
+  readonly rows: readonly DotPlotRow[];
+  /** Lower decade exponent (inclusive, e.g. 0 for 1 ms). */
+  readonly minPower: number;
+  /** Upper decade exponent (inclusive, e.g. 4 for 10,000 ms or 6 for 1,000,000 ms). */
+  readonly maxPower: number;
+  /** Axis unit (e.g. "ms"). */
+  readonly unit: string;
+  /** Optional caption noting host, memory cap and omission rules. */
+  readonly caption?: string;
+  /** Optional link to the dedicated workload report. */
+  readonly href?: string;
+  /** Optional link label. */
+  readonly hrefLabel?: string;
+  /** Optional link to the workload methodology. */
+  readonly methodHref?: string;
+  /** Optional method link label. */
+  readonly methodLabel?: string;
+}
+
 export interface BenchmarkTab {
   /** Tab label shown in the tab strip. */
   readonly label: string;
   /** Charts rendered inside this tab panel. */
   readonly charts: readonly BenchmarkChart[];
+  /** Optional full-width log-scale dot-plot charts rendered inside this tab panel. */
+  readonly dotPlots?: readonly DotPlotChart[];
 }
 
 export interface BenchmarkChartSection {
@@ -83,6 +161,8 @@ export interface BenchmarkChartSection {
   readonly summary: string;
   /** Flat chart grid when one view covers the workload. */
   readonly charts?: readonly BenchmarkChart[];
+  /** Optional full-width log-scale dot-plot charts when no tabs are used. */
+  readonly dotPlots?: readonly DotPlotChart[];
   /** Tabbed chart panels when a workload has multiple key views or scales. */
   readonly tabs?: readonly BenchmarkTab[];
   /** Footnote below the charts noting hardware or timing contract. */
@@ -1194,8 +1274,16 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
     heading: "28-query suite across five engines",
     summary: "Run the same lookups, joins and filters on two graph sizes.",
     tabs: [
-      { label: "10.5M triples", charts: makePanel(t10m, "10.5M", "synth-10m") },
-      { label: "1.05M triples", charts: makePanel(t1m, "1.05M", "synth-1m") },
+      {
+        label: "10.5M triples",
+        charts: makePanel(t10m, "10.5M", "synth-10m"),
+        dotPlots: [buildSyntheticDotPlotChart("10.5m", docsDir, { includeLinks: false })],
+      },
+      {
+        label: "1.05M triples",
+        charts: makePanel(t1m, "1.05M", "synth-1m"),
+        dotPlots: [buildSyntheticDotPlotChart("1.05m", docsDir, { includeLinks: false })],
+      },
     ],
     footnote: "Client overhead accounts for about 3.5 ms of each request.",
   };
@@ -3245,10 +3333,380 @@ const BUILDERS: Readonly<Record<string, ChartBuilder>> = {
 /** Every entry id that has a visual benchmark chart section. */
 export const BENCHMARK_CHART_PAGE_IDS: readonly string[] = Object.keys(BUILDERS);
 
+const SYNTHETIC_DOT_SERIES: readonly DotPlotSeries[] = [
+  { id: "sparkles", label: "Sparkles", shape: "circle", highlight: true },
+  { id: "qlever", label: "QLever", shape: "square" },
+  { id: "fluree", label: "Fluree", shape: "diamond" },
+  { id: "jena", label: "Fuseki", shape: "triangle" },
+  { id: "oxigraph", label: "Oxigraph", shape: "ring" },
+];
+
+function fmtExactMs(raw: string): string {
+  const num = Number(raw);
+  const dot = raw.indexOf(".");
+  const decimals = dot === -1 ? 0 : raw.length - dot - 1;
+  return `${num.toLocaleString("en-US", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })} ms`;
+}
+
+function medianOf(values: readonly number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/**
+ * Parse a synthetic warm-query median dot-plot (`1.05m` or `10.5m`) from the
+ * verified `docs/benchmarks/synthetic/RECORDS.md` tables (whose values and
+ * qualified-answer rules are hash-checked against the raw Forge JSON records by
+ * `scripts/bench-docs.py --check`).
+ */
+export function buildSyntheticDotPlotChart(
+  scale: "1.05m" | "10.5m",
+  docsDir?: string,
+  options: { includeLinks?: boolean } = {},
+): DotPlotChart {
+  const resolvedDir = docsDir ?? resolveDefaultDocsDir();
+  const includeLinks = options.includeLinks ?? true;
+  const recordsPath = path.join(resolvedDir, "benchmarks/synthetic/RECORDS.md");
+  const raw = fs.readFileSync(recordsPath, "utf8");
+
+  const sectionRe = new RegExp(`^## ${scale.replace(".", "\\.")}\\r?\\n([\\s\\S]*?)(?=^## |$(?!\\n))`, "m");
+  const sectionMatch = sectionRe.exec(raw);
+  if (!sectionMatch) {
+    throw new Error(`benchmark-charts: missing "## ${scale}" section in benchmarks/synthetic/RECORDS.md`);
+  }
+  const tables = parseMarkdownTables(sectionMatch[1]!);
+  const envTable = requireTable(tables, (t) => t.headers[0] === "Run", `synthetic ${scale} Run environment`);
+  const envRow = requireRow(
+    envTable,
+    (r) => (r[0] ?? "").toLowerCase().includes(`synthetic ${scale} warm queries`),
+    `synthetic ${scale} env row`,
+  );
+  if (!envRow[1]?.includes("forge")) {
+    throw new Error(`benchmark-charts: unexpected host for synthetic ${scale} warm queries: ${envRow[1]}`);
+  }
+
+  const queryTable = requireTable(tables, (t) => t.headers[0] === "Query", `synthetic ${scale} query medians`);
+  const colByEngine = new Map<string, number>();
+  for (const s of SYNTHETIC_DOT_SERIES) {
+    colByEngine.set(s.id, colIndex(queryTable, new RegExp(`^${s.id}$`, "i")));
+  }
+
+  const rows: DotPlotRow[] = [];
+  const plottedValues: number[] = [];
+  const qleverRatios: number[] = [];
+  let lowestCount = 0;
+
+  for (const row of queryTable.rows) {
+    const query = cell(row, 0);
+    const points: DotPlotPoint[] = [];
+    let sparklesVal: number | null = null;
+    let qleverVal: number | null = null;
+    let rowMin = Number.POSITIVE_INFINITY;
+
+    for (const s of SYNTHETIC_DOT_SERIES) {
+      const rawCell = cell(row, colByEngine.get(s.id)!).trim();
+      if (/^\d+(?:\.\d+)?$/.test(rawCell)) {
+        const value = Number(rawCell);
+        plottedValues.push(value);
+        if (value < rowMin) rowMin = value;
+        if (s.id === "sparkles") sparklesVal = value;
+        if (s.id === "qlever") qleverVal = value;
+        points.push({
+          seriesId: s.id,
+          label: s.label,
+          value,
+          display: fmtExactMs(rawCell),
+        });
+      } else {
+        points.push({
+          seriesId: s.id,
+          label: s.label,
+          value: null,
+          display: rawCell,
+          omitted: true,
+          status: rawCell,
+        });
+      }
+    }
+
+    if (sparklesVal !== null && sparklesVal <= rowMin) lowestCount += 1;
+    if (sparklesVal !== null && qleverVal !== null && sparklesVal > 0) {
+      qleverRatios.push(qleverVal / sparklesVal);
+    }
+    rows.push({ query, points });
+  }
+
+  if (rows.length !== 28 || plottedValues.length === 0) {
+    throw new Error(`benchmark-charts: expected 28 synthetic ${scale} rows, got ${rows.length}`);
+  }
+
+  const minPower = Math.floor(Math.log10(Math.min(...plottedValues)));
+  const maxPower = Math.max(minPower + 1, Math.ceil(Math.log10(Math.max(...plottedValues))));
+  const qleverMedianRatio = medianOf(qleverRatios);
+  const scaleTitle = scale === "10.5m" ? "10.5M" : "1.05M";
+
+  const caption =
+    scale === "10.5m"
+      ? "Forge (12 GiB cap, warm HTTP medians including ~3.5 ms curl startup). Only qualified agreeing answers are plotted; omits Fuseki knows-reach (error), Fluree count-all and optional-chain (error), and 14 subsequent unchecked Fluree queries."
+      : "Forge (12 GiB cap, warm HTTP medians including ~3.5 ms curl startup). Only qualified agreeing answers are plotted; omits Fuseki knows-reach (error). Sparkles and Fluree tie within 10% on distinct-obj (3.654 vs 3.587 ms).";
+
+  return {
+    id: `synthetic-${scale}-warm`,
+    title: `Synthetic ${scaleTitle} warm query medians`,
+    subtitle: "Lower is better · log scale · qualified medians (ms)",
+    direction: "lower",
+    headline: `${lowestCount} / ${rows.length} lowest`,
+    badge: `Median ${fmtRatio(qleverMedianRatio)} vs QLever`,
+    badgeTone: "brand",
+    series: SYNTHETIC_DOT_SERIES,
+    rows,
+    minPower,
+    maxPower,
+    unit: "ms",
+    caption,
+    ...(includeLinks
+      ? {
+          href: "/benchmarks/synthetic/",
+          hrefLabel: "Synthetic report",
+          methodHref: "/benchmarks/synthetic/#workload-method",
+          methodLabel: "Methods",
+        }
+      : {}),
+  };
+}
+
+function parseBeforeAfterPair(
+  text: string,
+  pattern: RegExp,
+  desc: string,
+): { before: number; after: number } {
+  const match = pattern.exec(text);
+  if (!match) throw new Error(`benchmark-charts: could not locate ${desc}`);
+  return {
+    before: Number(match[1]!.replace(/,/g, "")),
+    after: Number(match[2]!.replace(/,/g, "")),
+  };
+}
+
+/**
+ * Build the OWL reasoning optimization impact chart (linear 0–100% scale)
+ * directly from `docs/BENCHMARKS.md`, `docs/reasoning/optimizations.md`,
+ * `docs/benchmarks/reasoning/RESULTS.md`, and `docs/benchmarks/el-classification/RESULTS.md`.
+ */
+export function buildOwlReasoningImpactChart(
+  docsDir?: string,
+  options: { includeLinks?: boolean } = {},
+): BenchmarkChart {
+  const resolvedDir = docsDir ?? resolveDefaultDocsDir();
+  const includeLinks = options.includeLinks ?? true;
+  const benchmarksMd = fs.readFileSync(path.join(resolvedDir, "BENCHMARKS.md"), "utf8");
+  const optimizationsMd = fs.readFileSync(path.join(resolvedDir, "reasoning/optimizations.md"), "utf8");
+  const reasoningTables = readDocTables(resolvedDir, "benchmarks/reasoning/RESULTS.md");
+  const elTables = readDocTables(resolvedDir, "benchmarks/el-classification/RESULTS.md");
+
+  // 1. RL closure operators: OWL2Bench U1 query 7 (Forge)
+  const q7Table = requireTable(
+    reasoningTables,
+    (t) => /query-time closure operators on owl2bench/i.test(t.heading),
+    "OWL2Bench query-time closure operators",
+  );
+  const q7Row = requireRow(q7Table, (r) => r[0] === "q7", "OWL2Bench q7");
+  const q7AfterSec = parseLeadingNumber(cell(q7Row, colIndex(q7Table, /^Operators$/i)));
+  const rlPair = parseBeforeAfterPair(
+    benchmarksMd,
+    /OWL2Bench Q7\]\([^)]*\)\s+on Forge \((\d+(?:\.\d+)?)\s*s to (\d+(?:\.\d+)?)\s*s\)/i,
+    "RL closure operators pair in BENCHMARKS.md",
+  );
+  if (Math.abs(rlPair.after - q7AfterSec) > 1e-6) {
+    throw new Error(`benchmark-charts: OWL2Bench Q7 mismatch (${rlPair.after} vs ${q7AfterSec})`);
+  }
+
+  // 2. EL classifier redesign: ORE 1559, 8 threads (Atlas)
+  const elRedesignOpt = parseBeforeAfterPair(
+    optimizationsMd,
+    /ORE 1559[\s\S]{0,200}?cut classification from ([\d,]+) to ([\d,]+) ms/i,
+    "ORE 1559 pair in reasoning/optimizations.md",
+  );
+  const elRedesignBench = parseBeforeAfterPair(
+    benchmarksMd,
+    /ORE 1559 \(([\d,]+) to ([\d,]+) ms, 8 threads, Atlas\)/i,
+    "ORE 1559 pair in BENCHMARKS.md",
+  );
+  if (elRedesignOpt.before !== elRedesignBench.before || elRedesignOpt.after !== elRedesignBench.after) {
+    throw new Error("benchmark-charts: ORE 1559 mismatch between optimizations.md and BENCHMARKS.md");
+  }
+
+  // 3. Horn automata reduction: ORE 9654, 1 thread (Forge)
+  const automataTable = requireTable(
+    elTables,
+    (t) => /reduced automata of the horn rules/i.test(t.heading),
+    "Reduced automata of the Horn rules",
+  );
+  const ore9654Row = requireRow(automataTable, (r) => r[0] === "9654", "ORE 9654 automata");
+  const automataCell = cell(ore9654Row, colIndex(automataTable, /classification time/i));
+  const automataPair = parseBeforeAfterPair(
+    automataCell,
+    /([\d,]+)\s*→\s*([\d,]+)\s*ms/i,
+    "ORE 9654 automata reduction cell",
+  );
+
+  // 4. Parallel EL processing: ChEBI lite, 8 threads (Forge)
+  const elkTable = requireTable(elTables, (t) => /against elk/i.test(t.heading) && t.headers.includes("ELK"), "Against ELK");
+  const chebiIdx = elkTable.rows.findIndex((r) => /ChEBI lite/i.test(r[0] ?? ""));
+  const chebi8Row = chebiIdx === -1 ? undefined : elkTable.rows[chebiIdx + 1];
+  if (!chebi8Row || chebi8Row[2] !== "8") {
+    throw new Error("benchmark-charts: missing 8-thread ChEBI lite row in el-classification/RESULTS.md");
+  }
+  const chebiAfterMs = parseLeadingNumber(cell(chebi8Row, colIndex(elkTable, /^Classifier$/)));
+  const parallelElPair = parseBeforeAfterPair(
+    benchmarksMd,
+    /ChEBI lite\s+\(([\d,]+) to ([\d,]+) ms, 8 threads, Forge\)/i,
+    "ChEBI lite parallel EL pair in BENCHMARKS.md",
+  );
+  if (Math.abs(parallelElPair.after - chebiAfterMs) > 1e-6) {
+    throw new Error(`benchmark-charts: ChEBI lite mismatch (${parallelElPair.after} vs ${chebiAfterMs})`);
+  }
+
+  // 5. Batched Horn links: ORE 8737 saturation, 4 threads (Atlas)
+  const linksTable = requireTable(
+    elTables,
+    (t) => /link products in runs/i.test(t.heading),
+    "Link products in runs",
+  );
+  const links4Row = requireRow(linksTable, (r) => r[0] === "4", "ORE 8737 4 threads");
+  const linksAfterSec = parseLeadingNumber(cell(links4Row, colIndex(linksTable, /saturation/i)));
+  const batchedLinksPair = parseBeforeAfterPair(
+    benchmarksMd,
+    /ORE 8737\]\([^)]*\)\s+saturation \((\d+(?:\.\d+)?) to (\d+(?:\.\d+)?)\s*s;/i,
+    "ORE 8737 batched Horn links pair in BENCHMARKS.md",
+  );
+  if (Math.abs(batchedLinksPair.after - linksAfterSec) > 1e-6) {
+    throw new Error(`benchmark-charts: ORE 8737 saturation mismatch (${batchedLinksPair.after} vs ${linksAfterSec})`);
+  }
+
+  const savedPct = (before: number, after: number): number =>
+    Math.round(((before - after) / before) * 1000) / 10;
+
+  const fmtPairMs = (before: number, after: number) =>
+    `${before.toLocaleString("en-US")} → ${after.toLocaleString("en-US")} ms`;
+  const fmtPairSec = (before: number, after: number) => `${before} → ${after} s`;
+
+  const items = [
+    {
+      label: "RL closure operators",
+      detail: "OWL2Bench U1, query 7 · Forge",
+      pct: savedPct(rlPair.before, rlPair.after),
+      pair: fmtPairSec(rlPair.before, rlPair.after),
+    },
+    {
+      label: "EL classifier redesign",
+      detail: "ORE 1559, 8 threads · Atlas",
+      pct: savedPct(elRedesignOpt.before, elRedesignOpt.after),
+      pair: fmtPairMs(elRedesignOpt.before, elRedesignOpt.after),
+    },
+    {
+      label: "Horn automata reduction",
+      detail: "ORE 9654, 1 thread · Forge",
+      pct: savedPct(automataPair.before, automataPair.after),
+      pair: fmtPairMs(automataPair.before, automataPair.after),
+    },
+    {
+      label: "Parallel EL processing",
+      detail: "ChEBI lite, 8 threads · Forge",
+      pct: savedPct(parallelElPair.before, parallelElPair.after),
+      pair: fmtPairMs(parallelElPair.before, parallelElPair.after),
+    },
+    {
+      label: "Batched Horn links",
+      detail: "ORE 8737, 4 threads · Atlas",
+      pct: savedPct(batchedLinksPair.before, batchedLinksPair.after),
+      pair: fmtPairSec(batchedLinksPair.before, batchedLinksPair.after),
+    },
+  ];
+
+  const bars: BenchmarkBar[] = items.map((item) => ({
+    label: item.label,
+    detail: item.detail,
+    value: item.pct,
+    display: `${item.pct.toFixed(1)}% (${item.pair})`,
+    highlight: true,
+  }));
+
+  const minSaved = Math.min(...items.map((i) => i.pct));
+  const maxSaved = Math.max(...items.map((i) => i.pct));
+
+  return {
+    id: "owl-reasoning-impact",
+    title: "Elapsed time saved on OWL reasoning workloads",
+    subtitle: "Higher is better · % of earlier Sparkles time saved · 0–100% scale",
+    direction: "higher",
+    scale: "linear",
+    maxValue: 100,
+    headline: `${minSaved.toFixed(1)}–${maxSaved.toFixed(1)}%`,
+    badge: "5 same-host pairs",
+    badgeTone: "brand",
+    bars,
+    caption:
+      "Each bar compares two Sparkles builds on one workload and host; percentages measure different stages and are not additive.",
+    ...(includeLinks
+      ? {
+          href: "/internals/reasoning/#execution-time-reductions",
+          hrefLabel: "Reasoning optimizations",
+          methodHref: "/benchmarks/methodology/",
+          methodLabel: "Methods",
+        }
+      : {}),
+  };
+}
+
+export type InlineChart =
+  | { readonly kind: "dotplot"; readonly chart: DotPlotChart }
+  | { readonly kind: "bar"; readonly chart: BenchmarkChart };
+
+const inlineChartCache = new Map<string, InlineChart>();
+
+/** Build one inline replacement chart by its id (`synthetic-10.5m-warm`, `synthetic-1.05m-warm`, `owl-reasoning-impact`). */
+export function getInlineChart(
+  chartId: InlineChartId,
+  docsDir?: string,
+  options: { includeLinks?: boolean } = {},
+): InlineChart {
+  const resolvedDir = docsDir ?? resolveDefaultDocsDir();
+  const includeLinks = options.includeLinks ?? true;
+  const key = `${resolvedDir}::${chartId}::${includeLinks ? "links" : "nolinks"}`;
+  const cached = inlineChartCache.get(key);
+  if (cached) return cached;
+
+  let built: InlineChart;
+  if (chartId === "synthetic-10.5m-warm") {
+    built = { kind: "dotplot", chart: buildSyntheticDotPlotChart("10.5m", resolvedDir, { includeLinks }) };
+  } else if (chartId === "synthetic-1.05m-warm") {
+    built = { kind: "dotplot", chart: buildSyntheticDotPlotChart("1.05m", resolvedDir, { includeLinks }) };
+  } else {
+    built = { kind: "bar", chart: buildOwlReasoningImpactChart(resolvedDir, { includeLinks }) };
+  }
+  inlineChartCache.set(key, built);
+  return built;
+}
+
+/**
+ * Horizontal position (0–100%) on a base-10 logarithmic dot-plot axis.
+ */
+export function logDotPositionPercent(value: number, minPower: number, maxPower: number): number {
+  if (!Number.isFinite(value) || value <= 0 || maxPower <= minPower) return 0;
+  const raw = ((Math.log10(value) - minPower) / (maxPower - minPower)) * 100;
+  return Math.max(0, Math.min(100, Math.round(raw * 100) / 100));
+}
+
 const cache = new Map<string, BenchmarkChartSection>();
 
 export function invalidateBenchmarkCharts() {
   cache.clear();
+  inlineChartCache.clear();
 }
 
 /**
@@ -3281,13 +3739,19 @@ export function getBenchmarkCharts(entryId: string, docsDir?: string): Benchmark
 }
 
 /**
- * Linear bars start at zero. Log bars start below the smallest positive value.
+ * Linear bars start at zero (optionally scaled against a fixed `maxValue` such
+ * as 100 for a 0–100% chart). Log bars start below the smallest positive value.
  */
-export function barWidthPercent(value: number, values: readonly number[], scale: ChartScale = "linear"): number {
+export function barWidthPercent(
+  value: number,
+  values: readonly number[],
+  scale: ChartScale = "linear",
+  maxValue?: number,
+): number {
   if (value <= 0) return 0;
   const positives = values.filter((v) => v > 0);
   if (positives.length === 0) return 0;
-  const max = Math.max(...positives);
+  const max = scale === "linear" && maxValue !== undefined && maxValue > 0 ? maxValue : Math.max(...positives);
   if (max <= 0) return 0;
 
   if (scale === "log") {
@@ -3301,7 +3765,7 @@ export function barWidthPercent(value: number, values: readonly number[], scale:
     return Math.max(8, Math.min(100, Math.round(pct * 10) / 10));
   }
 
-  return Math.min(100, (value / max) * 100);
+  return max === 100 ? Math.min(100, value) : Math.min(100, (value / max) * 100);
 }
 
 /** Editorial selection v1. Both surfaces use the published milliseconds column. */
@@ -3320,24 +3784,75 @@ export function featuredMeasurement(docsDir?: string) {
   return { value: sparkles.display, href: featured.report };
 }
 
+const escapeMarkdownText = (s: string) => s.replace(/([\\`*_[\]<>])/g, "\\$1");
+
+function formatBenchmarkChartMarkdown(chart: BenchmarkChart): string[] {
+  const text = escapeMarkdownText;
+  const parts: string[] = [];
+  const values = chart.bars.map((bar) => {
+    const qualifiers = [bar.note, bar.detail]
+      .filter((v): v is string => Boolean(v))
+      .map(text)
+      .join(" · ");
+    return `- ${text(bar.label)}${qualifiers ? ` (${qualifiers})` : ""} · ${text(bar.display)}`;
+  });
+  const readout = [chart.headline, chart.badge].filter(Boolean).join(" · ");
+  parts.push(`**${text(chart.title)}** · ${text(chart.subtitle)}`, text(readout), values.join("\n"));
+  if (chart.caption) parts.push(text(chart.caption));
+  const links = [
+    chart.methodHref ? `[${text(chart.methodLabel ?? "Methods")}](${chart.methodHref})` : undefined,
+    chart.href ? `[${text(chart.hrefLabel ?? "Full report")}](${chart.href})` : undefined,
+  ].filter(Boolean);
+  if (links.length > 0) parts.push(links.join(" · "));
+  return parts;
+}
+
+function formatDotPlotMarkdown(chart: DotPlotChart): string[] {
+  const text = escapeMarkdownText;
+  const parts: string[] = [];
+  const readout = [chart.headline, chart.badge].filter(Boolean).join(" · ");
+  const header = `| Query | ${chart.series.map((s) => text(s.label)).join(" | ")} |`;
+  const divider = `|---|${chart.series.map(() => "---:").join("|")}|`;
+  const body = chart.rows.map(
+    (row) => `| ${text(row.query)} | ${row.points.map((p) => text(p.display)).join(" | ")} |`,
+  );
+  parts.push(
+    `**${text(chart.title)}** · ${text(chart.subtitle)}`,
+    text(readout),
+    [header, divider, ...body].join("\n"),
+  );
+  if (chart.caption) parts.push(text(chart.caption));
+  const links = [
+    chart.methodHref ? `[${text(chart.methodLabel ?? "Methods")}](${chart.methodHref})` : undefined,
+    chart.href ? `[${text(chart.hrefLabel ?? "Full report")}](${chart.href})` : undefined,
+  ].filter(Boolean);
+  if (links.length > 0) parts.push(links.join(" · "));
+  return parts;
+}
+
+/** Format one inline replacement chart for Markdown exports (`index.md`, `llms-full.txt`). */
+export function inlineChartMarkdown(
+  chartId: InlineChartId,
+  docsDir?: string,
+  options: { includeLinks?: boolean } = {},
+): string {
+  const inline = getInlineChart(chartId, docsDir, options);
+  const parts = inline.kind === "dotplot" ? formatDotPlotMarkdown(inline.chart) : formatBenchmarkChartMarkdown(inline.chart);
+  return parts.join("\n\n");
+}
+
 /** Keep the chart's scope, displayed values and caveats in both Nimbus exports. */
 export function chartMarkdown(section: BenchmarkChartSection): string {
-  const text = (s: string) => s.replace(/([\\`*_[\]<>])/g, "\\$1");
+  const text = escapeMarkdownText;
   const parts = [`**${text(section.heading)}**`, text(section.summary)];
-  for (const tab of section.tabs ?? [{ label: "", charts: section.charts ?? [] }]) {
+  const panels = section.tabs ?? [{ label: "", charts: section.charts ?? [], dotPlots: section.dotPlots }];
+  for (const tab of panels) {
     if (tab.label) parts.push(`**${text(tab.label)}**`);
     for (const chart of tab.charts) {
-      const values = chart.bars.map((bar) =>
-        `- ${text(bar.label)}${bar.note ? ` (${text(bar.note)})` : ""} · ${text(bar.display)}`
-      );
-      const readout = [chart.headline, chart.badge].filter(Boolean).join(" · ");
-      parts.push(`**${text(chart.title)}** · ${text(chart.subtitle)}`, text(readout), values.join("\n"));
-      if (chart.caption) parts.push(text(chart.caption));
-      const links = [
-        chart.methodHref ? `[${text(chart.methodLabel ?? "Methods")}](${chart.methodHref})` : undefined,
-        chart.href ? `[${text(chart.hrefLabel ?? "Full report")}](${chart.href})` : undefined,
-      ].filter(Boolean);
-      if (links.length > 0) parts.push(links.join(" · "));
+      parts.push(...formatBenchmarkChartMarkdown(chart));
+    }
+    for (const dotPlot of tab.dotPlots ?? []) {
+      parts.push(...formatDotPlotMarkdown(dotPlot));
     }
   }
   if (section.footnote) parts.push(text(section.footnote));

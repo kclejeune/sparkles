@@ -11,8 +11,14 @@ import { fileURLToPath } from "node:url";
 import {
   BENCHMARK_CHART_PAGE_IDS,
   barWidthPercent,
+  buildOwlReasoningImpactChart,
+  buildSyntheticDotPlotChart,
+  chartMarkdown,
   getBenchmarkCharts,
+  getInlineChart,
+  inlineChartMarkdown,
   invalidateBenchmarkCharts,
+  logDotPositionPercent,
   parseLeadingNumber,
   parseRangeMidpoint,
   parseSizeMiB,
@@ -22,6 +28,13 @@ import {
   speedupRatio,
 } from "../src/lib/benchmark-charts.ts";
 import { DOC_PAGES, routeOf } from "../src/lib/docs-manifest.ts";
+import {
+  DOCS_DIR,
+  docsSite,
+  expandInlineCharts,
+  inlineChartMarker,
+  splitInlineChartHtml,
+} from "../src/lib/docs-source.ts";
 
 describe("benchmark-charts extraction", () => {
   test("reloads the overview and workload charts together", () => {
@@ -442,7 +455,7 @@ describe("benchmark-charts extraction", () => {
     assert.match(source, /sp-bar-zero/);
     assert.match(source, /sp-bar-missing/);
     assert.match(source, /data-bar-state/);
-    assert.match(source, /barWidthPercent\(bar\.value,\s*values,\s*scale\)/);
+    assert.match(source, /barWidthPercent\(bar\.value,\s*values,\s*scale,\s*chart\.maxValue\)/);
     assert.match(source, /scale === "linear"/, "linear quarter gridlines must be omitted on log charts");
     assert.match(source, /var\(--nb-brand\)/);
     assert.match(source, /\[data-mode="dark"\]/);
@@ -549,6 +562,16 @@ describe("benchmark-charts parsing and scaling helpers", () => {
     assert.equal(barWidthPercent(10, [10, 100], "linear"), 10);
     assert.equal(barWidthPercent(0, [0, 100], "linear"), 0);
     assert.equal(barWidthPercent(1.7, [1.7, 239]), (1.7 / 239) * 100);
+    assert.equal(barWidthPercent(92.9, [46.4, 92.9], "linear", 100), 92.9);
+    assert.equal(barWidthPercent(46.4, [46.4, 92.9], "linear", 100), 46.4);
+
+    assert.equal(logDotPositionPercent(1, 0, 4), 0);
+    assert.equal(logDotPositionPercent(10, 0, 4), 25);
+    assert.equal(logDotPositionPercent(100, 0, 4), 50);
+    assert.equal(logDotPositionPercent(1000, 0, 4), 75);
+    assert.equal(logDotPositionPercent(10000, 0, 4), 100);
+    assert.equal(logDotPositionPercent(1000, 0, 6), 50);
+    assert.equal(logDotPositionPercent(0, 0, 4), 0);
 
     const logMin = barWidthPercent(3.5, [3.5, 31619], "log");
     const logMax = barWidthPercent(31619, [3.5, 31619], "log");
@@ -618,5 +641,234 @@ describe("benchmark-charts parsing and scaling helpers", () => {
       { label: "QLever", value: 25, display: "25 ms" },
     ];
     assert.equal(peerBadge(withMissing, "lower"), "2.5× vs QLever");
+  });
+});
+
+describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
+  const computeMedian = (samples: readonly number[]): number => {
+    const sorted = [...samples].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+  };
+
+  for (const scale of ["1.05m", "10.5m"] as const) {
+    test(`synthetic ${scale} DotPlotChart matches every qualified point in the Forge JSON record and static SVG`, () => {
+      const chart = buildSyntheticDotPlotChart(scale);
+      assert.equal(chart.id, `synthetic-${scale}-warm`);
+      assert.equal(chart.direction, "lower");
+      assert.equal(chart.unit, "ms");
+      assert.equal(chart.minPower, 0);
+      assert.equal(chart.maxPower, scale === "1.05m" ? 4 : 6);
+      assert.equal(chart.headline, scale === "1.05m" ? "27 / 28 lowest" : "28 / 28 lowest");
+      assert.match(chart.badge!, /Median \d+\.\d× vs QLever/);
+      assert.equal(chart.rows.length, 28);
+
+      // 5 distinct colorblind-safe shapes, with only Sparkles highlighted.
+      assert.deepEqual(
+        chart.series.map((s) => [s.id, s.shape, Boolean(s.highlight)]),
+        [
+          ["sparkles", "circle", true],
+          ["qlever", "square", false],
+          ["fluree", "diamond", false],
+          ["jena", "triangle", false],
+          ["oxigraph", "ring", false],
+        ],
+      );
+
+      // Cross-check every single cell against the authoritative Forge JSON record.
+      const jsonPath = path.join(DOCS_DIR, `benchmarks/2026-10-23-synthetic-${scale}-forge.json`);
+      const record = JSON.parse(fs.readFileSync(jsonPath, "utf8")) as {
+        results: Array<{
+          engine: string;
+          query: string;
+          mode: string;
+          clients: number;
+          status: string;
+          samples_ms?: number[];
+          answer?: { agrees?: boolean; hash?: string; rows?: number };
+        }>;
+      };
+      const byKey = new Map<string, (typeof record.results)[number]>();
+      for (const r of record.results) {
+        if (r.mode === "warm" && r.clients === 1) {
+          byKey.set(`${r.query}::${r.engine}`, r);
+        }
+      }
+
+      // Also parse every plotted <title> from the static SVG for exact 3-decimal parity.
+      const svgPath = path.join(DOCS_DIR, `benchmarks/synthetic/figures/${scale}-warm.svg`);
+      const svgSource = fs.readFileSync(svgPath, "utf8");
+      const svgPoints = new Map<string, number>();
+      for (const m of svgSource.matchAll(/<title>([^/]+) \/ ([^:]+): (\d+(?:\.\d+)?) ms<\/title>/g)) {
+        svgPoints.set(`${m[1]!.trim()}::${m[2]!.trim()}`, Number(m[3]!));
+      }
+
+      let plottedCount = 0;
+      let omittedCount = 0;
+      for (const row of chart.rows) {
+        assert.equal(row.points.length, 5);
+        for (const point of row.points) {
+          const key = `${row.query}::${point.seriesId}`;
+          const rec = byKey.get(key);
+          assert.ok(rec, `expected JSON record entry for ${key}`);
+          const qualified =
+            rec.status === "ok" &&
+            rec.answer?.agrees === true &&
+            Boolean(rec.answer.hash) &&
+            rec.answer.rows !== undefined;
+          if (qualified) {
+            plottedCount += 1;
+            assert.notEqual(point.value, null, `${key} should be plotted`);
+            assert.notEqual(point.omitted, true, `${key} should not be omitted`);
+            const expectedMedian = computeMedian(rec.samples_ms!);
+            assert.ok(
+              Math.abs(point.value! - expectedMedian) <= 0.00051,
+              `${key}: ${point.value} vs recomputed median ${expectedMedian}`,
+            );
+            assert.equal(point.value, svgPoints.get(key), `${key} must match static SVG point exactly`);
+          } else {
+            omittedCount += 1;
+            assert.equal(point.value, null, `${key} should not have a numeric value`);
+            assert.equal(point.omitted, true, `${key} should be omitted`);
+            assert.equal(svgPoints.has(key), false, `${key} must not appear in static SVG`);
+            const expectedStatus = rec.status !== "ok" ? rec.status : "answer unqualified";
+            assert.equal(point.status, expectedStatus, `${key} omission status`);
+          }
+        }
+      }
+
+      assert.equal(plottedCount, svgPoints.size);
+      assert.equal(omittedCount, scale === "1.05m" ? 1 : 17);
+      assert.equal(plottedCount + omittedCount, 28 * 5);
+    });
+  }
+
+  test("benchmarks/synthetic section embeds both 10.5M and 1.05M dot-plot charts and exports them in chartMarkdown()", () => {
+    const synthetic = getBenchmarkCharts("benchmarks/synthetic")!;
+    assert.equal(synthetic.tabs!.length, 2);
+    const tab10m = synthetic.tabs![0]!;
+    const tab1m = synthetic.tabs![1]!;
+    assert.equal(tab10m.label, "10.5M triples");
+    assert.equal(tab1m.label, "1.05M triples");
+    assert.equal(tab10m.dotPlots?.length, 1);
+    assert.equal(tab1m.dotPlots?.length, 1);
+    assert.equal(tab10m.dotPlots![0]!.id, "synthetic-10.5m-warm");
+    assert.equal(tab1m.dotPlots![0]!.id, "synthetic-1.05m-warm");
+
+    const exported = chartMarkdown(synthetic).replace(/\\(.)/g, "$1");
+    for (const dotPlot of [tab10m.dotPlots![0]!, tab1m.dotPlots![0]!]) {
+      assert.ok(exported.includes(dotPlot.title), dotPlot.id);
+      assert.ok(exported.includes(dotPlot.headline), dotPlot.id);
+      assert.ok(exported.includes(dotPlot.badge!), dotPlot.id);
+      for (const row of dotPlot.rows) {
+        assert.ok(exported.includes(`| ${row.query} |`), `${dotPlot.id} missing query ${row.query}`);
+        for (const p of row.points) {
+          assert.ok(exported.includes(p.display), `${dotPlot.id} missing ${row.query}/${p.seriesId}: ${p.display}`);
+        }
+      }
+    }
+  });
+
+  test("buildOwlReasoningImpactChart() extracts all five verified same-host pairs on a linear 0–100% scale", () => {
+    const chart = buildOwlReasoningImpactChart();
+    assert.equal(chart.id, "owl-reasoning-impact");
+    assert.equal(chart.direction, "higher");
+    assert.equal(chart.scale, "linear");
+    assert.equal(chart.maxValue, 100);
+    assert.equal(chart.headline, "46.4–92.9%");
+    assert.equal(chart.badge, "5 same-host pairs");
+    assert.equal(chart.href, "/internals/reasoning/#execution-time-reductions");
+    assert.equal(chart.methodHref, "/benchmarks/methodology/");
+
+    assert.deepEqual(
+      chart.bars.map((b) => [b.label, b.detail, b.value, b.display, Boolean(b.highlight)]),
+      [
+        ["RL closure operators", "OWL2Bench U1, query 7 · Forge", 92.9, "92.9% (117.4 → 8.39 s)", true],
+        ["EL classifier redesign", "ORE 1559, 8 threads · Atlas", 90.4, "90.4% (8,099 → 781 ms)", true],
+        ["Horn automata reduction", "ORE 9654, 1 thread · Forge", 75.3, "75.3% (3,088 → 762 ms)", true],
+        ["Parallel EL processing", "ChEBI lite, 8 threads · Forge", 56.9, "56.9% (912 → 393 ms)", true],
+        ["Batched Horn links", "ORE 8737, 4 threads · Atlas", 46.4, "46.4% (25.2 → 13.5 s)", true],
+      ],
+    );
+
+    const values = chart.bars.map((b) => b.value);
+    for (const bar of chart.bars) {
+      assert.equal(barWidthPercent(bar.value, values, "linear", chart.maxValue), bar.value);
+    }
+
+    const md = inlineChartMarkdown("owl-reasoning-impact").replace(/\\(.)/g, "$1");
+    assert.ok(md.includes(chart.title));
+    assert.ok(md.includes("92.9% (117.4 → 8.39 s)"));
+    assert.ok(md.includes("OWL2Bench U1, query 7 · Forge"));
+    assert.ok(md.includes("46.4% (25.2 → 13.5 s)"));
+    assert.ok(md.includes("(/internals/reasoning/#execution-time-reductions)"));
+
+    const mdNoLinks = inlineChartMarkdown("owl-reasoning-impact", undefined, { includeLinks: false });
+    assert.doesNotMatch(mdNoLinks, /\/internals\/reasoning\//);
+  });
+
+  test("DotPlotChart.astro uses Nimbus tokens, dark mode, keyboard accessibility, tooltips, and distinct markers", () => {
+    const componentPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../src/components/DotPlotChart.astro",
+    );
+    const source = fs.readFileSync(componentPath, "utf8");
+    assert.match(source, /var\(--nb-card\)/);
+    assert.match(source, /var\(--nb-border\)/);
+    assert.match(source, /var\(--nb-brand\)/);
+    assert.match(source, /var\(--nb-foreground\)/);
+    assert.match(source, /:global\(\[data-mode="dark"\]\)/);
+    assert.match(source, /tabindex="0"/);
+    assert.match(source, /sp-dot-tooltip/);
+    assert.match(source, /sr-only/);
+    for (const shape of ["circle", "square", "diamond", "triangle", "ring"]) {
+      assert.ok(source.includes(`"${shape}"`), `DotPlotChart.astro should render ${shape} marker`);
+    }
+  });
+
+  test("static plot SVGs are replaced by inline Nimbus charts on the website without breaking GitHub docs", () => {
+    const benchmarksPage = DOC_PAGES.find((p) => p.id === "benchmarks/index")!;
+    const reasoningPage = DOC_PAGES.find((p) => p.id === "internals/reasoning")!;
+
+    const benchPrep = docsSite.preparePage(benchmarksPage);
+    assert.ok(benchPrep.render.includes(inlineChartMarker("synthetic-10.5m-warm")));
+    assert.ok(benchPrep.render.includes(inlineChartMarker("owl-reasoning-impact")));
+    assert.doesNotMatch(benchPrep.render, /10\.5m-warm\.svg/);
+    assert.doesNotMatch(benchPrep.render, /owl-reasoning-impact\.svg/);
+    assert.equal(benchPrep.images.some((img) => /(10\.5m-warm|1\.05m-warm|owl-reasoning-impact)\.svg$/.test(img)), false);
+
+    const benchExport = expandInlineCharts(benchPrep.export, (id) => inlineChartMarkdown(id));
+    assert.doesNotMatch(benchExport, /data-sp-inline-chart/);
+    assert.ok(benchExport.includes("Synthetic 10.5M warm query medians"));
+    assert.ok(benchExport.includes("Elapsed time saved on OWL reasoning workloads"));
+    assert.ok(benchExport.includes("122,804.524 ms"));
+    assert.ok(benchExport.includes("92.9% (117.4 → 8.39 s)"));
+
+    const reasPrep = docsSite.preparePage(reasoningPage);
+    assert.ok(reasPrep.render.includes(inlineChartMarker("owl-reasoning-impact")));
+    assert.doesNotMatch(reasPrep.render, /owl-reasoning-impact\.svg/);
+    assert.equal(reasPrep.images.some((img) => /owl-reasoning-impact\.svg$/.test(img)), false);
+
+    const reasExport = expandInlineCharts(reasPrep.export, (id) =>
+      inlineChartMarkdown(id, undefined, { includeLinks: false }),
+    );
+    assert.doesNotMatch(reasExport, /data-sp-inline-chart/);
+    assert.ok(reasExport.includes("92.9% (117.4 → 8.39 s)"));
+    assert.ok(reasExport.includes("46.4% (25.2 → 13.5 s)"));
+
+    const split = splitInlineChartHtml(
+      `<p>Before</p>${inlineChartMarker("synthetic-10.5m-warm")}<p>Mid</p>${inlineChartMarker("owl-reasoning-impact")}<p>After</p>`,
+    );
+    assert.deepEqual(split, [
+      { kind: "html", html: "<p>Before</p>" },
+      { kind: "chart", id: "synthetic-10.5m-warm" },
+      { kind: "html", html: "<p>Mid</p>" },
+      { kind: "chart", id: "owl-reasoning-impact" },
+      { kind: "html", html: "<p>After</p>" },
+    ]);
+
+    assert.equal(getInlineChart("synthetic-10.5m-warm").kind, "dotplot");
+    assert.equal(getInlineChart("synthetic-1.05m-warm").kind, "dotplot");
+    assert.equal(getInlineChart("owl-reasoning-impact").kind, "bar");
   });
 });

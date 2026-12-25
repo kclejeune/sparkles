@@ -37,6 +37,60 @@ import { gfm } from "micromark-extension-gfm";
 import { visit } from "unist-util-visit";
 import { DOC_PAGES, PUBLIC_ASSET_DIRS, routeOf, type DocPage } from "./docs-manifest.ts";
 
+/**
+ * Static data-plot SVGs in `docs/` that the website replaces with live,
+ * theme-aware Nimbus components (`DotPlotChart.astro` and `BenchmarkChart.astro`).
+ * GitHub keeps the static SVGs intact while the rendered site omits them.
+ */
+export type InlineChartId =
+  | "synthetic-10.5m-warm"
+  | "synthetic-1.05m-warm"
+  | "owl-reasoning-impact";
+
+export const REPLACED_PLOT_SVGS: Readonly<Record<string, InlineChartId>> = {
+  "benchmarks/synthetic/figures/10.5m-warm.svg": "synthetic-10.5m-warm",
+  "benchmarks/synthetic/figures/1.05m-warm.svg": "synthetic-1.05m-warm",
+  "images/owl-reasoning-impact.svg": "owl-reasoning-impact",
+};
+
+const INLINE_CHART_MARKER_RE = /<div data-sp-inline-chart="([a-z0-9.-]+)"><\/div>/g;
+
+/** HTML block marker emitted in place of a replaced static plot SVG. */
+export function inlineChartMarker(id: InlineChartId): string {
+  return `<div data-sp-inline-chart="${id}"></div>`;
+}
+
+/** Expand inline chart markers in Markdown exports (`index.md`, `llms-full.txt`). */
+export function expandInlineCharts(
+  markdown: string,
+  resolve: (id: InlineChartId) => string | undefined,
+): string {
+  return markdown.replace(INLINE_CHART_MARKER_RE, (whole, id: string) => {
+    const replacement = resolve(id as InlineChartId);
+    return replacement !== undefined ? replacement.trim() : whole;
+  });
+}
+
+/** Split a rendered HTML string into raw HTML fragments and inline chart ids. */
+export function splitInlineChartHtml(
+  html: string,
+): Array<{ kind: "html"; html: string } | { kind: "chart"; id: InlineChartId }> {
+  const parts: Array<{ kind: "html"; html: string } | { kind: "chart"; id: InlineChartId }> = [];
+  let lastIndex = 0;
+  for (const match of html.matchAll(INLINE_CHART_MARKER_RE)) {
+    const start = match.index ?? 0;
+    if (start > lastIndex) {
+      parts.push({ kind: "html", html: html.slice(lastIndex, start) });
+    }
+    parts.push({ kind: "chart", id: match[1] as InlineChartId });
+    lastIndex = start + match[0].length;
+  }
+  if (lastIndex < html.length) {
+    parts.push({ kind: "html", html: html.slice(lastIndex) });
+  }
+  return parts;
+}
+
 /** The canonical origin, matching `site` in astro.config.ts. */
 export const SITE = "https://sparkles.kclj.io";
 /** The repository on GitHub, for links to files the site does not publish. */
@@ -634,6 +688,12 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     const edits: Edit[] = [];
     const removed: Span[] = [];
 
+    const replacedPlotChart = (src: string): InlineChartId | undefined => {
+      const real = localImage(src, file);
+      if (real === undefined) return undefined;
+      return REPLACED_PLOT_SVGS[assetPath(real)];
+    };
+
     const image = (src: string): string => {
       const real = localImage(src, file);
       if (real === undefined) return src;
@@ -675,11 +735,23 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
         if (item.resource) {
           if (!item.destinationSpan) continue;
           const dest = unescapeDestination(markdown.slice(item.destinationSpan.start, item.destinationSpan.end));
+          const inlineId = replacedPlotChart(dest);
+          if (inlineId) {
+            removed.push(item.span);
+            edits.push({ start: item.span.start, end: item.span.end, text: inlineChartMarker(inlineId) });
+            continue;
+          }
           const next = image(dest);
           if (next !== dest) edits.push({ start: item.destinationSpan.start, end: item.destinationSpan.end, text: next });
         } else {
           const definition = scan.definitions.get(item.referenceLabel);
           if (!definition) continue;
+          const inlineId = replacedPlotChart(definition.url);
+          if (inlineId) {
+            removed.push(item.span);
+            edits.push({ start: item.span.start, end: item.span.end, text: inlineChartMarker(inlineId) });
+            continue;
+          }
           const next = image(definition.url);
           edits.push({
             start: item.labelEnd,
@@ -808,6 +880,13 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
         }
       }
 
+      rewritten = rewritten.replace(
+        /<img\b[^>]*?\bsrc=(["'])([^"']*)\1[^>]*\/?>/gi,
+        (whole, _quote: string, value: string) => {
+          const inlineId = replacedPlotChart(value);
+          return inlineId ? inlineChartMarker(inlineId) : whole;
+        },
+      );
       rewritten = rewritten.replace(
         /(<(?:img|source)\b[^>]*?\bsrc=)(["'])([^"']*)\2/gi,
         (whole, head: string, quote: string, value: string) => {

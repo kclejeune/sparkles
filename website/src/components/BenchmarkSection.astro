@@ -5,6 +5,7 @@
  * `/benchmarks/<workload>` page.
  */
 import BenchmarkChart from "./BenchmarkChart.astro";
+import DotPlotChart from "./DotPlotChart.astro";
 import { Tabs, TabItem } from "@/components/ui/tabs";
 import type { BenchmarkChartSection } from "@/lib/benchmark-charts";
 
@@ -45,15 +46,21 @@ const tabSyncKey = `sparkles-bench-${pageId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
               {tab.charts.map((chart) => (
                 <BenchmarkChart chart={chart} wide={tab.charts.length === 1} />
               ))}
+              {tab.dotPlots?.map((dotPlot) => (
+                <DotPlotChart chart={dotPlot} />
+              ))}
             </div>
           </TabItem>
         ))}
       </Tabs>
     </div>
-  ) : section.charts && section.charts.length > 0 ? (
+  ) : (section.charts && section.charts.length > 0) || (section.dotPlots && section.dotPlots.length > 0) ? (
     <div class="sp-bench-grid grid gap-4">
-      {section.charts.map((chart) => (
+      {section.charts?.map((chart) => (
         <BenchmarkChart chart={chart} wide={section.charts!.length === 1} />
+      ))}
+      {section.dotPlots?.map((dotPlot) => (
+        <DotPlotChart chart={dotPlot} />
       ))}
     </div>
   ) : null}

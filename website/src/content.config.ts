@@ -3,7 +3,7 @@ import { defineCollection } from "astro:content";
 // `astro/zod` (the pattern nimbus-docs' own schema helpers document).
 import { z } from "astro/zod";
 import { docsCollection, partialsCollection, withNimbusMarkdown } from "@cloudflare/nimbus-docs/content";
-import { chartMarkdown, getBenchmarkCharts } from "./lib/benchmark-charts.ts";
+import { chartMarkdown, getBenchmarkCharts, inlineChartMarkdown } from "./lib/benchmark-charts.ts";
 import { docsLoader } from "./lib/docs-loader.ts";
 
 // The docs collection is the repository's docs/ folder, the single source of
@@ -23,10 +23,17 @@ const { schema } = docsCollection({
 
 export const collections = {
   docs: defineCollection({
-    loader: withNimbusMarkdown(docsLoader(undefined, (id) => {
-      const charts = getBenchmarkCharts(id);
-      return charts ? chartMarkdown(charts) : "";
-    })),
+    loader: withNimbusMarkdown(docsLoader(
+      undefined,
+      (id) => {
+        const charts = getBenchmarkCharts(id);
+        return charts ? chartMarkdown(charts) : "";
+      },
+      (chartId, pageId) =>
+        inlineChartMarkdown(chartId, undefined, {
+          includeLinks: !(chartId === "owl-reasoning-impact" && pageId === "internals/reasoning"),
+        }),
+    )),
     schema,
   }),
   // Site-only MDX snippets for src/pages, such as the landing page's status

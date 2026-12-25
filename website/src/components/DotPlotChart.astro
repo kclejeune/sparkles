@@ -1,0 +1,592 @@
+---
+/**
+ * DotPlotChart — horizontal logarithmic dot-plot card matching Sparkles'
+ * Nimbus design tokens across light and dark modes.
+ *
+ * Designed for multi-query latency comparisons (e.g. 28-query synthetic warm
+ * medians across five RDF engines): renders an accessible row list with
+ * colorblind-safe distinct engine shapes, keyboard-focusable markers, exact
+ * hover/focus tooltips, and a compact right-hand Sparkles median column.
+ */
+import { withBase } from "@cloudflare/nimbus-docs/runtime";
+import {
+  logDotPositionPercent,
+  type DotPlotChart as DotPlotData,
+  type DotPlotSeries,
+} from "@/lib/benchmark-charts";
+
+interface Props {
+  chart: DotPlotData;
+}
+
+const { chart } = Astro.props;
+const href = (p: string) => withBase(p, import.meta.env.BASE_URL);
+
+const titleId = `sp-dotplot-title-${chart.id}`;
+const listAriaLabel = `${chart.title} (${chart.subtitle}, logarithmic scale)`;
+const badgeTone = chart.badgeTone ?? "brand";
+
+const powers: number[] = [];
+for (let p = chart.minPower; p <= chart.maxPower; p += 1) {
+  powers.push(p);
+}
+
+function formatTick(power: number): string {
+  const val = 10 ** power;
+  if (val >= 1_000_000) return `${val / 1_000_000}M`;
+  if (val >= 1_000) return `${val / 1_000}k`;
+  return String(val);
+}
+
+const ticks = powers.map((power, idx) => ({
+  power,
+  label: formatTick(power),
+  pct: powers.length <= 1 ? 0 : (idx / (powers.length - 1)) * 100,
+  edge: idx === 0 ? "start" : idx === powers.length - 1 ? "end" : "mid",
+}));
+
+const seriesById = new Map<string, DotPlotSeries>(chart.series.map((s) => [s.id, s]));
+
+const laneOffsetById: Readonly<Record<string, number>> = {
+  sparkles: 0,
+  qlever: -4,
+  fluree: 4,
+  jena: -2,
+  oxigraph: 2,
+};
+
+function laneOffset(seriesId: string, index: number): number {
+  return laneOffsetById[seriesId] ?? ((index % 5) - 2) * 2;
+}
+---
+
+<figure
+  class="sp-dotplot-card sp-chart-wide flex flex-col rounded-xl border border-border bg-card p-5 transition-[border-color,box-shadow] duration-150"
+  data-chart-id={chart.id}
+  data-chart-type="dotplot"
+  data-chart-scale="log"
+  data-chart-direction={chart.direction}
+  aria-labelledby={titleId}
+>
+  <div class="flex flex-wrap items-start justify-between gap-3">
+    <div class="min-w-0">
+      <h3 id={titleId} class="sp-dotplot-title text-[0.9375rem] font-semibold leading-snug text-foreground">
+        {chart.title}
+      </h3>
+      <p class="mt-0.5 text-xs leading-5 text-muted-foreground">
+        {chart.subtitle}
+      </p>
+    </div>
+    <div class="flex min-w-0 flex-col items-start gap-1">
+      <span class="font-mono text-xl font-semibold tracking-tight text-foreground tabular-nums leading-none">
+        {chart.headline}
+      </span>
+      {chart.badge && (
+        <span
+          class:list={[
+            "inline-flex items-center rounded-full px-2 py-0.5 font-mono text-[0.6875rem] font-medium leading-4",
+            badgeTone === "brand" && "sp-badge-brand",
+            badgeTone === "neutral" && "sp-badge-neutral",
+            badgeTone === "caution" && "sp-badge-caution",
+          ]}
+        >
+          {chart.badge}
+        </span>
+      )}
+    </div>
+  </div>
+
+  <ul class="sp-dotplot-legend" aria-label="Engine markers">
+    {chart.series.map((s) => (
+      <li class="sp-dotplot-legend-item" data-series={s.id} data-featured={s.highlight ? "true" : undefined}>
+        <svg class="sp-dot-glyph" viewBox="0 0 14 14" width="12" height="12" aria-hidden="true" focusable="false">
+          {s.shape === "circle" && <circle cx="7" cy="7" r="4.6" class="sp-marker-shape" />}
+          {s.shape === "square" && <rect x="2.8" y="2.8" width="8.4" height="8.4" rx="1.2" class="sp-marker-shape" />}
+          {s.shape === "diamond" && <polygon points="7,1.8 12.2,7 7,12.2 1.8,7" class="sp-marker-shape" />}
+          {s.shape === "triangle" && <polygon points="7,2 12.2,11.4 1.8,11.4" class="sp-marker-shape" />}
+          {s.shape === "ring" && <circle cx="7" cy="7" r="4.1" class="sp-marker-ring" />}
+        </svg>
+        <span class:list={["text-xs leading-4", s.highlight ? "font-semibold text-foreground" : "text-muted-foreground"]}>
+          {s.label}
+        </span>
+      </li>
+    ))}
+  </ul>
+
+  <div class="sp-dotplot-axis sp-dotplot-axis-top" aria-hidden="true">
+    <span class="sp-dotplot-axis-col-label font-mono text-[0.6875rem] text-muted-foreground">Query</span>
+    <div class="sp-dotplot-axis-ticks">
+      {ticks.map((tick) => (
+        <span
+          class="sp-dotplot-tick font-mono text-[0.6875rem] tabular-nums text-muted-foreground"
+          data-edge={tick.edge}
+          style={`left:${tick.pct}%`}
+        >
+          {tick.label}
+        </span>
+      ))}
+    </div>
+    <span class="sp-dotplot-axis-unit font-mono text-[0.6875rem] text-muted-foreground">Sparkles</span>
+  </div>
+
+  <ul class="sp-dotplot-rows" aria-label={listAriaLabel}>
+    {chart.rows.map((row) => {
+      const plotted = row.points
+        .map((point, index) => ({ point, index, series: seriesById.get(point.seriesId)! }))
+        .filter((item) => item.point.value !== null && !item.point.omitted);
+      const ordered = [
+        ...plotted.filter((item) => !item.series.highlight),
+        ...plotted.filter((item) => item.series.highlight),
+      ];
+      const omitted = row.points.filter((p) => p.omitted || p.value === null);
+      const pcts = plotted.map((item) => logDotPositionPercent(item.point.value!, chart.minPower, chart.maxPower));
+      const minPct = pcts.length > 0 ? Math.min(...pcts) : 0;
+      const maxPct = pcts.length > 0 ? Math.max(...pcts) : 0;
+      const sparklesPoint = row.points.find((p) => p.seriesId === "sparkles");
+
+      return (
+        <li class="sp-dotplot-row" data-query={row.query}>
+          <div class="sp-dotplot-label">
+            <span class="sp-dotplot-query font-mono text-xs text-foreground">{row.query}</span>
+          </div>
+
+          <div class="sp-dotplot-track">
+            <div class="sp-dotplot-gridlines" aria-hidden="true">
+              {ticks.map((tick) => (
+                <span class="sp-dotplot-gridline" style={`left:${tick.pct}%`} />
+              ))}
+              <span class="sp-dotplot-baseline" />
+              {pcts.length >= 2 && (
+                <span
+                  class="sp-dotplot-span"
+                  style={`left:${minPct}%;width:${Math.max(0, maxPct - minPct)}%`}
+                />
+              )}
+            </div>
+
+            {ordered.map(({ point, index, series }) => {
+              const pct = logDotPositionPercent(point.value!, chart.minPower, chart.maxPower);
+              const dy = laneOffset(point.seriesId, index);
+              const align = pct < 20 ? "start" : pct > 80 ? "end" : "center";
+              return (
+                <span
+                  class="sp-dot-point"
+                  tabindex="0"
+                  role="img"
+                  aria-label={`${row.query} · ${point.label}: ${point.display}`}
+                  data-series={point.seriesId}
+                  data-featured={series.highlight ? "true" : undefined}
+                  data-tooltip-align={align}
+                  style={`left:${pct}%;--sp-dot-dy:${dy}px`}
+                >
+                  <svg
+                    class="sp-dot-glyph"
+                    viewBox="0 0 14 14"
+                    width={series.highlight ? "13" : "11"}
+                    height={series.highlight ? "13" : "11"}
+                    aria-hidden="true"
+                    focusable="false"
+                  >
+                    {series.shape === "circle" && <circle cx="7" cy="7" r="4.8" class="sp-marker-shape" />}
+                    {series.shape === "square" && <rect x="2.8" y="2.8" width="8.4" height="8.4" rx="1.2" class="sp-marker-shape" />}
+                    {series.shape === "diamond" && <polygon points="7,1.8 12.2,7 7,12.2 1.8,7" class="sp-marker-shape" />}
+                    {series.shape === "triangle" && <polygon points="7,2 12.2,11.4 1.8,11.4" class="sp-marker-shape" />}
+                    {series.shape === "ring" && <circle cx="7" cy="7" r="4.1" class="sp-marker-ring" />}
+                  </svg>
+                  <span class="sp-dot-tooltip" aria-hidden="true">
+                    <span class="sp-dot-tooltip-engine">{point.label}</span>
+                    <span class="sp-dot-tooltip-value">{point.display}</span>
+                  </span>
+                </span>
+              );
+            })}
+
+            {omitted.length > 0 && (
+              <span class="sr-only">
+                {` Omitted on ${row.query}: ${omitted.map((p) => `${p.label} (${p.status ?? p.display})`).join(", ")}.`}
+              </span>
+            )}
+          </div>
+
+          <div
+            class="sp-dotplot-value font-mono text-xs font-semibold tabular-nums whitespace-nowrap text-foreground"
+            aria-hidden="true"
+          >
+            {sparklesPoint?.display ?? "—"}
+          </div>
+        </li>
+      );
+    })}
+  </ul>
+
+  <div class="sp-dotplot-axis sp-dotplot-axis-bottom" aria-hidden="true">
+    <span class="sp-dotplot-axis-col-label font-mono text-[0.6875rem] text-muted-foreground">
+      Log scale ({chart.unit})
+    </span>
+    <div class="sp-dotplot-axis-ticks">
+      {ticks.map((tick) => (
+        <span
+          class="sp-dotplot-tick font-mono text-[0.6875rem] tabular-nums text-muted-foreground"
+          data-edge={tick.edge}
+          style={`left:${tick.pct}%`}
+        >
+          {tick.label}
+        </span>
+      ))}
+    </div>
+    <span class="sp-dotplot-axis-unit font-mono text-[0.6875rem] text-muted-foreground">Lower ←</span>
+  </div>
+
+  {(chart.caption || chart.href || chart.methodHref) && (
+    <figcaption class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5 text-[0.75rem] leading-5 text-muted-foreground">
+      {chart.caption && <span>{chart.caption}</span>}
+      {(chart.methodHref || chart.href) && (
+        <span class="ml-auto inline-flex flex-wrap items-center gap-3">
+          {chart.methodHref && (
+            <a
+              href={href(chart.methodHref)}
+              class="inline-flex items-center gap-1 font-medium text-muted-foreground no-underline transition-colors hover:text-brand"
+            >
+              {chart.methodLabel ?? "Methods"}
+            </a>
+          )}
+          {chart.href && (
+            <a
+              href={href(chart.href)}
+              class="inline-flex items-center gap-1 font-medium text-foreground no-underline transition-colors hover:text-brand"
+            >
+              {chart.hrefLabel ?? "Full report"}
+              <span aria-hidden="true">→</span>
+            </a>
+          )}
+        </span>
+      )}
+    </figcaption>
+  )}
+</figure>
+
+<style>
+  .sp-dotplot-card {
+    container-type: inline-size;
+    container-name: sp-dotplot;
+    min-width: 0;
+    margin: 0;
+    box-shadow: var(--nb-shadow-sm);
+    /* Colorblind-safe Okabe-Ito-inspired engine palette adapted for light mode. */
+    --sp-series-sparkles: var(--nb-brand);
+    --sp-series-qlever: oklch(0.50 0.14 238);
+    --sp-series-fluree: oklch(0.51 0.15 322);
+    --sp-series-jena: oklch(0.54 0.18 32);
+    --sp-series-oxigraph: oklch(0.46 0.03 255);
+  }
+  :global([data-mode="dark"]) .sp-dotplot-card {
+    --sp-series-sparkles: var(--nb-brand);
+    --sp-series-qlever: oklch(0.75 0.13 230);
+    --sp-series-fluree: oklch(0.76 0.15 322);
+    --sp-series-jena: oklch(0.74 0.16 38);
+    --sp-series-oxigraph: oklch(0.75 0.02 255);
+  }
+  .sp-dotplot-card:hover {
+    border-color: var(--nb-border-strong);
+  }
+
+  .sp-dotplot-legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1.125rem;
+    list-style: none;
+    margin: 0.875rem 0 0;
+    padding: 0.5rem 0.75rem;
+    border-radius: var(--nb-radius);
+    background: var(--nb-muted);
+    border: 1px solid color-mix(in oklch, var(--nb-border) 80%, transparent);
+  }
+  .sp-dotplot-legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+  }
+
+  .sp-dotplot-axis {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: center;
+    gap: 0.25rem;
+    margin-top: 0.75rem;
+  }
+  .sp-dotplot-axis-top {
+    margin-bottom: 0.25rem;
+  }
+  .sp-dotplot-axis-bottom {
+    margin-top: 0.375rem;
+  }
+  .sp-dotplot-axis-col-label,
+  .sp-dotplot-axis-unit {
+    display: none;
+  }
+  .sp-dotplot-axis-ticks {
+    position: relative;
+    height: 1.125rem;
+    min-width: 0;
+  }
+  .sp-dotplot-tick {
+    position: absolute;
+    top: 0;
+    transform: translateX(-50%);
+    white-space: nowrap;
+  }
+  .sp-dotplot-tick[data-edge="start"] {
+    transform: translateX(0);
+  }
+  .sp-dotplot-tick[data-edge="end"] {
+    transform: translateX(-100%);
+  }
+
+  .sp-dotplot-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 0.375rem;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .sp-dotplot-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    row-gap: 0.125rem;
+    column-gap: 0.5rem;
+    padding: 0.25rem 0.375rem;
+    margin-inline: -0.375rem;
+    border-radius: var(--nb-radius-sm);
+    transition: background-color 120ms ease;
+  }
+  .sp-dotplot-row:hover,
+  .sp-dotplot-row:focus-within {
+    background: color-mix(in oklch, var(--nb-muted) 85%, var(--nb-accent));
+  }
+  .sp-dotplot-label {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+  }
+  .sp-dotplot-query {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sp-dotplot-value {
+    grid-column: 2;
+    grid-row: 1;
+    text-align: right;
+  }
+  .sp-dotplot-track {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    position: relative;
+    height: 1.5rem;
+    min-width: 0;
+  }
+
+  @container sp-dotplot (width > 30rem) {
+    .sp-dotplot-axis {
+      grid-template-columns: minmax(7.25rem, 9.25rem) minmax(8rem, 1fr) 5.25rem;
+      column-gap: 0.75rem;
+    }
+    .sp-dotplot-axis-col-label {
+      display: block;
+    }
+    .sp-dotplot-axis-unit {
+      display: block;
+      text-align: right;
+    }
+    .sp-dotplot-rows {
+      gap: 0.0625rem;
+    }
+    .sp-dotplot-row {
+      grid-template-columns: minmax(7.25rem, 9.25rem) minmax(8rem, 1fr) 5.25rem;
+      column-gap: 0.75rem;
+      row-gap: 0;
+      min-height: 1.75rem;
+      padding-block: 0.0625rem;
+    }
+    .sp-dotplot-label {
+      grid-column: 1;
+      grid-row: 1;
+    }
+    .sp-dotplot-track {
+      grid-column: 2;
+      grid-row: 1;
+      height: 1.5rem;
+    }
+    .sp-dotplot-value {
+      grid-column: 3;
+      grid-row: 1;
+    }
+  }
+
+  .sp-dotplot-gridlines {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+  .sp-dotplot-gridline {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    border-left: 1px dashed var(--nb-border);
+    opacity: 0.75;
+  }
+  .sp-dotplot-baseline {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    height: 1px;
+    background: color-mix(in oklch, var(--nb-border) 75%, transparent);
+  }
+  .sp-dotplot-span {
+    position: absolute;
+    top: 50%;
+    height: 2px;
+    transform: translateY(-50%);
+    border-radius: 9999px;
+    background: color-mix(in oklch, var(--nb-muted-foreground) 26%, transparent);
+  }
+
+  .sp-dot-point {
+    position: absolute;
+    top: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.125rem;
+    height: 1.125rem;
+    transform: translate(-50%, calc(-50% + var(--sp-dot-dy, 0px)));
+    border-radius: 9999px;
+    cursor: pointer;
+    z-index: 2;
+    transition: transform 120ms ease;
+  }
+  .sp-dot-point[data-featured="true"] {
+    z-index: 5;
+  }
+  .sp-dot-point:hover,
+  .sp-dot-point:focus-visible {
+    z-index: 30;
+    outline: 2px solid var(--nb-ring);
+    outline-offset: 1px;
+  }
+  .sp-dot-point:hover .sp-dot-glyph,
+  .sp-dot-point:focus-visible .sp-dot-glyph {
+    transform: scale(1.25);
+  }
+
+  .sp-dot-glyph {
+    display: block;
+    overflow: visible;
+    transition: transform 120ms ease;
+  }
+  [data-series="sparkles"] {
+    color: var(--sp-series-sparkles);
+  }
+  [data-series="qlever"] {
+    color: var(--sp-series-qlever);
+  }
+  [data-series="fluree"] {
+    color: var(--sp-series-fluree);
+  }
+  [data-series="jena"] {
+    color: var(--sp-series-jena);
+  }
+  [data-series="oxigraph"] {
+    color: var(--sp-series-oxigraph);
+  }
+
+  .sp-marker-shape {
+    fill: currentColor;
+    stroke: var(--nb-card);
+    stroke-width: 1.25;
+  }
+  .sp-marker-ring {
+    fill: var(--nb-card);
+    stroke: currentColor;
+    stroke-width: 2.25;
+  }
+  [data-featured="true"] .sp-marker-shape {
+    stroke-width: 1.6;
+  }
+
+  .sp-dot-tooltip {
+    position: absolute;
+    bottom: calc(100% + 0.375rem);
+    left: 50%;
+    transform: translateX(-50%) scale(0.96);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.25rem 0.5rem;
+    border-radius: var(--nb-radius-sm);
+    border: 1px solid var(--nb-border-strong);
+    background: var(--nb-card);
+    color: var(--nb-foreground);
+    box-shadow: var(--nb-shadow-lg);
+    font-family: var(--nb-font-mono);
+    font-size: 0.6875rem;
+    line-height: 1rem;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 100ms ease, transform 100ms ease;
+    z-index: 40;
+  }
+  .sp-dot-point[data-tooltip-align="start"] .sp-dot-tooltip {
+    left: 0;
+    transform: translateX(0) scale(0.96);
+  }
+  .sp-dot-point[data-tooltip-align="end"] .sp-dot-tooltip {
+    left: auto;
+    right: 0;
+    transform: translateX(0) scale(0.96);
+  }
+  .sp-dot-point:hover .sp-dot-tooltip,
+  .sp-dot-point:focus-visible .sp-dot-tooltip {
+    opacity: 1;
+    visibility: visible;
+    transform: translateX(-50%) scale(1);
+  }
+  .sp-dot-point[data-tooltip-align="start"]:hover .sp-dot-tooltip,
+  .sp-dot-point[data-tooltip-align="start"]:focus-visible .sp-dot-tooltip,
+  .sp-dot-point[data-tooltip-align="end"]:hover .sp-dot-tooltip,
+  .sp-dot-point[data-tooltip-align="end"]:focus-visible .sp-dot-tooltip {
+    transform: translateX(0) scale(1);
+  }
+  .sp-dot-tooltip-engine {
+    font-weight: 600;
+    color: currentColor;
+  }
+  .sp-dot-tooltip-value {
+    color: var(--nb-foreground);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .sp-badge-brand {
+    background: var(--nb-brand-wash);
+    color: var(--nb-brand);
+    border: 1px solid color-mix(in oklch, var(--nb-brand) 22%, transparent);
+  }
+  .sp-badge-neutral {
+    background: var(--nb-muted);
+    color: var(--nb-muted-foreground);
+    border: 1px solid var(--nb-border);
+  }
+  .sp-badge-caution {
+    background: var(--nb-warning-muted);
+    color: var(--nb-warning-foreground);
+    border: 1px solid color-mix(in oklch, var(--nb-warning) 28%, transparent);
+  }
+</style>
