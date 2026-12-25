@@ -4,105 +4,86 @@ description: Document ingestion for Markdown, HTML, PDF and Office files, Leiden
 
 # Document ingestion, GraphRAG, and evidence
 
-Sparkles extracts span-verified claims from documents, governs them under evidence policies, and summarizes Leiden communities for [Ask](README.md#questions-in-plain-language).
+Raw documents cannot feed graph queries or auditable AI answers until claims stay tied to passages, review decisions, and validity windows. Sparkles converts and redacts files, proposes span-verified claims under evidence policies, and summarizes Leiden communities for [Ask](README.md#questions-in-plain-language).
+
+```mermaid
+flowchart TD
+    doc["Source file (PDF, HTML, Office, MD)"] --> conv["Child-process convert and redact"]
+    conv --> claims["Span-verified claims and valid time"]
+    claims --> proj["Accepted projection (reviewPolicy)"]
+    proj --> comm["Leiden communities and reports (prov:used)"]
+    comm --> ask["Global map-reduce or local Ask"]
+    proj --> ask
+```
+
+To inspect audience-scoped graphs, span-cited claims, and passage search without CLI setup, start `sparkles serve` and open [http://localhost:3030/ui/datasets?demo=docqa-demo](http://localhost:3030/ui/datasets?demo=docqa-demo) (source builds need the optional UI build). Extraction, Ask, and Leiden reports require configured model and GraphRAG settings.
 
 ## Document ingestion
 
-Agents register text (`register_source`), read passages (`read_chunks`), and assert span-verified facts (`assert_facts`, `retractStale` on revisions; [USAGE.md](../USAGE.md#ingesting-documents-and-reviewing-memory)). `GET /$/memory/{ds}/inbox` lists unreviewed facts and branches for `promote`, `reject`, `relink`, and `edit` ([API.md](../API.md#review-inbox)).
+Agents register text, read chunks, and assert span-verified facts with stale-retraction on revisions ([ingestion guide](../USAGE.md#ingesting-documents-and-reviewing-memory)). The review inbox lists unreviewed facts and branches for promote, reject, relink, and edit actions ([review inbox API](../API.md#review-inbox)).
 
-### Server-side extraction and redaction
-
-`POST /$/ingest/{ds}` and `sparkles ingest` convert Markdown, HTML, text, PDF (default `pdf`/`pdf-ocr`; scanned pages need operator OCR models/libs), Word, PowerPoint, and OpenDocument (default `office`) to Markdown in an address-space-limited Linux child process.
-
-Samples pass `memory.redaction` (regexes, optional entropy/PII detectors, `allow` lists, exact secrets) under `redaction.serverIngest` (`redact` default, `refuse`, `off`) before storage or model calls. The `extract` role verifies quotes, links entities, and writes a review branch in `preview` or `auto` mode ([USAGE.md](../USAGE.md#ingesting-documents-in-the-server), [API.md](../API.md#ingestion)). Spreadsheets (CSV, TSV, Excel, OpenDocument) produce per-sheet CSVW drafts for `sparkles csv`.
-
-### Claim-proposal ingestion
-
-With evidence enabled, `mode: "claims"` ([spec](../specs/C25-evidence-and-assessments.md#ingestion-into-claim-proposals)) commits sources, chunks, and authenticated proposals atomically. Requires `keepText`, caps at 1,000 claims, returns `already-proposed` on repeats without calling a model, and links revisions via `prov:wasRevisionOf`.
+- **Conversion and redaction:** HTTP and CLI ingestion convert Markdown, HTML, text, PDF (scanned pages need operator OCR), Word, PowerPoint, and OpenDocument in an address-space-limited Linux child process. Redaction runs regex, entropy/PII, allowlist, and secret rules before storage or model calls (`redact` default, `refuse`, or `off`). The `extract` role verifies quotes, links entities, and writes a review branch ([ingestion API](../API.md#ingestion)); spreadsheets produce CSVW drafts.
+- **Claim-proposal mode:** with evidence enabled, `mode: "claims"` ([spec](../specs/C25-evidence-and-assessments.md#ingestion-into-claim-proposals)) commits sources, chunks, and proposals atomically. It requires `keepText`, caps at 1,000 claims, returns `already-proposed` on repeats without a model call, and links revisions via `prov:wasRevisionOf`.
 
 ## Community reports (GraphRAG)
 
-Sparkles clusters a projection with Leiden and runs the `community` role to generate cited hierarchical summaries ([spec](../specs/C22-graph-rag-community-summaries.md), [USAGE.md](../USAGE.md#community-reports-graphrag), [API.md](../API.md#graphrag)). Reading reports requires grants covering the build footprint; policy-scoped reports require unrestricted read access.
+Sparkles clusters a projection with Leiden and runs the `community` role to generate cited hierarchical summaries ([spec](../specs/C22-graph-rag-community-summaries.md), [guide](../USAGE.md#community-reports-graphrag), [API](../API.md#graphrag)). Reading reports requires grants covering the build footprint; policy-scoped reports require unrestricted read access.
 
-In `auto` mode the draft prompt asks for global scope for themes, gaps and
-relationships across communities. A count or ranking that one query can answer
-stays local even when it covers the whole dataset. An exact entity link selects
-local mode before the draft.
-
-Builds honor query, spill, daily, and per-build token budgets; `refresh.mode: auto` updates changed communities only. Under `reviewPolicy`, reports read the accepted projection, attach `prov:used` links to claims/decisions/child reports, refresh on evidence or policy changes, and mark deferred reports `stale` when a daily budget stops a run over ended claims or decisions ([spec](../specs/C25-evidence-and-assessments.md#reports-on-accepted-evidence)).
+In `auto` mode, themes, gaps, and cross-community questions route globally; single-query counts, rankings, and exact entity links stay local. Builds enforce query, spill, daily, and per-build token budgets, updating changed communities incrementally when auto-refresh is enabled. Under `reviewPolicy`, reports read the accepted projection, attach `prov:used` links, and mark deferred runs `stale` when a daily cap stops over ended evidence ([spec](../specs/C25-evidence-and-assessments.md#reports-on-accepted-evidence)).
 
 ![Communities tab treemap sized by members and coloured by report status](../images/communities-map.png)
 
-Global Ask runs map-reduce over reports (falling back to local SPARQL Ask without report access); local Ask grounds in SPARQL with optional community context. Reports also surface in MCP `community_reports`, `recall` (`communities`), memory briefs, `sparkles graphrag`, and UI Communities. The UI traces each cited sentence and finding to its facts, passages and commit, and marks reports the graph has moved past ([provenance and staleness](../visualization/explore-and-query.md#ask-graphrag-and-agent-memory)).
+Global Ask runs map-reduce over reports (falling back to local SPARQL without report access); local Ask grounds in SPARQL with optional community context. Reports surface in MCP, recall, briefs, CLI, and UI Communities, tracing each cited sentence to facts, passages, and commit ([provenance and staleness](../visualization/explore-and-query.md#ask-graphrag-and-agent-memory)).
 
 ![Explore overview showing seven GraphRAG communities with the selected report](../images/explore-communities.png)
 
 ## Evidence profile
 
-Version 1 [evidence resources](../../crates/sparkles/resources/evidence/v1/README.md) (`sparkles::evidence::profile(1)`) bundle the vocabulary, SHACL shapes, competency queries, and read-only views for policy-governed projection.
+Version 1 [evidence resources](../../crates/sparkles/resources/evidence/v1/README.md) (`sparkles::evidence::profile(1)`) bundle vocabulary, SHACL shapes, competency queries, and read-only views for policy-governed projection.
 
 ```mermaid
-flowchart TB
+flowchart TD
     source["Source revision and passages"] --> propose["Authenticated proposal"]
     propose --> review["Policy decision"]
     review -->|"accepted"| support["Live support"]
-    review -->|"rejected / needs evidence"| state["Recorded state"]
+    review -->|"rejected or needs evidence"| state["Recorded state"]
     support --> projected["Projected triple"]
     withdraw["Withdrawal"] -->|"ends"| support
     support -->|"no support left"| removed["Removed"]
 ```
 
-### Managed graphs, holds, and operations
+Admins configure six graph roles (sources, proposals, decisions, supports, identities, projections) and policies via dataset settings ([evidence settings](../API.md#evidence-settings)). Enabled graphs lock in `managed.json` (direct writes return `409 profile-managed-graph`; re-protection stamps an epoch nonce; reauthentication vouches for digest-verified records). Durable holds pin referenced commits across catalog datasets, release after origin deletion, and reclaim orphans on schedule ([evidence holds](../API.md#evidence-holds)).
 
-Admins configure 6 graph roles (sources, proposals, decisions, supports, identities, projections) and policies via `PUT /$/settings/{ds}/evidence` or `serve --settings` ([API.md](../API.md#evidence-settings)). Enabled graphs lock in `managed.json` (`409 profile-managed-graph` on direct writes; re-protection stamps an epoch nonce; `/$/evidence/{ds}/reauthenticate` vouches for digest-verified records). Durable holds keep referenced commits across catalog datasets, release safely after recorded origin deletion, and reclaim orphans through scheduled background reconciliation ([API.md](../API.md#evidence-holds)).
-
-- `POST /{ds}/claims/resolve` verifies records and selectors at exact commits up to a 64 MiB cap, and `POST /{ds}/claims` atomically publishes sources, passages, RDF 1.2 triple-term claims, and assessments with idempotency keys ([API.md](../API.md#evidence-proposals)).
-- `claims/review`, `withdraw`, and `projections/reconcile` manage projections, `claims/identities` maintains immutable `ev:resolvesTo` maps without `owl:sameAs`, and `claims/dependents` finds affected assessments and reports ([API.md](../API.md#evidence-reviews)).
-
-Python, Node.js, and JVM expose `.evidence` handles with typed refusal codes ([integrations](../integrations/README.md#shared-cross-binding-capabilities)). `reviewPolicy`/`matchingPolicy` in `recall`, `community_reports`, or Ask resolves via `reifiers.bin` (`[cN]` citations in local Ask). MCP checks grants for `propose_claims`, `review_claims`, `withdraw_claims`, `resolve_evidence`, `resolve_identities`, and `find_evidence_dependents`.
+- **Proposals and resolution:** `POST /{ds}/claims/resolve` verifies records and selectors at exact commits (64 MiB cap), and `POST /{ds}/claims` atomically publishes sources, passages, RDF 1.2 claims, and assessments with idempotency keys ([proposals API](../API.md#evidence-proposals)).
+- **Reviews and identities:** review, withdrawal, and reconcile routes manage projections; identity maps record immutable `ev:resolvesTo` links without `owl:sameAs`; dependent lookup finds affected assessments and reports ([reviews API](../API.md#evidence-reviews)).
+- **Bindings and MCP:** Python, Node.js, and JVM expose `.evidence` handles with typed refusal codes ([integrations](../integrations/README.md#shared-cross-binding-capabilities)). Review and matching policies resolve via `reifiers.bin` (`[cN]` citations in local Ask). MCP enforces grants on all evidence tools.
 
 ## Valid-time profile
 
-Version 1 [valid-time resources](../../crates/sparkles/resources/valid-time/v1/README.md) (`sparkles::valid_time::profile(1)`) ship vocabulary, SHACL shapes, normalization rules, and half-open temporal queries without altering `at` history reads. Proposals stamp server-owned `ev:firstAvailableAt`, reject caller availability (`400 invalid-proposal`), and attach validated `validity` records ([spec](../specs/C27-valid-time-profiles.md#43-local-availability-and-backdating)). When the `temporal` settings kind is enabled, `POST /{ds}/temporal/select` streams bounded NDJSON validity projections for a pinned stored SELECT at one recorded commit ([API.md](../API.md#temporal-select)).
+Version 1 [valid-time resources](../../crates/sparkles/resources/valid-time/v1/README.md) (`sparkles::valid_time::profile(1)`) add vocabulary, shapes, normalization, and half-open temporal queries without altering `at` history reads. Proposals stamp server-owned `ev:firstAvailableAt`, reject caller availability with HTTP 400, and attach validated validity records ([spec](../specs/C27-valid-time-profiles.md#43-local-availability-and-backdating)). With temporal settings enabled, `POST /{ds}/temporal/select` streams bounded NDJSON projections for a pinned stored SELECT ([temporal API](../API.md#temporal-select)).
 
-In Query or Explore, open History and choose **Recorded state**. Under **Valid
-time**, select a stored SELECT with a `?claim` column, enter its parameters as
-JSON and choose an instant or a half-open interval. Times include seconds and a
-UTC offset. **Check validity** shows up to 1,000 rows within 4 MiB. The table
-shows possible and unknown results explicitly. The graph, map and editor query
-keep their existing meaning. **Link to this projection** includes the parameters,
-dataset and branch IDs, resolved commit, profile, candidate version and digests.
-Share the link only with readers who may see the parameter values.
-
-Python exposes `ds.evidence.project_validity(request)`. Node.js uses
-`ds.evidence.projectValidity(request)` and Jena uses
-`ds.evidence().projectValidity(request)`. The request follows the
-[HTTP example](../API.md#temporal-select) with an additional `claimGraphs`
-array of one to 64 distinct graph IRIs. Include both proposal and source graphs.
-The handle supplies the dataset and branch identities and checks either UUID
-when provided. The optional `branch` argument selects a branch from the main
-handle. The result contains the header fields and a `rows` array. The cursor
-and retained rows share a 64 MiB query budget. Candidates are limited to
-100,000 rows and the metadata join to one million lookups.
-
-A maintained analysis uses the earlier of its `validForMs` lifetime and the next
-`vt:expiresAt` in its declared input graphs. Deadlines must be exact
-`xsd:dateTime` values with an offset. The assessment becomes stale at that
-boundary even while the worker is offline. Automatic refresh evaluates the
-retained evidence again and schedules the next future boundary. Expiry changes
-freshness without deleting an observation or shortening its validity interval.
-Earlier version 1 analysis manifests cannot prove that observation deadlines
-were checked. Automatic analyses refresh once after upgrade. Manual analyses
-remain stale until resubmitted.
+- **UI controls:** under History, **Recorded state**, and **Valid time**, pick a stored SELECT with `?claim`, pass JSON parameters, and choose an instant or half-open interval (seconds and UTC offset required). Results cap at 1,000 rows within 4 MiB, showing possible and unknown states explicitly; shareable links embed parameters, IDs, commit, and digests.
+- **Bindings:** Python, Node.js, and Jena expose `project_validity` (camelCase in Node.js and Jena) matching the HTTP request plus `claimGraphs` (1 to 64 distinct graph IRIs) and an optional branch. Cursor and rows share a 64 MiB budget (100,000 candidates, 1 million lookups).
+- **Expiry fencing:** maintained analyses expire at the earlier of `validForMs` and the next `vt:expiresAt` (offset `xsd:dateTime`) even offline, triggering refresh without deleting observations. After upgrade from v1 manifests, automatic analyses refresh once; manual ones stay stale until resubmitted.
 
 ## Shared entity representation
 
-The [shared entity profile](../specs/A01-shared-entity-representation/README.md) (`sparkles::shared_entity::profile(1)`) includes vocabularies, SHACL shapes, matching policies, and 8 competency queries ([resources](../../crates/sparkles/resources/entity-representation/v1/README.md), [corpus](../../testsuite/entity-representation/v1/README.md)). Managed shared-entity resolution (`sparkles::evidence::representation`) resolves version 1 entities directly over protected C25 review records, C27 authenticated availability and temporal verdicts, C26 durable publication, and F22 freshness while validating through shipped SHACL shapes and charging each input byte once. An offline [replay example](../../crates/sparkles/examples/shared_entity_replay.rs) resolves local RDF deliveries without network or store writes, verifying digests and selectors under a 256 MiB default cap.
+The [shared entity profile](../specs/A01-shared-entity-representation/README.md) bundles vocabularies, SHACL shapes, matching policies, and 8 competency queries ([resources](../../crates/sparkles/resources/entity-representation/v1/README.md), [corpus](../../testsuite/entity-representation/v1/README.md)). Managed resolution runs over protected C25 review records, C27 availability and temporal verdicts, C26 publication, and F22 freshness, validating via shipped shapes and charging each input byte once. An offline [replay example](../../crates/sparkles/examples/shared_entity_replay.rs) checks local deliveries under a 256 MiB cap without store writes.
 
 ## Durable jobs
 
-Durable jobs store accepted work in the control keyspace outside quad indexes ([spec](../specs/C26-durable-jobs-and-delivery.md)), supporting `quads`, `classify`, and maintained `analysis` job kinds alongside lease-fenced Git sync operations. A rebuildable ready-time index dispatches eligible runs under per-principal bounds, cursor-paged listings, shutdown and authority publish fences, and submitter-worker grant intersection. Workers claim runs under process-epoch leases, committing quads, checkpoints, and signed webhook outbox events atomically on interval or UTC cron schedules (`Dataset::jobs()`, `/$/jobs/{ds}`; [API.md](../API.md#durable-jobs), [USAGE.md](../USAGE.md#running-durable-jobs)). Maintained `analysis` runs record immutable input manifests, conservative read dependencies, invalidation on input or policy changes, guarded full-recompute publication, and redacted cancellation receipts for dataset administrators lacking inspection rights ([F22](../specs/F22-analysis-lifecycle.md)). Terminal run families retain idempotency keys for 30 days before bounded collection. Restores pause runs and schedules until review; clones copy definitions with an empty ledger.
+Durable jobs store accepted work in the control keyspace outside quad indexes ([spec](../specs/C26-durable-jobs-and-delivery.md)), running `quads`, `classify`, and maintained `analysis` jobs alongside lease-fenced Git sync. A rebuildable ready-time index dispatches under per-principal bounds, publish fences, and submitter-worker grant intersection. Workers hold epoch leases and commit quads, checkpoints, and signed webhook outbox events atomically on interval or UTC cron schedules ([jobs API](../API.md#durable-jobs), [guide](../USAGE.md#running-durable-jobs)).
 
-## Configuration and usage
+Maintained `analysis` runs record immutable input manifests, conservative read dependencies, invalidation on input or policy edits, guarded full-recompute publication, and redacted cancellation receipts ([F22](../specs/F22-analysis-lifecycle.md)). Terminal families retain idempotency keys for 30 days. Restores pause runs and schedules until review; clones copy definitions with an empty ledger.
 
-See [server ingestion](../USAGE.md#ingesting-documents-in-the-server), [community reports](../USAGE.md#community-reports-graphrag), [ingestion API](../API.md#ingestion), and [evidence settings](../API.md#evidence-settings).
+## Status and limits
+
+| Area | Status | Current boundaries |
+|---|---|---|
+| Evidence, valid-time, and entity profiles | Complete | Protected graphs, temporal projections, expiry fencing, and managed resolution work today; offline replay does not publish. |
+| GraphRAG reports | Core complete | Leiden summaries and refresh budgets work today; no per-audience report configs per dataset. |
+| Durable jobs and analyses | Partial | Quads, classify, analysis, and Git sync work today; binding worker leases, batch jobs, and CLI analysis commands remain open. |
+
+- **Ingestion limits:** omits images and audio; scanned PDFs need external OCR; office conversion runs outside the query pool; spreadsheet IRI suggestions need exact or folded labels.
+- **GraphRAG limits:** daily token caps can delay refreshes and mark deferred reports with ended evidence `stale`; auto-routing can send global questions to local Ask ([study](../benchmarks/natural-language/RESULTS.md#global-answering)).
+- **Maintenance limits:** maintained analyses run full recomputation; incremental F13 maintenance, configurable auto-refresh quotas, and redacted orphaned-UUID listings remain open.

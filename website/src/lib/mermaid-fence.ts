@@ -84,6 +84,13 @@ const summaries = new Map([
   ["Single writer + validation guards", "Writes pass a single writer, validation guards, and WAL sync before advancing the head, while reads pin a snapshot under the caller’s access view."],
   ["participant S as Sparkles (/live or /live/ws)", "A live client subscribes with an optional resume ID, replaces its answer only after the final page of a snapshot or reset, and on error or disconnect resumes from the last complete ID or repeats the original request."],
   ["Three-way merge preview (base / ours / theirs)", "A branch forks zero-copy from main, accumulates isolated commits, fast-forwards or previews a three-way merge (returning 409 on unresolved conflicts by default), and publishes only after protected-branch gates pass."],
+  ["Watched graph changed?", "Commits touching watched named graphs mark the closure stale, triggering debounced yielding snapshot runs or writer-locked incremental or full updates."],
+  ["Tier H (Horn-SHIQ)", "OWL 2 classification escalates from EL to Horn-SHIQ and bounded DL tiers as constructs require, falling back on budget gates or refusing incomplete strict runs."],
+  ["Lower Horn bound", "Lower and upper Horn bounds decide subsumptions directly when they agree and escalate undecided cases to a preserving axiom module check."],
+  ["Protected-branch gate", "Validation layers apply ad-hoc audits, incremental write-time commit guards, and pinned protected-branch gate suites with receipts."],
+  ["Filtered HNSW index", "BM25 text, entity typeahead, filtered HNSW vector, hybrid RRF, path search, graph algorithms, and GeoSPARQL execute over one authorized snapshot."],
+  ["participant M as Model provider", "Grounded Ask pins a snapshot, retrieves context, drafts SPARQL through the model provider, checks and repairs empty or failing queries, and saves History."],
+  ["Child-process convert", "Document ingestion converts and redacts files, proposes span-verified claims, builds accepted projections and Leiden community reports, and feeds cited Ask answers."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.
