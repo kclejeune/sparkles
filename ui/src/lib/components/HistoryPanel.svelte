@@ -1,6 +1,6 @@
 <script lang="ts">
   import { useAskContext } from '$lib/ask-thread.svelte';
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import * as api from '$lib/api';
@@ -16,6 +16,7 @@
     nextBefore,
   } from '$lib/commits';
   import { fmtInt, fmtRelative } from '$lib/format';
+  import { markOf, readMeaningMarks, type MeaningMarks } from '$lib/meaning-marks';
   import {
     diffSummary,
     historyBy,
@@ -33,6 +34,8 @@
   import { diffGraphHref } from '$lib/diff-graph';
   import DiffLines from './DiffLines.svelte';
   import Icon from './Icon.svelte';
+  import MeaningBadges from './MeaningBadges.svelte';
+  import TimeScrubPanel from './TimeScrubPanel.svelte';
 
   let {
     name,
@@ -59,6 +62,14 @@
     save(GRAPH_KEY, graphOn);
   }
   const branchName = $derived(branch ?? MAIN);
+
+  /** The scrubber over the commits, with what each one changed in the meaning of the data. */
+  const SCRUB_KEY = 'sparkles.history.scrub';
+  let scrubOn = $state(load(SCRUB_KEY, false));
+  function setScrub(on: boolean) {
+    scrubOn = on;
+    save(SCRUB_KEY, on);
+  }
 
   /** A link to the dataset page on another branch. */
   const branchHref = (b: string) =>
@@ -122,6 +133,40 @@
     void refreshKey;
     void reload();
   });
+
+  // --- which commits changed the ontology, the rules or the shapes -----------------
+
+  let marks = $state.raw<MeaningMarks | null>(null);
+  let marksError = $state<string | null>(null);
+
+  async function loadMarks(of: string) {
+    const owns = runs.claim('marks');
+    try {
+      const m = await readMeaningMarks(of, runs.signal('marks'));
+      if (!owns()) return;
+      marks = m;
+      marksError = null;
+    } catch (e) {
+      if (!owns()) return;
+      marks = null;
+      marksError = api.errorMessage(e);
+    }
+  }
+
+  // commit numbers of one branch mean nothing on another
+  $effect(() => {
+    void target;
+    runs.claim('marks');
+    marks = null;
+    marksError = null;
+  });
+  // the log is read only for a view that shows the marks
+  $effect(() => {
+    void refreshKey;
+    void graphKick;
+    if (scrubOn || graph) void loadMarks(target);
+  });
+  onDestroy(() => runs.abortAll());
 
   onMount(() => {
     const t = setInterval(() => (now = Date.now()), 15_000);
@@ -262,6 +307,15 @@
       <span class="badge iri" title="Head commit">head {page.head}</span>
     {/if}
     <span class="spacer"></span>
+    {#if page}
+      <button
+        class="btn sm"
+        class:ghost={!scrubOn}
+        aria-pressed={scrubOn}
+        title="Move through the commits and see what each one changed in the class hierarchy, the entailments and the shape violations"
+        onclick={() => setScrub(!scrubOn)}><Icon name="clock" size={12} /> Scrub</button
+      >
+    {/if}
     {#if canGraph}
       <button
         class="btn sm"
@@ -317,6 +371,20 @@
     {/if}
   </div>
 
+  {#if scrubOn && page}
+    {#key target}
+      <TimeScrubPanel
+        {target}
+        memory={info?.type === 'mem'}
+        prefixes={app.prefixes(target)}
+        {marks}
+        {marksError}
+        refreshKey={refreshKey + graphKick}
+        onclose={() => setScrub(false)}
+      />
+    {/key}
+  {/if}
+
   {#if unsupported}
     <p class="faint pad">This server does not keep a commit history.</p>
   {:else if error && !page}
@@ -327,7 +395,7 @@
       </div>
     </div>
   {:else if graph}
-    <CommitGraph {name} {branch} {now} refreshKey={refreshKey + graphKick} />
+    <CommitGraph {name} {branch} {now} refreshKey={refreshKey + graphKick} {marks} />
   {:else if page}
     {#each notes as n (n)}
       <p class="note faint"><Icon name="info" size={13} /> {n}</p>
@@ -359,6 +427,7 @@
                 <td
                   ><div class="kind">
                     <span>{commitKindLabel(c.kind)}</span>
+                    {#if marks}<MeaningBadges mark={markOf(marks, c.seq)} />{/if}
                     {#each commitFlags(c) as f (f.label)}
                       <span class="badge flag" class:warn={f.warn} title={f.title}>{f.label}</span>
                     {/each}

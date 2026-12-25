@@ -21,6 +21,7 @@
   import { changesFeedUnavailable, followCommits } from '$lib/changes-feed';
   import { mergeCommits, nextBefore } from '$lib/commits';
   import { fmtInt } from '$lib/format';
+  import { markOf, markText, type MeaningMarks } from '$lib/meaning-marks';
   import { LatestRun } from '$lib/supersede';
   import {
     bucketize,
@@ -53,6 +54,7 @@
     type Axis,
     type HistoryRefusal,
     type Range,
+    type Stop,
     type Track,
     type View,
   } from '$lib/timeline';
@@ -80,11 +82,13 @@
     label = 'History',
     refreshKey = 0,
     canFollow = true,
+    marks = null,
     lapse = false,
     playMode = $bindable('reread'),
     playing = $bindable(false),
     onshowdiff,
     onchange,
+    onpreview,
     onclose,
     onplaying,
   }: {
@@ -126,6 +130,8 @@
     /** Bump to reload the commits. */
     refreshKey?: number;
     canFollow?: boolean;
+    /** Which commits changed the ontology, the rules or the shapes. Null marks none. */
+    marks?: MeaningMarks | null;
     /**
      * The view can play a time-lapse, which applies each step's changes instead of reading
      * the view again (U01 Phase 4). The play menu then offers both.
@@ -136,7 +142,10 @@
     playing?: boolean;
     /** **Show on graph** in compare mode: the diff between the two handles as a graph. */
     onshowdiff?: (from: string, to: string) => void;
-    onchange?: (c: TimeChange) => void;
+    /** `seq` is the commit the right handle rests on, which `at` leaves out at the head. */
+    onchange?: (c: TimeChange & { seq: number }) => void;
+    /** A drag moved a handle. `onchange` follows once it rests or is let go. */
+    onpreview?: () => void;
     onclose?: () => void;
     /** Told when playback starts and stops, so overlays can pause (U07 §11.5). */
     onplaying?: (on: boolean) => void;
@@ -400,11 +409,18 @@
     const nextFrom = compare && !against ? fromSelector(leftSeq) : '';
     at = nextAt;
     from = nextFrom;
-    onchange?.({ at: nextAt, from: nextFrom, compare, against: compare ? against : '' });
+    onchange?.({
+      at: nextAt,
+      seq: rightSeq,
+      from: nextFrom,
+      compare,
+      against: compare ? against : '',
+    });
   }
 
   /** Emit after the handle has rested for 250 ms (a drag). */
   function emitSoon() {
+    onpreview?.();
     clearTimeout(timer);
     timer = setTimeout(emit, 250);
   }
@@ -713,6 +729,14 @@
   const bar = (b: { inserted: number; deleted: number }) =>
     4 + 14 * Math.sqrt((b.inserted + b.deleted) / maxChange);
 
+  /** The value a screen reader speaks, with what the commit changed when it is known. */
+  const spoken = (s: Stop) => {
+    const text = valueText(s);
+    if (!marks || s.kind === 'head') return text;
+    const mark = markOf(marks, s.first ?? s.seq, s.seq);
+    return `${text}, ${markText(mark, (s.count ?? 1) > 1 ? undefined : s.kind)}`;
+  };
+
   const rangeText = $derived(
     compare && against
       ? `from the head of ${against} to commit ${fmtInt(rightSeq)}`
@@ -926,8 +950,13 @@
           </g>
         {/if}
         {#each buckets as b (b.first)}
+          {@const mark = marks && markOf(marks, b.first, b.last)}
           <g>
-            <title>{bucketTitle(b)}</title>
+            <title
+              >{bucketTitle(b)}{mark && (mark.aspects.length || mark.unknown)
+                ? `. ${markText(mark)}`
+                : ''}</title
+            >
             {#if bucketed}
               <rect
                 x={b.x - 2.5}
@@ -950,6 +979,26 @@
             {/if}
             {#if b.merges}
               <circle cx={b.x} cy="40" r="3.6" class="merge" />
+            {/if}
+            {#if mark?.aspects.length}
+              <rect
+                x={b.x - 3}
+                y="45"
+                width="6"
+                height="6"
+                class="meaning"
+                data-mark="meaning"
+                data-commits="{b.first}-{b.last}"
+              />
+            {:else if mark?.unknown}
+              <circle
+                cx={b.x}
+                cy="48"
+                r="2.2"
+                class="unclassified"
+                data-mark="unknown"
+                data-commits="{b.first}-{b.last}"
+              />
             {/if}
           </g>
         {/each}
@@ -984,7 +1033,7 @@
           aria-valuemin={firstSeq}
           aria-valuemax={track.head}
           aria-valuenow={leftSeq}
-          aria-valuetext={valueText(leftStop)}
+          aria-valuetext={spoken(leftStop)}
           style:left="{xLeft - 7}px"
           onkeydown={(e) => onkeydown(e, 'left')}
         ></div>
@@ -1000,7 +1049,7 @@
         aria-valuemin={firstSeq}
         aria-valuemax={track.head}
         aria-valuenow={rightSeq}
-        aria-valuetext={valueText(rightStop)}
+        aria-valuetext={spoken(rightStop)}
         style:left="{xRight - 7}px"
         onkeydown={(e) => onkeydown(e, 'right')}
       ></div>
@@ -1127,6 +1176,15 @@
     fill: var(--surface);
     stroke: var(--iri);
     stroke-width: 1.6;
+  }
+  .meaning {
+    fill: var(--inferred);
+  }
+  .unclassified {
+    fill: none;
+    stroke: var(--text-3);
+    stroke-width: 1;
+    stroke-dasharray: 1.5 1.2;
   }
   .range {
     fill: var(--spark-soft);

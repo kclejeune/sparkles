@@ -1,0 +1,220 @@
+// The scrubber of the dataset page's History panel: the class hierarchy, the entailments and
+// the shape violations of the commit under the handle, and the marks of the commits that
+// changed meaning. The dataset is built commit by commit:
+//
+//   1  data      ada is a Person
+//   2  ontology  Person ⊑ Agent
+//   3  data      bob is a Person, ada has a name
+//   4  shapes    a shape for Person
+//   5  data      bob has a name
+//   6  reason    the inferences are materialized
+
+import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { hold, offline } from '../helpers/held';
+
+test.describe.configure({ mode: 'serial', timeout: 120_000 });
+
+const PREFIXES = `PREFIX ex: <http://example.org/scrub#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX sh: <http://www.w3.org/ns/shacl#>`;
+const SHAPE = `@prefix ex: <http://example.org/scrub#> . @prefix sh: <http://www.w3.org/ns/shacl#> .
+ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
+  sh:property [ sh:path ex:name ; sh:minCount 1 ] .`;
+
+async function build(request: APIRequestContext) {
+  const made = await request.post('/$/datasets', {
+    data: { dbName: 'scrubbed', dbType: 'persistent' },
+  });
+  if (made.status() === 409) return;
+  expect(made.ok()).toBe(true);
+  for (const insert of [
+    'ex:ada a ex:Person',
+    'ex:Person a owl:Class ; rdfs:subClassOf ex:Agent . ex:Agent a owl:Class',
+    'ex:bob a ex:Person . ex:ada ex:name "Ada"',
+    'ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person',
+    'ex:bob ex:name "Bob"',
+  ]) {
+    const r = await request.post('/scrubbed/update', {
+      headers: { 'Content-Type': 'application/sparql-update' },
+      data: `${PREFIXES} INSERT DATA { ${insert} }`,
+    });
+    expect(r.ok(), insert).toBe(true);
+  }
+  const guard = await request.put('/$/validation/scrubbed', {
+    data: { mode: 'warn', shapes: { inline: SHAPE } },
+  });
+  expect(guard.ok()).toBe(true);
+  expect((await request.post('/$/reason/scrubbed?profile=rdfs')).ok()).toBe(true);
+  await expect
+    .poll(async () => (await (await request.get('/$/commits/scrubbed')).json()).head, {
+      timeout: 60_000,
+    })
+    .toBe(6);
+}
+
+test.beforeAll(async ({ request }) => build(request));
+
+const slider = (page: Page) => page.getByRole('region', { name: 'Meaning time slider' });
+const handle = (page: Page) => slider(page).getByRole('slider', { name: 'Commit' });
+const card = (page: Page, name: string) => page.getByRole('region', { name, exact: true });
+const hierarchy = (page: Page) => card(page, 'Class hierarchy');
+const state = (page: Page, name: string, value: string) =>
+  expect(card(page, name)).toHaveAttribute('data-state', value);
+
+async function open(page: Page, ds = 'scrubbed') {
+  await page.goto(`/ui/datasets/${ds}`);
+  await page.getByRole('button', { name: 'Scrub', exact: true }).click();
+  await expect(handle(page)).toBeVisible({ timeout: 30_000 });
+}
+
+/** Step to commit `seq` with the arrow keys and wait for its deltas. */
+async function stepTo(page: Page, seq: number) {
+  const now = Number(await handle(page).getAttribute('aria-valuenow'));
+  for (let i = 0; i < Math.abs(now - seq); i++)
+    await handle(page).press(seq < now ? 'ArrowLeft' : 'ArrowRight');
+  await expect(handle(page)).toHaveAttribute('aria-valuenow', String(seq));
+  await expect(hierarchy(page)).toContainText(`commit ${seq - 1} → commit ${seq}`);
+  await state(page, 'Class hierarchy', 'ready');
+}
+
+test('the arrow keys move all three deltas from commit to commit', async ({ page }) => {
+  await open(page);
+  await expect(handle(page)).toHaveAttribute('aria-valuenow', '6');
+  await stepTo(page, 2);
+  await expect(hierarchy(page)).toContainText('classes +2 −0, links +1 −0');
+  await expect(card(page, 'Entailments')).toContainText('+1 −0');
+  await expect(card(page, 'Shape violations')).toContainText('1 → 1 results');
+  await stepTo(page, 3);
+  await expect(hierarchy(page)).toContainText('classes no change, links no change');
+  await expect(card(page, 'Shape violations')).toContainText('Introduced · 1');
+  await expect(card(page, 'Shape violations')).toContainText('Resolved · 1');
+  await stepTo(page, 5);
+  await expect(card(page, 'Shape violations')).toContainText('1 → 0 results');
+  await expect(slider(page).getByRole('status')).toContainText('Shape violations: 1 → 0 results');
+});
+
+test('commits that changed meaning are marked apart from data commits', async ({ page }) => {
+  await open(page);
+  const marks = slider(page).locator('[data-mark="meaning"]');
+  await expect(marks).toHaveCount(2);
+  await expect(marks.nth(0)).toHaveAttribute('data-commits', '2-2');
+  await expect(marks.nth(1)).toHaveAttribute('data-commits', '4-4');
+  await expect(page.getByText('2 commits changed meaning')).toBeVisible();
+  await stepTo(page, 4);
+  await expect(handle(page)).toHaveAttribute('aria-valuetext', /Changed shapes/);
+  await stepTo(page, 3);
+  await expect(handle(page)).toHaveAttribute('aria-valuetext', /Data only/);
+  await expect(page.getByRole('row').filter({ hasText: 'ontology' })).toHaveCount(1);
+});
+
+test('a refused change log leaves the commits unmarked and says so', async ({ page }) => {
+  await page.route('**/scrubbed/history?*', offline);
+  await open(page);
+  await expect(page.getByText('Commits are not marked.')).toContainText('offline');
+  await expect(slider(page).locator('[data-mark]')).toHaveCount(0);
+  await stepTo(page, 5);
+  await expect(handle(page)).not.toHaveAttribute('aria-valuetext', /Data only/);
+});
+
+test('a late reply of an earlier position never replaces the current one', async ({ page }) => {
+  await open(page);
+  await stepTo(page, 3);
+  const late = await hold(
+    page,
+    (u) => u.pathname === '/$/ontology/scrubbed/diff' && u.searchParams.get('to') === '2',
+    (r) => r.fallback(),
+  );
+  await handle(page).press('ArrowLeft');
+  await late.asked;
+  // what is on screen is of the commit before, and says so
+  await state(page, 'Class hierarchy', 'stale');
+  await expect(hierarchy(page)).toContainText('commit 2 → commit 3');
+  await stepTo(page, 5);
+  await late.release();
+  await state(page, 'Class hierarchy', 'ready');
+  await expect(hierarchy(page)).toContainText('commit 4 → commit 5');
+  await expect(hierarchy(page)).not.toContainText('+2');
+});
+
+test('a held arrow key reads only the commit it stops on', async ({ page }) => {
+  await open(page);
+  await stepTo(page, 6);
+  const asked: string[] = [];
+  page.on('request', (r) => {
+    const u = new URL(r.url());
+    if (u.pathname === '/$/ontology/scrubbed/diff') asked.push(u.searchParams.get('to')!);
+  });
+  await handle(page).evaluate((el) => {
+    for (let i = 0; i < 4; i++)
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+  });
+  await expect(hierarchy(page)).toContainText('commit 1 → commit 2');
+  expect(asked).toEqual(['2']);
+});
+
+test('a drag updates the deltas while the button is still down', async ({ page }) => {
+  await open(page);
+  await state(page, 'Class hierarchy', 'ready');
+  await handle(page).scrollIntoViewIfNeeded();
+  const read = await hold(
+    page,
+    (u) => u.pathname === '/$/ontology/scrubbed/diff' && u.searchParams.get('to') === '2',
+    (r) => r.fallback(),
+  );
+  const box = (await handle(page).boundingBox())!;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(box.x + box.width / 2, y);
+  await page.mouse.down();
+  const track = (await slider(page).locator('.track').boundingBox())!;
+  // commits 0 to 6 are evenly spaced between the ends of the track
+  await page.mouse.move(track.x + 14 + ((track.width - 28) * 2) / 6, y, { steps: 4 });
+  await expect(handle(page)).toHaveAttribute('aria-valuenow', '2');
+  await read.asked;
+  await state(page, 'Class hierarchy', 'stale');
+  await expect(hierarchy(page)).toContainText('commit 5 → commit 6');
+  await read.release();
+  await expect(hierarchy(page)).toContainText('classes +2 −0');
+  await state(page, 'Class hierarchy', 'ready');
+  await page.mouse.up();
+  await expect(hierarchy(page)).toContainText('commit 1 → commit 2');
+});
+
+test('a failed read is unavailable, not a commit without changes, and recovers', async ({
+  page,
+}) => {
+  await open(page);
+  await stepTo(page, 3);
+  let down = true;
+  await page.route('**/$/ontology/scrubbed/diff?*', (r) => (down ? offline(r) : r.fallback()));
+  await handle(page).press('ArrowLeft');
+  await state(page, 'Class hierarchy', 'unavailable');
+  await expect(hierarchy(page)).toContainText('offline');
+  await expect(hierarchy(page)).not.toContainText('no change');
+  // the other two deltas do not go down with it
+  await state(page, 'Entailments', 'ready');
+  await state(page, 'Shape violations', 'ready');
+  down = false;
+  await hierarchy(page).getByRole('button', { name: 'Retry' }).click();
+  await expect(hierarchy(page)).toContainText('classes +2 −0, links +1 −0');
+});
+
+test('the recorded meaning is unsupported and the current meaning comes back', async ({ page }) => {
+  await open(page);
+  await stepTo(page, 2);
+  await page.getByRole('button', { name: 'Recorded meaning' }).click();
+  await state(page, 'Entailments', 'unsupported');
+  await state(page, 'Shape violations', 'unsupported');
+  await expect(card(page, 'Entailments')).toContainText('does not report which rules and shapes');
+  await expect(hierarchy(page)).toContainText('classes +2 −0');
+  await page.getByRole('button', { name: 'Current meaning' }).click();
+  await expect(card(page, 'Entailments')).toContainText('+1 −0');
+});
+
+test('a dataset without a program or shapes says so', async ({ page }) => {
+  await open(page, 'cells');
+  await state(page, 'Entailments', 'unsupported');
+  await expect(card(page, 'Entailments')).toContainText('no reasoning program');
+  await state(page, 'Shape violations', 'unsupported');
+  await expect(card(page, 'Shape violations')).toContainText('no write-time validation');
+});

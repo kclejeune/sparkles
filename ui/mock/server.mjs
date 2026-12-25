@@ -1637,9 +1637,80 @@ function handleOverlayShacl(res, ds, p) {
       ? p.get('__body').toString('utf8')
       : '',
   );
+  const at = resolveAt(ds, p.get('at'));
+  if (at.error) return send(res, ...at.error);
+  const store = at.store ?? ds.store;
   const targets = form.getAll('target').map((t) => t.replace(/^<|>$/g, ''));
-  const results = overlayResults(ds, ds.store, targets) ?? [];
-  send(res, 200, { conforms: !results.length, results }, 'application/json', commitHeaders(ds));
+  // no target validates every node
+  const results =
+    (targets.length
+      ? overlayResults(ds, store, targets)
+      : overlayResults(ds, store, allSubjects(store))) ?? [];
+  send(res, 200, { conforms: !results.length, results }, 'application/json', {
+    ...commitHeaders(ds),
+    ...at.headers,
+  });
+}
+
+const allSubjects = (store) =>
+  store
+    .query('SELECT DISTINCT ?x WHERE { ?x ?p ?o FILTER(isIRI(?x)) }')
+    .map((r) => r.get('x').value);
+
+/**
+ * `GET /$/reason/{ds}/diff`: the consequences of two commits under the recorded profile,
+ * derived again in copies. A selector is a commit number or `branch@commit`.
+ */
+function entailmentDiff(ds, p) {
+  if (!ds.reasoning)
+    return [
+      400,
+      { error: 'entailment analysis needs an explicit program or a recorded materialization' },
+    ];
+  const side = (key) => {
+    const selector = p.get(key) ?? 'head';
+    const i = selector.lastIndexOf('@');
+    const branch = i < 0 ? null : selector.slice(0, i);
+    const main = datasets.get(ds.name);
+    const { ds: of, error } =
+      branch == null ? { ds } : resolveBranch(main, branch === 'main' ? null : branch);
+    if (error) return { error };
+    const at = resolveAt(of, selector.slice(i + 1));
+    if (at.error) return at;
+    const store = new ox.Store();
+    for (const q of (at.store ?? of.store).match()) if (!q.graph.equals(INFERRED)) store.add(q);
+    for (let pass = 0; pass < 3; pass++) for (const r of RDFS_RULES) store.update(r);
+    const triples = new Map(
+      store
+        .match(null, null, null, INFERRED)
+        .map((q) => [`${q.subject} ${q.predicate} ${q.object}`, q]),
+    );
+    return { selector, commit: at.seq, triples };
+  };
+  const from = side('from');
+  const to = side('to');
+  if (from.error ?? to.error) return from.error ?? to.error;
+  const only = (a, b) => [...a.triples].filter(([k]) => !b.triples.has(k)).map(([, q]) => q);
+  const added = only(to, from);
+  const removed = only(from, to);
+  const row = (q) => [q.subject, q.predicate, q.object].map(termJson);
+  return [
+    200,
+    {
+      entailmentDiffFormat: 1,
+      from: { selector: from.selector, commit: from.commit },
+      to: { selector: to.selector, commit: to.commit },
+      added: added.length,
+      removed: removed.length,
+      sample: { added: added.slice(0, 100).map(row), removed: removed.slice(0, 100).map(row) },
+      byPredicate: {},
+      byClass: {},
+      newFindings: [],
+      sampleTruncated: added.length > 100 || removed.length > 100,
+      findingsComplete: true,
+      warnings: [],
+    },
+  ];
 }
 
 /**
@@ -3107,6 +3178,8 @@ const server = http.createServer(async (req, res) => {
           );
         case 'reason': {
           if (!ds) return fail(res, 404, `No such dataset: ${name}`);
+          if (req.method === 'GET' && extra === 'diff')
+            return send(res, ...entailmentDiff(ds, url.searchParams));
           if (req.method === 'GET' && extra === 'diagnostics')
             return send(res, 200, {
               diagnosticsFormat: 1,

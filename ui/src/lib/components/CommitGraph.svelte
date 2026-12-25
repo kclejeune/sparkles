@@ -27,7 +27,9 @@
   import { commitKindLabel, commitParent, fmtCommitTime } from '$lib/commits';
   import { fmtInt, fmtRelative } from '$lib/format';
   import { diffSummary, readable } from '$lib/history';
+  import { markOf, type MeaningMarks } from '$lib/meaning-marks';
   import { LatestRun } from '$lib/supersede';
+  import MeaningBadges from './MeaningBadges.svelte';
   import { diffGraphHref } from '$lib/diff-graph';
   import DiffLines from './DiffLines.svelte';
   import Icon from './Icon.svelte';
@@ -37,6 +39,7 @@
     branch = null,
     refreshKey = 0,
     now = Date.now(),
+    marks = null,
   }: {
     name: string;
     /** The branch the page shows (null: `main`); its lane is marked. */
@@ -44,6 +47,8 @@
     /** Bump to reload. */
     refreshKey?: number;
     now?: number;
+    /** Which commits of the page's branch changed meaning. Other branches are not marked. */
+    marks?: MeaningMarks | null;
   } = $props();
 
   const PAGE = 200;
@@ -301,6 +306,9 @@
                   <span class="mono seq">{c.seq}</span>
                   <span class="mono bname" style:color={laneColour(r.lane)}>{c.branch}</span>
                   <span class="kind">{commitKindLabel(c.kind)}</span>
+                  {#if marks && c.branch === (branch ?? MAIN)}
+                    <MeaningBadges mark={markOf(marks, c.seq)} />
+                  {/if}
                   {#each stubsByRow.get(i) ?? [] as s (s.label)}
                     <span class="badge stub mono" title="Not shown in the graph">
                       {s.kind === 'merge' ? 'merged' : 'from'}

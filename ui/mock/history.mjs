@@ -401,10 +401,12 @@ export function handleHistoryChanges(req, res, url, seg, ctx) {
   const to = sel(p.get('to'), head);
   if (!Number.isInteger(from) || !Number.isInteger(to))
     return (ctx.fail(res, 400, 'the mock reads commit numbers only'), true);
+  // each may repeat, and a change matches any of the terms given
+  const terms = (key) => new Set(p.getAll(key).map(asTerm).filter(Boolean));
   const want = {
-    subject: asTerm(p.get('subject')),
-    predicate: asTerm(p.get('predicate')),
-    object: asTerm(p.get('object')),
+    subject: terms('subject'),
+    predicate: terms('predicate'),
+    object: terms('object'),
     graph: p.get('graph'),
   };
   const op = p.get('op');
@@ -425,9 +427,9 @@ export function handleHistoryChanges(req, res, url, seg, ctx) {
     }
     for (const ch of recorded) {
       const j = changeJson(ch);
-      if (want.subject && j.subject !== want.subject) continue;
-      if (want.predicate && j.predicate !== want.predicate) continue;
-      if (want.object && j.object !== want.object) continue;
+      if (want.subject.size && !want.subject.has(j.subject)) continue;
+      if (want.predicate.size && !want.predicate.has(j.predicate)) continue;
+      if (want.object.size && !want.object.has(j.object)) continue;
       if (
         want.graph &&
         (want.graph === 'default' ? j.graph !== null : j.graph !== `<${want.graph}>`)
