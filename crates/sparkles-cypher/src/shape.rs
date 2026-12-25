@@ -8,9 +8,11 @@ use crate::error::{CypherError, Notification, Pos, Result};
 use crate::meter::Meter;
 use crate::names::{Names, Role};
 use crate::read::Reader;
-use crate::row::{Entity, Node, Path, Relationship, Value, bytes, relationship, text_bytes};
+use crate::row::{
+    Entity, Form, Node, Path, Relationship, Value, admit, bytes, relationship, text_bytes,
+};
 use crate::run::Prepared;
-use crate::value::Const;
+use crate::value::{Const, Seen};
 use oxrdf::vocab::{rdf, rdfs};
 use oxrdf::{Literal, NamedNode, Term, Variable};
 use spargebra::algebra::{GraphPattern, OrderExpression};
@@ -353,6 +355,9 @@ pub(crate) fn complete(
         size_of::<Vec<Value>>() + width * size_of::<Value>(),
     )?;
     let mut rows = Vec::with_capacity(lines.len());
+    // the values share constants and nodes, so few bytes can hold a large text
+    let mut sizes = Meter::new(budget)?;
+    let mut seen = Seen::default();
     for line in lines {
         let row = Row {
             columns,
@@ -360,7 +365,9 @@ pub(crate) fn complete(
         };
         let mut out = Vec::with_capacity(width);
         for s in row.shapes(plan) {
-            out.push(page.value(s, row, whole)?);
+            let v = page.value(s, row, whole)?;
+            admit(&v, Form::Json, &mut seen, &mut sizes)?;
+            out.push(v);
         }
         rows.push(out);
     }

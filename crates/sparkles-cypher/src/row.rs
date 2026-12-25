@@ -6,7 +6,7 @@
 use crate::error::{CypherError, Result};
 use crate::meter::Meter;
 use crate::names::RDF_REIFIES;
-use crate::value::{Size, bounded};
+use crate::value::{MAX_LEVELS, Seen, Size, bounded, long, shared, too_deep};
 use oxrdf::vocab::rdf;
 use oxrdf::{Literal, NamedNode, Term, TermRef};
 use serde::ser::{Error as _, SerializeMap};
@@ -229,58 +229,148 @@ impl Cell<'_> {
 /// whole value is measured before any of it is written, and one that is too large is
 /// refused without a memory limit too.
 pub(crate) fn cell<'v>(v: &'v Value, scratch: &mut Meter) -> Result<Option<Cell<'v>>> {
-    if matches!(v, Value::List(_) | Value::Path(_) | Value::Map(_)) {
-        bounded(measure(v, scratch)?.weight())?;
-    }
+    admit(v, Form::Term, &mut Seen::default(), scratch)?;
     write(v, scratch)
 }
 
-/// The size of a value as an RDF term.
-fn measure(v: &Value, meter: &mut Meter) -> Result<Size> {
+/// How a value is written, which decides what its text takes.
+#[derive(Clone, Copy)]
+pub(crate) enum Form {
+    /// Cypher JSON, which writes a nested list without escapes
+    Json,
+    /// an RDF term
+    Term,
+}
+
+impl Form {
+    fn bounded(self, size: &Size) -> Result<()> {
+        bounded(match self {
+            Form::Json => size.json(),
+            Form::Term => size.weight(),
+        })?;
+        Ok(())
+    }
+}
+
+/// Refuse a list, path or map that is too large or too deep to write. A part that the
+/// value holds in several places is measured once and counted in each, and the walk ends
+/// where the bound is passed or the request stops. The values that `seen` knows must
+/// outlive it.
+pub(crate) fn admit(v: &Value, form: Form, seen: &mut Seen, meter: &mut Meter) -> Result<()> {
+    if matches!(v, Value::List(_) | Value::Path(_) | Value::Map(_)) {
+        measure(v, form, 0, seen, meter)?;
+    }
+    Ok(())
+}
+
+fn measure(v: &Value, form: Form, level: u32, seen: &mut Seen, meter: &mut Meter) -> Result<Size> {
     meter.tick()?;
-    let list = |items: &[Value], meter: &mut Meter| -> Result<Size> {
-        let mut size = Size::list();
-        for v in items {
-            size.push(measure(v, meter)?);
+    let address = match v {
+        Value::List(l) => shared(l),
+        Value::Map(m) => shared(m),
+        Value::Path(p) if Arc::strong_count(p) > 1 => Some(Arc::as_ptr(p).addr()),
+        Value::Path(p) => shared(&p.elements),
+        Value::Literal(l) if long(l.value()) && Arc::strong_count(l) > 1 => {
+            Some(Arc::as_ptr(l).addr())
         }
-        Ok(size)
+        _ => None,
     };
-    let map = |entries: &[(Arc<str>, Value)], meter: &mut Meter| -> Result<Size> {
-        let mut size = Size::object();
-        for (k, v) in entries {
-            size.entry(k, measure(v, meter)?);
-        }
-        Ok(size)
-    };
-    Ok(match v {
+    if let Some(size) = seen.get(address) {
+        // a part of a map was measured as JSON, and can stand elsewhere as a term
+        form.bounded(&size)?;
+        return Ok(size);
+    }
+    let size = match v {
         Value::Null => Size::null(),
         Value::Literal(l) => Size::literal(l),
         Value::Node(n) => {
-            let mut json = map(n.properties(), meter)?;
-            json.entry("elementId", Size::term(&n.term, None));
+            let mut labels = Size::list();
             for label in &*n.entity.labels {
-                json.entry("labels", measure(label, meter)?);
+                labels.push(measure(label, Form::Json, level, seen, meter)?);
             }
+            let mut json = Size::object();
+            json.entry("elementId", Size::term(&n.term, None));
+            json.entry("labels", labels);
+            json.entry("properties", properties(&n.entity, level, seen, meter)?);
             Size::term(&n.term, Some(json))
         }
         Value::Relationship(r) => {
-            let mut json = map(r.properties(), meter)?;
-            // the identifiers of the relationship and its ends, and its type
-            for name in [
-                "elementId",
-                "type",
-                "startNodeElementId",
-                "endNodeElementId",
-            ] {
-                json.entry(name, Size::term(&r.term, None));
-            }
+            let mut json = Size::object();
+            json.entry("elementId", Size::term(&r.term, None));
+            json.entry("type", Size::text(&r.kind));
+            json.entry("startNodeElementId", Size::term(&r.start, None));
+            json.entry("endNodeElementId", Size::term(&r.end, None));
+            json.entry("properties", properties(&r.entity, level, seen, meter)?);
             Size::term(&r.term, Some(json))
         }
         Value::Triple(t) => Size::term(t, None),
-        Value::List(l) => list(l, meter)?,
-        Value::Path(p) => list(&p.elements, meter)?,
-        Value::Map(m) => map(m, meter)?,
-    })
+        Value::List(l) => elements(l, form, level, seen, meter)?,
+        Value::Path(p) => elements(&p.elements, form, level, seen, meter)?,
+        Value::Map(m) => {
+            let size = entries(m, level, seen, meter)?;
+            form.bounded(&size)?;
+            size
+        }
+    };
+    seen.put(address, size, meter)?;
+    Ok(size)
+}
+
+fn elements(
+    items: &[Value],
+    form: Form,
+    level: u32,
+    seen: &mut Seen,
+    meter: &mut Meter,
+) -> Result<Size> {
+    if level >= MAX_LEVELS {
+        return Err(too_deep());
+    }
+    let mut size = Size::list();
+    for v in items {
+        size.push(measure(v, form, level + 1, seen, meter)?);
+        form.bounded(&size)?;
+    }
+    size.nested()
+}
+
+/// The size of a map, which is JSON in every format.
+fn entries(
+    items: &[(Arc<str>, Value)],
+    level: u32,
+    seen: &mut Seen,
+    meter: &mut Meter,
+) -> Result<Size> {
+    if level >= MAX_LEVELS {
+        return Err(too_deep());
+    }
+    let mut size = Size::object();
+    for (k, v) in items {
+        size.entry(k, measure(v, Form::Json, level + 1, seen, meter)?);
+        Form::Json.bounded(&size)?;
+    }
+    size.nested()
+}
+
+/// The size of the property map of a node or relationship. Every value that shows the
+/// subject shares it.
+fn properties(
+    entity: &Arc<Entity>,
+    level: u32,
+    seen: &mut Seen,
+    meter: &mut Meter,
+) -> Result<Size> {
+    let map = &entity.properties;
+    let address = (Arc::strong_count(entity) > 1 && !map.is_empty())
+        .then(|| map.as_ptr().addr())
+        .or_else(|| shared(map));
+    if let Some(size) = seen.get(address) {
+        return Ok(size);
+    }
+    // a node is no level of its own, and its properties hold no other value
+    let size = entries(map, level.min(MAX_LEVELS - 2), seen, meter)?;
+    seen.put(address, size, meter)?;
+    Ok(size)
 }
 
 fn write<'v>(v: &'v Value, scratch: &mut Meter) -> Result<Option<Cell<'v>>> {
@@ -637,5 +727,79 @@ mod tests {
             r#"{"a":1,"b":{"elementId":"urn:a","labels":[],"properties":{}}}"#
         );
         assert!(cell(&Value::Null, &mut scratch).unwrap().is_none());
+    }
+
+    fn admitted(v: &Value, form: Form) -> Result<()> {
+        admit(v, form, &mut Seen::default(), &mut unlimited())
+    }
+
+    fn too_large(r: Result<()>) -> bool {
+        matches!(
+            r,
+            Err(CypherError::Engine(sparkles_core::Error::BudgetExceeded(_)))
+        )
+    }
+
+    /// A value that holds one part twice at every level has few parts, however often it
+    /// shows them. A walk of every place would not end.
+    #[test]
+    fn a_shared_value_is_measured_once() {
+        let doubled = |start: Value, times: u32| {
+            (0..times).fold(start, |v, _| Value::List([v.clone(), v].into()))
+        };
+        let one = || Value::List([literal(Literal::from("x"))].into());
+        for v in [
+            doubled(one(), 200),
+            (0..200).fold(one(), |v, _| {
+                Value::Map([("a".into(), v.clone()), ("b".into(), v)].into())
+            }),
+            (0..200).fold(one(), |v, _| {
+                Value::Path(Arc::new(Path {
+                    elements: [v.clone(), v].into(),
+                }))
+            }),
+        ] {
+            assert!(too_large(admitted(&v, Form::Json)));
+            assert!(too_large(admitted(&v, Form::Term)));
+            assert!(too_large(cell(&v, &mut unlimited()).map(|_| ())));
+        }
+        // each part is within the bound in JSON, and the escapes of the term are not
+        let part = doubled(one(), 28);
+        admitted(&part, Form::Json).unwrap();
+        assert!(too_large(admitted(&part, Form::Term)));
+        let mixed = Value::List([part.clone(), Value::Null, part.clone(), part].into());
+        assert!(too_large(admitted(&mixed, Form::Json)));
+    }
+
+    /// Nodes that show one subject share its properties.
+    #[test]
+    fn the_properties_of_a_repeated_node_count_in_each_place() {
+        let entity = Arc::new(Entity {
+            properties: [("text".into(), literal(Literal::from("x".repeat(1 << 20))))].into(),
+            ..Entity::default()
+        });
+        let node = || {
+            Value::Node(Arc::new(Node {
+                term: NamedNode::new_unchecked("urn:a").into(),
+                entity: entity.clone(),
+            }))
+        };
+        let list = |n: usize| Value::List((0..n).map(|_| node()).collect());
+        admitted(&list(100), Form::Json).unwrap();
+        assert!(too_large(admitted(&list(5000), Form::Json)));
+        // a term has no properties
+        admitted(&list(5000), Form::Term).unwrap();
+    }
+
+    #[test]
+    fn a_value_nests_to_the_limit() {
+        let nested = |levels: u32| {
+            (0..levels).fold(literal(Literal::from(1)), |v, _| Value::List([v].into()))
+        };
+        admitted(&nested(MAX_LEVELS), Form::Json).unwrap();
+        assert!(matches!(
+            admitted(&nested(MAX_LEVELS + 1), Form::Json),
+            Err(CypherError::Query(d)) if d.detail == "NestingTooDeep"
+        ));
     }
 }

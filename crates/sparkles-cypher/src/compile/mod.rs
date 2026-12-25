@@ -17,7 +17,7 @@ use crate::meter::Meter;
 use crate::names::{Names, Role};
 use crate::read::Reader;
 use crate::settings::MultiValued;
-use crate::value::{Const, MAX_LEVELS, Same, bounded, too_deep};
+use crate::value::{Const, MAX_LEVELS, Same, Seen, Size, bounded, too_deep};
 use alg::{E, P};
 use oxrdf::{NamedNode, Term, Variable};
 use serde_json::{Map, Value as J};
@@ -532,40 +532,48 @@ impl Compiler<'_> {
         self.embed(bytes)
     }
 
-    /// Refuse a returned constant that is too large to write. A list or map that it holds
-    /// in several places is written in each of them. The formats that write a list as an
-    /// RDF term, whose escapes take more, refuse the rest when they write it.
-    fn returned(&mut self, s: &Shape) -> Result<()> {
-        match s {
-            Shape::Const(c) => {
-                bounded(c.size(&mut self.meter)?.json())?;
-            }
-            Shape::Split(a, b) => {
-                self.returned(a)?;
-                self.returned(b)?;
-            }
+    /// The least size of a returned value. One whose constants alone are too large to
+    /// write, or that nests too deep, is refused before the query runs, and the rest when
+    /// its rows are built. A list or map that the value holds in several places is written
+    /// in each of them. The formats that write a list as an RDF term, whose escapes take
+    /// more, bound that text themselves.
+    fn returned(&mut self, s: &Shape, seen: &mut Seen, level: u32) -> Result<Size> {
+        self.meter.tick()?;
+        if level > MAX_LEVELS {
+            return Err(too_deep());
+        }
+        let size = match s {
+            Shape::Const(c) => c.measure(&mut self.meter, seen, level)?,
             Shape::List(items) => {
+                let mut size = Size::list();
                 for s in items {
-                    self.returned(s)?;
+                    size.push(self.returned(s, seen, level + 1)?);
+                    bounded(size.json())?;
                 }
+                size
             }
             Shape::Map(_, entries) => {
+                let mut size = Size::object();
                 for e in entries {
-                    if let Entry::Key(_, s) = e {
-                        self.returned(s)?;
+                    if let Entry::Key(k, s) = e {
+                        size.entry(k, self.returned(s, seen, level + 1)?);
+                        bounded(size.json())?;
                     }
                 }
+                size
             }
-            // the rows of an `UNWIND` were admitted there
+            // only a row says what these are
             Shape::Row(..)
             | Shape::Cell(_)
             | Shape::Path(_)
             | Shape::Late { .. }
             | Shape::Properties { .. }
             | Shape::Keys { .. }
-            | Shape::Labels(_) => {}
-        }
-        Ok(())
+            | Shape::Labels(_)
+            | Shape::Split(..) => Size::default(),
+        };
+        bounded(size.json())?;
+        size.nested()
     }
 
     /// Admit a copy of a map of the scope. A map that holds one map twice copies it
@@ -1586,7 +1594,9 @@ impl Compiler<'_> {
         }
         match &e.kind {
             Kind::Var(v) => {
-                let b = self.lookup(t, v, e.pos)?.clone();
+                let b = self.lookup(t, v, e.pos)?;
+                self.copied(b, &mut 0, 0)?;
+                let b = b.clone();
                 return Ok(self.shape_binding(&b, name, post));
             }
             Kind::Prop(base, key) if !flat => {
@@ -1756,7 +1766,9 @@ impl Compiler<'_> {
                     out.push(Entry::Key(k.text.clone(), s));
                 }
                 Projected::Variable(v) => {
-                    let b = self.lookup(t, &v.name, v.pos)?.clone();
+                    let b = self.lookup(t, &v.name, v.pos)?;
+                    self.copied(b, &mut 0, 0)?;
+                    let b = b.clone();
                     let s = self.shape_binding(&b, &v.name, post);
                     out.push(Entry::Key(v.name.clone(), s));
                 }
@@ -1798,9 +1810,10 @@ impl Compiler<'_> {
                 ));
             }
         }
+        let mut seen = Seen::default();
         for p in &parts {
             for s in &p.shapes {
-                self.returned(s)?;
+                self.returned(s, &mut seen, 0)?;
             }
         }
         let distinct = parts.len() > 1 && !query.all;

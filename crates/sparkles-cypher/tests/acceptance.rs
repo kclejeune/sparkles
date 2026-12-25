@@ -1125,6 +1125,65 @@ fn a_doubling_projection_is_refused() {
     ));
 }
 
+/// A value made of parts that are small enough one by one is bounded as a whole.
+#[test]
+fn a_returned_value_is_bounded_with_all_its_parts() {
+    let db = db("");
+    let chain = |start: &str, step: &str, times: usize, end: &str| {
+        format!("{start}{}{end}", step.repeat(times))
+    };
+    let doubled = |end: &str| chain("WITH ['x'] AS a", " WITH [a, a] AS a", 28, end);
+    // one row of an UNWIND, which only the rows of the answer can count
+    let row = |end: &str| {
+        chain(
+            "WITH {x: 'x'} AS a",
+            " WITH [a, a] AS a",
+            18,
+            &format!(" UNWIND [{{v: a}}] AS m RETURN {end}"),
+        )
+    };
+    for q in [
+        doubled(" UNWIND [1] AS x RETURN [x, a, a, a]"),
+        doubled(" UNWIND [1] AS x RETURN {x: x, a: a, b: [a, a]}"),
+        doubled(" MATCH (p:Person) RETURN p {.name, a: a, b: a}"),
+        row(&format!("[{}]", vec!["m"; 2000].join(", "))),
+    ] {
+        let r = db.ask(&q, J::Null, &Options::default());
+        assert_eq!(stopped(r), Some(BudgetKind::Memory), "{q}");
+    }
+    assert_eq!(db.rows(&row("[1, 'x']")), [json!([[1, "x"]])]);
+
+    // the levels of a constant and of the maps around it count together
+    let deep = |levels: usize| {
+        chain(
+            &chain("WITH [1] AS a", " WITH [a] AS a", 399, ""),
+            " WITH {x: m} AS m",
+            levels,
+            " RETURN m",
+        )
+        .replacen(
+            " WITH {x: m} AS m",
+            " MATCH (p:Person {name: 'Alice'}) WITH {p: p, a: a} AS m",
+            1,
+        )
+    };
+    assert!(matches!(
+        db.ask(&deep(200), J::Null, &Options::default()),
+        Err(CypherError::Query(d)) if d.detail == "NestingTooDeep"
+    ));
+
+    // Cypher JSON can write this list, and a SPARQL format refuses it at once
+    let written = db
+        .prepared(&doubled(" RETURN a"), QueryOptions::default())
+        .unwrap()
+        .run(false)
+        .and_then(|mut a| {
+            let format = Format::Sparql(QueryResultsFormat::Json);
+            a.write(Vec::new(), format, J::Null, false)
+        });
+    assert_eq!(stopped(written), Some(BudgetKind::Memory));
+}
+
 #[test]
 fn a_long_membership_list_is_admitted_first() {
     let db = db("");

@@ -33,6 +33,9 @@ pub(crate) const MAX_CONSTANT: u64 = 4 << 30;
 /// The most levels that lists and maps nest, which bounds every walk of them.
 pub(crate) const MAX_LEVELS: u32 = 512;
 
+/// A shorter text is measured again wherever it occurs.
+const LONG: usize = 1024;
+
 /// Refuse a value of more than [`MAX_CONSTANT`] bytes, without a memory limit too.
 pub(crate) fn bounded(requested: u64) -> Result<u64> {
     if requested > MAX_CONSTANT {
@@ -157,7 +160,8 @@ pub(crate) fn written(t: &Term) -> u64 {
 }
 
 /// What a value takes as text. The size of a list follows from the sizes of its elements.
-#[derive(Clone, Copy)]
+/// The default is that of a value of which nothing is known.
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Size {
     /// the text of the literal
     text: Tally,
@@ -178,10 +182,17 @@ impl Size {
     }
 
     pub fn literal(l: &Literal) -> Size {
-        let text = Tally::of(l.value());
+        Size {
+            term: quoted_literal(l),
+            ..Size::text(l.value())
+        }
+    }
+
+    pub fn text(s: &str) -> Size {
+        let text = Tally::of(s);
         Size {
             text,
-            term: quoted_literal(l),
+            term: text.quoted(0),
             json: text.quoted(0),
             ..Size::null()
         }
@@ -275,6 +286,14 @@ impl Size {
         self.levels = self.levels.max(item.levels.saturating_add(1));
     }
 
+    /// The size, unless lists and maps nest too deep in it.
+    pub fn nested(self) -> Result<Size> {
+        if self.levels > MAX_LEVELS {
+            return Err(too_deep());
+        }
+        Ok(self)
+    }
+
     /// The bytes of the value in JSON, where nested lists have no escapes.
     pub fn json(&self) -> u64 {
         self.json.total()
@@ -293,6 +312,36 @@ impl Size {
             )
             .saturating_add(96)
     }
+}
+
+/// The sizes of the lists, maps and long texts that a value holds in several places, by
+/// address. The value outlives them, so that no address is used again.
+#[derive(Default)]
+pub(crate) struct Seen(HashMap<usize, Size>);
+
+impl Seen {
+    pub fn get(&self, address: Option<usize>) -> Option<Size> {
+        self.0.get(&address?).copied()
+    }
+
+    pub fn put(&mut self, address: Option<usize>, size: Size, meter: &mut Meter) -> Result<()> {
+        if let Some(address) = address {
+            meter.many(1, 2 * size_of::<(usize, Size)>())?;
+            self.0.insert(address, size);
+        }
+        Ok(())
+    }
+}
+
+/// The address of a slice that has more than one owner. An empty one can share its
+/// address with another.
+pub(crate) fn shared<T>(items: &Arc<[T]>) -> Option<usize> {
+    (!items.is_empty() && Arc::strong_count(items) > 1).then(|| items.as_ptr().addr())
+}
+
+/// Whether a text of several owners is worth an entry of [`Seen`].
+pub(crate) fn long(text: &str) -> bool {
+    text.len() >= LONG
 }
 
 impl Const {
@@ -353,32 +402,23 @@ impl Const {
     }
 
     pub fn size(&self, meter: &mut Meter) -> Result<Size> {
-        self.measure(meter, &mut HashMap::new(), 0)
+        self.measure(meter, &mut Seen::default(), 0)
     }
 
-    /// `seen` has the lists and maps with more than one owner, by address. The constant
-    /// keeps them alive, so no address is used again.
-    fn measure(
-        &self,
-        meter: &mut Meter,
-        seen: &mut HashMap<usize, Size>,
-        level: u32,
-    ) -> Result<Size> {
+    /// The size, with what `seen` has of the constants measured before.
+    pub fn measure(&self, meter: &mut Meter, seen: &mut Seen, level: u32) -> Result<Size> {
         meter.tick()?;
-        // an empty list or map can share its address with another
-        let (address, owners) = match self {
-            Const::List(l) if !l.is_empty() => (l.as_ptr().addr(), Arc::strong_count(l)),
-            Const::Map(m) if !m.is_empty() => (m.as_ptr().addr(), Arc::strong_count(m)),
-            Const::List(_) | Const::Map(_) => (0, 1),
-            c => return Ok(Size::scalar(c)),
+        let address = match self {
+            Const::List(l) => shared(l),
+            Const::Map(m) => shared(m),
+            Const::Str(s) if long(s) && Arc::strong_count(s) > 1 => Some(s.as_ptr().addr()),
+            _ => None,
         };
-        if level >= MAX_LEVELS {
+        if level >= MAX_LEVELS && matches!(self, Const::List(_) | Const::Map(_)) {
             return Err(too_deep());
         }
-        if owners > 1
-            && let Some(size) = seen.get(&address)
-        {
-            return Ok(*size);
+        if let Some(size) = seen.get(address) {
+            return Ok(size);
         }
         let size = match self {
             Const::Map(m) => {
@@ -396,14 +436,9 @@ impl Const {
                 size
             }
             c => Size::scalar(c),
-        };
-        if size.levels > MAX_LEVELS {
-            return Err(too_deep());
         }
-        if owners > 1 {
-            meter.many(1, 2 * size_of::<(usize, Size)>())?;
-            seen.insert(address, size);
-        }
+        .nested()?;
+        seen.put(address, size, meter)?;
         Ok(size)
     }
 
