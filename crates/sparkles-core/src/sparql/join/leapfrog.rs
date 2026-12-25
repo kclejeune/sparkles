@@ -947,7 +947,6 @@ pub(crate) struct LeapfrogJoin {
     depth: usize,
     /// Whether the current level needs `advance` before descending/emitting.
     need_advance: bool,
-    started: bool,
     done: bool,
     steps: usize,
 }
@@ -1095,54 +1094,9 @@ impl LeapfrogJoin {
             pinned_bytes: 0,
             depth: 0,
             need_advance: false,
-            started: false,
             done,
             steps: 0,
         }
-    }
-
-    /// Current total heap bytes held by this operator's state plus pinned decoded blocks.
-    #[allow(dead_code)]
-    pub(crate) fn state_bytes(&self) -> u64 {
-        let cursors = self.cursors.capacity() * std::mem::size_of::<PermTrieCursor>();
-        let atom_payloads: usize = self
-            .cursors
-            .iter()
-            .map(|c| {
-                let pref = c.atom.prefix.capacity() * std::mem::size_of::<u64>();
-                let gf = match &c.atom.graph {
-                    GraphFilter::Set(v) => v.capacity() * std::mem::size_of::<u64>(),
-                    _ => 0,
-                };
-                pref + gf
-            })
-            .sum();
-        let ins_bufs = self
-            .cursors
-            .iter()
-            .filter(|c| c.cursor.ins_buf.is_some())
-            .count()
-            * std::mem::size_of::<DeltaBuf>();
-        let levels: usize = self
-            .levels
-            .iter()
-            .map(|l| {
-                std::mem::size_of::<LevelState>()
-                    + l.atoms.capacity() * std::mem::size_of::<LevelAtom>()
-                    + l.order.capacity() * std::mem::size_of::<usize>()
-                    + l.keys.capacity() * std::mem::size_of::<u64>()
-            })
-            .sum();
-        let bindings = self.bindings.capacity() * std::mem::size_of::<u64>();
-        ((cursors + atom_payloads + ins_bufs + levels + bindings) as u64)
-            .max(self.base_bytes)
-            .saturating_add(self.pinned_bytes)
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn is_done(&self) -> bool {
-        self.done
     }
 
     /// Append up to `cap` additional rows into `out` (whose columns match `spec.vars`),
@@ -1211,12 +1165,6 @@ impl LeapfrogJoin {
         let num_vars = self.levels.len();
         let last_depth = num_vars - 1;
         let mut emitted = 0usize;
-
-        if !self.started {
-            self.started = true;
-            self.depth = 0;
-            self.need_advance = false;
-        }
 
         while emitted < limit_rows {
             self.steps = self.steps.wrapping_add(1);

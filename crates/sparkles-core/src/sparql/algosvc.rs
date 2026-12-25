@@ -1028,7 +1028,6 @@ pub(super) fn algo_leaf(
     let est = 1000.0;
     let mut n = Node::leaf(Kind::AlgoCall(Box::new(spec)), vars, est, desc);
     if let Some(e) = edges_node {
-        n.cost += e.cost;
         n.children.push(e);
     }
     n.cost = 100_000.0;

@@ -521,14 +521,6 @@ struct Decoded {
 }
 
 impl ColumnEntry {
-    /// An entry for `geom`, whose CRS84 envelope is `bbox84`, with precomputed metrics
-    /// using the default distance model.
-    #[allow(dead_code)]
-    pub(crate) fn new(geom: GeomRef, bbox84: [f64; 4]) -> ColumnEntry {
-        let meta = EntryMeta::compute(&geom, DistanceModel::default());
-        ColumnEntry::with_meta(geom, bbox84, Some(meta))
-    }
-
     /// An entry for `geom`, whose CRS84 envelope is `bbox84`, with optional precomputed
     /// metrics.
     pub(crate) fn with_meta(

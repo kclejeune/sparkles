@@ -11,7 +11,7 @@
 //!
 //! ```text
 //! header   0  magic  b"SPKVEC\0\x01"
-//!          8  u32    file format version (FILE_VERSION)
+//!          8  u32    file format version (FILE_VERSION_V1, _V2 or _V3)
 //!         12  u32    sections
 //!         16  u64    rows
 //!         24  u64    VectorIndexConfig::build_hash of the configuration it was built for
@@ -52,8 +52,6 @@ pub const FILE_VERSION_V1: u32 = 1;
 /// v2 format: v1 layout plus optional persisted quantization metadata and payload sections.
 pub const FILE_VERSION_V2: u32 = 2;
 pub(super) const FILE_VERSION_V3: u32 = 3;
-/// Base format version (v1); retained for compatibility with callers and v1 config hashes.
-pub const FILE_VERSION: u32 = FILE_VERSION_V1;
 const HEADER: usize = 64;
 const FOOTER: usize = 32;
 const ALIGN: usize = 64;

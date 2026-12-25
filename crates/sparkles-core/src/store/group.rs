@@ -1264,7 +1264,6 @@ impl WriteTxn<'_> {
         } else {
             (crate::annotations::Annotation::default(), None)
         };
-        let _ = armed;
         debug_assert_eq!(ann.is_some(), will_annotate);
         // Staging and WAL encoding can still fail above. Past this point
         // the group owns the snapshot and a fence failure poisons the writer.

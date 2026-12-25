@@ -314,13 +314,12 @@ fn shift_mag_pow10(a: &[u32], k: usize) -> Vec<u32> {
     }
     let limb_shift = k / BASE_DIGITS;
     let rem = k % BASE_DIGITS;
-    let mut scaled = mul_mag_u32(a, POW10[rem]);
+    let scaled = mul_mag_u32(a, POW10[rem]);
     if limb_shift == 0 {
         return scaled;
     }
     let mut out = vec![0u32; limb_shift + scaled.len()];
     out[limb_shift..].copy_from_slice(&scaled);
-    scaled.clear();
     out
 }
 

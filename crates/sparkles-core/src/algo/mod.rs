@@ -226,12 +226,6 @@ impl Control {
     pub(crate) fn observed_used(&self) -> u64 {
         self.0.observed_used()
     }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn same(&self, other: &Self) -> bool {
-        self.0.same(&other.0)
-    }
 }
 
 pub mod pool {
@@ -724,11 +718,6 @@ pub(crate) mod memory {
             Ok(self.0.grow_to(bytes)?)
         }
 
-        #[allow(dead_code)]
-        pub fn set(&mut self, bytes: u64) -> Result<()> {
-            Ok(self.0.set(bytes)?)
-        }
-
         pub fn belongs_to(&self, ctl: &Control) -> bool {
             self.0.belongs_to(ctl.as_inner())
         }
@@ -745,14 +734,6 @@ pub(crate) mod memory {
             Ok(Self(sparkles_graph::memory::Buffer::new(
                 name,
                 capacity,
-                ctl.as_inner(),
-            )?))
-        }
-
-        #[allow(dead_code)]
-        pub fn adopt(values: Vec<T>, ctl: &Control) -> Result<Self> {
-            Ok(Self(sparkles_graph::memory::Buffer::adopt(
-                values,
                 ctl.as_inner(),
             )?))
         }
@@ -843,12 +824,6 @@ pub(crate) mod memory {
         #[inline(always)]
         pub fn tick(&mut self, phase: &'static str) -> Result<()> {
             Ok(self.0.tick(phase)?)
-        }
-
-        #[inline(always)]
-        #[allow(dead_code)]
-        pub fn tick_n(&mut self, units: usize, phase: &'static str) -> Result<()> {
-            Ok(self.0.tick_n(units, phase)?)
         }
     }
 }

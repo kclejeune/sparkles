@@ -1071,7 +1071,6 @@ pub fn equals(a: &Value, b: &Value) -> EvalResult<bool> {
         (Triple(_), _) | (_, Triple(_)) => false,
         (LangDir(..), _) | (_, LangDir(..)) => false,
         (Bool(x), Bool(y)) => x == y,
-        (Str(_), Lang(..)) | (Lang(..), Str(_)) => false,
         (Lang(..), _) | (_, Lang(..)) => false,
         (Other { lex: l1, dt: d1 }, Other { lex: l2, dt: d2 })
             if super::cdt::is_cdt(d1) && super::cdt::is_cdt(d2) =>

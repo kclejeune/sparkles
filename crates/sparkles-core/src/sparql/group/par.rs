@@ -1215,7 +1215,6 @@ fn run_range_split(
                     let mut retain = |delta| local.record_growth(a, delta);
                     let mut budget = BatchBudget::Retain(&mut retain);
                     let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
-                    let _ = acc.take_growth();
                     local.accs[a] = acc;
                     local.finish_acc_update(a, old_gb, nk);
                     add_res.map_err(|e| WorkerErr::from_error(e, &abort))?;
@@ -1310,7 +1309,6 @@ fn run_range_split(
             let mut acc = std::mem::replace(&mut merged.accs[a], Box::new(NoopAcc));
             let mut retain = |delta| merged.record_growth(a, delta);
             let merge_res = acc.merge(ctx, &mut *part.accs[a], &into, &mut retain);
-            let _ = acc.take_growth();
             merged.accs[a] = acc;
             merged.finish_acc_update(a, old_gb, nk);
             match merge_res {
@@ -1410,7 +1408,6 @@ fn run_range_split(
                 let mut retain = |delta| merged.record_growth(a, delta);
                 let mut budget = BatchBudget::Retain(&mut retain);
                 let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
-                let _ = acc.take_growth();
                 merged.accs[a] = acc;
                 merged.finish_acc_update(a, old_gb, nk);
                 if let Err(e) = add_res {
@@ -2636,7 +2633,6 @@ fn run_value_distinct_agg(
         let mut other_acc = part.acc.take().expect("SUM/AVG accumulator");
         let mut retain = |delta| base.retain_acc(delta);
         let merge_res = base_acc.merge_unordered(ctx, &mut other_acc, &identity_into, &mut retain);
-        let _ = base_acc.take_growth();
         match merge_res {
             Ok(()) => {}
             Err(Error::Unsupported(_)) => return Ok(DistinctAggOutcome::Refused),
@@ -2675,7 +2671,6 @@ fn flush_distinct_sum_batch(
     let mut retain = |delta| part.retain_acc(delta);
     let mut budget = BatchBudget::Retain(&mut retain);
     let res = acc.add_batch(ctx, &batch, fresh_slots, &mut budget);
-    let _ = acc.take_growth();
     part.acc = Some(acc);
     fresh_slots.clear();
     fresh_vals.clear();
@@ -3284,7 +3279,6 @@ fn run_low_card_distinct(
                         let mut retain = |delta| local.record_growth(ri, delta);
                         let mut budget = BatchBudget::Retain(&mut retain);
                         let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
-                        let _ = acc.take_growth();
                         local.accs[ri] = acc;
                         local.finish_acc_update(ri, old_gb, nk);
                         add_res.map_err(|e| WorkerErr::from_error(e, &abort))?;
@@ -3396,7 +3390,6 @@ fn run_low_card_distinct(
                 let mut acc = std::mem::replace(&mut state.accs[ri], Box::new(NoopAcc));
                 let mut retain = |delta| state.record_growth(ri, delta);
                 let merge_res = acc.merge(ctx, &mut *part.accs[ri], &into, &mut retain);
-                let _ = acc.take_growth();
                 state.accs[ri] = acc;
                 state.finish_acc_update(ri, old_gb, nk);
                 match merge_res {
@@ -3655,7 +3648,6 @@ fn run_low_card_distinct(
                 let mut retain = |delta| merged.record_growth(a, delta);
                 let mut budget = BatchBudget::Retain(&mut retain);
                 let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
-                let _ = acc.take_growth();
                 merged.accs[a] = acc;
                 merged.finish_acc_update(a, old_gb, nk);
                 if let Err(e) = add_res {
@@ -4094,7 +4086,6 @@ fn run_hash_partitioned(
                         let mut retain = |delta| local.record_growth(a, delta);
                         let mut budget = BatchBudget::Retain(&mut retain);
                         let add_res = acc.add_batch(ctx, &batch, &slots, &mut budget);
-                        let _ = acc.take_growth();
                         local.accs[a] = acc;
                         local.finish_acc_update(a, old_gb, nk);
                         add_res.map_err(|e| WorkerErr::from_error(e, &abort))?;

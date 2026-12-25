@@ -207,7 +207,6 @@ fn render_part<'c>(
         bytes: Vec::new(),
         charge,
         held: ends_bytes,
-        refused: false,
     };
     let expected = bytes_per_row.saturating_mul(rows.len());
     if expected > 0 && out.reserve(expected).is_err() {
@@ -312,7 +311,6 @@ struct Arena {
     charge: OwnedCharge,
     /// what the charge holds
     held: u64,
-    refused: bool,
 }
 
 impl Arena {
@@ -350,7 +348,6 @@ impl Arena {
     }
 
     fn refuse(&mut self) -> std::io::Error {
-        self.refused = true;
         std::io::Error::other("rendered rows declined")
     }
 }

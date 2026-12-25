@@ -538,12 +538,7 @@ impl std::fmt::Debug for BoundReadSource {
                 .debug_tuple("BoundReadSource::Evidence")
                 .field(view)
                 .finish(),
-            Source::Prepared(view) => {
-                // Touch the genuine owner without exposing an extractor or claiming
-                // authorization from the retained physical source.
-                let _ = view.access();
-                f.debug_tuple("BoundReadSource::Prepared").finish()
-            }
+            Source::Prepared(_) => f.debug_tuple("BoundReadSource::Prepared").finish(),
         }
     }
 }

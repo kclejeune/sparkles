@@ -327,7 +327,6 @@ impl Store {
                 let physical_commit = physical.value;
                 budget.release(path_charge);
                 debug_assert_eq!(budget.used(), physical_charge);
-                let _ = budget;
                 // Keep the decoded destination commit's charge reserved while the
                 // callee compares and reads from it; drop the commit before releasing
                 // its reservation. Borrow `entry.dir` and `entry.name` under `history`.
@@ -377,7 +376,6 @@ impl Store {
                         let wal_config = cursor.configuration();
                         let gen_name = entry.name.clone();
                         drop(cursor);
-                        let _ = budget;
                         drop(held);
                         drop(history);
                         if !self.is_branch()

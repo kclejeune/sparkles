@@ -92,13 +92,6 @@ pub const INTERNAL: Kind = Kind {
     what: "internal circuit state",
 };
 
-/// The checkpoints of internal circuits that keep annotations, in format 2 under the
-/// same name and magic as [`INTERNAL`].
-pub const INTERNAL_ANNOTATED: Kind = Kind {
-    format: 2,
-    ..INTERNAL
-};
-
 /// The kind of checkpoint an internal circuit writes and reads: format 1 plus one with
 /// annotations and plus two with a fixed-point operator.
 pub fn internal_kind(annotated: bool, fixpoint: bool) -> Kind {

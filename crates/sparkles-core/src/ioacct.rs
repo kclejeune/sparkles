@@ -578,7 +578,6 @@ mod profile {
     const MAX_PAGES: usize = 1 << 16;
 
     struct State {
-        began: Instant,
         /// (file, mapping address, page) of every page recorded
         #[cfg(unix)]
         seen: BTreeSet<(IoFile, usize, usize)>,
@@ -629,7 +628,6 @@ mod profile {
 
     fn reset(guard: &mut Option<State>) {
         *guard = Some(State {
-            began: Instant::now(),
             #[cfg(unix)]
             seen: BTreeSet::new(),
             #[cfg(unix)]
@@ -825,11 +823,6 @@ mod profile {
             }
         }
         (0, 0)
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn began() -> Option<Instant> {
-        state().as_ref().map(|s| s.began)
     }
 }
 

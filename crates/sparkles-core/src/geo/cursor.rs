@@ -3970,7 +3970,6 @@ enum JoinMode {
         batch: Option<JoinSideData>,
         active: Option<Box<ActiveProbe>>,
         next_item: usize,
-        child_done: bool,
     },
     /// Two plan children: one build block in `JoinSideData`, probe child streamed
     /// either via resumable dual-tree batch join or per-row probe.
@@ -3983,7 +3982,6 @@ enum JoinMode {
         batch: Option<(Table, usize)>,
         dual_batch: Option<Box<DualTreeBatchProbe>>,
         active_probe: Option<Box<SideProbeState>>,
-        probe_done: bool,
     },
     Done,
 }
@@ -4110,7 +4108,6 @@ impl SpatialJoinEngine {
             batch: None,
             active: None,
             next_item: 0,
-            child_done: false,
         };
         let probes = true;
         Ok(Self {
@@ -4179,7 +4176,6 @@ impl SpatialJoinEngine {
                 batch: None,
                 dual_batch: None,
                 active_probe: None,
-                probe_done: false,
             },
             pending_out: VecDeque::new(),
             st: SearchStats::default(),
@@ -5777,7 +5773,6 @@ impl SpatialJoinEngine {
                     batch,
                     active,
                     next_item,
-                    child_done,
                 } => {
                     if let (Some(b), Some(act)) = (batch.as_ref(), active.as_deref_mut()) {
                         let other_bytes = b.retained_bytes();
@@ -5855,10 +5850,6 @@ impl SpatialJoinEngine {
                         *batch = None;
                         *next_item = 0;
                     }
-                    if *child_done {
-                        self.mode = JoinMode::Done;
-                        continue;
-                    }
                     match pull_child(*child_idx)? {
                         Some(t) => {
                             let mut side = JoinSideData::new(t.vars.clone());
@@ -5878,7 +5869,6 @@ impl SpatialJoinEngine {
                             }
                         }
                         None => {
-                            *child_done = true;
                             self.mode = JoinMode::Done;
                         }
                     }
@@ -5897,7 +5887,6 @@ impl SpatialJoinEngine {
                     batch,
                     dual_batch,
                     active_probe,
-                    probe_done,
                 } => {
                     if build.items.is_empty() {
                         // Drain/skip handled cleanly: no build geometries means no matches.
@@ -5959,10 +5948,6 @@ impl SpatialJoinEngine {
                         continue;
                     }
                     if batch.is_none() {
-                        if *probe_done {
-                            self.mode = JoinMode::Done;
-                            continue;
-                        }
                         match pull_child(*probe_child)? {
                             Some(t) => {
                                 if !matches!(self.exact.test, JoinTest::Within { .. })
@@ -6051,7 +6036,6 @@ impl SpatialJoinEngine {
                                 }
                             }
                             None => {
-                                *probe_done = true;
                                 self.mode = JoinMode::Done;
                                 continue;
                             }

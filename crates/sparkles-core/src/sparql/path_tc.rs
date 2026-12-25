@@ -482,7 +482,7 @@ fn try_eval_var_var_with_stripe_cap(
                         // Count accepted edges in this slice first so we admit exact
                         // growth before pushing.
                         let mut accept_count = 0usize;
-                        for (i, &g) in gs.iter().enumerate() {
+                        for &g in gs {
                             if graph.accepts(g) {
                                 accept_count += 1;
                             }
@@ -490,7 +490,6 @@ fn try_eval_var_var_with_stripe_cap(
                             if scanned.is_multiple_of(CHECK_STRIDE) {
                                 ctx.check()?;
                             }
-                            let _ = i;
                         }
                         if accept_count > 0 {
                             if !reserve_budgeted(

@@ -217,10 +217,6 @@ impl Sources {
         }))
     }
 
-    pub(in crate::store) fn source_count(&self) -> usize {
-        self.nodes.len()
-    }
-
     /// Only a declared, hash-pinned original small member, never a raw RDF or
     /// snapshot extractor. The copied bytes have the receiving request's owner.
     pub(in crate::store) fn read(

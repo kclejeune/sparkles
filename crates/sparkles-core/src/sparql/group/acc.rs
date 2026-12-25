@@ -672,7 +672,7 @@ pub trait Accumulator: Send {
     fn group_bytes(&self) -> u64;
 
     /// The bytes the state has grown by, apart from the groups' own, since the last
-    /// call, which the operator charges.
+    /// call.
     fn take_growth(&mut self) -> u64 {
         0
     }

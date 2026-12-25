@@ -1712,10 +1712,6 @@ impl Preparation {
                 let out = (each.take().expect("called once"))(
                     copied.as_ref().map(|(text, _)| text.as_str()),
                 )?;
-                if let Some((owned, held)) = copied {
-                    drop(owned);
-                    drop(held);
-                }
                 self.check()?;
                 return Ok(out);
             }

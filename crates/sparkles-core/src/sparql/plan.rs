@@ -10981,9 +10981,6 @@ pub(super) fn certain_names(gp: &GraphPattern, out: &mut Vec<String>) {
             certain_names(right, &mut b);
             out.extend(a.into_iter().filter(|n| b.contains(n)));
         }
-        GP::Group { variables, .. } => {
-            let _ = variables;
-        }
         _ => {}
     }
 }

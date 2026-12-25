@@ -597,7 +597,6 @@ pub(in crate::sparql) fn path_search_leaf(
     let est = 100.0;
     let mut n = Node::leaf(Kind::PathSearch(Box::new(spec)), vars, est, desc);
     if let Some(e) = edges_node {
-        n.cost += e.cost;
         n.children.push(e);
     }
     // a path of length zero has no edge

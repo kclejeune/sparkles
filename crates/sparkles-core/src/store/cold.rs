@@ -25,7 +25,6 @@ type KeyObserver<'a> = &'a dyn Fn(&str, usize);
 pub(crate) struct ColdBudget<'a> {
     limit: ReadLimit<'a>,
     used: u64,
-    peak: u64,
     #[cfg(test)]
     key_observer: Option<KeyObserver<'a>>,
 }
@@ -41,7 +40,6 @@ impl<'a> ColdBudget<'a> {
         Ok(Self {
             limit,
             used: 0,
-            peak: 0,
             #[cfg(test)]
             key_observer: None,
         })
@@ -99,7 +97,6 @@ impl<'a> ColdBudget<'a> {
             .ok_or_else(|| self.exhausted())?;
         self.limit.check(next)?;
         self.used = next;
-        self.peak = self.peak.max(next);
         Ok(())
     }
 
@@ -129,7 +126,6 @@ impl<'a> ColdBudget<'a> {
             self.limit.options.admit_read_bytes(total)?;
         }
         self.used = next;
-        self.peak = self.peak.max(next);
         drop(temporary);
         Ok(bytes)
     }

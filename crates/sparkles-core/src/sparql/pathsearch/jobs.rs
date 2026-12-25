@@ -427,7 +427,6 @@ impl BidiUnweightedJob {
 pub(super) struct BidiWeightedAllJob {
     pub(super) s: u64,
     pub(super) t: u64,
-    pub(super) tt: u64,
     pub(super) trees: [ChargedTree; 2],
     pub(super) dist: [HbMap<u64, Cost>; 2],
     pub(super) ranks: [HbMap<u64, u32>; 2],
@@ -644,7 +643,6 @@ impl BidiWeightedAllJob {
                 )?;
             }
             if self.join_idx >= self.joins.len() {
-                let _ = self.tt;
                 return Ok(None);
             }
             let u = self.joins[self.join_idx].0.from;
@@ -1146,8 +1144,6 @@ impl YenJob {
                                     cbase,
                                 )?;
                                 self.seq += 1;
-                            } else {
-                                drop(path);
                             }
                         }
                         if i + 1 < cur_len {
@@ -1175,9 +1171,6 @@ impl YenJob {
                                 .saturating_add(set_bytes(&banned_nodes)),
                         )?;
                     }
-                    drop(banned_edges);
-                    drop(banned_nodes);
-                    drop(nodes);
                 }
                 let Some(Reverse((_, _, id))) = self.heap.pop() else {
                     self.cur = None;

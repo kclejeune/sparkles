@@ -796,7 +796,6 @@ impl SearchContext {
                 let mut job = BidiWeightedAllJob {
                     s,
                     t,
-                    tt,
                     trees,
                     dist,
                     ranks: [rank0, rank1],

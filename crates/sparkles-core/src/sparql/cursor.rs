@@ -1089,8 +1089,6 @@ impl WireBatchCache {
             }
         }
         if pairs.is_empty() {
-            drop(pairs);
-            drop(pairs_charge);
             return Ok(None);
         }
         sort_pairs(ctx, &mut pairs);
@@ -1110,17 +1108,12 @@ impl WireBatchCache {
             )
             .saturating_add(1024);
         let Some(mut base_charge) = OwnedCharge::try_new_optional(ctx, slots_bytes) else {
-            drop(pairs);
-            drop(pairs_charge);
             return Ok(None);
         };
         let ids_bytes = (distinct as u64)
             .saturating_mul(std::mem::size_of::<u64>() as u64)
             .saturating_add(256);
         let Some(ids_charge) = ctx.try_charge_optional(ids_bytes) else {
-            drop(base_charge);
-            drop(pairs);
-            drop(pairs_charge);
             return Ok(None);
         };
         let mut slots = vec![u32::MAX; cells];
@@ -1147,10 +1140,6 @@ impl WireBatchCache {
         if !parallel {
             match Self::decode_part(ctx, &ids, fmt)? {
                 WirePartBuild::Declined => {
-                    drop(ids);
-                    drop(ids_charge);
-                    drop(slots);
-                    drop(base_charge);
                     return Ok(None);
                 }
                 WirePartBuild::Ready(part) => {
@@ -1167,10 +1156,6 @@ impl WireBatchCache {
                 .clamp(CURSOR_PAR_WIRE_TASK, 2048);
             let tasks = ids.len().div_ceil(chunk_size);
             if tasks >= CursorWireEntry::FALLBACK as usize {
-                drop(ids);
-                drop(ids_charge);
-                drop(slots);
-                drop(base_charge);
                 return Ok(None);
             }
             let part_results: Vec<Result<WirePartBuild>> = ids
@@ -1186,11 +1171,6 @@ impl WireBatchCache {
                 }
             }
             if declined {
-                drop(parts);
-                drop(ids);
-                drop(ids_charge);
-                drop(slots);
-                drop(base_charge);
                 return Ok(None);
             }
             let total_fb: usize = parts.iter().map(|p| p.fallback.len()).sum();
@@ -1200,11 +1180,6 @@ impl WireBatchCache {
                 if !base_charge
                     .try_resize_optional(base_charge.bytes().saturating_add(fb_vec_bytes))
                 {
-                    drop(parts);
-                    drop(ids);
-                    drop(ids_charge);
-                    drop(slots);
-                    drop(base_charge);
                     return Ok(None);
                 }
             }

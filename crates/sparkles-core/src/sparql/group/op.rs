@@ -829,7 +829,6 @@ impl Grouping {
                     self.accs[a].add_batch(ctx, &batch, &slots[base..end], &mut budget)?;
                 }
                 ctx.check()?;
-                let _ = self.accs[a].take_growth();
                 base = end;
                 if base >= slots.len() {
                     break;
@@ -1421,7 +1420,6 @@ fn finish_sum_avg_slow_tail(
         let _ = state.add_admitted(ctx, agg, Some(id), &mut admit)?;
     }
     let id = state.finish_with(ctx, agg, &mut admit)?;
-    let _ = admit;
     run_memory.reset()?;
     ctx.check()?;
     Ok(id)
@@ -1623,7 +1621,6 @@ fn fold_sorted_range(
                         let mut budget = BatchBudget::Memory(&mut run_memory);
                         acc.add_batch(ctx, &batch, &SORTED_ZERO_SLOTS[..chunk_len], &mut budget)?;
                         ctx.check()?;
-                        let _ = acc.take_growth();
                         pos = chunk_end;
                     }
                     let res = acc.finish_with(ctx, 0, &mut scratch)?;

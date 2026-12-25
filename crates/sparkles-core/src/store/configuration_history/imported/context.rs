@@ -450,7 +450,6 @@ impl Retained {
         })?;
         drop(annotations);
         drop(vocabulary);
-        let _ = budget;
         drop(_loan);
         family.verify_origin_lock(&self.root, &self.lock)?;
         family.check_origin_selection(opening_origin_selection(&self.root, preparation)?)?;

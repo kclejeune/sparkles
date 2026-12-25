@@ -222,11 +222,6 @@ impl Projection {
         self.len() as u64 * BYTES_PER_POINT + self.class_ids.len() as u64 * 16
     }
 
-    /// The point of `subject`, if it has one.
-    pub fn point_of(&self, subject: u64) -> Option<usize> {
-        self.subjects.binary_search(&subject).ok()
-    }
-
     /// The points inside `bbox` (`[min x, min y, max x, max y]`, all of them when `None`),
     /// and how many there are: at most `max`, those of lowest priority, in point order.
     pub fn points_in(&self, bbox: Option<[f32; 4]>, max: usize) -> (Vec<usize>, usize) {

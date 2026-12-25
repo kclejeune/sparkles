@@ -1321,8 +1321,6 @@ fn highlight(
         *id = h;
     }
     ctx.check()?;
-    drop(done);
-    drop(done_charge);
     Ok(())
 }
 

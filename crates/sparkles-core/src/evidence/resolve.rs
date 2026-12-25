@@ -2045,28 +2045,6 @@ impl Resolver {
     }
 
     /// Verify a record reference without allocating an owned [`RecordRequest`] or
-    /// returning a [`VerifiedRecord`].
-    pub fn verify_record(
-        &mut self,
-        key: &str,
-        main: &Store,
-        logical: &Store,
-        access: Option<&Arc<GraphAccess>>,
-        iri: &NamedNode,
-        kinds: &[RecordKind],
-    ) -> Result<()> {
-        self.verify_record_with_selection(
-            key,
-            main,
-            logical,
-            access,
-            iri,
-            kinds,
-            SelectionRequirements::default(),
-        )
-    }
-
-    /// Verify a record reference without allocating an owned [`RecordRequest`] or
     /// returning a [`VerifiedRecord`], and also enforce any selection-target availability
     /// predicates in `selection`.
     #[allow(clippy::too_many_arguments)]

@@ -1279,7 +1279,7 @@ fn activation_branch(root: &Path, preparation: &Preparation) -> Result<Activatio
 
 fn activation_retained_generations(root: &Path, id: Uuid, preparation: &Preparation) -> Result<()> {
     use super::{WAL_COMMIT, WAL_CONFIGURATION, WAL_HEADER, WAL_REC};
-    use std::io::{BufReader, Seek, SeekFrom};
+    use std::io::BufReader;
 
     for entry in std::fs::read_dir(root)? {
         preparation.check()?;
@@ -1476,7 +1476,6 @@ pub(crate) fn activate_copy(
     let digest = persist_coverage(root, &coverage, preparation)?;
     hook("configuration-coverage-written")?;
     for branch in branches.iter() {
-        use std::io::{Seek, SeekFrom};
         preparation.check()?;
         let mut options = OpenOptions::new();
         options.read(true).write(true);

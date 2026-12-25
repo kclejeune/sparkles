@@ -409,34 +409,6 @@ pub(super) fn source_header(
     Ok(header)
 }
 
-pub(super) fn verify_staged_native(
-    path: &Path,
-    source: Sha256Digest,
-    preparation: &Preparation,
-) -> Result<()> {
-    let directory = Opened::root(path, preparation)?;
-    let encoded = directory
-        .child("origin.json", false, preparation)?
-        .bytes(None, preparation)?;
-    if Sha256Digest::of_bytes(&encoded.value, preparation.control())? != source {
-        return Err(managed_history::unavailable(
-            "staged source descriptor digest differs",
-        ));
-    }
-    let manifest = SourceManifest::decode_native(&encoded.value, preparation)?;
-    drop(encoded);
-    manifest.visit(preparation, |path, _, _| {
-        drop(read_member(
-            &directory,
-            &manifest.0.value,
-            path,
-            preparation,
-        )?);
-        Ok(())
-    })?;
-    source_identities(&directory, &manifest.0.value, preparation)
-}
-
 pub(super) fn read_member(
     directory: &Opened,
     descriptor: &Descriptor,
