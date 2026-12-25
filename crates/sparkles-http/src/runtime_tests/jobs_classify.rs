@@ -555,7 +555,7 @@ async fn the_status_names_an_empty_payload_as_an_object() {
 
 #[tokio::test]
 async fn waiting_finds_an_older_due_retry_and_skips_fenced_runs() {
-    let (_dir, _st, app, ds) = served().await;
+    let (_dir, _st, _app, ds) = served().await;
     let ds2 = ds.clone();
     tokio::task::spawn_blocking(move || {
         let ds = ds2;
@@ -596,7 +596,6 @@ async fn waiting_finds_an_older_due_retry_and_skips_fenced_runs() {
     // a queued run of an earlier revision of the definition is fenced, so it waits for
     // no claim
     let (_dir, _st, app2, ds) = served().await;
-    let _ = app;
     ds.dataset
         .jobs()
         .submit(

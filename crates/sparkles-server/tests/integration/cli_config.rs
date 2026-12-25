@@ -207,7 +207,6 @@ fn a_fuseki_base_directory_with_shiro() {
     }
 }
 
-/// A GET on the server, returning the body.
 /// Whether the server on `port` answers `GET /$/ready` with `200`: it listens before its
 /// datasets open.
 fn ready(port: u16) -> bool {

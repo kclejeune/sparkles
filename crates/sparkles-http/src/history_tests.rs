@@ -413,5 +413,4 @@ async fn retention_refuses_overflow_and_prunes_only_unpinned_history() {
     let after = get(&app, "/$/history/h").await.json();
     assert_eq!(after["bytes"], 0);
     assert_eq!(after["generations"].as_array().unwrap().len(), 1);
-    eprintln!("history retained bytes {bytes} -> {held} -> 0");
 }

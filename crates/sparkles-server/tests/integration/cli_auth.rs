@@ -577,7 +577,7 @@ fn mcp_bridge() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let (child, port) = common::ServerProcess::start(
+    let (_child, port) = common::ServerProcess::start(
         common::serve()
             .args(["--mem", "wiki", "--mem", "secret", "--mcp"])
             .arg("--data")
@@ -587,11 +587,6 @@ fn mcp_bridge() {
         &home.path().join("server.log"),
     );
     let url = format!("http://127.0.0.1:{port}");
-    let _server = Server {
-        _child: child,
-        url: url.clone(),
-        home: tempfile::tempdir().unwrap(),
-    };
     let t0 = Instant::now();
     while reqwest::blocking::get(format!("{url}/$/ready"))
         .map_or(true, |r| !r.status().is_success())

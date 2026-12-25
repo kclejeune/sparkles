@@ -24,31 +24,6 @@ struct Server {
 }
 
 #[allow(dead_code)]
-fn server() -> Server {
-    let dir = tempfile::tempdir().unwrap();
-    let opts = StoreOptions {
-        result_cache_min_ms: 0.0,
-        ..Default::default()
-    };
-    let state = Arc::new(
-        crate::configure_builder(crate::state::AppStateBuilder::new(
-            dir.path(),
-            opts,
-            Duration::from_secs(30),
-        ))
-        .build()
-        .unwrap(),
-    );
-    let _ = state.attach("ds", DbType::Mem, None).unwrap();
-    let app = router(state.clone());
-    Server {
-        _dir: dir,
-        state,
-        app,
-    }
-}
-
-#[allow(dead_code)]
 struct Resp {
     status: StatusCode,
     content_type: String,

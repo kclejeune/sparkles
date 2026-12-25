@@ -756,7 +756,6 @@ fn the_legacy_dump_is_unchanged() {
     // the legacy flags do not mix with subcommands
     let o = run(&["backup", "--loc", &db, "list", "--repo", "x"]);
     assert_eq!(o.status.code(), Some(2));
-    assert!(!stderr(&o).contains("not implemented"), "{}", stderr(&o));
 }
 
 #[test]

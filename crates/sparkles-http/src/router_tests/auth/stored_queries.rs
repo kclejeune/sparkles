@@ -321,7 +321,6 @@ async fn readers_keep_private_queries() {
     )
     .await;
     assert!(r.status.is_client_error(), "{}: {}", r.status, r.text());
-    assert!(r.status != StatusCode::CREATED);
     // the owner deletes its own, and bob's stays
     let a = b("dave");
     let r = call(

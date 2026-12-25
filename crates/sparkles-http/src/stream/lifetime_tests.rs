@@ -96,7 +96,6 @@ async fn late_binding_after_timer_expiry_contains_both_fixed_finalizer_panics() 
         );
     }
     pending.fire();
-    eprintln!("late-timer-binding-facts={facts:?}");
     assert_eq!(
         facts,
         vec![(false, 2, true, true, vec![true, true]); 2],
@@ -265,7 +264,6 @@ async fn late_binding_preserves_real_budget_deferred_report_and_finalization() {
         ));
         drop(response);
     }
-    eprintln!("late-deferred-binding-facts={facts:?}");
     assert_eq!(
         facts,
         vec![(false, 1, 1, true, true, true, true, true, true, true); 2],
@@ -333,7 +331,6 @@ async fn callback_panic_does_not_skip_other_callback_wake_or_notify() {
                 .contains("original producer failure"),
         ));
     }
-    eprintln!("fixed-callback-finalization-facts={facts:?}");
     assert_eq!(
         facts,
         vec![(false, 2, 1, true, true, true, true); 2],

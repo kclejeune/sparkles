@@ -78,7 +78,7 @@ fn runs_checks_and_converts_a_mapping() {
     std::fs::rename(d.join("cities.csv"), d.join("towns.csv")).unwrap();
     let o = expect(d, &["map", "run", "map.yml"], 1);
     assert!(err(&o).contains("cities.csv"), "{}", err(&o));
-    let o = expect(
+    expect(
         d,
         &[
             "map",
@@ -91,7 +91,6 @@ fn runs_checks_and_converts_a_mapping() {
         ],
         0,
     );
-    let _ = o;
     let nq = std::fs::read_to_string(d.join("out.nq")).unwrap();
     assert!(nq.contains("Berlin"), "{nq}");
     std::fs::rename(d.join("towns.csv"), d.join("cities.csv")).unwrap();

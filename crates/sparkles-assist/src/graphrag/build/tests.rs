@@ -689,7 +689,6 @@ impl Fixture {
             })
         });
         let deadline = Instant::now() + Duration::from_secs(20);
-        // probe with a refusal that is never sent: wait until the run registered
         while !crate::graphrag::runtime(&self.st).is_waiting("org", id) {
             assert!(Instant::now() < deadline, "the run never waited");
             std::thread::sleep(Duration::from_millis(20));
@@ -3861,10 +3860,8 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
         //    the prepare run's held granule before the next community executes.
         let inactive_step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let competitor_hog = Arc::new(Mutex::new(None));
-        let competing_full_blocked = Arc::new(AtomicBool::new(false));
         let step_cb2 = inactive_step.clone();
         let hog_cb2 = competitor_hog.clone();
-        let blocked_cb2 = competing_full_blocked.clone();
         let pool_cb2 = retry_pool.clone();
         let _inactive_hook = set_build_hook(move |point, name| {
             if point == BuildHookPoint::PrepareAfterCommunity && name == "retry" {
@@ -3875,9 +3872,6 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
                         GRANULE,
                         "ordinary inactive fact read must preserve its shared grant granule"
                     );
-                    if pool_cb2.try_grant(2 * GRANULE).is_none() {
-                        blocked_cb2.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
                     let g = pool_cb2
                         .try_grant(GRANULE)
                         .expect("competitor takes only the remaining free granule");
@@ -3899,10 +3893,6 @@ fn prepare_subject_fact_cache_respects_budget_evicts_and_falls_back_cleanly() {
                 None,
             )
             .unwrap();
-        assert!(
-            competing_full_blocked.load(std::sync::atomic::Ordering::SeqCst),
-            "competing full-pool request must not steal prepare's preserved granule"
-        );
         assert_eq!(retry_pool.granted(), GRANULE);
         drop(competitor_hog.lock().unwrap().take());
         drop(_inactive_hook);

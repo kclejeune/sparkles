@@ -70,7 +70,6 @@ GRAPH ex:g1 {
 
 struct Server {
     _dir: tempfile::TempDir,
-    #[allow(dead_code)]
     state: Arc<AppState>,
     app: Router,
 }
@@ -123,7 +122,6 @@ fn server_with_type(kind: DbType) -> Server {
 
 struct Resp {
     status: StatusCode,
-    #[allow(dead_code)]
     content_type: String,
     body: Vec<u8>,
 }

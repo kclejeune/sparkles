@@ -43,9 +43,6 @@ use std::hash::{Hash, Hasher};
 /// than this runs in place.
 pub const QUICK_QUERY_MS: f64 = 10.0;
 
-/// Results with up to this many cells (rows × variables) are serialized in place.
-pub const QUICK_RESULT_CELLS: usize = 1 << 14;
-
 /// Updates up to this size (bytes of text) are checked for running in place.
 pub const QUICK_UPDATE_BYTES: usize = 64 << 10;
 

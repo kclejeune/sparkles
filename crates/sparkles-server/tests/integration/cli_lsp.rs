@@ -514,19 +514,10 @@ fn every_language_the_library_formats() {
             let p = c.diagnostics(&uri);
             assert_eq!(p["diagnostics"], json!([]), "{lang:?}: {p}");
             let r = c.format(&uri);
-            if lang.is_implemented() {
-                let expected = sparkles_fmt::format(text, lang, &Options::default())
-                    .unwrap()
-                    .text;
-                assert_eq!(apply(text, &r["result"], true), expected, "{lang:?}");
-            } else {
-                assert_eq!(r["error"]["code"], -32803, "{lang:?}: {r}");
-                assert_eq!(
-                    r["error"]["message"],
-                    format!("{} formatting is not available yet", lang.name()),
-                    "{r}"
-                );
-            }
+            let expected = sparkles_fmt::format(text, lang, &Options::default())
+                .unwrap()
+                .text;
+            assert_eq!(apply(text, &r["result"], true), expected, "{lang:?}");
         }
     }
     // RDF/XML is never formatted

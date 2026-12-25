@@ -177,7 +177,6 @@ fn datelike(cell: &str) -> bool {
         .and_then(|t| t.split_once('"').map(|(v, _)| v))
         .unwrap_or(cell);
     KINDS.iter().any(|k| cell.contains(k))
-        || cell.contains("^^xsd:date")
         || cell.contains("^^xsd:gYear")
         || (lexical.len() == 4 && lexical.chars().all(|c| c.is_ascii_digit()))
 }

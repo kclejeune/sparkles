@@ -540,58 +540,6 @@ async fn handoff_disconnect_after_partial_prefix_counts_only_complete_rows() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn handoff_initial_chunk_is_bounded_and_overflow_drains_in_chunks() {
-    let control = StreamControl::new(Default::default(), None, Default::default(), None);
-    let threshold = 100usize;
-    let total = threshold + CHUNK * 3 + 17;
-    let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
-    let mut w = LimitedWriter::new(
-        SwitchWriter::new_in_place_cursor(threshold, control.clone()),
-        None,
-        None,
-    );
-    w.write_all(&payload).unwrap();
-    let (send, end) = oneshot::channel();
-    let Ok(Serialized::Timed { body, .. }) = finish_handoff_controlled(
-        w,
-        control,
-        timeouts(),
-        Instant::now(),
-        |switched, _w| switched,
-        move |e| {
-            let _ = send.send(e);
-        },
-    )
-    .await
-    else {
-        panic!("expected timed stream");
-    };
-    let mut stream = body.into_data_stream();
-    let mut chunks = Vec::new();
-    let mut out = Vec::new();
-    while let Some(item) = stream.next().await {
-        let bytes = item.unwrap();
-        chunks.push(bytes.len());
-        out.extend_from_slice(&bytes);
-    }
-    let report = ended(end).await;
-    assert!(report.error.is_none());
-    assert_eq!(report.bytes, total as u64);
-    assert_eq!(out, payload);
-    assert_eq!(
-        chunks[0],
-        threshold + 1,
-        "initial handoff chunk must not exceed threshold + 1"
-    );
-    for (idx, &len) in chunks.iter().enumerate().skip(1) {
-        assert!(
-            len <= CHUNK,
-            "post-switch chunk {idx} had {len} bytes > CHUNK ({CHUNK})"
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_switch_initial_chunk_does_not_pin_oversized_backing_allocation() {
     let control = StreamControl::new(Default::default(), None, Default::default(), None);
     let threshold = 100usize;

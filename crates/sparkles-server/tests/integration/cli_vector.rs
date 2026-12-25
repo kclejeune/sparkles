@@ -443,5 +443,4 @@ fn embeddings_from_the_command_line() {
         ],
         1,
     );
-    let _ = Path::new(&db);
 }

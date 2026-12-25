@@ -437,7 +437,6 @@ async fn finding_busy_error_does_not_spend_rate_token() {
     let released = raw(&s, "/$/algo/g/run?execution=auto", READ, None).await;
     let released_status = released.status();
     drop(released);
-    eprintln!("finding token witness: held={held_status} released={released_status}");
     assert_eq!(held_status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         released_status,

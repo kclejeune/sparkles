@@ -2270,7 +2270,7 @@ mod stream_timeout_config_tests {
 mod watch_config_tests {
     use super::watch_config_enabled;
     use crate::{Cli, Cmd};
-    use clap::{FromArgMatches, Parser};
+    use clap::FromArgMatches;
 
     #[test]
     fn default_follows_the_files() {
@@ -2307,7 +2307,6 @@ mod watch_config_tests {
         assert_eq!(parsed(&["--watch-config=false"]), Some(false));
         assert_eq!(parsed(&["--watch-config=1"]), Some(true));
         assert!(checked(&["--no-watch-config"]).is_err());
-        let _ = Cli::try_parse_from(["sparkles", "serve"]).unwrap();
     }
 }
 

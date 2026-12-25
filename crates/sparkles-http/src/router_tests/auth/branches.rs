@@ -1247,9 +1247,7 @@ datasets = {{ br = "write" }}
         events[1]["code"] == "forbidden" || events[1]["code"] == "not-found",
         "{events:?}"
     );
-    let events: Vec<J> = events.into_iter().skip(1).collect();
     let skipped = |all: Vec<J>| -> Vec<J> { all.into_iter().skip(1).collect() };
-    assert_eq!(events.len(), 1);
     // an override that does not cover the verdict, answered at once and as a task
     let r = post_json(
         app,

@@ -11,7 +11,6 @@ use sparkles_runtime::replication::config::StaticPeer;
 use sparkles_runtime::replication::config::{BulkMode, PeerRoster, ReplicaSpec, ReplicationConfig};
 use sparkles_runtime::replication::{FollowerState, ReplicationManager, SPARKLES_REPLICATION};
 use sparkles_runtime::state::{AppState, DbType};
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,8 +19,6 @@ use tokio::net::TcpListener;
 
 struct TestServer {
     pub st: Arc<AppState>,
-    #[allow(dead_code)]
-    pub addr: SocketAddr,
     pub url: String,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -92,12 +89,7 @@ impl TestServer {
             )
             .await;
         });
-        Self {
-            st,
-            addr,
-            url,
-            handle,
-        }
+        Self { st, url, handle }
     }
 }
 

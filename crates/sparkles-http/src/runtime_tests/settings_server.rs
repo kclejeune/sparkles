@@ -1299,7 +1299,6 @@ async fn generated_secrets_key() {
         .unwrap()
         .to_string();
     assert!(e.contains("secrets.key") && e.contains("0400"), "{e}");
-    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o400)).unwrap();
     // a changed key file does not open the values, and the start says which
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::write(&key, format!("{}\n", "ab".repeat(32))).unwrap();

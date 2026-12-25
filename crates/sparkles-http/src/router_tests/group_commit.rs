@@ -193,8 +193,6 @@ async fn a_failed_fence_fails_every_request_of_its_group_with_503() {
     assert_eq!(dataset.store.commit_metrics().failures, 1);
     let (r, _) = sparql_update(&app, "INSERT DATA { <urn:later> <urn:p> <urn:o> }", None).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
-    // the hook holds the dataset
-    dataset.store.set_failpoint("group-sealed", None);
     drop(dataset);
     drop(app);
     drop(state);
@@ -382,7 +380,6 @@ async fn every_http_write_kind_groups_and_keeps_its_receipt_and_message() {
             let a = dataset.store.annotation(seq).unwrap();
             assert_eq!(a.message.as_deref(), Some(format!("write {n}").as_str()));
         }
-        dataset.store.set_failpoint("group-sealed", None);
         drop(dataset);
         drop(app);
         drop(state);

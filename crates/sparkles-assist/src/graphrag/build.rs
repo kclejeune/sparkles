@@ -704,8 +704,6 @@ impl SubjectFactCache {
             pos = end;
         }
         if num_reused == 0 {
-            drop(refs);
-            drop(temp_guard);
             return Ok(());
         }
         let per_reused = std::mem::size_of::<String>()
@@ -724,8 +722,6 @@ impl SubjectFactCache {
             .saturating_add(schedule_bytes)
             > limit
         {
-            drop(refs);
-            drop(temp_guard);
             return Ok(());
         }
         // Declare `sched_guard` BEFORE retained containers so any early cancellation drops
@@ -737,8 +733,6 @@ impl SubjectFactCache {
             {
                 self.stats.pool_refusals += 1;
             }
-            drop(refs);
-            drop(temp_guard);
             return Ok(());
         };
         let mut subjects = Vec::with_capacity(num_reused);

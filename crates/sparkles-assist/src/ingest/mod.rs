@@ -520,8 +520,6 @@ pub fn set_runtime(st: &mut crate::state::AppState, rt: Runtime) {
     st.set_extension_mut(Arc::new(rt));
 }
 
-/// The PDF workers of `args`, with child processes when the binary provides them and
-/// `--convert-in-process` is not given.
 /// The PDF workers of `args`, with child processes when the binary provides them, the
 /// platform is Linux and `--convert-in-process` is not given. A child is started once
 /// here to check that it can set its limits. When it cannot, conversions are refused

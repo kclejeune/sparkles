@@ -729,7 +729,5 @@ let y = 2;</code></pre>
         let p = to_markdown("<p>One &lt;two&gt; &#x41;&#66; &unknown; & done</p><div>Next</div>");
         assert_eq!(p.markdown, "One <two> AB &unknown; & done\n\nNext\n");
         assert_eq!(p.title, None);
-        // the same page always gives the same Markdown
-        assert_eq!(to_markdown("<p>x</p>"), to_markdown("<p>x</p>"));
     }
 }

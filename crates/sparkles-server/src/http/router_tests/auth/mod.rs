@@ -210,30 +210,6 @@ pub(super) fn build_with_dataset(
     auth_test_support::build_with_dataset_and(extra, ds_name, kind, data, format, open_state)
 }
 
-#[allow(dead_code)]
-pub(super) fn build_custom_auth(
-    extra: impl Into<String>,
-    opts: StoreOptions,
-    ds_name: &str,
-    data: &str,
-    format: oxrdfio::RdfFormat,
-) -> (tempfile::TempDir, Arc<AppState>, Router) {
-    auth_test_support::build_custom_auth_with(
-        extra,
-        opts,
-        ds_name,
-        data,
-        format,
-        |dir, opts| {
-            let builder = crate::state::AppStateBuilder::new(dir, opts, Duration::from_secs(30));
-            #[cfg(feature = "mcp")]
-            let builder = sparkles_assist::configure_builder(builder);
-            builder.build().unwrap()
-        },
-        router,
-    )
-}
-
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1547,7 +1523,6 @@ fn hashes_and_tokens() {
             .unwrap()
             .is_match(&t)
     );
-    assert_eq!(token_hash(&t), token_hash(&t));
     assert!(
         crate::auth::load(
             Some(std::path::Path::new("/nonexistent/auth.toml")),

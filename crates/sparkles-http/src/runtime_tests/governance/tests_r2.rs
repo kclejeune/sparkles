@@ -551,28 +551,11 @@ async fn dry_run_merge_returns_preview_with_nested_merge_report() {
     assert_eq!(s.state(&id2, "app1").await, "approved");
 }
 
-/// A PATCH that combines a rejection with a title edit requires source write access for
-/// the title edit even when the caller also has release write access as an approver
-/// (Astra 8).
+/// A PATCH that combines a rejection with a title edit is refused for an approver who is
+/// not the author. The approver may reject but still cannot edit the title.
 #[tokio::test]
 async fn combined_patch_checks_each_field_independently() {
     let s = server();
-    let store = &s.st.get("ds").unwrap().store;
-    store
-        .create_branch("rel", &sparkles::branch::BranchOptions::default())
-        .unwrap();
-    store
-        .create_branch("feat", &sparkles::branch::BranchOptions::default())
-        .unwrap();
-    store.set_branch_protected("rel", true).unwrap();
-    // `relw` has write on `rel` and `feat`, not `main`. Govern `rel` with `relw` as
-    // editor and approver, open from `feat` by `ed`? Even simpler: govern `main` with
-    // `relw`? No, govern `rel` with `ed` as author, then check `ed` vs `relw`.
-    // Govern `rel` with `app1` (writes all) vs `relw` (writes `rel` and `feat` only):
-    // Open CR on `main` from `feat`? Wait: `mainr` only reads `main`.
-    // Use a request authored by `relw` from `dev` -> `rel`? `relw` cannot write `dev`, so
-    // `ed` opens? No, let `ed` open from `dev` -> `main`, then verify `app1` (approver,
-    // not author) cannot edit title even while rejecting.
     s.govern(&["user:app1"]).await;
     s.edit("ed", "dev", "urn:c").await;
     let id = s.open("ed").await;
@@ -596,7 +579,6 @@ async fn unreadable_release_branch_marks_request_unreadable() {
     let s = server();
     let (id, _) = approved(&s).await;
     assert_eq!(s.state(&id, "app1").await, "approved");
-    // Corrupt/break a non-main release branch so opening it fails while its table name stays.
     let ds = s.st.get("ds").unwrap();
     ds.store
         .create_branch("rel", &sparkles::branch::BranchOptions::default())

@@ -1,8 +1,5 @@
 //! Server-level tests of backup repositories: the routes (through the router), task
 //! slots and claims, in-place swaps under load, and the data-directory lock.
-//!
-//! The end-to-end tests at the bottom drive the repository engine and are ignored
-//! until it is complete.
 
 #[allow(unused_imports)]
 mod parent_imports {

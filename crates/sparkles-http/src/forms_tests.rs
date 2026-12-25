@@ -256,14 +256,6 @@ async fn a3_the_check_maps_results_and_agrees_with_shacl() {
         "{}",
         String::from_utf8_lossy(&r.body)
     );
-    let r = send(
-        &app,
-        "POST",
-        &format!("/people/shacl?target={}", enc(&format!("<{EX}alice>"))),
-        "text/turtle",
-        SHAPES,
-    )
-    .await;
     let shacl = send(
         &app,
         "POST",
@@ -276,7 +268,6 @@ async fn a3_the_check_maps_results_and_agrees_with_shacl() {
     )
     .await
     .json();
-    let _ = r;
     let on_alice = results
         .iter()
         .filter(|r| r["focusNode"]["value"] == format!("{EX}alice"))
@@ -580,15 +571,6 @@ async fn the_forms_settings_kind_chooses_shapes_and_saves() {
     assert_eq!(r.json()["effective"]["saveTo"], "auto");
     // shapes from a graph of the dataset
     let shapes = SHAPES.replace("sh:name \"Name\"", "sh:name \"Full name\"");
-    let r = send(
-        &app,
-        "PUT",
-        &format!("/people/data?graph={}", enc("urn:shapes")),
-        "text/turtle",
-        &shapes,
-    )
-    .await;
-    assert!(r.status.is_success() || r.status == StatusCode::UNPROCESSABLE_ENTITY);
     let off = json!({ "mode": "off", "shapes": { "inline": SHAPES } });
     send(
         &app,

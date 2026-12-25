@@ -400,7 +400,6 @@ fn marker_at(text: &str) -> Option<u32> {
 }
 
 /// The page number of a `<!-- Page N -->` marker at the start of `s`.
-/// The page number of a `<!-- Page N -->` marker.
 pub use crate::mcp::memory::ingest::marker_page;
 
 /// The offsets of the page markers of a PDF rendition: each `<!-- Page N -->` that

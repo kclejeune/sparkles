@@ -351,7 +351,6 @@ async fn an_approved_request_merges_once_at_its_reviewed_head() {
         )
         .await;
     assert_eq!(code, StatusCode::FORBIDDEN, "{j}");
-    // a reviewer without write on the source cannot either, even as an editor would
     let id = s.open("ed").await;
     assert_eq!(s.state(&id, "ed").await, "review");
     let head = s.head("dev");

@@ -2208,7 +2208,6 @@ async fn claims_refusals_write_nothing() {
     let (st, app) = app(Some([&m.url(), &m.url()]));
     enable(&app).await;
     // without evidence settings: refused before conversion, with no model call
-    let before = head(&st);
     let v = ingest(
         &app,
         claims(json!({ "text": NOTES, "format": "text/markdown" })),
@@ -2218,7 +2217,6 @@ async fn claims_refusals_write_nothing() {
     assert!(m.requests().is_empty());
     evidence(&app).await;
     let before_settings = head(&st);
-    assert!(before_settings >= before);
     // more claims than one batch holds: refused after the extraction, nothing written
     let chunks = count(&app, CHUNKS).await;
     let v = ingest(
@@ -4332,7 +4330,7 @@ async fn claims_upload_and_replan_link_already_registered_changed_revision() {
 #[tokio::test]
 async fn claims_lineage_walks_skipped_and_restored_renditions_and_handles_ambiguity() {
     let m = proposals_mock();
-    let (st, app) = app(Some([&m.url(), &m.url()]));
+    let (_st, app) = app(Some([&m.url(), &m.url()]));
     enable(&app).await;
     evidence(&app).await;
     let g = "https://example.org/notes/restored";
@@ -4507,7 +4505,6 @@ async fn claims_lineage_walks_skipped_and_restored_renditions_and_handles_ambigu
         )
         .unwrap()
     );
-    let _ = &st;
     let (s, batch) = send(
         &app,
         req(

@@ -1318,7 +1318,6 @@ fn dl663_cli_file_classify_uses_the_default_reasoner() {
             .contains(&serde_json::json!("urn:top-domain:D")),
         "dl663 missing: CLI file classification domain",
     );
-    println!("dl663 ok: CLI file classification domain");
 }
 
 #[test]
@@ -1333,7 +1332,6 @@ fn dl663_cli_default_reason_writes_the_named_consequence() {
         axioms.contains(&dl663_subclass("A", "D")),
         "dl663 missing: CLI default reason domain",
     );
-    println!("dl663 ok: CLI default reason domain");
 }
 
 #[test]
@@ -1352,7 +1350,6 @@ fn dl663_cli_default_reduce_removes_the_now_redundant_axiom() {
         !axioms.contains(&dl663_subclass("A", "E")),
         "dl663 missing: CLI default reduce redundancy",
     );
-    println!("dl663 ok: CLI default reduce redundancy");
 }
 
 #[test]
@@ -1373,7 +1370,6 @@ fn dl663_cli_explicit_elk_and_emr_keep_legacy_answers() {
     );
     assert!(axioms.contains(&dl663_subclass("A", "E")));
     assert!(axioms.contains(&dl663_subclass("D", "E")));
-    println!("dl663 ok: CLI explicit ELK and emr parity");
 }
 
 #[test]
@@ -1401,7 +1397,6 @@ fn dl663_cli_materialize_defaults_to_elk() {
     assert!(default.contains(&ordinary));
     assert!(!default.contains(&dl663_subclass("A", "D")));
     assert_eq!(default, explicit);
-    println!("dl663 ok: CLI omitted materialize reasoner is ELK");
 }
 
 #[test]

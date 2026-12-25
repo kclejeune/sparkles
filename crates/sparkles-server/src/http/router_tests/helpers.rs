@@ -1,11 +1,11 @@
 //! Shared server, request, fixture, and task helpers for `http::router_tests`.
 #![allow(dead_code)]
 
-use super::{Resp, Server, router, send, send_h};
+use super::{Resp, Server, router, send_h};
 use crate::state::{AppState, DbType};
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::{HeaderMap, Request, header};
 use sparkles::io::Source;
 use sparkles::store::StoreOptions;
 use std::path::Path;
@@ -69,11 +69,6 @@ pub(super) fn req(
     b.body(Body::from(body.as_ref().to_vec())).unwrap()
 }
 
-/// Build an HTTP request with `Content-Type: application/json`.
-pub(super) fn json_req(method: &str, uri: &str, body: impl AsRef<[u8]>) -> Request<Body> {
-    req(method, uri, Some("application/json"), body)
-}
-
 /// Build an HTTP request with an empty body.
 pub(super) fn empty_req(method: &str, uri: &str) -> Request<Body> {
     Request::builder()
@@ -81,40 +76,6 @@ pub(super) fn empty_req(method: &str, uri: &str) -> Request<Body> {
         .uri(uri)
         .body(Body::empty())
         .unwrap()
-}
-
-/// Build a `multipart/form-data` `POST` request from `(field name, file name, content)` parts.
-pub(super) fn multipart(uri: &str, parts: &[(&str, Option<&str>, &str)]) -> Request<Body> {
-    let b = "sparkles-test-boundary";
-    let mut body = String::new();
-    for (name, file, content) in parts {
-        body.push_str(&format!(
-            "--{b}\r\nContent-Disposition: form-data; name=\"{name}\""
-        ));
-        if let Some(f) = file {
-            body.push_str(&format!("; filename=\"{f}\""));
-        }
-        body.push_str(&format!("\r\n\r\n{content}\r\n"));
-    }
-    body.push_str(&format!("--{b}--\r\n"));
-    Request::post(uri)
-        .header(
-            header::CONTENT_TYPE,
-            format!("multipart/form-data; boundary={b}"),
-        )
-        .body(Body::from(body))
-        .unwrap()
-}
-
-/// Send an HTTP request with optional `Content-Type` and body.
-pub(super) async fn send_req(
-    app: &Router,
-    method: &str,
-    uri: &str,
-    ct: Option<&str>,
-    body: impl AsRef<[u8]>,
-) -> Resp {
-    send(app, req(method, uri, ct, body)).await
 }
 
 /// Send an HTTP request with arbitrary headers and return both the response and response headers.
@@ -134,28 +95,6 @@ pub(super) async fn send_with_headers(
         builder.body(Body::from(body.as_ref().to_vec())).unwrap(),
     )
     .await
-}
-
-/// Send a `POST` request with `Content-Type: application/json`.
-pub(super) async fn post_json_body(app: &Router, uri: &str, body: impl AsRef<[u8]>) -> Resp {
-    send(app, json_req("POST", uri, body)).await
-}
-
-/// Send a `GET` request with an optional `Accept` header.
-pub(super) async fn get_accept(app: &Router, uri: &str, accept: Option<&str>) -> Resp {
-    let mut builder = Request::get(uri);
-    if let Some(a) = accept {
-        builder = builder.header(header::ACCEPT, a);
-    }
-    send(app, builder.body(Body::empty()).unwrap()).await
-}
-
-/// Send a `GET` SPARQL `ASK` request with an optional `Accept` header and return its boolean
-/// answer.
-pub(super) async fn ask_bool(app: &Router, uri: &str, accept: Option<&str>) -> bool {
-    let r = get_accept(app, uri, accept).await;
-    assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());
-    r.json()["boolean"].as_bool().unwrap()
 }
 
 /// Poll a background task until it is no longer active (`queued` or `running`).

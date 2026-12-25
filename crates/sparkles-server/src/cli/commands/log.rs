@@ -43,7 +43,6 @@ pub fn run(args: LogArgs) -> Result<()> {
     print_log(&loc, limit, before, after, at.as_deref(), &format)
 }
 
-/// `sparkles log`: read `dataset.json` and `commits.bin` without taking the database lock.
 fn print_log(
     loc: &Path,
     limit: usize,

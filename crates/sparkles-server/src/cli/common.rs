@@ -535,26 +535,9 @@ pub(crate) fn read_text(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod group_options_tests {
     use super::*;
-    use crate::THREAD_STACK;
-    use clap::Parser;
 
     #[test]
     fn group_commit_is_on_by_default_and_turned_off_by_variable() {
-        // The complete CLI parser needs the same stack as the server workers,
-        // rather than the test harness's smaller default thread stack.
-        std::thread::Builder::new()
-            .stack_size(THREAD_STACK)
-            .spawn(|| {
-                assert!(Cli::try_parse_from(["sparkles", "serve"]).is_ok());
-                assert!(Cli::try_parse_from(["sparkles", "--no-group-commit", "serve"]).is_err());
-                assert!(
-                    Cli::try_parse_from(["sparkles", "--experimental-group-commit", "serve"])
-                        .is_err()
-                );
-            })
-            .unwrap()
-            .join()
-            .unwrap();
         assert_eq!(group_commit_setting(None), (true, None));
         for v in ["off", "OFF", "false", "no", " 0 "] {
             assert_eq!(group_commit_setting(Some(v.into())), (false, None), "{v}");

@@ -10,13 +10,9 @@ pub(super) use crate::auth_test_support::{
     post_json_user, put_json_user, pw_hash, replace_declared_settings, sparql_csv_rows,
     sparql_post_json, t_etl, t_old, t_prom, tok, update_as, user_pw,
 };
-#[allow(unused_imports)]
 use axum::extract::ConnectInfo;
-#[allow(unused_imports)]
 use axum::http::HeaderMap;
-#[allow(unused_imports)]
 use base64::Engine;
-#[allow(unused_imports)]
 use sparkles_runtime::auth::{Auth, Peer, hash_password_with, token_hash};
 use std::sync::atomic::Ordering;
 
@@ -76,12 +72,10 @@ pub(super) fn auth_server() -> AuthServer {
     build(Fixture::default())
 }
 
-#[allow(dead_code)]
 pub(super) fn build_extra(extra: impl Into<String>) -> AuthServer {
     auth_test_support::build_extra_with(extra, open_state)
 }
 
-#[allow(dead_code)]
 pub(super) fn build_with_dataset(
     extra: impl Into<String>,
     ds_name: &str,
@@ -92,7 +86,6 @@ pub(super) fn build_with_dataset(
     auth_test_support::build_with_dataset_and(extra, ds_name, kind, data, format, open_state)
 }
 
-#[allow(dead_code)]
 pub(super) fn build_custom_auth(
     extra: impl Into<String>,
     opts: StoreOptions,

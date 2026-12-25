@@ -143,7 +143,6 @@ fn tree() -> Value {
         .name("api-cli-contract".into())
         .stack_size(crate::THREAD_STACK)
         .spawn(|| {
-            eprintln!("API CLI stage: constructing real definition");
             eprintln!("API CLI stage: building real definition");
             let command = crate::cli::command();
             eprintln!("API CLI stage: walking built definition");

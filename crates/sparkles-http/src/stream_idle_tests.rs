@@ -394,11 +394,6 @@ async fn cleanup_waits_for_the_real_producer_not_only_its_released_pool_grant() 
     );
     assert_eq!(busy_json["reason"], "concurrency");
     assert_eq!(busy_json["limitClass"], "query");
-    eprintln!(
-        "post-write pool_granted={} producer_finished={} busy_status={busy_status} headers={busy_headers:?} body={busy_body:?}",
-        s.state.catalog.pool().unwrap().granted(),
-        completion.finished()
-    );
     let premature_cleanup = {
         let mut cleanup = Box::pin(transfer_cleanup(&s, &completion));
         match futures_util::poll!(cleanup.as_mut()) {
@@ -420,9 +415,6 @@ async fn cleanup_waits_for_the_real_producer_not_only_its_released_pool_grant() 
         !after_write
             .timed_out
             .load(std::sync::atomic::Ordering::Relaxed)
-    );
-    eprintln!(
-        "cleanup_returned_before_release={premature_cleanup} producer_finished_after_release={finished} final_ask_status={after}"
     );
     assert!(
         !premature_cleanup,

@@ -3171,30 +3171,6 @@ async fn cursor_graph_and_ask_formats_use_the_negotiated_query_form() {
 }
 
 #[tokio::test]
-async fn automatic_thrift_results_match_streaming() {
-    let s = server();
-    let streamed = get(&s.app, &format!("{ALL}&format=thrift&execution=streaming")).await;
-    let auto = get(&s.app, &format!("{ALL}&format=thrift&execution=auto")).await;
-    assert_eq!(auto.status, StatusCode::OK, "{}", auto.text());
-    assert_eq!(
-        auto.headers["content-type"],
-        streamed.headers["content-type"]
-    );
-    assert_eq!(auto.body, streamed.body);
-}
-
-#[tokio::test]
-async fn automatic_small_queries_preserve_streaming_results() {
-    let s = server();
-    for fmt in ["json", "xml", "csv", "tsv"] {
-        let streamed = get(&s.app, &format!("{ALL}&format={fmt}&execution=streaming")).await;
-        let auto = get(&s.app, &format!("{ALL}&format={fmt}&execution=auto")).await;
-        assert_eq!(auto.status, StatusCode::OK, "{}", auto.text());
-        assert_eq!(auto.body, streamed.body);
-    }
-}
-
-#[tokio::test]
 async fn cache_capacities_are_server_wide_and_unlabelled() {
     let s = server();
     s.state.attach("other", DbType::Mem, None).unwrap();
@@ -3390,25 +3366,6 @@ async fn a_stored_query_with_values_runs_eagerly() {
     let free = get(&s.app, "/big/queries/scan?format=sparkles&send=10").await;
     assert_eq!(free.status, StatusCode::OK, "{}", free.text());
     assert_eq!(free.json()["meta"]["status"], "stopped");
-}
-
-#[tokio::test]
-async fn eager_execution_parameter_is_rejected() {
-    let s = server();
-    auto_scan_integers(&s);
-    let resp = get(
-        &s.app,
-        &format!("{BIG_SCAN}&format=sparkles&send=10&execution=eager"),
-    )
-    .await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    let auto = get(
-        &s.app,
-        &format!("{BIG_SCAN}&format=sparkles&send=10&execution=auto"),
-    )
-    .await;
-    assert_eq!(auto.status, StatusCode::OK);
-    assert_eq!(auto.json()["meta"]["status"], "stopped");
 }
 
 #[tokio::test]

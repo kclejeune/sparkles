@@ -2419,8 +2419,6 @@ fn phase2_otlp_monotonic_continuation_clamps_dips_without_gen_change() {
 
 #[tokio::test]
 async fn phase2_otlp_concurrent_delete_and_promotion_never_drop_or_double_count() {
-    use std::sync::mpsc;
-
     // Part A: Collection paused inside `delete`'s `leaving` window via `delete_hook`.
     let dir = tempfile::tempdir().unwrap();
     let mut st = AppState::new(dir.path(), bulk_options(), Duration::from_secs(30)).unwrap();
@@ -3241,8 +3239,6 @@ async fn phase2_otlp_unscraped_named_eligible_delete_and_final_other_cache_count
 
 #[tokio::test]
 async fn phase2_otlp_restored_during_scrape_pruned_on_delete_pending_and_promotion() {
-    use std::sync::mpsc;
-
     let dir = tempfile::tempdir().unwrap();
     let mut st = AppState::new(
         dir.path(),
@@ -3977,8 +3973,6 @@ async fn check_successive_renames(cap: usize) {
 
 #[tokio::test]
 async fn phase2_otlp_failed_delete_promotion_conserves_published_pending_counters() {
-    use std::sync::mpsc;
-
     let dir = tempfile::tempdir().unwrap();
     let mut st = AppState::new(
         dir.path(),

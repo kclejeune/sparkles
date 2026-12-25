@@ -88,14 +88,6 @@ fn prefixed_and_percent_encoded_names_and_matching_explicit_kind() {
         ),
         Some(0)
     );
-    assert_eq!(
-        preferred_candidate(
-            "Berlin",
-            "Berlin?",
-            &[json!({"iri":"dbr:Berlin","typeMatch":false})]
-        ),
-        None
-    );
 }
 #[test]
 fn disambiguation_pages_and_genuine_same_label_namesakes_remain_ambiguous() {

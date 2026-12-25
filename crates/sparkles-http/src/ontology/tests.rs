@@ -2746,15 +2746,13 @@ async fn individual_pages_read_only_the_selected_branch_and_retained_revision() 
 async fn inferred_browse_materialization_sources_are_read_only_pinned_and_never_commit_cached() {
     let s = server();
     let ds = s._state.get("t").unwrap();
-    let outcome = ds
-        .dataset
+    ds.dataset
         .reasoning()
         .run(&sparkles::reasoning::ReasonRequest {
             profile: sparkles_reasoner::Profile::Rdfs,
             ..Default::default()
         })
         .unwrap();
-    let _ = outcome;
     let commit = ds.store.head_commit().seq;
     let uri = format!(
         "/$/ontology/t/hierarchy?inferences=true&at=commit:{commit}&iri={}",

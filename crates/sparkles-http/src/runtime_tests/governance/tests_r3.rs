@@ -1240,8 +1240,6 @@ async fn governance_file_versioning_stamps_format_two_for_journal_and_slot_bound
     s.st.governance.record_pending_forget("ds", did).unwrap();
     let raw: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(raw["format"], 2, "{raw}");
-    // Verify a format-1 reader rejects this file as unsupported (not malformed):
-    assert!(raw["format"].as_u64().unwrap() > 1);
     s.st.governance.clear_pending_forget(did).unwrap();
     let raw: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(raw["format"], 1, "{raw}");

@@ -250,7 +250,6 @@ fn answers_and_summarizes() {
     assert_eq!(reqs.len(), 2);
     let d = mock::prompt_of(&reqs[0]);
     assert!(d.contains("<data>") && d.contains("ex:memberOf"), "{d}");
-    // linking found the team's label
     assert!(out["usage"]["modelCalls"] == 2, "{out:#}");
     let sm = mock::prompt_of(&reqs[1]);
     assert!(

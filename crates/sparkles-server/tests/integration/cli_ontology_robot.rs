@@ -472,9 +472,8 @@ fn reason_names_the_triples_that_map_to_no_axiom() {
     );
     assert_eq!(direct.status.code(), Some(0), "{}", err(&direct));
     let direct: serde_json::Value = serde_json::from_str(&out(&direct)).unwrap();
-    for chain in [&["relax"][..], &["reason"][..], &["reduce"][..]] {
-        let mut args = vec!["ontology", chain[0], "-i", "u.ttl"];
-        args.extend(&chain[1..]);
+    for chain in ["relax", "reason", "reduce"] {
+        let mut args = vec!["ontology", chain, "-i", "u.ttl"];
         args.extend(["classify", "--assertions", "--format", "json"]);
         let o = sparkles(dir, &args);
         assert_eq!(o.status.code(), Some(0), "{chain:?}: {}", err(&o));
