@@ -20,6 +20,9 @@ sparkles-memory-import.workspace = true
 sparkles-fmt = { workspace = true, optional = true }
 sparkles-office = { workspace = true, optional = true }
 pdf-inspector = { version = "=1.25.2", default-features = false, optional = true }
+# The ONNX Runtime bindings under pdf-inspector's OCR, at the version and with the features
+# it uses, to load the runtime from a path without an environment variable.
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dynamic"], optional = true }
 oxrdf.workspace = true
 oxrdfio.workspace = true
 spargebra.workspace = true
@@ -45,6 +48,7 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
@@ -75,7 +79,7 @@ fmt = ["dep:sparkles-fmt", "sparkles-runtime/fmt", "sparkles-http/fmt", "sparkle
 graphql = ["sparkles-runtime/graphql", "sparkles-http/graphql", "sparkles-mcp/graphql"]
 memory = ["auth", "sparkles-mcp/memory"]
 pdf = ["dep:pdf-inspector"]
-pdf-ocr = ["pdf", "pdf-inspector/ocr"]
+pdf-ocr = ["pdf", "dep:ort", "pdf-inspector/ocr"]
 office = ["dep:sparkles-office"]
 
 [lints]

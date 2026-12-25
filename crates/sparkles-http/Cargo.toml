@@ -75,6 +75,9 @@ object_store = { workspace = true, features = ["fs"] }
 toml.workspace = true
 clap = { workspace = true, features = ["env"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix.workspace = true
+
 [features]
 default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "backup", "backup-encryption", "fmt", "tls", "graphql", "embed-local", "mapping-sqlite", "mapping-parquet"]
 mcp = ["sparkles-runtime/mcp"]

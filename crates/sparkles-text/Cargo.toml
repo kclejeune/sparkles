@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 serde.workspace = true
-scoped-tls-hkt = { version = "0.1.5", optional = true }
+scoped-tls-hkt = { workspace = true, optional = true }
 icu_segmenter = { workspace = true, optional = true }
 thiserror.workspace = true
 tantivy = { workspace = true, optional = true }
@@ -23,6 +23,11 @@ rustc-hash = { workspace = true, optional = true }
 encoding_rs = { version = "0.8", optional = true }
 sha2 = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
+
+# MoveFileExW, the publication without hard links. sparkles-core depends on this crate, so
+# its Windows helpers cannot be used here.
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [features]
 default = []

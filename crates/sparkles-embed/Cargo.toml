@@ -25,6 +25,7 @@ parking_lot.workspace = true
 # lowers the nice value of the inference threads
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

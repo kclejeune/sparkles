@@ -138,12 +138,25 @@ getrandom = "=0.4.3"
 tantivy = { version = "0.26.2", default-features = false, features = ["mmap", "stemmer", "stopwords", "lz4-compression"] }
 icu_segmenter = { version = "2.2", default-features = false, features = ["compiled_data"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
-nix = { version = "0.31.3", default-features = false }
+nix = { version = "0.31.3", default-features = false, features = ["resource"] }
 quick-xml = "0.37"
 quick_cache = "0.7.0"
 ipnet = "2"
 httpdate = "1"
 libc = "0.2"
+# Safe wrappers for the Unix system calls. On Linux the default backend issues raw system
+# calls, so a test that interposes libc adds `use-libc`, as sparkles-core's do.
+rustix = { version = "1", features = [
+    "event", "fs", "net", "param", "pipe", "process", "system", "termios", "thread", "time",
+] }
+windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security",
+    "Win32_Storage_FileSystem", "Win32_System_IO",
+] }
+# checked casts between plain numeric types, rows and bytes
+bytemuck = { version = "1.25", features = ["derive", "must_cast"] }
+# thread-local state borrowed for the length of a call
+scoped-tls-hkt = "0.1.5"
 levenshtein_automata = "0.2.1"
 # the formatter (crates/sparkles-fmt, `sparkles fmt`)
 unicode-width = "0.2"

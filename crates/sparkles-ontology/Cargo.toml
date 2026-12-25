@@ -10,6 +10,7 @@ repository.workspace = true
 oxilangtag.workspace = true
 oxiri.workspace = true
 oxrdf.workspace = true
+scoped-tls-hkt.workspace = true
 sparkles-budget.workspace = true
 
 [lints]

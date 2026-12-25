@@ -26,6 +26,10 @@ parking_lot.workspace = true
 rustc-hash.workspace = true
 hashbrown.workspace = true
 memmap2.workspace = true
+bytemuck.workspace = true
+scoped-tls-hkt.workspace = true
+zeroize.workspace = true
+chrono.workspace = true
 lz4_flex.workspace = true
 fsst-rs.workspace = true
 rayon.workspace = true
@@ -65,19 +69,21 @@ tantivy = { workspace = true, optional = true }
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security",
-    "Win32_Storage_FileSystem", "Win32_System_IO",
-] }
+windows-sys.workspace = true
 
 # statvfs: the free disk space a store keeps
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-rustix = { version = "1", features = ["fs"] }
+nix.workspace = true
+rustix.workspace = true
 
 # The power-loss recorder interposes libc. Raw Linux syscalls bypass LD_PRELOAD.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1", features = ["use-libc", "process"] }
+rustix = { workspace = true, features = ["use-libc"] }
+
+# mkfifo, for the tests that open a FIFO
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 # The engine's own integration tests use the test hooks of the `failpoints` feature, such
