@@ -119,10 +119,10 @@ jobs:
     steps:
       - if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with: {version: '10.34.5'}
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '24'
           cache: pnpm
@@ -130,10 +130,10 @@ jobs:
       - name: Check release tag matches package versions
         if: startsWith(github.ref, 'refs/tags/')
         run: node js/scripts/check-version.mjs "$GITHUB_REF_NAME"
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: { cache: false, rustflags: "" }
       # The addon's workspace shares the root target directory.
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST MBX
@@ -143,7 +143,7 @@ jobs:
       # mbx's object store keeps the crates' outputs by the hash of their inputs, so a crate
       # whose sources and dependencies did not change is not compiled again. Main pushes save
       # the store under the commit, and other runs restore the latest.
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: mbx-store
         with:
           path: &mbx-store |
@@ -178,21 +178,21 @@ jobs:
           mbx gc
           du -sh "$(dirname "$(mbx cache dir)")"
       - if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: *mbx-store
           key: ${{ steps.mbx-store.outputs.cache-primary-key }}
       - name: Test Node 24
         run: &node-tests node --test js/common/test/*.test.mjs js/client/test/*.test.mjs js/engine/test/*.test.mjs
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: {node-version: '22'}
       - name: Test Node 22
         run: *node-tests
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: {node-version: '26'}
       - name: Test Node 26
         run: *node-tests
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: {node-version: '24'}
       - name: Package native target
         run: node js/scripts/platforms.mjs
@@ -208,16 +208,16 @@ jobs:
           cp ../js/scripts/packed-smoke.mjs ../js/scripts/packed-types.mts .
           node packed-smoke.mjs
           node node_modules/typescript/bin/tsc --noEmit --strict --target es2023 --module nodenext packed-types.mts
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         if: runner.os != 'Windows'
       - run: bun js/scripts/runtime-smoke.mjs
         if: runner.os != 'Windows'
-      - uses: denoland/setup-deno@v2
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         if: runner.os != 'Windows'
         with: {deno-version: v2.x}
       - if: runner.os != 'Windows'
         run: deno run --allow-read --allow-write --allow-env --allow-sys --allow-ffi js/scripts/runtime-smoke.mjs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: node-${{ matrix.platform }}
           path: ${{ matrix.platform == 'linux-x64' && 'packed/sparkles-rdf-*.tgz' || 'packed/sparkles-rdf-engine-*-*.tgz' }}
@@ -234,17 +234,17 @@ jobs:
       # the tests only run this server, so it carries no debug information
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with: {version: '10.34.5'}
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '24'
           cache: pnpm
           cache-dependency-path: js/pnpm-lock.yaml
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: { cache: false, rustflags: "" }
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST MBX
@@ -262,12 +262,12 @@ jobs:
         env: &server-env
           SPARKLES_CLIENT_TEST_SERVER_BIN: ${{ github.workspace }}/target/debug/sparkles
         run: &server-test node --test js/client/test/server.test.mjs
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: {node-version: '22'}
       - name: Test Node 22
         env: *server-env
         run: *server-test
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: {node-version: '26'}
       - name: Test Node 26
         env: *server-env
@@ -284,10 +284,10 @@ jobs:
     # (releases) and fork pull requests use GitHub's runners.
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # Rustup and pnpm remain tool caches. The container installs its own toolchain, and its
       # Boxington builds in local mode into a store in the checkout, which starts empty.
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: musl-tools
         with:
           path: |
@@ -307,7 +307,7 @@ jobs:
         if: always()
         run: |
           if [ -d .cache ]; then sudo chown -R "$(id -u):$(id -g)" .cache; fi
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: github.ref == 'refs/heads/main' && steps.musl-tools.outputs.cache-hit != 'true'
         with:
           path: |
@@ -315,7 +315,7 @@ jobs:
             .cache/musl/rustup
             .cache/musl/pnpm
           key: ${{ steps.musl-tools.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: node-musl-${{ matrix.arch }}
           path: packed/sparkles-rdf-engine-linux-*-musl-*.tgz
@@ -326,16 +326,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {pattern: 'node-*', path: candidates}
       - run: python3 scripts/package_publish.py npm collect
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: {name: npm-candidates, path: dist, if-no-files-found: error}
 
+  # A package is published only after a clean scan of the commit's dependencies.
+  advisories:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/advisories.yml
+
   publish:
-    needs: [collect]
+    needs: [collect, advisories]
     if: github.event_name == 'push' && github.ref_type == 'tag' && vars.NPM_PUBLISH == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -349,16 +354,16 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {fetch-depth: 0, persist-credentials: false}
       - id: check
         run: |
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           python3 scripts/package_publish.py npm check >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {name: npm-candidates, path: dist}
       - run: (cd dist && sha256sum --check --strict SHA256SUMS)
-      - uses: actions/attest@v4
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         id: provenance
         with: {subject-path: 'dist/*'}
       - name: Verify the source of every candidate
@@ -371,13 +376,13 @@ jobs:
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/node-packages.yml" --bundle "$BUNDLE"
           done
           cp "$BUNDLE" SHA256SUMS.sigstore.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: npm-provenance-${{ github.run_attempt }}
           path: |
             dist/SHA256SUMS
             SHA256SUMS.sigstore.json
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: {node-version: '24', registry-url: 'https://registry.npmjs.org'}
       - run: npm install --global npm@11.6.2
       - name: Publish missing native packages before the engine
@@ -408,7 +413,7 @@ jobs:
       actions: write
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
           sparse-checkout: scripts/gha-cache-prune.py

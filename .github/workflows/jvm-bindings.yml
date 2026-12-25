@@ -107,16 +107,16 @@ jobs:
     steps:
       - if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with: { distribution: microsoft, java-version: "17" }
       # saves Gradle's caches from main only, by default
-      - uses: gradle/actions/setup-gradle@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: { cache: false, rustflags: "" }
       # The library's workspace shares the root target directory. The cleanup before a save
       # keeps that workspace's dependencies.
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           env-vars: &rust-cache-env CARGO CC CFLAGS CXX CMAKE RUST MBX
@@ -126,7 +126,7 @@ jobs:
       # mbx's object store keeps the crates' outputs by the hash of their inputs, so a crate
       # whose sources and dependencies did not change is not compiled again. Main pushes save
       # the store under the commit, and other runs restore the latest.
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: mbx-store
         with:
           path: &mbx-store |
@@ -165,7 +165,7 @@ jobs:
           mbx gc
           du -sh "$(dirname "$(mbx cache dir)")"
       - if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: *mbx-store
           key: ${{ steps.mbx-store.outputs.cache-primary-key }}
@@ -185,7 +185,7 @@ jobs:
             library="target/$dir/libsparkles_ffi.dylib"
           fi
           cp "$library" "dist/${{ matrix.platform }}/"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: jvm-native-${{ matrix.platform }}
           path: dist/
@@ -201,34 +201,34 @@ jobs:
     # requests use GitHub's runner.
     runs-on: ${{ !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with: { distribution: temurin, java-version: "17" }
       # saves Gradle's caches from main only, by default
-      - uses: gradle/actions/setup-gradle@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: { cache: false, rustflags: "" }
       # the Linux x86_64 dev natives' caches, which hold the dev bindings generator
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           env-vars: *rust-cache-env
           workspaces: crates/sparkles-ffi -> ../../target
           shared-key: jvm-linux-x86_64-dev
           save-if: false
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: *mbx-store
           key: mbx-store-jvm-linux-x86_64-dev-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: mbx-store-jvm-linux-x86_64-dev-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add the native
       # libraries to the saved store
-      - uses: jdx/mr-boxington-action@v1.7.3
+      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
         with:
           backend: local
           version: 1.29.1
           cache-links: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { pattern: "jvm-native-*", path: target/jvm/natives, merge-multiple: true }
       - name: Generate bindings and assemble all-platform artifacts
         run: |
@@ -244,10 +244,10 @@ jobs:
           cd jvm
           ./gradlew --no-daemon --no-configuration-cache -Psparkles.nativeDir=../target/jvm/natives publish
           python3 ../scripts/package_publish.py maven collect --source build/maven-staging
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         with: {name: maven-candidates, path: jvm/dist, if-no-files-found: error}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: jvm-jars
           path: jvm/**/build/libs/*.jar
@@ -267,34 +267,34 @@ jobs:
           - { java: "17", jena: "5.6.0" }
           - { java: "21", jena: "6.2.0" }
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with: { distribution: temurin, java-version: "${{ matrix.java }}" }
       # saves Gradle's caches from main only, by default
-      - uses: gradle/actions/setup-gradle@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: { cache: false, rustflags: "" }
       # the Linux x86_64 dev natives' caches, which hold the dev bindings generator
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           env-vars: *rust-cache-env
           workspaces: crates/sparkles-ffi -> ../../target
           shared-key: jvm-linux-x86_64-dev
           save-if: false
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: *mbx-store
           key: mbx-store-jvm-linux-x86_64-dev-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: mbx-store-jvm-linux-x86_64-dev-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add the native
       # libraries to the saved store
-      - uses: jdx/mr-boxington-action@v1.7.3
+      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
         with:
           backend: local
           version: 1.29.1
           cache-links: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: jvm-native-linux-x86_64, path: target/jvm/natives }
       - run: |
           mbx build --locked --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target --features bindgen --bin uniffi-bindgen
@@ -309,8 +309,13 @@ jobs:
     uses: ./.github/workflows/package-smoke.yml
     with: {registry: staged}
 
+  # A package is published only after a clean scan of the commit's dependencies.
+  advisories:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/advisories.yml
+
   publish:
-    needs: [staged, compatibility]
+    needs: [staged, compatibility, advisories]
     if: github.event_name == 'push' && github.ref_type == 'tag' && vars.MAVEN_PUBLISH == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -324,16 +329,16 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {fetch-depth: 0, persist-credentials: false}
       - id: check
         run: |
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           python3 scripts/package_publish.py maven check >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {name: maven-candidates, path: dist}
       - run: (cd dist && sha256sum --check --strict SHA256SUMS)
-      - uses: actions/attest@v4
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         id: provenance
         with: {subject-path: 'dist/*'}
       - name: Verify the source of every candidate
@@ -346,13 +351,13 @@ jobs:
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/jvm-bindings.yml" --bundle "$BUNDLE"
           done
           cp "$BUNDLE" SHA256SUMS.sigstore.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: maven-provenance-${{ github.run_attempt }}
           path: |
             dist/SHA256SUMS
             SHA256SUMS.sigstore.json
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: github.run_attempt != '1'
         with: {pattern: 'central-deployment-*', path: receipts}
       - name: Sign and stage a user-managed Central bundle or reconcile an existing deployment
@@ -364,7 +369,7 @@ jobs:
           MAVEN_DEPLOYMENT_ID: ${{ vars.MAVEN_DEPLOYMENT_ID }}
           MAVEN_CONFIRMED_ABSENT: ${{ vars.MAVEN_CONFIRMED_ABSENT }}
         run: python3 scripts/package_publish.py maven publish
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && hashFiles('deployment.txt') != ''
         with:
           name: central-deployment-${{ github.run_attempt }}
@@ -384,7 +389,7 @@ jobs:
       actions: write
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
           sparse-checkout: scripts/gha-cache-prune.py

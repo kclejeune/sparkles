@@ -29,7 +29,7 @@ jobs:
     outputs:
       version: ${{ steps.select.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
       - id: select
         env:
@@ -75,7 +75,7 @@ jobs:
       NPM: ${{ inputs.registry == 'npm' || (inputs.registry == 'all' || !inputs.registry) && vars.NPM_PUBLISH == 'true' }}
       MAVEN: ${{ github.event_name != 'release' && (inputs.registry == 'maven' || inputs.registry == 'staged' || (inputs.registry == 'all' || !inputs.registry) && vars.MAVEN_PUBLISH == 'true') }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
           ref: ${{ inputs.registry == 'staged' && github.sha || format('refs/tags/v{0}', needs.select.outputs.version) }}
@@ -91,7 +91,7 @@ jobs:
           done
           EOF
       - if: env.PYPI == 'true'
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with: {python-version: '3.14'}
       - if: env.PYPI == 'true'
         run: |
@@ -103,7 +103,7 @@ jobs:
               python -m pip download --only-binary=:all: --no-deps "sparkles-rdf==$VERSION"
           fi
       - if: env.NPM == 'true'
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: {node-version: '24'}
       - if: env.NPM == 'true'
         run: |
@@ -117,7 +117,7 @@ jobs:
             npm pack --ignore-scripts --pack-destination alpine "@sparkles-rdf/engine-${TARGET%-gnu}-musl@$VERSION"
           fi
       - if: inputs.registry == 'staged'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {name: maven-candidates, path: installed/maven}
       - if: inputs.registry == 'staged'
         working-directory: installed/maven
@@ -170,7 +170,7 @@ jobs:
               sh -ec 'pip install --no-index ./*musllinux*.whl && python -I package-smoke.py'
           fi
       - if: env.PYPI == 'true' && matrix.target != 'win32-arm64-msvc'
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with: {python-version: '3.10'}
       - if: env.PYPI == 'true' && matrix.target != 'win32-arm64-msvc'
         run: |
@@ -192,32 +192,32 @@ jobs:
                 node installed-smoke.mjs'
           fi
       - if: env.NPM == 'true'
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: {node-version: '22'}
       - if: env.NPM == 'true'
         run: node installed/installed-smoke.mjs
       - if: env.NPM == 'true'
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: {node-version: '26'}
       - if: env.NPM == 'true'
         run: node installed/installed-smoke.mjs
       - if: env.NPM == 'true' && runner.os != 'Windows'
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - if: env.NPM == 'true' && runner.os != 'Windows'
         run: bun installed/installed-smoke.mjs
       - if: env.NPM == 'true' && runner.os != 'Windows'
-        uses: denoland/setup-deno@v2
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with: {deno-version: v2.x}
       - if: env.NPM == 'true' && runner.os != 'Windows'
         working-directory: installed
         run: deno run --allow-read --allow-write --allow-env --allow-sys --allow-ffi installed-smoke.mjs
       - if: env.MAVEN == 'true'
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with: {distribution: microsoft, java-version: '17'}
       - if: env.MAVEN == 'true'
         run: &jena ./jvm/gradlew --no-daemon -p jvm/release-smoke -PverifiedRepo=../../installed/maven/verified -PsmokeVersion="$VERSION" run
       - if: env.MAVEN == 'true'
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with: {distribution: microsoft, java-version: '21'}
       - if: env.MAVEN == 'true'
         run: *jena

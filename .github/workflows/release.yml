@@ -27,7 +27,7 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       publish: ${{ steps.check.outputs.publish }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {fetch-depth: 0, persist-credentials: false}
       - id: check
         env:
@@ -79,18 +79,18 @@ jobs:
       VERSION: ${{ needs.preflight.outputs.version }}
       IMAGE: ${{ matrix.registry == 'docker.io' && format('docker.io/{0}', vars.DOCKERHUB_IMAGE) || format('ghcr.io/{0}', github.repository) }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {fetch-depth: 0, persist-credentials: false}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {pattern: 'server-images-*', path: images, merge-multiple: true}
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - run: sudo apt-get update && sudo apt-get install -y skopeo
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         if: matrix.registry == 'docker.io'
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         if: matrix.registry == 'ghcr.io'
         with:
           registry: ghcr.io
@@ -98,7 +98,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: index
         run: python3 scripts/server_publish.py "$IMAGE" "$VERSION" --publish images --output "$GITHUB_OUTPUT" ${{ matrix.variant == 'ocr' && '--ocr' || '' }}
-      - uses: actions/attest@v4
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.index.outputs.digest }}
@@ -124,14 +124,14 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.preflight.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {name: server-distributions, path: dist}
       - run: |
           python3 scripts/server_preflight.py release "$GITHUB_REF_NAME" > notes.md
           (cd dist && sha256sum --check --strict SHA256SUMS)
-      - uses: actions/attest@v4
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         id: provenance
         with:
           subject-path: dist/*
@@ -143,7 +143,7 @@ jobs:
             gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" --bundle "$BUNDLE"
           done
           cp "$BUNDLE" dist/SHA256SUMS.sigstore.json
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -158,7 +158,7 @@ jobs:
             helm pull "$chart/sparkles" --version "$VERSION"
           fi
           cmp "sparkles-$VERSION.tgz" "dist/sparkles-$VERSION.tgz"
-      - uses: helm/kind-action@v1
+      - uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
         with: {install_only: true}
       - name: Exercise the published chart and image in kind
         run: |
@@ -217,19 +217,19 @@ jobs:
       VERSION: ${{ needs.installed.outputs.version }}
       IMAGE: ${{ matrix.registry == 'docker.io' && format('docker.io/{0}', vars.DOCKERHUB_IMAGE) || format('ghcr.io/{0}', github.repository) }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {pattern: 'tested-indexes-*', path: tested}
       - run: cmp tested/tested-indexes-rocky8/indexes.txt tested/tested-indexes-rocky8-arm64/indexes.txt
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - run: sudo apt-get update && sudo apt-get install -y skopeo
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         if: matrix.registry == 'docker.io'
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         if: matrix.registry == 'ghcr.io'
         with:
           registry: ghcr.io

@@ -79,7 +79,7 @@ jobs:
       CARGO_BUILD_JOBS: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}
       SPARKLES_ARTIFACT_BUILDER_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
       - name: Trust and check the container workspace before setup
         run: |
@@ -92,13 +92,13 @@ jobs:
         run: /opt/python/cp313-cp313/bin/python3 scripts/server_preflight.py capacity
       - name: Use the builder's Python 3.13
         run: echo /opt/python/cp313-cp313/bin >> "$GITHUB_PATH"
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: {cache: false, rustflags: ''}
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           install_args: node pnpm mr-boxington
       # local mode: no remote cache and no link cache
-      - uses: jdx/mr-boxington-action@v1.7.3
+      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
         with:
           backend: local
           version: 1.29.1
@@ -121,13 +121,13 @@ jobs:
           trap 'log_cgroup_memory After' EXIT
           log_cgroup_memory Before
           mise run server:artifact -- .artifacts/server-candidate
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: server-candidate-x86_64-unknown-linux-gnu
           path: .artifacts/server-candidate/*
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: server-ui
           path: ui/build/
@@ -146,12 +146,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {name: server-ui, path: ui/build}
       - run: scripts/ci-linux-artifact.sh server ${{ matrix.abi }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: server-candidate-${{ matrix.arch }}-unknown-linux-${{ matrix.abi }}
           path: .artifacts/server-${{ matrix.arch }}-unknown-linux-${{ matrix.abi }}/dist/*
@@ -172,9 +172,9 @@ jobs:
           - {runtime: alpine, target: x86_64-unknown-linux-musl, runner: ubuntu-24.04}
           - {runtime: alpine, target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: server-candidate-${{ matrix.target }}
           path: .artifacts/server-candidate
@@ -191,7 +191,7 @@ jobs:
             --archive ".artifacts/server-candidate/sparkles-$version-$TARGET.tar.gz" \
             --checksums .artifacts/server-candidate/SHA256SUMS --target "$TARGET" \
             --version "$version" --runtime "$RUNTIME" --out ".artifacts/smoke-$RUNTIME"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: installed-server-${{ matrix.runtime }}-${{ matrix.target }}
@@ -221,15 +221,15 @@ jobs:
     steps:
       - if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {name: server-ui, path: ui/build}
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with: {python-version: '3.13'}
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: {cache: false, rustflags: ''}
-      - uses: jdx/mr-boxington-action@v1.7.3
+      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
         with:
           backend: local
           version: 1.29.1
@@ -253,7 +253,7 @@ jobs:
           python scripts/server-installed-smoke.py --target "$TARGET" --runtime native \
             --archive ".artifacts/dist/sparkles-$version-$TARGET.$extension" \
             --checksums .artifacts/dist/SHA256SUMS --version "$version" --out .artifacts/smoke
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: server-candidate-${{ matrix.target }}
           path: .artifacts/dist/*
@@ -264,12 +264,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {pattern: 'server-candidate-*', path: .artifacts/candidates}
       - run: python3 scripts/server_preflight.py collect .artifacts/candidates .artifacts/dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: server-distributions
           path: .artifacts/dist/*
@@ -287,13 +287,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: server-candidate-${{ matrix.target }}
           path: .artifacts/dist
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Build and test both image variants without publishing
         env:
           TARGET: ${{ matrix.target }}
@@ -313,7 +313,7 @@ jobs:
             skopeo copy "oci-archive:$file" "docker-daemon:sparkles:test$suffix"
             python3 scripts/server_image.py "sparkles:test$suffix" "$version" ${suffix:+--ocr}
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: server-images-${{ matrix.arch }}
           path: .artifacts/image-*.tar
@@ -325,9 +325,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
-      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
           extra-conf: |
             accept-flake-config = true
