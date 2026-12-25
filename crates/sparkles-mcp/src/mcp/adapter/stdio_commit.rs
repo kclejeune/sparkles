@@ -59,7 +59,7 @@ pub(super) struct StdioWriteJob {
 ///   IDs are rejected immediately with `-32600`.
 /// - **Bounded per-attempt wait across the unobservable syscall window
 ///   (`FINAL_COMMIT_IN_SYSCALL`)**: between storing `(attempt, IN_SYSCALL)` immediately
-///   before `libc::write(2)` and observing its return, userspace cannot distinguish
+///   before `write(2)` and observing its return, userspace cannot distinguish
 ///   pre-copy preemption from post-copy return preemption (where a conforming client has
 ///   already read `\n` and legitimately reused the ID, even if a shared FIFO writer has
 ///   since refilled the pipe). Admission binds the parked waiter to the specific `attempt`

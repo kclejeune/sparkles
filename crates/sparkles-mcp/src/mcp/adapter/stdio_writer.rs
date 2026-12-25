@@ -728,7 +728,7 @@ impl StdioWriterHandle {
                 }
             };
             // On an offloaded blocking descriptor (pipe/FIFO/TTY/file), the exact kernel
-            // copy point inside `libc::write(2)` is unobservable from userspace without
+            // copy point inside `write(2)` is unobservable from userspace without
             // mutating `O_NONBLOCK` on stdout's shared open file description. Wait up to
             // `commit_wait_timeout()` for this specific `write(2)` attempt to resolve so a
             // conforming sequential client that already read `\n` is not falsely rejected as
