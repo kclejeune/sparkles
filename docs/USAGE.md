@@ -7742,9 +7742,12 @@ Without `--config`, a command uses the configuration that
 `graphrag.defaultConfiguration` names. `graphrag.budget.tokensPerDay` caps the whole
 dataset, and `budget.tokensPerDay` of a configuration caps its share, so another
 configuration adds no spending. Each configuration needs a reports graph of its own under
-`urn:x-sparkles:graphrag:`. To rename a configuration, write it under the new name
+`urn:x-sparkles:graphrag:`. A build or refresh with `--config` is sent only to a server
+that confirms the configuration, since an older release ignores the option. To rename a configuration, write it under the new name
 together with the `id` that `sparkles settings` shows for it. Without the `id` the new
-name is a new configuration with no reports. Automatic refresh, Ask, the memory tools and
+name is a new configuration, and it is refused while it names a reports graph that holds
+the reports of another one. Dropping that graph discards its reports and frees it. After a
+change of `language`, the next `refresh` or `build` writes every report again. Automatic refresh, Ask, the memory tools and
 the web UI use the default configuration. The settings form of the web UI edits datasets
 with a single configuration only.
 

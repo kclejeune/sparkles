@@ -19363,6 +19363,20 @@ determines. The settings answer lists every configuration with its `name`, `id`,
 `id` is a rename and keeps its reports, reviews, build state and charges. The `revision`
 is a digest of the entry's content.
 
+A reports graph belongs to the configuration whose build wrote it, and the graph records
+that `id` as `gr:reportConfiguration`. A graph with reports and no such record belongs to
+`default`. A settings change that gives an enabled entry a graph with another
+configuration's reports is a `409` with `report-graph-conflict`. This covers a rename
+without the `id` and two entries that exchange their graphs. When the settings file or a
+restored file does the same, the entry reads as disabled, its reports are unavailable, and
+`build` and `refresh` answer the same `409`. The status names the owner to a dataset admin.
+`DROP GRAPH` by a writer without graph or triple restrictions discards the reports and
+frees the graph.
+
+A `refresh` keeps the reports whose facts did not change, except those whose text is in
+another language than `language`, which it writes again as `unreviewed`. A change of
+`language` alone does not start an automatic refresh.
+
 The dataset's `budget.tokensPerDay` bounds all configurations together, and an entry's
 `budget.tokensPerDay` bounds its own part. The lower `tokensPerBuild` of the two applies.
 A reservation has to fit every cap before a request is sent. The status gives an admin
@@ -19385,7 +19399,8 @@ for the default configuration, and no other one takes its place. Answers hold th
 `POST /$/graphrag/{ds}/migrate` needs `admin` and writes the single form as the named one
 with the configuration `default`. It calls no model and changes no report, build state or
 charge. It answers `"migrated": false` when the configurations are named already. A
-running GraphRAG task is a `409`, and so are settings that the settings file declares, with
+queued or running GraphRAG task is a `409`, and no task starts while the settings are
+written. So are settings that the settings file declares, with
 the code `declared-settings`.
 
 In the named form, reading the `graphrag` settings needs `admin` on the dataset, and

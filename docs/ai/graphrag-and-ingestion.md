@@ -38,7 +38,7 @@ Global Ask runs map-reduce over reports (falling back to local SPARQL without re
 
 ### Report configurations
 
-A dataset can hold several named report configurations for audiences with different access. Each one has its own principal, projection, reports graph, language, build state and review history. All of them charge one daily token budget. `defaultConfiguration` names the one that a request without a selection reads, and a caller who may not read it gets no other one in its place. A configuration that is hidden from a caller answers as one that does not exist.
+A dataset can hold several named report configurations for audiences with different access. Each one has its own principal, projection, reports graph, language, build state and review history. All of them charge one daily token budget. `defaultConfiguration` names the one that a request without a selection reads, and a caller who may not read it gets no other one in its place. A configuration that is hidden from a caller answers as one that does not exist. A reports graph stays with the configuration that wrote it, so a settings change cannot show one configuration's reports and reviews as another one's.
 
 The `/$/graphrag/{ds}` routes take `?config=NAME` and `sparkles graphrag` takes `--config` ([USAGE.md](../USAGE.md#report-configurations), [spec](../specs/C22b-report-configurations.md)). Ask, the MCP tools, memory briefs, the review inbox, the UI and automatic refresh use the default configuration. Backups do not contain report configurations.
 

@@ -250,6 +250,29 @@ Each configuration has its own build state, hierarchy, community identities and 
 history. Footprints are named by their content, so two reports graphs may share one, and
 removing it from one graph keeps it for the other.
 
+A reports graph names the configuration whose reports it holds. Every commit of a build
+writes `<G> gr:reportConfiguration "UUID"` into the graph, together with the reports. The
+identity `default` writes no such statement, so its graph is unchanged, and a graph with
+disclosure links and no owner belongs to it. A settings write that gives an enabled
+configuration another one's graph is refused with `409 report-graph-conflict`. Settings
+that reach that state without a request, such as through the settings file, read as
+disabled for that configuration, so nothing lists, reviews, answers from or builds over
+the other one's reports. The record is part of the data, so a copy of the reports carries
+it. Dropping the graph frees it.
+
+A refresh writes a report again when the language of its text is not the configured one,
+because no fact shows that change. The levels, the resolution and the smallest community
+act through the membership, and the projection, the principal and the largest number of
+facts act through the facts, which the refresh compares already.
+
+Migration checks for an active task and replaces the settings under the lock that admits
+GraphRAG tasks. A task admitted first refuses the migration. A task admitted after it
+reads its configuration again by identity and runs with the named one.
+
+`sparkles graphrag build` and `refresh` with `--config` first read the status and send
+the run only when the answer names that configuration, since releases before this item
+ignore the parameter.
+
 Every run reserves against its build cap, its configuration's daily cap and the dataset's
 daily cap in one operation on the dataset's ledger. The configuration dimension is a
 division of the dataset's total. What the single form spent belongs to the configuration
@@ -260,8 +283,9 @@ division of the dataset's total. What the single form spent belongs to the confi
 - **Identities are derived instead of stored by the server.** An entry without an `id`
   has the UUID computed from its name, which gives every server and restart the same one
   and lets a settings file declare configurations. A rename therefore has to state the
-  `id` that the settings API returned. A rename without it creates a configuration with
-  a new identity and an empty state.
+  `id` that the settings API returned. A rename without it is a configuration with a new
+  identity and an empty state, and it is refused while it keeps a reports graph that has
+  reports.
 - **The revision is a content digest.** It is recorded in tasks and in the build state.
   Earlier revisions of the settings are not kept.
 - **Migration replaces one file.** The configuration `default` keeps
@@ -292,7 +316,10 @@ division of the dataset's total. What the single form spent belongs to the confi
 
 ### Tests
 
-Tests with stub providers cover A1 to A5, and A10 for identities and review histories.
+Tests with stub providers cover A1 to A5, and A10 for identities and review histories,
+including renames without an `id`, exchanged graphs and settings stored without a request.
+Others cover a change of language, both orders of a migration and a build, and a command
+with `--config` against a server that ignores it.
 A6 and A7 rest on the guard of C22, whose tests run per reports graph. A8 is covered as
 the refusal of unknown versions and the single settings replacement, without a
 crash-injection test. The part of A9 about restores waits for the backup work above.

@@ -1117,6 +1117,11 @@
   them share the dataset's daily token budget. The `/$/graphrag/{ds}` routes take
   `?config=NAME`, `sparkles graphrag` takes `--config`, and `sparkles graphrag migrate`
   names the configuration of an existing dataset without a model call.
+- **Owned reports graphs.** A reports graph records the configuration that wrote it, and a
+  settings change that would show its reports as another configuration's is refused with
+  `409 report-graph-conflict`.
+- **Changed language.** A GraphRAG refresh now rewrites reports whose text is in another
+  language than the settings name, where it kept them before.
 - **Shared footprints.** Removing a report's unused disclosure footprint keeps it while
   another reports graph uses the same one.
 - **Format.** `graphrag.json` advances to format 2 for named configurations, the GraphRAG

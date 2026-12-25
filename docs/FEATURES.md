@@ -175,7 +175,7 @@ without calling a model.
 | Review claims | [Evidence records](ai/graphrag-and-ingestion.md#evidence-profile) tie each claim to a source at a fixed commit and track review decisions. |
 | Record when a claim held | [Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile) are separate from commit time. A [temporal query](API.md#temporal-select) selects the claims valid in a period. |
 | Ingest documents | [Document ingestion](ai/graphrag-and-ingestion.md#document-ingestion) extracts text for search and for fact extraction. |
-| Summarize a large graph | [GraphRAG reports](ai/graphrag-and-ingestion.md#community-reports-graphrag) describe communities and are marked stale when their evidence changes. |
+| Summarize a large graph | [GraphRAG reports](ai/graphrag-and-ingestion.md#community-reports-graphrag) describe communities and are marked stale when their evidence changes. [Named report configurations](ai/graphrag-and-ingestion.md#report-configurations) keep the reports of audiences with different access apart. |
 | Run work that survives a restart | [Durable jobs](ai/graphrag-and-ingestion.md#durable-jobs) run under the permissions of the user who submitted them. Workers use HTTP or an [embedded library](USAGE.md#running-durable-jobs). |
 | Keep a count current | A [maintained analysis](USAGE.md#maintained-analyses) stores a count with the commit it read and reports when its inputs have changed. |
 
