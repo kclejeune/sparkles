@@ -289,6 +289,12 @@ fn ocr_convert(
         PP_OCR_V6_SMALL, PdfiumRenderer, RenderOptions, fuse_ocr_pages, run_ocr_pages,
     };
     let fail = |m: String| Refusal::new("ocr-failed", 500, m);
+    // The first load in a process decides its ONNX Runtime, so this comes before the
+    // engine, which otherwise loads the one that ORT_DYLIB_PATH or the search path names.
+    // Dropping the builder leaves ONNX Runtime's environment at its defaults.
+    if let Some(lib) = &ocr.onnxruntime {
+        drop(ort::init_from(lib).map_err(|e| fail(format!("ONNX Runtime cannot be loaded: {e}")))?);
+    }
     let options = OcrOptions::new()
         .mode(OcrMode::Force)
         .model_directory(&ocr.models)

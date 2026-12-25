@@ -124,6 +124,9 @@ pub struct OcrArgs {}
 pub struct OcrConfig {
     pub models: std::path::PathBuf,
     pub pdfium: Option<std::path::PathBuf>,
+    /// The ONNX Runtime library. A conversion child is given it as `ORT_DYLIB_PATH` in
+    /// its own environment, and a conversion in this process loads it by its path.
+    pub onnxruntime: Option<std::path::PathBuf>,
 }
 
 /// A build without `pdf-ocr` has no OCR configuration.
@@ -132,21 +135,14 @@ pub struct OcrConfig {
 pub enum OcrConfig {}
 
 impl OcrArgs {
-    /// The OCR configuration, when OCR is configured. With an ONNX Runtime path, this
-    /// sets `ORT_DYLIB_PATH`, which ONNX Runtime's loader reads; call it before the
-    /// server starts its threads.
+    /// The OCR configuration, when OCR is configured.
     pub fn config(&self) -> Option<OcrConfig> {
         #[cfg(feature = "pdf-ocr")]
         {
-            let models = self.pdf_ocr_models.clone()?;
-            if let Some(lib) = &self.onnxruntime_lib {
-                // SAFETY: called while the process starts, before the runtime and the
-                // other threads that could read the environment exist
-                unsafe { std::env::set_var("ORT_DYLIB_PATH", lib) };
-            }
             Some(OcrConfig {
-                models,
+                models: self.pdf_ocr_models.clone()?,
                 pdfium: self.pdfium_lib.clone(),
+                onnxruntime: self.onnxruntime_lib.clone(),
             })
         }
         #[cfg(not(feature = "pdf-ocr"))]

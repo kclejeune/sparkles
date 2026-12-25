@@ -147,6 +147,54 @@ fn the_child_gets_no_secrets_from_the_environment() {
     assert!(!names.contains(&"ANTHROPIC_API_KEY"), "{names:?}");
 }
 
+/// Configuring an ONNX Runtime path while the OTEL exporters' threads run, in the order
+/// `serve` does it, leaves this process's environment as it was.
+#[cfg(all(feature = "pdf-ocr", feature = "otel"))]
+#[test]
+fn an_onnx_runtime_path_leaves_the_servers_environment_alone() {
+    use sparkles_assist::ingest::{IngestServeArgs, OcrArgs, Runtime};
+    use sparkles_runtime::otel;
+
+    let before: Vec<_> = std::env::vars_os().collect();
+    let guard = otel::init(&otel::Settings {
+        enabled: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(otel::describe(&guard).is_some(), "the exporters are off");
+    let lib = PathBuf::from("/nonexistent/libonnxruntime-configured.so");
+    let rt = Runtime::new(&IngestServeArgs {
+        ocr: OcrArgs {
+            pdf_ocr_models: Some("/nonexistent/models".into()),
+            pdfium_lib: None,
+            onnxruntime_lib: Some(lib.clone()),
+        },
+        ..Default::default()
+    });
+    let after: Vec<_> = std::env::vars_os().collect();
+    guard.shutdown();
+    assert_eq!(rt.pdf.ocr_config().unwrap().onnxruntime, Some(lib));
+    assert_eq!(before, after);
+}
+
+/// The conversion child gets the configured ONNX Runtime path in its own environment.
+#[cfg(feature = "pdf-ocr")]
+#[test]
+fn the_child_gets_the_configured_onnx_runtime() {
+    let lib = "/nonexistent/libonnxruntime-configured.so";
+    let ocr = sparkles_assist::ingest::OcrArgs {
+        pdf_ocr_models: Some("/nonexistent/models".into()),
+        pdfium_lib: None,
+        onnxruntime_lib: Some(lib.into()),
+    };
+    let before = std::env::var_os("ORT_DYLIB_PATH");
+    let o = options(Duration::from_secs(20), PdfRuntime::new(1, ocr.config()));
+    let iso = shell("printf 'ort=%s;' \"$ORT_DYLIB_PATH\" >&2; exit 9");
+    let r = run(&iso, JOB, b"", &o).unwrap_err().unwrap();
+    assert!(r.message.contains(&format!("ort={lib};")), "{}", r.message);
+    assert_eq!(std::env::var_os("ORT_DYLIB_PATH"), before);
+}
+
 #[test]
 fn the_child_bounds_what_its_threads_reserve() {
     let exe = binary();

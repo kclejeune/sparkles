@@ -254,6 +254,10 @@ pub fn run(iso: &Isolation, job: Job, bytes: &[u8], o: &Options) -> Result<Reply
         if let Some(p) = &c.pdfium {
             cmd.arg(OsString::from("pdfium=").tap_push(p));
         }
+        // set on the child only, over a value it would take from the server's environment
+        if let Some(p) = &c.onnxruntime {
+            cmd.env("ORT_DYLIB_PATH", p);
+        }
     }
     cmd.args(limit_args(iso.memory, left, ocr.is_none()));
     // the child leads a process group of its own, so that a kill at the deadline also
@@ -675,6 +679,8 @@ pub fn child_main(args: Vec<OsString>) -> i32 {
     let ocr = kv.get("ocr_models").map(|m| super::OcrConfig {
         models: PathBuf::from(m),
         pdfium: kv.get("pdfium").map(PathBuf::from),
+        // the parent put it in this process's environment, where the engine looks
+        onnxruntime: None,
     });
     #[cfg(not(feature = "pdf-ocr"))]
     let ocr: Option<super::OcrConfig> = None;

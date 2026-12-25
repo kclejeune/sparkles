@@ -699,6 +699,7 @@ fn ocr_without_models_fails() {
         Some(super::OcrConfig {
             models: dir.path().join("none"),
             pdfium: None,
+            onnxruntime: None,
         }),
     );
     let o = super::convert::Options {
@@ -713,6 +714,32 @@ fn ocr_without_models_fails() {
         super::convert::convert(&fixtures::scanned(), super::convert::Format::Pdf, &o).unwrap_err();
     assert_eq!(e.code, "ocr-failed", "{e:?}");
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+/// A conversion in this process loads ONNX Runtime from the configured path, without
+/// `ORT_DYLIB_PATH`.
+#[cfg(feature = "pdf-ocr")]
+#[test]
+fn ocr_in_process_loads_the_configured_onnx_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("libonnxruntime-missing.so");
+    let args = super::OcrArgs {
+        pdf_ocr_models: Some(dir.path().join("none")),
+        pdfium_lib: None,
+        onnxruntime_lib: Some(lib.clone()),
+    };
+    let o = super::convert::Options {
+        allow_partial: false,
+        max_input: super::convert::MAX_INPUT_BYTES,
+        max_text: super::convert::MAX_TEXT_BYTES,
+        deadline: std::time::Instant::now() + Duration::from_secs(30),
+        pdf: Arc::new(super::PdfRuntime::new(1, args.config())),
+        max_images: 0,
+    };
+    let e =
+        super::convert::convert(&fixtures::scanned(), super::convert::Format::Pdf, &o).unwrap_err();
+    assert_eq!(e.code, "ocr-failed", "{e:?}");
+    assert!(e.message.contains(lib.to_str().unwrap()), "{e:?}");
 }
 
 /// A56: a build without the `pdf` feature refuses a PDF.

@@ -353,6 +353,9 @@
   `memory brief --write` keeps existing files that are not UTF-8, the SHACLC writer
   reports literals with a base direction as not compact, and a Claude Code project search
   that stops early no longer retracts imported memory.
+- **OCR startup.** `--onnxruntime-lib` no longer writes `ORT_DYLIB_PATH` into the server's
+  environment while other threads may read it. The conversion child gets the variable in its
+  own environment, and `--convert-in-process` loads the library from its path.
 
 ### Read receipt contract
 
