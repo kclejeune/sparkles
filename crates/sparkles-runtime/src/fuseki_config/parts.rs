@@ -432,6 +432,24 @@ impl Converter<'_> {
         out
     }
 
+    /// The one value of `p`, if any. A second value is reported as unsupported at `place`
+    /// and none of them is used.
+    fn one<'g>(
+        &mut self,
+        g: &'g ConfigGraph,
+        s: &NamedOrBlankNode,
+        p: &str,
+        place: &str,
+    ) -> Option<&'g Term> {
+        match g.one(s, p) {
+            Ok(v) => v,
+            Err(e) => {
+                self.report.unsupported(place, e.to_string());
+                None
+            }
+        }
+    }
+
     /// `ja:RDFDataset` with a default graph and named graphs.
     pub(super) fn rdf_dataset(
         &mut self,
@@ -448,19 +466,17 @@ impl Converter<'_> {
         );
         let mut slots: Vec<(Option<String>, NamedOrBlankNode)> = Vec::new();
         for p in ["defaultGraph", "graph"] {
-            if let Some(m) = g.one(d, &ja(p)).ok().flatten().and_then(as_subject) {
+            if let Some(m) = self.one(g, d, &ja(p), place).and_then(as_subject) {
                 slots.push((None, m));
             }
         }
         for ng in g.objects(d, &ja("namedGraph")) {
             let Some(ng) = as_subject(ng) else { continue };
-            let name = g
-                .one(&ng, &ja("graphName"))
-                .ok()
-                .flatten()
+            let name = self
+                .one(g, &ng, &ja("graphName"), place)
                 .and_then(|t| iri(t).or(lexical(t)))
                 .map(String::from);
-            let model = g.one(&ng, &ja("graph")).ok().flatten().and_then(as_subject);
+            let model = self.one(g, &ng, &ja("graph"), place).and_then(as_subject);
             match (name, model) {
                 (Some(n), Some(m)) => slots.push((Some(n), m)),
                 _ => self

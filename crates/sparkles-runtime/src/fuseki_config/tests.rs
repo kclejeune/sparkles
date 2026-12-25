@@ -1077,3 +1077,60 @@ PREFIX ja:     <http://jena.hpl.hp.com/2005/11/Assembler#>
         assert!(!args(&plan_of(s, d)).contains("--service-cache-mgmt"));
     }
 }
+
+/// The plan of a configuration with `body` after the usual prefixes.
+fn plan_of(body: &str) -> Plan {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.ttl");
+    let text = format!(
+        "@prefix : <#> . @prefix fuseki: <http://jena.apache.org/fuseki#> .
+         @prefix ja: <http://jena.hpl.hp.com/2005/11/Assembler#> .
+         {body}"
+    );
+    std::fs::write(&path, text).unwrap();
+    plan_for(&[path], &UserSource::default(), Mode::Files).unwrap()
+}
+
+#[test]
+fn every_services_list_is_served() {
+    let service = |n: &str| {
+        format!(
+            ":{n} a fuseki:Service ; fuseki:name \"{n}\" ; fuseki:endpoint [ fuseki:operation fuseki:query ] ; fuseki:dataset [ a ja:MemoryDataset ] ."
+        )
+    };
+    let p = plan_of(&format!(
+        "[] a fuseki:Server ; fuseki:services ( :one ) , ( :two :one ) . {} {} {}",
+        service("one"),
+        service("two"),
+        service("unlisted")
+    ));
+    let mut names: Vec<&str> = p.datasets.iter().map(|d| d.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["one", "two"], "{}", p.report.text());
+}
+
+#[test]
+fn a_second_graph_of_a_dataset_is_reported() {
+    for (graphs, property) in [
+        ("ja:defaultGraph :m1 , :m2", "defaultGraph"),
+        (
+            "ja:namedGraph [ ja:graphName <urn:g1> , <urn:g2> ; ja:graph :m1 ]",
+            "graphName",
+        ),
+        (
+            "ja:namedGraph [ ja:graphName <urn:g1> ; ja:graph :m1 , :m2 ]",
+            "graph",
+        ),
+    ] {
+        let p = plan_of(&format!(
+            ":s a fuseki:Service ; fuseki:name \"d\" ; fuseki:endpoint [ fuseki:operation fuseki:query ] ; fuseki:dataset :d .
+             :d a ja:RDFDataset ; {graphs} .
+             :m1 a ja:MemoryModel . :m2 a ja:MemoryModel ."
+        ));
+        assert!(
+            has(&p, Kind::Unsupported, "more than one") && has(&p, Kind::Unsupported, property),
+            "{graphs}: {}",
+            p.report.text()
+        );
+    }
+}

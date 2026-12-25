@@ -219,9 +219,19 @@ impl Converter<'_> {
         if let Some((gi, s)) = &server {
             let g = &inputs.graphs[*gi];
             self.server_settings(g, s, &mut plan_server, &mut server_allowed);
-            if let Some(list) = g.one(s, &f("services")).ok().flatten() {
-                let members = g.list(list).unwrap_or_else(|| vec![list.clone()]);
-                listed = Some((*gi, members.iter().filter_map(as_subject).collect()));
+            // Fuseki serves the members of every fuseki:services list
+            let lists = g.objects(s, &f("services"));
+            if !lists.is_empty() {
+                let mut members: Vec<NamedOrBlankNode> = Vec::new();
+                for list in lists {
+                    let list = g.list(list).unwrap_or_else(|| vec![list.clone()]);
+                    for m in list.iter().filter_map(as_subject) {
+                        if !members.contains(&m) {
+                            members.push(m);
+                        }
+                    }
+                }
+                listed = Some((*gi, members));
             }
         }
 
