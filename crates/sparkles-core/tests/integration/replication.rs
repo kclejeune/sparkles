@@ -1393,6 +1393,53 @@ fn canonical_record_hash_and_commit_next_bnode_stable_across_writes_and_bulk_mod
     assert_eq!(decoded[0].record_hash, env3_copy.record_hash);
     assert_eq!(decoded[0].payload_hash, env3_stream.payload_hash);
 
+    // `record_hash` leaves the quads of a bulk commit out, so only `payloadHash` protects
+    // them: a changed quad, a dropped quad and a changed hash are each refused by it.
+    let payload_mismatch = |r: sparkles_core::Result<()>, what: &str| {
+        let err = r.expect_err(what);
+        assert!(
+            matches!(&err, Error::Diverged(m) if m.contains("payloadHash mismatch")),
+            "{what}: {err:?}"
+        );
+    };
+    let EnvelopeVariant::DataCommit(streamed) = &env3_stream.variant else {
+        panic!("a streamed bulk commit is a data commit");
+    };
+    let with_changes = |changes: Vec<(DiffOp, Quad)>| {
+        let mut env = env3_stream.clone();
+        env.variant = EnvelopeVariant::DataCommit(ReplicatedCommit {
+            changes,
+            ..streamed.clone()
+        });
+        env
+    };
+    let mut changed = streamed.changes.clone();
+    changed[0].1.object = Term::Literal(Literal::new_simple_literal("tampered"));
+    payload_mismatch(with_changes(changed).verify(), "changed quad");
+    let mut dropped = streamed.changes.clone();
+    dropped.pop().unwrap();
+    payload_mismatch(with_changes(dropped).verify(), "dropped quad");
+
+    let text = String::from_utf8(wire).unwrap();
+    let read = |text: &str| read_envelopes(text.as_bytes(), false, primary.dataset_id()).map(drop);
+    let hash = hex_encode(&env3_stream.payload_hash.unwrap());
+    let quad_changed = text.replace("bulk-val-2", "bulk-val-X");
+    assert_ne!(quad_changed, text);
+    payload_mismatch(read(&quad_changed), "changed quad on the wire");
+    let hash_changed = text.replace(&hash, &"00".repeat(32));
+    assert_ne!(hash_changed, text);
+    payload_mismatch(read(&hash_changed), "changed payloadHash on the wire");
+    // without the header nothing would protect the quads, so its absence is refused
+    let mut lines: Vec<&str> = text.lines().collect();
+    let all = lines.len();
+    lines.retain(|l| !l.starts_with("H payloadHash "));
+    assert_eq!(lines.len(), all - 1, "{text}");
+    let err = read(&format!("{}\n", lines.join("\n"))).unwrap_err();
+    assert!(
+        matches!(&err, Error::Corrupt(m) if m.contains("missing required payloadHash")),
+        "{err:?}"
+    );
+
     // Reopen preserves historical commit_next_bnode values.
     drop(primary);
     let reopened = Store::open(&db, opts).unwrap();
