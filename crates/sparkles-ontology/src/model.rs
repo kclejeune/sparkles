@@ -185,70 +185,51 @@ pub mod set_insert_hook {
         ClassExpression, DataProperty, DataRange, FacetRestriction, Individual, Literal,
         ObjectPropertyExpression,
     };
-    use std::cell::Cell;
     use std::cmp::Ordering;
 
-    pub struct Vtable {
-        pub cmp_ce: fn(*const (), &ClassExpression, &ClassExpression) -> Ordering,
-        pub cmp_dr: fn(*const (), &DataRange, &DataRange) -> Ordering,
-        pub cmp_dp: fn(*const (), &DataProperty, &DataProperty) -> Ordering,
-        pub cmp_facet: fn(*const (), &FacetRestriction, &FacetRestriction) -> Ordering,
-        pub cmp_ind: fn(*const (), &Individual, &Individual) -> Ordering,
-        pub cmp_lit: fn(*const (), &Literal, &Literal) -> Ordering,
-        pub cmp_ope:
-            fn(*const (), &ObjectPropertyExpression, &ObjectPropertyExpression) -> Ordering,
+    /// Orders two keys of one type in place of the key type's own `Ord`.
+    pub trait Comparator {
+        fn cmp_ce(&self, a: &ClassExpression, b: &ClassExpression) -> Ordering;
+        fn cmp_dr(&self, a: &DataRange, b: &DataRange) -> Ordering;
+        fn cmp_dp(&self, a: &DataProperty, b: &DataProperty) -> Ordering;
+        fn cmp_facet(&self, a: &FacetRestriction, b: &FacetRestriction) -> Ordering;
+        fn cmp_ind(&self, a: &Individual, b: &Individual) -> Ordering;
+        fn cmp_lit(&self, a: &Literal, b: &Literal) -> Ordering;
+        fn cmp_ope(&self, a: &ObjectPropertyExpression, b: &ObjectPropertyExpression) -> Ordering;
     }
 
-    pub struct Entry {
-        pub ctx: *const (),
-        pub vtable: &'static Vtable,
-    }
+    // Unset outside every scope, and `None` inside `suspend`.
+    scoped_tls_hkt::scoped_thread_local!(
+        static ACTIVE: for<'a> Option<&'a (dyn Comparator + 'a)>
+    );
 
-    thread_local! {
-        static ACTIVE: Cell<*const Entry> = const { Cell::new(std::ptr::null()) };
-    }
-
-    struct Restore(*const Entry);
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ACTIVE.set(self.0);
-        }
-    }
-
-    /// Run `f` with `entry` installed as the active comparator hook on the current thread,
+    /// Run `f` with `comparator` installed as the active hook on the current thread,
     /// restoring the previous hook on return or unwind.
-    ///
-    /// # Safety
-    /// `entry.ctx` must remain valid for any callback in `entry.vtable` invoked during `f`
-    /// on the current thread.
-    pub unsafe fn with_entry<R>(entry: &Entry, f: impl FnOnce() -> R) -> R {
-        let _restore = Restore(ACTIVE.replace(std::ptr::from_ref(entry)));
-        f()
+    pub fn with_comparator<R>(comparator: &dyn Comparator, f: impl FnOnce() -> R) -> R {
+        ACTIVE.set(Some(comparator), f)
     }
 
     /// Suspend any active comparator hook on the current thread for the duration of `f`,
     /// restoring the previous hook on return or unwind.
     pub fn suspend<R>(f: impl FnOnce() -> R) -> R {
-        let _restore = Restore(ACTIVE.replace(std::ptr::null()));
-        f()
+        ACTIVE.set(None, f)
     }
 
     #[inline]
     pub fn is_active() -> bool {
-        !ACTIVE.get().is_null()
+        ACTIVE.is_set() && ACTIVE.with(|hook| hook.is_some())
     }
 
-    pub trait HookedKey: Sized {
-        fn dispatch(entry: &Entry, a: &Self, b: &Self) -> Ordering;
+    pub(super) trait HookedKey: Sized {
+        fn dispatch(comparator: &dyn Comparator, a: &Self, b: &Self) -> Ordering;
     }
 
     macro_rules! impl_hooked_key {
-        ($($ty:ty => $field:ident),+ $(,)?) => {
+        ($($ty:ty => $method:ident),+ $(,)?) => {
             $(impl HookedKey for $ty {
                 #[inline]
-                fn dispatch(entry: &Entry, a: &Self, b: &Self) -> Ordering {
-                    (entry.vtable.$field)(entry.ctx, a, b)
+                fn dispatch(comparator: &dyn Comparator, a: &Self, b: &Self) -> Ordering {
+                    comparator.$method(a, b)
                 }
             })+
         };
@@ -264,16 +245,13 @@ pub mod set_insert_hook {
         ObjectPropertyExpression => cmp_ope,
     }
 
+    /// The order that the active hook gives, or `None` when the caller uses its own.
     #[inline]
     pub(super) fn compare<T: HookedKey>(a: &T, b: &T) -> Option<Ordering> {
-        let ptr = ACTIVE.get();
-        if ptr.is_null() {
+        if !ACTIVE.is_set() {
             return None;
         }
-        // SAFETY: non-null pointers are installed only via `with_entry` for the
-        // duration of an active lexical stack frame on this thread.
-        let entry = unsafe { &*ptr };
-        Some(T::dispatch(entry, a, b))
+        ACTIVE.with(|hook| hook.map(|comparator| T::dispatch(comparator, a, b)))
     }
 }
 
@@ -3848,77 +3826,81 @@ mod tests {
     fn set_insert_hook_nested_scopes_and_suspend_restore_outer_entry() {
         use std::cell::Cell;
 
-        fn cmp_tag<T>(ctx: *const (), _a: &T, _b: &T) -> Ordering {
-            // SAFETY: `ctx` points to a stack-local `Cell<usize>` alive for `with_entry`.
-            let counter = unsafe { &*ctx.cast::<Cell<usize>>() };
-            counter.set(counter.get() + 1);
-            Ordering::Equal
+        struct Tag(Cell<usize>);
+
+        macro_rules! tag_every_key {
+            ($($method:ident: $key:ty),+ $(,)?) => {
+                impl set_insert_hook::Comparator for Tag {
+                    $(fn $method(&self, _: &$key, _: &$key) -> Ordering {
+                        self.0.set(self.0.get() + 1);
+                        Ordering::Equal
+                    })+
+                }
+            };
         }
 
-        static VTABLE: set_insert_hook::Vtable = set_insert_hook::Vtable {
-            cmp_ce: cmp_tag::<ClassExpression>,
-            cmp_dr: cmp_tag::<DataRange>,
-            cmp_dp: cmp_tag::<DataProperty>,
-            cmp_facet: cmp_tag::<FacetRestriction>,
-            cmp_ind: cmp_tag::<Individual>,
-            cmp_lit: cmp_tag::<Literal>,
-            cmp_ope: cmp_tag::<ObjectPropertyExpression>,
-        };
+        tag_every_key! {
+            cmp_ce: ClassExpression,
+            cmp_dr: DataRange,
+            cmp_dp: DataProperty,
+            cmp_facet: FacetRestriction,
+            cmp_ind: Individual,
+            cmp_lit: Literal,
+            cmp_ope: ObjectPropertyExpression,
+        }
 
         let a = DataProperty::new("urn:a");
         let b = DataProperty::new("urn:b");
-        let outer_hits = Cell::new(0usize);
-        let inner_hits = Cell::new(0usize);
-        let outer = set_insert_hook::Entry {
-            ctx: std::ptr::from_ref(&outer_hits).cast(),
-            vtable: &VTABLE,
-        };
-        let inner = set_insert_hook::Entry {
-            ctx: std::ptr::from_ref(&inner_hits).cast(),
-            vtable: &VTABLE,
-        };
+        let outer = Tag(Cell::new(0));
+        let inner = Tag(Cell::new(0));
 
         assert!(!set_insert_hook::is_active());
         assert_eq!(a.cmp(&b), Ordering::Less);
 
-        // SAFETY: `outer_hits` and `inner_hits` outlive their respective `with_entry` calls.
-        unsafe {
-            set_insert_hook::with_entry(&outer, || {
-                assert!(set_insert_hook::is_active());
-                assert_eq!(a.cmp(&b), Ordering::Equal);
-                assert_eq!(outer_hits.get(), 1);
+        set_insert_hook::with_comparator(&outer, || {
+            assert!(set_insert_hook::is_active());
+            assert_eq!(a.cmp(&b), Ordering::Equal);
+            assert_eq!(outer.0.get(), 1);
 
-                set_insert_hook::suspend(|| {
-                    assert!(!set_insert_hook::is_active());
-                    assert_eq!(a.cmp(&b), Ordering::Less);
-                });
-                assert!(set_insert_hook::is_active());
-                assert_eq!(outer_hits.get(), 1);
-
-                set_insert_hook::with_entry(&inner, || {
-                    assert_eq!(a.cmp(&b), Ordering::Equal);
-                    assert_eq!(inner_hits.get(), 1);
-                    assert_eq!(outer_hits.get(), 1);
-                });
-
-                // Outer entry is restored after inner returns.
-                assert_eq!(a.cmp(&b), Ordering::Equal);
-                assert_eq!(outer_hits.get(), 2);
-
-                // Outer entry is also restored if an inner scope unwinds.
-                let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    set_insert_hook::with_entry(&inner, || {
-                        assert_eq!(a.cmp(&b), Ordering::Equal);
-                        panic!("inner scope unwind");
-                    });
-                }));
-                assert!(unwound.is_err());
-                assert_eq!(inner_hits.get(), 2);
-                assert!(set_insert_hook::is_active());
-                assert_eq!(a.cmp(&b), Ordering::Equal);
-                assert_eq!(outer_hits.get(), 3);
+            set_insert_hook::suspend(|| {
+                assert!(!set_insert_hook::is_active());
+                assert_eq!(a.cmp(&b), Ordering::Less);
             });
-        }
+            assert!(set_insert_hook::is_active());
+            assert_eq!(outer.0.get(), 1);
+
+            set_insert_hook::with_comparator(&inner, || {
+                assert_eq!(a.cmp(&b), Ordering::Equal);
+                assert_eq!(inner.0.get(), 1);
+                assert_eq!(outer.0.get(), 1);
+            });
+
+            // The hook also comes back when a suspended scope unwinds.
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                set_insert_hook::suspend(|| {
+                    panic!("suspended scope unwind");
+                });
+            }));
+            assert!(unwound.is_err());
+            assert!(set_insert_hook::is_active());
+
+            // Outer entry is restored after inner returns.
+            assert_eq!(a.cmp(&b), Ordering::Equal);
+            assert_eq!(outer.0.get(), 2);
+
+            // Outer entry is also restored if an inner scope unwinds.
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                set_insert_hook::with_comparator(&inner, || {
+                    assert_eq!(a.cmp(&b), Ordering::Equal);
+                    panic!("inner scope unwind");
+                });
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(inner.0.get(), 2);
+            assert!(set_insert_hook::is_active());
+            assert_eq!(a.cmp(&b), Ordering::Equal);
+            assert_eq!(outer.0.get(), 3);
+        });
 
         assert!(!set_insert_hook::is_active());
         assert_eq!(a.cmp(&b), Ordering::Less);

@@ -87,38 +87,45 @@ copy_set_keys! {
     ObjectPropertyExpression => cmp_ope_polled,
 }
 
-static SET_INSERT_VTABLE: set_insert_hook::Vtable = set_insert_hook::Vtable {
-    cmp_ce: compare_set_key::<ClassExpression>,
-    cmp_dr: compare_set_key::<DataRange>,
-    cmp_dp: compare_set_key::<DataProperty>,
-    cmp_facet: compare_set_key::<FacetRestriction>,
-    cmp_ind: compare_set_key::<Individual>,
-    cmp_lit: compare_set_key::<Literal>,
-    cmp_ope: compare_set_key::<ObjectPropertyExpression>,
-};
-
-#[cold]
-fn compare_set_key<T: CopySetKey>(pointer: *const (), a: &T, b: &T) -> Ordering {
-    // SAFETY: the only nonnull value comes from the current thread's
-    // insert_checked stack frame. Its comparison outlives the restoration
-    // guard, which resets the TLS even when insertion unwinds. The poll
-    // suspends this scope before calling user code, including reentrant Ord.
-    let control = unsafe { &*pointer.cast::<SetInsertComparison<'_>>() };
-    if control.stopped.get() {
-        return Ordering::Equal;
-    }
-    let mut steps = control.steps.get();
-    let order = a.cmp_for_insert(b, &mut steps, &control.budget);
-    control.steps.set(steps);
-    match order {
-        Ok(order) => order,
-        Err(_) => {
-            control.stopped.set(true);
-            // Finish this insertion as a duplicate. The caller discards the
-            // private set immediately after the error, before it can escape.
-            Ordering::Equal
+impl SetInsertComparison<'_> {
+    #[cold]
+    fn compare<T: CopySetKey>(&self, a: &T, b: &T) -> Ordering {
+        if self.stopped.get() {
+            return Ordering::Equal;
+        }
+        let mut steps = self.steps.get();
+        let order = a.cmp_for_insert(b, &mut steps, &self.budget);
+        self.steps.set(steps);
+        match order {
+            Ok(order) => order,
+            Err(_) => {
+                self.stopped.set(true);
+                // Finish this insertion as a duplicate. The caller discards the
+                // private set immediately after the error, before it can escape.
+                Ordering::Equal
+            }
         }
     }
+}
+
+macro_rules! polled_comparator {
+    ($($method:ident: $key:ty),+ $(,)?) => {
+        impl set_insert_hook::Comparator for SetInsertComparison<'_> {
+            $(fn $method(&self, a: &$key, b: &$key) -> Ordering {
+                self.compare(a, b)
+            })+
+        }
+    };
+}
+
+polled_comparator! {
+    cmp_ce: ClassExpression,
+    cmp_dr: DataRange,
+    cmp_dp: DataProperty,
+    cmp_facet: FacetRestriction,
+    cmp_ind: Individual,
+    cmp_lit: Literal,
+    cmp_ope: ObjectPropertyExpression,
 }
 
 pub(super) fn insert_checked<T: CopySetKey, E>(
@@ -143,17 +150,9 @@ pub(super) fn insert_checked<T: CopySetKey, E>(
         steps: Cell::new(*steps),
         stopped: Cell::new(false),
     };
-    let entry = set_insert_hook::Entry {
-        ctx: std::ptr::from_ref(&compare).cast(),
-        vtable: &SET_INSERT_VTABLE,
-    };
-    // SAFETY: `compare` outlives `with_entry` and is only accessed on this thread
-    // while `set.insert(value)` runs.
-    unsafe {
-        set_insert_hook::with_entry(&entry, || {
-            set.insert(value);
-        });
-    }
+    set_insert_hook::with_comparator(&compare, || {
+        set.insert(value);
+    });
     *steps = compare.steps.get();
     error.into_inner().map_or(Ok(()), Err)
 }
@@ -180,6 +179,30 @@ fn checked_set_insert_suspends_polling_for_reentrant_ordering_and_restores_scope
     assert!(!set_insert_hook::is_active());
     assert!(set.insert(second));
     assert_eq!(set.len(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_set_insert_returns_its_error_polls_no_more_and_removes_the_hook() {
+    let prefix = String::from("urn:") + &"x".repeat(256 * 1024);
+    let first = DataProperty::new(format!("{prefix}a"));
+    let second = DataProperty::new(format!("{prefix}b"));
+    let third = DataProperty::new(format!("{prefix}c"));
+    let mut set = BTreeSet::from([first.clone(), second.clone()]);
+    let mut polls = 0usize;
+
+    let result = insert_checked(&mut set, third.clone(), &mut 0, || {
+        polls += 1;
+        Err("cancelled")
+    });
+
+    assert_eq!(result, Err("cancelled"));
+    assert_eq!(polls, 1, "a stopped insertion must not poll again");
+    assert_eq!(set.len(), 2);
+    assert!(!set_insert_hook::is_active());
+    // The normal order is back in force.
+    assert!(second < third);
+    assert!(set.insert(third));
 }
 
 #[cfg(test)]
