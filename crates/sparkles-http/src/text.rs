@@ -53,11 +53,30 @@ pub(super) async fn text_enable(
     };
     task_start_check(&st, Some("text-rebuild"), &name)?;
     let task = st.start_task("text-rebuild", &name, move |h| {
-        h.progress(0.1, "building the full-text index");
-        let s = ds.dataset.indexes().text().enable(cfg)?;
+        let s = build_text(h, &ds, "building the full-text index", |text| {
+            text.enable(cfg)
+        })?;
         Ok(format!("full-text index: {} documents", s.docs))
     });
     Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+}
+
+/// Run `build`, whose progress becomes that of task `h` in phase `what`.
+#[cfg(feature = "text")]
+fn build_text(
+    h: &sparkles_runtime::state::TaskHandle,
+    ds: &sparkles_runtime::state::Dataset,
+    what: &str,
+    build: impl FnOnce(&sparkles::handles::TextIndex) -> sparkles::Result<sparkles::text::TextStatus>,
+) -> sparkles::Result<sparkles::text::TextStatus> {
+    let text = ds.dataset.indexes().text();
+    h.progress(0.0, what);
+    let sampled = text.clone();
+    sparkles::progress::observed(
+        || build(&text),
+        move || sampled.build_progress(),
+        |p| h.measured(p, what),
+    )
 }
 
 #[cfg(feature = "text")]
@@ -90,8 +109,9 @@ pub(super) async fn text_rebuild(State(st): St, Path(name): Path<String>) -> Api
     }
     task_start_check(&st, Some("text-rebuild"), &name)?;
     let task = st.start_task("text-rebuild", &name, move |h| {
-        h.progress(0.1, "rebuilding the full-text index");
-        let s = ds.dataset.indexes().text().rebuild()?;
+        let s = build_text(h, &ds, "rebuilding the full-text index", |text| {
+            text.rebuild()
+        })?;
         Ok(format!("full-text index: {} documents", s.docs))
     });
     Ok((StatusCode::ACCEPTED, Json(task)).into_response())

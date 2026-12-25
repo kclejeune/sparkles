@@ -134,7 +134,6 @@ pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiRes
     let id = st.next_task_id();
     let task = st.start_task_opts(id, "backup", &name, None, true, move |h| {
         let ctl = h.control();
-        ctl.progress.report(0.1, "writing N-Quads");
         let t = std::time::Instant::now();
         let ts = sparkles::builder::now_rfc3339().replace(':', "-");
         let at_part = if historical {
@@ -156,7 +155,7 @@ pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiRes
         };
         let written = (|| -> sparkles::Result<()> {
             let mut w = codec.writer(out, level, threads)?;
-            sparkles::store::dump_snapshot(&snap.without_cache_fill(), &mut w)?;
+            sparkles::store::dump_snapshot_with(&snap.without_cache_fill(), &mut w, &ctl)?;
             w.finish()?;
             Ok(())
         })();

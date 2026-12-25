@@ -71,6 +71,16 @@ impl TextIndex {
         None
     }
 
+    /// The part of a running build that is done, in `[0, 1]`, or `None` when no build
+    /// runs. [`enable`](Self::enable) and [`rebuild`](Self::rebuild) wait for the build, so
+    /// another thread reads this, as [`observed`](crate::progress::observed) does.
+    pub fn build_progress(&self) -> Option<f32> {
+        #[cfg(feature = "text")]
+        return self.ds.store().text_build_progress();
+        #[cfg(not(feature = "text"))]
+        None
+    }
+
     /// Whether the index is enabled, which costs less than its
     /// [`status`](Self::status).
     pub fn enabled(&self) -> bool {
@@ -379,6 +389,12 @@ impl VectorIndexes {
         self.ds.store().rebuild_vector_index(name)
     }
 
+    /// The part of index `name`'s running build that is done, in `[0, 1]`, or `None` when
+    /// no build runs.
+    pub fn build_progress(&self, name: &str) -> Option<f32> {
+        self.get(name)?.progress
+    }
+
     /// Block until index `name`'s build ends, and return its status.
     pub fn wait(&self, name: &str) -> Option<VectorIndexStatus> {
         self.ds.store().wait_vector_index(name)
@@ -484,6 +500,13 @@ impl GeoIndex {
     /// Its status, or `None` when it is not enabled.
     pub fn status(&self) -> Option<GeoStatus> {
         self.ds.store().geo_status()
+    }
+
+    /// The part of the running build that is done, in `[0, 1]`, or of the last one when
+    /// none runs. It also follows a rebuild that the previous index still serves queries
+    /// during, which the status reports as `ready`.
+    pub fn build_progress(&self) -> Option<f32> {
+        self.ds.store().geo_build_progress()
     }
 
     /// Whether the index is enabled.

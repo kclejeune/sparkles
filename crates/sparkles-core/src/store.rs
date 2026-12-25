@@ -8507,6 +8507,18 @@ impl Store {
         pending.map(|job| job.status(snap.commit))
     }
 
+    /// The part of a running full-text build that is done, in `[0, 1]`: of
+    /// [`enable_text`](Self::enable_text), of [`rebuild_text`](Self::rebuild_text) or of
+    /// a recovery. `None` when none of them runs.
+    #[cfg(feature = "text")]
+    pub fn text_build_progress(&self) -> Option<f32> {
+        let recovery = self.text_recovery.load_full();
+        match recovery.filter(|job| job.pending()) {
+            Some(job) => Some(job.progress()),
+            None => self.text.load().as_ref()?.rebuild_progress(),
+        }
+    }
+
     /// Whether full-text search is enabled.
     pub fn text_enabled(&self) -> bool {
         #[cfg(feature = "text")]
@@ -12871,6 +12883,21 @@ impl Store {
         level: Option<Level>,
         threads: usize,
     ) -> Result<PathBuf> {
+        let ctl = crate::task::Control::none();
+        self.backup_controlled(dir, name, codec, level, threads, &ctl)
+    }
+
+    /// [`backup_with`](Self::backup_with), reporting the quads written to `ctl`, which can
+    /// also stop it.
+    pub fn backup_controlled(
+        &self,
+        dir: &Path,
+        name: &str,
+        codec: Codec,
+        level: Option<Level>,
+        threads: usize,
+        ctl: &crate::task::Control,
+    ) -> Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
         let ts = crate::builder::now_rfc3339().replace(':', "-");
         let path = dir.join(format!("{name}_{ts}.nq{}", codec.extension()));
@@ -12878,7 +12905,7 @@ impl Store {
             .prefix(".backup-")
             .tempfile_in(dir)?;
         let mut w = codec.writer(BufWriter::new(tmp.as_file()), level, threads)?;
-        self.dump_nquads(&mut w)?;
+        dump_snapshot_with(&self.snapshot().without_cache_fill(), &mut w, ctl)?;
         w.finish()?;
         tmp.as_file().sync_all()?;
         tmp.persist(&path).map_err(|e| Error::Io(e.error))?;
@@ -16177,9 +16204,38 @@ pub fn valid_prefix_name(p: &str) -> bool {
 /// Write the quads of `snap` as N-Quads.
 #[doc(hidden)]
 pub fn dump_snapshot(snap: &Snapshot, w: impl Write) -> Result<u64> {
+    dump_snapshot_with(snap, w, &crate::task::Control::none())
+}
+
+/// Quads between two reports of a dump and two checks of its control.
+const DUMP_REPORT_QUADS: u64 = 65_536;
+
+/// [`dump_snapshot`], reporting the quads written to `ctl`, which can also stop it.
+#[doc(hidden)]
+pub fn dump_snapshot_with(
+    snap: &Snapshot,
+    w: impl Write,
+    ctl: &crate::task::Control,
+) -> Result<u64> {
+    let total = snap.len();
+    let report = |seen: u64| {
+        if ctl.progress.is_some() {
+            ctl.progress.report(
+                seen as f32 / total.max(1) as f32,
+                &crate::task::counted("writing quads", seen, total, "quads"),
+            );
+        }
+    };
+    ctl.check()?;
+    report(0);
     let mut ser = oxttl::NQuadsSerializer::new().for_writer(w);
-    let mut n = 0;
+    let (mut n, mut seen) = (0, 0u64);
     snap.for_each_quad(|q| {
+        seen += 1;
+        if seen.is_multiple_of(DUMP_REPORT_QUADS) {
+            ctl.check()?;
+            report(seen);
+        }
         if let Some(quad) = snap.quad_to_terms(q) {
             ser.serialize_quad(&quad)?;
             n += 1;

@@ -280,6 +280,8 @@ fn build_task(
             }
         },
         move |t| {
+            // The evaluation of a view has no known length.
+            t.progress(0.0, "evaluating the view");
             let runtime = &followed.dataset.inner_state().views;
             // the result of this evaluation, also when the task starts after a later one
             let limit = Duration::from_secs(24 * 3600);

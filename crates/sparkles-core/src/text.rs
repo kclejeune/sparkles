@@ -1036,7 +1036,7 @@ mod imp {
     use rustc_hash::{FxHashMap, FxHashSet};
     use sha2::Digest;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
     use tantivy::schema::{
@@ -1538,6 +1538,8 @@ mod imp {
         journal: Mutex<Option<Vec<[Id; 4]>>>,
         /// held for the whole of a rebuild, so that two never build at once
         rebuilding: Mutex<()>,
+        /// the part of the running or last build that is done, as `f32` bits
+        progress: AtomicU32,
     }
 
     /// An online rebuild in progress: other rebuilds wait, and commits are kept in the
@@ -2069,13 +2071,7 @@ mod imp {
         mut f: impl FnMut(&[Id; 4]) -> Result<()>,
     ) -> Result<()> {
         use crate::index::Perm;
-        let mut ranges = Vec::with_capacity(2);
-        if let Some((lo, hi)) = snap.generation.vocab.prefix_ids(b"\"") {
-            ranges.push((lo.0, hi.0));
-        }
-        ranges.push((Id::delta(0).0, Id::local(0).0 - 1));
-        for (a, b) in ranges {
-            let (from, to) = ([a, 0, 0, 0], [b, u64::MAX, u64::MAX, u64::MAX]);
+        for (from, to) in literal_ranges(snap) {
             snap.scan_between(Perm::Ops, from, to, |c| {
                 match c {
                     crate::store::Chunk::Block(b, s, e) => {
@@ -2089,6 +2085,41 @@ mod imp {
             })?;
         }
         Ok(())
+    }
+
+    /// The ranges of OPS keys that [`for_each_literal_quad`] reads.
+    fn literal_ranges(snap: &Snapshot) -> Vec<([u64; 4], [u64; 4])> {
+        let mut ranges = Vec::with_capacity(2);
+        if let Some((lo, hi)) = snap.generation.vocab.prefix_ids(b"\"") {
+            ranges.push((lo.0, hi.0));
+        }
+        ranges.push((Id::delta(0).0, Id::local(0).0 - 1));
+        ranges
+            .into_iter()
+            .map(|(a, b)| ([a, 0, 0, 0], [b, u64::MAX, u64::MAX, u64::MAX]))
+            .collect()
+    }
+
+    /// The number of quads that [`for_each_candidate`] visits, for the progress of a
+    /// build. The counts come from the block metadata and the blocks at both ends.
+    fn candidates(snap: &Snapshot, cfg: &TextConfig) -> Result<u64> {
+        use crate::index::Perm;
+        let mut n = 0;
+        match &cfg.predicates {
+            PredicateSet::Only(ps) => {
+                for p in ps {
+                    if let Some(pid) = snap.lookup_iri(p) {
+                        n += snap.count(Perm::Pso, &[pid.0])?;
+                    }
+                }
+            }
+            PredicateSet::All => {
+                for (from, to) in literal_ranges(snap) {
+                    n += snap.count_between(Perm::Ops, from, to)?;
+                }
+            }
+        }
+        Ok(n)
     }
 
     struct Doc {
@@ -2686,6 +2717,7 @@ mod imp {
             before_install_checkpoint: Mutex::new(None),
             journal: Default::default(),
             rebuilding: Default::default(),
+            progress: Default::default(),
         })
     }
 
@@ -2931,6 +2963,12 @@ mod imp {
             self.inner.journal.lock().is_some()
         }
 
+        /// The part of the online rebuild that is done, in `[0, 1]`, while one runs.
+        pub(crate) fn rebuild_progress(&self) -> Option<f32> {
+            self.rebuilding()
+                .then(|| f32::from_bits(self.inner.progress.load(Ordering::Relaxed)))
+        }
+
         /// The commit the live index has applied (staged or committed). It is never above
         /// the store's published head.
         pub fn applied(&self) -> u64 {
@@ -3053,6 +3091,7 @@ mod imp {
         /// The first step of an online rebuild, under the store's writer lock: from now
         /// on the quads of each commit are kept, for [`install`](Self::install).
         pub fn start_journal(&self, _guard: &RebuildGuard<'_>) {
+            self.inner.progress.store(0, Ordering::Relaxed);
             *self.inner.journal.lock() = Some(Vec::new());
         }
 
@@ -3727,12 +3766,33 @@ mod imp {
         }
     }
 
+    /// [`populate_writer_with`] without progress.
+    #[cfg(test)]
     fn populate_writer<S>(
         snap: &Snapshot,
         fields: &Fields,
         config: &TextConfig,
         limits: BulkBuildLimits,
         check: &dyn Fn() -> Result<()>,
+        submit: S,
+        stats: Option<&mut BulkBuildStats>,
+    ) -> Result<u64>
+    where
+        S: FnMut(TantivyDocument) -> Result<()> + Send,
+    {
+        populate_writer_with(snap, fields, config, limits, check, &|_| {}, submit, stats)
+    }
+
+    /// Submit the documents of `snap` in scan order, and return their number. `scanned`
+    /// hears now and then how many candidate quads were read.
+    #[cfg_attr(test, allow(clippy::too_many_arguments))]
+    fn populate_writer_with<S>(
+        snap: &Snapshot,
+        fields: &Fields,
+        config: &TextConfig,
+        limits: BulkBuildLimits,
+        check: &dyn Fn() -> Result<()>,
+        scanned: &dyn Fn(usize),
         mut submit: S,
         #[cfg(test)] mut stats: Option<&mut BulkBuildStats>,
     ) -> Result<u64>
@@ -3747,6 +3807,7 @@ mod imp {
             for_each_candidate(snap, config, |q| {
                 if visits.is_multiple_of(1024) {
                     check()?;
+                    scanned(visits);
                 }
                 visits += 1;
                 if let Some(Doc { doc: Some(d), .. }) = terms.document(snap, fields, config, q) {
@@ -3781,6 +3842,7 @@ mod imp {
             let scan_res = for_each_candidate(snap, config, |q| {
                 if visits.is_multiple_of(1024) {
                     check()?;
+                    scanned(visits);
                 }
                 if parallel_active && visits & 63 == 0 && pipeline.is_aborted() {
                     return Err(pipeline.take_error());
@@ -3978,6 +4040,7 @@ mod imp {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_index(
         root: Option<&Path>,
         config: &TextConfig,
@@ -3986,11 +4049,22 @@ mod imp {
         threads: usize,
         memory_budget: usize,
         check: &dyn Fn() -> Result<()>,
+        progress: &dyn Fn(f32),
     ) -> Result<Built> {
         let new_dir = root.map(|r| r.join("text.new"));
-        build_in(new_dir, config, epoch, snap, threads, memory_budget, check)
+        build_in_with(
+            new_dir,
+            config,
+            epoch,
+            snap,
+            threads,
+            memory_budget,
+            check,
+            progress,
+        )
     }
 
+    /// [`build_in_with`] without progress.
     fn build_in(
         new_dir: Option<PathBuf>,
         config: &TextConfig,
@@ -4000,7 +4074,39 @@ mod imp {
         memory_budget: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Built> {
+        build_in_with(
+            new_dir,
+            config,
+            epoch,
+            snap,
+            threads,
+            memory_budget,
+            check,
+            &|_| {},
+        )
+    }
+
+    /// The part of a build's progress that the scan of the quads covers. The index
+    /// writer's commit and its merges follow, and report nothing.
+    const SCAN_SHARE: f32 = 0.9;
+
+    /// Build the index of `snap`. `progress` hears the part done, from 0 to
+    /// [`SCAN_SHARE`].
+    #[allow(clippy::too_many_arguments)]
+    fn build_in_with(
+        new_dir: Option<PathBuf>,
+        config: &TextConfig,
+        epoch: u64,
+        snap: &Snapshot,
+        threads: usize,
+        memory_budget: usize,
+        check: &dyn Fn() -> Result<()>,
+        progress: &dyn Fn(f32),
+    ) -> Result<Built> {
         let t0 = std::time::Instant::now();
+        // The scan reports an unreadable block, so a failed count only loses the progress.
+        let total = candidates(snap, config).unwrap_or(0);
+        progress(0.0);
         let (index, fields) = new_index(new_dir.as_deref(), config)?;
         let docs = {
             crate::threads::spawning();
@@ -4008,12 +4114,17 @@ mod imp {
                 .writer_with_num_threads(threads, memory_budget)
                 .map_err(text_err)?;
             let limits = BulkBuildLimits::for_build(threads, memory_budget);
-            let docs = populate_writer(
+            let docs = populate_writer_with(
                 snap,
                 &fields,
                 config,
                 limits,
                 check,
+                &|n| {
+                    if total > 0 {
+                        progress(SCAN_SHARE * (n as f32 / total as f32).min(1.0));
+                    }
+                },
                 |d| {
                     writer.add_document(d).map_err(text_err)?;
                     Ok(())
@@ -4125,6 +4236,7 @@ mod imp {
             epoch: u64,
             snap: &Snapshot,
             check: &dyn Fn() -> Result<()>,
+            progress: &dyn Fn(f32),
         ) -> Result<Built> {
             check()?;
             // Bound automatic recovery to two writer threads within the existing
@@ -4132,7 +4244,16 @@ mod imp {
             let threads = std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
                 .min(2);
-            build_in(staging, config, epoch, snap, threads, 64 << 20, check)
+            build_in_with(
+                staging,
+                config,
+                epoch,
+                snap,
+                threads,
+                64 << 20,
+                check,
+                progress,
+            )
         }
 
         /// Build the index of `snap` into `root/text` for a store that is not open yet,
@@ -4165,6 +4286,7 @@ mod imp {
                 threads,
                 threads * (64 << 20),
                 check,
+                &|_| {},
             )?;
             publish_built(Some(root), config, index, fields, dir)?;
             Ok(docs)
@@ -4831,6 +4953,7 @@ mod imp {
                 threads,
                 threads * (64 << 20),
                 &|| Ok(()),
+                &|p| self.progress.store(p.to_bits(), Ordering::Relaxed),
             )
         }
 
@@ -6685,6 +6808,30 @@ mod imp {
             let built_par = build_in(None, &config, 1, &snap, 4, 256 << 20, &|| Ok(())).unwrap();
             assert_eq!(built_par.docs, built_seq.docs);
             assert_eq!(built_par.docs, 2_600);
+
+            // The progress follows the scan, whose length is known before it starts.
+            assert_eq!(candidates(&snap, &config).unwrap(), 2_600);
+            for threads in [1, 4] {
+                let seen = std::cell::RefCell::new(Vec::new());
+                let progress = |p: f32| seen.borrow_mut().push(p);
+                let check = || Ok(());
+                build_in_with(
+                    None,
+                    &config,
+                    1,
+                    &snap,
+                    threads,
+                    256 << 20,
+                    &check,
+                    &progress,
+                )
+                .unwrap();
+                let seen = seen.into_inner();
+                assert!(seen.is_sorted(), "{seen:?}");
+                assert_eq!(seen[0], 0.0);
+                let last = *seen.last().unwrap();
+                assert!(last > 0.5 && last <= SCAN_SHARE, "{seen:?}");
+            }
 
             let run_ranked = |view: Arc<TextView>, q: &str| -> Vec<(String, u32, String)> {
                 let mut s = (*snap).clone();

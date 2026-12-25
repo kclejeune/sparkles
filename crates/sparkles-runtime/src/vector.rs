@@ -242,12 +242,14 @@ fn start_wait(
 ) -> crate::state::Task {
     st.start_task(TASK, ds_name, move |h| {
         h.progress(0.0, what);
-        let s = ds
-            .dataset
-            .indexes()
-            .vector()
-            .wait(&name)
-            .ok_or_else(|| TaskFailure::error(format!("vector index {name} was dropped")))?;
+        let indexes = ds.dataset.indexes().vector();
+        let (sampled, of) = (indexes.clone(), name.clone());
+        let s = sparkles::progress::observed(
+            || indexes.wait(&name),
+            move || sampled.build_progress(&of),
+            |p| h.measured(p, what),
+        )
+        .ok_or_else(|| TaskFailure::error(format!("vector index {name} was dropped")))?;
         if s.state == "over-budget" {
             let why = s.message.unwrap_or_else(|| s.state.clone());
             return Err(TaskFailure::error(format!("vector index {name}: {why}")));

@@ -6,6 +6,7 @@ use crate::task::{Cancel, Control, Progress};
 use crate::{Dataset, Error, Result};
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +69,35 @@ fn index(state: &str, progress: Option<f32>) -> (Option<WaitState>, f32, &str) {
         "building" | "rebuilding" => (None, progress.unwrap_or_default(), state),
         _ => (Some(WaitState::Failed), progress.unwrap_or_default(), state),
     }
+}
+
+/// The time between two samples of [`observed`].
+const SAMPLE_EVERY: Duration = Duration::from_millis(500);
+
+/// Run `work` on this thread, and pass the fraction that `sample` reads to `report` twice
+/// a second until it returns. This follows work that publishes its progress in a status
+/// but takes no callback, such as an index build. Without a thread to sample on, the work
+/// runs unobserved.
+pub fn observed<T>(
+    work: impl FnOnce() -> T,
+    sample: impl Fn() -> Option<f32> + Send,
+    report: impl Fn(f32) + Send,
+) -> T {
+    std::thread::scope(|scope| {
+        // Dropping the sender, also while `work` unwinds, ends the observer at once.
+        let (running, ended) = std::sync::mpsc::channel::<()>();
+        let observer = std::thread::Builder::new().name("sparkles-progress".into());
+        let _ = observer.spawn_scoped(scope, move || {
+            while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(SAMPLE_EVERY) {
+                if let Some(fraction) = sample() {
+                    report(fraction);
+                }
+            }
+        });
+        let result = work();
+        drop(running);
+        result
+    })
 }
 
 /// A validated setup request. Moving it to a worker does not enqueue anything
@@ -268,6 +298,40 @@ impl CompactionObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observed_work_reports_until_it_returns() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (reported, first) = std::sync::mpsc::channel();
+        let out = observed(
+            || first.recv_timeout(Duration::from_secs(30)).is_ok(),
+            || Some(0.25),
+            {
+                let seen = seen.clone();
+                move |f| {
+                    seen.lock().push(f);
+                    let _ = reported.send(());
+                }
+            },
+        );
+        assert!(out, "a sample arrives while the work runs");
+        let n = seen.lock().len();
+        assert!(seen.lock().iter().all(|f| *f == 0.25));
+        // the observer has ended with the work
+        std::thread::sleep(SAMPLE_EVERY + Duration::from_millis(100));
+        assert_eq!(seen.lock().len(), n);
+
+        // short work is not sampled, nor is work without a progress
+        fn none(_: f32) {
+            panic!("reported")
+        }
+        assert_eq!(observed(|| 7, || Some(0.5), none), 7);
+        observed(|| std::thread::sleep(SAMPLE_EVERY * 2), || None, none);
+        // a panic in the work ends the observer too
+        let r =
+            std::panic::catch_unwind(|| observed::<()>(|| panic!("work"), || Some(0.5), |_| {}));
+        assert!(r.is_err());
+    }
 
     #[test]
     fn no_status_read_after_a_wait_is_already_stopped() {

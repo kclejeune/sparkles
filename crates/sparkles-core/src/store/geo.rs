@@ -153,6 +153,7 @@ impl Store {
             // a ready index serves queries until the new base replaces it
             let ready = snap.geo.as_ref().is_some_and(|v| v.usable().is_some());
             let snap = if ready {
+                idx.progress.store(0, Ordering::Relaxed);
                 snap
             } else {
                 self.publish_geo(&snap, self.building_view(&idx, epoch, &snap))
@@ -170,6 +171,19 @@ impl Store {
         {
             let idx = self.geo.load_full()?;
             Some(idx.status(&self.snapshot()))
+        }
+        #[cfg(not(feature = "geo"))]
+        None
+    }
+
+    /// The part of the spatial index's running build that is done, in `[0, 1]`, or of its
+    /// last one when none runs. Unlike [`GeoStatus::progress`], it follows a rebuild while
+    /// the previous base still serves queries.
+    pub fn geo_build_progress(&self) -> Option<f32> {
+        #[cfg(feature = "geo")]
+        {
+            let idx = self.geo.load_full()?;
+            Some(f32::from_bits(idx.progress.load(Ordering::Relaxed)))
         }
         #[cfg(not(feature = "geo"))]
         None

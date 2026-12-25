@@ -62,9 +62,16 @@ pub(super) struct Recovery {
     quota: Weak<quota::Quota>,
     cleanup: super::WriterCleanupContext,
     reserve: Option<u64>,
+    /// the part of the current build that is done, as `f32` bits
+    progress: std::sync::atomic::AtomicU32,
 }
 
 impl Recovery {
+    /// The part of the build that is done, in `[0, 1]`. It is 0 for a queued job.
+    pub(super) fn progress(&self) -> f32 {
+        f32::from_bits(self.progress.load(Ordering::Relaxed))
+    }
+
     /// The configuration this recovery builds.
     pub(super) fn config(&self) -> &TextConfig {
         &self.config
@@ -88,6 +95,7 @@ impl Recovery {
             quota: Arc::downgrade(&store.quota),
             cleanup: store.writer_cleanup_context(),
             reserve: store.opts.min_free_disk_bytes,
+            progress: Default::default(),
         })
     }
 
@@ -260,10 +268,14 @@ impl Recovery {
             let epoch = epoch
                 .checked_add(1)
                 .ok_or_else(|| Error::invalid("text epoch exhausted"))?;
-            let mut built =
-                TextIndex::recovery_build(self.staging(), &self.config, epoch, &start, &|| {
-                    self.check()
-                })?;
+            let mut built = TextIndex::recovery_build(
+                self.staging(),
+                &self.config,
+                epoch,
+                &start,
+                &|| self.check(),
+                &|p| self.progress.store(p.to_bits(), Ordering::Relaxed),
+            )?;
             self.hook("built");
             for _round in 0..ROUNDS {
                 let (head, changes) = {
