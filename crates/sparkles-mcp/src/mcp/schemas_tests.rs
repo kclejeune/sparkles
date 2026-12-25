@@ -102,7 +102,7 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "community_reports",
-        "b5c1ac5677b2df0c467a9dc85b6b544c91ab8471451b19381ac5b32b52a3697e",
+        "002ce38effd2d96645794dcee4542f5722c4db4f052d9a2f796f217d523c2a94",
     ),
     (
         "why_empty",
