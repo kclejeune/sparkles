@@ -38,7 +38,8 @@ IRI.
 ## Web UI
 
 - [Explore, query, maps and history](explore-and-query.md): SPARQL editor, Pattern pane,
-  graph explorer, proofs, maps, time travel and Ask tracing.
+  [GraphQL playground](explore-and-query.md#graphql-page), graph explorer, proofs, maps,
+  time travel and Ask tracing.
 - [Ontology and shape workbench](ontology-workbench.md): Browse, OWL editor, review
   tools, SKOS thesauri, visual SHACL editor and nested forms.
 - [Web UI tour and gallery](ui-tour.md): screenshot index for every workspace screen.
@@ -49,6 +50,7 @@ IRI.
 |---|---|---|
 | App shell and palette | Complete | Requires a live server; no offline WebAssembly store. |
 | Query and Pattern pane | Partial | Subqueries, `BIND`, `SERVICE`, `FILTER EXISTS`, nested unions and multi-variable `VALUES` stay locked text. |
+| GraphQL | Partial | No past-commit selector or validation while typing, and a configuration's warnings appear only after it is installed. |
 | Explore and WebGL | Partial | No server layout cache; WebGL omits clickable badges, parallel predicates and self-loops; overlays stop at 1,500 nodes. |
 | Ontology, SKOS and SHACL | Core complete | Schema diagrams stay read-only; `skosxl:labelRelation` and multi-graph notes stay read-only; no co-edit broadcast. |
 | Embedding map | Partial | Restricted callers name the index and get the PCA layout only. Projections are not written to disk. |

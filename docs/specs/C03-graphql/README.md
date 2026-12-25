@@ -2,7 +2,7 @@
 
 > **Status:** implemented in part (Phase 1)
 
-The GraphQL adapter, schema configuration, schema drafts and generated mutations are available. Seeded child execution, bounded per-parent windows and the remaining administration surfaces are tracked under item 37.
+The GraphQL adapter, schema configuration, schema drafts, generated mutations and the web UI's [GraphQL page](../../visualization/explore-and-query.md#graphql-page) are available. Seeded child execution, bounded per-parent windows and persisted queries are tracked under item 37.
 
 ## Documents
 

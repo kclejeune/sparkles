@@ -80,7 +80,7 @@ This page consolidates the current technical and operational boundaries across a
 - A Fuseki service description sent to a running server creates one dataset, and must have a write endpoint. Access rules, timeouts, custom endpoint names and Java classes in it are refused, as [Assembler bodies](API.md#assembler-bodies) describes. Direct Graph Store naming is set per dataset on the command line and has no runtime route. [COMPARISON.md](COMPARISON.md) lists the unsupported query extensions.
 - The [C interface](reference/bindings.md#c-libsparkles_ffi) covers merge gates of an existing database only. It runs no queries or updates.
 - Change feeds refuse data-dependent triple protections, and visible triples can still reference hidden IRIs.
-- GraphQL lacks subscriptions, persisted queries, and a UI page. Mutations change one graph and run over HTTP only.
+- GraphQL lacks subscriptions and persisted queries. Mutations change one graph and run over HTTP only.
 - The resource catalog requires admin access and lacks automatic remote mirroring and Croissant export ([Git sync limits](architecture-limitations.md#versioning-and-branches)).
 - P-core placement targets Linux hybrid Intel CPUs.
 - RDF/XML loads use one thread for documents with `rdf:ID`, lenient loads, transactional writes, and [compressed documents or streams](API.md#compression) of 8 MiB or more in automatic mode.

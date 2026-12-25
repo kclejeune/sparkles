@@ -1178,7 +1178,7 @@ design remains part of its original record.
 
 ## Outcome
 
-The GraphQL adapter, schema configuration, schema drafts and generated mutations are available. HTTP GraphQL responses serialize wire output once under a shared byte grant while preserving partial errors (`dc9c49cda`). Seeded child execution, bounded per-parent windows and the remaining administration surfaces are tracked under item 37.
+The GraphQL adapter, schema configuration, schema drafts, generated mutations and the web UI's GraphQL page are available. HTTP GraphQL responses serialize wire output once under a shared byte grant while preserving partial errors (`dc9c49cda`). Seeded child execution, bounded per-parent windows and persisted queries are tracked under item 37.
 
 See the [delivery record](OUTCOME.md#outcome) for implementation departures,
 validation, measurements and the detailed follow-ups. The [landing page](README.md)

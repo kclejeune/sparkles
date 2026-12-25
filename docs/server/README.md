@@ -7,10 +7,10 @@ description: Fuseki's HTTP protocols and admin API, GraphQL, stored queries, the
 One `sparkles` binary serves SPARQL, Fuseki admin routes, GraphQL, stored queries, the
 resource catalog, linked data and MCP behind dataset-, graph-, branch- and triple-level
 access control. Core protocol and security support is complete, with these limits: GraphQL
-is read-only, native servers cannot load Java plugins, automatic remote catalog mirroring
-is deferred, linked-data publishing covers server-local resources, and change feeds refuse
-data-dependent triple protections. See [migrating from Fuseki](../USAGE.md#migrating-from-fuseki)
-for configuration and data conversion.
+has no subscriptions or persisted queries, native servers cannot load Java plugins,
+automatic remote catalog mirroring is deferred, linked-data publishing covers server-local
+resources, and change feeds refuse data-dependent triple protections. See [migrating from
+Fuseki](../USAGE.md#migrating-from-fuseki) for configuration and data conversion.
 
 ```mermaid
 flowchart TD
@@ -64,7 +64,8 @@ Install an SDL schema with RDF mapping directives at `/$/graphql/{ds}` or via
 commit under caller grants, enforcing depth and node budgets with introspection,
 boolean filters and cursor pagination ([API.md](../API.md#graphql)). A schema can
 enable [mutations](../API.md#graphql-mutations), which run as one validated write per
-request.
+request. The web UI's [GraphQL page](../visualization/explore-and-query.md#graphql-page)
+runs requests and edits the schema.
 
 ### Stored queries
 

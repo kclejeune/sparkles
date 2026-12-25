@@ -44,6 +44,31 @@ The Ask field and Explore's facets show the same selector, and a badge names the
 each answer or count that does not use the dataset's default. Rows whose bindings identify
 a derived triple offer **Why?**.
 
+## GraphQL page
+
+The GraphQL page works on the selected dataset and branch in three tabs. Each branch has
+its own configuration, and a new branch starts without one.
+
+- **Playground** has an editor with completion from the installed schema and a JSON editor
+  for the variables. An operation selector appears when the document has several
+  operations. Results show as JSON or as one table per list of objects, and an error links
+  to its line in the document. **Show SPARQL** adds the queries that the request ran as.
+- **Schema** lists the types, fields and arguments of the API schema, and shows, copies
+  and downloads the SDL. A query or mutation field can be opened in the playground as a
+  starting document.
+- **Configuration** shows the mapping schema, the graphs read, the limits, whether
+  mutations are generated, and the kept versions. Changing it needs admin access. An
+  admin can draft a schema from shapes or data, edit it and save it. A save is refused
+  when another version was installed since the form was opened, and the edits are kept.
+
+A mutation runs directly or from **Preview changes**, which shows the triples it would
+add and remove and commits only if the branch still has the commit that was previewed. The
+result links to the new commit. The **Reasoning** selector here changes the mode
+that queries, Ask and facets share. It offers the dataset default, **Off** and
+**Materialized**, since a GraphQL request reads stored inferences and does not derive while
+it reads. While the shared mode is **Demand** or **Auto**, a request uses the dataset
+default, and the selector says so.
+
 ## Explore
 
 The branch selector drives the graph, map and facets; switching branches clears the

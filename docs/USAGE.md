@@ -2270,6 +2270,9 @@ A request's mutations make one commit, which the write-time guard validates, or 
 [GraphQL mutations](API.md#graphql-mutations) describes the inputs, the graph that is
 written and the refusals.
 
+The web UI's [GraphQL page](visualization/explore-and-query.md#graphql-page) runs queries
+and mutations, shows the generated schema, and drafts, edits and installs configurations.
+
 ### Loading CSV and TSV
 
 `sparkles load` reads `.csv` and `.tsv` files, compressed or not, next to RDF files, and

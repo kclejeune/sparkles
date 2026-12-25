@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### GraphQL page in the web UI
+
+- The web UI has a **GraphQL** page for the selected dataset and branch. Its playground runs
+  queries and mutations with variables, completes from the installed schema, shows results
+  as JSON or tables and links each error to its line. A mutation can be previewed and then
+  committed on the condition that the branch has not moved.
+- The page also lists the types of the API schema, and lets an admin draft, edit, install
+  and remove the mapping schema and its options. Other readers see the configuration
+  without editing it.
+
 ### RDF/XML loads on several threads
 
 - The bulk loader parses plain RDF/XML files of any size from 4 MiB on several threads. It

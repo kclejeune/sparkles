@@ -152,6 +152,34 @@ tests cover SHACL rejection, dry runs, `If-Match`, branches and their renaming, 
 server and the grants. The command line, the bindings and MCP run queries only, and nested creates and
 upserts are not built.
 
+**GraphQL page (item 1778).** The web UI has a `/graphql` page with the tabs Playground,
+Schema and Configuration, as [§14.2](SPEC.md#142-web-ui-phase-2) describes. The playground
+sends `POST /{ds}/graphql` to the selected branch, with variables, the operation name, the
+reasoning choice and `explain`. It shows the response as JSON or tables, the errors with
+their locations, the groups as SPARQL, the timing and a mutation's commit. A mutation's
+preview is a dry run, and its commit sends the previewed revision as `If-Match`. The
+Configuration tab drafts, saves, reopens and removes versions with the `ETag` of the
+version it was opened on. Five choices differ from §14.2.
+
+- The document editor has its own highlighter, SDL reader and completion instead of
+  `cm6-graphql`, which adds no dependency. It completes from `/{ds}/graphql/schema`, so it
+  also works when introspection is off. It does not validate a document while it is
+  typed, and the server's errors mark their lines after a run.
+- The schema editor is a tab of the GraphQL page rather than a section of the dataset page.
+- A save's warnings appear once the version is installed, since the server has no check of
+  a configuration that does not install it. The previous version stays available to reopen.
+- The page has no selector for a past commit, although the endpoint accepts `at`.
+- Reasoning is the mode that queries, Ask and facets share, and the page offers the
+  dataset default, off and materialized, which is what the endpoint accepts. Under a shared
+  mode that derives while it reads, a request sends none and reads the dataset default.
+
+The past-commit selector, validation while typing and a check of a configuration before it
+is installed remain under item 37.
+
+The mock server's browser tests cover queries, variables, error locations, previews, a
+moved head, configuration conflicts and a reader without write access. The page was not
+tested in a browser against a native server.
+
 ### Roadmap follow-ups (2026-10-12)
 
 **Execution: seeded child groups and per-parent top-k** (item 37, Tier 4,
@@ -211,9 +239,9 @@ changed nodes. It is built on F13 rather than as a re-run loop.
 
 ### Completion contract
 
-Roadmap item 37 covers the remaining Phase 2 UI and schema editor as well as seeded
+The UI and schema editor of Phase 2 are delivered. Roadmap item 37 covers seeded
 execution, per-parent windows, nested connections and persisted queries with their
-MCP controls. Verify schema edits and invalidation, stored-only refusal, caller
+MCP controls. Verify invalidation after schema edits, stored-only refusal, caller
 visibility and the existing differential query tests. The top-k acceptance counter
 must bound rows produced per parent, rather than only slicing the assembled JSON.
 
