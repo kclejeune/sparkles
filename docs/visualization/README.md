@@ -21,7 +21,7 @@ outside inputs to search across entities, datasets, saved queries and commands:
 The top bar switches between labels, prefixes and full IRIs; copying always keeps the full
 IRI.
 
-## Core workflows
+## Web UI tour
 
 - **Ask and citations:** selecting a citation highlights its backing row at the read
   commit beneath the executed SPARQL query.
@@ -35,7 +35,7 @@ IRI.
 
 ![Ask query, Ana Lima and Kai Ito at commit 4, and highlighted citation.](../images/ask-answer.png)
 
-## Guides
+## Web UI
 
 - [Explore, query, maps and history](explore-and-query.md): SPARQL editor, Pattern pane,
   graph explorer, proofs, maps, time travel and Ask tracing.

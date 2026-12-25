@@ -33,10 +33,10 @@ patterns.
 
 ## Status and limits
 
-All six Graphalytics algorithms match the reference example graphs. Path searches without
-a predicate scan every triple, so specify predicates whenever possible; weighted
-betweenness requires finite positive weights, and path weights lose exact tie precision
-above a 2^28 ratio.
+All six Graphalytics algorithms match the two reference example graphs, with no runs on
+the benchmark's larger datasets. Path searches without a predicate scan every triple, so
+specify predicates whenever possible; weighted betweenness requires finite positive
+weights, and path weights lose exact tie precision above a 2^28 ratio.
 
 Sparkles omits openCypher and standalone Datalog queries. See the
 [path search](../API.md#path-search) and [graph algorithm](../API.md#graph-algorithms)

@@ -33,8 +33,9 @@ added **Diff** edges; the timing bar splits indexing, saturation and taxonomy.
   from inheriting subclasses with **Why?** proofs. **DL Query** runs Manchester class
   expressions ([OWL guide](../reasoning/owl-classification.md#dl-query-and-robot-commands)).
 - **Collaboration:** frame edits support axiom-level merge (`merge: true`), presence
-  badges, SSE deltas, 200-commit entity history with revert, W3C Web Annotation threads
-  (up to 1,000 items), subtree watches and **Approve** / **Merge** change requests.
+  badges, SSE deltas, entity history in pages of 200 commits with single-commit revert,
+  W3C Web Annotation threads (up to 1,000 items), subtree watches and **Approve** /
+  **Merge** change requests.
 - **Scale tools:** 1,000-entity bulk edits, 5,000-row ROBOT/DOSDP CSV patterns and
   `owl:imports` closure trees.
 
@@ -55,9 +56,9 @@ pinned revisions and branch grants.
   operator-installed DL adapter and displays checked supports within byte and timeout
   limits ([API](../API.md#ontology-review-and-refactoring)).
 - **Schema diagram and IRI policies:** displays declared relationships and observed counts
-  at one revision (read-only). Vocabularies with an IRI policy require **Reserve IRI** on
-  `main`, which remains reserved after cancellation. **Compare axiom history** inspects
-  blank-node changes across adjacent commits.
+  at one revision (read-only). Vocabularies with an IRI policy require **Reserve IRI**
+  before preview; reservations on `main` remain after cancellation. **Compare axiom
+  history** inspects blank-node changes across adjacent commits.
 
 ## Ontology browser
 
@@ -105,9 +106,11 @@ live validation, **Preview** and **Save**.
 - **Nested structures:** `sh:node` renders atomic blank-node subforms, SHACL 1.2 lists
   edit `rdf:List` entries, and node-level `sh:or`/`sh:xone` expose **Kind of** selectors
   (switching removes values unique to the prior choice in the same save).
-- **Concurrency and limits:** saves fail if another commit changed the loaded fields.
-  Blank-node-named graphs stay read-only. Forms cap at 64 nested identities, 512 field
-  views and 16 levels before flat read-only fallback, sharing one
+- **Concurrency and limits:** previewing or saving on the opened branch checks `If-Match`
+  and returns `412` on any head move, even if the loaded fields still match. Redirecting
+  to an editing branch checks the original field values. Blank-node-named graphs stay
+  read-only. Forms cap at 64 nested identities, 512 field views and 16 levels before flat
+  read-only fallback, sharing one
   [request budget](../server/README.md#read-view-preparation-limits).
 
 ![Nested SKOS label form previewing changes before save](../images/forms-nested.png)

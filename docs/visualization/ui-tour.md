@@ -9,9 +9,9 @@ linking to its guide for limits and controls.
 
 ## App shell and command palette
 
-The shell adapts from desktop sidebar to tablet icon rail and phone drawer. Press `/` or
-`Ctrl+K` (`Cmd+K`) to open global search; prefix filters match entities, datasets and
-branches, saved queries and commands:
+The shell adapts from desktop sidebar to tablet icon rail and phone drawer. Outside
+inputs, `/` focuses the page-local search when present (otherwise opening the palette), and
+`Ctrl+K` (`Cmd+K`) opens global search with prefix filters:
 
 - **`@`:** entities.
 - **`#`:** datasets and branches.
@@ -228,8 +228,8 @@ community summaries, quotes and supersession timelines. See [Ask and memory](exp
 Dataset controls manage running queries (**Dataset activity**, targeting the chosen
 registration even on colliding IDs), **Views** (up to 100-row WebSocket previews, halting
 above 50,000 distinct or ordered rows), durable jobs, deliveries, reasoning imports,
-**RDFS on read**, combined SHACL/ShEx write guards, branch suites and gate overrides (head-
-pinned and invalidated if the candidate changes). Demo presets load starter queries;
+**RDFS on read**, combined SHACL/ShEx write guards, branch suites and gate overrides
+(head-pinned and invalidated if the candidate changes). Demo presets load starter queries;
 watches track ontology subtrees; server settings govern models and notifications.
 
 ### Release board
@@ -237,16 +237,17 @@ watches track ontology subtrees; server settings govern models and notifications
 The read-only release board at `/ui/datasets/NAME/releases?source=BRANCH&target=BRANCH`
 previews a merge's impact on stored queries and vocabulary locks. Gate-pinned queries
 (evaluated with the suite's exact query text) appear separately from remaining queries,
-with one state each: **Unchanged**, **Changed** (row and statement diffs), **Blocked**
-(suite report), **Unavailable** (missing catalog version, reason or target ahead of
-source) and **Unsupported** (updates, un-defaulted parameters or nondeterministic
-queries).
+with one state each: **Unchanged** (identical rows on both branches, or target already has
+every change), **Changed** (row and statement diffs), **Blocked** (suite report),
+**Unavailable** (answer cannot be read or judged, such as a missing catalog version or
+when the target is ahead of source) and **Unsupported** (updates, un-defaulted parameters
+or nondeterministic queries).
 
 The board reads branch heads over asserted data; when the target lacks extra commits,
 source head approximates the merged candidate except for gate run records (marked if they
-differ). **Vocabulary upgrades** compares changed lock pins (version and digest) across
-all branch changes. Boards mark out of date when branches, suites or queries move.
-Separate audiences and merged-candidate evaluation are tracked in
+differ). **Vocabulary upgrades** compares the old and new lock pins (version and digest)
+of each lock proposal on the source branch. Boards mark out of date when branches, suites
+or queries move. Separate audiences and merged-candidate evaluation are tracked in
 [item 1767](../ROADMAP-DETAILS.md#tier-3-big-bets).
 
 ![Dataset overview page showing dataset statistics and storage controls.](../images/dataset.png)

@@ -91,8 +91,9 @@ credentials. See [NixOS options](../reference/deployment.md#nixos-servicessparkl
 
 Release archives ship four Linux builds (glibc and static musl on x86_64 and arm64),
 Apple silicon macOS and Windows x64, bundling the CLI, UI, man pages, completions,
-OpenAPI spec, license notices and Sigstore signature bundle. Source builds select features
-such as `backup`, `otel` or `pdf-ocr`. See
+OpenAPI spec and license notices. Each release publishes checksums and its Sigstore
+signature separately in `SHA256SUMS.sigstore.json`, not inside the archives. Source
+builds select features such as `backup`, `otel` or `pdf-ocr`. See
 [building from source](../DEVELOPMENT.md#building-from-source) and
 [server artifact candidates](../DEVELOPMENT.md#server-artifact-candidates).
 

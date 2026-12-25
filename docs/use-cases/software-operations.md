@@ -62,7 +62,7 @@ ORDER BY ?service
 
 ## Status and limits
 
-- **Predicate filter:** omit `path:predicate` and traversal walks every triple in the
+- **Predicate filter:** without `path:predicate`, traversal walks every triple in the
   graph; name dependency and alias predicates explicitly.
 - **History retention:** point-in-time reads return `HistoryGone` once commits expire
   past retention and lack a named snapshot.

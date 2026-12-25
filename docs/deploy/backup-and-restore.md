@@ -18,13 +18,14 @@ flowchart TD
 
 ## Backup targets
 
-- **Single live dataset:** Backups UI page or `POST /$/backups/{ds}` with repository JSON
-  (returns `202` and task ID). Empty body emits a Fuseki-style N-Quads dump.
-- **Multiple datasets or server:** atomic run via `/$/repositories/{repo}/backups` or
-  `/$/server/backups`.
-- **Stopped database:** CLI capture from disk; pass `--server URL` to target a live
-  server.
-- **Cross-repository copy:** replicate verified captures via `sparkles repo copy`.
+- **Single live dataset:** use the Backups UI page or send repository JSON to
+  `POST /$/backups/{ds}` (returns `202` and a task ID); an empty body emits a Fuseki-style
+  N-Quads dump.
+- **Multiple datasets or server:** publish one atomic run via
+  `/$/repositories/{repo}/backups` or `/$/server/backups`.
+- **Stopped database:** capture directly from disk with the CLI, or pass `--server URL`
+  to target a live server.
+- **Cross-repository copy:** replicate verified captures with `sparkles repo copy`.
 
 Schedule captures and expiry with [lifecycle policies](../API.md#lifecycle-policies). On
 S3 Object Lock buckets, keep the protected version inventory outside the repository
@@ -76,7 +77,8 @@ point `backup create --loc` at a directory held by a live server.
    sparkles query --loc restored --at "$ref" "$query"
    ```
 
-Leave damaged datasets intact on failure and inspect the
+During real recovery, run application queries and historical reads before switching
+traffic. Leave damaged datasets intact on failure and inspect the
 [integrity report](../USAGE.md#checking-a-database).
 
 ## Recovery limits

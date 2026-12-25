@@ -65,7 +65,8 @@ grid:sub-west grid:feeds grid:sub-north {| grid:km 5.1 |} .
 - **Weight bounds:** `path:weight` requires non-negative values and guarantees exact tie
   resolution within a 2^28 weight ratio.
 - **Predicate filter:** always set `path:predicate` so traversal skips metadata triples.
-- **Derived indexes:** Hilbert R-tree files skip backups and rebuild automatically on open.
+- **Derived indexes:** Hilbert R-tree files memory-map on open, skip backups and rebuild
+  only if removed or damaged.
 
 ## Demo and guides
 

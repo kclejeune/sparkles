@@ -17,8 +17,9 @@ flowchart TD
 
 ## Memory profiles
 
-Both profiles cap automatic caches combined within 25% of startup memory (the lower of
-physical RAM and Linux cgroup limits, assuming 512 MiB when unknown).
+Sparkles provides `default` and `small` memory profiles. Both profiles cap automatic
+caches combined within 25% of startup memory (the lower of physical RAM and Linux cgroup
+limits, assuming 512 MiB when unknown).
 
 | Automatic upper limit | `default` profile | `small` profile |
 |---|---:|---:|
@@ -30,9 +31,9 @@ physical RAM and Linux cgroup limits, assuming 512 MiB when unknown).
 | Single-query memory | 8192 MiB | 1024 MiB |
 | Shared query pool | Half left after caches | Same, capped at 2048 MiB |
 
-Vector and spatial budgets add onto the retained pool; set `--vector-memory-mb` and
-`--geo-mb` on small hosts. Profiles cap caches and query work, not total RSS
-([memory and caches](../USAGE.md#memory-and-caches)).
+Vector and spatial budgets add onto the retained pool and can exceed physical RAM
+unless `--vector-memory-mb` and `--geo-mb` are set on small hosts. Profiles cap caches and
+query work, not total RSS ([memory and caches](../USAGE.md#memory-and-caches)).
 
 ## Published scale measurements
 
@@ -63,12 +64,13 @@ throughput to 127 q/s (3,548 ms). A 50M-triple DBpedia slice loaded in 24.55 s w
 
 ## Disk spill and reservations
 
-- **Spill modes:** encrypted spill uses in-memory keys (`--spill encrypted`), while
-  disabling spill keeps query data off disk. Place `--spill-dir` on fast local storage
+- **Spill modes:** `--spill encrypted` uses in-memory keys and `--spill off` keeps query
+  data off disk. Place spill files on fast local storage via the spill directory flag
   ([memory and caches](../USAGE.md#memory-and-caches)).
 - **Shared reservations:** spill, staged uploads, local backups, restores and writes share
   per-filesystem reservations subtracting active writes and the highest free-space reserve.
-  Bulk loads reserve batch and blank-node spill space before writing.
+  Bulk loads reserve batch and blank-node spill space before writing, so ensure free disk
+  covers index growth and temporary build peaks.
 
 ## Diagnosing resource errors
 

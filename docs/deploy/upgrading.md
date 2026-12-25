@@ -42,7 +42,8 @@ Stop every process holding the database lock before running migration commands.
    sparkles migrate --loc /var/lib/sparkles/databases/books --keep-old
    ```
 
-4. Start the new build with `--read-only` (or block writes at the proxy) until checks pass.
+4. Start the new build with `--read-only` (or block writes at the proxy) until readiness,
+   integrity and key application-query checks pass.
 
    ```sh
    sparkles check --loc /var/lib/sparkles/databases/books

@@ -55,8 +55,8 @@ Graph-restricted grants cannot replicate whole generations. See
 - **Read-your-writes:** pass `minCommit=N` on queries to wait for commit `N`, or receive
   `503 commit-not-visible` on timeout.
 - **Exact snapshot:** pass `at=commit:N` to read a retained commit number.
-- **Fork detection:** send `Sparkles-Dataset-Id` with `minCommit` to spot commits missing
-  from a promoted fork.
+- **Fork detection:** send the original `Sparkles-Dataset-Id` with `minCommit` to spot
+  commits missing from a promoted fork.
 
 ## Operations and failover
 

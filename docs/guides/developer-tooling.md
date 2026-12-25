@@ -50,12 +50,16 @@ safe fixes.
 
 ```sh
 sparkles fmt --write queries/
-sparkles fmt --sort --canonicalize data.nq
+sparkles fmt --sort data.nq
+sparkles fmt --canonicalize data.nq
 sparkles lint --fix queries/ shapes/
 ```
 
-Project defaults belong in `.sparklesfmt.toml`. In CI, fail builds on unformatted files
-or lint warnings by enabling strict mode and JSON output.
+Sorting and canonicalization run separately because `--canonicalize` overrides `--sort`
+and drops comments. Project defaults belong in `.sparklesfmt.toml`.
+
+In CI, fail builds on unformatted files or lint errors; add `--strict` to turn warnings
+into errors.
 
 ```sh
 sparkles fmt --check --diff queries/ shapes/
@@ -85,10 +89,10 @@ sparkles openapi --format yaml > openapi.yaml
 
 ## Status and limits
 
-CLI query, update, check and map compatibility checks pass for core outputs and exit
-codes. The linter reads whole files, refuses inputs above `--max-bytes`, and skips
-embedded SHACL in N-Triples, N-Quads, ambiguous blank nodes or JSON-LD expansions above
-4x. See [querying limits](../guides-limitations.md#querying) and
+CLI query, update, check and map compatibility checks pass for selected outputs, channels
+and exit statuses. The linter reads whole files, refuses inputs above `--max-bytes`, and
+skips embedded SHACL in N-Triples, N-Quads, ambiguous blank nodes or JSON-LD expansions
+above 4x. See [querying limits](../guides-limitations.md#querying) and
 [CLI reference](../reference/cli.md).
 
 For application integration, see [bindings and clients](../reference/bindings.md) and the

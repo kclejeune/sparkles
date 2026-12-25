@@ -29,17 +29,18 @@ query from a view definition.
 **Raw** previews up to 500 rows, and **Save received JSON** exports browser-received rows
 up to the display limit. Format exports (N-Quads, TriG, JSON-LD and table formats) rerun
 the request without the display limit at the exact commit, preserving graph selectors,
-union mode, branch identity, stored-query digest and bindings. If that revision or
+union mode, branch identity, stored-query digest and bindings. Reruns can still differ
+when expressions depend on time, external data or settings. If that revision or
 definition is unavailable, the UI keeps the received answer instead of rerunning at head.
 
 ### Reasoning selector
 
 Read queries offer **Off**, **Demand**, **Materialized**, **Auto** and **Dataset default**
-beside **Explain** (updates hide the selector). **Auto** reuses compatible inferences and
-derives the rest on demand; **Explain** prints plans without executing, and **QL Rewrite
-Inspector** lists axioms outside OWL 2 QL. Ask checks, empty-result diagnosis, facets and
-lenses follow the chosen mode. Rows whose bindings identify a derived triple offer
-**Why?**.
+beside **Explain** (updates hide the selector). **Auto** reads compatible fresh inferences
+(or stale inferences when `stale: "allow"` is set) and derives the rest on demand;
+**Explain** prints plans without executing, and **QL Rewrite Inspector** lists axioms
+outside OWL 2 QL. Ask checks, empty-result diagnosis, facets and lenses follow the chosen
+mode. Rows whose bindings identify a derived triple offer **Why?**.
 
 ## Explore
 

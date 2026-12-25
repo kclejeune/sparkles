@@ -36,10 +36,11 @@ and trusted proxy headers over hot-reloading TLS
 User and role grants combine by union, so a narrower grant never revokes wider role
 access. Token scopes narrow an owner's effective rights.
 
-- **Anonymous without grant:** `401` challenge.
-- **Signed-in without dataset grant:** `404` (hides dataset existence).
-- **Read-only on update:** `403`.
-- **Dataset admin creating dataset:** `403` (requires `server-admin`).
+- **Anonymous without grant:** receives a `401` challenge.
+- **Signed-in without dataset grant:** receives `404` to hide dataset existence.
+- **Read-only on update:** receives `403`.
+- **Dataset admin creating dataset:** receives `403`, since creation requires
+  `server-admin`.
 - **Read-only server:** rejects every write, including admin writes.
 
 Revoking a credential closes its active streams. Audit effective rights via the
@@ -80,8 +81,8 @@ endpoints = ["replication"]
 Incremental view grants still require query endpoint access. Metrics scraping and outbound
 federation (`SERVICE`, HTTP `LOAD`) use separate `metrics` and `federate` grants.
 
-HTTP MCP filters tools by caller profile and requires write grants plus the update flag
-for mutations ([MCP over HTTP](../USAGE.md#over-http),
+HTTP MCP filters tools by caller profile and requires `--mcp-allow-update` plus write
+grants for mutations ([MCP over HTTP](../USAGE.md#over-http),
 [agent memory grants](../USAGE.md#agent-memory-grants)).
 
 ## Network and outbound policy

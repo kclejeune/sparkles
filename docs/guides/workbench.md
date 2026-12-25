@@ -17,8 +17,8 @@ screenshot.
   IRIs while preserving full IRIs on copy.
 - **SPARQL editor and Pattern pane:** [write queries](../visualization/explore-and-query.md#query-page)
   with live formatting, lint diagnostics and a synced visual graph editor (keeping
-  unsupported clauses as locked text). **Build a query** opens it from an Explore overview
-  class.
+  unsupported clauses as locked text). **Build a query** opens the Pattern pane from a
+  class in the Explore overview.
 - **Plan profiler and facets:** [compare estimated and actual rows](../USAGE.md#the-plan-on-the-pattern),
   [brush facets](../USAGE.md#facets-and-use-in-query),
   [pick entailment](../visualization/explore-and-query.md#reasoning-selector) and view
@@ -26,7 +26,9 @@ screenshot.
 
 ![Plan on pattern overlaying estimated and actual row counts beside the execution plan tree.](../images/plan-pattern.png)
 
-## Graph exploration and analysis
+## Exploration, Ask and memory
+
+### Graph exploration and analysis
 
 - **Neighbourhood graph:** [expand, filter and group](../visualization/explore-and-query.md#filter-and-expand-a-neighbourhood)
   nodes; sigma.js WebGL renders large graphs past 1,000 visible nodes.
@@ -39,6 +41,16 @@ screenshot.
   offline or lasso clusters in the [embedding map](../USAGE.md#the-embedding-map).
 
 ![The WebGL graph shows Logic 101 and its students with 1,006 nodes and 1,005 edges.](../images/explore-webgl.png)
+
+### Ask, memory and GraphRAG
+
+- **Ask and handoff:** [ask in plain language](../ai/README.md#questions-in-plain-language)
+  from the page or docked drawer (`Shift+A`) with cited rows and verified term checks.
+- **Memory and communities:** inspect [cited facts](../ai/README.md#agent-memory) with
+  supersession timelines and read [GraphRAG reports](../ai/graphrag-and-ingestion.md) as
+  circles or treemaps.
+
+![Ask shows the team query, Ana Lima and Kai Ito at commit 4, and a citation highlighting Ana’s row.](../images/ask-answer.png)
 
 ## Modelling, shapes and history
 
@@ -57,19 +69,7 @@ screenshot.
 
 ![Ontology editor showing the expanded class tree beside the Manchester-syntax frame of Professor.](../images/ontology-editor.png)
 
-## Ask, memory and GraphRAG
-
-- **Ask and handoff:** [ask in plain language](../ai/README.md#questions-in-plain-language)
-  from the page or docked drawer (`Shift+A`) with cited rows and verified term checks.
-- **Memory and communities:** inspect [cited facts](../ai/README.md#agent-memory) with
-  supersession timelines and read [GraphRAG reports](../ai/graphrag-and-ingestion.md) as
-  circles or treemaps.
-
-![Ask shows the team query, Ana Lima and Kai Ito at commit 4, and a citation highlighting Ana’s row.](../images/ask-answer.png)
-
 ## Administration
-
-### Workspace and operations
 
 - **Demo datasets:** **Load a demo dataset** on `/ui/datasets` seeds any of the four
   [use-case presets](../use-cases/README.md) with starter queries and tours. Open
@@ -87,7 +87,7 @@ screenshot.
 
 ![Load a demo dataset dialog showing starter queries and guided steps after loading ops-demo.](../images/ui-demo-presets-loaded.png)
 
-### Status and limits
+## Status and limits
 
 The workbench runs only against a live Sparkles server (no offline WebAssembly store) and
 has no UI page for GraphQL or stored mappings. See
