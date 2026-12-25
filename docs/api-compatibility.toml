@@ -26,6 +26,8 @@ schema_version = 1
 # - sparkles_shacl::guard::ValidationConfig::record and
 #   sparkles_shex::guard::ShexValidationConfig::record are new public fields of structs
 #   that callers may build with a literal (item 31, CHANGELOG).
+# - sparkles::embed::TxnWorker::try_here now requires its closure and result to be
+#   Send + 'static, as run and submit do, since it runs on the worker (CHANGELOG).
 # Rust and binding checks cover source declarations. Item 60 also owns binding
 # build reports and the release comparisons that depend on items 58 and 59.
 enforced = ["http", "cli", "rust-source", "binding-source", "cli-json-exit"]

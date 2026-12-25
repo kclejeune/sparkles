@@ -431,42 +431,37 @@ enum Msg {
     Commit(Sender<Result<Receipt>>),
 }
 
-/// The transaction, lent by the worker thread while it waits for its next request, so
-/// that [`TxnWorker::try_here`] can run a small write on the caller's thread.
-struct Lent {
-    /// Set only while the worker waits and does not touch the transaction. The worker
-    /// clears it under the lock before it uses the transaction again, so a caller that
-    /// holds the lock and finds it set has the transaction to itself.
-    tx: Option<std::ptr::NonNull<Transaction<'static>>>,
-    /// a call on another thread panicked, so the transaction must not commit
-    broken: bool,
-}
-
-// SAFETY: the pointer is dereferenced only under the lock, while the worker thread
-// waits, as `Lent::tx` describes. The transaction never moves to or drops on another
-// thread: the writer lock's guard and the writer registration stay on the worker, which
-// releases them. A lent call reaches only the vocabulary, the delta and the write
-// guard's counters, which hold no thread-bound state.
-unsafe impl Send for Lent {}
-
-struct Lending {
-    lent: std::sync::Mutex<Lent>,
-    /// requests sent to the worker and not finished, which a call on the caller's
-    /// thread must not overtake
+/// What a transaction's worker and its callers share about the requests sent to it.
+#[derive(Default)]
+struct Requests {
+    /// requests sent to the worker whose closures have not ended
     pending: std::sync::atomic::AtomicUsize,
+    /// a request panicked, so the transaction must not commit
+    broken: std::sync::atomic::AtomicBool,
 }
 
-impl Lending {
-    fn lend(&self, tx: &mut Transaction<'_>) {
-        let ptr = std::ptr::NonNull::from(tx).cast::<Transaction<'static>>();
-        self.lent.lock().unwrap_or_else(|e| e.into_inner()).tx = Some(ptr);
+impl Requests {
+    /// Run a request's closure on the worker, and count the request as ended before its
+    /// caller can see the answer, also when the closure unwinds.
+    fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Ended<'a>(&'a Requests);
+        impl Drop for Ended<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.broken.store(true, AtomicOrdering::SeqCst);
+                }
+                self.0.pending.fetch_sub(1, AtomicOrdering::SeqCst);
+            }
+        }
+        let _ended = Ended(self);
+        f()
     }
 
-    /// Take the transaction back; true if a lent call broke it.
-    fn reclaim(&self) -> bool {
-        let mut lent = self.lent.lock().unwrap_or_else(|e| e.into_inner());
-        lent.tx = None;
-        lent.broken
+    /// Count a request if no other is pending.
+    fn claim_idle(&self) -> bool {
+        self.pending
+            .compare_exchange(0, 1, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+            .is_ok()
     }
 }
 
@@ -483,11 +478,15 @@ pub struct TxnWorker {
     jobs: Option<Sender<Msg>>,
     base: u64,
     finished: parking_lot::Mutex<Receiver<()>>,
-    lending: Arc<Lending>,
+    requests: Arc<Requests>,
 }
 
 fn ended() -> Error {
     Error::invalid("the write transaction has ended")
+}
+
+fn panicked() -> Error {
+    Error::invalid("a request in the transaction panicked")
 }
 
 impl TxnWorker {
@@ -532,13 +531,7 @@ impl TxnWorker {
         let (jobs_tx, jobs_rx) = channel::<Msg>();
         let (started_tx, started_rx) = channel::<Result<Option<u64>>>();
         let ds = ds.clone();
-        let lending = Arc::new(Lending {
-            lent: std::sync::Mutex::new(Lent {
-                tx: None,
-                broken: false,
-            }),
-            pending: Default::default(),
-        });
+        let requests = Arc::new(Requests::default());
         let (done, finished) = channel();
         let idle = ds.inner.idle_writer.lock().take();
         let session = Session {
@@ -547,7 +540,7 @@ impl TxnWorker {
             opts,
             jobs_rx,
             started_tx,
-            lending: lending.clone(),
+            requests: requests.clone(),
             caller,
             done,
         };
@@ -577,7 +570,7 @@ impl TxnWorker {
                 jobs: Some(jobs_tx),
                 base,
                 finished: parking_lot::Mutex::new(finished),
-                lending,
+                requests,
             })),
             Ok(Ok(None)) => Ok(None),
             Ok(Err(e)) => Err(e),
@@ -596,65 +589,63 @@ impl TxnWorker {
         &self,
         f: impl FnOnce(&mut Transaction<'_>) -> Result<R> + Send + 'static,
     ) -> Result<R> {
-        let (tx, rx) = channel();
-        let job: Job = Box::new(move |t| {
-            let _ = tx.send(f(t));
-        });
-        self.send(job)?;
-        rx.recv().map_err(|_| ended())?
-    }
-
-    fn send(&self, job: Job) -> Result<()> {
         sparkles_core::sparql::extensions::check_dispatch(self.dataset)?;
-        let jobs = self.jobs.as_ref().ok_or_else(ended)?;
-        // counted before it is sent, so that `try_here` cannot overtake it
-        self.lending.pending.fetch_add(1, AtomicOrdering::SeqCst);
-        jobs.send(Msg::Job(job)).map_err(|_| {
-            self.lending.pending.fetch_sub(1, AtomicOrdering::SeqCst);
-            ended()
-        })
+        // counted before it is sent, so that `try_here` does not queue behind it
+        self.requests.pending.fetch_add(1, AtomicOrdering::SeqCst);
+        self.send_counted(f)?.recv().map_err(|_| ended())?
     }
 
-    /// Run `f` in the transaction on the calling thread, if the worker is waiting for
-    /// its next request and none is queued, which keeps the order of requests. Gives
-    /// `f` back otherwise, and the caller then uses [`run`](Self::run) or
-    /// [`submit`](Self::submit). It saves the two thread hand-offs of a request, so it
-    /// suits a small write that takes microseconds and never waits for a device.
+    /// Send a request that `Requests::pending` counts already, and return the channel of
+    /// its answer, which closes without one if `f` panics or the transaction ends first.
+    fn send_counted<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Transaction<'_>) -> Result<R> + Send + 'static,
+    ) -> Result<Receiver<Result<R>>> {
+        let (tx, rx) = channel();
+        let requests = self.requests.clone();
+        self.send_job(Box::new(move |t| {
+            let _ = tx.send(requests.run(|| f(t)));
+        }))?;
+        Ok(rx)
+    }
+
+    fn send_job(&self, job: Job) -> Result<()> {
+        if let Some(jobs) = &self.jobs
+            && jobs.send(Msg::Job(job)).is_ok()
+        {
+            return Ok(());
+        }
+        self.requests.pending.fetch_sub(1, AtomicOrdering::SeqCst);
+        Err(ended())
+    }
+
+    /// Run `f` in the transaction and wait here for its result, if no other request is
+    /// pending, so that `f` starts at once. Gives `f` back otherwise, and the caller then
+    /// uses [`run`](Self::run) or [`submit`](Self::submit). Both threads spin for up to
+    /// [`WORKER_SPIN`] before they sleep, so this suits a caller that makes one small write
+    /// after another and may hold up its thread for the microseconds that one takes.
     ///
-    /// A panic in `f` ends the transaction without committing it, as in `run`. A query
-    /// callback of the dataset is refused, also as in `run`.
+    /// `f` always runs on the worker, since the transaction holds a writer lock and a
+    /// writer registration that belong to that thread. A panic in `f` ends the transaction
+    /// without committing it, and a query callback of the dataset is refused, both as in
+    /// `run`.
     pub fn try_here<R, F>(&self, f: F) -> std::result::Result<Result<R>, F>
     where
-        F: for<'a, 'b> FnOnce(&'a mut Transaction<'b>) -> Result<R>,
+        R: Send + 'static,
+        F: for<'a, 'b> FnOnce(&'a mut Transaction<'b>) -> Result<R> + Send + 'static,
     {
         if let Err(error) = sparkles_core::sparql::extensions::check_dispatch(self.dataset) {
             return Ok(Err(error));
         }
-        let mut lent = match self.lending.lent.try_lock() {
-            Ok(lent) => lent,
-            Err(std::sync::TryLockError::WouldBlock) => return Err(f),
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        };
-        if lent.broken {
-            return Ok(Err(Error::invalid("a request in the transaction panicked")));
+        if self.requests.broken.load(AtomicOrdering::SeqCst) {
+            return Ok(Err(panicked()));
         }
-        let Some(ptr) = lent.tx else {
-            return Err(f);
-        };
-        if self.lending.pending.load(AtomicOrdering::SeqCst) != 0 {
+        if !self.requests.claim_idle() {
             return Err(f);
         }
-        // SAFETY: see `Lent`. The worker waits and cannot take the transaction back
-        // while this thread holds the lock.
-        let tx = unsafe { &mut *ptr.as_ptr() };
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(tx))) {
-            Ok(r) => Ok(r),
-            Err(_) => {
-                lent.broken = true;
-                lent.tx = None;
-                Ok(Err(Error::invalid("a request in the transaction panicked")))
-            }
-        }
+        Ok(self
+            .send_counted(f)
+            .and_then(|answer| recv_spin(&answer, WORKER_SPIN).unwrap_or_else(|_| Err(panicked()))))
     }
 
     /// Run `f` in the transaction without waiting: the worker thread calls `reply` with
@@ -666,8 +657,11 @@ impl TxnWorker {
         f: impl FnOnce(&mut Transaction<'_>) -> Result<R> + Send + 'static,
         reply: impl FnOnce(Result<R>) + Send + 'static,
     ) -> Result<()> {
-        let job: Job = Box::new(move |t| reply(f(t)));
-        self.send(job)
+        sparkles_core::sparql::extensions::check_dispatch(self.dataset)?;
+        // counted before it is sent, as in `run`
+        self.requests.pending.fetch_add(1, AtomicOrdering::SeqCst);
+        let requests = self.requests.clone();
+        self.send_job(Box::new(move |t| reply(requests.run(|| f(t)))))
     }
 
     /// Whether the worker still runs a transaction.
@@ -726,7 +720,7 @@ pub(crate) struct Session {
     opts: crate::guard::WriteOptions,
     jobs_rx: Receiver<Msg>,
     started_tx: Sender<Result<Option<u64>>>,
-    lending: Arc<Lending>,
+    requests: Arc<Requests>,
     caller: std::thread::ThreadId,
     done: Sender<()>,
 }
@@ -739,7 +733,7 @@ fn serve(mut session: Session) {
             opts,
             jobs_rx,
             started_tx,
-            lending,
+            requests,
             caller,
             done,
         } = session;
@@ -749,16 +743,12 @@ fn serve(mut session: Session) {
             opts,
             jobs_rx,
             started_tx,
-            lending.clone(),
+            requests.clone(),
             caller,
         );
         // Never reuse a thread after a panicking job. All writer guards,
         // registrations and queued jobs are gone before acknowledging exit.
-        let broken = lending
-            .lent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .broken;
+        let broken = requests.broken.load(AtomicOrdering::SeqCst);
         let receive = if !admitted || broken {
             None
         } else {
@@ -772,7 +762,7 @@ fn serve(mut session: Session) {
             }
         };
         drop(ds);
-        drop(lending);
+        drop(requests);
         drop(done);
         let Some(next) = receive.and_then(|rx| rx.recv().ok()) else {
             return;
@@ -787,7 +777,7 @@ fn work(
     opts: crate::guard::WriteOptions,
     jobs: Receiver<Msg>,
     started: Sender<Result<Option<u64>>>,
-    lending: Arc<Lending>,
+    requests: Arc<Requests>,
     caller: std::thread::ThreadId,
 ) -> bool {
     let mut reply: Option<Sender<Result<Receipt>>> = None;
@@ -801,33 +791,16 @@ fn work(
         }
         began = true;
         let _registration = ds.store().register_transaction_caller(caller);
-        lending.lend(tx);
         let _ = started.send(Ok(Some(base)));
         loop {
-            let msg = jobs.recv();
-            if lending.reclaim() {
-                match msg {
-                    Ok(Msg::Commit(r)) => reply = Some(r),
-                    Ok(Msg::Job(_)) => {
-                        lending.pending.fetch_sub(1, AtomicOrdering::SeqCst);
-                    }
-                    Err(_) => {}
-                }
-                return Err(Error::invalid("a request in the transaction panicked"));
-            }
-            match msg {
+            // A caller that makes one small write after another finds this thread awake.
+            match recv_spin(&jobs, WORKER_SPIN) {
                 Ok(Msg::Job(f)) => {
-                    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(tx)));
-                    lending.pending.fetch_sub(1, AtomicOrdering::SeqCst);
-                    if ok.is_err() {
-                        lending
-                            .lent
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .broken = true;
-                        return Err(Error::invalid("a request in the transaction panicked"));
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(tx))).is_err() {
+                        // set here as well, since a `reply` of `submit` can panic too
+                        requests.broken.store(true, AtomicOrdering::SeqCst);
+                        return Err(panicked());
                     }
-                    lending.lend(tx);
                 }
                 Ok(Msg::Commit(r)) => {
                     reply = Some(r);
@@ -1329,13 +1302,16 @@ mod tests {
     }
 
     #[test]
-    fn worker_lends_its_transaction_between_requests() {
+    fn worker_takes_a_small_request_at_once_when_none_is_pending() {
         let ds = data();
         let w = TxnWorker::begin(&ds, None).unwrap().unwrap();
         let quad = |l: &str| Quad::new(n(l), n("p"), Literal::from(1), GraphName::DefaultGraph);
-        // the worker waits, so the write runs here
+        // the request runs on the thread that holds the writer lock
         let q = quad("here");
-        let here = w.try_here(move |tx| tx.insert(q.as_ref()));
+        let here = w.try_here(move |tx| {
+            assert_eq!(std::thread::current().name(), Some("sparkles-txn"));
+            tx.insert(q.as_ref())
+        });
         assert!(matches!(here, Ok(Ok(true))));
         // ids from `intern_term` name the same quad as `insert`
         let q = quad("here");
@@ -1363,28 +1339,49 @@ mod tests {
         assert!(w.try_here(|_| Ok(())).is_err());
         go.send(()).unwrap();
         finished.recv().unwrap();
-        // the worker lends again once it waits; it may still be on its way there
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while w.try_here(|_| Ok(())).is_err() {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        // a request has ended by the time its answer arrives
+        assert!(matches!(w.try_here(|_| Ok(())), Ok(Ok(()))));
+        // a request that fails leaves the transaction open
+        assert!(matches!(
+            w.try_here(|_| Err::<(), _>(Error::Cancelled)),
+            Ok(Err(Error::Cancelled))
+        ));
+        assert!(w.is_open());
         let r = w.commit().unwrap();
         assert_eq!(r.commit.inserted, 1);
         assert!(ds.contains(quad("here").as_ref()).unwrap());
 
-        // a panic in a lent call ends the transaction without a commit
+        // a panic in a request ends the transaction without a commit
         let w = TxnWorker::begin(&ds, None).unwrap().unwrap();
         let q = quad("lost");
         assert!(matches!(
             w.try_here(move |tx| tx.insert(q.as_ref())),
             Ok(Ok(true))
         ));
-        let panicked = w.try_here(|_| -> Result<()> { panic!("lent call") });
+        let panicked = w.try_here(|_| -> Result<()> { panic!("request") });
         assert!(matches!(panicked, Ok(Err(_))));
+        assert!(matches!(w.try_here(|_| Ok(())), Ok(Err(_))));
         assert!(w.commit().is_err());
         assert!(!ds.contains(quad("lost").as_ref()).unwrap());
+
+        // so does a panic in the reply of a submitted request
+        let w = TxnWorker::begin(&ds, None).unwrap().unwrap();
+        let q = quad("lost");
+        w.submit(move |tx| tx.insert(q.as_ref()), |_| panic!("reply"))
+            .unwrap();
+        assert!(w.commit().is_err());
+        assert!(!ds.contains(quad("lost").as_ref()).unwrap());
+
+        // dropping the worker rolls back what `try_here` wrote
+        let w = TxnWorker::begin(&ds, None).unwrap().unwrap();
+        let q = quad("lost");
+        assert!(matches!(
+            w.try_here(move |tx| tx.insert(q.as_ref())),
+            Ok(Ok(true))
+        ));
+        drop(w);
         TxnWorker::begin(&ds, None).unwrap().unwrap().abort();
+        assert!(!ds.contains(quad("lost").as_ref()).unwrap());
     }
 
     #[test]

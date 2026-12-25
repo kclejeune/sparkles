@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Small transaction writes in the bindings
+
+- `sparkles::embed::TxnWorker::try_here` runs its closure on the transaction's thread and
+  waits for the result. It ran the closure on the calling thread before, although the
+  transaction holds a writer lock and a registration that belong to its own thread.
+  Single writes in a Node.js or Python transaction on a dataset in memory go through it.
+- **Compatibility.** The closure and its result now have to be `Send + 'static`, as `run`
+  and `submit` require.
+
 ### Graph views
 
 - A CONSTRUCT view with `mode: graph` keeps its result as the triples of a named graph,

@@ -609,10 +609,9 @@ package does the same with three additions for the event loop.
    thread and returns a promise for the answer. Between messages the thread waits on its
    channel and the JavaScript thread is free. `tx.match` and `tx.select` return their
    results in batches, like the dataset's methods. On a dataset in memory, a write that
-   finds the transaction's thread idle, with no earlier request pending, runs on the
-   JavaScript thread instead. The thread lends its transaction while it waits, and the
-   write borrows it under a lock, so the write applies at once and in order, and the
-   guard never leaves its thread.
+   finds no earlier request pending is answered before the call returns. The JavaScript
+   thread hands it to the transaction's thread and waits for it, so the write applies at
+   once and in order, and the transaction never leaves the thread that holds its guard.
 3. **A callback cannot deadlock on its own transaction.** A write on the dataset from
    inside the callback would wait in the queue behind the transaction that is waiting for
    the callback. The binding runs the callback inside an `AsyncLocalStorage` context that
@@ -1522,6 +1521,14 @@ times slower on this instance than in the previous round, so its figures are lef
 
 The `mimalloc` feature made no measurable difference to any case and raised the peak RSS
 of the benchmark process from 359 to 425 MiB, so the addon keeps the system allocator.
+
+**Writes back on the transaction's thread.** The transaction's thread no longer lends its
+transaction. The loan passed a raw pointer to a transaction whose type is bound to its
+thread, because it holds the writer lock's guard and a registration that the engine looks
+up by thread. A write that finds no earlier request pending now runs on the transaction's
+thread while the JavaScript thread waits for it, and both threads spin for up to 50 µs
+before they sleep. The figures of the third round include the loan, so single adds and
+`addAll` need a new timing run, which [item 33](../ROADMAP-DETAILS.md) carries.
 
 **Settled answers and mimalloc (2026-10-10).** A fourth round compared every binding
 case with N3.js and with Oxigraph's JavaScript package again. `has()`, single adds and

@@ -136,7 +136,7 @@ impl PyTransaction {
     }
 
     /// Run a short transaction operation without signal polling, using `try_here` when
-    /// the worker is idle to avoid thread hand-offs.
+    /// the worker is idle, which spins for the answer before it sleeps.
     fn run_op<R, F>(&self, py: Python<'_>, f: F) -> PyResult<R>
     where
         R: Send + 'static,

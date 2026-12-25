@@ -2210,11 +2210,10 @@ impl NativeTransaction {
     /// Insert (or remove) the quads of a request in the binary form of `input.rs`, and
     /// answer the number that changed.
     ///
-    /// On a dataset in memory, when the transaction's thread is waiting for its next
-    /// request and none is queued, the write runs here on the JavaScript thread, which
-    /// takes a few microseconds and leaves nothing pending when the call returns, as
-    /// P05 §5.4 asks. Otherwise the request goes to the transaction's thread, and this
-    /// thread waits up to `INLINE_WAIT` for the answer before it returns a promise.
+    /// The write runs on the transaction's thread. On a dataset in memory, when no other
+    /// request is pending there, this thread waits for the answer, which takes a few
+    /// microseconds and leaves nothing pending when the call returns, as P05 §5.4 asks.
+    /// Otherwise it waits up to `INLINE_WAIT` before it returns a promise.
     #[napi(ts_return_type = "number | Promise<number>")]
     pub fn write<'env>(
         &self,
