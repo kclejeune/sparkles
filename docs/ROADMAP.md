@@ -24,12 +24,12 @@ in place of `ROADMAP.md`, while archived delivery-step sections live in the
 
 ## Delivery checks
 
-Remaining v1 checks focus on quiet Intel measurement gates across Waves D and E
-and release verification on hosted runners. Archived delivery history lives in
-the [changelog](../CHANGELOG.md) and in the affected
-[specification outcomes](specs/README.md), while extension evaluations live in
-the [extension decision records](specs/EXTENSION-DECISIONS.md). Verified
-improvements ship as they are ready.
+Remaining v1 checks cover quiet Intel measurement gates across Waves D and E,
+the expanded pre-0.1.0 release queue, and release verification on hosted
+runners. Archived delivery history lives in the [changelog](../CHANGELOG.md)
+and in the affected [specification outcomes](specs/README.md), while extension
+evaluations live in the [extension decision records](specs/EXTENSION-DECISIONS.md).
+Verified improvements ship as they are ready.
 
 ### Test the limits
 
@@ -92,49 +92,56 @@ grants and paged thesaurus trees.
 ### Pre-0.1.0 expanded release queue
 
 Before tagging 0.1.0, Sparkles completes six additional release streams
-promoted from later tiers and newly scoped operational work.
+combining newly scoped operational work with items promoted from later tiers.
 
-- **Storage default:** switch default store creation to Format 7 on Unix and
-  Format 6 on non-Unix while preserving backward-compatible reads and explicit
-  overrides, confirmed on quiet Intel hardware (1772).
+- **Named storage formats and default switch:** expose named index formats
+  (`flat`, `partitioned` and `lsm`) while preserving backward-compatible reads
+  and explicit overrides. Promote the partitioned format (Format 6) to the
+  universal default after bounded partial compaction and quiet Intel timing
+  confirmations (14, 1490, 847 and 1097), with Format 7 LSM blockers tracked
+  separately (1772).
 - **Progress, ETA and live observability:** add bulk-load progress, ETA and
   per-file multi-bar reporting across core, the `/$/tasks` endpoint, CLI
-  standard error in normal and quiet mode, and the Web UI (1773); expose live
+  standard error in normal and quiet mode, and the Web UI (1773). Expose live
   in-flight query telemetry alongside `sparkles running` and `sparkles tasks`
-  CLI subcommands (1774); and unify progress, ETA and quiet-mode bars across
+  CLI subcommands (1774). Unify progress, ETA and quiet-mode bars across
   indexing, compaction, reasoning, OWL classification, backup, snapshot, clone,
   dump, graph algorithms and view builds (1775).
-- **Competitive benchmark wins:** close OWL 2 RL reasoning RAM parity with Nemo
-  0.10.1 (845, 862, 864), Node.js 500k export and tiny embedded binding lookups
-  across Node, Python and the JVM (33, 329), large OWL 2 EL removals and exact
-  self-restriction invalidation against ELK (1365, 1259), 16-reader resident
-  memory below QLever (40, 88), cold-read metadata residency and 1.24B DBpedia
-  outlink prefetch against Fluree and QLever (1776 with 572), and executor fast
-  paths covering filter-only hash join key sets, ID-decided `FILTER`
-  comparisons, first-rows inner hash joins and parallel partitioned grouping
-  (852, 855, 947, 1066).
-- **Operational completeness and polish:** close small operational defects and
-  browser CI gaps (1758, 1759, 1760, 1761, 1765, 1770, 1165, 936, 1158), ship
-  asynchronous graph views (420), multi-threaded RDF/XML loading (669), typed
-  `sparkles-client` admin routes with automatic 429 retry pacing (47), and
+- **Benchmark gap closures:** close OWL 2 RL reasoning RAM parity with Nemo
+  0.10.1 (845, 862, 864) and reduce 16-reader resident memory below QLever (40,
+  88). Close the Node.js 500k export gap against N3.js with Comunica and tiny
+  embedded binding lookup overhead across Node, Python and the JVM (33, 329).
+  Speed up large OWL 2 EL removals and exact self-restriction invalidation
+  against ELK (1365, 1259), keep `count-all` metadata resident across idle
+  pauses against Fluree and prefetch cold 1.24B DBpedia outlink blocks against
+  QLever (572, 1776), and ship executor fast paths for filter-only hash join
+  key sets, ID-decided `FILTER` comparisons, first-rows inner hash joins and
+  parallel partitioned grouping (852, 855, 947, 1066).
+- **Operational completeness and polish:** close narrow operational fixes
+  (1758, 1759, 1760, 1761, 1765, 1165) and browser E2E CI coverage (1158),
+  preserve job records across clones (936) and expose branch and component rank
+  detail for citations (1770). Ship asynchronous graph views (420),
+  multi-threaded RDF/XML loading (669), typed `sparkles-client` admin routes
+  with opt-in proactive rate-limit pacing from the `RateLimit` header (47), and
   SPARQL/ARQ completeness for grouped `EXISTS`, shortest property paths and
-  streaming `SERVICE SILENT` and `loop:` execution (1777).
+  streaming `SERVICE SILENT` and loop federation (1777).
 - **Product, AI, ontology and web workbench:** ship live query profiling and
   verified rewrites (27), guarded stored updates (1331), governed metrics
   (1328), OWL-to-SHACL write guards (1330), agent memory ergonomics and
   compiled briefs (1332), semantic conservativity gates (1730), syntactic
-  locality modules (1731), zero-copy projection export (1334), watch extensions
-  (806, 807, 808, 821), and Web Workbench completions covering the GraphQL
-  Playground UI, reasoning-aware Ask and facets, Mappings UI, validation
-  overlays on schema diagrams, and Leiden coloring and restricted-caller
-  projections on the embedding map (1778, 233, 120, 140, 142).
-- **Security, authentication and tiered operations:** deliver CNSA 2.0 hybrid
-  and full post-quantum TLS 1.3 defaults without NSA-deprecated defaults or
-  recommendations, native CAC/PIV/YubiKey X.509 principal mapping with policy
-  OID/EKU checks, CRL revocation and opt-in CLI PKCS#11 URI support (63),
-  hybrid post-quantum, full post-quantum and classical encryption with CNSA
-  2.0-aligned defaults (65), and X17 tiered-segment server configuration,
-  transfer scheduling and S3 storage integration (1764).
+  locality modules (1731), zero-copy projection export (1334) and watch
+  extensions (806, 807, 808, 821). Close Web Workbench gaps covering the
+  GraphQL Playground UI, reasoning-aware Ask and facets, Mappings UI, schema
+  diagram validation overlays, Leiden embedding-map coloring and
+  restricted-caller projections (1778, 233, 120, 140, 142).
+- **Security, authentication and tiered operations:** deliver CNSA 2.0-aligned
+  TLS 1.3 defaults (`X25519MLKEM768`, `ML-KEM-1024`, `ML-DSA-87`) without
+  NSA-deprecated defaults or recommendations, alongside native CAC, PIV and
+  YubiKey X.509 principal mapping, policy OID and EKU enforcement, CRL
+  revocation and opt-in CLI PKCS#11 URI support (63). Ship hybrid post-quantum,
+  full post-quantum and classical encryption with CNSA 2.0-aligned defaults
+  (65), and wire X17 tiered-segment server configuration, transfer scheduling
+  and S3 storage integration (1764).
 
 [Pre-0.1.0 expanded release queue](ROADMAP-DETAILS.md#pre-010-expanded-release-queue)
 
