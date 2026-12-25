@@ -1384,7 +1384,7 @@ impl<'a> Rewriter<'a> {
                 for (_, a) in aggregates {
                     match a {
                         AggregateExpression::CountSolutions { .. } => {}
-                        AggregateExpression::FunctionCall { expr, .. } => self.expr(expr),
+                        AggregateExpression::FunctionCall { expr, .. } => self.expr(expr)?,
                         AggregateExpression::Fold {
                             expr, value, order, ..
                         } => {
