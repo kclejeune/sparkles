@@ -2915,16 +2915,6 @@ pub fn unfolded_exist() -> UnfoldedExist {
     UnfoldedExist::Dropped
 }
 
-/// Whether the told ranges already give `c` at the end of every path that implies `r`,
-/// so that `⊤ ⊑ ∀r.c` adds nothing (roadmap item 693, F24's section on the Horn rules).
-/// `told` holds the roles that have `c` as a told range. The last letter of every word
-/// that the automaton of `r` accepts labels a transition into a final state, and the test
-/// asks of each such label `l` that `l` or a role above it, `r` included, be in `told`. The index gives the target of every link
-/// by a role under `l` the ranges of that role and its superroles, and the source of
-/// every link by a role under `l⁻` the same ranges through `∃l⁻.⊤ ⊑ c`
-/// ([`super::index`]'s `horn_index`), and a loop takes the ranges of its role and its
-/// inverse. The empty word, which a final start would accept, and the top property,
-/// which relates every pair, are left to the universal.
 /// Shared admission callback for on-demand role automaton construction and
 /// `final_labels` scratch, avoiding overlapping borrows across the caller's budget.
 trait AutoMeter {
@@ -3012,6 +3002,16 @@ fn ends_in_range(
     ends_in_range_admit(rb, labels, told, tops, r, &mut meter, stop)
 }
 
+/// Whether the told ranges already give `c` at the end of every path that implies `r`,
+/// so that `⊤ ⊑ ∀r.c` adds nothing (roadmap item 693, F24's section on the Horn rules).
+/// `told` holds the roles that have `c` as a told range. The last letter of every word
+/// that the automaton of `r` accepts labels a transition into a final state, and the test
+/// asks of each such label `l` that `l` or a role above it, `r` included, be in `told`. The index gives the target of every link
+/// by a role under `l` the ranges of that role and its superroles, and the source of
+/// every link by a role under `l⁻` the same ranges through `∃l⁻.⊤ ⊑ c`
+/// ([`super::index`]'s `horn_index`), and a loop takes the ranges of its role and its
+/// inverse. The empty word, which a final start would accept, and the top property,
+/// which relates every pair, are left to the universal.
 #[allow(clippy::too_many_arguments)]
 fn ends_in_range_admit(
     rb: &mut RoleBox,

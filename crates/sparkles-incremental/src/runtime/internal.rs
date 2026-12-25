@@ -828,9 +828,6 @@ impl Runtime {
         true
     }
 
-    /// Advance an accumulator's circuit one commit at a time, counting each commit's
-    /// change before the next is read (spec F13 §3.6). Changes that are not known per
-    /// commit evaluate the circuit again at the head and are recorded as unknown.
     /// Pre-admit an unknown count range. If even an empty tally cannot store
     /// it, advance the first readable commit past the range.
     fn record_lost(
@@ -877,6 +874,9 @@ impl Runtime {
         }
     }
 
+    /// Advance an accumulator's circuit one commit at a time, counting each commit's
+    /// change before the next is read (spec F13 §3.6). Changes that are not known per
+    /// commit evaluate the circuit again at the head and are recorded as unknown.
     fn step_accumulator(
         &self,
         store: &Store,

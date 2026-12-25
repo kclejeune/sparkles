@@ -833,7 +833,6 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
     }
 }
 
-/// Bind several output slots at once, then continue.
 /// Bind each of `slots` to its value, or check it by id when it is bound, as an atom
 /// matches a fact, and continue the plan.
 fn bind_exact(ev: &mut Eval<'_>, slots: &[Slot], vals: &[u64], k: usize, b: &mut [u64]) {
@@ -861,6 +860,8 @@ fn bind_exact(ev: &mut Eval<'_>, slots: &[Slot], vals: &[u64], k: usize, b: &mut
     }
 }
 
+/// Bind several output slots at once, then continue. A bound slot is checked by value,
+/// so an equal value with another id also matches.
 fn bind_all(ev: &mut Eval<'_>, slots: &[Slot], vals: &[u64], k: usize, b: &mut [u64]) {
     let mut newly = Vec::new();
     let mut ok = true;

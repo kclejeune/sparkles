@@ -1154,7 +1154,8 @@ impl Vocab {
     }
 }
 
-/// How a body atom that rules give facts for is asked for.
+/// Builds the demand program of one stage: its guarded rule copies, the keys still to
+/// process and the demands it makes on lower stages.
 struct StageBuilder<'a> {
     est: Estimate<'a>,
     rdf_type: u64,

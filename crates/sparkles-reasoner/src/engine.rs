@@ -2764,15 +2764,6 @@ type Done = (
     crate::tier::records::Captured,
 );
 
-/// Run the rules to a fixpoint. Derived triples are appended to `g`.
-///
-/// With `start`, the rows before it are already closed under the rules and the rows from
-/// it on are new: evaluation is semi-naive from the first iteration.
-///
-/// Every buffer and table the evaluation and the merges allocate is charged to
-/// `limits.budget` before it grows. The first charge past the limit stops the
-/// iteration's other work items at their next check and fails the run with the rule
-/// that was being evaluated.
 /// The rules of a program by the constant predicates of their atoms, so that a
 /// semi-naive iteration plans only the rules an atom of which can read the iteration's
 /// new facts. A rule with an atom of a variable predicate, or with a builtin that reads
@@ -3057,6 +3048,15 @@ pub(crate) fn plan_iteration_with(
     tasks
 }
 
+/// Run the rules to a fixpoint. Derived triples are appended to `g`.
+///
+/// With `start`, the rows before it are already closed under the rules and the rows from
+/// it on are new: evaluation is semi-naive from the first iteration.
+///
+/// Every buffer and table the evaluation and the merges allocate is charged to
+/// `limits.budget` before it grows. The first charge past the limit stops the
+/// iteration's other work items at their next check and fails the run with the rule
+/// that was being evaluated.
 pub(crate) fn run(
     g: &mut Graph,
     rules: &[CRule],

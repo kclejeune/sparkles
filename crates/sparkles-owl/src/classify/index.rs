@@ -5538,8 +5538,7 @@ fn assign_group_spans(
     Ok(at)
 }
 
-/// No worker calls the interner, the assembly work counter or a caller hook.
-/// Keep the polling path for deadlines and cancellable builds.
+/// The most workers, and so tiles, of a frozen table build.
 pub(super) const MAX_TILES: usize = 16;
 const TILE_MIN: usize = if cfg!(test) { 128 } else { 16_384 };
 
@@ -5576,6 +5575,8 @@ fn spawn_frozen<'scope>(
 /// A failed spawn consumes its closure. Keep the jobs in bounded stack
 /// slots and send only a shared reference, so the caller can take the
 /// same disjoint slices on refusal. The scope joins all accepted jobs.
+/// No worker calls the interner, the assembly work counter or a caller hook.
+/// Keep the polling path for deadlines and cancellable builds.
 fn frozen_scope<F: FnOnce() + Send>(dispatch: impl FnOnce(&mut dyn FnMut(F))) {
     let mut slots = [const { parking_lot::Mutex::new(None) }; MAX_TILES];
     std::thread::scope(|scope| {
@@ -11577,8 +11578,6 @@ impl Builder {
     }
 }
 
-/// The role table: the reflexive and transitive closure of the role hierarchy, the
-/// binarized chains with their compositions, the reflexive roles and the ranges.
 /// Why building the index stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Halt {
@@ -11646,6 +11645,8 @@ fn short_closure(root: Role, direct: &[Vec<Role>], row: &mut [Role; 16]) -> Opti
     Some(len)
 }
 
+/// The role table: the reflexive and transitive closure of the role hierarchy, the
+/// binarized chains with their compositions, the reflexive roles and the ranges.
 fn roles(
     ax: &Axioms,
     it: &mut Interner,

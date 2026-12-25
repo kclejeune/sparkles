@@ -749,9 +749,6 @@ impl Runtime {
         self.prepare_rebuild(&st, open, snap, held, None, admit)
     }
 
-    /// Resolve a coherent `(pool, parent)` pair for fallback evaluation (`read_back` /
-    /// `evaluate_under`) so `parent.domain()` always matches `pool`, unpooled callers
-    /// never bypass `self.pool`, and `Ctx::memory_parent()` is invoked lazily.
     /// The fallback pool and memory parent of read `r`, its view budget and its scratch
     /// lease, set up in `memory` on first use.
     #[allow(clippy::type_complexity)]
@@ -780,6 +777,9 @@ impl Runtime {
         Ok((pool, parent, budget, scratch))
     }
 
+    /// Resolve a coherent `(pool, parent)` pair for fallback evaluation (`read_back` /
+    /// `evaluate_under`) so `parent.domain()` always matches `pool`, unpooled callers
+    /// never bypass `self.pool`, and `Ctx::memory_parent()` is invoked lazily.
     fn resolve_fallback_budget(
         &self,
         r: &ViewRead<'_>,

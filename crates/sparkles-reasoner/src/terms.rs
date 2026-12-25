@@ -605,8 +605,6 @@ impl Terms {
         budget.release(n);
     }
 
-    /// Id of a term: inline, existing in the store, or a (new) local id, charged to the
-    /// budget even past its limit (for the run to find at its next check).
     /// Look up the existing id of `t` in the snapshot or local table without interning
     /// a new local term.
     pub(crate) fn lookup_id(&self, t: &Term) -> Option<u64> {
@@ -683,6 +681,8 @@ impl Terms {
         Ok(Some(ids))
     }
 
+    /// Id of a term: inline, existing in the store, or a (new) local id, charged to the
+    /// budget even past its limit (for the run to find at its next check).
     pub fn id_for(&self, t: &Term) -> Result<u64, BudgetFailure> {
         self.id_charged(t, false)
     }
