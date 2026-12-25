@@ -843,8 +843,10 @@ without changing the overall guard decision.
 The preview-only representation advertises Apply in `Accept-Post`. Apply
 requires one canonical branch tag for the preview's head and refuses dry-run
 controls. Raw, form and stored updates, RDF Patches and every Graph Store write take
-the general `If-Match` values. Their successful write also checks the requested branch
-name through publication and reports the branch that served it, as Apply does. An RDF
+the general `If-Match` values. A write that carries any of these conditions, `If-None-Match`,
+`ifHead` or `expect` also checks the requested branch name through publication and
+reports the branch that served it, as Apply does. An own-dataset `prev` by itself
+checks only the head. An RDF
 Patch composes the tag with `expect` and `prev`, and a stored update composes it with
 `ifHead`.
 
@@ -857,8 +859,10 @@ and a replacement can inherit the same head, so both checks matter.
 Successful responses retain the verified name and serving store identity even
 if a rename or deletion takes effect before the handler assembles the receipt.
 
-For Apply with a single `LOAD` and for uploads with `If-Match`, transactional
-loads stage the parsed prefixes on the write transaction. The existing
+For Apply with a single `LOAD`, for conditional uploads and for conditional Graph Store
+writes, transactional loads and replacements stage the parsed prefixes on the write
+transaction. The `PA` and `PD` rows of every RDF Patch are staged as ordered edits in the
+same way. The existing
 publication checks cover prefix-only changes too. Even an empty prefix map
 skips the separate post-commit update that could report a missing branch after
 the write succeeded. The Rust method `WriteOptions::stage_transactional_load_prefixes`
@@ -877,12 +881,16 @@ the consequence drawer with **Commit** and **Cancel**. The drawer holds a commit
 previewed input and head. An update is previewed and applied with the reviewed
 representations above. Files and patches are previewed with `dryRun=true` and written
 with `If-Match`, and only on a server that lists `uploadBranchIfMatch`. A patch also
-sends `expect`, which servers without `If-Match` on patches enforce.
+sends `expect`, which servers without `If-Match` on patches enforce. A refresh checks the
+batch again before anything is sent, and Commit stays disabled while the batch is
+invalid. A caller whose grants cover some graphs gets a report without the commit's
+counts, which the drawer accepts when every other check holds.
 
 `sparkles load --dry-run` and `sparkles patch --dry-run` preview against a server after
 its OpenAPI document advertises the dry-run parameter for that write. Several files need
 the server's atomic multipart upload, since separate previews would each describe the
-same head.
+same head. The client reads the report of a refused preview up to 16 MiB, and prints it
+only when its status, headers and outcome agree.
 
 The console lists per-graph counts only through the listed changes, not as a separate
 table. A patch that ends in `TA` has no preview, because it never reaches the commit

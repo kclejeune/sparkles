@@ -87,6 +87,31 @@ describe('previewUpload', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it('sends no batch that the commit would refuse', async () => {
+    const send = answer(report);
+    const table = new File(['id\n1\n'], 'a.csv');
+    for (const [batch, message] of [
+      [{ files: [] }, /no files/],
+      [{ files: [patch, turtle] }, /commit of its own/],
+      [{ files: [turtle, patch] }, /commit of its own/],
+      [{ files: [patch], graph: 'urn:g' }, /names its own graphs/],
+      [{ files: [table], tables: { base: ' ' } }, /needs a base IRI/],
+    ] as const)
+      await expect(
+        previewUpload('ds@draft', { ...batch, files: [...batch.files] }, revision),
+      ).rejects.toThrow(message);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('accepts the report of a writer restricted to some graphs', async () => {
+    const restricted = { ...report, commit: { seq: 4, parent: 3 } };
+    answer(restricted);
+    const read = () => previewUpload('ds@draft', { files: [turtle] }, revision);
+    await expect(read()).resolves.toEqual(restricted);
+    answer({ ...restricted, changes: { ...report.changes, total: 2 } });
+    await expect(read()).rejects.toThrow(/consistent/);
+  });
+
   it('reads a marked refusal and passes on an unmarked one', async () => {
     const rejected = { ...report, outcome: 'rejected', error: 'refused' };
     answer(rejected, {

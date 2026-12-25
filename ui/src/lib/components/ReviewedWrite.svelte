@@ -14,6 +14,7 @@
     ds,
     subject,
     input,
+    problem = null,
     review,
     read,
     label,
@@ -28,6 +29,8 @@
     subject: string;
     /** A key of what the write would send now. */
     input: string;
+    /** Why the present input cannot be sent at all, such as files that do not go together. */
+    problem?: string | null;
     /** Get the input ready and read the head to preview it on. */
     review: (signal: AbortSignal) => Promise<Revision>;
     /** The dry run of the present input at that head. */
@@ -62,9 +65,15 @@
     const { signal } = (reading = new AbortController());
     busy = true;
     failure = null;
+    // checked again after the wait, in which the input can change
+    const check = () => {
+      if (problem) throw new Error(problem);
+    };
     try {
+      check();
       const revision = await review(signal);
       signal.throwIfAborted();
+      check();
       const sent = input;
       const answer = await read(revision, { changes: PREVIEW_LIST, signal });
       signal.throwIfAborted();
@@ -82,6 +91,7 @@
   const OUTDATED = 'The input changed after this preview.';
   const outdated = $derived(!!shown && shown.input !== input);
   const blocked = $derived.by(() => {
+    if (problem) return problem;
     if (!shown) return 'There is no preview to commit.';
     if (outdated) return OUTDATED;
     const { report, canApply } = shown;
@@ -91,6 +101,7 @@
   });
 
   async function again(extra: PreviewExtra) {
+    if (problem) throw new Error(problem);
     if (!shown || outdated) throw new Error(OUTDATED);
     return (await read(shown.revision, extra)).report;
   }

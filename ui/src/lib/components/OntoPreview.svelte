@@ -328,7 +328,7 @@
         data-outcome={preview.outcome}
       >
         <strong>{OUTCOME[preview.outcome] ?? preview.outcome}</strong>
-        {#if preview.commit && preview.outcome === 'commit'}
+        {#if preview.commit?.inserted != null && preview.outcome === 'commit'}
           {fmtCount(preview.commit.inserted, 'triple')} added, {fmtInt(preview.commit.deleted)} removed.
         {/if}
       </p>

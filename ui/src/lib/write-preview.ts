@@ -3,7 +3,7 @@
 import { patchBody, patchExpect, request, uploadForm } from './api';
 import type { WriteOpts } from './ontology';
 import { revisionTag, type Revision } from './reviewed-revision';
-import { patchType, tableParams, type UploadRevision } from './upload';
+import { batchProblem, patchType, tableParams, type UploadRevision } from './upload';
 import { acceptPreview, previewAnswer, type WritePreview } from './validation-overlay';
 
 /** The changes a first preview lists. The drawer asks for more. */
@@ -24,7 +24,8 @@ const reviewed = (r: UploadRevision): Revision => ({
 });
 
 /** Run the batch up to its commit. A server that does not confirm conditional uploads gets
- * nothing, since it could take the dry run for the write. */
+ * nothing, since it could take the dry run for the write. Neither does a batch that Commit
+ * would not send, such as an RDF Patch beside another file. */
 export async function previewUpload(
   target: string,
   { files, graph, tables }: UploadBatch,
@@ -32,6 +33,8 @@ export async function previewUpload(
   { changes = PREVIEW_LIST, entailments, profile, signal }: PreviewExtra = {},
 ): Promise<WritePreview> {
   if (!revision.supported) throw new Error('This server does not support upload previews.');
+  const problem = batchProblem({ files, graph, tables }, revision);
+  if (problem) throw new Error(problem);
   const ds = `/${encodeURIComponent(target)}`;
   const p = new URLSearchParams({ dryRun: 'true', changes: String(changes) });
   if (entailments) p.set('entailments', 'true');
@@ -42,7 +45,7 @@ export async function previewUpload(
     'Sparkles-Dry-Run': 'true',
     'If-Match': revisionTag(expected),
   };
-  const patch = files.length === 1 ? patchType(files[0].name) : null;
+  const patch = patchType(files[0].name);
   const options = tables ? tableParams(tables) : '';
   const answer = await previewAnswer(() =>
     patch

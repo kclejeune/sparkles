@@ -48,6 +48,7 @@
   import { branchProvider } from '$lib/palette.svelte';
   import { cloneDetail, cloneMethodText, originSummary } from '$lib/clone';
   import {
+    batchProblem,
     patchProblem,
     snapshotUpload,
     tableKind,
@@ -463,6 +464,15 @@
       throw new api.ApiError(412, 'The upload destination was replaced.');
     if (!now.supported) throw new Error('This server does not support upload previews.');
     return { datasetId: now.datasetId, branchId: now.branchId, commit: now.head };
+  }
+
+  /** Why the draft cannot be previewed or sent now, whatever the drawer has shown. */
+  function uploadProblem(draft: UploadDraft) {
+    if (draft.pendingDecisions) return 'Decide whether to keep the files that may be duplicates.';
+    if (draft.blocked) return 'Check the result of the last upload before sending another one.';
+    if (activeTransfer) return 'Another upload is in progress.';
+    if (!uploadIdentity) return 'The upload destination is being checked.';
+    return batchProblem(draft, uploadIdentity);
   }
 
   const reviewedUpload = (r: Revision): UploadRevision => ({
@@ -2166,6 +2176,7 @@ ex:PersonShape a sh:NodeShape ;
       ds={draft.target}
       subject="Upload of {fmtCount(draft.files.length, 'file')}"
       input={uploadInput(draft.queue, draft.graph, draft.tables)}
+      problem={uploadProblem(draft)}
       review={(signal) => reviewUpload(draft, signal)}
       read={async (revision, extra) => {
         const to = reviewedUpload(revision);

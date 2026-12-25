@@ -54,6 +54,9 @@ describe('commit formatting', () => {
     expect(receiptSummary({ ...r, committed: false, commit: commit(41) })).toBe(
       'No change was committed (head stays at commit 41)',
     );
+    // without counts for a caller whose grants cover only some graphs
+    const redacted = commit(42, { inserted: undefined, deleted: undefined });
+    expect(receiptSummary({ ...r, commit: redacted })).toBe('commit 42');
   });
 
   it('flags bulk, inexact and reconstructed commits', () => {

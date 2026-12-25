@@ -170,6 +170,31 @@ test('an RDF Patch is previewed and applied by itself', async ({ page, request }
 
   await preview(page).click();
   await expect(added(page).getByRole('listitem')).toHaveText(/<urn:new>/);
+
+  // neither another file nor a target graph can join the patch while the drawer is open
+  const posts: string[] = [];
+  page.on('request', (r) => {
+    if (r.method() === 'POST' && /\/wp-patch\/(patch|upload)/.test(r.url())) posts.push(r.url());
+  });
+  const refresh = drawer(page).getByRole('button', { name: /^(Refresh the preview|Try again)$/ });
+  await choose(page, 'other.ttl', '<urn:o> <urn:p> 1 .');
+  await expect(commit(page)).toBeDisabled();
+  await refresh.first().click();
+  await expect(drawer(page).getByRole('tabpanel')).toContainText('in a commit of its own');
+  await expect(commit(page)).toBeDisabled();
+  await upload(page).getByRole('button', { name: 'Remove other.ttl' }).press('Enter');
+  await upload(page)
+    .getByLabel(/Target graph/)
+    .fill('urn:g');
+  await refresh.first().click();
+  await expect(drawer(page).getByRole('tabpanel')).toContainText('names its own graphs');
+  await expect(commit(page)).toBeDisabled();
+  expect(posts).toEqual([]);
+  await upload(page)
+    .getByLabel(/Target graph/)
+    .fill('');
+  await refresh.first().click();
+  await expect(added(page).getByRole('listitem')).toHaveText(/<urn:new>/);
   await expect(
     drawer(page).getByRole('region', { name: 'Removed facts' }).getByRole('listitem'),
   ).toHaveText(/<urn:old>/);

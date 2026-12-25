@@ -406,4 +406,16 @@ it('keys a preview by everything the upload would send', () => {
   expect(uploadInput(csv, '', { ...tables, base: 'http://other/' })).not.toBe(mapped);
   expect(uploadInput(csv, '', { ...tables, key: 'id' })).not.toBe(mapped);
   expect(uploadInput(csv, '', { ...tables, mapping: new File(['q'], 'm.rq') })).not.toBe(mapped);
+  // a replaced mapping can have the name, size and time of the one that was reviewed
+  const at = { lastModified: 1 };
+  const reviewed = new File(['one'], 'm.rq', at);
+  const replaced = new File(['two'], 'm.rq', at);
+  expect([replaced.name, replaced.size, replaced.lastModified]).toEqual([
+    reviewed.name,
+    reviewed.size,
+    reviewed.lastModified,
+  ]);
+  const chosen = uploadInput(csv, '', { ...tables, mapping: reviewed });
+  expect(uploadInput(csv, '', { ...tables, mapping: reviewed })).toBe(chosen);
+  expect(uploadInput(csv, '', { ...tables, mapping: replaced })).not.toBe(chosen);
 });

@@ -648,6 +648,12 @@ describe('reviewed validation writes', () => {
     expect(await preview()).toEqual({ report: noOp, canApply: false });
   });
 
+  it('accepts the report of a caller whose grants cover only some graphs', async () => {
+    const restricted = { ...report, commit: { seq: 4, parent: 3 } };
+    vi.stubGlobal('fetch', async () => Response.json(restricted, { headers }));
+    expect(await preview()).toMatchObject({ report: restricted });
+  });
+
   it.each(['', '*/*', applyType + '-other'])(
     'does not infer Apply support from %j',
     async (accept) => {
@@ -669,6 +675,14 @@ describe('reviewed validation writes', () => {
     { branchId: datasetId },
     { branch: 'main' },
     { commit: { ...report.commit, inserted: '1' } },
+    { commit: { ...report.commit, inserted: undefined } },
+    { commit: { ...report.commit, deleted: undefined } },
+    { commit: { ...report.commit, inserted: null, deleted: null } },
+    // a report without the counts keeps every other check
+    { commit: { seq: 4, parent: 2 } },
+    { commit: { seq: 3, parent: 3 } },
+    { commit: { seq: 4, parent: 3 }, changes: { ...changes, truncated: true } },
+    { commit: { seq: 4, parent: 3 }, datasetId: draft.branchId },
     { commit: { ...report.commit, parent: 2 } },
     { commit: { ...report.commit, seq: 3 } },
     { changes: undefined },

@@ -760,7 +760,7 @@
                 This server does not advertise conditional Apply. Only the preview is available.
               </p>
             {/if}
-            {#if p.commit && p.wouldCommit}
+            {#if p.commit?.inserted != null && p.wouldCommit}
               <p>{fmtInt(p.commit.inserted)} added, {fmtInt(p.commit.deleted)} removed.</p>
             {/if}
             {#if p.changes?.quads.length}

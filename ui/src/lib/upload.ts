@@ -206,6 +206,16 @@ export function snapshotUpload(
   };
 }
 
+const selections = new WeakMap<File, number>();
+let nextSelection = 0;
+
+/** A number for one chosen file. A name, size and time can be those of another file. */
+function selectionId(file: File): number {
+  let id = selections.get(file);
+  if (id === undefined) selections.set(file, (id = nextSelection++));
+  return id;
+}
+
 /** What a preview of the queue depends on, as a key that changes with any of it. */
 export function uploadInput(
   queue: readonly UploadEntry[],
@@ -214,7 +224,7 @@ export function uploadInput(
 ): string {
   const files = queue.filter(selectedForUpload);
   const tables = files.some(({ file }) => tableKind(file.name))
-    ? [base?.trim(), key?.trim(), mapping && [mapping.name, mapping.size, mapping.lastModified]]
+    ? [base?.trim(), key?.trim(), mapping && selectionId(mapping)]
     : null;
   return JSON.stringify([files.map(({ id }) => id), graph.trim(), tables]);
 }
@@ -310,6 +320,15 @@ export function patchProblem(
   return null;
 }
 
+/** Why the batch cannot be previewed or sent as it is, or null when it can. */
+export function batchProblem(
+  { files, graph, tables }: { files: readonly File[]; graph?: string; tables?: TableOptions },
+  destination: UploadDestination,
+): string | null {
+  if (!files.length) return 'There are no files to upload.';
+  return tableProblem(files, tables ?? {}) ?? patchProblem(files, graph ?? '', destination);
+}
+
 /** The part a mapping file goes in: a SPARQL file is a template, anything else CSVW. */
 export function mappingPart(name: string): 'template' | 'mapping' {
   return /\.(rq|sparql)$/i.test(name) ? 'template' : 'mapping';
@@ -335,7 +354,7 @@ export function tableParams(o: TableOptions): string {
 }
 
 /** Why the table options cannot be sent with these files, or null when they can. */
-export function tableProblem(files: { name: string }[], o: TableOptions): string | null {
+export function tableProblem(files: readonly { name: string }[], o: TableOptions): string | null {
   if (!files.some((f) => tableKind(f.name))) return null;
   const base = o.base?.trim();
   if (base && !/^[a-z][a-z0-9+.-]*:\S*$/i.test(base))

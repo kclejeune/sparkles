@@ -521,7 +521,8 @@ export type WritePreview = {
   wouldCommit: boolean;
   outcome: string;
   head: number;
-  commit?: { inserted: number; deleted: number };
+  /** The counts cover every graph, so a caller whose grants cover only some gets none. */
+  commit?: { inserted?: number; deleted?: number };
   changes?: { total: number; limit: number; truncated: boolean; quads: DiffQuad[] };
   validation?: GuardReport & { strategy?: string; focused?: ShaclReport & { nodes: Term[] } };
   /** The consequences of the write, when the preview asked for them. */
@@ -568,7 +569,7 @@ const previewStatus = new Map([
   ['storage-refused', 507],
 ]);
 
-const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const count = (n: number | undefined): n is number => Number.isSafeInteger(n) && n! >= 0;
 const term = (s: string) => typeof s === 'string' && s.length > 0;
 
 type UpdateReport = WritePreview & {
@@ -577,7 +578,7 @@ type UpdateReport = WritePreview & {
   branchId?: string;
   branch?: string;
   committed: boolean;
-  commit: { seq: number; parent: number | null; inserted: number; deleted: number };
+  commit: { seq: number; parent: number | null; inserted?: number; deleted?: number };
   storage?: { status: string };
   precondition?: { status: string };
 };
@@ -587,8 +588,11 @@ function validSummary(
   limit: number,
   exact: boolean,
 ) {
-  if (!commit || !count(commit.inserted) || !count(commit.deleted)) return false;
-  if (!count(commit.seq)) return false;
+  if (!commit || !count(commit.seq)) return false;
+  const { inserted, deleted } = commit;
+  // Both counts are left out together, for a caller whose grants cover only some graphs.
+  const redacted = inserted === undefined && deleted === undefined;
+  if (!redacted && !(count(inserted) && count(deleted))) return false;
   if (wouldCommit ? commit.parent !== head || commit.seq <= head : commit.seq !== head)
     return false;
   // a preview that asks for no list gets none
@@ -616,13 +620,9 @@ function validSummary(
   // On a no-op the commit describes the inherited head, not the proposed changes.
   if (!wouldCommit) return total === 0;
   // A bulk commit may count the quads it was given instead of the net changes.
-  if (!exact) return true;
+  if (!exact || !count(inserted) || !count(deleted)) return true;
   const added = quads.filter((q) => q.op === '+').length;
-  return (
-    commit.inserted + commit.deleted === total &&
-    added <= commit.inserted &&
-    quads.length - added <= commit.deleted
-  );
+  return inserted + deleted === total && added <= inserted && quads.length - added <= deleted;
 }
 
 function validGuard(guard: WritePreview['validation']) {

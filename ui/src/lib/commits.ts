@@ -43,9 +43,11 @@ export function fmtDelta(c: Pick<Commit, 'inserted' | 'deleted'>): string {
   return `+${fmtInt(c.inserted)} −${fmtInt(c.deleted)}`;
 }
 
-/** "commit 42 · +2 −0" for a write that committed, or a sentence saying nothing did. */
+/** "commit 42 · +2 −0" for a write that committed, or a sentence saying nothing did. The
+ * server leaves the counts out for a caller whose grants cover only some graphs. */
 export function receiptSummary(r: Receipt): string {
   if (!r.committed) return `No change was committed (head stays at commit ${r.commit.seq})`;
+  if (r.commit.inserted == null) return `commit ${r.commit.seq}`;
   return `commit ${r.commit.seq} · ${fmtDelta(r.commit)}`;
 }
 
