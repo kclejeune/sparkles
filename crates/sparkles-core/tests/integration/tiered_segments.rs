@@ -1091,11 +1091,11 @@ fn a_deep_whole_result_on_a_rayon_worker_has_the_stack_it_needs() {
     assert_eq!(store.tier_current().unwrap(), 6);
     drop(store);
     let store = Store::open(&tmp.path().join("db"), opts(&tier)).unwrap();
-    let mut pattern = "?s <urn:p> <urn:o>".to_string();
-    for _ in 0..400 {
-        pattern = format!("{{ {pattern} }} UNION {{ VALUES ?s {{ 2 }} }}");
-    }
-    let source = format!("SELECT ?s {{ {pattern} }}");
+    // The chain is flat in the text, whose nesting is bounded, and folds into deep algebra.
+    let source = format!(
+        "SELECT ?s {{ {{ ?s <urn:p> <urn:o> }}{} }}",
+        " UNION { VALUES ?s { 2 } }".repeat(400)
+    );
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .stack_size(1 << 20)
