@@ -3116,6 +3116,12 @@ fn result_decoders_reject_delta_ids_appended_after_the_snapshot() {
     assert!(id.payload() >= old.dvocab_len);
     for (snapshot, visible) in [(old, false), (now, true)] {
         let ctx = Ctx::new(snapshot);
+        let kind = if visible {
+            super::ctx::TermKind::Iri
+        } else {
+            super::ctx::TermKind::None
+        };
+        assert_eq!(ctx.kind(id), kind);
         let row = super::ctx::RowCredit::new(&ctx);
         let keys = super::ctx::RowCredit::new(&ctx);
         let mut out = Vec::new();

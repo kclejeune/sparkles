@@ -83,6 +83,7 @@ Readers and term streams are single-use unless a replay staging budget is config
   dependents ([evidence spec](../specs/C25-evidence-and-assessments.md#evidence-operations-in-the-bindings)).
   Calls default to local single-dataset scope with optional `at` history, open-transaction
   guards and typed refusal codes such as `profile-managed-graph`.
+- **Arrow export (Python):** Python SELECT results are [typed Arrow streams](../USAGE.md#arrow-export) that pyarrow, Polars and DuckDB read, with native columns where they are exact, dictionary-encoded IRIs and terms, and an N-Triples text mode. The export needs `pyarrow`, and the other bindings have none.
 
 ### Runtime ownership, locking, and recovery
 

@@ -9,7 +9,7 @@
 //! A column gets a native type only when every bound cell has the same datatype and a
 //! value that the type holds exactly. Every other column holds RDF terms in N-Triples
 //! syntax, so no cell loses its kind, datatype or language tag without a trace.
-use super::{BATCH, EngineResult, PyQuerySolutions, SolRows, SolState};
+use super::{BATCH, EngineResult, POLL_ROWS, PyQuerySolutions, SolRows, SolState};
 use crate::errors::invalid;
 use oxrdf::{Literal, Term};
 use oxsdatatypes::{Date, DateTime, Decimal, Double, Float, TimezoneOffset};
@@ -19,7 +19,7 @@ use sparkles::id::{Id, Tag, unpack_date_time, unpack_decimal};
 use sparkles::sparql::QueryResult;
 use sparkles::sparql::ctx::TermKind;
 use sparkles::sparql::depth::with_stack;
-use sparkles::sparql::output::{DetachedReservation, OutputBudget, term_depth};
+use sparkles::sparql::output::{DetachedReservation, OutputBudget, OutputReservation, term_depth};
 use sparkles::{Error, Result};
 use std::fmt::{self, Write};
 use std::sync::Mutex;
@@ -30,6 +30,13 @@ const CHECK_INTERVAL: usize = 16 << 10;
 const ALIGN: usize = 64;
 /// The most buffers of a column: validity, indices, dictionary offsets and dictionary text.
 const MAX_BUFFERS: usize = 4;
+/// The bytes of a time zone such as `+02:00`.
+const ZONE_BYTES: usize = 6;
+/// The metadata entries of a field.
+const MAX_METADATA: usize = 3;
+/// The most bytes of a [`PyField`] and what it owns, apart from the column's name.
+const METADATA_BYTES: usize =
+    size_of::<PyField>() + MAX_METADATA * size_of::<(&str, &str)>() + ZONE_BYTES;
 
 fn overflow() -> Error {
     Error::invalid("Arrow output size overflow")
@@ -139,7 +146,9 @@ impl Kind {
         }
         let sign = if offset < 0 { '-' } else { '+' };
         let minutes = offset.unsigned_abs();
-        Some(format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60))
+        let mut zone = String::with_capacity(ZONE_BYTES);
+        write!(zone, "{sign}{:02}:{:02}", minutes / 60, minutes % 60).ok()?;
+        Some(zone)
     }
 }
 
@@ -376,8 +385,12 @@ fn inline(id: Id) -> Option<(Field, Scalar)> {
 }
 
 /// The representation of a column's cells. The page of ids is admitted by the caller.
-fn classify(result: &QueryResult, column: &[Id], page: &mut Vec<Id>) -> Result<Field> {
-    let budget = result.output_budget();
+fn classify(
+    result: &QueryResult,
+    column: &[Id],
+    page: &mut Vec<Id>,
+    budget: &OutputBudget,
+) -> Result<Field> {
     let mut field = Field::UNBOUND;
     for ids in column.chunks(BATCH) {
         budget.check()?;
@@ -405,6 +418,9 @@ fn classify(result: &QueryResult, column: &[Id], page: &mut Vec<Id>) -> Result<F
         }
         let decoded = result.decode_ids(page)?;
         for row in 0..decoded.len() {
+            if row % POLL_ROWS == 0 {
+                budget.check()?;
+            }
             let Some(Term::Literal(l)) = &decoded.row(row)?.values()[0] else {
                 continue;
             };
@@ -417,25 +433,66 @@ fn classify(result: &QueryResult, column: &[Id], page: &mut Vec<Id>) -> Result<F
     Ok(field)
 }
 
-/// The representation of each column over the rows not yet handed out.
-fn schema(st: &SolState, encoding: Encoding) -> Result<Vec<Field>> {
+/// The schema of an export. Its vectors grow with the projection even when the result has
+/// no rows, so each is admitted before it is allocated and holds its credit until it is
+/// freed.
+struct Schema {
+    fields: Vec<Field>,
+    /// the columns whose inline ids are read without decoding them
+    inline: Vec<bool>,
+    /// the fields as `sparkles._arrow` takes them, freed once the schema is built there
+    metadata: Vec<PyField>,
+    metadata_credit: OutputReservation,
+    /// the credit of `fields` and `inline`, which the stream keeps
+    credit: OutputReservation,
+}
+
+/// The schema over the rows not yet handed out, `None` once they were consumed.
+fn schema(st: &SolState, names: &[String], encoding: Encoding) -> Result<Option<Schema>> {
     let Some(result) = &st.result else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    let table = result.table();
-    if encoding == Encoding::NTriples {
-        return Ok(vec![Field::of(Kind::Text); table.width()]);
-    }
     let budget = result.output_budget();
-    let bytes = mul(BATCH, size_of::<Id>())?;
-    let _scratch = budget.reserve(bytes as u64)?;
-    let mut page = Vec::with_capacity(BATCH);
-    // the rows of a batch still being handed out come before `row`
-    let pending = st.batch.as_ref().map_or(0, |b| b.rows - st.next);
-    table
-        .columns()
-        .map(|column| classify(result, &column[st.row - pending..], &mut page))
-        .collect()
+    let table = result.table();
+    let width = table.width();
+    let kept = mul(width, size_of::<Field>() + size_of::<bool>())?;
+    let credit = budget.reserve(kept as u64)?;
+    let mut fields = Vec::with_capacity(width);
+    if encoding == Encoding::NTriples {
+        fields.resize(width, Field::of(Kind::Text));
+    } else {
+        let bytes = mul(BATCH, size_of::<Id>())?;
+        let _scratch = budget.reserve(bytes as u64)?;
+        let mut page = Vec::with_capacity(BATCH);
+        // the rows of a batch still being handed out come before `row`
+        let pending = st.batch.as_ref().map_or(0, |b| b.rows - st.next);
+        for (c, column) in table.columns().enumerate() {
+            if c % 256 == 0 {
+                budget.check()?;
+            }
+            let column = &column[st.row - pending..];
+            fields.push(classify(result, column, &mut page, &budget)?);
+        }
+    }
+    let mut inline = Vec::with_capacity(width);
+    inline.extend(fields.iter().map(|f| f.kind.reads_inline()));
+
+    let mut bytes = mul(width, METADATA_BYTES)?;
+    for name in names {
+        bytes = add(bytes, name.len())?;
+    }
+    let metadata_credit = budget.reserve(bytes as u64)?;
+    let mut metadata = Vec::with_capacity(width);
+    for (name, field) in names.iter().zip(&fields) {
+        metadata.push(field_to_py(name, field));
+    }
+    Ok(Some(Schema {
+        fields,
+        inline,
+        metadata,
+        metadata_credit,
+        credit,
+    }))
 }
 
 // ------------------------------------------------------------------------- text ----
@@ -846,6 +903,8 @@ struct ArrowSource {
     pending: Option<SolRows>,
     fields: Vec<Field>,
     budget: OutputBudget,
+    /// the credit of `fields` and of the source's inline columns
+    _schema: OutputReservation,
 }
 
 #[pymethods]
@@ -885,7 +944,7 @@ fn field_to_py(name: &str, field: &Field) -> PyField {
         Kind::Text => None,
         _ => Some("literal"),
     };
-    let mut metadata = Vec::new();
+    let mut metadata = Vec::with_capacity(MAX_METADATA);
     metadata.extend(term.map(|t| ("sparkles.term", t)));
     if let Some(datatype) = field.datatype {
         metadata.push(("sparkles.datatype", datatype));
@@ -918,44 +977,39 @@ pub(super) fn stream<'py>(
     let taken = py
         .detach(|| {
             let mut st = solutions.state.lock().unwrap();
-            let fields = schema(&st, encoding)?;
-            let Some(result) = st.result.take() else {
+            let Some(schema) = schema(&st, solutions.vars.names(), encoding)? else {
                 return Ok(None);
             };
-            let budget = result.output_budget();
+            let budget = st.result.as_ref().unwrap().output_budget();
+            // the last refusal that leaves the solutions with their iterator
+            budget.check()?;
             let state = SolState {
-                result: Some(result),
+                result: st.result.take(),
                 row: st.row,
                 batch: st.batch.take(),
                 next: st.next,
                 cache: st.cache.clone(),
-                inline: fields.iter().map(|f| f.kind.reads_inline()).collect(),
+                inline: schema.inline,
             };
-            Ok(Some((state, fields, budget)))
+            let source = ArrowSource {
+                source: PyQuerySolutions {
+                    vars: solutions.vars.clone(),
+                    state: Mutex::new(state),
+                },
+                pending: None,
+                fields: schema.fields,
+                budget,
+                _schema: schema.credit,
+            };
+            Ok(Some((source, schema.metadata, schema.metadata_credit)))
         })
         .py(py)?;
-    let Some((state, fields, budget)) = taken else {
+    let Some((source, fields, _credit)) = taken else {
         return Err(invalid(py, "the solutions were already consumed"));
-    };
-    let schema: Vec<PyField> = solutions
-        .vars
-        .names()
-        .iter()
-        .zip(&fields)
-        .map(|(name, field)| field_to_py(name, field))
-        .collect();
-    let source = ArrowSource {
-        source: PyQuerySolutions {
-            vars: solutions.vars.clone(),
-            state: Mutex::new(state),
-        },
-        pending: None,
-        fields,
-        budget,
     };
     module
         .getattr("stream")?
-        .call1((source, schema, requested_schema))
+        .call1((source, fields, requested_schema))
 }
 
 /// The remaining solutions of a SELECT query as an Arrow stream producer in one encoding.
@@ -1157,5 +1211,55 @@ mod tests {
         );
         assert!(literal(&Literal::new_language_tagged_literal_unchecked("a", "en")).is_none());
         assert!(literal(&typed("2024", "gYear")).is_none());
+    }
+
+    /// The schema of a wide projection is charged although the result has no rows. A
+    /// refusal of either of its parts leaves the solutions and returns what it charged.
+    #[test]
+    fn a_wide_schema_of_no_rows_is_charged() {
+        const LIMIT: u64 = 64 << 20;
+        const WIDTH: usize = 4000;
+        let names: Vec<String> = (0..WIDTH).map(|i| format!("v{i}")).collect();
+        let query = format!("SELECT ?{} {{ ?v0 <urn:none> ?v1 }}", names.join(" ?"));
+        let store = sparkles::store::Store::in_memory(Default::default());
+        let result = sparkles::sparql::query(
+            store.snapshot(),
+            &query,
+            &sparkles::sparql::QueryOptions {
+                max_memory_bytes: Some(LIMIT),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((result.len(), result.table().width()), (0, WIDTH));
+        let budget = result.output_budget();
+        let mut st = super::super::tests::state(result);
+        let live = |st: &SolState| st.result.as_ref().unwrap().live_memory_bytes();
+        let before = live(&st);
+        let kept = (WIDTH * (size_of::<Field>() + size_of::<bool>())) as u64;
+        let page = (BATCH * size_of::<Id>()) as u64;
+        for encoding in [Encoding::Typed, Encoding::NTriples] {
+            // room for neither part, and for all but the metadata
+            for room in [1024, kept + page + 1024] {
+                let held = budget.reserve(LIMIT - before - room).unwrap();
+                let refused = schema(&st, &names, encoding);
+                assert!(matches!(refused, Err(Error::BudgetExceeded(b))
+                        if b.kind == sparkles::BudgetKind::Memory));
+                assert_eq!(live(&st), before + held.bytes());
+            }
+            assert_eq!(live(&st), before);
+
+            let made = schema(&st, &names, encoding).unwrap().unwrap();
+            assert_eq!(made.fields.len(), WIDTH);
+            assert_eq!(made.metadata.len(), WIDTH);
+            assert!(made.credit.bytes() >= kept);
+            assert!(made.metadata_credit.bytes() >= (WIDTH * METADATA_BYTES) as u64);
+            let charged = made.credit.bytes() + made.metadata_credit.bytes();
+            assert_eq!(live(&st), before + charged);
+            drop(made);
+            assert_eq!(live(&st), before);
+        }
+        st.result = None;
+        assert!(schema(&st, &names, Encoding::Typed).unwrap().is_none());
     }
 }

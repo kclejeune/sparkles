@@ -5808,6 +5808,8 @@ impl Ctx {
                     Some(_) => TermKind::Literal,
                 }
             }
+            // the delta vocabulary is shared with later snapshots, which append to it
+            Tag::Delta if id.payload() >= self.snap.dvocab_len => TermKind::None,
             Tag::Delta => self
                 .snap
                 .generation

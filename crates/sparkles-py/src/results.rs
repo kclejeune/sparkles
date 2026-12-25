@@ -1348,7 +1348,7 @@ mod tests {
         assert_eq!(result.live_memory_bytes(), before);
     }
 
-    fn state(result: QueryResult) -> SolState {
+    pub(super) fn state(result: QueryResult) -> SolState {
         SolState {
             result: Some(result),
             row: 0,
