@@ -650,18 +650,20 @@ pacing. The pacer learns which limits apply to a method and path from its last a
 because the client cannot derive the limit class. Sparkles' reset time says when a limit is
 full again, so the pacer computes the time of the next request from the quota and window of
 `RateLimit-Policy` and waits for the reset only when that field is absent. The fields do
-not carry the burst, so past a reset the pacer sends one request per refill interval, or
-per second without a quota, until an answer reports what is left. It counts the
-requests sent since the last answer instead of those in flight, so a long query does not
-occupy a place twice. It keeps at most 16 limits of a route, and its tables are cleared at
-1,024 entries.
+not carry the burst, so once the reported requests are spent the pacer sends one per
+refill interval, or per second without a quota, until an answer reports what is left. The
+interval runs from the last request and a reset does not shorten it, because the server
+rounds the reset to seconds. It counts the requests sent since the last answer instead of
+those in flight, so a long query does not occupy a place twice. It keeps at most 16 limits
+of a route, and its tables are cleared at 1,024 entries.
 
 The limiter's `429` carries no `writeOutcome`. A client with the policy accepts it as proof
 that the write was not started, but only from a Sparkles operation and only in its exact
-form. The body has a nonempty `error`, a class and reason the limiter pairs,
-`retryAfterSeconds` equal to the one `Retry-After` header, at most a `requestId` beside
-them and no other member. Everything else keeps the rule of §4.8. A `401` no longer
-refreshes the token of a call that must not be repeated.
+form. The body has a nonempty `error`, the reason `rate` with the class the server charges
+the operation to or `failures` with `preauth`, `retryAfterSeconds` of at least 1 and equal
+to the one `Retry-After` header, at most a `requestId` beside them and no other member.
+Everything else keeps the rule of §4.8. A `401` no longer refreshes the token of a call
+that must not be repeated.
 
 In unions the generator orders alternatives by their required members through references
 and checks string discriminators, so a named ShEx shape reads as a term and only `start`

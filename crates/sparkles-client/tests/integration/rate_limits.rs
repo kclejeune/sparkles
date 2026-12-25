@@ -84,7 +84,7 @@ const ONE_SECOND: Fields = &[("retry-after", "1")];
 const NONE: Fields = &[];
 const NOW: Fields = &[("retry-after", "0")];
 const LONG: Fields = &[("retry-after", "30")];
-const LIMITER: &str = r#"{"error":"too many update requests: retry in 0 s","limitClass":"update","reason":"rate","retryAfterSeconds":0,"requestId":"r1"}"#;
+const LIMITER: &str = r#"{"error":"too many update requests: retry in 1 s","limitClass":"update","reason":"rate","retryAfterSeconds":1,"requestId":"r1"}"#;
 
 #[tokio::test]
 async fn a_429_waits_for_retry_after() {
@@ -193,20 +193,26 @@ async fn a_write_is_repeated_only_after_the_limiter_refused_it() {
     const STOP: (u16, Fields, &str) = (400, &[], r#"{"error":"stop"}"#);
     let update = "INSERT DATA { <urn:a> <urn:p> 1 }";
 
-    let (base, mock) = start(vec![(429, NOW, LIMITER), STOP]).await;
+    let (base, mock) = start(vec![(429, ONE_SECOND, LIMITER), STOP]).await;
     let ds = client(&base, reactive()).dataset("ds");
     assert_eq!(ds.update(update).await.unwrap_err().status(), Some(400));
     assert_eq!(mock.hits(), 2);
 
     const PROXY: &str = r#"{"error":"proxy"}"#;
     const CLASS: &str =
-        r#"{"error":"slow","limitClass":"proxy","reason":"rate","retryAfterSeconds":0}"#;
-    const NULL: &str = r#"{"error":"slow","limitClass":"update","reason":"rate","retryAfterSeconds":0,"writeOutcome":null}"#;
+        r#"{"error":"slow","limitClass":"proxy","reason":"rate","retryAfterSeconds":1}"#;
+    const QUERY: &str =
+        r#"{"error":"slow","limitClass":"query","reason":"rate","retryAfterSeconds":1}"#;
+    const ZERO: &str =
+        r#"{"error":"slow","limitClass":"update","reason":"rate","retryAfterSeconds":0}"#;
+    const NULL: &str = r#"{"error":"slow","limitClass":"update","reason":"rate","retryAfterSeconds":1,"writeOutcome":null}"#;
     for (fields, body) in [
-        (NOW, PROXY),
-        (NOW, CLASS),
-        (NOW, NULL),
-        (ONE_SECOND, LIMITER),
+        (ONE_SECOND, PROXY),
+        (ONE_SECOND, CLASS),
+        (ONE_SECOND, QUERY),
+        (NOW, ZERO),
+        (ONE_SECOND, NULL),
+        (NOW, LIMITER),
         (NONE, LIMITER),
     ] {
         let (base, mock) = start(vec![(429, fields, body), STOP]).await;
@@ -217,7 +223,7 @@ async fn a_write_is_repeated_only_after_the_limiter_refused_it() {
     }
 
     // a plain endpoint has no Sparkles contract
-    let (base, mock) = start(vec![(429, NOW, LIMITER), STOP]).await;
+    let (base, mock) = start(vec![(429, ONE_SECOND, LIMITER), STOP]).await;
     let endpoint = client(&base, reactive())
         .endpoint(format!("{base}/ds/sparql"))
         .unwrap()
@@ -228,7 +234,7 @@ async fn a_write_is_repeated_only_after_the_limiter_refused_it() {
     assert_eq!(mock.hits(), 1);
 
     // a client without the policy keeps the strict rule
-    let (base, mock) = start(vec![(429, NOW, LIMITER), STOP]).await;
+    let (base, mock) = start(vec![(429, ONE_SECOND, LIMITER), STOP]).await;
     let ds = Client::new(&base).unwrap().dataset("ds");
     let error = ds
         .update_with(update, &UpdateOptions::new())

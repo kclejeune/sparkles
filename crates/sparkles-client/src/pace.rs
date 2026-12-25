@@ -105,55 +105,37 @@ struct Pacer {
 /// The most limits remembered for one route. A server applies a few to a request.
 const MAX_PER_ROUTE: usize = 16;
 
-/// The time between requests past a reset when the server gave no quota to compute it from.
+/// The time between requests when the server gave no quota to compute it from.
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The requests a limit admits: `tokens` at `from` and one more after each refill of its
-/// quota, until `reset`. The fields do not tell the burst, so past the reset one request
-/// goes out per refill until an answer reports what is left.
+/// The requests a limit admits: the `tokens` the server reported and then one at a time.
+/// The fields do not tell the burst, so each further request waits a full refill interval
+/// after the one before it, and nothing accumulates while the client is idle. A reset does
+/// not shorten that wait, because the server rounds it to seconds.
 #[derive(Debug)]
 struct Limit {
     tokens: u64,
-    from: Instant,
-    reset: Instant,
-    quota: Option<Quota>,
-    /// Requests sent since these numbers were set.
-    sent: u64,
+    /// When a request beyond `tokens` may go.
+    next: Instant,
+    interval: Duration,
 }
 
 impl Limit {
-    /// Past the reset, keep what was reported and not sent, or one request to learn the
-    /// new state with. Nothing accumulates while the client is idle.
-    fn renew(&mut self, now: Instant) {
-        if now < self.reset {
-            return;
-        }
-        let interval = self
-            .quota
-            .as_ref()
-            .and_then(Quota::refill)
-            .unwrap_or(PROBE_INTERVAL);
-        if let Some(reset) = now.checked_add(interval) {
-            self.tokens = self.tokens.saturating_sub(self.sent).max(1);
-            self.from = now;
-            self.reset = reset;
-            self.sent = 0;
+    /// How long until another request is admitted, zero when it is now.
+    fn wait(&self, now: Instant) -> Duration {
+        if self.tokens > 0 {
+            Duration::ZERO
+        } else {
+            self.next.saturating_duration_since(now)
         }
     }
 
-    /// How long until another request is admitted, zero when it is now.
-    fn wait(&self, now: Instant) -> Duration {
-        let ready = if self.sent < self.tokens {
-            self.from
-        } else {
-            let missing = u32::try_from(self.sent - self.tokens + 1).unwrap_or(u32::MAX);
-            self.quota
-                .as_ref()
-                .and_then(Quota::refill)
-                .and_then(|refill| self.from.checked_add(refill.checked_mul(missing)?))
-                .map_or(self.reset, |at| at.min(self.reset))
-        };
-        ready.saturating_duration_since(now)
+    /// Count a request sent now.
+    fn take(&mut self, now: Instant) {
+        self.tokens = self.tokens.saturating_sub(1);
+        if let Some(refilled) = now.checked_add(self.interval) {
+            self.next = self.next.max(refilled);
+        }
     }
 }
 
@@ -162,11 +144,6 @@ impl Pacer {
         let Some(keys) = self.routes.get(route) else {
             return Ok(());
         };
-        for key in keys {
-            if let Some(limit) = self.limits.get_mut(key) {
-                limit.renew(now);
-            }
-        }
         let longest = keys
             .iter()
             .filter_map(|key| Some((key, self.limits.get(key)?.wait(now))))
@@ -178,7 +155,7 @@ impl Pacer {
         }
         for key in keys {
             if let Some(limit) = self.limits.get_mut(key) {
-                limit.sent += 1;
+                limit.take(now);
             }
         }
         Ok(())
@@ -194,45 +171,35 @@ impl Pacer {
             reset,
         } in reported.into_iter().take(MAX_PER_ROUTE)
         {
-            let quota = quotas.iter().find(|q| q.policy == policy).cloned();
+            let refill = quotas
+                .iter()
+                .find(|quota| quota.policy == policy)
+                .and_then(Quota::refill);
             let reset = now.checked_add(reset);
-            let limit = if refused && remaining == 0 {
+            let next = if refused && remaining == 0 {
                 // The server says when it admits one request again.
-                let Some(from) =
-                    retry::retry_after(headers).map_or(reset, |delay| now.checked_add(delay))
-                else {
-                    continue;
-                };
-                Limit {
-                    tokens: 1,
-                    from,
-                    reset: from,
-                    quota,
-                    sent: 0,
-                }
+                retry::retry_after(headers).map_or(reset, |delay| now.checked_add(delay))
             } else {
-                let Some(reset) = reset else { continue };
-                Limit {
-                    tokens: remaining,
-                    from: now,
-                    reset,
-                    quota,
-                    sent: 0,
-                }
+                let refilled = refill.and_then(|refill| now.checked_add(refill));
+                reset.map(|reset| refilled.map_or(reset, |at| at.min(reset)))
+            };
+            let Some(next) = next else { continue };
+            let limit = Limit {
+                tokens: remaining,
+                next,
+                interval: refill.unwrap_or(PROBE_INTERVAL),
             };
             seen.push(((route.origin.clone(), policy), limit));
         }
         // A bare Retry-After holds back the route it answered.
         if refused
             && seen.is_empty()
-            && let Some(from) = retry::retry_after(headers).and_then(|d| now.checked_add(d))
+            && let Some(next) = retry::retry_after(headers).and_then(|d| now.checked_add(d))
         {
             let limit = Limit {
-                tokens: 1,
-                from,
-                reset: from,
-                quota: None,
-                sent: 0,
+                tokens: 0,
+                next,
+                interval: PROBE_INTERVAL,
             };
             seen.push(((route.origin.clone(), route.target.clone()), limit));
         }
@@ -435,6 +402,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_rounded_reset_does_not_shorten_the_refill() {
+        // `2/s,burst=1`: the token returns after 500 ms and the reset is rounded up to 1 s
+        let mut pacer = Pacer::default();
+        let now = Instant::now();
+        let at = |millis| now + Duration::from_millis(millis);
+        let held = |millis| Err(("q".to_owned(), Duration::from_millis(millis)));
+        let spent = headers(&[
+            ("ratelimit", "\"q\";r=0;t=1"),
+            ("ratelimit-policy", "\"q\";q=2;w=1"),
+        ]);
+        pacer.observe(&route("/a"), false, &spent, now);
+        assert_eq!(pacer.admit(&route("/a"), at(400)), held(100));
+        assert_eq!(pacer.admit(&route("/a"), at(750)), Ok(()));
+        assert_eq!(pacer.admit(&route("/a"), at(1000)), held(250));
+        assert_eq!(pacer.admit(&route("/a"), at(1250)), Ok(()));
+        assert_eq!(pacer.admit(&route("/a"), at(1500)), held(250));
+
+        // the last reported request also starts a full interval
+        let one = headers(&[
+            ("ratelimit", "\"q\";r=1;t=1"),
+            ("ratelimit-policy", "\"q\";q=2;w=1"),
+        ]);
+        pacer.observe(&route("/a"), false, &one, now);
+        assert_eq!(pacer.admit(&route("/a"), at(900)), Ok(()));
+        assert_eq!(pacer.admit(&route("/a"), at(1000)), held(400));
     }
 
     #[test]

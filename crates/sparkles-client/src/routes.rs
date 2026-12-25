@@ -22,6 +22,23 @@ pub struct Op {
     pub body: &'static [&'static str],
 }
 
+impl Op {
+    /// The limiter class the server charges a write of this operation to, or `None` when
+    /// the operation is not a write the client sends.
+    pub fn write_limit_class(&self) -> Option<&'static str> {
+        if matches!(self.method, Method::GET | Method::HEAD) {
+            return None;
+        }
+        match self.path {
+            // the server charges it as a query
+            "/$/reason/{ds}/explain" => None,
+            path if path.starts_with("/$/") => Some("admin"),
+            "/{ds}/update" | "/{ds}/data" | "/{ds}/patch" | "/{ds}/upload" => Some("update"),
+            _ => None,
+        }
+    }
+}
+
 const QUERY_PARAMS: &[&str] = &[
     "describe",
     "describe-labels",
@@ -916,6 +933,26 @@ mod tests {
         for value in [".", ".."] {
             assert!(GET_SNAPSHOT.fill(&[("ds", "ds"), ("name", value)]).is_err());
             assert!(LIST_BRANCHES.fill(&[("ds", value)]).is_err());
+        }
+    }
+
+    #[test]
+    fn writes_have_the_limiter_class_of_the_server() {
+        for op in [&UPDATE, &GSP_PUT, &GSP_POST, &GSP_DELETE, &PATCH, &UPLOAD] {
+            assert_eq!(op.write_limit_class(), Some("update"), "{}", op.id);
+        }
+        for op in [&CREATE_DATASET, &MERGE, &SET_QUOTA, &DELETE_STORED] {
+            assert_eq!(op.write_limit_class(), Some("admin"), "{}", op.id);
+        }
+        // reads, by GET or POST
+        for op in [
+            &SPARQL_POST,
+            &SHACL,
+            &RECALL,
+            &EXPLAIN_INFERENCE,
+            &GET_QUOTA,
+        ] {
+            assert_eq!(op.write_limit_class(), None, "{}", op.id);
         }
     }
 
