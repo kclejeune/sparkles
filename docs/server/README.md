@@ -105,14 +105,18 @@ before [network exposure](../USAGE.md#network-exposure); anonymous callers then 
 ```mermaid
 flowchart TD
     req["Incoming request"] --> auth["Authentication"]
+    subgraph guards["Policy and outbound guards"]
+        union["Unioned role and user grants"]
+        filter["Graph, branch, and triple protections"]
+        fed["federate grant and private-IP check"]
+    end
     auth -->|"invalid"| refuse["Refuse (401, 403, or 404)"]
-    auth --> grants["Policy and outbound guards"]
-    grants --> union["Unioned role and user grants"]
-    union --> filter["Graph, branch, and triple protections"]
+    auth --> union
+    union --> filter
     filter -->|"denied"| refuse
     filter --> data["Dataset snapshot"]
     data --> out{"Outbound SERVICE or LOAD?"}
-    out -->|"yes"| fed["federate grant and private-IP check"]
+    out -->|"yes"| fed
     fed -->|"denied"| refuse
     fed -->|"allowed"| remote["Remote endpoint"]
 ```

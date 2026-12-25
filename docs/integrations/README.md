@@ -62,9 +62,10 @@ Readers and term streams are single-use unless a replay staging budget is config
   macOS and Windows, plus Alpine for Python and Node.js.
 - **Mappings (Python and Rust):** `run_mapping` / `mappings.run` in Python and
   `run_mapping_with` / `StoredMappings::run` in Rust execute R2RML, RML and YARRRML
-  mappings with cancellation and deadlines.
+  mappings.
 - **Mappings (JVM and Node.js):** `mappings()` on the JVM and `mappings` in Node.js run
-  the same mapping formats; SQLite and Parquet sources stay off by default.
+  the same mapping formats. All four bindings support cancellation and deadlines, with
+  SQLite and Parquet sources off by default.
 - **Ontology (Python and Node.js):** Python `Dataset.ontology` returns frozen hashable
   `Axiom` objects, and Node.js `dataset.ontology` returns commit-pinned pages of ontology
   JSON ([API.md](../API.md#ontology)).

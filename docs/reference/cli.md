@@ -143,7 +143,7 @@ non-conformant IRIs common in legacy biomedical ontologies.
 |---|---|---|---|
 | `mcp` | Serve MCP over stdio or bridge to `/$/mcp`. | `--loc [NAME=]PATH`, `--data FILE...`, or `--url URL` (`--token`). | Local lock on `--loc` only. |
 | `ask` | Ground, draft, check, run and summarize SPARQL from questions. | `--loc` or `--data FILE...`, `DATASET`, `QUESTION` (`--questions FILE`). | Local lock on `--loc` only. |
-| `ingest` | Convert Markdown, HTML and PDF to proposed facts on a review branch (`branch`, `claims`), or draft CSV/TSV mappings. | `--loc`, `DATASET`, `FILES...`, `--mode branch\|preview\|auto\|claims`. | Write lock. |
+| `ingest` | Convert Markdown, HTML and PDF to proposed facts on a review branch (`branch`) or an evidence batch (`claims`), or draft CSV/TSV mappings. | `--loc`, `DATASET`, `FILES...`, `--mode branch\|preview\|auto\|claims`. | Write lock. |
 | `memory` | Import, sync, brief, recall, assert, query and review agent memory. | `--server --dataset` (`SPARKLES_MEMORY_DATASET`) or `--loc`; `sync --watch`. | HTTP or local lock. |
 | `graphrag` | Build/refresh GraphRAG community reports and print status. | `--loc` or `--server --dataset`. | Write lock or HTTP. |
 | `models` | Pull, list, verify or remove Hugging Face model snapshots. | `--dir` (`SPARKLES_MODELS_DIR`), `--manifest`, `--hub-token-file` (`HF_TOKEN`). | Model store dir; no DB lock. |
