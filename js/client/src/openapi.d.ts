@@ -7727,6 +7727,26 @@ export interface components {
             o: string;
             timeoutSeconds?: number;
         };
+        /** @description The reasoning in effect for a read, after defaults and `auto` are resolved. */
+        EffectiveReasoning: {
+            /** @description The commits since the materialization, when it is stale and they can be counted. */
+            commitsSince?: number;
+            /**
+             * @description Whether the inferences were current at `commit`. `notApplicable` when the answer used none.
+             * @enum {string}
+             */
+            freshness: "fresh" | "stale" | "unknown" | "notApplicable";
+            /**
+             * @description The resolved profile, or `none` when the answer used no inferences.
+             * @example none
+             * @example rdfs
+             * @example rdfs-simple
+             * @example owl-rl
+             * @example owl-ql
+             * @example rules
+             */
+            profile: string;
+        };
         /** @description Complete entailment counts over two retained states under the same program, with bounded samples and new inconsistency findings. */
         EntailmentDiff: {
             added: number;
@@ -13091,6 +13111,78 @@ export interface components {
             /** @enum {string} */
             source: "upload" | "graph";
             warnings?: string[];
+        };
+        /** @description The limits that applied to a read. An absent member means that no limit applied, and zero is a limit of zero. A `LIMIT` in the query text is not a cap. */
+        ReadCaps: {
+            /** @description Bytes of the serialized result. */
+            bytes?: number;
+            /** @description Result rows, triples or items. */
+            rows?: number;
+            /** @description The deadline in milliseconds. */
+            timeMs?: number;
+        };
+        /** @description What a read answered from. No operation returns it yet. Later releases add optional members only, so a reader ignores members it does not know and refuses a `version` it does not know. */
+        ReadReceiptV1: {
+            /** @description The branch's name, `main` included. */
+            branch: string;
+            /**
+             * Format: uuid
+             * @description The branch's durable id, which on `main` is the dataset's.
+             */
+            branchId?: string;
+            caps: components["schemas"]["ReadCaps"];
+            /** @description The sequence number of the commit the read resolved to. */
+            commit: number;
+            /**
+             * @description Whether the answer is whole, was cut at a row or byte limit, left out an input or stopped at the time limit.
+             * @enum {string}
+             */
+            completionStatus: "complete" | "truncated" | "partial" | "timedOut";
+            /** @description The dataset's name at the time of the read, without a branch. */
+            dataset: string;
+            /**
+             * Format: uuid
+             * @description The dataset's durable id, which a rename keeps.
+             */
+            datasetId?: string;
+            effectiveReasoning: components["schemas"]["EffectiveReasoning"];
+            /**
+             * @description The facts the answer was computed from. The set is open, and a client shows a value it does not know as given.
+             * @example asserted
+             * @example materialized
+             * @example derived
+             * @example mixed
+             * @example classification
+             * @example external
+             */
+            evidenceSource: string;
+            /** @description Reserved. An opaque digest of the read's footprint. */
+            invalidationToken?: string;
+            /** @description Reserved. The digest of the meaning reference the read was evaluated under, as `<algorithm>:<lowercase hex>`. */
+            meaningDigest?: string;
+            /** @description Reserved. A signature over the receipt. */
+            signature?: {
+                /** @description Names the signature scheme and the canonical form of the signed bytes. */
+                algorithm: string;
+                keyId: string;
+                value: string;
+            };
+            /** @description Reserved. The valid time the read selected, in Unix milliseconds. Absent when it selected none. */
+            validTime?: {
+                instant_ms: number;
+                /** @constant */
+                kind: "at";
+            } | {
+                end_ms: number;
+                /** @constant */
+                kind: "between";
+                start_ms: number;
+            };
+            /**
+             * @description The version of the envelope.
+             * @constant
+             */
+            version: 1;
         };
         ReadyInfo: {
             datasets: {

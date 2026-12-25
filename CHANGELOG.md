@@ -133,6 +133,13 @@
   reports literals with a base direction as not compact, and a Claude Code project search
   that stops early no longer retracts imported memory.
 
+### Read receipt contract
+
+- **Read receipt envelope version 1 (C35 Phase 1).** Added `sparkles::read_receipt`, the
+  OpenAPI schemas `ReadReceiptV1`, `EffectiveReasoning` and `ReadCaps` with their
+  TypeScript client types, and the web UI's shared receipt reader and read states. No
+  route returns a receipt yet (item 1767).
+
 ### Storage formats, Core Horn, Windows and workspace hygiene
 
 - **Opt-in Format 6 and Format 7 storage formats (`W3-O1b`, Readers 18–20).** Added

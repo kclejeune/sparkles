@@ -5813,6 +5813,41 @@ digest chains from 32 zero bytes. The exact input is defined in
 | GET | `/$/commits/{ds}/timeline` | The commits of a branch in buckets, for a time slider over a long history. See [the commit timeline](#the-commit-timeline). |
 | GET | `/$/commits/{ds}/{ref}` | One commit. `ref` is `42`, `commit:42` or `head`. `404` beyond the head, `410` if the commit is no longer retained. |
 
+### Read receipts
+
+A read receipt describes what an answer was computed from. The OpenAPI schema
+`ReadReceiptV1` fixes its shape for the engine, the HTTP API and the web UI. No route
+returns a receipt yet, and the response headers above carry the commit and the freshness
+of inferences.
+
+```ts
+type ReadReceiptV1 = {
+  version: 1;
+  dataset: string; datasetId?: string;
+  branch: string; branchId?: string;  // "main" included
+  commit: number;                     // the commit the read resolved to
+  evidenceSource: string;             // "asserted", "materialized", "derived", "mixed",
+                                      // "classification", "external" or a later value
+  effectiveReasoning: {
+    profile: string;                  // the resolved profile, or "none"
+    freshness: "fresh" | "stale" | "unknown" | "notApplicable";
+    commitsSince?: number;
+  };
+  completionStatus: "complete" | "truncated" | "partial" | "timedOut";
+  caps: { rows?: number; bytes?: number; timeMs?: number };  // absent: no limit applied
+  // reserved
+  meaningDigest?: string;
+  validTime?: { kind: "at"; instant_ms: number }
+      | { kind: "between"; start_ms: number; end_ms: number };
+  invalidationToken?: string;
+  signature?: { algorithm: string; keyId: string; value: string };
+};
+```
+
+Later releases add optional members only. A client ignores members it does not know and
+refuses a `version` it does not know. The [C35 design](specs/C35-read-receipts/SPEC.md)
+defines each value.
+
 ### The commit timeline
 
 `GET /$/commits/{ds}/timeline` cuts the commits of a branch into runs of consecutive

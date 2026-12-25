@@ -450,6 +450,10 @@ Read the [design provenance](C33-agent-platform-controls/SPEC.md#provenance).
 
 Read the [design provenance](C34-audit-and-erasure/SPEC.md#provenance).
 
+## Read receipts
+
+Read the [design provenance](C35-read-receipts/SPEC.md#provenance).
+
 ## Extension decision records
 
 Read the [provenance note](EXTENSION-DECISIONS.md#provenance).

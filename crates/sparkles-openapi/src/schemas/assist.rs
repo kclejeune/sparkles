@@ -54,10 +54,7 @@ fn temporal(put: &mut dyn FnMut(&str, J)) {
         *"datasetId": uuid(), *"branchId": uuid(), *"commit": int0(),
         *"profile": int1(), *"profileDigest": string(),
         *"candidate": sref("TemporalCandidate"), *"candidateDigest": string(),
-        *"validTime": one_of([
-            closed_schema! { *"kind": str_const("at"), *"instant_ms": int() },
-            closed_schema! { *"kind": str_const("between"), *"start_ms": int(), *"end_ms": int() },
-        ]),
+        *"validTime": super::receipts::valid_time(),
         *"verdictPolicy": or_null(sref("TemporalVerdictPolicy")),
     }};
     put_closed! { put, "TemporalRow", "A candidate solution with the visible temporal verdict.", anchor => {

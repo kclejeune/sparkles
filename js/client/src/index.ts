@@ -60,6 +60,8 @@ import {
 export * from '@sparkles-rdf/common';
 export type { paths, components };
 export type InferencePolicy = components['schemas']['QueryReasoningSetting'];
+/** What a read answered from (spec C35). No route returns it yet. */
+export type ReadReceiptV1 = components['schemas']['ReadReceiptV1'];
 export type { UpdatePreview, UpdatePreviewOptions };
 
 export interface BatchOptions extends UpdateOptions {

@@ -21,6 +21,7 @@ mod model_settings;
 mod notification_settings;
 mod ontology;
 mod policies;
+mod receipts;
 mod replication;
 mod server;
 mod watches;
@@ -989,5 +990,6 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
     catalog::put_all(&mut put);
     ontology::put_all(&mut put);
     replication::put_all(&mut put);
+    receipts::put_all(&mut put);
     s
 }

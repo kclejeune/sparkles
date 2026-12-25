@@ -280,6 +280,38 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
     );
 }
 
+/// The shared fixtures of spec C35, which the UI's reader also runs. The Rust type and the
+/// schema accept the same receipts, refuse the same ones and lose nothing on a round trip.
+#[test]
+fn read_receipt_fixtures_match_the_type_and_the_schema() {
+    use sparkles::read_receipt::ReadReceiptV1;
+    let doc = build("0.0.0");
+    let schema = &doc["components"]["schemas"]["ReadReceiptV1"];
+    let fixtures: J =
+        serde_json::from_str(include_str!("../../../../testsuite/read-receipt/v1.json")).unwrap();
+    let cases = |k: &str| fixtures[k].as_array().unwrap().clone();
+    assert!(!cases("accepted").is_empty() && !cases("refused").is_empty());
+    let mut seen = std::collections::BTreeSet::new();
+    for c in cases("accepted") {
+        let (name, r) = (&c["name"], &c["receipt"]);
+        assert_eq!(mismatch(&doc, schema, r, "$"), None, "{name}");
+        let typed: ReadReceiptV1 =
+            serde_json::from_value(r.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(&serde_json::to_value(&typed).unwrap(), r, "{name}");
+        seen.extend(r.as_object().unwrap().keys().cloned());
+    }
+    let described = schema["properties"].as_object().unwrap();
+    assert!(described.keys().eq(seen.iter()), "{seen:?}");
+    for c in cases("refused") {
+        let (name, r) = (&c["name"], &c["receipt"]);
+        assert!(mismatch(&doc, schema, r, "$").is_some(), "{name}");
+        assert!(
+            serde_json::from_value::<ReadReceiptV1>(r.clone()).is_err(),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn the_validator_checks_what_it_reads() {
     let doc = json!({ "components": { "schemas": { "N": { "type": "integer" } } } });

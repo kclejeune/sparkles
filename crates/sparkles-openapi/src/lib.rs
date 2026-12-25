@@ -1299,6 +1299,11 @@ pub fn mismatch(doc: &J, schema: &J, v: &J, at: &str) -> Option<String> {
             return fail(format!("{v} is not of type {t}"));
         }
     }
+    if let (Some(min), Some(n)) = (schema.get("minimum").and_then(J::as_f64), v.as_f64())
+        && n < min
+    {
+        return fail(format!("{v} is below {min}"));
+    }
     for s in schema
         .get("allOf")
         .and_then(J::as_array)

@@ -1,0 +1,479 @@
+{
+  "accepted": [
+    {
+      "name": "required members only",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "durable ids on a branch",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "dev",
+        "commit": 0,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "datasetId": "3f1c9a2e-7b4d-4c1e-9a55-0c2b8e61d7aa",
+        "branchId": "8a0f2d14-51c6-4c0b-8f0e-2f6f0f9b7c31"
+      }
+    },
+    {
+      "name": "stale materialization",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "materialized",
+        "effectiveReasoning": {
+          "profile": "owl-rl",
+          "freshness": "stale",
+          "commitsSince": 3
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "materialization of unknown freshness",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "materialized",
+        "effectiveReasoning": {
+          "profile": "rdfs",
+          "freshness": "unknown"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "truncated at the row limit",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "derived",
+        "effectiveReasoning": {
+          "profile": "rdfs",
+          "freshness": "fresh"
+        },
+        "completionStatus": "truncated",
+        "caps": {
+          "rows": 1000,
+          "bytes": 1048576,
+          "timeMs": 30000
+        }
+      }
+    },
+    {
+      "name": "partial external read",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "external",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "partial",
+        "caps": {
+          "timeMs": 30000
+        }
+      }
+    },
+    {
+      "name": "stopped at the time limit",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "mixed",
+        "effectiveReasoning": {
+          "profile": "owl-rl",
+          "freshness": "fresh"
+        },
+        "completionStatus": "timedOut",
+        "caps": {
+          "timeMs": 0
+        }
+      }
+    },
+    {
+      "name": "evidence source of a later release",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "addedLater",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "reserved members, valid at an instant",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "datasetId": "3f1c9a2e-7b4d-4c1e-9a55-0c2b8e61d7aa",
+        "meaningDigest": "sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+        "validTime": {
+          "kind": "at",
+          "instant_ms": 1766534400000
+        },
+        "invalidationToken": "opaque",
+        "signature": {
+          "algorithm": "example",
+          "keyId": "k1",
+          "value": "c2ln"
+        }
+      }
+    },
+    {
+      "name": "valid over an interval",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": {
+          "kind": "between",
+          "start_ms": -1,
+          "end_ms": 1
+        }
+      }
+    }
+  ],
+  "refused": [
+    {
+      "name": "version 2",
+      "receipt": {
+        "version": 2,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "version as a string",
+      "receipt": {
+        "version": "1",
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "no version",
+      "receipt": {
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "no dataset",
+      "receipt": {
+        "version": 1,
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "no branch",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "no commit",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "no evidenceSource",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "no effectiveReasoning",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "no completionStatus",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "caps": {}
+      }
+    },
+    {
+      "name": "no caps",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete"
+      }
+    },
+    {
+      "name": "negative commit",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": -1,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "commit selector",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": "head",
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "unknown completion status",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "mostly",
+        "caps": {}
+      }
+    },
+    {
+      "name": "unknown freshness",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "rdfs",
+          "freshness": "perhaps"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "reasoning without a profile",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "freshness": "fresh"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "negative cap",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {
+          "rows": -1
+        }
+      }
+    },
+    {
+      "name": "valid time without a selection",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": {
+          "kind": "any"
+        }
+      }
+    },
+    {
+      "name": "signature without a value",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "signature": {
+          "algorithm": "example",
+          "keyId": "k1"
+        }
+      }
+    }
+  ]
+}

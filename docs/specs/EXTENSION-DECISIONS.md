@@ -26,7 +26,7 @@ A caller queries `sparkles log --format json` or inspects HTTP headers for `data
 
 ### Recommendation
 
-**Pursue first.** Portable read receipts form the shared contract that subsequent reproducibility features (*Executable answer contracts for merges*, *First changed answer across revisions*, and *Offline answer reproductions*) rely on. Starting here prevents each client and workflow from inventing incompatible metadata envelopes.
+**Pursue first.** Portable read receipts form the shared contract that subsequent reproducibility features (*Executable answer contracts for merges*, *First changed answer across revisions*, and *Offline answer reproductions*) rely on. Starting here prevents each client and workflow from inventing incompatible metadata envelopes. [C35](C35-read-receipts/README.md) defines the envelope that these receipts extend.
 
 ### Adoption gate and narrowing criteria
 

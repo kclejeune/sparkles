@@ -9966,6 +9966,46 @@
         ],
         "type": "object"
       },
+      "EffectiveReasoning": {
+        "description": "The reasoning in effect for a read, after defaults and `auto` are resolved.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#read-receipts"
+        },
+        "properties": {
+          "commitsSince": {
+            "description": "The commits since the materialization, when it is stale and they can be counted.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "freshness": {
+            "description": "Whether the inferences were current at `commit`. `notApplicable` when the answer used none.",
+            "enum": [
+              "fresh",
+              "stale",
+              "unknown",
+              "notApplicable"
+            ],
+            "type": "string"
+          },
+          "profile": {
+            "description": "The resolved profile, or `none` when the answer used no inferences.",
+            "examples": [
+              "none",
+              "rdfs",
+              "rdfs-simple",
+              "owl-rl",
+              "owl-ql",
+              "rules"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "profile",
+          "freshness"
+        ],
+        "type": "object"
+      },
       "EntailmentDiff": {
         "description": "Complete entailment counts over two retained states under the same program, with bounded samples and new inconsistency findings.",
         "externalDocs": {
@@ -27249,6 +27289,177 @@
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#rdfs-on-read"
         }
+      },
+      "ReadCaps": {
+        "description": "The limits that applied to a read. An absent member means that no limit applied, and zero is a limit of zero. A `LIMIT` in the query text is not a cap.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#read-receipts"
+        },
+        "properties": {
+          "bytes": {
+            "description": "Bytes of the serialized result.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows": {
+            "description": "Result rows, triples or items.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timeMs": {
+            "description": "The deadline in milliseconds.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ReadReceiptV1": {
+        "description": "What a read answered from. No operation returns it yet. Later releases add optional members only, so a reader ignores members it does not know and refuses a `version` it does not know.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#read-receipts"
+        },
+        "properties": {
+          "branch": {
+            "description": "The branch's name, `main` included.",
+            "type": "string"
+          },
+          "branchId": {
+            "description": "The branch's durable id, which on `main` is the dataset's.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "caps": {
+            "$ref": "#/components/schemas/ReadCaps"
+          },
+          "commit": {
+            "description": "The sequence number of the commit the read resolved to.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "completionStatus": {
+            "description": "Whether the answer is whole, was cut at a row or byte limit, left out an input or stopped at the time limit.",
+            "enum": [
+              "complete",
+              "truncated",
+              "partial",
+              "timedOut"
+            ],
+            "type": "string"
+          },
+          "dataset": {
+            "description": "The dataset's name at the time of the read, without a branch.",
+            "type": "string"
+          },
+          "datasetId": {
+            "description": "The dataset's durable id, which a rename keeps.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "effectiveReasoning": {
+            "$ref": "#/components/schemas/EffectiveReasoning"
+          },
+          "evidenceSource": {
+            "description": "The facts the answer was computed from. The set is open, and a client shows a value it does not know as given.",
+            "examples": [
+              "asserted",
+              "materialized",
+              "derived",
+              "mixed",
+              "classification",
+              "external"
+            ],
+            "type": "string"
+          },
+          "invalidationToken": {
+            "description": "Reserved. An opaque digest of the read's footprint.",
+            "type": "string"
+          },
+          "meaningDigest": {
+            "description": "Reserved. The digest of the meaning reference the read was evaluated under, as `<algorithm>:<lowercase hex>`.",
+            "type": "string"
+          },
+          "signature": {
+            "description": "Reserved. A signature over the receipt.",
+            "properties": {
+              "algorithm": {
+                "description": "Names the signature scheme and the canonical form of the signed bytes.",
+                "type": "string"
+              },
+              "keyId": {
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "algorithm",
+              "keyId",
+              "value"
+            ],
+            "type": "object"
+          },
+          "validTime": {
+            "description": "Reserved. The valid time the read selected, in Unix milliseconds. Absent when it selected none.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "instant_ms": {
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "at",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "instant_ms"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "end_ms": {
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "between",
+                    "type": "string"
+                  },
+                  "start_ms": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "start_ms",
+                  "end_ms"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "version": {
+            "const": 1,
+            "description": "The version of the envelope.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "dataset",
+          "branch",
+          "commit",
+          "evidenceSource",
+          "effectiveReasoning",
+          "completionStatus",
+          "caps"
+        ],
+        "type": "object"
       },
       "ReadyInfo": {
         "properties": {
