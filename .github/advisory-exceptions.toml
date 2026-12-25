@@ -9,14 +9,20 @@ owner = "kclejeune"
 cargo-fail = ["vulnerability", "unsound"]
 # npm severities that fail the scan. `low` and `info` are reported.
 npm-fail = ["moderate", "high", "critical"]
+# Fix states of Debian vulnerabilities in the container images that fail the scan. `fixed`
+# means that Debian has published a fixed package. The states `not-fixed`, `wont-fix` and
+# `unknown` are reported, because no package update removes them.
+debian-fail = ["fixed"]
 # The longest time that an exception may last before it needs a new decision.
 max-exception-days = 90
 
-# An exception accepts one advisory for one package in the lockfiles it names. An expired
+# An exception accepts one advisory for one package in the lockfiles it names. A vendored
+# crate is named by its manifest, such as "vendor/spargebra/Cargo.toml". The container
+# images are named by "Dockerfile", with a CVE id and the name of the Debian package. An expired
 # exception fails the scan, and so does one that no longer matches a finding.
 #
 # [[exception]]
-# id = "RUSTSEC-2026-0001"            # or a GHSA id for an npm package
+# id = "RUSTSEC-2026-0001"            # or a GHSA id for an npm package, or a CVE id for "Dockerfile"
 # package = "example"
 # lockfiles = ["Cargo.lock"]
 # owner = "kclejeune"

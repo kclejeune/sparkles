@@ -1,12 +1,14 @@
 name: Advisories
 
-# Dependency advisories of the shipped lockfiles. Nothing is compiled or installed here.
+# Dependency advisories of the shipped lockfiles, the vendored crates, the UI bundle and the
+# Debian packages of the container images. No project code is compiled here.
 # docs/DEVELOPMENT.md "Dependency advisories" describes the policy and the exceptions.
 on:
   schedule:
     - cron: '40 5 * * *'
   workflow_dispatch:
-  # release.yml waits for this scan
+  # The server release and the publish jobs of the Python, JVM and npm packages wait for
+  # this scan.
   workflow_call:
   push:
     branches: [main]
@@ -17,6 +19,9 @@ on:
       - 'crates/sparkles-node/Cargo.lock'
       - 'ui/pnpm-lock.yaml'
       - 'js/pnpm-lock.yaml'
+      - 'THIRD_PARTY_LICENSES-UI.md'
+      - 'vendor/*/Cargo.toml'
+      - 'Dockerfile'
       - 'scripts/advisories.py'
       - '.github/advisory-exceptions.toml'
       - '.github/workflows/advisories.yml'
@@ -32,23 +37,23 @@ permissions:
 
 jobs:
   scan:
-    name: Scan lockfiles
+    name: Scan shipped dependencies
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       # Actions are pinned to commits, and the comment names the tag each came from.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 10.34.5 # the version of mise.toml
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - run: python3 scripts/advisories.py
-      # The report names the RustSec database commit and the date of each query.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      # The report names the age of each database and the date of each query.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: advisories

@@ -268,6 +268,14 @@
 - Server releases now wait for a scan of the shipped Cargo and pnpm lockfiles for known
   advisories, which also runs daily. Accepted findings are listed with an owner, a
   rationale and an expiry date in `.github/advisory-exceptions.toml`.
+- The scan now also covers the Debian packages of the container images, the npm packages in
+  the UI bundle, which include Svelte and SvelteKit, and the vendored `spargebra` and
+  `oxrdfxml`. The Python, JVM and npm packages wait for a clean scan before they are
+  published.
+- Fixed the scan, which stopped after the first Cargo lockfile with "cargo-audit names no
+  database date" and so reported no findings.
+- The workflows that publish packages, images and releases pin their GitHub Actions to
+  commits.
 
 ### GraphQL page in the web UI
 

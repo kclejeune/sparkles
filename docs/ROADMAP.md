@@ -128,7 +128,7 @@ combining newly scoped operational work with items promoted from later tiers.
   and YubiKey hardware (63). Finish the encryption phases beyond repository key
   wrapping with CNSA 2.0-aligned defaults (65).
   Redact the failure causes that status fields retain (1792).
-  Extend the advisory scan to images, vendored crates and binding releases (1793).
+  Resolve the open findings of the advisory scan, which stop every release (1807).
 
 [Pre-0.1.0 expanded release queue](ROADMAP-DETAILS.md#pre-010-expanded-release-queue)
 

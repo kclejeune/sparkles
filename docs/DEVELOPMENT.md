@@ -1540,9 +1540,9 @@ and overrides `sparkles-core` to `opt-level = 0` without test debug info to shor
 Windows build times. It caches only dependencies through `Swatinem/rust-cache` and
 prunes superseded `v0-rust-windows-storage-` entries on `main`.
 
-`advisories.yml` scans the shipped lockfiles for known advisories daily at 05:40 UTC, on
-manual dispatch, before a server release and on changes to those lockfiles or to its own
-files. The [Dependency advisories](#dependency-advisories) section describes its policy.
+`advisories.yml` scans the dependencies that a release ships for known advisories. It runs
+daily at 05:40 UTC, on manual dispatch, before a server release or a package is published,
+and on changes to the files it reads. The [Dependency advisories](#dependency-advisories) section describes its policy.
 
 `nix.yml` builds the flake's `cacheable` output with nix-fast-build on x86_64 Linux,
 arm64 Linux and arm64 macOS only when started manually through `workflow_dispatch`.
@@ -1551,44 +1551,73 @@ Pushes and pull requests do not start Nix jobs. The [Nix](#nix) section describe
 ### Dependency advisories
 
 `mise run audit:advisories` runs `scripts/advisories.py`, the command of `advisories.yml`.
-It compiles and installs no project code, and it needs the network. The batch gate does
+It compiles no project code, and it needs the network. The batch gate does
 not run it, because its answer changes without a commit.
 
-| Lockfiles | Scanner | Findings that fail the scan |
+| Source | Scanner | Findings that fail the scan |
 |---|---|---|
 | `Cargo.lock` and those of `sparkles-ffi`, `sparkles-py` and `sparkles-node` | `cargo-audit` against the RustSec database | Vulnerabilities of any severity and unsound crates. Unmaintained and yanked crates are reported. |
+| The vendored `spargebra` and `oxrdfxml` | `cargo-audit` on the release that each copy was made from | The same as for the lockfiles. |
 | `ui/pnpm-lock.yaml` and `js/pnpm-lock.yaml` | `pnpm audit --prod` against the npm registry | Moderate, high and critical advisories. Low and informational ones are reported. |
+| The npm packages in the UI bundle | `pnpm audit`, limited to the packages in `THIRD_PARTY_LICENSES-UI.md` | The same as for the npm lockfiles. |
+| The Debian packages of the container images | `grype` on the `base` stage of the `Dockerfile` | Vulnerabilities that Debian has fixed in a newer package. The others are reported. |
 
 The fuzz targets, the website's build tools and the binding benchmark harness ship in no
 release, so their lockfiles are listed as unshipped in the script. A test fails when a
 tracked lockfile outside `testsuite` is in neither list.
 
+Svelte and SvelteKit are development dependencies that `--prod` leaves out, although their
+code is in the UI bundle. The UI build writes `THIRD_PARTY_LICENSES-UI.md` from the packages
+it puts in the bundle, and CI compares the two, so the scan takes the names from that file.
+The list also contains Vite and Rolldown, which add small helpers to the bundle. An advisory
+for the development server of Vite therefore fails the scan until Vite is updated or an
+exception accepts it.
+
+The image scan needs Docker or Podman. It builds the `base` stage without the layer cache,
+so it sees the packages that a release would install at that moment. Every image starts from
+that stage and adds no Debian packages, which a test checks. The scan runs for the
+architecture of its host. Debian gives both released architectures the same package
+versions, apart from a short delay when one of them builds later.
+
 The scan exits with status 1 when a finding needs a decision and with status 2 when a
 scanner could not run, so an unreachable registry never counts as a clean result.
-`.artifacts/advisories/report.json` records the findings, the commit and date of the
-RustSec database and the time of each registry query. The workflow keeps the report and
-the scanners' own output as an artifact for 90 days.
+`.artifacts/advisories/report.json` records the findings, the date of each database, the
+commit of the RustSec database, the time of each registry query and the versions of the
+Debian packages. The workflow keeps the report and the scanners' own output as an artifact
+for 90 days.
+
+A server release waits for the scan before it builds anything. The publish jobs of
+`python-wheels.yml`, `jvm-bindings.yml` and `node-packages.yml` also wait for it, so a
+finding without a decision stops every registry upload. The scan of a tag runs beside the
+builds of those three workflows.
 
 The `owner` in the `[policy]` table of `.github/advisory-exceptions.toml` triages a failed
 scan. The first choice is to update the dependency in every lockfile that holds it. When
 no fixed version exists or shipped code cannot reach the defect, an `[[exception]]` entry
-accepts one advisory for one package in the lockfiles it names. The entry records an
-owner, a rationale and the dates it was added and expires, at most 90 days apart. The scan
-fails when an exception expires, when it is dated after the current UTC day and when it no
-longer matches a finding, so stale entries are removed. `python3 scripts/advisories.py --check-policy` checks the file without the
-network.
+accepts one advisory for one package in the lockfiles it names. A vendored crate is named by
+its manifest, and the images are named by `Dockerfile` with a CVE id and a Debian package.
+The entry records an owner, a rationale and the dates it was added and expires, at most 90
+days apart. The scan fails when an exception expires, when it is dated after the current UTC
+day and when it no longer matches a finding, so stale entries are removed.
+`python3 scripts/advisories.py --check-policy` checks the file without the network.
 
-The workflow pins its actions to commits and names the tag of each in a comment. To update
-one, read the changes between the two commits, resolve the new tag with
-`gh api repos/OWNER/REPO/commits/TAG --jq .sha`, and change the commit and the comment
-together. To update `cargo-audit`, change `CARGO_AUDIT` in the script and copy the digest
-of each archive from the release's asset list.
+An advisory for a vendored crate is checked against the patches in its `PATCHED.md`. When a
+patch already fixes the defect, the exception names that patch in its rationale. Each
+`PATCHED.md` also records the last review of the patches against the published release.
+Repeat that review when the copy moves to another release, by comparing the copy with the
+archive from crates.io and checking that every difference has an entry in the file.
 
-The scan has three limits. The vendored parsers in `vendor/` are path dependencies that
-`cargo-audit` does not match, so a RustSec advisory for `spargebra` or `oxrdfxml` needs a
-manual check against their `PATCHED.md` files. The UI bundle contains code from Svelte and
-SvelteKit, which are development dependencies that `--prod` leaves out. The Debian
-packages of the container images are not scanned.
+`advisories.yml`, the workflows that publish packages, images and releases, and the
+`binding-tools` action pin their actions to commits and name the tag of each in a comment. A
+test checks this. To update one, read the changes between the two commits, resolve the new
+tag with `gh api repos/OWNER/REPO/commits/TAG --jq .sha`, and change the commit and the
+comment together. To update `cargo-audit` or `grype`, change its version in the script and
+copy the digest of each archive from the release's asset list.
+
+The scan has two limits. PDFium and ONNX Runtime in the OCR image are release archives that
+no scanner here matches, so their pinned versions need a manual check against the
+advisories of Chromium and ONNX Runtime. Vulnerabilities that Debian has not fixed do not
+fail the scan at any severity, so the owner reads them in the report before a release.
 
 ### Larger runners
 
@@ -1768,7 +1797,8 @@ so the original tested archives remain available.
 
 Each registry has a separate GitHub environment. Restrict its deployment tags and
 configure required reviewers before enabling the corresponding repository variable.
-The publisher checks the SHA-256 manifest, creates GitHub attestations tied to
+The publish job starts only after a clean [advisory scan](#dependency-advisories) of the
+tagged commit. The publisher checks the SHA-256 manifest, creates GitHub attestations tied to
 the source commit and workflow, and verifies them before upload. It retains the
 manifest and Sigstore bundle. It checks the
 whole registry version before writing. Matching files are skipped and a conflict
@@ -1906,7 +1936,8 @@ a commit on `main`. The workspace, binding manifests and chart must agree with t
 tag. The matching `CHANGELOG.md` entry needs `Format` and `Compatibility` sections.
 The [server release preflight](../scripts/server_preflight.py) checks these inputs
 before the builds. The [advisory scan](#dependency-advisories) must also pass before the
-builds start. Binding publication still uses its own workflows, which do not run the scan.
+builds start. Binding publication uses its own workflows, whose publish jobs wait for the
+same scan.
 
 Set the repository variables `SERVER_PUBLISH=true`, `DOCKERHUB_IMAGE` to the
 Docker Hub namespace and image name, and `DOCKERHUB_USERNAME` to the publisher.

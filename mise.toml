@@ -736,7 +736,7 @@ description = "The script tests serially with unittest discover and then with sc
 run = "python3 scripts/unittest-compare.py --split test_x08_latency scripts/bench-tests"
 
 [tasks."audit:advisories"]
-description = "Dependency advisories of the shipped lockfiles: cargo-audit on the four Cargo lockfiles and pnpm audit --prod on ui and js, under the policy and exceptions of .github/advisory-exceptions.toml. Compiles nothing and needs the network (not part of ci)"
+description = "Dependency advisories of what a release ships: cargo-audit on the four Cargo lockfiles and the vendored crates, pnpm audit on ui, js and the UI bundle, and grype on the Debian packages of the container images, under the policy and exceptions of .github/advisory-exceptions.toml. Compiles no project code and needs the network and Docker or Podman (not part of ci)"
 run = "python3 scripts/advisories.py"
 
 [tasks."test:jena-clients"]

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Scan the shipped lockfiles for dependency advisories.
+"""Scan what a release ships for dependency advisories.
 
-`cargo-audit` reads the Cargo lockfiles against the RustSec database, and
-`pnpm audit --prod` asks the npm registry about the production dependencies of the
-JavaScript lockfiles. Neither compiles or installs anything. The policy and the accepted
-findings are in `.github/advisory-exceptions.toml`.
+`cargo-audit` reads the Cargo lockfiles and the versions of the vendored crates against
+the RustSec database. `pnpm audit` asks the npm registry about the production dependencies
+of the JavaScript lockfiles and about the packages whose code is in the UI bundle. `grype`
+matches the Debian packages of the container images, for which the image stage that every
+image starts from is built with Docker or Podman. No project code is compiled. The policy
+and the accepted findings are in `.github/advisory-exceptions.toml`.
 
 The exit status is 0 when nothing needs a decision, 1 for a finding or an exception that
 does, and 2 when a scan could not run. The report, the scanners' own output and the age
-of the RustSec database go to `.artifacts/advisories`.
+of the databases go to `.artifacts/advisories`.
 """
 
 import argparse
@@ -20,6 +22,7 @@ import os
 import pathlib
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -39,8 +42,19 @@ CARGO = [
 ]
 # The web UI that the server embeds, and the npm packages.
 NPM = ["ui/pnpm-lock.yaml", "js/pnpm-lock.yaml"]
+# The packages whose code the UI build puts in the bundle, which include development
+# dependencies such as Svelte. The build writes the file, and CI compares it with the bundle.
+BUNDLED = {"ui/pnpm-lock.yaml": "THIRD_PARTY_LICENSES-UI.md"}
+# Patched copies of crates.io releases. They are path dependencies in the lockfiles, which
+# cargo-audit does not match, so they are looked up by name and version.
+VENDORED = ["vendor/oxrdfxml/Cargo.toml", "vendor/spargebra/Cargo.toml"]
+# The container images. A test checks that every image starts from the stage scanned here
+# and that no later stage installs Debian packages.
+IMAGE = "Dockerfile"
+IMAGE_STAGE = "base"
+SCANNED = [*CARGO, *VENDORED, *NPM, IMAGE]
 # Tracked lockfiles that no release ships. A test checks that every tracked lockfile is
-# in one of the three lists.
+# in CARGO, NPM or this list.
 UNSHIPPED = {
     "crates/sparkles-office/fuzz/Cargo.lock": "fuzz targets",
     "crates/sparkles-fmt/fuzz/Cargo.lock": "fuzz targets",
@@ -48,7 +62,7 @@ UNSHIPPED = {
     "scripts/bench-bindings/node/package-lock.json": "a benchmark harness",
 }
 
-# The scanner is a pinned release archive, checked against its digest before it runs.
+# The scanners are pinned release archives, checked against their digests before they run.
 CARGO_AUDIT = "0.23.0"
 CARGO_AUDIT_SHA256 = {
     "x86_64-unknown-linux-musl": "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811",
@@ -56,10 +70,21 @@ CARGO_AUDIT_SHA256 = {
     "x86_64-apple-darwin": "845ec02452dd233c292be887700ac99a38a697299423081ee0d8ea1a0c961464",
     "aarch64-apple-darwin": "84101204e5b8013c9a8d7251766aebdef3e7fa1a3ef040cde44d65b48b8c4056",
 }
+GRYPE = "0.124.0"
+GRYPE_SHA256 = {
+    "linux_amd64": "eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe",
+    "linux_arm64": "aa47fcf12b17facbb55c7d620ce2eb819e2bc4a2fd3f1b5a67c416532cb5f145",
+    "darwin_amd64": "99d9e657523dd7299c7ec382ce1ee42749bbd8a1dce9f04dc4fcd4d35b83422e",
+    "darwin_arm64": "0b7a3ebc5060c8b5d45c3f888c8d51c7d07b722326618c4bd3b1cfcffc5ed2e8",
+}
 
 CARGO_KINDS = {"vulnerability", "unsound", "unmaintained", "yanked", "notice"}
 NPM_SEVERITIES = {"info", "low", "moderate", "high", "critical"}
+# How far Debian has fixed a vulnerability, in grype's words.
+DEBIAN_STATES = {"fixed", "not-fixed", "wont-fix", "unknown"}
+FAIL_KEYS = {"cargo-fail": CARGO_KINDS, "npm-fail": NPM_SEVERITIES, "debian-fail": DEBIAN_STATES}
 ADVISORY_ID = re.compile(r"RUSTSEC-\d{4}-\d{4}|GHSA(-[0-9a-z]{4}){3}")
+CVE_ID = re.compile(r"CVE-\d{4}-\d{4,}")
 FIELDS = {"id", "package", "lockfiles", "owner", "rationale", "added", "expires"}
 
 
@@ -80,11 +105,11 @@ def load_policy(path):
     policy, exceptions = doc.pop("policy", {}), doc.pop("exception", [])
     if doc:
         raise PolicyError(f"unknown keys: {', '.join(sorted(doc))}")
-    if set(policy) != {"owner", "cargo-fail", "npm-fail", "max-exception-days"}:
-        raise PolicyError("[policy] needs owner, cargo-fail, npm-fail and max-exception-days")
+    if set(policy) != {"owner", "max-exception-days", *FAIL_KEYS}:
+        raise PolicyError(f"[policy] needs owner, {', '.join(FAIL_KEYS)} and max-exception-days")
     if not isinstance(policy["owner"], str) or not policy["owner"].strip():
         raise PolicyError("[policy] owner must not be empty")
-    for key, known in (("cargo-fail", CARGO_KINDS), ("npm-fail", NPM_SEVERITIES)):
+    for key, known in FAIL_KEYS.items():
         if not policy[key] or not set(policy[key]) <= known:
             raise PolicyError(f"{key} must list some of {', '.join(sorted(known))}")
     seen = set()
@@ -93,13 +118,19 @@ def load_policy(path):
         if set(x) != FIELDS:
             wrong = ", ".join(sorted(set(x) ^ FIELDS))
             raise PolicyError(f"{name}: missing or unknown fields: {wrong}")
-        if not ADVISORY_ID.fullmatch(x["id"]):
+        # Debian's advisories are named by CVE, and no other scanner reports one
+        if IMAGE in x["lockfiles"]:
+            if len(x["lockfiles"]) > 1:
+                raise PolicyError(f"{name}: {IMAGE} is scanned separately and needs its own exception")
+            if not CVE_ID.fullmatch(x["id"]):
+                raise PolicyError(f"{name}: the id for {IMAGE} must be a CVE id")
+        elif not ADVISORY_ID.fullmatch(x["id"]):
             raise PolicyError(f"{name}: the id must be a RUSTSEC or GHSA id")
         for key in ("package", "owner", "rationale"):
             if not isinstance(x[key], str) or not x[key].strip():
                 raise PolicyError(f"{name}: {key} must not be empty")
-        if not x["lockfiles"] or not set(x["lockfiles"]) <= {*CARGO, *NPM}:
-            raise PolicyError(f"{name}: lockfiles must list scanned lockfiles")
+        if not x["lockfiles"] or not set(x["lockfiles"]) <= set(SCANNED):
+            raise PolicyError(f"{name}: lockfiles must list scanned lockfiles, vendored manifests or {IMAGE}")
         if type(x["added"]) is not datetime.date or type(x["expires"]) is not datetime.date:
             raise PolicyError(f"{name}: added and expires must be dates such as 2026-12-01")
         days = (x["expires"] - x["added"]).days
@@ -187,11 +218,72 @@ def npm_findings(doc, lockfile):
     return found
 
 
+def debian_findings(doc, source):
+    """The findings of one `grype -o json` document of a Debian image."""
+    try:
+        if doc["distro"]["name"] != "debian":
+            raise ScanError(f"{source}: the image is {doc['distro']['name']}, not debian")
+        found = []
+        for m in doc["matches"]:
+            v, package = m["vulnerability"], m["artifact"]
+            if package["type"] != "deb":
+                continue
+            fix = v["fix"]
+            if fix["state"] not in DEBIAN_STATES:
+                raise ScanError(f"{source}: unknown fix state {fix['state']!r} of {v['id']}")
+            found.append({
+                "lockfile": source,
+                "class": fix["state"],
+                "id": v["id"],
+                "package": package["name"],
+                "versions": [package["version"]],
+                "title": f"{v['severity'].lower()} severity",
+                "severity": v["severity"].lower(),
+                "patched": fix.get("versions") or [],
+                "url": v.get("dataSource") or "",
+            })
+        return found
+    except (KeyError, TypeError, AttributeError) as e:
+        raise ScanError(f"{source}: unexpected grype output: {e!r}") from e
+
+
+def bundled_packages(text, source):
+    """The npm packages in the table of the UI's license notices."""
+    names = set(re.findall(r"^\| ((?:@[^\s/|]+/)?[^\s/|]+) \| \d[^|]* \|", text, re.M))
+    # the framework is in every bundle, so its absence means that the table was not read
+    if not {"svelte", "@sveltejs/kit"} <= names:
+        raise ScanError(f"{source}: the package table names no svelte or @sveltejs/kit")
+    return names
+
+
+def bundled_findings(production, everything, bundled):
+    """PRODUCTION, and the findings of EVERYTHING in the BUNDLED packages that it lacks."""
+    seen = {(f["id"], f["package"]) for f in production}
+    return production + [f for f in everything if f["package"] in bundled and (f["id"], f["package"]) not in seen]
+
+
+def vendored_lockfile(manifest, source):
+    """The name of a vendored crate, and a lockfile that names the release it was copied from."""
+    try:
+        package = tomllib.loads(manifest)["package"]
+        name, version = package["name"], package["version"]
+    except (tomllib.TOMLDecodeError, KeyError) as e:
+        raise ScanError(f"{source}: no package name and version: {e!r}") from e
+    return name, (f'version = 4\n\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
+                  'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
+
+
+def fail_key(source):
+    if source == IMAGE:
+        return "debian-fail"
+    return "npm-fail" if source in NPM else "cargo-fail"
+
+
 def judge(findings, policy, exceptions, today):
     """Give each finding a status, and return the problems that need a decision."""
     problems, used = [], set()
     for f in findings:
-        failing = policy["cargo-fail"] if f["lockfile"] in CARGO else policy["npm-fail"]
+        failing = policy[fail_key(f["lockfile"])]
         match = next((i for i, x in enumerate(exceptions)
                       if x["id"] == f["id"] and x["package"] == f["package"]
                       and f["lockfile"] in x["lockfiles"]), None)
@@ -211,25 +303,25 @@ def judge(findings, policy, exceptions, today):
     return problems
 
 
-def cargo_audit_target():
+def machine():
+    """The architecture and system of this host, in the words of cargo-audit's targets."""
     arch = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(
         platform.machine().lower())
     system = {"Linux": "unknown-linux", "Darwin": "apple-darwin"}.get(platform.system())
-    for target in CARGO_AUDIT_SHA256:
-        if arch and system and target.startswith(f"{arch}-{system}"):
-            return target
-    raise ScanError(f"no pinned cargo-audit for {platform.system()} {platform.machine()}")
+    if not arch or not system:
+        raise ScanError(f"no pinned scanners for {platform.system()} {platform.machine()}")
+    return arch, system
 
 
-def unpack(archive, digest, dest):
-    """Write the `cargo-audit` of ARCHIVE to DEST after checking its DIGEST."""
+def unpack(archive, digest, dest, name):
+    """Write the program NAME of ARCHIVE to DEST after checking the archive's DIGEST."""
     actual = hashlib.sha256(archive).hexdigest()
     if actual != digest:
-        raise ScanError(f"cargo-audit archive has digest {actual}, expected {digest}")
+        raise ScanError(f"{name} archive has digest {actual}, expected {digest}")
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
-        member = next((m for m in tar if m.isfile() and pathlib.PurePosixPath(m.name).name == "cargo-audit"), None)
+        member = next((m for m in tar if m.isfile() and pathlib.PurePosixPath(m.name).name == name), None)
         if member is None:
-            raise ScanError("the cargo-audit archive holds no cargo-audit")
+            raise ScanError(f"the {name} archive holds no {name}")
         data = tar.extractfile(member).read()
     dest.parent.mkdir(parents=True, exist_ok=True)
     partial = dest.with_name(f"{dest.name}.{os.getpid()}")
@@ -238,54 +330,141 @@ def unpack(archive, digest, dest):
     partial.replace(dest)
 
 
-def cargo_audit(out):
-    """The pinned scanner, downloaded once."""
-    target = cargo_audit_target()
-    digest = CARGO_AUDIT_SHA256[target]
-    binary = out / "tools" / f"cargo-audit-{CARGO_AUDIT}-{digest[:12]}"
+def tool(out, name, version, digest, url):
+    """A pinned scanner, downloaded once."""
+    binary = out / "tools" / f"{name}-{version}-{digest[:12]}"
     if not binary.is_file():
-        url = (f"https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv{CARGO_AUDIT}/"
-               f"cargo-audit-{target}-v{CARGO_AUDIT}.tgz")
         try:
             with urllib.request.urlopen(url, timeout=120) as r:
                 archive = r.read()
         except OSError as e:
-            raise ScanError(f"cannot download cargo-audit: {e}") from e
-        unpack(archive, digest, binary)
+            raise ScanError(f"cannot download {name}: {e}") from e
+        unpack(archive, digest, binary, name)
     return binary
 
 
-def run(command, cwd, what):
-    """The standard output of a scanner, which exits 1 when it finds something."""
+def cargo_audit(out):
+    prefix = "-".join(machine())
+    target = next(t for t in CARGO_AUDIT_SHA256 if t.startswith(prefix))
+    return tool(out, "cargo-audit", CARGO_AUDIT, CARGO_AUDIT_SHA256[target],
+                f"https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv{CARGO_AUDIT}/"
+                f"cargo-audit-{target}-v{CARGO_AUDIT}.tgz")
+
+
+def grype(out):
+    arch, system = machine()
+    target = f"{'darwin' if 'darwin' in system else 'linux'}_{'amd64' if arch == 'x86_64' else 'arm64'}"
+    return tool(out, "grype", GRYPE, GRYPE_SHA256[target],
+                f"https://github.com/anchore/grype/releases/download/v{GRYPE}/grype_{GRYPE}_{target}.tar.gz")
+
+
+def run(command, cwd, what, statuses=(0, 1), quiet=False, env=None):
+    """The standard output of a scanner, which exits 1 when it finds something. A QUIET
+    command may print nothing."""
     try:
-        p = subprocess.run([str(c) for c in command], cwd=cwd, capture_output=True, text=True, timeout=600)
+        p = subprocess.run([str(c) for c in command], cwd=cwd, capture_output=True, text=True, timeout=600,
+                           env={**os.environ, **(env or {})})
     except (OSError, subprocess.TimeoutExpired) as e:
         raise ScanError(f"{what}: {e}") from e
-    if p.returncode not in (0, 1) or not p.stdout.strip():
+    if p.returncode not in statuses or not (quiet or p.stdout.strip()):
         raise ScanError(f"{what}: exit status {p.returncode}: {(p.stderr or p.stdout).strip()[-600:]}")
     return p.stdout
 
 
-def scan(root, out):
-    """Every finding of the shipped lockfiles, and where the advisories came from."""
+def raw_name(source):
+    return source.replace("/", "-") + ".json"
+
+
+def scan_cargo(root, out):
     findings, sources = [], {}
     binary = cargo_audit(out)
-    for i, lock in enumerate(CARGO):
-        # the first scan fetches the database, and the others read the same commit of it
-        fetch = ["--no-fetch"] if i else []
-        text = run([binary, "audit", "--json", "--db", out / "advisory-db", *fetch, "--file", root / lock], root, lock)
-        (out / (lock.replace("/", "-") + ".json")).write_text(text)
-        doc = parse_json(text, lock)
-        findings += cargo_findings(doc, lock)
+
+    def audit(source, lockfile):
+        # Every scan fetches the database, because cargo-audit names its commit and date
+        # only then.
+        text = run([binary, "audit", "--json", "--db", out / "advisory-db", "--file", lockfile], root, source)
+        (out / raw_name(source)).write_text(text)
+        doc = parse_json(text, source)
+        findings.extend(cargo_findings(doc, source))
         database = doc.get("database") or {}
         if not database.get("last-updated"):
-            raise ScanError(f"{lock}: cargo-audit names no database date")
-        sources[lock] = {"scanner": f"cargo-audit {CARGO_AUDIT}", "database": database}
+            raise ScanError(f"{source}: cargo-audit names no database date")
+        sources[source] = {"scanner": f"cargo-audit {CARGO_AUDIT}", "database": database}
+
+    for lock in CARGO:
+        audit(lock, root / lock)
+    for manifest in VENDORED:
+        name, text = vendored_lockfile((root / manifest).read_text(), manifest)
+        lock = out / "vendored" / name / "Cargo.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(text)
+        audit(manifest, lock)
+    return findings, sources
+
+
+def scan_npm(root, out):
+    findings, sources = [], {}
     for lock in NPM:
-        text = run(["pnpm", "audit", "--prod", "--json"], (root / lock).parent, lock)
-        (out / (lock.replace("/", "-") + ".json")).write_text(text)
-        findings += npm_findings(parse_json(text, lock), lock)
-        sources[lock] = {"scanner": "pnpm audit --prod", "queriedAt": now()}
+        def audit(name, *args):
+            text = run(["pnpm", "audit", *args, "--json"], (root / lock).parent, lock)
+            (out / raw_name(name)).write_text(text)
+            return npm_findings(parse_json(text, lock), lock)
+
+        found, scanner = audit(lock, "--prod"), "pnpm audit --prod"
+        if notices := BUNDLED.get(lock):
+            bundled = bundled_packages((root / notices).read_text(), notices)
+            found = bundled_findings(found, audit(f"{lock}-all"), bundled)
+            scanner += f", and pnpm audit for the packages of {notices}"
+        findings += found
+        sources[lock] = {"scanner": scanner, "queriedAt": now()}
+    return findings, sources
+
+
+def scan_image(root, out):
+    """The Debian packages of the image stage that every container image starts from."""
+    engine = next((e for e in ("docker", "podman") if shutil.which(e)), None)
+    if engine is None:
+        raise ScanError(f"{IMAGE}: building the image stage needs docker or podman")
+    binary = grype(out)
+    image_id, archive, config = out / "image.id", out / "image.tar", out / "grype.yaml"
+    # an empty configuration, so that a file of the user or the checkout cannot ignore findings
+    config.write_text("{}\n")
+    image_id.unlink(missing_ok=True)
+    archive.unlink(missing_ok=True)
+    # without the cache, so that the packages are the ones a release would install now
+    run([engine, "build", "--pull", "--no-cache", "--target", IMAGE_STAGE, "--iidfile", image_id, root],
+        root, IMAGE, (0,), quiet=True)
+    image = image_id.read_text().strip()
+    try:
+        packages = run([engine, "run", "--rm", "--network", "none", "--entrypoint", "dpkg-query", image,
+                        "-W", "-f", "${Package} ${Version} ${Architecture}\\n"], root, IMAGE, (0,)).splitlines()
+        run([engine, "save", "-o", archive, image], root, IMAGE, (0,), quiet=True)
+        text = run([binary, f"docker-archive:{archive}", "-o", "json", "--config", config], root, IMAGE, (0,),
+                   env={"GRYPE_DB_CACHE_DIR": str(out / "grype-db"), "GRYPE_CHECK_FOR_APP_UPDATE": "false",
+                        # an old database is not a clean result
+                        "GRYPE_DB_REQUIRE_UPDATE_CHECK": "true"})
+    finally:
+        archive.unlink(missing_ok=True)
+        image_id.unlink(missing_ok=True)
+        subprocess.run([engine, "rmi", image], capture_output=True, check=False)
+    (out / raw_name(IMAGE)).write_text(text)
+    doc = parse_json(text, IMAGE)
+    status = ((doc.get("descriptor") or {}).get("db") or {}).get("status") or {}
+    if not status.get("built") or not status.get("valid"):
+        raise ScanError(f"{IMAGE}: grype names no valid database")
+    findings = debian_findings(doc, IMAGE)
+    source = {"scanner": f"grype {GRYPE}", "database": {"last-updated": status["built"], "from": status.get("from")},
+              "distribution": doc["distro"].get("version"), "packages": packages}
+    return findings, {IMAGE: source}
+
+
+def scan(root, out):
+    """Every finding of what a release ships, and where the advisories came from."""
+    findings, sources = [], {}
+    for part in (scan_cargo, scan_npm, scan_image):
+        found, origin = part(root, out)
+        findings += found
+        sources.update(origin)
     return findings, sources
 
 
@@ -296,7 +475,7 @@ def now():
 def markdown(findings, sources, problems):
     lines = ["## Dependency advisories", ""]
     lines += [f"- {p}" for p in problems] or ["No finding needs a decision."]
-    lines += ["", "| Lockfile | Advisories as of | Failing | Excepted | Reported |", "|---|---|---:|---:|---:|"]
+    lines += ["", "| Scanned | Advisories as of | Failing | Excepted | Reported |", "|---|---|---:|---:|---:|"]
     for lock, s in sources.items():
         count = {k: sum(f["lockfile"] == lock and f["status"] == k for f in findings)
                  for k in ("fail", "excepted", "reported")}
