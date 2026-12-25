@@ -682,7 +682,11 @@ fn hidden_iris_do_not_use_up_the_iri_prefix_cap() {
         .unwrap();
     assert_eq!(iris(&r), ["b"]);
     assert!(!r.more);
-    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    // no warning of the cap, and the hidden graph gives the warning of a missing one
+    assert_eq!(
+        r.warnings,
+        ["the input graph <http://ex.org/hidden> is empty"]
+    );
     // a reader of every graph sees the cap and a warning
     let r = ds
         .ontology()

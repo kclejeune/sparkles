@@ -1764,7 +1764,8 @@ fn closure(
     let mut edges: Vec<ImportEdge> = Vec::new();
     for g in &r.graphs {
         check()?;
-        if present(g)?.is_none() {
+        // through `id`: a graph the caller cannot read gives the warning of a missing one
+        if id(g)?.is_none() {
             r.warnings
                 .push(format!("the input graph <{}> is empty", g.as_str()));
         }

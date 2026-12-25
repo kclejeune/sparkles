@@ -988,6 +988,35 @@ fn import_targets_and_closure() {
     assert_ne!(t.digest(), ImportTargets::default().digest());
 }
 
+/// A configured graph the caller cannot read gives the warnings of a missing one, so the
+/// answer does not say whether it holds quads.
+#[test]
+fn an_unreadable_input_graph_reads_as_a_missing_one() {
+    use sparkles_reasoner::inputs::{resolve_readable, resolve_readable_iri};
+    let s = Store::in_memory(StoreOptions::default());
+    ttl(&s, Some("urn:secret"), "ex:S a owl:Class .");
+    ttl(&s, Some("urn:open"), "ex:O a owl:Class .");
+    let snap = s.snapshot();
+    let open = snap.lookup_iri("urn:open").unwrap();
+    let warnings = |name: &str| {
+        let inputs = Inputs {
+            data_graphs: vec![GraphRef::Named(name.into())],
+            ..Inputs::default()
+        };
+        let by_id = resolve_readable(&snap, &inputs, &|g| g == open).warnings;
+        let by_iri = resolve_readable_iri(&snap, &inputs, &|g| g.as_str() == "urn:open").warnings;
+        assert_eq!(by_id, by_iri, "{name}");
+        by_id
+    };
+    let missing = warnings("urn:missing");
+    assert_eq!(missing, ["the input graph <urn:missing> is empty"]);
+    assert_eq!(
+        warnings("urn:secret"),
+        ["the input graph <urn:secret> is empty"]
+    );
+    assert!(warnings("urn:open").is_empty());
+}
+
 /// An import past the traversal bound keeps its closure edge, unresolved, and the warning
 /// says it was not followed (spec U12).
 #[test]
