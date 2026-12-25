@@ -168,17 +168,20 @@ ops:status-page ops:touchesStoreKind ops:CacheStore .
 ### Fetching context for several resources with `DESCRIBE`
 
 `DESCRIBE` accepts multiple IRIs (or variables bound in a `WHERE` clause) and returns a
-single Turtle graph containing what the store knows about all of them together:
+single RDF graph describing all of them together. SPARQL 1.2 leaves the exact contents of a
+`DESCRIBE` graph implementation-defined; by default, Sparkles returns each resource's
+concise bounded description (CBD), and datasets can switch modes via
+[DESCRIBE modes](../USAGE.md#describe-modes):
 
 ```sh
 sparkles query --loc ./ops-memory 'DESCRIBE ops:checkout ops:billing-api'
 ```
 
-Sparkles returns all outgoing triples for both `ops:checkout` and `ops:billing-api`,
-including the connected blank node for `ops:checkout`'s maintenance window and the RDF 1.2
-reifier annotating `ops:billing-api ops:dependsOn ops:ledger-db`. Passing several target
-IRIs lets an agent fetch full context for a set of related services in one query without
-writing out every predicate name ahead of time.
+In Sparkles's default CBD mode, this returns all outgoing triples for both `ops:checkout`
+and `ops:billing-api`, the connected blank node for `ops:checkout`'s maintenance window, and
+the RDF 1.2 reifier annotating `ops:billing-api ops:dependsOn ops:ledger-db`. Passing
+several target IRIs lets an agent fetch full context for a set of related services in one
+query without listing every predicate name ahead of time.
 
 ## Querying across named graphs and annotations
 

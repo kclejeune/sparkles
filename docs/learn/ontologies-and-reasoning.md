@@ -27,9 +27,11 @@ Four terms anchor the reasoning layer of the Semantic Web:
   "`ops:dependsOn` is transitive", "every `ops:PiiStore` is an `ops:SensitiveStore`", or
   "nothing can be both `ops:AutoDeployEligible` and `ops:RequiresHumanApproval`".
 - An **ontology** is a vocabulary paired with its axioms.
-- A **reasoner** is a deterministic inference engine that derives every fact logically
-  entailed by the axioms and data. A reasoner does not guess; every derived triple has a
-  verifiable proof back to explicit axioms and asserted facts.
+- A **reasoner** is a deterministic inference engine that derives conclusions entailed by
+  the axioms and data for its supported profile and reasoning tasks. A reasoner does not
+  guess; every derived triple has a verifiable proof back to explicit axioms and asserted
+  facts, and OWL classifiers report whether a result is complete or partial for the input
+  ontology.
 
 ## Turning deployment policy into derived facts and proofs
 
@@ -166,7 +168,7 @@ verify that required fields actually exist in the current snapshot.
   logical contradiction.
 - **SHACL and ShEx validation** answers "does the data at hand satisfy our structural
   contract?" Missing required values are violations, and the output is a structured report
-  naming every failing node and path.
+  naming each failing focus node and, when a constraint specifies one, the failing path.
 
 ### Validating completeness with SHACL
 
@@ -202,18 +204,22 @@ conforms: false (1 result)
 Running reasoning before validation is a productive pattern because SHACL shapes can
 validate inferred class memberships alongside asserted triples.
 
-**ShEx** (Shape Expressions) solves the same closed-world problem with a compact
-grammar-like syntax suited to data-exchange schemas, whereas SHACL lives natively as RDF
-triples alongside the graph. Sparkles can enforce either language as a
+**ShEx** (Shape Expressions, a W3C Community Group specification) solves the same
+closed-world problem with a compact grammar-like syntax suited to data-exchange schemas,
+whereas SHACL (a W3C Recommendation) lives natively as RDF triples alongside the graph.
+Sparkles can enforce either language as a
 [write-time validation guard](../reasoning/validation.md#write-time-validation) that rejects
 non-conforming commits before they land.
 
 ## Choosing a reasoning language
 
 More expressive logic costs more time and memory to decide. Rather than forcing every
-application into worst-case exponential reasoning, W3C standardized RDFS, three tractable
-polynomial-time **OWL 2 profiles** (RL, EL, and QL), full **OWL 2 DL**, and rule extensions
-like **SWRL**. Picking the right tier depends on where the size and logical complexity sit.
+application into worst-case exponential reasoning, W3C standardized RDFS, three **OWL 2
+profiles** (RL, EL, and QL), and full **OWL 2 DL**, alongside rule extensions such as the
+**SWRL** W3C Member Submission. Each OWL 2 profile achieves polynomial-time complexity for
+its targeted reasoning tasks (though conjunctive query answering remains NP-complete in
+query complexity across all three profiles). Picking a tier depends on where the size and
+logical complexity sit.
 
 ### RDFS
 
@@ -226,18 +232,23 @@ do not require transitivity, `owl:sameAs`, existential restrictions, or disjoint
 OWL 2 RL targets large instance graphs where applications want derived facts materialized
 for fast SPARQL queries. It handles transitivity, `owl:sameAs`, inverse properties,
 disjointness checks, and existential restrictions on the left-hand side of `rdfs:subClassOf`
-— everything used in `ops-policy.ttl`. To stay polynomial and rule-based, it omits
-existential conclusions that invent unnamed individuals ("every service must have some
-unrecorded owner"). For most application and agent-memory graphs, RDFS or OWL 2 RL is the
-right starting point.
+— everything used in `ops-policy.ttl`. Its rule-based entailment runs in polynomial time
+with respect to ontology and data size and is complete for its targeted ground-fact tasks
+under the OWL 2 RL/RDF syntactic conditions. To stay rule-based, it omits existential
+conclusions that invent unnamed individuals ("every service must have some unrecorded
+owner"). For most application and agent-memory graphs, RDFS or OWL 2 RL is the right
+starting point.
 
 ### OWL 2 EL (Existential Language)
 
 OWL 2 EL targets ontologies with very large class hierarchies — tens or hundreds of
-thousands of classes, common in medicine and engineering taxonomies. It classifies
-subclass relationships in polynomial time even when existential restrictions appear on both
-sides of subclass and equivalence axioms, and it supports property chains. It leaves out
-inverse properties, class unions, negation, and general cardinality counting.
+thousands of classes, common in medicine and engineering taxonomies. It guarantees
+polynomial-time classification and consistency checking even when existential restrictions
+appear on both sides of subclass and equivalence axioms, and it supports property chains.
+It leaves out inverse properties, class unions, negation, and general cardinality counting.
+When an ontology contains axioms outside the EL fragment, Sparkles's classifier reports
+[partial or incomplete coverage](../reasoning/owl-classification.md#completeness-partial-results-and-benchmarks)
+rather than silently claiming completeness.
 
 Unlike the RL example above, which reasoned about specific running services, EL reasons
 about **class definitions themselves** before any instance exists:
@@ -277,8 +288,9 @@ inferred class hierarchy from definitions alone is called **classification**.
 
 OWL 2 QL targets read-heavy stores that want to keep instance data untouched and answer
 schema-aware queries by **rewriting** each incoming SPARQL query against lightweight class
-and property axioms at query time. It handles basic existential claims on the right-hand
-side of subclass axioms, while omitting transitivity, property chains, and counting.
+and property axioms at query time, achieving polynomial data complexity for query
+answering. It handles basic existential claims on the right-hand side of subclass axioms,
+while omitting transitivity, property chains, and counting.
 
 ### OWL 2 DL (Description Logic)
 
@@ -286,21 +298,24 @@ OWL 2 DL is the full decidable description logic underlying OWL 2. Choose OWL 2 
 definitions genuinely require class unions (`owl:unionOf`), complements
 (`owl:complementOf`), or exact cardinality restrictions — for example, defining an audited
 class using negation or exact counts. That expressiveness trades away guaranteed
-polynomial-time worst-case bounds.
+polynomial-time worst-case bounds, and Sparkles's DL classifier reports completeness
+alongside its inferred hierarchy.
 
 ### DL-safe SWRL (Semantic Web Rule Language)
 
-Some operational policies read naturally as if-then rules comparing two numeric values on
-the same entity — something pure OWL class axioms cannot express. For example, freezing
-deployments whenever a service's observed error rate exceeds its configured error budget:
+SWRL (a W3C Member Submission) expresses if-then rules that compare numeric or literal
+values on the same entity — something pure OWL class axioms cannot state. For example,
+freezing deployments whenever a service's observed error rate exceeds its configured error
+budget:
 
 ```text
 errorRate(?s, ?r) ∧ errorBudget(?s, ?b) ∧ swrlb:greaterThan(?r, ?b) → FreezeDeploy(?s)
 ```
 
 Sparkles evaluates [DL-safe SWRL rules](../reasoning/README.md#dl-safe-swrl-rules) alongside
-the OWL 2 RL profile. **DL-safe** means rule variables bind only to individuals explicitly
-named in the graph, keeping execution decidable and predictable.
+the OWL 2 RL profile. **DL-safe** restricts *individual* variables (such as `?s`) to named
+individuals in the graph (IRIs or named aliases), while *data* variables (such as `?r` and
+`?b`) bind literal values, keeping rule evaluation decidable and predictable.
 
 ## Putting ontologies and guardrails to work with an agent
 
@@ -319,8 +334,10 @@ language model remembering every rule in its prompt:
    to see exactly which derived conclusions appear or disappear — or review asserted and
    inferred class trees side by side in the
    [ontology workbench](../visualization/ontology-workbench.md).
-4. **Publish atomically.** Merging the branch commits data, axioms, and shapes together as
-   one auditable revision.
+4. **Publish atomically.** Merging the branch commits data, axioms, and any shapes stored as
+   ordinary RDF graph data together as one auditable revision. Branch-local validation
+   settings and copied guard shapes do not merge across branches; the target branch's own
+   configured guard or gate suite checks the merged state before it commits.
 
 ## Go deeper in Sparkles
 

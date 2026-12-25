@@ -1,17 +1,16 @@
 # Museum catalog tutorial
 
-Real knowledge graphs rarely break on their first bulk load. They break on day-two
-maintenance: merging two identifiers suddenly pulls an erroneous record into search
-results, a quick manual fix threatens data invariants, and months later an auditor asks why
-an earlier answer changed and which document supported it.
+Linking artist `Mira Vale` (1908–1948) with her signature `M. Vale` pulls *Salt Marsh* — a
+plate engraved in 1952, four years after her death — into her catalog. Fixing that error
+without corrupting single-engraver cardinality, overwriting source provenance, or losing the
+ability to explain yesterday's query answer is the day-two maintenance problem this tutorial
+works through.
 
-This tutorial exists to prove that one local Sparkles store handles that entire change
-lifecycle without a server, external workflow engine, or language model. Using a small
-museum catalog, it stages an identity merge linking `Mira Vale` and `M. Vale` on a branch
-to surface a misattributed engraving (*Salt Marsh*, 1952) before live readers see it,
-enforces single-engraver cardinality with a write-time SHACL guard, replaces the erroneous
-credit with cited provenance, and uses named snapshots to compare and explain the original
-and corrected query answers.
+Running on a single local Sparkles store without a server, external workflow engine, or
+language model, the walkthrough stages the `Mira Vale` / `M. Vale` identity merge on a
+branch before live readers see it, enforces single-engraver cardinality with a write-time
+SHACL guard, replaces the erroneous credit with cited provenance, and uses named snapshots to
+compare and explain the original and corrected query answers.
 
 ## Branches, write guards and provenance
 

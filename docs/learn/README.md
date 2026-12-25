@@ -4,14 +4,18 @@ description: Why formal graphs matter for evolving software and agent memory, an
 
 # Learn the Semantic Web with Sparkles
 
-Software systems rarely fail because a single table lacks a column. They fail when facts
-spread across services, wikis, telemetry feeds, and agent transcripts that disagree on names,
-change on different schedules, and hide multi-step consequences.
+An operations assistant is asked whether `refund-worker` is safe to auto-deploy. The
+service catalog lists `refund-worker` as depending on `payments-gateway`, with no mention of
+sensitive customer data. A separate telemetry feed records that `payments-gateway` is an
+alias for `billing-api`, and the catalog records that `billing-api` queries `ledger-db`, a
+customer PII database. Answering that one question safely requires connecting facts across
+sources, resolving aliases, and catching a conflicting auto-deploy policy before the
+deployment runs.
 
-The Semantic Web is a stack of open W3C standards built for that exact problem. Rather than
-packing records into isolated schemas or raw text chunks, it represents knowledge as a
-directed labeled graph with globally unique names, a pattern-matching query language, and
-machine-checkable logical rules.
+The Semantic Web is a stack of open W3C standards built for that kind of multi-source
+knowledge problem. Rather than packing records into isolated schemas or raw text chunks, it
+represents facts as a directed labeled graph with globally unique names, a pattern-matching
+query language, and machine-checkable logical rules.
 
 This track teaches the stack from the ground up for readers with a math or computer science
 background and no prior Semantic Web familiarity. Every piece of syntax, prefix shorthand,
@@ -56,7 +60,9 @@ substitutes for structured memory when correctness matters.
 
 ### What formal graphs and semantics unlock
 
-The Semantic Web addresses those three gaps with four interlocking standards.
+The Semantic Web addresses those three gaps with four interlocking layers. RDF, SPARQL,
+RDFS, OWL, and SHACL are W3C Recommendations, and ShEx is a W3C Community Group
+specification.
 
 - **RDF gives facts global identity and mergeability.** Every statement is an atomic edge
   linking a subject, a predicate, and an object. Naming resources with globally scoped
@@ -69,15 +75,17 @@ The Semantic Web addresses those three gaps with four interlocking standards.
   current answers against historical snapshots.
 - **RDFS and OWL turn domain policy into checked deductions.** Domain rules live in the
   graph beside the data. A reasoner derives implied edges deterministically, produces a
-  step-by-step proof tree for every conclusion, and detects logical contradictions before
-  software acts on stale or conflicting beliefs.
-- **SHACL and ShEx verify that required fields are present.** Shapes declare which fields a
-  record must have to be usable, catching missing metadata and rejecting malformed writes at
-  commit time.
+  step-by-step proof tree for supported conclusions, and reports logical contradictions with
+  a non-zero diagnostic exit status so a caller can halt before acting on stale or
+  conflicting beliefs.
+- **SHACL and ShEx verify that required fields are present.** Shapes declare structural
+  contracts over a graph, returning validation reports that identify failing nodes — and the
+  failing path when a constraint specifies one — and rejecting non-conforming writes before
+  commit when configured as a write guard or merge gate.
 
 ## The motivating scenario
 
-All three pages follow one running example: an engineering operations assistant tracking
+All three pages follow the operations assistant scenario introduced above, tracking
 services, owners, dependencies, live telemetry, and deployment policies.
 
 In the platform catalog, `checkout` depends on `billing-api`, and `billing-api` depends on
@@ -89,13 +97,15 @@ for `billing-api`, alongside an active incident.
 Nobody manually tagged `refund-worker` as touching PII. Over the next three pages, the
 assistant loads both sources into one graph, queries multi-hop dependencies and historical
 snapshots, derives via formal reasoning that `refund-worker` requires human deployment
-approval, prints the proof chain crossing both graphs, blocks a conflicting auto-deploy
-claim from an agent, and catches the missing runbook.
+approval, prints the proof chain crossing both graphs, flags a conflicting auto-deploy
+assertion with a non-zero diagnostic exit status so a deployment step can halt before
+acting, and catches the missing runbook. Rejecting an invalid write before it commits
+requires configuring a write guard or merge gate.
 
 ## The learning path
 
-The three pages build top-down motivation into bottom-up mastery, layering one concept at a
-time until the complete agent-memory workflow runs end to end.
+The three pages move from this deployment problem to concrete syntax and commands, layering
+one concept at a time until the complete agent-memory workflow runs end to end.
 
 1. **[RDF graphs](rdf-graphs.md)** starts from plain subject-predicate-object statements with
    full identifiers, introduces prefix shorthand from scratch, explains all four RDF 1.2 term

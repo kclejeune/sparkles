@@ -132,12 +132,13 @@ that another file, query, or agent may reference.
 ### Literals
 
 A **literal** represents a concrete scalar value such as text, a number, a boolean, or a
-date. Every literal carries either a datatype IRI (usually from XML Schema, prefix
-`xsd: <http://www.w3.org/2001/XMLSchema#>`) or a language tag:
+date. Every RDF literal carries a datatype IRI (usually from XML Schema, prefix
+`xsd: <http://www.w3.org/2001/XMLSchema#>`):
 
-- Language-tagged strings attach a BCP 47 tag after `@`, as in `"Checkout API"@en` and
-  `"API de paiement"@fr`.
-- Explicit typed literals attach a datatype after `^^`, as in `"2026-09-15"^^xsd:date`.
+- Language-tagged strings carry a BCP 47 language tag after `@` and have datatype
+  `rdf:langString`, as in `"Checkout API"@en` and `"API de paiement"@fr` (or
+  `rdf:dirLangString` in RDF 1.2 when the tag also specifies base text direction).
+- Explicit typed literals attach a datatype IRI after `^^`, as in `"2026-09-15"^^xsd:date`.
 - Common scalar forms have built-in Turtle shorthand: `30` is `"30"^^xsd:integer`, `99.95`
   is `"99.95"^^xsd:decimal`, `true` is `"true"^^xsd:boolean`, and `"Sunday"` is
   `"Sunday"^^xsd:string`.
@@ -147,9 +148,9 @@ differently yet compare as equal decimal numbers.
 
 ### Blank nodes
 
-A **blank node** represents an unnamed entity whose identity exists only inside the document
-or graph where it appears. Logically, a blank node acts like an existentially quantified
-variable ("there exists some maintenance window with weekday Sunday and duration 30 minutes").
+A **blank node** represents an unnamed entity without a global IRI. Logically, a blank node
+acts like an existentially quantified variable ("there exists some maintenance window with
+weekday Sunday and duration 30 minutes").
 
 Turtle lets blank nodes be written inline with square brackets or with a local label prefixed
 by `_:`:
@@ -158,8 +159,12 @@ by `_:`:
 ops:checkout ops:maintenanceWindow [ ops:weekday "Sunday" ; ops:durationMinutes 30 ] .
 ```
 
-Blank nodes suit small composite structures that external datasets do not need to reference
-by name. Use an IRI whenever another source might link to the node later.
+Distinguish the node from its serialized label: a blank-node label such as `_:b0` has
+meaning only within a single document, so `_:b0` in two separate files denotes two distinct
+blank nodes. Inside one RDF dataset, however, the same blank node can be shared across
+multiple named graphs. Blank nodes suit small composite structures that external datasets do
+not need to reference by name; use an IRI whenever another source might link to the node
+later.
 
 ### Triple terms
 
