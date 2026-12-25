@@ -1,4 +1,5 @@
-//! Retirement of trees with open descendants on Windows.
+//! Retirement of trees with open descendants on Windows, and the Win32 file calls the
+//! workspace shares.
 use std::fs;
 use std::io;
 #[cfg(windows)]
@@ -6,6 +7,60 @@ use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+/// Move `from` to `to` on the same volume, and fail if `to` exists. Links are moved
+/// themselves, and a relative path resolves against the current directory.
+#[cfg(windows)]
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains an interior NUL",
+            ));
+        }
+        name.push(0);
+        Ok(name)
+    };
+    let from = wide(from)?;
+    let to = wide(to)?;
+    // SAFETY: both paths are NUL-terminated and live for the call. Zero flags rule out
+    // both replacement and the copy and delete fallback.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The volume serial number and the 128-bit file ID of an open file or directory, which
+/// together identify it on this machine.
+#[cfg(windows)]
+pub fn file_id(file: &fs::File) -> io::Result<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: `file` keeps the handle open, and the class `FileIdInfo` fills exactly the
+    // writable FILE_ID_INFO of the size passed here.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
 
 fn redirected(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -100,26 +155,9 @@ const RETIRING: &str = "commit.json.deleting";
 /// never ask Windows to replace it, even if it is a regular file.
 #[cfg(windows)]
 pub(crate) fn set_aside_generation(root: &Path, name: &str, aside: &str) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
     // Resolve only the parent, preserving long paths and moving the leaf itself.
     let root = root.canonicalize()?;
-    let wide = |leaf: &str| -> Vec<u16> {
-        root.join(leaf)
-            .as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect()
-    };
-    let from = wide(name);
-    let to = wide(aside);
-    // SAFETY: both generated paths are NUL-terminated and live for the call.
-    // Zero flags rule out both replacement and copy/delete fallback.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    rename_noreplace(&root.join(name), &root.join(aside))
 }
 
 /// Move the generation's publication record first. Once that succeeds

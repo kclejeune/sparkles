@@ -2,9 +2,11 @@
 //! Every crate that replaces a file durably goes through [`write_atomic`] or
 //! [`write_atomic_via`].
 
-// Exercise Windows retirement recovery through Store::open in host tests.
+// Exercise Windows retirement recovery through Store::open in host tests. The module is
+// public for the Win32 helpers that the workspace's other crates call.
 #[cfg(any(windows, test))]
-pub(crate) mod windows;
+#[doc(hidden)]
+pub mod windows;
 
 use std::fs::File;
 use std::io::{self, Write};
