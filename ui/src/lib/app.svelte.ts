@@ -38,6 +38,8 @@ class AppState {
     question?: TabQuestion;
     result?: api.SparklesResult;
     ask?: string;
+    /** Open the Pattern pane on the query. */
+    pattern?: boolean;
     /** Open the Save as example dialog for the question and its query. */
     saveExample?: boolean;
   } | null>(null);

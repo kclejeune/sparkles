@@ -12,6 +12,7 @@
   import { fmtCompact, fmtInt } from '$lib/format';
   import { shortLabel } from '$lib/graph';
   import { readScope, resourceParams, scopedStatement } from '$lib/explore-scope';
+  import { classQuery } from '$lib/pattern-schema';
   import { sparqlIri, displayIri, isVectorLiteral, literalText, RDF_TYPE, termKey } from '$lib/rdf';
   import { Generation, isAbort, LatestRun } from '$lib/supersede';
   import { parseCompact } from '$lib/compact';
@@ -2108,11 +2109,18 @@
     syncUrl(null);
   }
 
-  function openQuery(query: string, title: string) {
+  function openQuery(
+    query: string,
+    title: string,
+    {
+      pattern = false,
+      at = timeActive ? exAt : undefined,
+    }: { pattern?: boolean; at?: string } = {},
+  ) {
     if (!resourceTarget) return;
-    const params = resourceParams(resourceTarget, '', graph, timeActive ? exAt : undefined);
+    const params = resourceParams(resourceTarget, '', graph, at);
     params.delete('iri');
-    app.pendingQuery = { query: scopedStatement(query, graph), title };
+    app.pendingQuery = { query: scopedStatement(query, graph), title, pattern };
     goto(resolve('/query') + '?' + params);
   }
   function describeInQuery(iri: string) {
@@ -3168,6 +3176,11 @@
                   {prefixes}
                   onresource={(iri, label) => focusOn(iri, label)}
                   onschema={() => setTab('schema')}
+                  onbuild={(cls, at) =>
+                    openQuery(classQuery(cls, prefixes), shortLabel(cls, prefixes), {
+                      pattern: true,
+                      at,
+                    })}
                   branch={overviewBranch}
                   start={overviewMode}
                   focus={overviewFocus}

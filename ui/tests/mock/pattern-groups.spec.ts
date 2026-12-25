@@ -173,6 +173,25 @@ test('a form for a group closes when typing changes the groups', async ({ page }
   await expect(live(page)).toContainText('Select the group again');
 });
 
+test('Build a query opens the pane on the instances of a class of the overview', async ({
+  page,
+}) => {
+  await page.goto('/ui/explore?ds=org');
+  const ov = page.getByTestId('overview');
+  await expect(ov).toBeVisible({ timeout: 30_000 });
+  if ((await ov.getAttribute('data-mode')) !== 'classes')
+    await ov.getByRole('combobox', { name: 'Group by' }).selectOption('mode:classes');
+  await ov.getByRole('button', { name: 'List' }).click();
+  await ov.locator('tbody tr').first().getByRole('button').first().click();
+  const detail = ov.getByRole('region', { name: 'Selected node' });
+  await expect(detail).toContainText('Class');
+  await detail.getByRole('button', { name: 'Build a query' }).click();
+  await expect(page).toHaveURL(/\/query\?/);
+  await expect(pane(page)).toHaveAttribute('data-state', 'ok', { timeout: 30_000 });
+  await expect(editor(page)).toContainText(/SELECT \* WHERE \{\s*\?\w+ a \S+ \./);
+  await expect(canvas(page)).toBeFocused();
+});
+
 test.describe('on a phone', () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
 

@@ -66,6 +66,7 @@
     prefixes,
     onresource,
     onschema,
+    onbuild,
     branch = null,
     start = 'classes',
     focus = null,
@@ -79,6 +80,8 @@
     onresource: (iri: string, label?: string) => void;
     /** Show the schema tab. */
     onschema?: () => void;
+    /** Build a query from a class, at the state the overview shows when it is a past one. */
+    onbuild?: (cls: string, at?: string) => void;
     /** The branch the page shows, null for main. The GraphRAG reports belong to main. */
     branch?: string | null;
     /** What the overview starts from. */
@@ -1103,6 +1106,13 @@
           {/if}
         </div>
       </div>
+      {#if onbuild && sel.kind === 'class' && sel.iri}
+        <button
+          class="btn sm"
+          title="Open the Pattern pane on the instances of this class"
+          onclick={() => sel?.iri && onbuild?.(sel.iri, ovAt || undefined)}>Build a query</button
+        >
+      {/if}
       {#if sel.openable}
         <button class="btn sm" onclick={() => open(sel.key)} disabled={!!opening}
           ><Icon name="expand" size={13} /> Open</button

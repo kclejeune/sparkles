@@ -5,6 +5,7 @@
 // not load, or a dataset with more terms than one page, still builds any query.
 
 import type { ClassProfile, Page, SchemaClass, SchemaPredicate, SchemaSummary } from './api';
+import { compact, prefixOf } from './pattern';
 import { RESERVED } from './stored-queries';
 
 /** The reads the pickers make, so tests can stand in for the server. */
@@ -257,4 +258,16 @@ export function varName(from: string | null, taken: Iterable<string>): string {
   const free = (n: string) => !used.has(n) && !RESERVED.has(n);
   if (base !== 'n' && free(base)) return base;
   for (let i = base === 'n' ? 1 : 2; ; i++) if (free(`${base}${i}`)) return `${base}${i}`;
+}
+
+/** The query **Build a query** of a class opens the Pattern pane with: its instances, with
+ * the class written under the dataset's prefixes. */
+export function classQuery(cls: string, prefixes: Record<string, string>): string {
+  const name = compact(
+    cls,
+    Object.entries(prefixes).map(([prefix, iri]) => ({ prefix, iri })),
+  );
+  const prefix = prefixOf(name);
+  const line = prefix === null ? '' : `PREFIX ${prefix}: <${prefixes[prefix]}>\n`;
+  return `${line}SELECT * WHERE {\n  ?${varName(cls, [])} a ${name} .\n}\n`;
 }

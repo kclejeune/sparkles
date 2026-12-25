@@ -3509,7 +3509,15 @@
     // A pinned Ask turn provides its own preview, results or save dialog.
     const askHandoff = !!app.pendingQuery?.question;
     if (app.pendingQuery) {
-      const { query, title, question, result, ask: text, saveExample: saveFlag } = app.pendingQuery;
+      const {
+        query,
+        title,
+        question,
+        result,
+        ask: text,
+        saveExample: saveFlag,
+        pattern: build,
+      } = app.pendingQuery;
       app.pendingQuery = null;
       if (text) {
         askThread.show(text);
@@ -3524,6 +3532,11 @@
       } else {
         addTab(query, title);
         if (question) active.ask = question;
+        if (build) {
+          patternOpen = true;
+          if (isPhone) phoneTab = 'pattern';
+          void tick().then(() => pattern?.focus());
+        }
       }
     }
     // a handoff link: read the fragment once and drop it, so a reload does not open it again

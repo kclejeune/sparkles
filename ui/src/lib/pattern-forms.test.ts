@@ -12,6 +12,7 @@ import {
   RETRY_MS,
   rankPredicates,
   SchemaSource,
+  classQuery,
   varName,
   type SchemaApi,
 } from './pattern-schema';
@@ -140,6 +141,15 @@ describe('the schema behind the pickers', () => {
     expect(varName(null, ['n1'])).toBe('n2');
     expect(varName(`${EX}Timeout`, [])).toBe('timeout2');
     expect(varName(`${EX}3d`, [])).toBe('v3d');
+  });
+
+  it('starts a query from a class, under the dataset’s prefixes', () => {
+    expect(classQuery(`${EX}Person`, { ex: EX, foaf: 'http://xmlns.com/foaf/0.1/' })).toBe(
+      `PREFIX ex: <${EX}>\nSELECT * WHERE {\n  ?person a ex:Person .\n}\n`,
+    );
+    expect(classQuery('http://other/a#1', { ex: EX })).toBe(
+      'SELECT * WHERE {\n  ?v1 a <http://other/a#1> .\n}\n',
+    );
   });
 });
 
