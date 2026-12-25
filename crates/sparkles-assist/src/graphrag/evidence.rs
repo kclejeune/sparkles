@@ -130,7 +130,7 @@ pub fn engine(e: sparkles::Error) -> RunError {
             Some(rest) => format!("reviewPolicy: {rest}"),
             None => m,
         }),
-        e => RunError::Failed(e.to_string()),
+        e => RunError::Failed(e.public_message()),
     }
 }
 

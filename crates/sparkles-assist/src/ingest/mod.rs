@@ -311,6 +311,26 @@ impl Status {
     }
 }
 
+/// The error that a failed task shows. The text of an unexpected failure goes to the
+/// operator's log with the task's id, and the task keeps its code, its status and a fixed
+/// message. An error that names a remedy for the caller is kept as it is.
+fn public_failure(task: &str, e: Value) -> Value {
+    use sparkles::error::{INTERNAL_CODE, INTERNAL_MESSAGE};
+    let internal = match e["code"].as_str() {
+        Some(INTERNAL_CODE) => true,
+        Some("error") | None => e["status"].as_u64().is_none_or(|s| s == 500),
+        Some(_) => false,
+    };
+    if !internal {
+        return e;
+    }
+    // the tools and the HTTP layer have logged the errors that they redacted
+    if e["message"] != INTERNAL_MESSAGE {
+        tracing::error!(target: "sparkles::error", task_id = task, "ingestion failed: {e}");
+    }
+    json!({ "code": INTERNAL_CODE, "status": 500, "message": INTERNAL_MESSAGE })
+}
+
 fn now_rfc3339() -> String {
     chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -396,8 +416,10 @@ impl Task {
         self.cv.notify_all();
     }
 
-    /// End the task with its result, or with an error.
+    /// End the task with its result, or with an error. An unexpected failure is logged
+    /// for the operator, and the task keeps only its code and a fixed message.
     pub fn finish(&self, out: Result<Value, Value>, usage: Value) {
+        let out = out.map_err(|e| public_failure(&self.id, e));
         let mut s = self.state.lock();
         let cancelled = self.cancel.load(Ordering::Relaxed);
         match out {

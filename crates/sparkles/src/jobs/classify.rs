@@ -234,7 +234,7 @@ impl Jobs {
             .and_then(|p| p.check_graphs(def).map(|()| p))
         {
             Ok(p) => p,
-            Err(e) => return self.end(claimed, caller, false, e.to_string()),
+            Err(e) => return self.end(claimed, caller, false, e.public_message()),
         };
         let renew_every = Duration::from_millis((def.lease_ms / 3).max(1));
         let watch = Watch {
@@ -356,7 +356,7 @@ impl Jobs {
             e,
             Error::Cancelled | Error::Conflict(_) | Error::Io(_) | Error::WriterBusy
         );
-        self.end(claimed, caller, transient, e.to_string())
+        self.end(claimed, caller, transient, e.public_message())
     }
 
     /// Wait for the test's pause, or until the run's stop is set.

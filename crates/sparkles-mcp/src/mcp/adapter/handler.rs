@@ -2,8 +2,8 @@
 
 use super::{
     Adapter, LIST_TTL_MS, RESOURCE_TTL_MS, SUPPORTED, StopOnDrop, TOOL_SET, TOOLS_TTL_MS,
-    Transport, context_error, fallback_result, implementation, modern, object, response_slot,
-    set_server_info,
+    Transport, context_error, fallback_result, implementation, modern, object, request_id,
+    response_slot, set_server_info,
 };
 use crate::auth::Principal;
 use crate::mcp::complete::{Request as CompleteRequest, Target};
@@ -244,7 +244,7 @@ impl ServerHandler for Adapter {
                                 return Ok(placeholder_task_result(task));
                             }
                             return Err(context_error(ContextError::Tool(
-                                self.server.call_error_with_id(&ctx.id.to_string(), error),
+                                self.server.call_error_with_id(&request_id(&ctx), error),
                             )));
                         }
                     };
@@ -471,7 +471,7 @@ impl ServerHandler for Adapter {
         {
             let map_err = |error: sparkles::Error| {
                 context_error(ContextError::Tool(
-                    self.server.call_error_with_id(&ctx.id.to_string(), error),
+                    self.server.call_error_with_id(&request_id(&ctx), error),
                 ))
             };
             let budget =
@@ -626,7 +626,7 @@ impl ServerHandler for Adapter {
         let mut server = self.server.clone();
         let delivery = (name == "watch_query").then(|| server.track_delivery(cancel.clone()));
         let prep = call.preparation.clone();
-        let req_id_str = ctx.id.to_string();
+        let req_id_str = request_id(&ctx);
         // C18 §9.5: `assert_facts` asks a client that declared elicitation to choose
         // between possible duplicates (an `input_required` result, which only a modern
         // client may receive), and applies the answers of its retry
@@ -831,7 +831,7 @@ impl ServerHandler for Adapter {
                 }
                 Err(e) => {
                     tracing::error!(target: "sparkles::mcp::adapter", "MCP tool call failed: {e}");
-                    fallback_result(Err(ToolError::internal(&ctx.id.to_string())), modern).into()
+                    fallback_result(Err(ToolError::internal(&request_id(&ctx))), modern).into()
                 }
             }
         };

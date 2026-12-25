@@ -74,7 +74,7 @@ impl Tools<'_> {
                 return Err(ToolError::new("reasoning-budget", 422, c.message)
                     .hint("lower maxTrees, or explain a premise of the triple on its own"));
             }
-            Err(e) => return Err(ToolError::new("internal", 500, e.to_string())),
+            Err(e) => return Err(self.ctx(&[], 0.0).engine(e)),
         };
         let mut out = ex::explanation_json(&e);
         out["dataset"] = ds.name.clone().into();

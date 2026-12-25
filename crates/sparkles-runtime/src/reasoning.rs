@@ -469,7 +469,10 @@ pub fn start_checked(
                     }));
                 }
                 let e = match rejection_text(&e) {
-                    Some(text) => anyhow::anyhow!("{prefix}{text}"),
+                    Some(text) => crate::state::TaskFailure::error(format!("{prefix}{text}")),
+                    None if auto && !e.is_internal() => {
+                        crate::state::TaskFailure::error(format!("auto: reasoning failed: {e}"))
+                    }
                     None if auto => anyhow::Error::new(e).context("auto: reasoning failed"),
                     None => e.into(),
                 };

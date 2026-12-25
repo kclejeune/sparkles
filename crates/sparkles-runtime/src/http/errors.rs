@@ -1,6 +1,7 @@
 //! API errors, response guards, dataset lookup, and blocking task dispatch.
 
 use super::*;
+use sparkles::error::{INTERNAL_CODE, INTERNAL_MESSAGE, report_internal};
 
 pub struct ApiError(pub StatusCode, pub J);
 
@@ -50,8 +51,9 @@ impl ApiError {
         err(StatusCode::NOT_FOUND, msg)
     }
 
+    #[track_caller]
     pub fn internal(msg: &str) -> Self {
-        err(StatusCode::INTERNAL_SERVER_ERROR, msg)
+        internal_error(msg)
     }
 
     pub fn dataset_unavailable(name: &str, u: &crate::state::Unavailable, _is_admin: bool) -> Self {
@@ -256,16 +258,46 @@ pub fn add_request_id(resp: &mut Response, id: Option<String>) {
     }
 }
 
+/// An error with a message for the caller. The message of a `500` comes from code that
+/// failed unexpectedly, so [`internal_error`] keeps it in the operator's log.
+#[track_caller]
 pub fn err(status: StatusCode, msg: impl Into<String>) -> ApiError {
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        let context: String = msg.into();
+        return internal_error(context);
+    }
     ApiError(status, json!({ "error": msg.into() }))
 }
 
-/// An error with a machine-readable `code` next to its message.
+/// An error with a machine-readable `code` next to its message. The message of the code
+/// `internal` stays in the operator's log, as [`internal_error`] describes. A `500` with
+/// another code answers with its message, which must be written for the caller.
+#[track_caller]
 pub fn err_code(status: StatusCode, code: &str, msg: impl Into<String>) -> ApiError {
+    if code == INTERNAL_CODE {
+        let context: String = msg.into();
+        report_internal(context);
+        return ApiError(status, internal_body());
+    }
     ApiError(status, json!({ "error": msg.into(), "code": code }))
 }
 
-/// An error with a JSON body of the caller's making (it must hold `error`).
+/// The `500` of an unexpected failure, such as a storage error, a dependency's error or a
+/// panicked task. `context` goes to the operator's log only, since it can name paths and
+/// other details of the server. The answer has a fixed message and the code `internal`,
+/// and [`add_request_id`] adds the `requestId` that finds the log event.
+#[track_caller]
+pub fn internal_error(context: impl std::fmt::Display) -> ApiError {
+    report_internal(context);
+    ApiError(StatusCode::INTERNAL_SERVER_ERROR, internal_body())
+}
+
+fn internal_body() -> J {
+    json!({ "error": INTERNAL_MESSAGE, "code": INTERNAL_CODE })
+}
+
+/// An error with a JSON body of the caller's making (it must hold `error`). The body is
+/// answered as it is, so it must not hold the text of an unexpected failure.
 pub fn err_body(status: StatusCode, body: J) -> ApiError {
     ApiError(status, body)
 }
@@ -343,7 +375,29 @@ pub fn conflict(msg: impl Into<String>) -> ApiError {
 }
 
 impl From<Error> for ApiError {
+    #[track_caller]
     fn from(e: Error) -> Self {
+        if e.is_internal() {
+            return match &e {
+                Error::Locked { .. } => {
+                    report_internal(&e);
+                    err_code(
+                        StatusCode::CONFLICT,
+                        e.code(),
+                        "the database is in use by another process or its lock changed; retry, or ask the server's operator to release it",
+                    )
+                }
+                Error::Io(io) if io.kind() == std::io::ErrorKind::OutOfMemory => {
+                    report_internal(&e);
+                    err_code(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "out-of-memory",
+                        "the server could not allocate memory for the request; retry later",
+                    )
+                }
+                _ => internal_error(&e),
+            };
+        }
         let msg = e.to_string();
         if let Error::Conflict(m) = &e
             && let Some((code, message)) = catalog_conflict(m)
@@ -373,9 +427,6 @@ impl From<Error> for ApiError {
                 StatusCode::BAD_REQUEST
             }
             Error::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
-            Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
             Error::Timeout => StatusCode::REQUEST_TIMEOUT,
             Error::Cancelled => StatusCode::SERVICE_UNAVAILABLE,
             Error::BudgetExceeded(b) if b.kind == BudgetKind::DecompressedBytes => {
@@ -403,7 +454,7 @@ impl From<Error> for ApiError {
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::HistoryGone(_) => StatusCode::GONE,
             Error::HistoryUnsupported(_) => StatusCode::NOT_IMPLEMENTED,
-            Error::Conflict(_) | Error::Locked { .. } | Error::Diverged(_) => StatusCode::CONFLICT,
+            Error::Conflict(_) | Error::Diverged(_) => StatusCode::CONFLICT,
             Error::Rejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Error::GuardMissing(_) | Error::GateMissing(_) => StatusCode::NOT_IMPLEMENTED,
             Error::GateFailed(_) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -433,7 +484,7 @@ impl From<Error> for ApiError {
             }
             // a strict classification whose answer would not be complete
             Error::Component(c) if c.component == "classifier" => StatusCode::UNPROCESSABLE_ENTITY,
-            // a write handler answers a dry run with its preview before errors are mapped
+            // the internal errors returned above, and the other components
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = match e {
@@ -496,6 +547,7 @@ impl From<Error> for ApiError {
                 })
                 .map(|f| f.json())
                 .unwrap_or_else(|| json!({ "error": msg, "code": c.code })),
+            Error::Component(c) => json!({ "error": msg, "code": c.code }),
             _ => json!({ "error": msg }),
         };
         ApiError(status, body)
@@ -536,10 +588,11 @@ pub fn syntax_error_body(msg: &str) -> J {
 }
 
 impl From<anyhow::Error> for ApiError {
+    #[track_caller]
     fn from(e: anyhow::Error) -> Self {
         match e.downcast::<Error>() {
             Ok(e) => e.into(),
-            Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+            Err(e) => internal_error(format_args!("{e:#}")),
         }
     }
 }
@@ -640,7 +693,7 @@ pub async fn blocking<T: Send + 'static>(
         span.in_scope(f)
     })
     .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| internal_error(format_args!("a blocking task failed: {e}")))?
 }
 
 #[cfg(test)]
@@ -681,6 +734,141 @@ mod tests {
                 assert!(json.get("writeOutcome").is_none());
             }
         }
+    }
+
+    const MARKER: &str = "/srv/marker-secret/databases/people";
+
+    /// The body a client reads for `e`, with the request id that the outer layer adds.
+    async fn wire(e: super::ApiError) -> (super::StatusCode, String) {
+        use axum::response::IntoResponse;
+        let mut response = e.into_response();
+        super::finalize_error_response(&mut response, Some("req-7".into()), false);
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 << 10)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    /// Unexpected failures answer with one fixed body, whose request id finds the log
+    /// event that holds the details.
+    #[tokio::test]
+    async fn internal_failures_are_redacted_on_the_wire() {
+        use super::{
+            ApiError, Error, INTERNAL_MESSAGE, StatusCode, blocking, err, err_code, internal_error,
+        };
+        let panicked = blocking::<()>(|| panic!("no index at {MARKER}"))
+            .await
+            .expect_err("a panic is an error");
+        for e in [
+            ApiError::from(Error::Io(std::io::Error::other(MARKER))),
+            ApiError::from(Error::Corrupt(format!("{MARKER}/spo.dat: bad block"))),
+            ApiError::from(anyhow::anyhow!("open {MARKER}").context("reading the settings")),
+            ApiError::from(
+                anyhow::Error::new(Error::Io(std::io::Error::other(MARKER))).context(MARKER),
+            ),
+            ApiError::internal(MARKER),
+            err(StatusCode::INTERNAL_SERVER_ERROR, MARKER),
+            err_code(StatusCode::INTERNAL_SERVER_ERROR, "internal", MARKER),
+            internal_error(MARKER),
+            panicked,
+        ] {
+            let (status, text) = wire(e).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+            assert!(!text.contains("marker-secret"), "{text}");
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({
+                    "error": INTERNAL_MESSAGE, "code": "internal", "requestId": "req-7",
+                })
+            );
+        }
+        // a lock keeps its status and code, without the directory and the process
+        let (status, text) = wire(ApiError::from(Error::Locked {
+            path: MARKER.into(),
+            pid: Some(424_242),
+        }))
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(text.contains(r#""code":"locked""#), "{text}");
+        assert!(
+            !text.contains("marker-secret") && !text.contains("424242"),
+            "{text}"
+        );
+        // and so does an allocation that failed
+        let oom = std::io::Error::new(std::io::ErrorKind::OutOfMemory, MARKER);
+        let (status, text) = wire(ApiError::from(Error::Io(oom))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!text.contains("marker-secret"), "{text}");
+    }
+
+    /// Errors that the caller can act on keep their own message.
+    #[tokio::test]
+    async fn actionable_errors_stay_specific() {
+        use super::{ApiError, Error, StatusCode, err, err_code};
+        for (e, status) in [
+            (
+                ApiError::from(Error::invalid("the filter is wrong")),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                ApiError::from(anyhow::Error::new(Error::invalid("the filter is wrong"))),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                err(StatusCode::FORBIDDEN, "the filter is wrong"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                err_code(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "import-map-unwritten",
+                    "the filter is wrong",
+                ),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let (got, text) = wire(e).await;
+            assert_eq!(got, status, "{text}");
+            assert!(text.contains("the filter is wrong"), "{text}");
+            assert!(text.contains(r#""requestId":"req-7""#), "{text}");
+        }
+    }
+
+    /// The operator's log gets the whole chain, under the request's span.
+    #[test]
+    fn internal_failures_reach_the_log_with_their_request() {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let span = tracing::error_span!("request", request_id = "req-7");
+            let _in = span.enter();
+            let e = anyhow::anyhow!("open {MARKER}").context("reading the settings");
+            let _ = super::ApiError::from(e);
+        });
+        let log = String::from_utf8(buf.0.lock().clone()).unwrap();
+        assert!(log.contains("sparkles::error"), "{log}");
+        assert!(log.contains("reading the settings: open"), "{log}");
+        assert!(log.contains(MARKER), "{log}");
+        assert!(log.contains("req-7"), "{log}");
     }
 
     #[test]

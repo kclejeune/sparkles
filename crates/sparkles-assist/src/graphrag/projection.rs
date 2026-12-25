@@ -111,7 +111,7 @@ pub fn read_with(
             ctl.check().map_err(|e| e.to_string())?;
             sparql::query(snap.clone(), text, opts)
                 .and_then(|r| r.rows())
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.public_message())
         },
         settings,
         extra,
@@ -138,7 +138,7 @@ pub fn read_with_source(
             ctl.check().map_err(|e| e.to_string())?;
             sparql::query_source(source.clone(), store, text, &source_opts)
                 .and_then(|r| r.rows())
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.public_message())
         },
         settings,
         extra,

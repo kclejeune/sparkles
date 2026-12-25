@@ -322,7 +322,9 @@ mod tests {
         });
         let e = r.expect_err("an error");
         assert_eq!(e.0, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(e.1["error"].as_str().unwrap().contains("boom"));
+        // the panic's text stays in the log
+        assert_eq!(e.1["code"], "internal");
+        assert_eq!(e.1["error"], sparkles::error::INTERNAL_MESSAGE);
         // the runtime keeps working
         assert_eq!(
             rt.block_on(async { tokio::spawn(async { 1 }).await.unwrap() }),

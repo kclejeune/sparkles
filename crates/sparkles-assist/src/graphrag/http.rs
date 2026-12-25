@@ -20,7 +20,7 @@ use super::guard::gr;
 use super::settings::GraphragSettings;
 use super::store::{self, Status};
 use crate::auth::{Endpoint, Level, Principal};
-use crate::http::{AdminBody, ApiResult, QueryBody, blocking, dataset, err, err_code};
+use crate::http::{AdminBody, ApiError, ApiResult, QueryBody, blocking, dataset, err, err_code};
 use crate::state::{AppState, Dataset};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -125,7 +125,7 @@ fn rows(ds: &Dataset, opts: &QueryOptions, q: &str) -> ApiResult<Vec<Vec<Option<
         .and_then(|r| r.rows())
         // An application copy, as before the retained row owners.
         .map(|rows| rows.iter().map(|row| row.values().to_vec()).collect())
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::from)
 }
 
 fn lit(t: &Option<Term>) -> Option<String> {

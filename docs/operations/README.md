@@ -155,7 +155,9 @@ until the last reader drops.
 ### Observability
 
 Every response carries `X-Request-Id` matching the access log. Administrative actions log
-under `sparkles::audit`.
+under `sparkles::audit`. Clients never read the cause of an [internal
+error](../API.md#internal-errors), so an operator finds it by the `requestId` or task id
+in the log events of `sparkles::error`.
 
 - `/$/metrics` serves Prometheus metrics; `--metrics-addr` isolates the listener and
   `--metrics-fuseki-names` adds Fuseki metric names.

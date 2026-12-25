@@ -450,7 +450,7 @@ fn record(
                 s.lock_seconds_max = s.lock_seconds_max.max(rep.lock_ms / 1e3);
             }
         }
-        Err(e) => last["error"] = e.to_string().into(),
+        Err(e) => last["error"] = e.public_message().into(),
     }
     s.last = Some(last);
 }

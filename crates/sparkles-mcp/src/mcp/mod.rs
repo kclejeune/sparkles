@@ -821,7 +821,7 @@ impl McpServer {
         call: &mut Call,
     ) -> Result<Outcome, ToolError> {
         self.prepare_call(call)?;
-        tools::run(self, name, args, call)
+        tools::run(self, name, args, call).map_err(|e| errors::public(e, &call.request_id))
     }
 
     /// Whether `p` may call the tool `name`: an offered tool (the write tool checks for
@@ -857,10 +857,11 @@ impl McpServer {
             // the slot, and the request's rate-limit permits in `call.held`, are held
             // until the work itself ends, even if the caller is gone
             let _permit = permit;
-            match audit {
+            let out = match audit {
                 Some(actor) => actor.in_scope(|| tools::run(&server, &name, args, &call)),
                 None => tools::run(&server, &name, args, &call),
-            }
+            };
+            out.map_err(|e| errors::public(e, &call.request_id))
         })
         .await;
         joined.unwrap_or_else(|e| {

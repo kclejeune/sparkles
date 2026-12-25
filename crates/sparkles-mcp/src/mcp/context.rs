@@ -423,22 +423,30 @@ impl McpServer {
                     return Err(unknown());
                 }
                 let server = self.clone();
+                let request_id = call.request_id.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     read_graph_resource(&server, &ds, &target, &call)
                 })
                 .await
-                .map_err(|_| ContextError::Tool(ToolError::internal("graph-resource")))??;
+                .map_err(|e| {
+                    tracing::error!(target: "sparkles::error", request_id, "MCP graph resource failed: {e}");
+                    ContextError::Tool(ToolError::internal(&request_id))
+                })??;
                 Ok((kind, res.to_string()))
             }
             Kind::Entity => {
                 let raw = query.ok_or_else(unknown)?;
                 let iri = parse_entity_target(raw).ok_or_else(unknown)?;
                 let server = self.clone();
+                let request_id = call.request_id.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     read_entity_resource(&server, &ds, &iri, &call)
                 })
                 .await
-                .map_err(|_| ContextError::Tool(ToolError::internal("entity-resource")))??;
+                .map_err(|e| {
+                    tracing::error!(target: "sparkles::error", request_id, "MCP entity resource failed: {e}");
+                    ContextError::Tool(ToolError::internal(&request_id))
+                })??;
                 Ok((kind, res.to_string()))
             }
             Kind::Review => {

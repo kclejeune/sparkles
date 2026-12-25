@@ -538,7 +538,7 @@ impl BackupState {
             Err(e) if e.code() == Code::Cancelled || !self.current_generation(name, generation) => {
                 return Outcome::Void;
             }
-            Err(e) => return Outcome::Failed(e.message().to_string()),
+            Err(e) => return Outcome::Failed(e.public().message().to_string()),
         };
         let stats = repo.stats().await;
         let last_gc = repo.last_gc().await;
@@ -559,7 +559,7 @@ impl BackupState {
                 } else if encrypted {
                     Outcome::Failed(fixed.to_string())
                 } else {
-                    Outcome::Failed(err.message().to_string())
+                    Outcome::Failed(err.public().message().to_string())
                 }
             };
             let mut outcome = Outcome::Refreshed;

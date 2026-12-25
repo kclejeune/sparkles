@@ -807,7 +807,7 @@ impl StartError {
     fn message(&self) -> String {
         match self {
             StartError::Running(t) => format!("the policy is running (task {t})"),
-            StartError::Other(e) => e.message().to_string(),
+            StartError::Other(e) => e.public().message().to_string(),
         }
     }
 

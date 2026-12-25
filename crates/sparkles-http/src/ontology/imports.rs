@@ -883,10 +883,11 @@ fn plan_catalog(
 
 /// The receipt-carrying error of a map write that failed after the commit.
 fn map_failed(e: anyhow::Error, receipt: &sparkles::commit::Receipt, entries: Vec<J>) -> ApiError {
+    sparkles::error::report_internal(format_args!("import map not written: {e:#}"));
     ApiError(
         StatusCode::INTERNAL_SERVER_ERROR,
         json!({
-            "error": format!("the graphs were committed, but the import map was not written: {e:#}; PATCH the map with these entries to finish"),
+            "error": "the graphs were committed, but the import map was not written; PATCH the map with these entries to finish",
             "code": "import-map-unwritten",
             "commit": receipt.commit.seq,
             "entries": entries,

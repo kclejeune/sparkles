@@ -164,6 +164,12 @@ write grants for updates ([over HTTP](../USAGE.md#over-http),
 [OAuth](../API.md#oauth-for-the-mcp-endpoint), [memory grants](../USAGE.md#agent-memory-grants)).
 Deployment checklists live in the [access control guide](../deploy/access-control.md).
 
+Unexpected failures answer with a fixed message and a `requestId` to every caller, and
+the server's log holds the cause ([internal errors](../API.md#internal-errors)). The status
+routes of a failed view or vector index and of replication still show the text of the last
+failure, which can name files of the server (item
+[1792](../ROADMAP-DETAILS.md#pre-010-expanded-release-queue)).
+
 ### Graph and triple protections
 
 Add this grant to the relevant `[[users]]` entry for a catalog reader without broader

@@ -5590,7 +5590,9 @@ The errors carry `extensions.code`: `GRAPHQL_PARSE_FAILED`, `GRAPHQL_VALIDATION_
 `BAD_USER_INPUT`, `QUERY_TOO_COMPLEX` (with `limit`, `estimate` and `path`),
 `CURSOR_INVALID`, `CURSOR_EXPIRED`, `BUDGET_EXCEEDED` (with `budget`, `limit` and
 `requested`), `TIMEOUT`, and the field errors `MULTIPLE_VALUES`, `MISSING_VALUE`,
-`INVALID_VALUE` and `UNRESOLVED_TYPE`. A field error nulls the field, and the null
+`INVALID_VALUE` and `UNRESOLVED_TYPE`. An unexpected failure has the code
+`INTERNAL_SERVER_ERROR` with `requestId`, and its message is
+[fixed](#internal-errors). A field error nulls the field, and the null
 propagates to the nearest nullable parent as the GraphQL specification says. A budget, a
 timeout or a limit reached while running fails the whole request without `data`.
 [Mutations](#graphql-mutations) add codes of their own.
@@ -13305,6 +13307,28 @@ statuses are:
 * `507` for a request over a budget (see [Budgets](#budgets)), a dataset over its storage
   quota, or a file system without the free space a write needs
 * `500` otherwise
+
+### Internal errors
+
+An unexpected failure, such as a storage error, a dependency's error or a panic, answers
+with the same body for every caller, including a server administrator:
+
+```json
+{ "error": "an internal error occurred; the server's log holds the details",
+  "code": "internal", "requestId": "0197a1c2-…" }
+```
+
+The cause can name files, processes and other parts of the server, so it goes to the
+server's log only, as an `ERROR` event of the target `sparkles::error` that carries the
+request's id. An error that the caller can act on, such as a syntax error, a validation
+report, an exceeded budget, a rate limit or a missing permission, keeps its own message.
+Some internal failures have a code of their own, such as `catalog-unreadable`,
+`governance-not-saved` or `locked`, and their message is fixed in the same way.
+
+GraphQL answers the code `INTERNAL_SERVER_ERROR` and puts `requestId` in the error's
+`extensions`. MCP tools answer the code `internal` with the request's id in the message. A
+failed [task](#tasks) whose cause is internal shows `internal: …` with the task's id, which
+the log event carries as `task_id`.
 
 The backup routes add a machine-readable `code` (see
 [Backup repositories](#backup-errors)).

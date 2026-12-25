@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Internal errors
+
+- Unexpected failures no longer send their cause to clients. REST, GraphQL and MCP answer
+  a fixed message with the code `internal` and the request's id, and the server's log
+  holds the storage, dependency or panic text under that id. Failed tasks show the same
+  message with the task's id.
+- The errors `catalog-unreadable`, `catalog-write-failed`, `governance-unavailable`,
+  `governance-not-saved`, `watches-unavailable`, `watches-not-saved`,
+  `import-map-unwritten` and `locked` keep their codes and no longer include file paths or
+  the text of the failure.
+- MCP errors over HTTP name the `X-Request-Id` of the request instead of its JSON-RPC id.
+
 ### GraphQL page in the web UI
 
 - The web UI has a **GraphQL** page for the selected dataset and branch. Its playground runs

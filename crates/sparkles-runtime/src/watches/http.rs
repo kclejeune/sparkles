@@ -54,18 +54,24 @@ pub fn reads(p: &Principal, dataset: &str, branch: &str, graph: Option<&str>) ->
 
 fn refusal(r: Refusal) -> ApiError {
     match r {
-        Refusal::Unavailable(m) => err_code(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "watches-unavailable",
-            format!("the watches file is refused: {m}"),
-        ),
+        Refusal::Unavailable(m) => {
+            sparkles::error::report_internal(format_args!("watches file refused: {m}"));
+            err_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "watches-unavailable",
+                "the watches file is refused; the server's log holds the reason",
+            )
+        }
         Refusal::Limit(m) => err_code(StatusCode::CONFLICT, "watch-limit", m),
         Refusal::Missing => err_code(StatusCode::NOT_FOUND, "no-such-watch", "no such watch"),
-        Refusal::Save(m) => err_code(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "watches-not-saved",
-            format!("the watch could not be saved: {m}"),
-        ),
+        Refusal::Save(m) => {
+            sparkles::error::report_internal(format_args!("watch not saved: {m}"));
+            err_code(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "watches-not-saved",
+                "the watch could not be saved; the server's log holds the reason",
+            )
+        }
     }
 }
 

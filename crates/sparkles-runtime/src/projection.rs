@@ -524,7 +524,8 @@ pub async fn compute(
             &ctl,
         )?;
         let n = p.len();
-        keep(&st2, key, p, paid.into_grant()).map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+        keep(&st2, key, p, paid.into_grant())
+            .map_err(|e| crate::state::TaskFailure::error(e.message()))?;
         Ok(format!(
             "vector index {name}: {} projection of {n} entities",
             method.name()

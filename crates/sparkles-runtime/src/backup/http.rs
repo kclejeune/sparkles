@@ -159,7 +159,7 @@ async fn paths_for_caller(req: axum::extract::Request, next: axum::middleware::N
 /// A backup error as an HTTP response (`{error, code, …}` with its status).
 pub fn error_response(e: &BackupError) -> Response {
     let status = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body = e.body();
+    let body = e.public().body();
     let mut r = (status, Json(body.clone())).into_response();
     // the body gets the request id like every other error body
     r.extensions_mut().insert(crate::http::ErrorJson(body));
@@ -320,7 +320,7 @@ fn failed_test(e: &BackupError) -> TestReport {
         ok: false,
         millis: 0,
         error: Some(if i == 0 {
-            e.message().to_string()
+            e.public().message().to_string()
         } else {
             "skipped".into()
         }),

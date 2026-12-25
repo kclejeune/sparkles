@@ -1295,17 +1295,23 @@ impl From<Refusal> for crate::http::ApiError {
     fn from(r: Refusal) -> crate::http::ApiError {
         use axum::http::StatusCode;
         match r {
-            Refusal::Unavailable(m) => crate::http::err_code(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "governance-unavailable",
-                format!("the governance file is refused: {m}"),
-            ),
+            Refusal::Unavailable(m) => {
+                sparkles::error::report_internal(format_args!("governance file refused: {m}"));
+                crate::http::err_code(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "governance-unavailable",
+                    "the governance file is refused; the server's log holds the reason",
+                )
+            }
             Refusal::Limit(m) => crate::http::err_code(StatusCode::CONFLICT, "governance-limit", m),
-            Refusal::Save(m) => crate::http::err_code(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "governance-not-saved",
-                format!("the governance file could not be saved: {m}"),
-            ),
+            Refusal::Save(m) => {
+                sparkles::error::report_internal(format_args!("governance file not saved: {m}"));
+                crate::http::err_code(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "governance-not-saved",
+                    "the governance file could not be saved; the server's log holds the reason",
+                )
+            }
         }
     }
 }

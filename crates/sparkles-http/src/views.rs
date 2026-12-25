@@ -236,8 +236,17 @@ pub(super) async fn put_view(
             .views()
             .wait_built(&n3, Duration::from_secs(24 * 3600))?;
         match &v.state {
-            sparkles::incr::ViewState::Failed { error } => Err(anyhow::anyhow!("{error}")),
-            sparkles::incr::ViewState::Suspended { reason } => Err(anyhow::anyhow!("{reason}")),
+            sparkles::incr::ViewState::Failed { error } => {
+                // the evaluation's own error can name files, so only the log holds it
+                sparkles::error::report_internal(format_args!("view {n3}: {error}"));
+                Err(sparkles_runtime::state::TaskFailure::error(format!(
+                    "view {n3} could not be evaluated; GET /$/views/{}/{n3} shows its state",
+                    ds3.name
+                )))
+            }
+            sparkles::incr::ViewState::Suspended { reason } => Err(
+                sparkles_runtime::state::TaskFailure::error(reason.to_string()),
+            ),
             _ => Ok(format!(
                 "view {n3} built at commit {}",
                 v.commit.unwrap_or(0)

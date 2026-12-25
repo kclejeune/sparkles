@@ -2376,7 +2376,9 @@ fn start_task(
                                     audit_override_refused(&n, op.target(), g, MERGE_CONFLICT);
                                 }
                                 h.set_detail(serde_json::to_value(c.as_ref()).unwrap_or_default());
-                                Err(anyhow::anyhow!("{}", c.error))
+                                Err(sparkles_runtime::state::TaskFailure::error(
+                                    c.error.to_string(),
+                                ))
                             }
                             MergeOutcome::UpToDate(r) => {
                                 h.set_detail(op.json(&r, None));

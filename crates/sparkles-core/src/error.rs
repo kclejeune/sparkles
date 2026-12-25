@@ -325,7 +325,82 @@ pub fn human_bytes(b: u64) -> String {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// The code of every error whose cause only the operator may see.
+pub const INTERNAL_CODE: &str = "internal";
+
+/// The message of every error whose cause only the operator may see. It is the same for
+/// every caller and role, so it says nothing about the server's files or dependencies.
+pub const INTERNAL_MESSAGE: &str = "an internal error occurred; the server's log holds the details";
+
+/// Record an unexpected failure in the operator's log. The event is emitted inside the
+/// caller's span, whose `request_id` links it to the `requestId` of the public answer.
+#[cold]
+#[track_caller]
+pub fn report_internal(context: impl std::fmt::Display) {
+    let at = std::panic::Location::caller();
+    tracing::error!(target: "sparkles::error", at = %at, "internal error: {context}");
+}
+
+/// The codes of a view's errors that describe its definition, its state or the caller's
+/// access. Every other code of a view reports a failure of the server.
+const PUBLIC_VIEW_CODES: [&str; 13] = [
+    "invalid-view",
+    "unsupported-option",
+    "not-incremental",
+    "view-access",
+    "forbidden",
+    "view-not-found",
+    "view-behind",
+    "view-ahead",
+    "view-suspended",
+    "views-unavailable",
+    "pass-timeout",
+    "too-many-live-queries",
+    "over-budget",
+];
+
+impl ComponentError {
+    /// Whether the message may hold server paths or a dependency's own text. A component
+    /// that is not listed here is internal, so a new one is redacted until it is reviewed.
+    fn is_internal(&self) -> bool {
+        // a derived index that needs a rebuild is reported whatever its component
+        if self.code == "index-degraded" {
+            return false;
+        }
+        match self.component {
+            "reasoner" | "classifier" | "owl" | "preview" | "path:search" | "schema"
+            | "graphql" => false,
+            "backup" | "memory" => self.code == INTERNAL_CODE,
+            "views" => !PUBLIC_VIEW_CODES.contains(&self.code.as_str()),
+            _ => true,
+        }
+    }
+}
+
 impl Error {
+    /// Whether the error is an unexpected failure of the server, whose message can hold
+    /// paths, process ids or a dependency's own text, and not something the caller can
+    /// act on.
+    pub fn is_internal(&self) -> bool {
+        match self {
+            Error::Io(_) | Error::Corrupt(_) | Error::Locked { .. } | Error::DryRun(_) => true,
+            Error::Component(c) => c.is_internal(),
+            _ => false,
+        }
+    }
+
+    /// The message for a remote caller. An internal error is logged for the operator and
+    /// answered with [`INTERNAL_MESSAGE`], and every other error keeps its own message.
+    #[track_caller]
+    pub fn public_message(&self) -> String {
+        if self.is_internal() {
+            report_internal(self);
+            INTERNAL_MESSAGE.to_string()
+        } else {
+            self.to_string()
+        }
+    }
+
     /// A stable kebab-case name of the error, the same in every binding: `cancelled`,
     /// `not-found`, `conflict`, `guard-missing` and so on, and a component error's own
     /// code. The server maps codes to HTTP statuses and the bindings to their exception
@@ -520,5 +595,45 @@ mod tests {
                 && !unknown.contains("None"),
             "{unknown}"
         );
+    }
+
+    #[test]
+    fn internal_errors_have_one_public_message() {
+        let marker = "/srv/marker-secret/databases/people";
+        let component = |component, code: &str| {
+            Error::Component(Box::new(ComponentError::new(component, code, marker)))
+        };
+        for e in [
+            Error::Io(io::Error::other(marker)),
+            Error::Corrupt(marker.into()),
+            Error::Locked {
+                path: marker.into(),
+                pid: Some(4242),
+            },
+            component("backup", "internal"),
+            component("memory", "internal"),
+            component("views", "internal"),
+            component("a-new-component", "anything"),
+        ] {
+            assert!(e.is_internal(), "{e:?}");
+            assert_eq!(e.public_message(), INTERNAL_MESSAGE, "{e:?}");
+        }
+        for e in [
+            Error::Invalid("the filter is not boolean".into()),
+            Error::NotFound("no commit 7".into()),
+            Error::Timeout,
+            Error::BudgetExceeded(Budget {
+                kind: BudgetKind::Rows,
+                limit: 1,
+                requested: 2,
+            }),
+            component("views", "view-behind"),
+            component("reasoner", "inferred-limit"),
+            component("backup", "repository-locked"),
+            component("vector", "index-degraded"),
+        ] {
+            assert!(!e.is_internal(), "{e:?}");
+            assert_eq!(e.public_message(), e.to_string());
+        }
     }
 }

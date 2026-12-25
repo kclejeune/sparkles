@@ -293,6 +293,28 @@ impl BackupError {
         self.code == Code::Cancelled
     }
 
+    /// The error for a remote caller. An `internal` error is logged for the operator and
+    /// keeps only a fixed message, since its text can hold paths and a dependency's own
+    /// error. The id of a missing or damaged blob is kept, because `verify` reports the
+    /// same id and the remedy is another backup. Every other code keeps its message.
+    pub fn public(&self) -> BackupError {
+        if self.code != Code::Internal {
+            return self.clone();
+        }
+        sparkles_core::error::report_internal(self);
+        let extra = self.extra.as_ref();
+        if let Some(id) = extra.and_then(|x| x.get("blob")?.as_str()) {
+            return BackupError::internal(format!(
+                "blob {id} of the backup is missing or damaged; verify the backup or restore another one"
+            ))
+            .with("blob", id);
+        }
+        if extra.is_some_and(|x| x.contains_key("check")) {
+            return BackupError::internal("the restored database fails its integrity check");
+        }
+        BackupError::internal(sparkles_core::error::INTERNAL_MESSAGE)
+    }
+
     /// The HTTP error body: `{error, code, …extra}`.
     pub fn body(&self) -> J {
         let mut m = self.extra.clone().unwrap_or_default();
@@ -408,6 +430,26 @@ impl From<std::io::Error> for BackupError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_errors_are_redacted_for_callers() {
+        let marker = "/srv/marker-secret/repo";
+        let e = BackupError::from(std::io::Error::other(marker)).with("path", marker);
+        let public = e.public();
+        assert_eq!(public.code(), Code::Internal);
+        assert_eq!(public.message(), sparkles_core::error::INTERNAL_MESSAGE);
+        assert!(!public.body().to_string().contains("marker-secret"));
+
+        let damaged = BackupError::internal(format!("missing blob ab12 ({marker})"))
+            .with("blob", "ab12")
+            .with("path", marker)
+            .public();
+        assert!(damaged.message().contains("ab12"), "{damaged}");
+        assert!(!damaged.body().to_string().contains("marker-secret"));
+
+        let locked = BackupError::new(Code::RepositoryLocked, "another backup holds the lock");
+        assert_eq!(locked.public().message(), "another backup holds the lock");
+    }
 
     #[test]
     fn codes_round_trip_with_statuses() {

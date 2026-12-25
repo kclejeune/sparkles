@@ -66,10 +66,20 @@ fn not_installed(ds: &str) -> GqlError {
 
 /// The installed schema, compiled.
 fn compiled(ds: &Dataset) -> Result<Option<Arc<Compiled>>, ApiError> {
-    ds.dataset
-        .graphql()
-        .compiled()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    ds.dataset.graphql().compiled().map_err(ApiError::from)
+}
+
+/// Put the request's id into the internal errors of a GraphQL response, where the other
+/// routes answer `requestId`, so that the operator can find the logged cause.
+fn add_request_id(body: &mut J, id: Option<&str>) {
+    let (Some(id), Some(errors)) = (id, body.get_mut("errors").and_then(J::as_array_mut)) else {
+        return;
+    };
+    for e in errors {
+        if e["extensions"]["code"] == Code::Internal.as_str() {
+            e["extensions"]["requestId"] = id.into();
+        }
+    }
 }
 
 /// The response media type: `application/graphql-response+json` when the client
@@ -258,6 +268,10 @@ pub(super) async fn run(
     };
     let resolved: Arc<Mutex<Option<Resolved>>> = Arc::new(Mutex::new(None));
     let result_limit = asked.result_limit(st.limits.max_result_bytes);
+    let request_id = headers
+        .get(&sparkles_runtime::obs::X_REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let (r, bytes) = {
         let (ds, resolved) = (ds.clone(), resolved.clone());
         blocking(move || {
@@ -270,6 +284,7 @@ pub(super) async fn run(
                 Ok(snap)
             };
             let mut r = ds.dataset.graphql().execute_with(&req, &opts, &resolve)?;
+            add_request_id(&mut r.body, request_id.as_deref());
             let memory = sparkles_runtime::linked_data::MemoryCharge::new(
                 opts.query.grant.clone(),
                 opts.query.max_memory_bytes,
@@ -284,6 +299,7 @@ pub(super) async fn run(
                     let error = GqlError::from_engine(e);
                     r.outcome = sparkles_graphql::Outcome::of(error.code);
                     r.body = json!({"errors":[error.to_json()]});
+                    add_request_id(&mut r.body, request_id.as_deref());
                     if let Some(commit) = r.commit {
                         r.body["extensions"] = json!({"sparkles":{"commit":commit}});
                     }
@@ -609,7 +625,7 @@ pub(super) async fn api_schema(st: St, Path(ds_name): Path<String>) -> ApiResult
         .dataset
         .graphql()
         .sdl()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(ApiError::from)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, not_installed(&ds.name).message))?;
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], sdl).into_response())
 }

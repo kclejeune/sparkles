@@ -60,7 +60,7 @@ pub fn apply_retention(
         }
         match engine.delete(&p.repository, &b.name) {
             Ok(_) => deleted.push(b),
-            Err(e) => errors.push(format!("{}: {}", b.name, e.message())),
+            Err(e) => errors.push(format!("{}: {}", b.name, e.public().message())),
         }
     }
     Ok(RetentionResponse {
@@ -193,7 +193,7 @@ pub fn run(
                 dataset: ds.name.clone(),
                 backup: None,
                 result: DatasetRunResult::Failed,
-                reason: Some(e.message().into()),
+                reason: Some(e.public().message().into()),
                 added_bytes: None,
                 millis: Some(t0.elapsed().as_millis() as u64),
             },
@@ -221,7 +221,7 @@ pub fn run(
             },
             Err(e) => RunRetention {
                 deleted: Vec::new(),
-                error: Some(e.message().into()),
+                error: Some(e.public().message().into()),
             },
         };
         if p.gc_after_retention && !retention.deleted.is_empty() && ctl.check().is_ok() {
@@ -232,7 +232,7 @@ pub fn run(
                 // The run result has no GC error field, so a collection that fails to
                 // start is reported with the retention it follows.
                 Err(e) => {
-                    let gc = format!("gc after retention failed: {}", e.message());
+                    let gc = format!("gc after retention failed: {}", e.public().message());
                     retention.error = Some(match retention.error.take() {
                         Some(earlier) => format!("{earlier}; {gc}"),
                         None => gc,

@@ -121,8 +121,54 @@ async fn queued_state_detail_and_other_errors() {
     let t = wait_done(&s.state, &id).await;
     // an error that is not a cancellation fails the task
     assert_eq!(t.state, task_state::FAILED);
-    assert_eq!(t.message.as_deref(), Some("broken"));
+    let message = t.message.unwrap();
+    assert!(!message.contains("broken"), "{message}");
+    assert!(message.starts_with("internal: "), "{message}");
+    assert!(message.contains(&id), "{message}");
     assert_eq!(t.detail.unwrap()["level"], "exists");
+}
+
+/// The task list redacts the text of an unexpected failure and names the task, whose id
+/// finds the cause in the log. A failure that a caller can act on keeps its text.
+#[tokio::test]
+async fn failed_tasks_show_public_messages_only() {
+    let s = server();
+    let marker = "/srv/marker-secret/databases/ds";
+    let failures: [(fn(&str) -> anyhow::Error, Option<&str>); 5] = [
+        (|m| anyhow::anyhow!("open {m}"), None),
+        (
+            |m| anyhow::Error::new(std::io::Error::other(m.to_string())).context("reading a file"),
+            None,
+        ),
+        (|m| sparkles::Error::Corrupt(m.into()).into(), None),
+        (
+            |_| sparkles::Error::invalid("the shape is wrong").into(),
+            Some("the shape is wrong"),
+        ),
+        (
+            |_| sparkles_runtime::state::TaskFailure::error("the index was dropped"),
+            Some("the index was dropped"),
+        ),
+    ];
+    for (failure, public) in failures {
+        let task = s
+            .state
+            .start_task("test", "ds", move |_| Err(failure(marker)));
+        assert_eq!(
+            wait_done(&s.state, &task.id).await.state,
+            task_state::FAILED
+        );
+        let t = get(&s.app, &format!("/$/tasks/{}", task.id)).await.json();
+        let message = t["message"].as_str().unwrap();
+        match public {
+            Some(text) => assert_eq!(message, text),
+            None => {
+                assert!(!t.to_string().contains("marker-secret"), "{t}");
+                assert!(message.starts_with("internal: "), "{message}");
+                assert!(message.contains(&task.id), "{message}");
+            }
+        }
+    }
 }
 
 #[tokio::test]

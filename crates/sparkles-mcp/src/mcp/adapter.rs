@@ -192,7 +192,7 @@ impl Adapter {
         let mut call = Call {
             arrived: Instant::now(),
             cancel,
-            request_id: ctx.id.to_string(),
+            request_id: request_id(ctx),
             principal,
             headers: parts.map(|p| p.headers.clone()),
             held: parts.and_then(|p| p.extensions.get::<super::http::HeldShare>().cloned()),
@@ -211,6 +211,17 @@ impl Adapter {
             .map_err(|error| context_error(ContextError::Tool(error)))?;
         Ok(call)
     }
+}
+
+/// The id that finds a request in the operator's log. Over HTTP it is the `x-request-id`
+/// that the server assigned, which the response's header repeats, and over stdio it is the
+/// id of the JSON-RPC request.
+fn request_id(ctx: &RequestContext<RoleServer>) -> String {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.headers.get(&crate::obs::X_REQUEST_ID))
+        .and_then(|v| v.to_str().ok())
+        .map_or_else(|| ctx.id.to_string(), str::to_string)
 }
 
 /// Extract the transport-attached `ResponseSlot`, if a qualified transport (stdio or

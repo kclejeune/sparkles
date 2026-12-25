@@ -141,7 +141,8 @@ impl GqlError {
             }
             // a value the engine refuses, such as a regex pattern
             sparkles_core::Error::Invalid(m) => GqlError::new(Code::BadUserInput, m),
-            e => GqlError::new(Code::Internal, e.to_string()),
+            // the text of a storage or dependency failure stays in the operator's log
+            e => GqlError::new(Code::Internal, e.public_message()),
         }
     }
 }

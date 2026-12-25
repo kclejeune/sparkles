@@ -911,7 +911,10 @@ async fn run_or_task(
         let status = match &result {
             Ok(_) => Ok("mapping run complete".to_owned()),
             Err(_) if handle.is_cancelled() => Err(Error::Cancelled.into()),
-            Err(e) => Err(anyhow::anyhow!("mapping run failed (HTTP {})", e.0)),
+            Err(e) => Err(sparkles_runtime::state::TaskFailure::error(format!(
+                "mapping run failed (HTTP {})",
+                e.0
+            ))),
         };
         let _ = tx.send(result);
         status

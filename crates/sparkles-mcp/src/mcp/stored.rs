@@ -355,6 +355,7 @@ impl McpServer {
                 call: &call,
             }
             .run_stored_query_def(&tool, args, render)
+            .map_err(|e| super::errors::public(e, &call.request_id))
         })
         .await
         .unwrap_or_else(|e| {

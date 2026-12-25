@@ -58,8 +58,8 @@ pub use describe_ctx as describe;
 pub use dry_run_ctx as dry_run;
 pub use errors::{
     ApiError, ApiResult, ErrorJson, add_request_id, blocking, dataset, err, err_body, err_code,
-    error_request_id, finalize_error_response, json_depth, kept_request, kept_route, main_dataset,
-    selected_dataset, syntax_error_body, unavailable_error,
+    error_request_id, finalize_error_response, internal_error, json_depth, kept_request,
+    kept_route, main_dataset, selected_dataset, syntax_error_body, unavailable_error,
 };
 pub use history_ctx as history;
 #[cfg(any(test, feature = "failpoints"))]

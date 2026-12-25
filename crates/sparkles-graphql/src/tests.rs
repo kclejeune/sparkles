@@ -1400,3 +1400,27 @@ fn a_config_without_mutations_keeps_format_1() {
     let again = Catalog::open(Some(dir.path())).unwrap();
     assert!(again.get(None).unwrap().config.mutations.is_some());
 }
+
+/// The text of a storage failure stays out of the response, and an error that the caller
+/// can act on keeps its message.
+#[test]
+fn engine_failures_are_redacted() {
+    use sparkles_core::Error;
+    let marker = "/srv/marker-secret/databases/org";
+    for e in [
+        Error::Io(std::io::Error::other(marker)),
+        Error::Corrupt(marker.into()),
+        Error::Locked {
+            path: marker.into(),
+            pid: Some(1),
+        },
+    ] {
+        let e = GqlError::from_engine(e);
+        assert_eq!(e.code, Code::Internal);
+        assert_eq!(e.message, sparkles_core::error::INTERNAL_MESSAGE);
+        assert!(!e.to_json().to_string().contains("marker-secret"));
+    }
+    let e = GqlError::from_engine(Error::invalid("the pattern is wrong"));
+    assert_eq!(e.code, Code::BadUserInput);
+    assert_eq!(e.message, "the pattern is wrong");
+}

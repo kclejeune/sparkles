@@ -13,6 +13,28 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
+/// An internal error of a GraphQL response is redacted and names the request, and an
+/// error that the caller can act on is left as it is.
+#[test]
+fn internal_errors_are_redacted_and_name_the_request() {
+    use sparkles_graphql::GqlError;
+    let marker = "/srv/marker-secret/databases/org";
+    let mut body = json!({"errors": [
+        GqlError::from_engine(sparkles::Error::Corrupt(marker.into())).to_json(),
+        GqlError::from_engine(sparkles::Error::invalid("the pattern is wrong")).to_json(),
+    ]});
+    super::add_request_id(&mut body, Some("req-7"));
+    assert!(!body.to_string().contains("marker-secret"), "{body}");
+    let [internal, user] = body["errors"].as_array().unwrap().as_slice() else {
+        panic!("{body}");
+    };
+    assert_eq!(internal["message"], sparkles::error::INTERNAL_MESSAGE);
+    assert_eq!(internal["extensions"]["code"], "INTERNAL_SERVER_ERROR");
+    assert_eq!(internal["extensions"]["requestId"], "req-7");
+    assert_eq!(user["message"], "the pattern is wrong");
+    assert!(user["extensions"].get("requestId").is_none(), "{body}");
+}
+
 /// The `org` fixture: 40 people with one name each, an age, zero to three emails, people
 /// they know, an employer and English and French labels; employees are people; one org
 /// has a population over 32 bits.

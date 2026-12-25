@@ -12,7 +12,7 @@
 //! by an environment variable or file of the server.
 
 use crate::http::{AdminBody, ApiResult, blocking, dataset, err, err_code, task_start_check};
-use anyhow::bail;
+use crate::state::TaskFailure;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::IntoResponse;
@@ -246,12 +246,21 @@ fn start_wait(
             .indexes()
             .vector()
             .wait(&name)
-            .ok_or_else(|| anyhow::anyhow!("vector index {name} was dropped"))?;
-        if s.state == "failed" || s.state == "over-budget" {
-            bail!(
+            .ok_or_else(|| TaskFailure::error(format!("vector index {name} was dropped")))?;
+        if s.state == "over-budget" {
+            let why = s.message.unwrap_or_else(|| s.state.clone());
+            return Err(TaskFailure::error(format!("vector index {name}: {why}")));
+        }
+        if s.state == "failed" {
+            // the build's own error can name files, so only the log holds it
+            sparkles::error::report_internal(format_args!(
                 "vector index {name}: {}",
-                s.message.unwrap_or_else(|| s.state.clone())
-            );
+                s.message.as_deref().unwrap_or("failed")
+            ));
+            return Err(TaskFailure::error(format!(
+                "vector index {name} could not be built; GET /$/vector/{}/{name} shows its state",
+                ds.name
+            )));
         }
         Ok(format!("vector index {name}: {} rows, {}", s.rows, s.state))
     })

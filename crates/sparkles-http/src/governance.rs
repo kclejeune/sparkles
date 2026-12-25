@@ -2332,10 +2332,13 @@ impl Merge {
             "a change request was merged"
         );
         let Some(bytes) = bytes else {
-            return Err(err_code(
+            // built as a body, since the caller must learn that the merge happened
+            return Err(ApiError(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "the change request was merged, but its answer could not be read",
+                json!({
+                    "error": "the change request was merged, but its answer could not be read",
+                    "code": "internal",
+                }),
             ));
         };
         let mut resp = Response::from_parts(parts, axum::body::Body::from(bytes));

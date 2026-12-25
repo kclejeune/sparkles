@@ -100,7 +100,7 @@ pub enum RunError {
     NotConfirmed,
     /// the run was cancelled
     Cancelled,
-    /// the run failed
+    /// the run failed, with a message for the people who read the task list
     Failed(String),
 }
 
@@ -116,8 +116,11 @@ impl std::fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
+/// An unexpected failure of a run, whose text stays in the operator's log.
+#[track_caller]
 fn failed(e: impl std::fmt::Display) -> RunError {
-    RunError::Failed(e.to_string())
+    sparkles::error::report_internal(e);
+    RunError::Failed(sparkles::error::INTERNAL_MESSAGE.into())
 }
 
 const REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
@@ -202,7 +205,7 @@ impl BuildView {
 fn run_error(e: sparkles::Error) -> RunError {
     match e {
         sparkles::Error::Cancelled => RunError::Cancelled,
-        e => failed(e),
+        e => RunError::Failed(e.public_message()),
     }
 }
 
@@ -1695,7 +1698,7 @@ impl Run<'_> {
             if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 RunError::Cancelled
             } else {
-                failed(e)
+                RunError::Failed(e)
             }
         })?;
         // the footprint lists the evidence graphs whose records the citations name (§6.2)
@@ -1720,7 +1723,7 @@ impl Run<'_> {
         )
         .map_err(|e| match e {
             hierarchy::HierarchyError::Algo(m) if m.contains("cancel") => RunError::Cancelled,
-            e => failed(e),
+            e => RunError::Failed(e.to_string()),
         })?;
         // nodes in depth order, coarsest first
         let mut nodes: Vec<Node> = Vec::new();
@@ -3639,7 +3642,7 @@ pub fn spawn(
                 })
             }
             Err(RunError::Cancelled) => Err(sparkles::Error::Cancelled.into()),
-            Err(e) => Err(anyhow::anyhow!("{prefix}{e}")),
+            Err(e) => Err(crate::state::TaskFailure::error(format!("{prefix}{e}"))),
         }
     });
     Ok(task)
@@ -4212,7 +4215,7 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
         };
         let stats =
             sparkles::sparql::update::update_as(&r.ds.store, &text, &opts, CommitKind::Graphrag)
-                .map_err(failed)?;
+                .map_err(|e| RunError::Failed(e.public_message()))?;
         if let Some(c) = stats.commit {
             outcome.commits.push(c.commit.seq);
         }

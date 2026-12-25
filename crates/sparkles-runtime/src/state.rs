@@ -2936,8 +2936,57 @@ impl AppState {
     }
 }
 
+/// A task's failure in words written for the people who read the task list. A task's
+/// other errors are shown only when they are errors that a caller can act on, so work
+/// that writes its own message returns it as this type.
+#[derive(Debug)]
+pub struct TaskFailure(pub String);
+
+impl TaskFailure {
+    /// The error of a task that ends with `message`.
+    pub fn error(message: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(TaskFailure(message.into()))
+    }
+}
+
+impl std::fmt::Display for TaskFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TaskFailure {}
+
+/// The message that the task list shows for a failed task. A [`TaskFailure`] and an
+/// engine or backup error that a caller can act on keep their text. Any other error is
+/// logged for the operator with the task's id, and the list shows a fixed message.
+fn failure_text(id: &str, e: &anyhow::Error) -> String {
+    for cause in e.chain() {
+        if let Some(f) = cause.downcast_ref::<TaskFailure>() {
+            return f.0.clone();
+        }
+        if let Some(e) = cause.downcast_ref::<sparkles::Error>()
+            && !e.is_internal()
+        {
+            return e.to_string();
+        }
+        #[cfg(feature = "backup")]
+        if let Some(b) = cause.downcast_ref::<sparkles_backup::BackupError>() {
+            return format!("{}: {}", b.code(), b.public().message());
+        }
+    }
+    tracing::error!(target: "sparkles::error", task_id = id, "task failed: {e:#}");
+    format!(
+        "{}: {} (task {id})",
+        sparkles::error::INTERNAL_CODE,
+        sparkles::error::INTERNAL_MESSAGE
+    )
+}
+
 /// Record how task `id` ended.
 fn finish(tasks: &Mutex<Vec<Task>>, id: &str, r: Result<String>) {
+    // the log event of a failure is written before the list is locked
+    let r = r.map_err(|e| (!rooted_in_cancel(&e)).then(|| failure_text(id, &e)));
     let mut tasks = tasks.lock();
     if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
         t.finished_at = Some(now());
@@ -2950,13 +2999,13 @@ fn finish(tasks: &Mutex<Vec<Task>>, id: &str, r: Result<String>) {
                 t.state = task_state::DONE.into();
                 t.message = Some(msg);
             }
-            Err(e) if rooted_in_cancel(&e) => {
+            Err(None) => {
                 t.state = task_state::CANCELLED.into();
                 t.message = Some("cancelled".into());
             }
-            Err(e) => {
+            Err(Some(message)) => {
                 t.state = task_state::FAILED.into();
-                t.message = Some(format!("{e:#}"));
+                t.message = Some(message);
             }
         }
     }

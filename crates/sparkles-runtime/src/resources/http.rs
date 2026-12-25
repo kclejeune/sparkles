@@ -54,11 +54,14 @@ pub fn routes() -> Router<Arc<AppState>> {
 impl From<Error> for ApiError {
     fn from(e: Error) -> ApiError {
         match e {
-            Error::Unreadable(m) => err_code(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "catalog-unreadable",
-                format!("the resource catalog cannot be read, and it is left as it is: {m}"),
-            ),
+            Error::Unreadable(m) => {
+                sparkles::error::report_internal(format_args!("resource catalog: {m}"));
+                err_code(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "catalog-unreadable",
+                    "the resource catalog cannot be read, and it is left as it is; the server's log holds the reason",
+                )
+            }
             Error::NotFound(code, m) => err_code(StatusCode::NOT_FOUND, code, m),
             Error::Invalid(m) => err_code(StatusCode::BAD_REQUEST, "bad-resource", m),
             Error::Conflict(code, m) => err_code(StatusCode::CONFLICT, code, m),
@@ -66,7 +69,14 @@ impl From<Error> for ApiError {
                 err_code(StatusCode::PRECONDITION_FAILED, "precondition-failed", m)
             }
             Error::Limit(m) => err_code(StatusCode::BAD_REQUEST, "catalog-limit", m),
-            Error::Io(m) => err_code(StatusCode::INTERNAL_SERVER_ERROR, "catalog-write-failed", m),
+            Error::Io(m) => {
+                sparkles::error::report_internal(format_args!("resource catalog: {m}"));
+                err_code(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "catalog-write-failed",
+                    "the resource catalog could not be written; the server's log holds the reason",
+                )
+            }
         }
     }
 }
