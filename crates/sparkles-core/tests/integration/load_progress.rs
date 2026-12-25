@@ -326,6 +326,141 @@ fn a_file_that_fails_is_named_by_the_last_report() {
     }
 }
 
+/// Hands out `data` and then fails, or stops the load through `cancel` and goes on.
+struct Broken {
+    data: std::io::Cursor<Vec<u8>>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl std::io::Read for Broken {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // Small steps, so that the load checks its controls again before the end.
+        let n = buf.len().min(4096);
+        let n = self.data.read(&mut buf[..n])?;
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if n == 0 {
+            return Err(std::io::Error::other("the connection was lost"));
+        }
+        Ok(n)
+    }
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut gz = Vec::new();
+    let mut w = sparkles_core::codec::Codec::Gzip
+        .writer(&mut gz, None, 1)
+        .unwrap();
+    std::io::Write::write_all(&mut w, data).unwrap();
+    w.finish().unwrap();
+    gz
+}
+
+/// Load or replace with a good file and then `stream`, and give the error and the reports.
+fn load_stream(
+    stream: impl std::io::Read + Send + 'static,
+    bulk: bool,
+    replace: bool,
+    opts: &WriteOptions,
+) -> Error {
+    let mut bad = Source::from_reader(stream, RdfFormat::NTriples, None);
+    bad.name = "bad.nt".into();
+    let mut good = source(triples(0, 10));
+    good.name = "good.nt".into();
+    let sources = [good, bad];
+    let store = store(bulk);
+    let result = if replace {
+        store
+            .replace_with(ReplaceTarget::All, &sources, CommitKind::GspPut, opts)
+            .map(|_| ())
+    } else {
+        store
+            .load_with(&sources, CommitKind::Load, opts)
+            .map(|_| ())
+    };
+    assert!(store.snapshot().is_empty());
+    result.unwrap_err()
+}
+
+#[test]
+fn a_stream_that_fails_before_it_is_parsed_is_named_by_the_last_report() {
+    let nt = triples(100, 3000);
+    let mut corrupt = gzip(&nt);
+    corrupt.truncate(12);
+    corrupt.extend_from_slice(&[0xff; 64]);
+    for (what, data) in [
+        // before the bytes that tell the codec
+        ("start", Vec::new()),
+        // while the stream is read ahead to choose a path
+        ("plain", nt.clone()),
+        ("gzip", gzip(&nt)[..200].to_vec()),
+        ("corrupt gzip", corrupt),
+    ] {
+        for bulk in [true, false] {
+            for replace in [true, false] {
+                let what = format!("{what} bulk={bulk} replace={replace}");
+                let (opts, seen) = observed();
+                let stream = Broken {
+                    data: std::io::Cursor::new(data.clone()),
+                    cancel: None,
+                };
+                load_stream(stream, bulk, replace, &opts);
+                let seen = seen.lock().unwrap();
+                let last = seen.last().unwrap();
+                assert_ne!(last.phase, LoadPhase::Done, "{what}");
+                assert_eq!(last.files[1].state, LoadFileState::Failed, "{what}");
+                assert_eq!(last.count_files(LoadFileState::Failed), 1, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stopped_load_blames_no_stream() {
+    let nt = triples(100, 3000);
+    for data in [nt.clone(), gzip(&nt)] {
+        for bulk in [true, false] {
+            for replace in [true, false] {
+                let none_failed = |seen: &Seen| {
+                    let seen = seen.lock().unwrap();
+                    seen.iter()
+                        .all(|p| p.count_files(LoadFileState::Failed) == 0)
+                };
+                let (mut opts, seen) = observed();
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                opts.cancel = Some(cancel.clone());
+                let stream = Broken {
+                    data: std::io::Cursor::new(data.clone()),
+                    cancel: Some(cancel),
+                };
+                let e = load_stream(stream, bulk, replace, &opts);
+                assert!(matches!(e, Error::Cancelled), "{e}");
+                assert!(none_failed(&seen));
+
+                let (mut opts, seen) = observed();
+                let wait = std::time::Duration::from_millis(100);
+                opts.deadline = Some(std::time::Instant::now() + wait);
+                let e = load_stream(Slow(data.clone()), bulk, replace, &opts);
+                assert!(matches!(e, Error::Timeout), "{e}");
+                assert!(none_failed(&seen));
+            }
+        }
+    }
+}
+
+/// Repeats its data, at most four bytes every 20 ms.
+struct Slow(Vec<u8>);
+
+impl std::io::Read for Slow {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let n = buf.len().min(4);
+        buf[..n].copy_from_slice(&self.0[..n]);
+        self.0.rotate_left(n);
+        Ok(n)
+    }
+}
+
 #[test]
 fn a_replace_reports_like_a_load() {
     for bulk in [true, false] {

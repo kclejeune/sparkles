@@ -363,6 +363,13 @@ impl FileMeter {
         self.stage.lock().0 = state;
     }
 
+    /// The source ended with `error`, unless its load was stopped.
+    fn fail(&self, error: &Error) {
+        if !matches!(error, Error::Cancelled | Error::Timeout) {
+            self.end(LoadFileState::Failed);
+        }
+    }
+
     fn restart(&self) {
         *self.stage.lock() = Default::default();
         self.bytes.store(0, Ordering::Relaxed);
@@ -693,6 +700,13 @@ impl LoadTracker {
         self.step(LoadPhase::Indexing, done as f64 / total as f64);
     }
 
+    /// `src` ended with `error`. A cancelled or late load says nothing about the source.
+    pub(crate) fn failed(&self, src: &Source, error: &Error) {
+        if let Some(file) = self.file(src) {
+            self.files[file].fail(error);
+        }
+    }
+
     /// Meter the bytes of `src` while it is parsed.
     pub(crate) fn document(&self, src: &Source) -> DocumentMeter<'_> {
         let file = self.file(src).map(|i| &self.files[i]);
@@ -768,10 +782,8 @@ impl DocumentMeter<'_> {
     /// document, and neither does a refusal of its quads, which stops the parser with
     /// [`Error::Cancelled`].
     pub(crate) fn fail(self, error: &Error) {
-        if let Some(file) = self.file
-            && !matches!(error, Error::Cancelled | Error::Timeout)
-        {
-            file.end(LoadFileState::Failed);
+        if let Some(file) = self.file {
+            file.fail(error);
         }
     }
 }

@@ -15894,15 +15894,30 @@ fn estimated_quads(sources: &[Source]) -> u64 {
 fn control_streams(sources: &[Source], o: &crate::guard::WriteOptions) -> Result<()> {
     for s in sources {
         if let crate::io::SourceData::Reader(r) = &s.data {
-            if r.decoded() {
-                crate::io::decode_reader_source(s, r, crate::codec::Codec::None, o)?;
-            } else {
+            probed(s, o, || {
+                if r.decoded() {
+                    return crate::io::decode_reader_source(s, r, crate::codec::Codec::None, o);
+                }
                 r.read_ahead(crate::codec::Codec::MAGIC_LEN, &|| o.check())?;
-                crate::io::decode_reader_source(s, r, s.codec()?, o)?;
-            }
+                crate::io::decode_reader_source(s, r, s.codec()?, o)
+            })?;
         }
     }
     Ok(())
+}
+
+/// Run `probe`, which reads `s` before it is parsed. Its failure is that of the source in
+/// the progress of the load that `o` runs in, as a parse error would be.
+fn probed<T>(
+    s: &Source,
+    o: &crate::guard::WriteOptions,
+    probe: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let result = probe();
+    if let (Err(e), Some(t)) = (&result, o.load_tracker()) {
+        t.failed(s, e);
+    }
+    result
 }
 
 /// Whether the streams among `sources`, whose length is unknown, hold more than `limit`
@@ -15918,7 +15933,8 @@ fn streams_exceed(sources: &[Source], limit: u64, o: &crate::guard::WriteOptions
             continue;
         };
         let want = limit.saturating_add(1).saturating_sub(bytes);
-        let held = r.read_ahead(usize::try_from(want).unwrap_or(usize::MAX), &|| o.check())?;
+        let want = usize::try_from(want).unwrap_or(usize::MAX);
+        let held = probed(s, o, || r.read_ahead(want, &|| o.check()))?;
         bytes += held as u64;
         if bytes > limit {
             return Ok(true);
