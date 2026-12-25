@@ -12,11 +12,12 @@
   import { useDatasetCreateRecovery } from '$lib/dataset-create.svelte';
   import {
     demoAccess,
+    demoContents,
     demoProblem,
-    demoRevision,
     freeDatasetName,
     loadDemo,
     validDatasetName,
+    type DemoContents,
     type DemoOutcome,
     type DemoStep,
     type DemoTarget,
@@ -30,7 +31,6 @@
   } from '$lib/demo-presets';
   import { fmtInt } from '$lib/format';
   import { LatestRun } from '$lib/supersede';
-  import type { UploadRevision } from '$lib/upload';
   import Modal from './Modal.svelte';
 
   let {
@@ -45,7 +45,7 @@
   type Review = { name: string } & (
     | { state: 'loading' }
     | { state: 'failed'; message: string }
-    | { state: 'ready'; revision: UploadRevision; quads: number }
+    | ({ state: 'ready' } & DemoContents)
   );
   type Failure = Extract<DemoOutcome, { kind: 'failed' | 'stopped' }>;
   type Loaded = Extract<DemoOutcome, { kind: 'loaded' }>;
@@ -64,14 +64,22 @@
   let review = $state.raw<Review | null>(null);
   /** Raised to read the existing dataset again. */
   let reads = $state(0);
-  let readOnly = $state(false);
+  /** What the server said about writes; null while it has not answered. */
+  let readOnly = $state<boolean | null>(null);
+  let serverError = $state<string | null>(null);
   let step = $state<DemoStep | null>(null);
   let problem = $state.raw<{ failure: Failure; dataset: string } | null>(null);
   let done = $state.raw<{ outcome: Loaded; preset: DemoPreset } | null>(null);
 
-  const names = $derived(app.datasets.map((d) => d.name));
+  // a dataset the server has confirmed counts before the dataset list shows it
+  const names = $derived([
+    ...new Set([
+      ...app.datasets.map((d) => d.name),
+      ...[...(recovery() ?? [])].filter(([, o]) => o.kind === 'confirmed').map(([name]) => name),
+    ]),
+  ]);
   const access = $derived(
-    demoAccess({ who: auth.who, error: auth.error, readOnly, datasets: names }),
+    demoAccess({ who: auth.who, error: auth.error, readOnly, serverError, datasets: names }),
   );
   const busy = $derived(step !== null);
   const newName = $derived(typedName ?? freeDatasetName(preset.id, names));
@@ -79,8 +87,10 @@
   // an earlier request for this name, here or in the New dataset dialog, never settled
   const unsettled = $derived(!taken && !busy && !!recovery()?.has(newName));
   const ready = $derived(review?.state === 'ready' && review.name === existing ? review : null);
+  // an empty dataset has nothing to replace, so it is only ever added to, without consent
+  const replacing = $derived(kind === 'existing' && !!ready?.quads && mode === 'replace');
   const consent = $derived(
-    !!ready && (ready.quads === 0 || (mode === 'append' ? agreed : confirmText === existing)),
+    !!ready && (ready.quads === 0 || (replacing ? confirmText === existing : agreed)),
   );
   const canLoad = $derived(
     !access.reason &&
@@ -103,6 +113,19 @@
     mode = 'append';
     reads++;
     clearConsent();
+    if (open) void readServer();
+  }
+
+  /** Nothing can be loaded until the server has said that it accepts writes. */
+  async function readServer() {
+    const current = runs.claim('server');
+    readOnly = serverError = null;
+    try {
+      const info = await api.cachedServerInfo();
+      if (current()) readOnly = info.readOnly === true;
+    } catch (e) {
+      if (current()) serverError = api.errorMessage(e);
+    }
   }
 
   function clearConsent() {
@@ -116,11 +139,6 @@
       reset();
       kind = 'new';
       preset = demoPreset(choice) ?? DEMO_PRESETS[0];
-      api.cachedServerInfo().then(
-        (info) => (readOnly = info.readOnly === true),
-        // the server still refuses a write that this page did not foresee
-        () => {},
-      );
     });
   });
 
@@ -149,16 +167,12 @@
   async function readExisting(name: string) {
     const current = runs.claim('review');
     clearConsent();
+    // the choice to replace was made for one dataset
+    if (review?.name !== name) mode = 'append';
     review = { name, state: 'loading' };
     try {
-      const [revision, info] = await Promise.all([
-        demoRevision(name, runs.signal('review')),
-        api.getDataset(name),
-      ]);
-      if (!current()) return;
-      if (info.head != null && info.head !== revision.head)
-        throw new Error('The dataset changed while it was being read.');
-      review = { name, state: 'ready', revision, quads: info.quads };
+      const contents = await demoContents(name, runs.signal('review'));
+      if (current()) review = { name, state: 'ready', ...contents };
     } catch (e) {
       if (current()) review = { name, state: 'failed', message: api.errorMessage(e) };
     }
@@ -191,7 +205,12 @@
     const target: DemoTarget =
       kind === 'new'
         ? { kind, name: newName, type }
-        : { kind, name: existing, mode, revision: ready!.revision };
+        : {
+            kind,
+            name: existing,
+            mode: replacing ? 'replace' : 'append',
+            revision: ready!.revision,
+          };
     const chosen = preset;
     // `current` turns false when the dialog is reset or unmounted, `stop` ends the wait here
     const current = runs.claim('load');
@@ -199,7 +218,7 @@
     const signal = AbortSignal.any([controller.signal, runs.signal('load')!]);
     problem = null;
     step = target.kind === 'new' ? 'create' : 'write';
-    // the name field must keep its name while the dataset list learns about it
+    // the name field must keep its name when the dataset is created
     if (target.kind === 'new') typedName = target.name;
     const outcome = await loadDemo(chosen, target, signal, (s) => {
       if (current()) step = s;
@@ -208,11 +227,11 @@
     if (outcome.kind === 'loaded') {
       if (outcome.created) recovery()?.set(target.name, { kind: 'confirmed' });
       delete app.vocab[target.name];
-      await app.refreshDatasets();
-      if (!current()) return;
       step = null;
       done = { outcome, preset: chosen };
       void app.loadPrefixes(target.name, true);
+      // nothing here waits for the list, which may be slow or never arrive
+      void refreshAfter(target.name, outcome.created, current);
       return;
     }
     if (outcome.created) recovery()?.set(target.name, { kind: 'confirmed' });
@@ -220,17 +239,26 @@
       rememberCreate(target.name, outcome.message, outcome.requestId);
     // the other requests already told the page about a refused session
     if (outcome.step === 'write' && outcome.status === 401) void auth.unauthorized();
-    await app.refreshDatasets();
-    if (!current()) return;
     problem = { failure: outcome, dataset: target.name };
     // what was read before the load may be out of date, also when the load was only stopped
-    if (outcome.created && names.includes(target.name)) {
+    if (outcome.created) {
       kind = 'existing';
       existing = target.name;
       typedName = null;
     }
     step = null;
     reads++;
+    void refreshAfter(target.name, outcome.created, current);
+  }
+
+  /** Learn the datasets after a load. One that it created may be gone again. */
+  async function refreshAfter(name: string, created: boolean, current: () => boolean) {
+    const session = recovery();
+    await app.refreshDatasets();
+    if (!created || app.datasetsError || app.datasets.some((d) => d.name === name)) return;
+    // do not move on to whichever dataset comes first
+    if (current() && kind === 'existing' && existing === name) kind = 'new';
+    session?.delete(name);
   }
 
   function choose(p: DemoPreset) {
@@ -239,7 +267,8 @@
     clearConsent();
   }
 
-  const missingText = (q: StarterQuery) => !!q.needsText && !loadedInfo?.text;
+  // says nothing about a dataset that the list does not show yet
+  const missingText = (q: StarterQuery) => !!q.needsText && !!loadedInfo && !loadedInfo.text;
 
   function openQuery(q: StarterQuery) {
     if (!done) return;
@@ -311,7 +340,12 @@
   {:else}
     <form id="load-demo" class="stack" onsubmit={load}>
       {#if access.reason}
-        <p class="notice" role="note">{access.reason}</p>
+        <div class="notice" role="note">
+          <p>{access.reason}</p>
+          {#if access.retry}
+            <button type="button" class="btn sm" onclick={readServer}>Try again</button>
+          {/if}
+        </div>
       {/if}
       <fieldset disabled={busy}>
         <legend>Demo</legend>
@@ -335,12 +369,18 @@
           <legend>Load into</legend>
           <div class="segmented" role="radiogroup" aria-label="Load into">
             <label
-              ><input type="radio" bind:group={kind} value="new" disabled={!access.create} />A new
-              dataset</label
+              ><input
+                type="radio"
+                name="demo-destination"
+                bind:group={kind}
+                value="new"
+                disabled={!access.create}
+              />A new dataset</label
             >
             <label
               ><input
                 type="radio"
+                name="demo-destination"
                 bind:group={kind}
                 value="existing"
                 disabled={!access.writable.length}
@@ -363,17 +403,33 @@
             />
             <span class="hint" class:bad={!busy && (!validDatasetName(newName) || taken)}>
               {#if busy}&nbsp;{:else if !validDatasetName(newName)}Use up to 64 letters, digits,
-                “_”, “-” or “.”.{:else if taken}A dataset with this name already exists. Choose
-                another name, or load into the existing dataset.{:else if unsettled}An earlier
-                request to create this dataset may still complete. Choose another name, or check
-                this one under New dataset.{:else}{fmtInt(preset.quads)} quads in one commit.{/if}
+                “_”, “-” or “.”, and do not start with “.”. The name “ui” is reserved.{:else if taken}A
+                dataset with this name already exists. Choose another name, or load into the
+                existing dataset.{:else if unsettled}An earlier request to create this dataset may
+                still complete. Choose another name, or check this one under New dataset.{:else}{fmtInt(
+                  preset.quads,
+                )} quads in one commit.{/if}
             </span>
           </label>
           <fieldset disabled={busy}>
             <legend>Storage</legend>
             <div class="segmented" role="radiogroup" aria-label="Storage">
-              <label><input type="radio" bind:group={type} value="persistent" />Persistent</label>
-              <label><input type="radio" bind:group={type} value="mem" />In-memory</label>
+              <label
+                ><input
+                  type="radio"
+                  name="demo-storage"
+                  bind:group={type}
+                  value="persistent"
+                />Persistent</label
+              >
+              <label
+                ><input
+                  type="radio"
+                  name="demo-storage"
+                  bind:group={type}
+                  value="mem"
+                />In-memory</label
+              >
             </div>
           </fieldset>
         {:else}
@@ -399,6 +455,7 @@
                 <label
                   ><input
                     type="radio"
+                    name="demo-existing-data"
                     bind:group={mode}
                     value="append"
                     onchange={clearConsent}
@@ -407,6 +464,7 @@
                 <label
                   ><input
                     type="radio"
+                    name="demo-existing-data"
                     bind:group={mode}
                     value="replace"
                     onchange={clearConsent}
@@ -472,18 +530,14 @@
       {/if}
       <button class="btn" onclick={() => (open = false)} disabled={busy}>Cancel</button>
       <button
-        class="btn {kind === 'existing' && mode === 'replace' && ready?.quads
-          ? 'danger solid'
-          : 'primary'}"
+        class="btn {replacing ? 'danger solid' : 'primary'}"
         type="submit"
         form="load-demo"
         disabled={!busy && !canLoad}
         aria-disabled={busy || undefined}
       >
         {#if busy}<span class="spinner"></span>{/if}
-        {kind === 'existing' && mode === 'replace' && ready?.quads
-          ? 'Replace with demo data'
-          : 'Load demo data'}
+        {replacing ? 'Replace with demo data' : 'Load demo data'}
       </button>
     {/if}
   {/snippet}
@@ -514,6 +568,9 @@
     color: var(--danger);
   }
   .notice {
+    display: grid;
+    justify-items: start;
+    gap: var(--sp-2);
     padding: var(--sp-2) var(--sp-3);
     border: 1px solid var(--border);
     border-radius: var(--r);

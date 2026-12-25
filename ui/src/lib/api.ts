@@ -914,7 +914,7 @@ export async function listDatasets(retry?: PollRetry): Promise<DatasetInfo[]> {
 
 export const getDataset = (
   ds: string,
-  requestOptions: Pick<ApiRequestInit, 'onUnauthorized'> = {},
+  requestOptions: Pick<ApiRequestInit, 'signal' | 'onUnauthorized'> = {},
 ) => json<DatasetInfo>(`/$/datasets/${enc(ds)}`, { cache: 'no-store', ...requestOptions });
 
 /** `POST /$/datasets`; `text` enables full-text search on the new dataset. */
@@ -923,7 +923,11 @@ export const createDataset = (
   dbType: DatasetType,
   opts: { text?: boolean | TextConfig } = {},
   requestOptions: Pick<ApiRequestInit, 'signal' | 'onUnauthorized'> = {},
-) => json<unknown>('/$/datasets', { ...jsonBody({ dbName, dbType, ...opts }), ...requestOptions });
+) =>
+  json<DatasetInfo>('/$/datasets', {
+    ...jsonBody({ dbName, dbType, ...opts }),
+    ...requestOptions,
+  });
 
 export const deleteDataset = (ds: string) =>
   json<unknown>(`/$/datasets/${enc(ds)}`, { method: 'DELETE' });

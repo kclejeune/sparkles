@@ -3485,11 +3485,15 @@ const server = http.createServer(async (req, res) => {
       }
       // a PUT without a graph replaces the whole dataset
       if (
+        op === 'data' &&
         req.method === 'PUT' &&
         !url.searchParams.has('graph') &&
         !url.searchParams.has('default')
-      )
+      ) {
+        if (!['false', null].includes(url.searchParams.get('dryRun')))
+          return fail(res, 501, 'A dry run of a PUT is not mocked');
         return handleReplace(req, res, ds, p, media);
+      }
       return fail(res, 405, 'Only GET and a PUT of the dataset are mocked for the Graph Store');
     }
     return fail(res, 404, `Unknown endpoint ${path}`);

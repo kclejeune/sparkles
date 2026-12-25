@@ -16,33 +16,47 @@ export type DemoAccess = {
   create: boolean;
   /** The datasets the caller may write all of. */
   writable: string[];
+  /** Nothing can be loaded because the server's mode could not be read, which may pass. */
+  retry?: true;
 };
 
-/** Where the caller may load a preset. An unknown caller may load nowhere. */
+/** Where the caller may load a preset. Neither an unknown caller nor a server whose mode is
+ * not known may load anything. */
 export function demoAccess(o: {
   who: Whoami | null | undefined;
   error?: string | null;
-  readOnly?: boolean;
+  /** Whether the server refuses writes; null until it has said so. */
+  readOnly: boolean | null;
+  /** Why `readOnly` could not be read. */
+  serverError?: string | null;
   datasets: string[];
 }): DemoAccess {
   const none = (reason: string): DemoAccess => ({ reason, create: false, writable: [] });
   const { who } = o;
   if (o.error) return none(`Your permissions could not be loaded: ${o.error}`);
   if (!who) return none('Checking your permissions…');
-  if (o.readOnly) return none('This server is read-only, so demo data cannot be loaded.');
   const create = !who.authEnabled || who.server.includes('server-admin');
   // a preset writes several graphs, which a grant limited to some graphs would refuse
   const writable = o.datasets.filter((d) => can(who, d, 'write') && !graphRestricted(who, d));
-  if (create || writable.length) return { reason: null, create, writable };
-  return none(
-    who.principal.kind === 'anonymous'
-      ? 'Sign in to load demo data. It needs server administrator access or write access to a dataset.'
-      : 'Loading demo data needs server administrator access or write access to a whole dataset, and your account has neither.',
-  );
+  if (!create && !writable.length)
+    return none(
+      who.principal.kind === 'anonymous'
+        ? 'Sign in to load demo data. It needs server administrator access or write access to a dataset.'
+        : 'Loading demo data needs server administrator access or write access to a whole dataset, and your account has neither.',
+    );
+  if (o.serverError)
+    return {
+      ...none(`Could not check whether this server accepts writes. ${o.serverError}`),
+      retry: true,
+    };
+  if (o.readOnly === null) return none('Checking whether this server accepts writes…');
+  if (o.readOnly) return none('This server is read-only, so demo data cannot be loaded.');
+  return { reason: null, create, writable };
 }
 
-/** A dataset name the server accepts. */
-export const validDatasetName = (name: string) => /^[A-Za-z0-9_.-]{1,64}$/.test(name);
+/** A dataset name the server accepts. `/ui` is this console. */
+export const validDatasetName = (name: string) =>
+  /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/.test(name) && name !== 'ui';
 
 /** `base`, or `base-2`, `base-3`, … when a dataset has the name already. */
 export function freeDatasetName(base: string, taken: Iterable<string>): string {
@@ -100,12 +114,14 @@ async function create(
   name: string,
   type: api.DatasetType,
   signal: AbortSignal,
-) {
+): Promise<api.DatasetInfo> {
   try {
-    await api.createDataset(name, type, preset.text ? { text: preset.text } : {}, { signal });
+    return await api.createDataset(name, type, preset.text ? { text: preset.text } : {}, {
+      signal,
+    });
   } catch (e) {
     if (!preset.text || !(e instanceof api.ApiError && e.status === 501)) throw e;
-    await api.createDataset(name, type, {}, { signal });
+    return await api.createDataset(name, type, {}, { signal });
   }
 }
 
@@ -115,6 +131,45 @@ export async function demoRevision(name: string, signal?: AbortSignal): Promise<
   if (!revision?.supported)
     throw new Error('The server did not report a head commit that a load can be checked against.');
   return revision;
+}
+
+/**
+ * The head of a dataset this page has just created. Throws unless it is still the dataset of
+ * the creation response, at the empty commit it started with: the name may have been deleted
+ * and created again, or written to, since.
+ */
+async function createdRevision(
+  name: string,
+  made: api.DatasetInfo,
+  signal: AbortSignal,
+): Promise<UploadRevision> {
+  if (made?.name !== name || !made.id || made.head !== 0 || made.quads !== 0)
+    throw new Error('The server did not describe the new dataset as an empty one.');
+  const revision = await demoRevision(name, signal);
+  if (revision.datasetId !== made.id)
+    throw new Error('Another dataset has taken the name since it was created.');
+  if (revision.head !== made.head)
+    throw new Error('Something else wrote to the dataset after it was created.');
+  return revision;
+}
+
+/** What an existing dataset holds, and the head that holds it. */
+export type DemoContents = { revision: UploadRevision; quads: number };
+
+/**
+ * Read the contents a load would add to or replace. The head and the count come from two
+ * requests, so this throws unless both describe one commit of one dataset.
+ */
+export async function demoContents(name: string, signal?: AbortSignal): Promise<DemoContents> {
+  const [revision, info] = await Promise.all([
+    demoRevision(name, signal),
+    api.getDataset(name, { signal }),
+  ]);
+  if (info?.name !== name || info.id !== revision.datasetId || info.head !== revision.head)
+    throw new Error('The dataset changed while it was being read.');
+  if (!Number.isSafeInteger(info.quads) || info.quads < 0)
+    throw new Error('The server did not report how many quads the dataset holds.');
+  return { revision, quads: info.quads };
 }
 
 /** Run one load. It never throws. `signal` stops the wait, not work the server has begun. */
@@ -136,10 +191,10 @@ export async function loadDemo(
     let revision: UploadRevision;
     if (target.kind === 'new') {
       enter('create');
-      await create(preset, target.name, target.type, signal);
+      const info = await create(preset, target.name, target.type, signal);
       created = true;
       enter('check');
-      revision = await demoRevision(target.name, signal);
+      revision = await createdRevision(target.name, info, signal);
     } else revision = target.revision;
     enter('write');
     const result =
@@ -190,17 +245,17 @@ export function demoProblem(
           title: `Could not create ${dataset}.`,
           next: o.status === 409 ? 'Choose another name.' : '',
         };
-  const made = o.created ? `${dataset} was created and is still in the dataset list. ` : '';
+  const made = o.created ? `${dataset} was created. ` : '';
   if (o.unknown)
     return {
       title: `It is not known whether the data was loaded into ${dataset}.`,
       next: `${made}Check its quad count before trying again.`,
     };
+  const changed = o.created
+    ? 'It changed before the data was loaded. Check what it holds now.'
+    : 'The dataset changed after its contents were shown here. Check them again.';
   return {
     title: `No data was loaded into ${dataset}.`,
-    next:
-      o.status === 412
-        ? `${made}The dataset changed after its contents were shown here. Check them again.`
-        : made.trim(),
+    next: `${made}${o.status === 412 ? changed : ''}`.trim(),
   };
 }

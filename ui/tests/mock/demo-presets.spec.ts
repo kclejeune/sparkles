@@ -248,6 +248,162 @@ test('a load blocks a second one and can be stopped', async ({ page, request }) 
   }
 });
 
+test('a new dataset that was replaced before the upload gets no data', async ({
+  page,
+  request,
+}) => {
+  let uploads = 0;
+  await page.route('**/demo-swap/upload**', (route) => (uploads++, route.continue()));
+  let swapped = false;
+  await page.route('**/$/branches/demo-swap', async (route) => {
+    if (!swapped) {
+      swapped = true;
+      // the same name, also empty and at commit 0, but another dataset
+      expect((await request.delete('/$/datasets/demo-swap')).ok()).toBe(true);
+      const data = { dbName: 'demo-swap', dbType: 'mem' };
+      expect((await request.post('/$/datasets', { data })).status()).toBe(201);
+    }
+    await route.continue();
+  });
+  const dialog = await openDemos(page);
+  await nameField(page).fill('demo-swap');
+  await loadButton(page).click();
+  const alert = dialog.getByRole('alert');
+  await expect(alert).toContainText('No data was loaded into demo-swap.');
+  await expect(alert).toContainText('Another dataset has taken the name');
+  expect(uploads).toBe(0);
+  expect(await quads(request, 'demo-swap')).toBe(0);
+});
+
+test('a new dataset that is gone again leaves the dialog on a new dataset', async ({
+  page,
+  request,
+}) => {
+  await page.route('**/$/branches/demo-gone', async (route) => {
+    await request.delete('/$/datasets/demo-gone');
+    await route.continue();
+  });
+  const dialog = await openDemos(page);
+  await nameField(page).fill('demo-gone');
+  await loadButton(page).click();
+  await expect(dialog.getByRole('alert')).toContainText('No data was loaded into demo-gone.');
+  await expect(dialog.getByRole('radio', { name: 'A new dataset' })).toBeChecked();
+  await expect(nameField(page)).toHaveValue('ops-demo');
+  await nameField(page).fill('demo-gone');
+  await expect(loadButton(page)).toBeEnabled();
+});
+
+test('contents read from two different datasets are not offered', async ({ page, request }) => {
+  await seed(request, 'demo-mixed');
+  let mix: object = { id: 'b8c1f1c2-3f0e-4b8e-9d55-0f4e6f3f7a10' };
+  await page.route('**/$/datasets/demo-mixed', async (route) => {
+    const response = await route.fetch();
+    return route.fulfill({ response, json: { ...(await response.json()), ...mix } });
+  });
+  const dialog = await openDemos(page);
+  await dialog.getByRole('radio', { name: 'An existing dataset' }).check({ force: true });
+  await dialog.getByRole('combobox', { name: 'Dataset' }).selectOption('demo-mixed');
+  const alert = dialog.getByRole('alert');
+  await expect(alert).toContainText('The dataset changed while it was being read.');
+  await expect(loadButton(page)).toBeDisabled();
+  mix = { quads: null };
+  await dialog.getByRole('button', { name: 'Read it again' }).click();
+  await expect(alert).toContainText('did not report how many quads');
+  mix = {};
+  await dialog.getByRole('button', { name: 'Read it again' }).click();
+  await expect(dialog).toContainText('demo-mixed holds 2 quads');
+});
+
+test('a choice to replace does not carry over to another dataset', async ({ page, request }) => {
+  await seed(request, 'demo-full');
+  await seed(request, 'demo-other');
+  const made = await request.post('/$/datasets', { data: { dbName: 'demo-empty', dbType: 'mem' } });
+  expect(made.status()).toBe(201);
+  const writes: string[] = [];
+  page.on('request', (r) => {
+    if (/\/demo-empty\/(data|upload)/.test(r.url())) writes.push(r.method());
+  });
+  const dialog = await openDemos(page, '?demo=geo-demo');
+  await chooseExisting(page, 'demo-full');
+  await dialog.getByRole('radio', { name: 'Replace all of it' }).check({ force: true });
+  await chooseExisting(page, 'demo-other');
+  await expect(dialog.getByRole('radio', { name: 'Keep it and add' })).toBeChecked();
+  await dialog.getByRole('radio', { name: 'Replace all of it' }).check({ force: true });
+  await chooseExisting(page, 'demo-empty');
+  await loadButton(page).click();
+  await expect(resultOf(page)).toContainText('added 32 quads to demo-empty');
+  expect(writes).toEqual(['POST']);
+});
+
+test('emptying a dataset that was to be replaced leaves an ordinary load', async ({
+  page,
+  request,
+}) => {
+  await seed(request, 'demo-drained');
+  const writes: string[] = [];
+  page.on('request', (r) => {
+    if (/\/demo-drained\/(data|upload)/.test(r.url())) writes.push(r.method());
+  });
+  const dialog = await openDemos(page, '?demo=geo-demo');
+  await chooseExisting(page, 'demo-drained');
+  await dialog.getByRole('radio', { name: 'Replace all of it' }).check({ force: true });
+  await dialog.getByRole('textbox', { name: 'Type demo-drained to confirm' }).fill('demo-drained');
+  const drain = await request.post('/demo-drained/update', {
+    headers: { 'Content-Type': 'application/sparql-update' },
+    data: 'DELETE WHERE { ?s ?p ?o }',
+  });
+  expect(drain.ok()).toBe(true);
+  await dialog.getByRole('button', { name: 'Replace with demo data' }).click();
+  await expect(dialog).toContainText('demo-drained holds 0 quads');
+  await loadButton(page).click();
+  await expect(resultOf(page)).toContainText('added 32 quads to demo-drained');
+  expect(writes).toEqual(['PUT', 'POST']);
+});
+
+test('the outcome does not wait for the dataset list', async ({ page, request }) => {
+  const release = Promise.withResolvers<void>();
+  let hang = false;
+  let refuse = true;
+  await page.route('**/$/datasets', async (route) => {
+    if (hang && route.request().method() === 'GET') await release.promise;
+    await route.continue().catch(() => {});
+  });
+  await page.route('**/demo-slow/upload**', (route) =>
+    refuse ? route.fulfill({ status: 422, json: { error: 'No' } }) : route.continue(),
+  );
+  try {
+    const dialog = await openDemos(page);
+    await expect(loadButton(page)).toBeEnabled();
+    hang = true;
+    await nameField(page).fill('demo-slow');
+    await loadButton(page).click();
+    await expect(dialog.getByRole('alert')).toContainText('No data was loaded into demo-slow.');
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+    // the created dataset can be loaded into although the list does not show it
+    await expect(dialog.getByRole('combobox', { name: 'Dataset' })).toHaveValue('demo-slow');
+    refuse = false;
+    await loadButton(page).click();
+    await expect(resultOf(page)).toContainText('added 71 quads to demo-slow');
+    expect(await quads(request, 'demo-slow')).toBe(71);
+
+    // a list that arrives late changes nothing that was chosen since
+    await dialog.getByRole('button', { name: 'Load another' }).click();
+    await dialog.getByRole('radio', { name: 'A new dataset' }).check({ force: true });
+    await nameField(page).fill('demo-slow');
+    await expect(dialog).toContainText('A dataset with this name already exists');
+    await nameField(page).fill('demo-mine');
+    const listed = page.waitForResponse((r) => r.url().endsWith('/$/datasets'));
+    hang = false;
+    release.resolve();
+    await listed;
+    await expect(nameField(page)).toHaveValue('demo-mine');
+    await expect(dialog.getByRole('alert')).toHaveCount(0);
+    await expect(loadButton(page)).toBeEnabled();
+  } finally {
+    release.resolve();
+  }
+});
+
 test('a reader sees the demos and why none can be loaded', async ({ page, context, baseURL }) => {
   await context.addCookies([{ name: 'mock-principal', value: 'kim', url: baseURL! }]);
   const dialog = await openDemos(page);
@@ -288,6 +444,63 @@ test('a read-only server says so', async ({ page }) => {
   const dialog = await openDemos(page);
   await expect(dialog).toContainText('This server is read-only');
   await expect(loadButton(page)).toBeDisabled();
+});
+
+test('nothing can be loaded until the server has said that it accepts writes', async ({ page }) => {
+  let replies = 0;
+  const release = Promise.withResolvers<void>();
+  await page.route('**/$/server', async (route) => {
+    if (++replies === 1) {
+      await release.promise;
+      return route.fulfill({ status: 503, json: { error: 'starting' } });
+    }
+    return route.continue();
+  });
+  try {
+    const dialog = await openDemos(page);
+    await expect(dialog).toContainText('Checking whether this server accepts writes');
+    await expect(loadButton(page)).toBeDisabled();
+    release.resolve();
+    await expect(dialog).toContainText('Could not check whether this server accepts writes.');
+    await expect(loadButton(page)).toBeDisabled();
+    await dialog.getByRole('button', { name: 'Try again' }).click();
+    await expect(loadButton(page)).toBeEnabled();
+    expect(replies).toBe(2);
+  } finally {
+    release.resolve();
+  }
+});
+
+test('the choices are separate radio groups', async ({ page, request }) => {
+  await seed(request, 'demo-groups');
+  const dialog = await openDemos(page);
+  const names = (group: string) =>
+    dialog
+      .getByRole('radiogroup', { name: group })
+      .getByRole('radio')
+      .evaluateAll((els) => els.map((el) => (el as HTMLInputElement).name));
+  await expect(loadButton(page)).toBeEnabled();
+  expect(await names('Load into')).toEqual(['demo-destination', 'demo-destination']);
+  expect(await names('Storage')).toEqual(['demo-storage', 'demo-storage']);
+  await chooseExisting(page, 'demo-groups');
+  expect(await names('Data already there')).toEqual(['demo-existing-data', 'demo-existing-data']);
+});
+
+test('the mock replaces a dataset through /data only, and never as a dry run', async ({
+  request,
+}) => {
+  await seed(request, 'demo-put');
+  const put = (path: string) =>
+    request.put(`/demo-put/${path}`, {
+      headers: { 'Content-Type': 'text/turtle' },
+      data: '<urn:own:a> <urn:own:p> 9 .',
+    });
+  expect((await put('get')).status()).toBe(405);
+  expect((await put('data?dryRun')).status()).toBe(501);
+  expect((await put('data?dryRun=true')).status()).toBe(501);
+  expect(await quads(request, 'demo-put')).toBe(2);
+  expect((await put('data?dryRun=false')).status()).toBe(200);
+  expect(await quads(request, 'demo-put')).toBe(1);
 });
 
 test('an empty server offers a demo from Datasets and Query', async ({ page }) => {

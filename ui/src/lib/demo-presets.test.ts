@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Whoami } from './auth';
 import {
   demoAccess,
+  demoContents,
   demoProblem,
   freeDatasetName,
   loadDemo,
@@ -133,21 +134,25 @@ describe('demoAccess', () => {
 
   it('lets a local caller and a server administrator create and write', () => {
     const all = { reason: null, create: true, writable: datasets };
-    expect(demoAccess({ who: who({ authEnabled: false }), datasets })).toEqual(all);
-    expect(demoAccess({ who: who({ server: ['server-admin'] }), datasets })).toEqual(all);
+    expect(demoAccess({ who: who({ authEnabled: false }), readOnly: false, datasets })).toEqual(
+      all,
+    );
+    expect(
+      demoAccess({ who: who({ server: ['server-admin'] }), readOnly: false, datasets }),
+    ).toEqual(all);
   });
 
   it('limits a writer to the datasets it may write all of', () => {
     const levels = { a: 'write', b: 'read' } as const;
-    expect(demoAccess({ who: who({ datasets: levels }), datasets })).toEqual({
+    expect(demoAccess({ who: who({ datasets: levels }), readOnly: false, datasets })).toEqual({
       reason: null,
       create: false,
       writable: ['a'],
     });
     const restricted = { a: { graphs: true } };
-    expect(demoAccess({ who: who({ datasets: levels, restricted }), datasets }).reason).toMatch(
-      /has neither/,
-    );
+    expect(
+      demoAccess({ who: who({ datasets: levels, restricted }), readOnly: false, datasets }).reason,
+    ).toMatch(/has neither/);
   });
 
   it.each([
@@ -156,10 +161,17 @@ describe('demoAccess', () => {
     ['an unknown caller', { who: null }, /Checking/],
     ['a failed check', { who: who({ authEnabled: false }), error: 'no reply' }, /no reply/],
     ['a read-only server', { who: who({ authEnabled: false }), readOnly: true }, /read-only/],
+    ['an unread mode', { who: who({ authEnabled: false }), readOnly: null }, /Checking whether/],
+    [
+      'a failed read of the mode',
+      { who: who({ authEnabled: false }), readOnly: null, serverError: 'no reply' },
+      /Could not check.*no reply/,
+    ],
   ])('tells %s why nothing can be loaded', (_, o, reason) => {
-    const access = demoAccess({ ...o, datasets });
+    const access = demoAccess({ readOnly: false, ...o, datasets });
     expect(access.reason).toMatch(reason);
     expect(access).toMatchObject({ create: false, writable: [] });
+    expect(!!access.retry).toBe('serverError' in o);
   });
 });
 
@@ -169,6 +181,11 @@ it('names datasets', () => {
   expect(validDatasetName('')).toBe(false);
   expect(validDatasetName('a/b')).toBe(false);
   expect(validDatasetName('a'.repeat(65))).toBe(false);
+  // reserved for this console, and hidden files on disk
+  expect(validDatasetName('ui')).toBe(false);
+  expect(validDatasetName('.demo')).toBe(false);
+  for (const ok of ['a', 'a'.repeat(64), 'ui2', 'a.b', '-a', '_a'])
+    expect(validDatasetName(ok), ok).toBe(true);
 });
 
 describe('loadDemo', () => {
@@ -181,13 +198,15 @@ describe('loadDemo', () => {
   const fetch = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
   const controller = () => new AbortController();
 
-  const made = () => Response.json({}, { status: 201 });
-  const branches = (head: number, supported = true) =>
+  const OTHER = 'b8c1f1c2-3f0e-4b8e-9d55-0f4e6f3f7a10';
+  const made = (o: object = {}) =>
+    Response.json({ name: 'demo', id: ID, head: 0, quads: 0, ...o }, { status: 201 });
+  const branches = (head: number, supported = true, id = ID) =>
     Response.json({
       dataset: 'demo',
-      datasetId: ID,
+      datasetId: id,
       ...(supported ? { uploadBranchIfMatch: true } : {}),
-      branches: [{ name: 'main', id: ID, head }],
+      branches: [{ name: 'main', id, head }],
     });
   const written = (head: number, o: object = {}) =>
     Response.json(
@@ -316,6 +335,62 @@ describe('loadDemo', () => {
   });
 
   it.each([
+    ['was deleted and created again', () => branches(0, true, OTHER), /Another dataset/],
+    ['was written to', () => branches(1), /Something else wrote/],
+  ])('sends no data when the new dataset %s', async (_, reply, message) => {
+    fetch.mockResolvedValueOnce(made()).mockResolvedValueOnce(reply());
+    const out = await loadDemo(ops, fresh, controller().signal);
+    expect(out).toMatchObject({ kind: 'failed', step: 'check', created: true, unknown: false });
+    expect((out as { message: string }).message).toMatch(message);
+    expect(calls()).toEqual(['POST /$/datasets', 'GET /$/branches/demo']);
+  });
+
+  it.each([
+    ['no id', { id: undefined }],
+    ['another name', { name: 'other' }],
+    ['a later head', { head: 1 }],
+    ['no head', { head: undefined }],
+    ['quads', { quads: 3 }],
+  ])('sends no data when the creation response has %s', async (_, o) => {
+    fetch
+      .mockResolvedValueOnce(made(o))
+      .mockResolvedValueOnce(branches((o as { head?: number }).head ?? 0));
+    const out = await loadDemo(ops, fresh, controller().signal);
+    expect(out).toMatchObject({ kind: 'failed', step: 'check', created: true, unknown: false });
+    expect(calls()).not.toContain('POST /demo/upload?receipt=true');
+  });
+
+  describe('demoContents', () => {
+    const read = (info: object, list = branches(4)) => {
+      fetch.mockImplementation(async (url) =>
+        url.startsWith('/$/branches/')
+          ? list
+          : Response.json({ name: 'demo', id: ID, head: 4, quads: 2, ...info }),
+      );
+      return demoContents('demo');
+    };
+
+    it('takes the head and the count of one commit', async () => {
+      expect(await read({})).toEqual({ revision, quads: 2 });
+      expect(await read({ quads: 0 }, branches(4))).toMatchObject({ quads: 0 });
+    });
+
+    it.each([
+      ['another dataset', { id: OTHER }, /changed while/],
+      ['no id', { id: undefined }, /changed while/],
+      ['another name', { name: 'other' }, /changed while/],
+      ['another head', { head: 5 }, /changed while/],
+      ['no head', { head: undefined }, /changed while/],
+      ['no count', { quads: undefined }, /how many quads/],
+      ['a negative count', { quads: -1 }, /how many quads/],
+      ['a fractional count', { quads: 1.5 }, /how many quads/],
+      ['a count that is text', { quads: '0' }, /how many quads/],
+    ])('refuses %s', async (_, info, message) => {
+      await expect(read(info)).rejects.toThrow(message);
+    });
+  });
+
+  it.each([
     ['a moved head', () => refused(412), false],
     ['a validation refusal', () => refused(422), false],
     ['a server error', () => refused(500), true],
@@ -377,7 +452,9 @@ describe('demoProblem', () => {
     expect(say({ step: 'create', unknown: true })).toMatch(/not known whether demo was created/);
     expect(say({})).toBe('No data was loaded into demo.');
     expect(say({ status: 412 })).toMatch(/changed after/);
-    expect(say({ step: 'check', created: true })).toMatch(/^No data.*was created and is still/);
+    expect(say({ step: 'check', created: true })).toMatch(/^No data.*demo was created\.$/);
+    // nothing of a new dataset was shown, and it may not be the listed one any more
+    expect(say({ status: 412, created: true })).toMatch(/changed before the data was loaded/);
     expect(say({ unknown: true })).toMatch(/not known whether the data was loaded.*quad count/);
   });
 });
