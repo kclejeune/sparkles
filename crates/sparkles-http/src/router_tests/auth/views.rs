@@ -985,14 +985,12 @@ fn pay_fixture(restricted: bool) -> Fixture {
     }
 }
 
+/// A server whose registry holds the dataset `pay`, so that a restart opens it again.
 fn pay_server(restricted: bool) -> AuthServer {
-    super::build_with_dataset(
-        pay_users(restricted),
-        "pay",
-        DbType::Persistent,
-        PAY,
-        oxrdfio::RdfFormat::Turtle,
-    )
+    let s = super::build_extra(pay_users(restricted));
+    let ds = s.state.create("pay", DbType::Persistent).unwrap();
+    super::auth_test_support::load_rdf(&ds.store, PAY, oxrdfio::RdfFormat::Turtle);
+    s
 }
 
 /// The number of triples of the output graph that `user` reads, now or at commit `at`.
