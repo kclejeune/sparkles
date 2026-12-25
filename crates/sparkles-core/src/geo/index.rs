@@ -1422,16 +1422,18 @@ impl GeoIndex {
     }
 
     /// Wait until the build of `epoch` (or a later one) is over, or until a build waits
-    /// for a writer lock whose holder is `blocked`, perhaps by this thread.
-    pub(crate) fn wait(&self, epoch: u64, blocked: impl Fn() -> bool) {
+    /// for a writer lock whose holder is `blocked`, perhaps by this thread. Returns
+    /// whether the build is over.
+    pub(crate) fn wait(&self, epoch: u64, blocked: impl Fn() -> bool) -> bool {
         let mut i = self.info.lock();
-        while i.finished < epoch
-            && !self.retired.load(Ordering::SeqCst)
-            && !(self.publishing.load(Ordering::SeqCst) != 0 && blocked())
-        {
+        while i.finished < epoch && !self.retired.load(Ordering::SeqCst) {
+            if self.publishing.load(Ordering::SeqCst) != 0 && blocked() {
+                return false;
+            }
             self.done
                 .wait_for(&mut i, std::time::Duration::from_millis(50));
         }
+        true
     }
 
     /// Wake waiters (the index was retired).

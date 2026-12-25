@@ -197,10 +197,8 @@ impl Store {
     /// transaction waits for application code.
     pub fn wait_geo(&self) -> Option<GeoStatus> {
         #[cfg(feature = "geo")]
-        if let Some(idx) = self.geo.load_full()
-            && !idx.paused.load(Ordering::SeqCst)
-        {
-            idx.wait(idx.epoch(), || self.check_writer_callbacks().is_err());
+        if let Some(idx) = self.geo.load_full() {
+            return self.geo_status_after(&idx, idx.epoch());
         }
         self.geo_status()
     }
@@ -580,12 +578,23 @@ impl Store {
         s
     }
 
-    /// The status after the build of `epoch` (at once while builds are paused).
-    fn wait_geo_epoch(&self, idx: &GeoIndex, epoch: u64) -> Result<GeoStatus> {
-        if !idx.paused.load(Ordering::SeqCst) {
-            idx.wait(epoch, || self.check_writer_callbacks().is_err());
+    /// The status after the build of `epoch` (at once while builds are paused). A build
+    /// that waits behind application code is reported as `building`, also while an
+    /// earlier base serves queries.
+    fn geo_status_after(&self, idx: &GeoIndex, epoch: u64) -> Option<GeoStatus> {
+        let over = idx.paused.load(Ordering::SeqCst)
+            || idx.wait(epoch, || self.check_writer_callbacks().is_err());
+        let mut status = self.geo_status()?;
+        if !over {
+            let progress = f32::from_bits(idx.progress.load(Ordering::Relaxed));
+            status.state = crate::geo::IndexState::Building(progress).as_str().into();
+            status.progress = Some(progress);
         }
-        self.geo_status()
+        Some(status)
+    }
+
+    fn wait_geo_epoch(&self, idx: &GeoIndex, epoch: u64) -> Result<GeoStatus> {
+        self.geo_status_after(idx, epoch)
             .ok_or_else(|| crate::error::Error::invalid("spatial index is not enabled"))
     }
 

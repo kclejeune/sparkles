@@ -125,6 +125,24 @@ fn a_build_wait_gives_way_to_a_callback() {
     });
     assert_eq!(status.state, "building");
     assert_eq!(ds.wait_geo().unwrap().state, "ready");
+
+    // a rebuild leaves the ready base in use, and is still reported as running
+    ds.pause_geo_build(true);
+    ds.rebuild_geo().unwrap();
+    let idx = ds.geo.load_full().unwrap();
+    during_callback(&ds, || {
+        ds.pause_geo_build(false);
+        for status in [
+            ds.wait_geo().unwrap(),
+            ds.wait_geo_epoch(&idx, idx.epoch()).unwrap(),
+        ] {
+            assert_eq!(status.state, "building");
+            assert!(status.progress.is_some());
+        }
+        assert!(ds.snapshot().geo.as_ref().unwrap().usable().is_some());
+    });
+    let status = ds.wait_geo().unwrap();
+    assert_eq!((status.state.as_str(), status.progress), ("ready", None));
 }
 
 fn geo_dir(snap: &Snapshot) -> PathBuf {
