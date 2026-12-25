@@ -631,9 +631,12 @@ OWL 1 way or use anonymous individuals in a profile whose grammar has none.
 `scripts/fetch-test-suites.sh` fetches and `SPARKLES_TCK_DIR` names. The harness builds each
 scenario's graph as RDF, runs the query through `sparkles-cypher` and compares the rows or
 the error. `crates/sparkles-cypher/tests/tck-exclusions.txt` lists the scenarios that
-Sparkles does not pass, each with a reason that `tests/tck.rs` knows. An excluded scenario
-that passes fails the run, so the list stays exact, and `SPARKLES_TCK_SUGGEST=1` prints an
-entry for each scenario that fails and is not listed.
+Sparkles does not pass, each with a reason that `tests/tck.rs` knows. A reason excuses only
+the kind of failure that it explains, so a panic, an engine error or a gap in the harness
+fails the run even for an excluded scenario. An excluded scenario that passes also fails
+the run, which keeps the list exact. The task fails when the fetch fails or the checkout
+holds fewer scenarios than the pinned commit. `SPARKLES_TCK_SUGGEST=1` prints an entry for
+each scenario that fails and is not listed.
 
 `mbx test -p sparkles-reasoner --test w3c_owl2_rl` runs the 70 approved cases that list
 the OWL 2 RL profile against the `owl-rl` profile. It reads `SPARKLES_OWL2_TESTS`, or the

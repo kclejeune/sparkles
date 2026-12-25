@@ -687,7 +687,15 @@ run = "export $(scripts/fetch-test-suites.sh | grep '^SPARKLES_OWL2_TESTS=') && 
 
 [tasks."test:tck"]
 description = "The openCypher TCK's read scenarios, with the exclusions and their reasons in crates/sparkles-cypher/tests/tck-exclusions.txt"
-run = "export $(scripts/fetch-test-suites.sh | grep '^SPARKLES_TCK_DIR=') && mbx test -p sparkles-cypher --test tck -- --nocapture"
+# The assignments keep the exit status of the fetch and of the search, which `export $(…)`
+# would hide.
+run = '''
+set -e
+suites="$(scripts/fetch-test-suites.sh)"
+tck="$(printf '%s\n' "$suites" | grep '^SPARKLES_TCK_DIR=')"
+export "$tck" SPARKLES_TCK_REQUIRED=1
+mbx test -p sparkles-cypher --test tck -- --nocapture
+'''
 
 [tasks."test:csvw"]
 description = "W3C CSV on the Web conformance: the RDF tests of the CSVW test suite under testsuite/csvw, in minimal and standard mode"

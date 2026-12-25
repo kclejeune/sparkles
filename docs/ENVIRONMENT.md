@@ -177,6 +177,7 @@ commit. Fault injection and binding probes require test features. The
 | `SPARKLES_JSONLD_FILTER` | Unset, running all tests | Test identifier substring | `crates/sparkles-io/tests/jsonld_w3c.rs` | Runs only W3C JSON-LD conformance tests whose identifier contains the given substring. |
 | `SPARKLES_JSONLD_VERBOSE` | Unset, off | Any value enables verbose output | `crates/sparkles-io/tests/jsonld_w3c.rs` | Also prints the skipped tests and the known failures of W3C JSON-LD conformance runs. |
 | `SPARKLES_TCK_DIR` | Unset, skipping the TCK | Path to the `tck` directory of an openCypher checkout | `crates/sparkles-cypher/tests/tck.rs` | Points the openCypher conformance test at the TCK. |
+| `SPARKLES_TCK_REQUIRED` | Unset, off | Any value makes the run required | `crates/sparkles-cypher/tests/tck.rs` | Fails the TCK test instead of skipping it when `SPARKLES_TCK_DIR` names no checkout. `mise run test:tck` sets it. |
 | `SPARKLES_TCK_SUGGEST` | Unset, off | Any value enables suggestions | `crates/sparkles-cypher/tests/tck.rs` | Prints an exclusion entry for each TCK scenario that fails and is not listed. |
 | `SPARKLES_SHACL_TESTS` | Sibling Jena SHACL test directory | Path to W3C SHACL `std` directory | `crates/sparkles-shacl/tests/w3c_shacl.rs` | Points SHACL conformance and formatter tests at the W3C SHACL test suite. |
 | `SPARKLES_SHACL_FILTER` | Unset, running all tests | Test identifier substring | `crates/sparkles-shacl/tests/w3c_shacl.rs` | Runs only W3C SHACL conformance tests matching the given substring. |
