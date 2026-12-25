@@ -78,30 +78,6 @@ const workload = (dir: string, label: string): DocPage => ({
   sources: [`benchmarks/${dir}/README.md`, `benchmarks/${dir}/RESULTS.md`],
 });
 
-export const MUSEUM_ID = "examples/museum";
-export const MUSEUM_TASKS = [
-  { label: "Review the identity link", anchor: "review-the-identity-link" },
-  { label: "Test the catalog query", anchor: "test-the-catalog-query" },
-  { label: "Cite a retained attribution", anchor: "cite-a-retained-attribution" },
-] as const;
-
-/** The archived worked example. */
-const MUSEUM_PAGES: readonly DocPage[] = [
-  page(MUSEUM_ID, "Museum tutorial", "examples/museum/README.md", {
-    description: "Review two artist names, test a SPARQL query and trace a corrected credit to its source.",
-  }),
-  page(
-    "examples/museum/ontology-and-validation",
-    "Museum ontology & validation",
-    "examples/museum/ontology-and-validation.md",
-  ),
-  page(
-    "examples/museum/memory-and-evidence",
-    "Museum memory & evidence",
-    "examples/museum/memory-and-evidence.md",
-  ),
-];
-
 const GET_STARTED: TopSection = {
   label: "Get started",
   icon: "ph:rocket-launch",
@@ -124,7 +100,6 @@ const USE_CASES: DocSection = {
     page("use-cases/biomedical-ontology", "Biomedical ontologies", "use-cases/biomedical-ontology.md"),
     page("use-cases/geospatial-network", "Geospatial networks", "use-cases/geospatial-network.md"),
   ],
-  groups: [{ label: "Archived example", collapsed: true, pages: MUSEUM_PAGES }],
 };
 
 const LEARN: TopSection = {

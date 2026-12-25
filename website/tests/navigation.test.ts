@@ -3,9 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import {
-  DOC_PAGES, DOC_SECTIONS, MUSEUM_ID, MUSEUM_TASKS, primaryNavigation, routeOf, sidebarItems,
+  DOC_PAGES, DOC_SECTIONS, primaryNavigation, routeOf, sidebarItems,
 } from "../src/lib/docs-manifest.ts";
-import { docsSite, DOCS_DIR, GITHUB_REPO, GITHUB_BRANCH } from "../src/lib/docs-source.ts";
+import { docsSite } from "../src/lib/docs-source.ts";
 import { chartMarkdown, featuredMeasurement, getBenchmarkCharts } from "../src/lib/benchmark-charts.ts";
 
 test("primary destinations match the sidebar and identify nested pages without prefix matches", () => {
@@ -52,37 +52,14 @@ test("each docs section opens with a landing page that links to its focused page
   }
 });
 
-test("the quick start links to the archived museum tutorial and the workbench sits in the docs", () => {
+test("the quick start links to learn and use cases, museum is removed, and the workbench sits in the docs", () => {
   assert.equal(DOC_PAGES.find(({ id }) => id === "learn"), undefined);
+  assert.equal(DOC_PAGES.find(({ id }) => id.startsWith("examples/museum")), undefined);
   const start = docsSite.preparePage(DOC_PAGES.find(({ id }) => id === "getting-started")!);
-  assert.ok(start.render.includes("](/examples/museum/)"));
-  assert.ok(primaryNavigation(routeOf(MUSEUM_ID)).some((link) => link.label === "Docs" && link.active && !link.current));
+  assert.ok(start.render.includes("](/learn/)"));
+  assert.ok(start.render.includes("](/use-cases/)"));
   assert.equal(primaryNavigation("/visualization/ontology-workbench/").find((link) => link.active)?.label, "Docs");
   assert.equal(primaryNavigation("/visualization/explore-and-query/").find((link) => link.active)?.label, "Docs");
-});
-
-test("only the museum guides are published and both versions link the tasks and six repository fixtures", () => {
-  const museum = DOC_PAGES.find(({ id }) => id === MUSEUM_ID)!;
-  assert.deepEqual(DOC_PAGES.flatMap((page) => page.sources).filter((s) => s.startsWith("examples/")), [
-    "examples/museum/README.md",
-    "examples/museum/ontology-and-validation.md",
-    "examples/museum/memory-and-evidence.md",
-  ]);
-  const prepared = docsSite.preparePage(museum);
-  assert.deepEqual(prepared.images, []);
-  for (const { anchor } of MUSEUM_TASKS) {
-    assert.ok(prepared.render.includes(`](#${anchor})`));
-    assert.ok(prepared.export.includes(`](${routeOf(museum.id)}#${anchor})`));
-  }
-  for (const fixture of ["collection.ttl", "register.json", "identity.ru", "vale.rq", "shapes.ttl", "correction.json"]) {
-    const name = `examples/museum/${fixture}`;
-    assert.ok(fs.lstatSync(path.join(DOCS_DIR, name)).isFile());
-    const link = `${GITHUB_REPO}/blob/${GITHUB_BRANCH}/docs/${name}`;
-    assert.ok(prepared.render.includes(link) && prepared.export.includes(link), link);
-  }
-  assert.match(prepared.export, /West Pier,1934,Mira Vale/);
-  assert.match(prepared.export, /Breakwater,1941,M\. Vale/);
-  assert.match(prepared.export, /Engraved by Theo Reed after a sketch by Mira Vale/);
 });
 
 test("homepage and benchmark overview select one published WatDiv measurement", () => {

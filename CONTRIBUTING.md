@@ -81,9 +81,10 @@ its callers and preserve useful deep links.
 
 Run affected examples against the build under review from an empty store.
 Check the output that matters to the reader. For example, the
-[museum tutorial](docs/examples/museum/README.md) checks which works appear in
-a catalog, which edit the guard rejects and which source supports each answer.
-Update screenshots and diagrams when the workflow changes.
+[local quick start](docs/GETTING-STARTED.md#local-quick-start) checks which
+services require approval, which proof tree justifies the derivation and which
+contradictory write fails `--check`. Update screenshots and diagrams when the
+workflow changes.
 
 Keep measurements in the relevant [workload report](docs/benchmarks/README.md).
 When citing a result, identify the workload, scale and limits that affect its

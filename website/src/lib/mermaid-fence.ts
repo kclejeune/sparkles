@@ -55,7 +55,6 @@ const summaries = new Map([
   ["participant C as Compactor", "Readers keep their snapshots while compaction builds a replacement."],
   ["Cold query", "Prefetching and read hints prepare data for a cold query."],
   ["Raw Run Records", "The catalog identifies the raw records behind generated results and manual reports."],
-  ["Museum sources and passages", "Deterministic source assessment, claim review, valid-time and last-support checks stay separate from optional model-backed retrieval and generation."],
   ["Asserted Facts (RDF Graphs)", "Asserted RDF facts and OWL axioms feed the reasoner to produce derived facts, proof trees, and contradiction checks alongside SPARQL queries and shape validation."],
   ["Subject (Source Node)", "An RDF triple links a subject node through a directed predicate label to an object node or literal value."],
   ['checkout["ops:checkout"] -->|"rdf:type"| service["ops:Service"]', "Checkout depends on billing-api, which depends on ledger-db, a PII store. Shared IRIs join the triples into one graph."],

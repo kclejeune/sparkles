@@ -22,7 +22,7 @@ In **Query**, **History** compares commits 2 and 4. On `reorg-2027`, Lea Brandt 
 
 ![Query history diff for Lea’s checkout and platform rows.](../images/time-slider.png)
 
-See [history](explore-and-query.md#history-and-time-travel) or the [museum tutorial](../examples/museum/README.md#cite-a-retained-attribution).
+See [history](explore-and-query.md#history-and-time-travel) for time travel and commit diffs.
 
 ### Inferred relationships
 

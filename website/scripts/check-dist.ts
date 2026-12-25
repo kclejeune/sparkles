@@ -27,7 +27,7 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmFromMarkdown } from "mdast-util-gfm";
 import { gfm } from "micromark-extension-gfm";
 import { visit } from "unist-util-visit";
-import { DOC_PAGES, MUSEUM_ID, MUSEUM_TASKS, PUBLIC_ASSET_DIRS, routeOf } from "../src/lib/docs-manifest.ts";
+import { DOC_PAGES, PUBLIC_ASSET_DIRS, routeOf } from "../src/lib/docs-manifest.ts";
 import { DOC_ASSETS_PREFIX, GITHUB_BRANCH, GITHUB_REPO, SITE } from "../src/lib/docs-source.ts";
 
 const websiteDir = fileURLToPath(new URL("../", import.meta.url));
@@ -223,19 +223,6 @@ for (const p of DOC_PAGES) {
     for (const source of p.sources) {
       const edit = `${GITHUB_REPO}/edit/${GITHUB_BRANCH}/docs/${source}`;
       if (!html.includes(`href="${edit}"`)) fail(route, `missing edit link for ${source}`);
-    }
-  }
-  if (p.id === MUSEUM_ID) {
-    if (!html.includes(`property="og:image:alt" content="Sparkles · ${title}"`)) {
-      fail(route, "missing museum-specific social card description");
-    }
-    for (const { anchor } of MUSEUM_TASKS) {
-      const url = `${SITE}${route}#${anchor}`;
-      if (!markdown.includes(url) || !llmsFull.includes(url)) fail(route, `missing exported task ${url}`);
-    }
-    for (const file of ["collection.ttl", "register.json", "vale.rq", "identity.ru", "shapes.ttl", "correction.json"]) {
-      const link = `${GITHUB_REPO}/blob/${GITHUB_BRANCH}/docs/examples/museum/${file}`;
-      if (![html, markdown, llmsFull].every((body) => body.includes(link))) fail(route, `missing fixture ${link}`);
     }
   }
   checkDiagrams(route, markdown);

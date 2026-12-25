@@ -349,6 +349,3 @@ Formal semantics gives autonomous agents deterministic checks independent of pro
   existing graphs.
 - The [ontology workbench](../visualization/ontology-workbench.md) edits OWL classes, SKOS
   thesauri, and SHACL shapes in the browser with live classification.
-- The [museum ontology and validation tutorial](../examples/museum/ontology-and-validation.md)
-  walks through tracing an unintended `owl:sameAs` inference from a branch preview to a
-  corrected merge.

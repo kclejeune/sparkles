@@ -216,7 +216,7 @@ optional web UI build step in [source build](get-started/install.md#source-build
 ## Next steps
 
 - **Semantic Web track:** continue the service operations and agent-memory scenario with named graphs, SPARQL, OWL proofs, and SHACL shapes in [Learn the Semantic Web](learn/README.md).
-- **Use cases:** see agent memory, software operations, biomedical ontologies, and geospatial networks in [use cases](use-cases/README.md), or run the archived [museum catalog tutorial](examples/museum/README.md).
+- **Use cases:** see agent memory, software operations, biomedical ontologies, and geospatial networks in [use cases](use-cases/README.md).
 - **Web workbench:** browse screenshots of the query editor, graph diffs, and ontology workbench in the [UI tour](visualization/ui-tour.md).
 - **Deployment and security:** configure authentication, access control, backups, and monitoring in [Deploy](deploy/README.md).
 - **Reference and evaluation:** inspect the [CLI reference](reference/cli.md), [HTTP API](reference/http-api.md), [benchmarks](BENCHMARKS.md), and [engine comparison](COMPARISON.md).

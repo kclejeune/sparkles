@@ -34,10 +34,9 @@ The section teaches RDF, SPARQL and OWL to a newcomer, then shows where they app
 
 - **Lessons** own `docs/learn/` and `docs/LEARN.md`, an older entry page that stays as a
   pointer. New lessons join the manifest as they land.
-- **Use cases** own `docs/use-cases/` and `docs/examples/`, with worked pages in
+- **Use cases** own `docs/use-cases/`, with worked pages in
   `agent-memory.md`, `document-qa-graphrag.md`, `software-operations.md`,
   `biomedical-ontology.md` and `geospatial-network.md`.
-- The museum example is archived. It stays runnable, and new pages do not build on it.
 
 ### Guides
 
