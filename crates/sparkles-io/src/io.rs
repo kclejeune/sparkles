@@ -88,7 +88,7 @@ struct ReaderState {
     reader: Option<Box<dyn Read + Send>>,
     /// `reader` and `head` hold the decompressed stream (see [`ReaderSource::decode_with_check`])
     decoded: bool,
-    /// the write controls that every read of the raw stream checks once it is decoded
+    /// the write controls of the raw stream, which apply once it is decoded
     controls: Controls,
 }
 
@@ -96,22 +96,61 @@ struct ReaderState {
 /// when a write should stop.
 pub type CheckFn = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
+/// Receives the number of raw bytes read from a stream since its last call.
+#[doc(hidden)]
+pub type MeterFn = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// The write controls of a [`ReaderSource`], shared with its [`Controlled`] stream.
-type Controls = Arc<Mutex<Option<CheckFn>>>;
+type Controls = Arc<Mutex<ReadControls>>;
+
+#[derive(Default)]
+struct ReadControls {
+    /// checked before every read
+    check: Option<CheckFn>,
+    on_read: Option<MeterFn>,
+}
+
+/// Raw bytes a reader takes between two reports, so that a source read in small pieces
+/// does not pay for a report on each.
+const METER_BYTES: u64 = 64 << 10;
 
 /// A raw stream that checks the write controls before every read, beneath the decoder,
 /// which can make many reads of its own, such as through a long gzip header.
 struct Controlled {
     inner: Box<dyn Read + Send>,
     controls: Controls,
+    /// bytes read and not yet reported
+    pending: u64,
+}
+
+impl Controlled {
+    /// Report the pending bytes. They are kept while the stream has no meter.
+    fn report(&mut self) {
+        if self.pending > 0
+            && let Some(on_read) = &self.controls.lock().on_read
+        {
+            on_read(std::mem::take(&mut self.pending));
+        }
+    }
 }
 
 impl Read for Controlled {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(check) = self.controls.lock().as_ref() {
+        if let Some(check) = &self.controls.lock().check {
             check()?;
         }
-        self.inner.read(buf)
+        let n = self.inner.read(buf)?;
+        self.pending += n as u64;
+        if n == 0 || self.pending >= METER_BYTES {
+            self.report();
+        }
+        Ok(n)
+    }
+}
+
+impl Drop for Controlled {
+    fn drop(&mut self) {
+        self.report();
     }
 }
 
@@ -173,6 +212,7 @@ impl ReaderSource {
         let raw = Controlled {
             inner: Box::new(reader),
             controls: Arc::clone(&controls),
+            pending: 0,
         };
         ReaderSource(Mutex::new(ReaderState {
             head: Vec::new(),
@@ -180,6 +220,20 @@ impl ReaderSource {
             decoded: true,
             controls,
         }))
+    }
+
+    /// Report the bytes of the raw stream to `on_read` as they are read, before they are
+    /// decompressed. It takes effect with [`decode_with_check`](Self::decode_with_check),
+    /// which also counts the bytes that were read ahead before it.
+    #[doc(hidden)]
+    pub fn meter(&self, on_read: MeterFn) {
+        self.0.lock().controls.lock().on_read = Some(on_read);
+    }
+
+    /// Whether [`meter`](Self::meter) has been set.
+    #[doc(hidden)]
+    pub fn metered(&self) -> bool {
+        self.0.lock().controls.lock().on_read.is_some()
     }
 
     /// The first `n` bytes of the stream (fewer at its end), kept to be read again.
@@ -214,18 +268,19 @@ impl ReaderSource {
         check: CheckFn,
     ) -> Result<()> {
         let mut state = self.0.lock();
-        *state.controls.lock() = Some(check);
+        state.controls.lock().check = Some(check);
         if state.decoded {
             return Ok(());
         }
         let Some(reader) = state.reader.take() else {
             return Err(Error::invalid("a reader source can be read only once"));
         };
+        let head = std::mem::take(&mut state.head);
         let raw = Controlled {
             inner: reader,
             controls: state.controls.clone(),
+            pending: head.len() as u64,
         };
-        let head = std::mem::take(&mut state.head);
         let replayed = PrefixReader {
             prefix: Some(Cursor::new(head)),
             reader: raw,
@@ -450,8 +505,8 @@ pub struct SourceRef<'a> {
     pub lenient: bool,
     pub triples_only: bool,
     /// Called with the number of input bytes consumed since the last call, from the
-    /// threads that read or parse the source. A reader reports each read of the raw input,
-    /// and a parser of a mapped document estimates its position every
+    /// threads that read or parse the source. A reader reports the raw input in steps of
+    /// 64 KiB, before it is decompressed, and a parser of a mapped document estimates its position every
     /// 65,536 quads, so the sum approximates the source's stored length.
     pub on_read: Option<OnRead<'a>>,
 }
@@ -464,13 +519,32 @@ pub type OnRead<'a> = &'a (dyn Fn(u64) + Sync);
 struct Metered<'a, R> {
     inner: R,
     on_read: OnRead<'a>,
+    /// bytes read and not yet reported
+    pending: u64,
+}
+
+impl<R> Metered<'_, R> {
+    fn report(&mut self) {
+        if self.pending > 0 {
+            (self.on_read)(std::mem::take(&mut self.pending));
+        }
+    }
 }
 
 impl<R: Read> Read for Metered<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        (self.on_read)(n as u64);
+        self.pending += n as u64;
+        if n == 0 || self.pending >= METER_BYTES {
+            self.report();
+        }
         Ok(n)
+    }
+}
+
+impl<R> Drop for Metered<'_, R> {
+    fn drop(&mut self) {
+        self.report();
     }
 }
 
@@ -801,6 +875,7 @@ fn metered<'a>(src: &SourceRef<'a>, raw: impl Read + Send + 'a) -> Box<dyn Read 
         Some(on_read) => Box::new(Metered {
             inner: raw,
             on_read,
+            pending: 0,
         }),
         None => Box::new(raw),
     }
@@ -4599,6 +4674,76 @@ mod tests {
                 assert!(calls.load(Ordering::Relaxed) > 2, "{what}");
             }
         }
+    }
+
+    /// Hands out one byte at a time.
+    struct Trickle(Cursor<Vec<u8>>);
+
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(1);
+            self.0.read(&mut buf[..n])
+        }
+    }
+
+    #[test]
+    fn a_reader_reports_short_reads_in_batches() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let len = 2 * METER_BYTES + 5;
+        let (bytes, calls) = (AtomicU64::new(0), AtomicU64::new(0));
+        let on_read = |n: u64| {
+            bytes.fetch_add(n, Ordering::Relaxed);
+            calls.fetch_add(1, Ordering::Relaxed);
+        };
+        let mut reader = Metered {
+            inner: Trickle(Cursor::new(vec![0; len as usize])),
+            on_read: &on_read,
+            pending: 0,
+        };
+        std::io::copy(&mut reader, &mut std::io::sink()).unwrap();
+        assert_eq!(bytes.load(Ordering::Relaxed), len);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        // A reader dropped before its end reports what it has read.
+        drop(reader);
+        let mut reader = Metered {
+            inner: &[0u8; 100][..],
+            on_read: &on_read,
+            pending: 0,
+        };
+        reader.read_exact(&mut [0; 7]).unwrap();
+        drop(reader);
+        assert_eq!(bytes.load(Ordering::Relaxed), len + 7);
+    }
+
+    #[test]
+    fn a_stream_meter_counts_compressed_bytes_and_those_read_ahead() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mut gz = Vec::new();
+        let mut w = Codec::Gzip.writer(&mut gz, None, 1).unwrap();
+        std::io::Write::write_all(&mut w, &vec![b'a'; 1 << 20]).unwrap();
+        w.finish().unwrap();
+        let len = gz.len() as u64;
+        let reader = ReaderSource::new(Trickle(Cursor::new(gz)));
+        assert!(!reader.metered());
+        reader.read_ahead::<Error>(4, &|| Ok(())).unwrap();
+        let (bytes, calls) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (b, c) = (bytes.clone(), calls.clone());
+        reader.meter(Arc::new(move |n| {
+            b.fetch_add(n, Ordering::Relaxed);
+            c.fetch_add(1, Ordering::Relaxed);
+        }));
+        assert!(reader.metered());
+        reader
+            .decode_with_check(Codec::Gzip, None, Arc::new(|| Ok(())))
+            .unwrap();
+        let mut decoded = reader.take().unwrap();
+        assert_eq!(
+            std::io::copy(&mut decoded, &mut std::io::sink()).unwrap(),
+            1 << 20
+        );
+        drop(decoded);
+        assert_eq!(bytes.load(Ordering::Relaxed), len);
+        assert!(calls.load(Ordering::Relaxed) <= len / METER_BYTES + 2);
     }
 
     #[test]

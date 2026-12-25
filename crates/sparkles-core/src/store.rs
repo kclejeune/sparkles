@@ -10994,13 +10994,7 @@ impl Store {
                 })?;
                 (quads, prefixes)
             } else {
-                // This parser may split a document over several threads, so the document
-                // counts once it is parsed.
-                let parsed = crate::io::parse_to_vec(s)?;
-                if let Some(t) = tracker {
-                    t.document(s).finish();
-                }
-                parsed
+                crate::io::parse_to_vec_tracked(s, tracker)?
             };
             quads.retain(|q| !s.skip_dump_record(q));
             if let Some(t) = tracker {

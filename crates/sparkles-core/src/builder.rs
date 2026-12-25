@@ -1107,7 +1107,10 @@ impl Builder {
         let sink_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
         let document = self.load.as_deref().map(|load| load.document(src));
         let read = document.as_ref().map(|d| move |n: u64| d.read(n));
-        let on_read = read.as_ref().map(|f| f as &(dyn Fn(u64) + Sync));
+        let on_read = read
+            .as_ref()
+            .filter(|_| document.as_ref().is_some_and(|d| d.counts()))
+            .map(|f| f as &(dyn Fn(u64) + Sync));
         let parsed = lines::parse(src, self.memory, documents, on_read, || TrackedSink {
             src,
             preview_rows: self.preview_rows.as_ref(),

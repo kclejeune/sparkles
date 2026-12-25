@@ -361,9 +361,13 @@ impl WriteOptions {
             ..self.clone()
         };
         tracker.begin(crate::task::LoadPhase::Parsing);
-        let result = load(&tracked)?;
-        tracker.done();
-        Ok(result)
+        let result = load(&tracked);
+        match result {
+            Ok(_) => tracker.done(),
+            // A stream that the caller still holds must not report after the failure.
+            Err(_) => tracker.end(),
+        }
+        result
     }
 
     /// Publish a transactional load's prefixes with its data. This internal opt-in

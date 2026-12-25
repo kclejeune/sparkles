@@ -250,6 +250,8 @@ struct State {
     split: Option<f64>,
     reported: Instant,
     eta: Eta,
+    /// the load has returned, so nothing more is reported
+    ended: bool,
 }
 
 impl State {
@@ -268,7 +270,11 @@ pub(crate) struct LoadTracker {
     f: ObserveFn,
     started: Instant,
     total: Option<u64>,
+    /// the bytes taken from files and buffers
     bytes: AtomicU64,
+    /// The bytes taken from streams. A stream is read once, partly before the load's path
+    /// is chosen, so a restart keeps them.
+    streamed: AtomicU64,
     quads: AtomicU64,
     /// whether encoded quads are copied from the head state
     copying: AtomicBool,
@@ -287,6 +293,7 @@ impl LoadTracker {
             started,
             total,
             bytes: AtomicU64::new(0),
+            streamed: AtomicU64::new(0),
             quads: AtomicU64::new(0),
             copying: AtomicBool::new(false),
             copy_total: AtomicU64::new(0),
@@ -299,6 +306,7 @@ impl LoadTracker {
                 split: None,
                 reported: started,
                 eta: Eta::default(),
+                ended: false,
             }),
         }
     }
@@ -328,6 +336,12 @@ impl LoadTracker {
     /// The load has finished.
     pub(crate) fn done(&self) {
         self.report(self.state.lock(), LoadPhase::Done, 1.0);
+        self.end();
+    }
+
+    /// The load has returned.
+    pub(crate) fn end(&self) {
+        self.state.lock().ended = true;
     }
 
     /// The load is staged: its input is parsed alone and then merged with the `quads` of
@@ -357,6 +371,9 @@ impl LoadTracker {
 
     // The callback runs under the lock, which keeps the reports in order.
     fn report(&self, mut state: MutexGuard<'_, State>, phase: LoadPhase, fraction: f64) {
+        if state.ended {
+            return;
+        }
         let elapsed = self.started.elapsed();
         let most = if phase == LoadPhase::Done { 1.0 } else { 0.999 };
         state.phase = phase;
@@ -370,12 +387,17 @@ impl LoadTracker {
         (self.f)(&LoadProgress {
             phase,
             fraction: fraction as f32,
-            bytes: self.bytes.load(Ordering::Relaxed),
+            bytes: self.taken(),
             total_bytes: self.total,
             quads: self.quads.load(Ordering::Relaxed),
             elapsed,
             estimated_remaining,
         });
+    }
+
+    /// The input bytes taken so far.
+    fn taken(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed) + self.streamed.load(Ordering::Relaxed)
     }
 
     /// The part of the parsing that is done, by input bytes and copied quads.
@@ -386,12 +408,21 @@ impl LoadTracker {
         if all == 0.0 {
             return 0.0;
         }
-        (self.bytes.load(Ordering::Relaxed) as f64 + copied(&self.copied)) / all
+        (self.taken() as f64 + copied(&self.copied)) / all
     }
 
-    /// `n` more input bytes were taken.
+    /// `n` more input bytes were taken from a file or a buffer.
     fn read(&self, n: u64) {
-        let before = self.bytes.fetch_add(n, Ordering::Relaxed);
+        self.take(&self.bytes, n);
+    }
+
+    /// `n` more stored bytes were taken from a stream.
+    pub(crate) fn streamed(&self, n: u64) {
+        self.take(&self.streamed, n);
+    }
+
+    fn take(&self, counter: &AtomicU64, n: u64) {
+        let before = counter.fetch_add(n, Ordering::Relaxed);
         if before / TICK_BYTES != before.wrapping_add(n) / TICK_BYTES {
             self.step(LoadPhase::Parsing, self.parsed());
         }
@@ -441,6 +472,7 @@ impl LoadTracker {
         DocumentMeter {
             tracker: self,
             len: self.total.and_then(|_| stored_len(src)),
+            counts: !matches!(&src.data, SourceData::Reader(r) if r.metered()),
             seen: AtomicU64::new(0),
             finished: false,
         }
@@ -452,11 +484,18 @@ impl LoadTracker {
 pub(crate) struct DocumentMeter<'a> {
     tracker: &'a LoadTracker,
     len: Option<u64>,
+    /// false for a stream that counts its raw bytes itself
+    counts: bool,
     seen: AtomicU64,
     finished: bool,
 }
 
 impl DocumentMeter<'_> {
+    /// Whether [`read`](Self::read) is to be called while the document is parsed.
+    pub(crate) fn counts(&self) -> bool {
+        self.counts
+    }
+
     pub(crate) fn read(&self, n: u64) {
         let before = self.seen.fetch_add(n, Ordering::Relaxed);
         let n = match self.len {
@@ -589,6 +628,24 @@ mod tests {
         t.begin(LoadPhase::Writing);
         assert_eq!(seen.lock()[0].estimated_remaining, None);
         assert_eq!(seen.lock()[0].total_bytes, None);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_bytes_of_streams_and_an_ended_load_is_silent() {
+        let (t, seen) = recorded(None);
+        t.streamed(10);
+        t.read(5);
+        t.restart();
+        t.streamed(20);
+        t.begin(LoadPhase::Writing);
+        assert_eq!(seen.lock().last().unwrap().bytes, 30);
+        t.end();
+        let before = seen.lock().len();
+        std::thread::sleep(EVERY);
+        t.streamed(5 << 20);
+        t.begin(LoadPhase::Writing);
+        t.done();
+        assert_eq!(seen.lock().len(), before);
     }
 
     #[test]

@@ -144,13 +144,18 @@ impl Source {
 }
 
 /// Put the decompressing reader of `codec` in front of `reader`, checking `controls`
-/// before every read of the raw stream.
+/// before every read of the raw stream. The raw bytes count for the load that `controls`
+/// track.
 pub(crate) fn decode_reader_source(
     reader: &ReaderSource,
     codec: Codec,
     max_decompressed: Option<u64>,
     controls: &crate::guard::WriteOptions,
 ) -> Result<()> {
+    if let Some(tracker) = controls.load_tracker() {
+        let tracker = tracker.clone();
+        reader.meter(Arc::new(move |n| tracker.streamed(n)));
+    }
     let controls = controls.clone();
     let check: sparkles_io::io::CheckFn =
         Arc::new(move || controls.check().map_err(std::io::Error::other));
@@ -256,16 +261,38 @@ pub(crate) fn parse_source_tracked(
     tracker: Option<&crate::task::LoadTracker>,
     sink: impl FnMut(Quad) -> Result<()>,
 ) -> Result<BTreeMap<String, String>> {
+    tracked(src, tracker, |input| {
+        sparkles_io::io::parse_source_into_ref(input, sink)
+    })
+}
+
+/// [`parse_to_vec`], counting the bytes of `src` for the load `tracker` belongs to.
+pub(crate) fn parse_to_vec_tracked(
+    src: &Source,
+    tracker: Option<&crate::task::LoadTracker>,
+) -> Result<(Vec<Quad>, BTreeMap<String, String>)> {
+    tracked(src, tracker, |input| {
+        sparkles_io::io::parse_to_vec_ref(input)
+    })
+}
+
+fn tracked<T>(
+    src: &Source,
+    tracker: Option<&crate::task::LoadTracker>,
+    parse: impl FnOnce(&sparkles_io::io::SourceRef<'_>) -> Result<T>,
+) -> Result<T> {
     let Some(tracker) = tracker else {
-        return parse_source_into(src, sink);
+        return parse(&src.as_io_ref());
     };
     let document = tracker.document(src);
-    let on_read = |n| document.read(n);
+    let on_read = |n: u64| document.read(n);
     let mut input = src.as_io_ref();
-    input.on_read = Some(&on_read);
-    let prefixes = sparkles_io::io::parse_source_into_ref(&input, sink)?;
+    if document.counts() {
+        input.on_read = Some(&on_read);
+    }
+    let parsed = parse(&input)?;
     document.finish();
-    Ok(prefixes)
+    Ok(parsed)
 }
 
 /// Parse a borrowed, already-decoded RDF stream with the strict reader and nesting

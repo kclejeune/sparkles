@@ -129,6 +129,54 @@ fn every_parser_counts_its_input_once() {
     }
 }
 
+/// Hands out at most three bytes at a time.
+struct Trickle(std::io::Cursor<Vec<u8>>);
+
+impl std::io::Read for Trickle {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(3);
+        self.0.read(&mut buf[..n])
+    }
+}
+
+#[test]
+fn a_stream_counts_the_bytes_it_was_stored_in() {
+    let nt = triples(0, 3000);
+    let mut gz = Vec::new();
+    let codec = sparkles_core::codec::Codec::Gzip;
+    let mut w = codec.writer(&mut gz, None, 1).unwrap();
+    std::io::Write::write_all(&mut w, &nt).unwrap();
+    w.finish().unwrap();
+    assert!(gz.len() < nt.len() / 2);
+    for (what, data) in [("plain", &nt), ("gzip", &gz)] {
+        for format in [RdfFormat::NTriples, RdfFormat::Turtle] {
+            for bulk in [true, false] {
+                for replace in [true, false] {
+                    let store = store(bulk);
+                    // With data in the store, a zero threshold sends every stream to a
+                    // rebuild, which first reads ahead to size it.
+                    store.load(&[source(triples(5000, 10))]).unwrap();
+                    let (opts, seen) = observed();
+                    let stream = Trickle(std::io::Cursor::new(data.clone()));
+                    let sources = [Source::from_reader(stream, format, None)];
+                    if replace {
+                        store
+                            .replace_with(ReplaceTarget::All, &sources, CommitKind::GspPut, &opts)
+                            .unwrap();
+                    } else {
+                        store.load_with(&sources, CommitKind::Load, &opts).unwrap();
+                    }
+                    let what = format!("{what} {format:?} bulk={bulk} replace={replace}");
+                    phases(&seen);
+                    let last = seen.lock().unwrap().last().unwrap().clone();
+                    assert_eq!(last.bytes, data.len() as u64, "{what}");
+                    assert_eq!((last.quads, last.total_bytes), (3000, None), "{what}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_transactional_load_only_parses_and_writes() {
     let store = store(false);
