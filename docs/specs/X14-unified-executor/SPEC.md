@@ -737,10 +737,11 @@ planner requires that prefixes of `√(want / est)` of both inputs, at four buil
 each row read, cost less than the hash join's build input. The factor of four is a choice
 and has not been measured. The join holds at most half the smaller input's estimated rows
 of the larger input while the smaller one has rows left, so a wrong estimate costs a
-bounded prefix beyond the build input. The planner keeps the hash join when the query's
-remaining memory is less than twice what the symmetric join may reserve by these
-estimates, unless it is too small for the hash join's index as well. The timing and
-memory comparison is [item 947](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456).
+bounded prefix beyond the build input. For more than one row the planner
+keeps the hash join when the query's remaining memory is less than twice what the
+symmetric join may reserve by these estimates. One row takes the symmetric join under any
+budget, since an early match answers where the hash join's index does not fit. The timing
+and memory comparison is [item 947](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456).
 
 A lane A/B on `atlas`, the benchmark host's hardware, timed a release loop of 15 ASK and
 LIMIT queries and three filtered products over generated people datasets of 300 and

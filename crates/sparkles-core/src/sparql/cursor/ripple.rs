@@ -23,8 +23,9 @@
 //! input to its end, as a hash join's build does, then drops what it holds of the larger
 //! one and only probes with the rest. Beyond the build input of the hash join it replaces
 //! it never holds more rows than that prefix, though its index takes more bytes a row. The
-//! planner therefore keeps the hash join when the query's memory may not hold both
-//! ([`fits`]).
+//! planner therefore keeps the hash join for a LIMIT of more than one row when the query's
+//! memory may not hold both ([`fits`]). An ASK or a `LIMIT 1` reads alternately under any
+//! budget, since its first match can answer where the hash join's index does not fit.
 use super::binary::{gather, map_bytes};
 use super::{Buffer, CursorOptions, Operator, merge};
 use crate::error::Result;
@@ -139,17 +140,12 @@ fn reserved_bytes(join: &Node) -> u64 {
         .saturating_add(batches)
 }
 
-/// Whether the memory the query has left suits a symmetric join in place of the hash
-/// join `join`, whose index of one input is smaller than two indexes that grow. It does
-/// when it has twice what the symmetric join may reserve, and also when it cannot hold
-/// even the hash join's index, so that only a search that ends early can answer.
+/// Whether the query has twice the memory left that a symmetric join in place of the hash
+/// join `join` may reserve, whose two growing indexes take more than the hash join's one.
+/// The estimates of the inputs are no bounds, so a budget that looks too small for the
+/// hash join is no reason to choose the symmetric one.
 pub(in crate::sparql) fn fits(ctx: &Ctx, join: &Node) -> bool {
-    let room = ctx.memory_room();
-    let build = join.children[0].est.min(join.children[1].est) as usize;
-    let index = (build as u64)
-        .saturating_mul(12)
-        .saturating_add(map_bytes(build, 16));
-    room >= reserved_bytes(join).saturating_mul(2) || room < index
+    ctx.memory_room() >= reserved_bytes(join).saturating_mul(2)
 }
 
 fn candidate_key(ctx: &Ctx, id: Id, identity: bool) -> Result<EqKey> {
@@ -834,8 +830,8 @@ mod tests {
         assert_eq!(ctx.live_bytes(), baseline);
     }
 
-    /// A search for keys that never match answers under every budget that the hash join
-    /// answers under: the planner keeps the hash join until the budget has ample room for
+    /// A LIMIT of ten rows over keys that never match answers under every budget that the
+    /// hash join answers under: the planner keeps the hash join until the budget has ample room for
     /// the two growing indexes, whose estimate covers what the symmetric join reserves.
     #[test]
     fn a_finite_budget_keeps_the_hash_join_unless_both_indexes_fit() {
@@ -861,20 +857,76 @@ mod tests {
             (symmetric + slack, false),
             (reserved * 2 + slack, true),
         ] {
-            for want in [1, 10] {
-                let ctx = limited(&store, limit);
-                let mut join = payload_join(&ctx, JoinAlgo::Hash, &left, &right);
-                crate::sparql::demand::plan_slice(&ctx, &mut join, 0, Some(want));
-                assert_eq!(eligible(&join), ripples, "LIMIT {want} under {limit}");
-                let mut op = operator(&ctx, join);
-                assert!(pull(&mut op, &ctx, want, want).is_empty());
-                assert!(ctx.mem_peak() <= limit);
-            }
+            let ctx = limited(&store, limit);
+            let mut join = payload_join(&ctx, JoinAlgo::Hash, &left, &right);
+            crate::sparql::demand::plan_slice(&ctx, &mut join, 0, Some(10));
+            assert_eq!(eligible(&join), ripples, "under {limit}");
+            let mut op = operator(&ctx, join);
+            assert!(pull(&mut op, &ctx, 10, 10).is_empty());
+            assert!(ctx.mem_peak() <= limit);
         }
-        // only a search that ends early can answer where the index alone does not fit
-        let ctx = limited(&store, 256 << 10);
-        let mut join = payload_join(&ctx, JoinAlgo::Hash, &left, &right);
-        crate::sparql::demand::plan_slice(&ctx, &mut join, 0, Some(10));
+    }
+
+    /// Inputs estimated at many times their rows keep the hash join, which fits a budget
+    /// that looks too small for its index, where the symmetric join would hold more.
+    #[test]
+    fn overestimated_inputs_keep_the_hash_join_under_a_finite_budget() {
+        let store = Store::in_memory(StoreOptions::default());
+        let left: Vec<(u64, u64)> = (0..5000).map(|i| (i, i)).collect();
+        let right: Vec<(u64, u64)> = (0..5000).map(|i| (100_000 + i, i)).collect();
+        let planned = |ctx: &Ctx, algo: JoinAlgo| {
+            let mut join = payload_join(ctx, algo, &left, &right);
+            join.est = 1e6;
+            for side in &mut join.children {
+                side.est = 1e6;
+            }
+            join
+        };
+        let peak = |algo: JoinAlgo| {
+            let ctx = accounted(&store);
+            let mut op = operator(&ctx, planned(&ctx, algo));
+            assert!(pull(&mut op, &ctx, 10, 10).is_empty());
+            ctx.mem_peak()
+        };
+        let (hash, symmetric) = (peak(JoinAlgo::Hash), peak(JoinAlgo::Ripple));
+        assert!(hash < symmetric, "{hash} against {symmetric}");
+        let limit = hash + (symmetric - hash) / 2;
+        // the index of a million rows would not fit
+        assert!(limit < map_bytes(1_000_000, 16));
+        for (offset, count) in [(0, 10), (5, 1), (5, 20)] {
+            let ctx = limited(&store, limit);
+            let mut join = planned(&ctx, JoinAlgo::Hash);
+            crate::sparql::demand::plan_slice(&ctx, &mut join, offset, Some(count));
+            assert!(!eligible(&join), "LIMIT {count} OFFSET {offset}");
+            let mut op = operator(&ctx, join);
+            assert!(pull(&mut op, &ctx, 10, 10).is_empty());
+            assert!(ctx.mem_peak() <= limit);
+        }
+    }
+
+    /// A `LIMIT 1` whose first match comes early answers under a budget that refuses the
+    /// hash join's index.
+    #[test]
+    fn one_early_match_answers_where_the_hash_index_does_not_fit() {
+        let store = Store::in_memory(StoreOptions::default());
+        let rows: Vec<(u64, u64)> = (0..20_000).map(|i| (i, i)).collect();
+        let limit = 1 << 20;
+        let ctx = limited(&store, limit);
+        let mut hash = operator(&ctx, payload_join(&ctx, JoinAlgo::Hash, &rows, &rows));
+        assert!(matches!(
+            hash.next(&ctx, &CursorOptions::default(), 1),
+            Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+        ));
+
+        let ctx = limited(&store, limit);
+        let mut join = payload_join(&ctx, JoinAlgo::Hash, &rows, &rows);
+        crate::sparql::demand::plan_slice(&ctx, &mut join, 0, Some(1));
         assert!(eligible(&join));
+        let mut op = operator(&ctx, join);
+        assert_eq!(
+            pull(&mut op, &ctx, 1, 1),
+            [vec![Id::bnode(0), Id::bnode(0), Id::bnode(0)]]
+        );
+        assert!(ctx.mem_peak() <= limit);
     }
 }
