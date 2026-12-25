@@ -89,15 +89,9 @@ pub trait DescribeHandler: Send + Sync + std::fmt::Debug {
     ) -> Result<Arc<spargebra::Query>> {
         self.construct(mode, resource)
     }
-
-    /// Whether this handler is Sparkles' own and reads the dataset to find its query. The
-    /// engine calls it without the callback boundary, which refuses such a read.
-    #[doc(hidden)]
-    fn reads_dataset(&self) -> bool {
-        false
-    }
 }
 
+/// A handler that returns one checked query for every resource.
 #[derive(Debug)]
 pub struct StoredHandler {
     mode: String,
@@ -121,9 +115,43 @@ impl DescribeHandler for StoredHandler {
         }
         Ok(self.query.clone())
     }
+}
 
-    fn reads_dataset(&self) -> bool {
-        true
+type Lookup = dyn Fn() -> Result<StoredHandler> + Send + Sync;
+
+/// The stored query that a dataset keeps for a `query:NAME` mode, looked up when a DESCRIBE
+/// first describes a resource. The lookup reads the dataset, which the callback boundary
+/// refuses, so the engine holds it apart from the handlers that applications supply, and
+/// one of those always takes its place. Only `sparkles::Dataset` makes one.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct StoredDescribe {
+    lookup: Arc<Lookup>,
+    resolved: Arc<std::sync::OnceLock<StoredHandler>>,
+}
+
+impl std::fmt::Debug for StoredDescribe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoredDescribe")
+    }
+}
+
+impl StoredDescribe {
+    pub fn new(lookup: impl Fn() -> Result<StoredHandler> + Send + Sync + 'static) -> Self {
+        Self {
+            lookup: Arc::new(lookup),
+            resolved: Default::default(),
+        }
+    }
+
+    fn query(&self, mode: &str, resource: &Term) -> Result<Arc<spargebra::Query>> {
+        if let Some(handler) = self.resolved.get() {
+            return handler.construct(mode, resource);
+        }
+        let handler = (self.lookup)()?;
+        self.resolved
+            .get_or_init(|| handler)
+            .construct(mode, resource)
     }
 }
 
@@ -212,9 +240,24 @@ impl DescribeHandler for CallbackHandler {
     }
 }
 
-/// Ask `handler` for the CONSTRUCT of `resource`. An application's handler runs inside the
-/// callback boundary: a nested operation on the query's dataset, a panic and an error all
-/// fail the query, and so does a refusal that the handler caught and did not report.
+/// The term of `resource` for an application's handler, charged to `input` and within the
+/// byte ceiling of a callback's input.
+fn handler_input(ctx: &Ctx, resource: Id, input: &Charge<'_>) -> Result<Option<Term>> {
+    let Some(term) = ctx.term_checked_into(resource, input)? else {
+        return Ok(None);
+    };
+    let bytes = super::extensions::term_bytes(&term).map_err(|e| e.engine())?;
+    if bytes > MAX_BATCH_BYTES {
+        return Err(Error::invalid(
+            "the DESCRIBE callback's input exceeds the batch byte ceiling",
+        ));
+    }
+    Ok(Some(term))
+}
+
+/// Ask an application's `handler` for the CONSTRUCT of `resource`, inside the callback
+/// boundary: a nested operation on the query's dataset, a panic and an error all fail the
+/// query, and so does a refusal that the handler caught and did not report.
 fn call_handler(
     ctx: &Ctx,
     handler: &dyn DescribeHandler,
@@ -222,9 +265,6 @@ fn call_handler(
     resource: &Term,
 ) -> Result<Arc<spargebra::Query>> {
     ctx.check()?;
-    if handler.reads_dataset() {
-        return handler.construct(mode, resource);
-    }
     let result = {
         let _owner = CallbackGuard::enter(ctx)?;
         let context = ScalarContext { ctx };
@@ -238,21 +278,15 @@ fn call_handler(
         })
     };
     // Cancellation and the deadline win over what the callback made of them.
-    if let Err(e) = ctx.check() {
-        ctx.fail_extension(ScalarError::from_engine(&e));
-        return Err(e);
-    }
+    ctx.check()?;
     let caught = ctx
         .extension_failure
         .as_ref()
         .and_then(|failure| failure.lock().clone());
-    if let Some(failure) = caught {
-        return Err(failure.engine());
+    match caught {
+        Some(failure) => Err(failure.engine()),
+        None => result,
     }
-    if let Err(e) = &result {
-        ctx.fail_extension(ScalarError::from_engine(e));
-    }
-    result
 }
 
 /// The last query a handler returned, checked and charged. A handler that returns one
@@ -260,12 +294,14 @@ fn call_handler(
 struct Prepared<'a> {
     query: Arc<spargebra::Query>,
     depth: usize,
+    /// The bytes of the algebra, which bound those of the variable names in it.
+    bytes: u64,
     _charge: Charge<'a>,
 }
 
 impl<'a> Prepared<'a> {
     fn new(ctx: &'a Ctx, query: Arc<spargebra::Query>) -> Result<Self> {
-        let depth = match validate_handler(&query) {
+        let depth = match validate_in(ctx, &query) {
             Ok(depth) => depth,
             Err(e) => {
                 // A refused query may nest deeper than a recursive drop can go.
@@ -288,10 +324,28 @@ impl<'a> Prepared<'a> {
         }
         Ok(Self {
             depth,
+            bytes: layout.bytes(),
             _charge: ctx.charge(layout.bytes())?,
             query,
         })
     }
+}
+
+/// [`validate_handler`] for a query that runs in `ctx`. The query's context is configured
+/// for the extensions of its own pattern before a handler is asked, so a handler's query
+/// may not call one.
+fn validate_in(ctx: &Ctx, query: &spargebra::Query) -> Result<usize> {
+    let depth = validate_handler(query)?;
+    if let spargebra::Query::Construct { pattern, .. } = query
+        && let Some(registry) = &ctx.extensions
+        && !registry.is_empty()
+        && super::depth::with_stack(depth, || registry.references(pattern))
+    {
+        return Err(Error::invalid(
+            "a DESCRIBE handler's query cannot call a registered extension",
+        ));
+    }
+    Ok(depth)
 }
 
 /// Refuse a query no handler may return; else the depth of its plan, for
@@ -794,25 +848,38 @@ impl Describer<'_> {
         let DescribeMode::Query(mode) = &self.opts.mode else {
             return self.describe_all(resources, last);
         };
-        let handler = ctx
-            .describe_handler
-            .as_ref()
-            .ok_or_else(|| Error::invalid("unavailable DESCRIBE handler"))?;
+        let application = ctx.describe_handler.as_deref();
+        // A result that the engine refuses is a failure of the callback, which an enclosing
+        // write transaction may not outlive, even when its caller drops the error.
+        let latch = |e: &Error| {
+            if application.is_some() {
+                ctx.fail_extension(ScalarError::from_engine(e));
+            }
+        };
         let variable = ctx.var("resource");
         let mut prepared: Option<Prepared<'_>> = None;
         for resource in resources {
             let credit = ctx.charge(0)?;
-            let Some(term) = ctx.term_checked_into(resource, &credit)? else {
+            let term = if application.is_some() {
+                handler_input(ctx, resource, &credit).inspect_err(latch)?
+            } else {
+                ctx.term_checked_into(resource, &credit)?
+            };
+            let Some(term) = term else {
                 continue;
             };
-            let query = call_handler(ctx, handler.as_ref(), mode, &term)?;
+            let query = match (application, &ctx.stored_describe) {
+                (Some(handler), _) => call_handler(ctx, handler, mode, &term).inspect_err(latch)?,
+                (None, Some(stored)) => stored.query(mode, &term)?,
+                (None, None) => return Err(Error::invalid("unavailable DESCRIBE handler")),
+            };
             if prepared
                 .as_ref()
                 .is_none_or(|p| !Arc::ptr_eq(&p.query, &query))
             {
                 // Release the previous query's charge before admitting the next.
                 prepared = None;
-                prepared = Some(Prepared::new(ctx, query)?);
+                prepared = Some(Prepared::new(ctx, query).inspect_err(latch)?);
             }
             let Some(q) = &prepared else { continue };
             let spargebra::Query::Construct {
@@ -827,6 +894,8 @@ impl Describer<'_> {
                 planner.subst.insert(variable, resource);
                 let node = planner.plan(pattern, &super::plan::ActiveGraph::Default, Vec::new())?;
                 let (mut input, _) = super::cursor::collect_plan(ctx, &node)?;
+                // An expression reports a refused allocation as an unbound value.
+                ctx.check()?;
                 let t = &mut input.table;
                 let _bound = ctx.charge((t.len() as u64).saturating_mul(8).saturating_add(128))?;
                 if let Some(i) = t.col_of(variable) {
@@ -848,7 +917,11 @@ impl Describer<'_> {
                 }
                 Ok(())
             };
+            // The names of the query's variables stay in the context when the query is gone.
+            let first = ctx.nvars();
+            let names = ctx.charge(q.bytes).inspect_err(latch)?;
             super::depth::with_stack(q.depth, || ctx.with_group_plans(run))?;
+            ctx.retain_var_names(first, names).inspect_err(latch)?;
             if self.truncated {
                 break;
             }

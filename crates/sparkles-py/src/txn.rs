@@ -50,13 +50,12 @@ pub struct PyTransaction {
 }
 
 /// Refuse a transaction inside a callback of a query. The callback's own transaction
-/// waits for the callback, so a request on it would never be answered.
+/// waits for the callback, so a request on it would never be answered. The refusal also
+/// fails the callback's query, so a callback cannot catch it and go on.
 fn refuse_in_callback(py: Python<'_>) -> PyResult<()> {
     if crate::describe::in_callback() {
-        return Err(crate::errors::invalid(
-            py,
-            "a DESCRIBE callback cannot use a transaction",
-        ));
+        crate::describe::refuse_transaction();
+        return Err(crate::errors::invalid(py, crate::describe::TRANSACTION));
     }
     Ok(())
 }
@@ -224,10 +223,10 @@ impl PyTransaction {
     /// End the transaction with commit or rollback, joining the worker and releasing
     /// the dataset handle without the GIL.
     fn end(&self, py: Python<'_>, commit: bool) -> PyResult<()> {
-        let state = self.take(py);
+        // A refused request leaves the transaction open and registered.
+        let (worker, ds) = self.take(py)?;
         *self.slot.lock().unwrap() = Slot::Ended;
         self.release();
-        let (worker, ds) = state?;
         if commit {
             if let Some(why) = self.aborted.lock().unwrap().clone() {
                 py.detach(move || {

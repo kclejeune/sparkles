@@ -23,7 +23,8 @@ import org.apache.jena.sparql.util.Symbol
 /**
  * Batches Sparkles descriptions and keeps the handlers that Jena's registry already held.
  * Other datasets use all of them. A Sparkles dataset replaces Jena's default handler, which
- * its own description covers, and runs an application's handlers beside that description.
+ * its own description covers, and runs an application's handlers beside that description. A
+ * subclass of the default handler is an application's own.
  */
 internal object DescribeSparkles {
     private val selection = Symbol.create("urn:x-sparkles:describe-dataset")
@@ -39,6 +40,20 @@ internal object DescribeSparkles {
             if (c <= ' ' || c in "<>\"{}|^`\\") out.append(String.format("\\u%04X", c.code)) else out.append(c)
         }
         return out.append('>').toString()
+    }
+
+    /** Finishes every handler, and then throws the first failure with the later ones suppressed. */
+    private fun finishAll(handlers: List<DescribeHandler>) {
+        var failure: Throwable? = null
+        for (handler in handlers) {
+            try {
+                handler.finish()
+            } catch (e: Throwable) {
+                val first = failure
+                if (first == null) failure = e else if (first !== e) first.addSuppressed(e)
+            }
+        }
+        failure?.let { throw it }
     }
 
     fun register() {
@@ -57,7 +72,7 @@ internal object DescribeSparkles {
                     this.context = context
                     dataset = context.get<Any>(ARQConstants.sysCurrentDataset) as? DatasetGraphSparkles
                     delegates = originals.map { it.create() }
-                        .filter { dataset == null || it !is DescribeBNodeClosure }
+                        .filter { dataset == null || it.javaClass != DescribeBNodeClosure::class.java }
                     delegates.forEach { it.start(model, context) }
                 }
                 override fun describe(resource: Resource) {
@@ -65,7 +80,7 @@ internal object DescribeSparkles {
                     if (dataset != null) resources.add(resource.asNode())
                 }
                 override fun finish() {
-                    delegates.forEach { it.finish() }
+                    finishAll(delegates)
                     val ds = dataset ?: return
                     if (resources.isEmpty()) return
                     val ctx = context!!

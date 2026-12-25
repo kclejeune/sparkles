@@ -91,44 +91,6 @@ struct CachedQueryDefaults {
     views: Arc<crate::handles::views::Source>,
 }
 
-// Query options are sampled before the statement is parsed. Resolve a named
-// handler only when a DESCRIBE actually requests a resource.
-struct LazyDescribe {
-    mode: String,
-    dataset: Dataset,
-    resolved: std::sync::OnceLock<Arc<dyn crate::sparql::describe::DescribeHandler>>,
-}
-
-impl std::fmt::Debug for LazyDescribe {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LazyDescribe")
-    }
-}
-
-impl crate::sparql::describe::DescribeHandler for LazyDescribe {
-    fn construct(&self, mode: &str, resource: &Term) -> Result<Arc<spargebra::Query>> {
-        if mode != self.mode {
-            return Err(Error::invalid("unregistered DESCRIBE mode"));
-        }
-        if let Some(handler) = self.resolved.get() {
-            return handler.construct(mode, resource);
-        }
-        let mode_key = crate::sparql::describe::DescribeMode::Query(mode.to_string());
-        let handler = self
-            .dataset
-            .describe_handler(&mode_key)?
-            .ok_or_else(|| Error::invalid("unavailable DESCRIBE handler"))?;
-        self.resolved
-            .get_or_init(|| handler)
-            .construct(mode, resource)
-    }
-
-    // The stored query is looked up in the dataset the DESCRIBE reads.
-    fn reads_dataset(&self) -> bool {
-        true
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn named_describe_does_not_disable_select_or_ask_caching() {
@@ -1898,7 +1860,7 @@ impl Dataset {
     pub(crate) fn describe_handler(
         &self,
         mode: &crate::sparql::describe::DescribeMode,
-    ) -> Result<Option<Arc<dyn crate::sparql::describe::DescribeHandler>>> {
+    ) -> Result<Option<crate::sparql::describe::StoredHandler>> {
         use crate::sparql::describe::{DescribeMode, StoredHandler};
         let DescribeMode::Query(mode) = mode else {
             return Ok(None);
@@ -1926,7 +1888,7 @@ impl Dataset {
         }
         let prefixes = self.store().prefixes().into_iter().collect::<Vec<_>>();
         let q = crate::sparql::parse_query(&def.query, None, &prefixes)?;
-        Ok(Some(Arc::new(StoredHandler::new(mode.clone(), q)?)))
+        Ok(Some(StoredHandler::new(mode.clone(), q)?))
     }
 
     /// Build default [`QueryOptions`] from already-sampled dataset and store settings
@@ -1959,7 +1921,7 @@ impl Dataset {
         QueryOptions {
             rdfs,
             default_graph_extra,
-            describe_handler: self.stored_describe_handler(&describe.mode),
+            stored_describe: self.stored_describe(&describe.mode),
             describe,
             aggregate_errors: Some(aggregate_errors),
             pool: state.pool.clone(),
@@ -1973,28 +1935,26 @@ impl Dataset {
     /// Give `opts` the handler that their DESCRIBE mode names, after a request changed
     /// the mode of [`query_options`](Self::query_options). A `query:NAME` mode gets the
     /// dataset's stored query of that name, which is looked up when a DESCRIBE first
-    /// describes a resource. An application's own handler is kept.
+    /// describes a resource. A handler in
+    /// [`describe_handler`](QueryOptions::describe_handler) is kept and used instead.
     pub fn select_describe_handler(&self, opts: &mut QueryOptions) {
-        let application = opts
-            .describe_handler
-            .as_ref()
-            .is_some_and(|handler| !handler.reads_dataset());
-        if !application {
-            opts.describe_handler = self.stored_describe_handler(&opts.describe.mode);
-        }
+        opts.stored_describe = self.stored_describe(&opts.describe.mode);
     }
 
-    fn stored_describe_handler(
+    // Query options are sampled before the statement is parsed, so the stored query is
+    // resolved only when a DESCRIBE requests a resource.
+    fn stored_describe(
         &self,
         mode: &crate::sparql::describe::DescribeMode,
-    ) -> Option<Arc<dyn crate::sparql::describe::DescribeHandler>> {
-        let crate::sparql::describe::DescribeMode::Query(mode) = mode else {
+    ) -> Option<crate::sparql::describe::StoredDescribe> {
+        if !matches!(mode, crate::sparql::describe::DescribeMode::Query(_)) {
             return None;
-        };
-        Some(Arc::new(LazyDescribe {
-            mode: mode.clone(),
-            dataset: self.clone(),
-            resolved: Default::default(),
+        }
+        let (dataset, mode) = (self.clone(), mode.clone());
+        Some(crate::sparql::describe::StoredDescribe::new(move || {
+            dataset
+                .describe_handler(&mode)?
+                .ok_or_else(|| Error::invalid("unavailable DESCRIBE handler"))
         }))
     }
 

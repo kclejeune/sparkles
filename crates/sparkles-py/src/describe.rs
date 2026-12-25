@@ -11,6 +11,8 @@ use std::cell::Cell;
 
 thread_local! {
     static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+    /// Whether the callback that runs on this thread asked for a transaction.
+    static REFUSED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether this thread runs a callback of a query. A request made from one stays on this
@@ -20,18 +22,35 @@ pub fn in_callback() -> bool {
     IN_CALLBACK.get()
 }
 
-/// Marks the thread for the length of a callback, also when the callback unwinds.
-struct Running(bool);
+/// Why a callback's request on a transaction is refused.
+pub const TRANSACTION: &str = "a DESCRIBE callback cannot use a transaction";
+
+/// Record that the running callback asked for a transaction, which fails its query whatever
+/// the callback makes of the refusal.
+pub fn refuse_transaction() {
+    REFUSED.set(true);
+}
+
+/// Marks the thread for the length of a callback, also when the callback unwinds. Holds
+/// the marks of the callback around it.
+struct Running {
+    outer: bool,
+    outer_refused: bool,
+}
 
 impl Running {
     fn enter() -> Self {
-        Running(IN_CALLBACK.replace(true))
+        Running {
+            outer: IN_CALLBACK.replace(true),
+            outer_refused: REFUSED.replace(false),
+        }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        IN_CALLBACK.set(self.0);
+        IN_CALLBACK.set(self.outer);
+        REFUSED.set(self.outer_refused);
     }
 }
 
@@ -44,11 +63,16 @@ pub fn handler(
     let callable = callable.clone().unbind();
     CallbackHandler::new("callback", prefixes, move |_, resource| {
         let _running = Running::enter();
-        Python::try_attach(|py| call(callable.bind(py), resource)).unwrap_or_else(|| {
-            Err(ScalarError::Execution(
-                "Python cannot run the DESCRIBE callback".into(),
-            ))
-        })
+        let answer =
+            Python::try_attach(|py| call(callable.bind(py), resource)).unwrap_or_else(|| {
+                Err(ScalarError::Execution(
+                    "Python cannot run the DESCRIBE callback".into(),
+                ))
+            });
+        if REFUSED.get() {
+            return Err(ScalarError::Execution(TRANSACTION.into()));
+        }
+        answer
     })
 }
 

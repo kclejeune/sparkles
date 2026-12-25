@@ -7,7 +7,7 @@
 //! preparation time so eager and cursor modes evaluate the same resolved IRIs.
 
 use crate::dataset::{
-    PyDataset, QueryArgs, apply_defaults, query_args, query_options, query_snapshot, result_to_py,
+    PyDataset, QueryArgs, apply_defaults, one_attempt, query_args, query_options, query_snapshot, result_to_py,
 };
 use crate::errors::{EngineResult, invalid};
 use crate::interrupt;
@@ -67,11 +67,7 @@ impl PyPreparedQuery {
         let (mut opts, at) = crate::dataset::build_options(&args, false)?;
         self.validate_bindings(py, &opts)?;
         apply_defaults(py, &ds, &mut opts, &args)?;
-        let token = args
-            .cancel
-            .as_ref()
-            .is_some_and(|t| !t.is_none())
-            .then(|| opts.cancel.clone().unwrap_or_default());
+        let token = one_attempt(&args, &opts);
         let query = self.query.clone();
         let r = interrupt::run_again(py, token, move |flag| {
             let mut opts = opts.clone();

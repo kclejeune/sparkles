@@ -331,7 +331,7 @@ def test_a_describe_callable_cannot_use_its_own_dataset() -> None:
 
     assert count(ds.construct(Q, describe=elsewhere)) == 1
     # refused at once, where waiting for the transaction would never end
-    refused = pytest.raises(sparkles.SparklesError, match="raised InvalidInputError")
+    refused = pytest.raises(sparkles.SparklesError, match="cannot use a transaction")
     with refused, ds.transaction() as tx:
 
         def own(_: object) -> str:
@@ -340,6 +340,88 @@ def test_a_describe_callable_cannot_use_its_own_dataset() -> None:
 
         tx.query(Q, describe=own)
     assert count(ds.construct(Q)) == 3
+
+
+def test_a_describe_callable_cannot_end_or_keep_its_transaction() -> None:
+    ds = describe_data()
+    size = len(ds)
+    quad = sparkles.Quad(
+        sparkles.NamedNode("http://example.org/new"),
+        sparkles.NamedNode("http://example.org/p"),
+        sparkles.Literal("1"),
+    )
+    for request in ("query", "commit", "rollback"):
+        tx = ds.transaction()
+        tx.add(quad)
+        refusals: list[BaseException] = []
+
+        def nested(
+            _: object,
+            tx: Any = tx,
+            request: str = request,
+            refusals: list[BaseException] = refusals,
+        ) -> str:
+            try:
+                tx.query("ASK {}") if request == "query" else getattr(tx, request)()
+            except sparkles.SparklesError as e:
+                refusals.append(e)
+            return COPY
+
+        # the callable hides the refusal, and the query fails all the same
+        with pytest.raises(sparkles.SparklesError, match="cannot use a transaction"):
+            tx.query(Q, describe=nested)
+        assert len(refusals) == 1
+        # the transaction is still open, so this thread cannot write beside it
+        with pytest.raises(sparkles.SparklesError):
+            ds.add(quad)
+        # the failure aborts it although its error was caught
+        with pytest.raises(sparkles.SparklesError):
+            tx.commit()
+        assert len(ds) == size
+    with ds.transaction() as tx:
+        tx.add(quad)
+    assert len(ds) == size + 1
+
+
+def test_a_refused_describe_answer_aborts_its_transaction() -> None:
+    ds = describe_data()
+    size = len(ds)
+    quad = sparkles.Quad(
+        sparkles.NamedNode("http://example.org/new"),
+        sparkles.NamedNode("http://example.org/p"),
+        sparkles.Literal("1"),
+    )
+    tx = ds.transaction()
+    tx.add(quad)
+    with pytest.raises(sparkles.SparklesError, match="deterministic CONSTRUCT"):
+        tx.query(Q, describe=lambda _: "SELECT * { ?s ?p ?o }")
+    with pytest.raises(sparkles.SparklesError):
+        tx.commit()
+    assert len(ds) == size
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs a user signal")
+def test_a_handled_signal_does_not_repeat_a_describe_callable() -> None:
+    ds = describe_data()
+    calls: list[object] = []
+    handled: list[int] = []
+
+    def signals(resource: object) -> str:
+        calls.append(resource)
+        os.kill(os.getpid(), signal.SIGUSR1)
+        # long enough for the main thread to run the signal's handler
+        time.sleep(0.3)
+        return COPY
+
+    previous = signal.signal(signal.SIGUSR1, lambda number, _: handled.append(number))
+    try:
+        assert count(ds.construct(Q, describe=signals)) == 1
+        assert len(calls) == 1
+        assert count(ds.prepare(Q).construct(describe=signals)) == 1
+        assert len(calls) == 2
+    finally:
+        signal.signal(signal.SIGUSR1, previous)
+    assert len(handled) == 2
 
 
 def test_cancellation_and_ctrl_c_reach_a_describe_callable() -> None:

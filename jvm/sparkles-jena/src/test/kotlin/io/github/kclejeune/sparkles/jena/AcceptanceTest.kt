@@ -22,6 +22,7 @@ import org.apache.jena.riot.RDFDataMgr
 import org.apache.jena.sparql.JenaTransactionException
 import org.apache.jena.sparql.core.Quad
 import org.apache.jena.sparql.core.Transactional.Promote
+import org.apache.jena.sparql.core.describe.DescribeBNodeClosure
 import org.apache.jena.sparql.core.describe.DescribeHandler
 import org.apache.jena.sparql.core.describe.DescribeHandlerRegistry
 import org.apache.jena.sparql.exec.QueryExec
@@ -197,6 +198,49 @@ class AcceptanceTest {
                 val predicates = g.find().asSequence().map { it.predicate.uri.substringAfterLast('/') }.toSet()
                 assertEquals(setOf("q", "before", "after"), predicates)
             }
+        } finally {
+            registry.clear()
+            saved.forEach { registry.add(it) }
+        }
+    }
+
+    /** A subclass of Jena's default handler runs, and a failing finish() does not skip the others. */
+    @Test
+    fun a5_describe_subclass_and_failing_finish() {
+        val finished = mutableListOf<String>()
+        class Own(private val name: String, private val fails: Boolean) : DescribeBNodeClosure() {
+            private var model: Model? = null
+            override fun start(accumulateResultModel: Model, qContext: Context) { model = accumulateResultModel }
+            override fun describe(resource: Resource) {
+                model!!.add(resource, model!!.createProperty("http://example/$name"), "marked")
+            }
+            override fun finish() {
+                finished.add(name)
+                if (fails) throw IllegalStateException(name)
+            }
+        }
+        val registry = DescribeHandlerRegistry.get()
+        val saved = registry.handlers().asSequence().toList()
+        fun describe(dsg: DatasetGraphSparkles) = Txn.calculateRead(dsg) {
+            QueryExec.dataset(dsg).query("DESCRIBE <http://example/b>").describe()
+                .find().asSequence().map { it.predicate.uri.substringAfterLast('/') }.toSet()
+        }
+        try {
+            val dsg = memory()
+            dsg.load(ByteArrayInputStream("<http://example/b> <http://example/q> 1 .".toByteArray()), Lang.TTL)
+            registry.clear()
+            registry.add { Own("one", false) }
+            DescribeSparkles.register()
+            assertEquals(setOf("q", "one"), describe(dsg))
+            finished.clear()
+            registry.clear()
+            registry.add { Own("one", true) }
+            registry.add { Own("two", true) }
+            registry.add { Own("three", false) }
+            DescribeSparkles.register()
+            val error = assertThrows(IllegalStateException::class.java) { describe(dsg) }
+            assertEquals(1, error.suppressed.size)
+            assertEquals(setOf("one", "two", "three"), finished.toSet())
         } finally {
             registry.clear()
             saved.forEach { registry.add(it) }

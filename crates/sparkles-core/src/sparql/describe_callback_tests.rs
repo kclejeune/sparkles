@@ -298,3 +298,138 @@ fn a_deep_callback_query_gets_the_stack_it_needs() {
         .join()
         .unwrap();
 }
+
+/// Every refusal of a callback's result aborts the write transaction around the query,
+/// also when the application drops the query's error and commits.
+#[test]
+fn a_refused_callback_result_aborts_the_enclosing_transaction() {
+    let store = store();
+    let texts = [
+        "SELECT * { ?s ?p ?o }".to_string(),
+        "CONSTRUCT { broken".to_string(),
+        "CONSTRUCT { ?resource <urn:r> ?r } WHERE { BIND(RAND() AS ?r) }".to_string(),
+        // The memory of the text's algebra is refused.
+        format!("{COPY} #{}", "x".repeat(900_000)),
+    ];
+    for text in texts {
+        let mut txn = store.write();
+        let mut term = |iri: &str| {
+            let iri = oxrdf::NamedNode::new_unchecked(iri);
+            txn.intern(&iri.into()).unwrap()
+        };
+        let (s, p) = (term("urn:pending"), term("urn:p"));
+        txn.insert([s, p, s, Id::DEFAULT_GRAPH]).unwrap();
+        let shown = text[..40.min(text.len())].to_owned();
+        let mut opts = options(move |_, _| Ok(text.clone()));
+        opts.max_memory_bytes = Some(16 << 20);
+        let refused = query(Arc::new(txn.view()), DESCRIBE, &opts);
+        assert!(refused.is_err(), "{shown}");
+        assert!(txn.commit().is_err(), "{shown}");
+        assert_eq!(store.snapshot().len(), 3, "{shown}");
+    }
+    // A good answer leaves the transaction alone.
+    let txn = store.write();
+    let opts = options(|_, _| Ok(COPY.into()));
+    query(Arc::new(txn.view()), DESCRIBE, &opts).unwrap();
+    txn.commit().unwrap();
+}
+
+/// The query's context knows the extensions of its own pattern only, so a handler's query
+/// that calls one is refused before it runs.
+#[test]
+fn a_callback_query_may_not_call_a_registered_extension() {
+    use crate::sparql::extensions::{
+        ExtensionRegistry, ScalarDescriptor, ScalarFunction, ScalarResult,
+    };
+    struct Counts(Arc<AtomicUsize>);
+    impl ScalarFunction for Counts {
+        fn call(&self, _: &ScalarContext<'_>, _: &[Term]) -> ScalarResult {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(ScalarError::Execution("fatal".into()))
+        }
+    }
+    let store = store();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = ExtensionRegistry::builder();
+    registry
+        .register_scalar(ScalarDescriptor::new("urn:scalar", 0..=1, Counts(calls.clone())).unwrap())
+        .unwrap();
+    let registry = registry.build();
+    for body in [
+        "?resource <urn:p> ?o BIND(<urn:scalar>(?o) AS ?x)",
+        "?resource <urn:p> ?o FILTER EXISTS { ?s ?p ?o FILTER(<urn:scalar>(?o)) }",
+    ] {
+        let text = format!("CONSTRUCT {{ ?resource <urn:copy> ?o }} WHERE {{ {body} }}");
+        let mut opts = options(move |_, _| Ok(text.clone()));
+        opts.extensions = Some(registry.clone());
+        both_fail(&store, &opts, says("cannot call a registered extension"));
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    // The registry itself is no obstacle.
+    let mut opts = options(|_, _| Ok(COPY.into()));
+    opts.extensions = Some(registry);
+    assert_eq!(eager(&store, DESCRIBE, &opts).unwrap().len(), 3);
+}
+
+/// The lookup of a stored query is not a handler, so an application's handler always runs
+/// inside the callback boundary, and it takes the place of the stored query.
+#[test]
+fn an_applications_handler_replaces_the_stored_query() {
+    let store = store();
+    let mode = DescribeMode::parse("query:test").unwrap();
+    let handler = |predicate: &str| {
+        let text = format!("CONSTRUCT {{ ?resource <{predicate}> 1 }} WHERE {{}}");
+        let query = crate::sparql::parse_query(&text, None, &[]).unwrap();
+        StoredHandler::new("query:test".into(), query)
+    };
+    let mut opts = QueryOptions {
+        stored_describe: Some(StoredDescribe::new(move || handler("urn:stored"))),
+        ..Default::default()
+    };
+    opts.describe.mode = mode;
+    let got = eager(&store, DESCRIBE, &opts).unwrap();
+    assert!(got.iter().all(|t| t.contains("urn:stored")), "{got:?}");
+    assert_eq!(streamed(&store, DESCRIBE, &opts).unwrap(), got);
+    opts.describe_handler = Some(Arc::new(handler("urn:given").unwrap()));
+    let got = eager(&store, DESCRIBE, &opts).unwrap();
+    assert_eq!(got.len(), 3);
+    assert!(got.iter().all(|t| t.contains("urn:given")), "{got:?}");
+    assert_eq!(streamed(&store, DESCRIBE, &opts).unwrap(), got);
+}
+
+#[test]
+fn a_callbacks_input_has_a_byte_ceiling() {
+    let ctx = Ctx::new(store().snapshot());
+    let resource = |len: usize| {
+        let iri = oxrdf::NamedNode::new_unchecked(format!("urn:{}", "x".repeat(len)));
+        ctx.try_intern_term(&iri.into()).unwrap()
+    };
+    let credit = ctx.charge(0).unwrap();
+    assert!(
+        handler_input(&ctx, resource(1000), &credit)
+            .unwrap()
+            .is_some()
+    );
+    let error = handler_input(&ctx, resource(MAX_BATCH_BYTES as usize), &credit).unwrap_err();
+    assert!(error.to_string().contains("byte ceiling"), "{error}");
+}
+
+#[test]
+fn the_names_of_a_callbacks_variables_stay_charged() {
+    let ctx = Ctx::new(store().snapshot());
+    ctx.var("resource");
+    let before = ctx.live_bytes();
+    for i in 1..=3u64 {
+        let first = ctx.nvars();
+        ctx.var(&format!("{i}{}", "x".repeat(10_000)));
+        ctx.retain_var_names(first, ctx.charge(50_000).unwrap())
+            .unwrap();
+        let held = ctx.live_bytes() - before;
+        assert!((i * 10_000..i * 11_000).contains(&held), "{held}");
+    }
+    // Names the context already has cost nothing more.
+    let held = ctx.live_bytes();
+    ctx.retain_var_names(ctx.nvars(), ctx.charge(50_000).unwrap())
+        .unwrap();
+    assert_eq!(ctx.live_bytes(), held);
+}

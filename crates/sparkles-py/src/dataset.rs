@@ -24,6 +24,7 @@ use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
 use sparkles::store::{Store, StoreOptions};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -453,11 +454,7 @@ impl PyDataset {
         apply_defaults(py, &ds, &mut opts, &args)?;
         // a query may run again (interrupt::run_again), with the cancellation flag of
         // each attempt unless the caller passed a token
-        let token = args
-            .cancel
-            .as_ref()
-            .is_some_and(|t| !t.is_none())
-            .then(|| opts.cancel.clone().unwrap_or_default());
+        let token = one_attempt(&args, &opts);
         let query = query.to_string();
         let r = interrupt::run_again(py, token, move |flag| {
             let mut opts = opts.clone();
@@ -466,6 +463,14 @@ impl PyDataset {
         })?;
         result_to_py(py, r, want)
     }
+}
+
+/// The cancellation flag of a query that may run only once: the caller's token, or a new
+/// flag when the query calls back into the application, which would see a second attempt.
+/// `None` lets [`interrupt::run_again`] repeat it.
+pub(crate) fn one_attempt(args: &QueryArgs<'_>, opts: &QueryOptions) -> Option<Arc<AtomicBool>> {
+    let token = args.cancel.as_ref().is_some_and(|t| !t.is_none());
+    (token || opts.describe_handler.is_some()).then(|| opts.cancel.clone().unwrap_or_default())
 }
 
 /// Resolve the same selector with this attempt's cancellation and deadline

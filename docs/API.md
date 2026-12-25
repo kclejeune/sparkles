@@ -4225,7 +4225,9 @@ ds.construct("DESCRIBE <http://example.org/a>", describe={"handler": links, "max
 
 Sparkles calls a Rust or Python callback once for each resource, under the query's budgets.
 An error, a panic or an exception fails the query, and so does any operation on the dataset
-that the query reads. Inside a transaction the failure also aborts the transaction. The
+that the query reads, also when the callback catches the refusal. The query it returns
+cannot call a [registered extension](specs/P03-query-extensions.md). Inside a transaction the
+failure also aborts the transaction. A Python callback cannot use a transaction. The
 message names the type of a Python exception and leaves out its text. Cancellation and the
 timeout take effect when the callback returns.
 

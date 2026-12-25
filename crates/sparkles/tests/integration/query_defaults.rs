@@ -138,7 +138,9 @@ fn describe_follows_the_setting_unless_the_caller_sets_it() {
 /// A request may name a stored handler, and an application's own handler stays in place.
 #[test]
 fn a_request_selects_a_describe_handler() {
-    use sparkles::sparql::describe::{CallbackHandler, DescribeMode, DescribeOptions};
+    use sparkles::sparql::describe::{
+        CallbackHandler, DescribeMode, DescribeOptions, StoredHandler,
+    };
     let ds = Dataset::memory();
     ds.load_str("<urn:a> <urn:p> 1 ; <urn:q> 2 .", RdfFormat::Turtle)
         .unwrap();
@@ -173,7 +175,7 @@ fn a_request_selects_a_describe_handler() {
     assert!(answer(&bare).contains("urn:q-copy"));
     opts.describe = mode("cbd");
     ds.select_describe_handler(&mut opts);
-    assert!(opts.describe_handler.is_none());
+    assert!(opts.stored_describe.is_none());
     assert_eq!(answer(&opts).lines().count(), 2);
     let handler = CallbackHandler::new("own", Vec::new(), |_, _| {
         Ok("CONSTRUCT { ?resource a <urn:Own> } WHERE {}".into())
@@ -183,6 +185,22 @@ fn a_request_selects_a_describe_handler() {
     opts.describe_handler = Some(std::sync::Arc::new(handler));
     ds.select_describe_handler(&mut opts);
     assert!(answer(&opts).contains("urn:Own"));
+    // A checked query of the application needs no entry in the catalog, and one with the
+    // name of an entry takes its place.
+    for name in ["query:absent", "query:q"] {
+        let text = "CONSTRUCT { ?resource a <urn:Given> } WHERE {}";
+        let query = sparkles::sparql::parse_query(text, None, &[]).unwrap();
+        let handler = StoredHandler::new(name.into(), query).unwrap();
+        let given = QueryOptions {
+            describe: mode(name),
+            describe_handler: Some(std::sync::Arc::new(handler)),
+            ..Default::default()
+        };
+        assert!(answer(&given).contains("urn:Given"), "{name}");
+        let mut selected = given.clone();
+        ds.select_describe_handler(&mut selected);
+        assert!(answer(&selected).contains("urn:Given"), "{name}");
+    }
 }
 
 /// One inference view per reasoning mode chooses what a query reads: the materialized

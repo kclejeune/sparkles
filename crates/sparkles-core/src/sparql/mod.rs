@@ -228,7 +228,11 @@ pub struct QueryOptions {
     pub outbound_budget: Option<Arc<crate::outbound::RequestBudget>>,
     /// How DESCRIBE describes a resource (see [`describe`]).
     pub describe: describe::DescribeOptions,
+    /// The application's handler for a `query:NAME` mode. It takes the place of a stored
+    /// query of the dataset with that name.
     pub describe_handler: Option<Arc<dyn describe::DescribeHandler>>,
+    #[doc(hidden)]
+    pub stored_describe: Option<describe::StoredDescribe>,
     /// The count of rows produced that [`max_rows_produced`](Self::max_rows_produced)
     /// limits (`None`: a new one), shared by several queries that count as one request,
     /// such as the fetch groups of one GraphQL request.
@@ -1369,6 +1373,7 @@ fn make_ctx_input_policy(
     ctx.views = opts.views.clone();
     ctx.extensions = opts.extensions.clone();
     ctx.describe_handler = opts.describe_handler.clone();
+    ctx.stored_describe = opts.stored_describe.clone();
     ctx.typed_path_limits = opts.typed_path_limits;
     if let Some(s) = &opts.service_scope {
         ctx.service_scope = s.clone();

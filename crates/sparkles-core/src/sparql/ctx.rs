@@ -1329,6 +1329,8 @@ pub struct Ctx {
     pub(super) typed_path_limits: bool,
     pub extensions: Option<Arc<super::extensions::ExtensionRegistry>>,
     pub describe_handler: Option<Arc<dyn super::describe::DescribeHandler>>,
+    /// the dataset's stored query for a `query:NAME` mode without an application's handler
+    pub(crate) stored_describe: Option<super::describe::StoredDescribe>,
     /// what query-time reasoning derived for this query (see [`super::reasoning`])
     pub reasoning: Option<Arc<super::reasoning::Applied>>,
     /// DESCRIBE continues the WHERE session as its graph walk reaches new resources.
@@ -2044,6 +2046,7 @@ impl Ctx {
             typed_path_limits: false,
             extensions: None,
             describe_handler: None,
+            stored_describe: None,
             extension_failure: Default::default(),
             calls_extensions: false,
             callback_bnodes: Default::default(),
@@ -2193,20 +2196,16 @@ impl Ctx {
         self.extension_ancestors = super::extensions::captured_ancestors();
     }
 
-    /// Prepare a DESCRIBE that runs a handler. Its queries are not cached. A handler
-    /// never adds a call to the query's own pattern, so `calls_extensions`, which turns
-    /// optimizations off, keeps what [`configure_extensions`](Self::configure_extensions)
+    /// Prepare a DESCRIBE that runs a handler. Its queries are not cached. A handler's
+    /// query may not call an extension, so `calls_extensions`, which turns optimizations
+    /// off, keeps what [`configure_extensions`](Self::configure_extensions)
     /// found, and the DESCRIBE reads the failure of a callback itself.
     pub(crate) fn configure_describe(&mut self, mode: &super::describe::DescribeMode) {
-        let Some(handler) = &self.describe_handler else {
-            return;
-        };
         if !matches!(mode, super::describe::DescribeMode::Query(_)) {
             return;
         }
-        let engine_owned = handler.reads_dataset();
         self.use_cache = false;
-        if !engine_owned && self.extension_failure.is_none() {
+        if self.describe_handler.is_some() && self.extension_failure.is_none() {
             self.capture_callback_owners();
         }
     }
@@ -3934,6 +3933,23 @@ impl Ctx {
 
     pub fn nvars(&self) -> usize {
         self.var_names.read().len()
+    }
+
+    /// Make `held` the charge of the variable names from number `first` on, with the
+    /// spare capacity that their vector grows by, for the rest of the query.
+    pub(super) fn retain_var_names(&self, first: usize, held: Charge<'_>) -> Result<()> {
+        let bytes = {
+            let names = self.var_names.read();
+            names.iter().skip(first).fold(0u64, |n, name| {
+                n.saturating_add((2 * size_of::<String>() + name.capacity()) as u64)
+            })
+        };
+        held.resize(bytes)?;
+        if bytes > 0 {
+            // The names belong to the context and are released with it.
+            std::mem::forget(held);
+        }
+        Ok(())
     }
 
     // ---------------------------------------------------------------- terms ------

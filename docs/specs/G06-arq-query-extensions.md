@@ -1028,14 +1028,19 @@ read and never supplies triples of its own.
 
 **Failures.** A callback runs inside the boundary of [P03](P03-query-extensions.md). A
 panic, an error or an operation on the dataset that the query reads fails the query, also
-when the callback catches the refusal. Inside a write transaction such a failure aborts the
-transaction. Cancellation and the deadline are checked before and after each call and take
+when the callback catches the refusal. So does a result that the engine refuses, such as a
+text that is no local, deterministic CONSTRUCT, calls a registered extension or exceeds the
+memory limit. Inside a write transaction each of these aborts the transaction. A Python
+query with a callback runs once, also when a signal arrives, since a second attempt would
+repeat the callback's effects. Cancellation and the deadline are checked before and after each call and take
 precedence over the callback's own error. The engine cannot interrupt a callback that is
 running. A Python exception is reported by its type alone, since its text can hold data
 that the caller may not see.
 
 **Memory.** The text of a query is limited to the P03 batch size. The parse is charged by
-the length of the text, and the algebra stays charged while its query runs. A handler that
+the length of the text, and the algebra stays charged while its query runs. The names of
+the query's variables stay charged until the DESCRIBE ends, and a resource whose term
+exceeds the P03 batch size fails the query. A handler that
 returns one shared query for every resource pays for the check and the charge once.
 
 **Not built.** Node.js has no DESCRIBE callback. It would need a call from the query's
@@ -1046,13 +1051,14 @@ outlive a cancelled one.
 
 The eager executor runs the groups of a large left side on the rayon pool in batches of
 256 and appends each batch in the order in which its keys first appeared. The rows and
-their order are those of a sequential run. A review of the operator found and fixed three
+their order are those of a sequential run. A review of the operator found and fixed these
 defects:
 
 - a deeply nested right side ran on a worker's ordinary stack, which could overflow, and
   now runs on a stack sized for the pattern;
 - workers did not inherit the caller's policy against reading remote tiers;
-- the index that groups the left rows was not charged to the query's memory.
+- the index that groups the left rows, the column vectors of each group's table and the
+  copies its join makes were not charged to the query's memory.
 
 **Tradeoffs.** A batch holds the results of its groups until they are merged, so it needs
 their memory together, where a sequential run needs one group at a time. A query that
