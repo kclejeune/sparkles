@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::index::{Block, ColMask, Key, Perm, pad};
 use crate::store::Chunk;
-use crate::store::tier::LocalOnly;
+use crate::store::tier::{LocalOnly, Policy};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
@@ -4700,7 +4700,7 @@ fn topk_read_keys<'ctx>(
     exact: bool,
     vars: &[VarId],
 ) -> Result<(Materialized<'ctx>, usize)> {
-    topk_read_keys_last(ctx, spec, lo, hi, exact, vars, false).map(|(t, n, _)| (t, n))
+    topk_read_keys_last(ctx, spec, lo, hi, exact, vars, None).map(|(t, n, _)| (t, n))
 }
 
 /// [`topk_read_keys`], with the last row the scan produced before any filter when the
@@ -4713,12 +4713,12 @@ fn topk_read_keys_last<'ctx>(
     hi: crate::index::Key,
     exact: bool,
     vars: &[VarId],
-    local: bool,
+    policy: Option<&Policy>,
 ) -> Result<MorselBest<'ctx>> {
     let mut t = Materialized::empty_fast(ctx, vars, &[])?;
     {
         // Filters and ranking can themselves join parallel work.
-        let _local = local.then(LocalOnly::enter);
+        let _policy = policy.map(Policy::enter);
         scan_into(ctx, &spec.scan, lo, hi, None, &mut t)?;
     }
     let table = &mut t.table;
@@ -5269,10 +5269,10 @@ fn topk_rest_morsels<'ctx>(
     // adjacent in key order, and the scan of one morsel drops them within the morsel,
     // so a morsel can only repeat the previous one's last row, as its first row.
     let mut carried: Option<(usize, [Id; 4])> = None;
-    let local = LocalOnly::active();
-    for (wave, parts) in
-        topk_morsel_waves(&morsels, |m| morsel_best(ctx, spec, vars, &keys, m, local))
-    {
+    let policy = Policy::capture();
+    for (wave, parts) in topk_morsel_waves(&morsels, |m| {
+        morsel_best(ctx, spec, vars, &keys, m, &policy)
+    }) {
         let Some(parts) = parts?.into_iter().collect::<Option<Vec<_>>>() else {
             return Ok(None);
         };
@@ -5383,9 +5383,10 @@ fn morsel_best<'ctx>(
     vars: &[VarId],
     keys: &[(Expr, bool)],
     m: &Morsel,
-    local: bool,
+    policy: &Policy,
 ) -> Result<Option<MorselBest<'ctx>>> {
-    let (mut t, n, last) = topk_read_keys_last(ctx, spec, m.first, m.last, m.exact, vars, local)?;
+    let (mut t, n, last) =
+        topk_read_keys_last(ctx, spec, m.first, m.last, m.exact, vars, Some(policy))?;
     if t.table.is_empty() {
         return Ok(Some((t, n, last)));
     }

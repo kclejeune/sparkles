@@ -37,7 +37,7 @@ use super::query_memory::QueryMemoryLease;
 use super::table::{Materialized, Table, VarId};
 use crate::error::Result;
 use crate::id::Id;
-use crate::store::tier::LocalOnly;
+use crate::store::tier::{LocalOnly, Policy};
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::GraphPattern;
 
@@ -371,9 +371,9 @@ pub(super) fn run(
         scratch.add(slots as u64)?;
         // A worker has neither the stack nor the tier policy of the query's thread.
         let depth = super::depth::pattern_depth(&spec.pattern);
-        let local = LocalOnly::active();
+        let policy = Policy::capture();
         let run = |key: &Vec<Id>| -> Result<GroupResult> {
-            let _local = local.then(LocalOnly::enter);
+            let _policy = policy.enter();
             super::depth::with_stack(depth, || {
                 ctx.with_group_plans(|| {
                     // Without columns until the group has admitted its table.

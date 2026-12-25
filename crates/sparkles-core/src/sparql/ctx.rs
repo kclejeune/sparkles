@@ -2600,6 +2600,15 @@ impl Ctx {
         d.checked_add(paused)
     }
 
+    /// End this query's wait for a cold range when the query itself ends.
+    pub(super) fn tier_wait(&self) -> Option<crate::store::tier::Waiting> {
+        crate::store::tier::Waiter::query(|| crate::store::tier::Waiter {
+            cancel: Some(self.cancel.clone()),
+            cancellation: self.cancellation.clone(),
+            deadline: self.current_deadline(),
+        })
+    }
+
     pub(super) fn enable_cursor_accounting(&mut self) -> Result<()> {
         self.share_batch_credit()
     }

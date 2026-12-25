@@ -6,6 +6,7 @@ use crate::{
     format6::{self, File as Descriptor, Origin, Range, bad},
     formats,
     index::Perm,
+    task::Control,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, OnceLock, Weak},
+    sync::{Arc, LazyLock, OnceLock, Weak, atomic::AtomicBool},
 };
 use uuid::Uuid;
 
@@ -24,7 +25,10 @@ use crate::fsutil::windows::unlink_mapped;
 use std::fs::remove_file as unlink_mapped;
 
 mod cache;
-pub use cache::SegmentTier;
+mod flight;
+pub use cache::{CacheStatus, SegmentTier};
+use flight::Checked;
+pub(crate) use flight::{Policy, Waiter, Waiting};
 
 pub const READER: u32 = 16;
 const LIMIT: u64 = 8192;
@@ -39,6 +43,18 @@ pub trait SegmentBackend: Send + Sync {
     fn create(&self, key: &str, bytes: u64, body: &mut dyn Read) -> Result<String>;
     /// Open the exact version or fail. Never substitute the current version.
     fn get(&self, key: &str, version: &str) -> Result<Box<dyn Read + Send>>;
+    /// [`get`](Self::get) for a download that `cancel` ends early. The caller checks the
+    /// flag between reads, so only a backend that can interrupt a blocked request needs
+    /// its own implementation.
+    fn get_cancellable(
+        &self,
+        key: &str,
+        version: &str,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Box<dyn Read + Send>> {
+        let _ = cancel;
+        self.get(key, version)
+    }
 }
 
 #[derive(Deserialize)]
@@ -161,6 +177,11 @@ pub(super) struct Binding {
 static ROOTS: LazyLock<Mutex<HashMap<PathBuf, Weak<Binding>>>> = LazyLock::new(Default::default);
 
 impl Binding {
+    /// Whether a scheduler transfers what a compaction wrote.
+    pub(super) fn deferred(&self) -> bool {
+        self.tier.deferred()
+    }
+
     pub(super) fn register(root: &Path, tier: &Arc<SegmentTier>) -> Result<Arc<Self>> {
         let root = root.canonicalize()?;
         let mut roots = ROOTS.lock();
@@ -345,6 +366,7 @@ impl LocalOnly {
             }
         }
         let _restore = Restore(LOCAL_ONLY.replace(0));
+        let _waiting = Waiting::enter(None);
         run()
     }
 
@@ -369,12 +391,12 @@ pub fn validation_chunks<I: Sync, T: Send>(
     check: impl Fn(&[I]) -> T + Sync,
 ) -> Vec<T> {
     use rayon::prelude::*;
-    let local = LocalOnly::active();
+    let policy = Policy::capture();
     let run = || {
         items
             .par_chunks(size)
             .map(|chunk| {
-                let _local = local.then(LocalOnly::enter);
+                let _policy = policy.enter();
                 check(chunk)
             })
             .collect()
@@ -460,7 +482,6 @@ pub(super) fn reuse(
     // slot. Neither the data link nor the receipt may re-enter the table.
     let reuse_local = || {
         let _guard = s.local.lock();
-        #[cfg(test)]
         if perm == Perm::Sop {
             store.failpoint("partial-sop-slot");
         }
@@ -481,7 +502,9 @@ pub(super) fn reuse(
         }
         store.require_tier()?;
         install(&dest.join(name).with_extension("tier"), &bytes)?;
-        super::sync_dir(dest.parent().ok_or_else(|| bad("candidate parent"))?)
+        super::sync_dir(dest.parent().ok_or_else(|| bad("candidate parent"))?)?;
+        store.failpoint("tier-receipt-reused");
+        Ok(())
     };
     if store.is_branch() {
         store
@@ -494,23 +517,31 @@ pub(super) fn reuse(
 
 /// Only this phase talks to the backend. Its inputs are immutable metadata
 /// and an already pinned file. It has no store, writer or publication guard.
+/// Cancellation takes effect between two reads of a body and between requests.
 fn upload(
     tier: &SegmentTier,
     perm: Perm,
     r: &Range,
     file: &mut File,
+    control: &Control,
 ) -> Result<(Receipt, Vec<u8>)> {
     allow_remote()?;
+    let cancel = control.cancel.flag();
+    let stop = || control.check().is_err();
     let key = object(&r.dat);
     // Never poison an immutable content-addressed key with a damaged local copy.
-    transfer(file, std::io::sink(), &r.dat)?;
+    transfer(&mut Checked(&mut *file, stop), std::io::sink(), &r.dat)?;
     std::io::Seek::rewind(file)?;
     let _call = BackendCall::enter();
-    let version = tier.backend.create(&key, r.dat.bytes, file)?;
+    let version = tier
+        .backend
+        .create(&key, r.dat.bytes, &mut Checked(&mut *file, stop))?;
     let receipt = Receipt::new(tier.id, perm, r, version)?;
-    let mut body = tier.backend.get(&key, &receipt.version)?;
-    transfer(&mut body, std::io::sink(), &r.dat)?;
-    drop(body);
+    control.check()?;
+    let body = tier
+        .backend
+        .get_cancellable(&key, &receipt.version, &cancel)?;
+    transfer(&mut Checked(body, stop), std::io::sink(), &r.dat)?;
     let bytes = serde_json::to_vec(&receipt).map_err(|_| bad("tier receipt encoding"))?;
     if bytes.len() as u64 > LIMIT {
         return Err(bad("oversize tier receipt"));
@@ -586,7 +617,6 @@ impl Target<'_> {
             return Err(Error::Poisoned);
         }
         let _fence = self.store.lock_branch_publish_fence()?;
-        #[cfg(test)]
         self.store.failpoint("tier-publish-fenced");
         self.check_current()?;
         let _guard = s.local.lock();
@@ -599,6 +629,7 @@ impl Target<'_> {
             return Err(bad("tier source replaced"));
         }
         self.store.require_tier()?;
+        self.store.failpoint("tier-reader-raised");
         let local = path.with_extension("tier");
         if local.try_exists()? {
             if record(&local)? != proof {
@@ -610,7 +641,9 @@ impl Target<'_> {
             install(&local, proof)?;
         }
         super::sync_dir(&self.binding.root)?;
+        self.store.failpoint("tier-receipt-installed");
         unlink_mapped(path)?;
+        self.store.failpoint("tier-data-unlinked");
         let _ = s.evidence.set(Evidence {
             tier: self.binding.tier.clone(),
             receipt,
@@ -684,6 +717,8 @@ impl super::Store {
             }
             let snap = self.snapshot();
             let mut pins = Vec::new();
+            // A cancelled or timed out write leaves the downloads it waits for.
+            let _waiting = Waiting::enter(Some(Arc::new(Waiter::of(opts))));
             for perm in Perm::ALL {
                 if perm != Perm::Spo {
                     snap.perm(perm).pin_for_update(&mut pins, opts)?;
@@ -714,49 +749,159 @@ impl super::Store {
     /// Transfer the current, durably switched `partitioned` base. Each range is
     /// independently retryable. A failure leaves the affected data local.
     pub fn tier_current(&self) -> Result<usize> {
+        self.tier_current_with(&Control::none())
+    }
+
+    /// [`tier_current`](Self::tier_current) with cancellation, a deadline and progress by
+    /// bytes. The ranges transferred before a cancellation stay transferred.
+    pub fn tier_current_with(&self, control: &Control) -> Result<usize> {
         allow_remote()?;
         let Some(binding) = &self.tier_binding else {
             return Err(Error::invalid("no segment tier configured"));
         };
         let snap = self.snapshot();
         let generation = &snap.generation;
-        let Some(d) = generation.meta.directory.as_deref() else {
+        let (Some(d), None) = (
+            generation.meta.directory.as_deref(),
+            tier_blocker(generation),
+        ) else {
             return Ok(0);
         };
-        if generation.linked().is_some() || d.layout.as_ref().is_some_and(|l| !l.runs.is_empty()) {
-            return Ok(0);
-        }
         let target = Target {
             store: self,
             binding,
             generation,
             dir: binding.root.join(&generation.name),
         };
-        let mut count = 0;
-        for perm in Perm::ALL {
-            if perm == Perm::Spo {
-                continue;
+        let mut ranges = Vec::new();
+        for (perm, r) in movable(d) {
+            let path = range_path(&target.dir, perm, r);
+            if path.try_exists()? {
+                ranges.push((perm, r, path));
             }
-            for r in d.permutations.get(perm) {
-                let path = target
-                    .dir
-                    .join(r.owner.stem(perm.name()))
-                    .with_extension("dat");
-                let s = slot(&path);
-                let Some(mut file) = target.pin(&path, &s, perm, r)? else {
-                    continue;
-                };
-                check_metadata(&path, r)?;
-                let (receipt, proof) = upload(&binding.tier, perm, r, &mut file)?;
-                #[cfg(test)]
-                self.failpoint("tier-before-publish");
-                if target.publish(&path, &s, file, receipt, &proof)? {
-                    count += 1;
-                }
+        }
+        let total: u64 = ranges.iter().map(|(_, r, _)| r.dat.bytes).sum();
+        let (mut count, mut bytes) = (0, 0u64);
+        for (i, (perm, r, path)) in ranges.iter().enumerate() {
+            control.check()?;
+            control.progress.report(
+                bytes as f32 / total.max(1) as f32,
+                &format!("transferring range {} of {}", i + 1, ranges.len()),
+            );
+            bytes += r.dat.bytes;
+            let s = slot(path);
+            let Some(mut file) = target.pin(path, &s, *perm, r)? else {
+                continue;
+            };
+            check_metadata(path, r)?;
+            let (receipt, proof) = upload(&binding.tier, *perm, r, &mut file, control)
+                .map_err(|e| control.check().err().unwrap_or(e))?;
+            self.failpoint("tier-before-publish");
+            if target.publish(path, &s, file, receipt, &proof)? {
+                count += 1;
             }
         }
         Ok(count)
     }
+
+    /// What [`tier_current`](Self::tier_current) has transferred of the current generation
+    /// and what it still can. It looks at the generation's directory and never contacts
+    /// the backend.
+    pub fn tier_status(&self) -> Result<TierStatus> {
+        let snap = self.snapshot();
+        let generation = &snap.generation;
+        let mut status = TierStatus {
+            generation: generation.name.clone(),
+            blocker: tier_blocker(generation),
+            ..Default::default()
+        };
+        let Some(binding) = &self.tier_binding else {
+            status.blocker = Some(match self.root() {
+                None => TierBlocker::Memory,
+                Some(_) => TierBlocker::Unconfigured,
+            });
+            return Ok(status);
+        };
+        let (Some(d), None) = (generation.meta.directory.as_deref(), status.blocker) else {
+            return Ok(status);
+        };
+        let dir = binding.root.join(&generation.name);
+        for (perm, r) in movable(d) {
+            if range_path(&dir, perm, r).try_exists()? {
+                status.pending_ranges += 1;
+                status.pending_bytes += r.dat.bytes;
+            } else {
+                status.tiered_ranges += 1;
+                status.tiered_bytes += r.dat.bytes;
+            }
+        }
+        Ok(status)
+    }
+}
+
+/// Why the current generation has nothing to transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TierBlocker {
+    /// The store has no segment tier.
+    Unconfigured,
+    /// The store is in memory.
+    Memory,
+    /// The generation is not in the `partitioned` format. Its next compaction in that
+    /// format makes it transferable.
+    Format,
+    /// The branch reads its parent's base, which the parent transfers.
+    Linked,
+    /// The generation holds LSM runs that a fold has yet to merge.
+    Runs,
+}
+
+impl TierBlocker {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::Memory => "memory",
+            Self::Format => "format",
+            Self::Linked => "linked",
+            Self::Runs => "runs",
+        }
+    }
+}
+
+/// The transfer state of one store's current generation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TierStatus {
+    pub generation: String,
+    /// `None` when the generation's ranges can move.
+    pub blocker: Option<TierBlocker>,
+    pub tiered_ranges: u64,
+    pub tiered_bytes: u64,
+    pub pending_ranges: u64,
+    pub pending_bytes: u64,
+}
+
+fn tier_blocker(generation: &super::Generation) -> Option<TierBlocker> {
+    let Some(d) = generation.meta.directory.as_deref() else {
+        return Some(TierBlocker::Format);
+    };
+    if generation.linked().is_some() {
+        return Some(TierBlocker::Linked);
+    }
+    d.layout
+        .as_ref()
+        .is_some_and(|l| !l.runs.is_empty())
+        .then_some(TierBlocker::Runs)
+}
+
+/// The ranges that may leave the local directory. SPO always stays.
+fn movable(d: &format6::Directory) -> impl Iterator<Item = (Perm, &Range)> {
+    Perm::ALL
+        .into_iter()
+        .filter(|&p| p != Perm::Spo)
+        .flat_map(move |p| d.permutations.get(p).iter().map(move |r| (p, r)))
+}
+
+fn range_path(dir: &Path, perm: Perm, r: &Range) -> PathBuf {
+    dir.join(r.owner.stem(perm.name())).with_extension("dat")
 }
 
 #[cfg(test)]

@@ -3014,9 +3014,9 @@ impl WarmColumns<'_> {
         const MIN_SEGMENTS: usize = 32;
         let whole = self.work.len() - self.segments;
         if self.eligible && (whole >= MIN_COLUMNS || self.segments >= MIN_SEGMENTS) {
-            let local = crate::store::tier::LocalOnly::active();
+            let policy = crate::store::tier::Policy::capture();
             let decode = |&(b, c, seg): &(usize, u8, u32)| -> Result<()> {
-                let _local = local.then(crate::store::tier::LocalOnly::enter);
+                let _policy = policy.enter();
                 check()?;
                 // Only check errors propagate: an advisory decode error remains
                 // for the consuming reader to encounter if it needs this column.

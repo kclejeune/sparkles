@@ -1,6 +1,13 @@
 //! The cache stays exclusively locked until the last store,
 //! snapshot or in-flight fill releases this backend.
-use super::*;
+use super::{
+    flight::{Checked, Flight, Outcome, TIERS, Waiter},
+    *,
+};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,12 +26,74 @@ pub struct SegmentTier {
     _legacy_lock: File,
     capacity: u64,
     cache: Mutex<Cache>,
+    deferred: AtomicBool,
+    fills: AtomicU64,
+    cancelled: AtomicU64,
+    failed: AtomicU64,
+    #[cfg(any(test, feature = "failpoints"))]
+    hooks: Mutex<HashMap<&'static str, CacheHook>>,
 }
+
+#[cfg(any(test, feature = "failpoints"))]
+type CacheHook = Arc<dyn Fn() + Send + Sync>;
+
+/// A cache file that a reader uses or waits for. The gate serializes local verification,
+/// and the download it names runs without the gate.
+#[derive(Default)]
+struct Entry(Mutex<Option<Arc<Flight>>>);
 
 #[derive(Default)]
 struct Cache {
-    keys: HashMap<String, Weak<Mutex<()>>>,
+    keys: HashMap<String, Weak<Entry>>,
     reserved: u64,
+}
+
+/// What a segment cache holds, and what its downloads came to since it was opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheStatus {
+    pub backend: Uuid,
+    pub capacity_bytes: u64,
+    pub used_bytes: u64,
+    /// The bytes of the downloads in progress.
+    pub reserved_bytes: u64,
+    pub files: u64,
+    /// Downloads begun.
+    pub fills: u64,
+    /// Downloads that stopped because every reader had left.
+    pub cancelled: u64,
+    pub failed: u64,
+}
+
+/// Room held for one download.
+struct Reservation {
+    tier: Arc<SegmentTier>,
+    bytes: u64,
+}
+
+impl Reservation {
+    /// Give the room to the finished file under one lock, so that no other download can
+    /// take it in between.
+    fn persist(mut self, file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+        let bytes = std::mem::take(&mut self.bytes);
+        let mut cache = self.tier.cache.lock();
+        cache.reserved -= bytes;
+        file.persist_noclobber(path).map_err(|e| e.error)?;
+        super::super::sync_dir(&self.tier.root)
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.tier.cache.lock().reserved -= self.bytes;
+        }
+    }
+}
+
+impl Drop for SegmentTier {
+    fn drop(&mut self) {
+        TIERS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl std::fmt::Debug for SegmentTier {
@@ -121,6 +190,7 @@ impl SegmentTier {
                 fs::remove_file(file.path())?;
             }
         }
+        TIERS.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(Self {
             backend,
             id,
@@ -130,7 +200,65 @@ impl SegmentTier {
             _legacy_lock: legacy_lock,
             capacity,
             cache: Mutex::default(),
+            deferred: AtomicBool::new(false),
+            fills: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            #[cfg(any(test, feature = "failpoints"))]
+            hooks: Mutex::default(),
         }))
+    }
+
+    /// Run `hook` whenever a download reaches the point `name`.
+    #[cfg(any(test, feature = "failpoints"))]
+    #[doc(hidden)]
+    pub fn set_failpoint(&self, name: &'static str, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.hooks.lock().insert(name, hook);
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    fn failpoint(&self, name: &'static str) {
+        let hook = self.hooks.lock().get(name).cloned();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Leave transfers to a scheduler that calls
+    /// [`Store::tier_current_with`](crate::store::Store::tier_current_with). A compaction
+    /// then returns without transferring what it wrote.
+    pub fn defer_transfers(&self) {
+        self.deferred.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn deferred(&self) -> bool {
+        self.deferred.load(Ordering::Relaxed)
+    }
+
+    /// The cache's use. It reads the cache directory and never contacts the backend.
+    pub fn status(&self) -> Result<CacheStatus> {
+        let (mut files, mut used_bytes) = (0, 0u64);
+        for f in fs::read_dir(&self.root)? {
+            let f = f?;
+            if !entry(&f.file_name().to_string_lossy()) {
+                continue;
+            }
+            // an eviction can remove a file between the listing and here
+            if let Ok(md) = f.path().symlink_metadata() {
+                files += 1;
+                used_bytes = used_bytes.saturating_add(md.len());
+            }
+        }
+        Ok(CacheStatus {
+            backend: self.id,
+            capacity_bytes: self.capacity,
+            used_bytes,
+            reserved_bytes: self.cache.lock().reserved,
+            files,
+            fills: self.fills.load(Ordering::Relaxed),
+            cancelled: self.cancelled.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+        })
     }
 
     /// Remove idle cache names. A live mmap continues to own the old inode.
@@ -180,8 +308,11 @@ impl SegmentTier {
         Ok(())
     }
 
+    /// Run `use_file` on a verified copy, downloading it first when the cache lacks it.
+    /// Readers of the same file share one download, and each stops waiting when its own
+    /// [`Waiter`] ends.
     pub(super) fn with_file<T>(
-        &self,
+        self: &Arc<Self>,
         receipt: &Receipt,
         no_wait: bool,
         use_file: impl FnOnce(&Path) -> Result<T>,
@@ -192,71 +323,163 @@ impl SegmentTier {
         }
         let name = format!("{}-{}.dat", dat.sha256, dat.bytes);
         let path = self.root.join(&name);
-        let gate = {
+        // The strong entry keeps the file from eviction until `use_file` returns.
+        let entry = {
             let mut cache = self.cache.lock();
             if cache.keys.len() >= cache.keys.capacity() {
                 cache.keys.retain(|_, v| v.strong_count() != 0);
             }
             let weak = cache.keys.entry(name).or_default();
             weak.upgrade().unwrap_or_else(|| {
-                let lock = Arc::new(Mutex::new(()));
-                *weak = Arc::downgrade(&lock);
-                lock
+                let new = Arc::new(Entry::default());
+                *weak = Arc::downgrade(&new);
+                new
             })
         };
-        // A backend can probe writer admission from inside get(). Its
-        // no-wait pins must never queue behind the very fill it is serving.
-        let _fill = if no_wait {
-            gate.try_lock().ok_or(Error::WriterBusy)?
-        } else if LocalOnly::active() {
-            gate.try_lock().ok_or_else(|| {
-                Error::invalid("cold range fill in progress during local-only operation")
-            })?
-        } else {
-            gate.lock()
-        };
-        match path.symlink_metadata() {
-            Ok(md) => {
-                if !md.is_file() {
-                    return Err(bad("non-file segment cache entry"));
+        let busy = || Error::invalid("cold range fill in progress during local-only operation");
+        let waiter = Waiter::current();
+        loop {
+            // A backend can probe writer admission from inside get(). Its
+            // no-wait pins must never queue behind the very fill it is serving.
+            let mut gate = if no_wait {
+                entry.0.try_lock().ok_or(Error::WriterBusy)?
+            } else if LocalOnly::active() {
+                entry.0.try_lock().ok_or_else(busy)?
+            } else {
+                entry.0.lock()
+            };
+            if let Some(flight) = gate.clone()
+                && !flight.ended()
+            {
+                if no_wait {
+                    return Err(Error::WriterBusy);
                 }
-                if md.len() == dat.bytes && Descriptor::read(&path, || Ok(()))? == *dat {
+                if LocalOnly::active() {
+                    return Err(busy());
+                }
+                drop(gate);
+                if let Some(seat) = flight.join() {
+                    seat.wait(waiter.as_deref())?;
                     return use_file(&path);
                 }
-                unlink_mapped(&path)?;
+                flight.settle(waiter.as_deref())?;
+                continue;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+            *gate = None;
+            match path.symlink_metadata() {
+                Ok(md) => {
+                    if !md.is_file() {
+                        return Err(bad("non-file segment cache entry"));
+                    }
+                    if md.len() == dat.bytes && Descriptor::read(&path, || Ok(()))? == *dat {
+                        return use_file(&path);
+                    }
+                    unlink_mapped(&path)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+            // The outer fill may be for another permutation with a different gate.
+            if no_wait && IN_BACKEND.get() {
+                return Err(Error::WriterBusy);
+            }
+            if let Some(w) = &waiter {
+                w.check()?;
+            }
+            let (flight, seat) = Flight::start();
+            self.fill(receipt, path.clone(), entry.clone(), flight.clone())?;
+            *gate = Some(flight);
+            drop(gate);
+            seat.wait(waiter.as_deref())?;
+            return use_file(&path);
         }
-        // The outer fill may be for another permutation with a different gate.
-        if no_wait && IN_BACKEND.get() {
-            return Err(Error::WriterBusy);
-        }
+    }
+
+    /// Reserve room for the file and download it on a thread of its own.
+    fn fill(
+        self: &Arc<Self>,
+        receipt: &Receipt,
+        path: PathBuf,
+        entry: Arc<Entry>,
+        flight: Arc<Flight>,
+    ) -> Result<()> {
+        let dat = receipt.dat.clone();
+        let version = receipt.version.clone();
         {
             let mut cache = self.cache.lock();
             allow_remote()?;
             self.make_room(&cache, dat.bytes)?;
             cache.reserved += dat.bytes;
         }
-        let result: Result<tempfile::NamedTempFile> = (|| {
-            let mut tmp = tempfile::Builder::new()
-                .prefix(".tier-")
-                .suffix(".tmp")
-                .tempfile_in(&self.root)?;
-            let _call = BackendCall::enter();
-            let mut remote = self.backend.get(&object(dat), &receipt.version)?;
-            transfer(&mut remote, &mut tmp, dat)?;
-            tmp.as_file().sync_all()?;
-            Ok(tmp)
-        })();
+        let room = Reservation {
+            tier: self.clone(),
+            bytes: dat.bytes,
+        };
+        self.fills.fetch_add(1, Ordering::Relaxed);
+        std::thread::Builder::new()
+            .name("sparkles-segment-fill".into())
+            .spawn(move || {
+                crate::threads::started();
+                let tier = room.tier.clone();
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    tier.download(&dat, &version, &path, room, &flight)
+                }));
+                let outcome = match result {
+                    Ok(Ok(())) => Outcome::Done,
+                    _ if flight.cancelled() => Outcome::Cancelled,
+                    Ok(Err(e)) => {
+                        let message = e.to_string();
+                        Outcome::Failed(Some(e), message)
+                    }
+                    Err(payload) => Outcome::Panicked(Some(payload)),
+                };
+                match &outcome {
+                    Outcome::Done => (),
+                    Outcome::Cancelled => {
+                        tier.cancelled.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        tier.failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                // A reader that sees the outcome may evict the file, or drop the cache
+                // and open its directory again.
+                drop((entry, tier));
+                flight.finish(outcome);
+            })?;
+        Ok(())
+    }
+
+    fn download(
+        &self,
+        dat: &Descriptor,
+        version: &str,
+        path: &Path,
+        room: Reservation,
+        flight: &Flight,
+    ) -> Result<()> {
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".tier-")
+            .suffix(".tmp")
+            .tempfile_in(&self.root)?;
         {
-            let mut cache = self.cache.lock();
-            cache.reserved -= dat.bytes;
-            let tmp: tempfile::NamedTempFile = result?;
-            tmp.persist_noclobber(&path).map_err(|e| e.error)?;
-            super::super::sync_dir(&self.root)?;
+            let _call = BackendCall::enter();
+            let remote =
+                self.backend
+                    .get_cancellable(&object(dat), version, flight.cancel_flag())?;
+            let mut remote = Checked(remote, || flight.cancelled());
+            transfer(&mut remote, &mut tmp, dat)?;
         }
-        use_file(&path)
+        tmp.as_file().sync_all()?;
+        #[cfg(any(test, feature = "failpoints"))]
+        self.failpoint("tier-cache-staged");
+        if flight.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        room.persist(tmp, path)?;
+        #[cfg(any(test, feature = "failpoints"))]
+        self.failpoint("tier-cache-installed");
+        Ok(())
     }
 }
 
@@ -306,6 +529,177 @@ mod tests {
             seg: dat,
             version: "pinned".to_string(),
         }
+    }
+
+    /// Serves the bytes once `open` is set, and stops when the download is cancelled.
+    struct Held {
+        id: Uuid,
+        open: Arc<AtomicBool>,
+        gets: AtomicUsize,
+    }
+
+    struct HeldBody {
+        open: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+        data: &'static [u8],
+    }
+
+    impl Read for HeldBody {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            while !self.open.load(SeqCst) {
+                if self.cancel.load(SeqCst) {
+                    return Err(std::io::Error::other("interrupted"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            self.data.read(buf)
+        }
+    }
+
+    impl SegmentBackend for Held {
+        fn id(&self) -> Uuid {
+            self.id
+        }
+        fn create(&self, _: &str, _: u64, _: &mut dyn Read) -> Result<String> {
+            unreachable!()
+        }
+        fn get(&self, _: &str, _: &str) -> Result<Box<dyn Read + Send>> {
+            unreachable!("a cache fill passes its cancellation flag")
+        }
+        fn get_cancellable(
+            &self,
+            _: &str,
+            _: &str,
+            cancel: &Arc<AtomicBool>,
+        ) -> Result<Box<dyn Read + Send>> {
+            self.gets.fetch_add(1, SeqCst);
+            Ok(Box::new(HeldBody {
+                open: self.open.clone(),
+                cancel: cancel.clone(),
+                data: DATA,
+            }))
+        }
+    }
+
+    fn held() -> Arc<Held> {
+        Arc::new(Held {
+            id: Uuid::new_v4(),
+            open: Arc::default(),
+            gets: AtomicUsize::new(0),
+        })
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "timed out: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// The readers waiting for the one download in progress.
+    fn waiting(cache: &SegmentTier) -> usize {
+        let entry = cache.cache.lock().keys.values().find_map(Weak::upgrade);
+        entry.map_or(0, |e| e.0.lock().as_ref().map_or(0, |f| f.waiters()))
+    }
+
+    fn staged(root: &Path) -> usize {
+        fs::read_dir(root)
+            .unwrap()
+            .filter(|f| {
+                let name = f.as_ref().unwrap().file_name();
+                name.to_string_lossy().ends_with(".tmp")
+            })
+            .count()
+    }
+
+    fn read_as(cache: &Arc<SegmentTier>, proof: &Receipt, waiter: Waiter) -> Result<Vec<u8>> {
+        let _waiting = Waiting::enter(Some(Arc::new(waiter)));
+        cache.with_file(proof, false, |p| Ok(fs::read(p)?))
+    }
+
+    #[test]
+    fn a_reader_leaves_a_shared_fill_without_ending_it() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = held();
+        let cache = SegmentTier::open(root.path(), backend.clone(), 128).unwrap();
+        let proof = receipt(backend.id);
+        let leave = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                read_as(
+                    &cache,
+                    &proof,
+                    Waiter {
+                        cancel: Some(leave.clone()),
+                        ..Default::default()
+                    },
+                )
+            });
+            until("the first reader", || waiting(&cache) == 1);
+            let second = scope.spawn(|| read_as(&cache, &proof, Waiter::default()));
+            until("the second reader", || waiting(&cache) == 2);
+            leave.store(true, SeqCst);
+            assert!(matches!(first.join().unwrap(), Err(Error::Cancelled)));
+            assert_eq!(waiting(&cache), 1);
+            backend.open.store(true, SeqCst);
+            assert_eq!(second.join().unwrap().unwrap(), DATA);
+        });
+        let status = cache.status().unwrap();
+        assert_eq!((status.fills, status.cancelled, status.failed), (1, 0, 0));
+        assert_eq!((status.files, status.reserved_bytes), (1, 0));
+        assert_eq!(status.used_bytes, DATA.len() as u64);
+    }
+
+    #[test]
+    fn the_last_reader_cancels_the_fill_and_a_later_one_starts_again() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = held();
+        // room for one copy, so a leaked reservation refuses the second download
+        let cache = SegmentTier::open(root.path(), backend.clone(), DATA.len() as u64).unwrap();
+        let proof = receipt(backend.id);
+        let leave = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let by_flag = scope.spawn(|| {
+                read_as(
+                    &cache,
+                    &proof,
+                    Waiter {
+                        cancel: Some(leave.clone()),
+                        ..Default::default()
+                    },
+                )
+            });
+            until("the first reader", || waiting(&cache) == 1);
+            let by_deadline = scope.spawn(|| {
+                read_as(
+                    &cache,
+                    &proof,
+                    Waiter {
+                        deadline: Some(
+                            std::time::Instant::now() + std::time::Duration::from_millis(50),
+                        ),
+                        ..Default::default()
+                    },
+                )
+            });
+            assert!(matches!(by_deadline.join().unwrap(), Err(Error::Timeout)));
+            assert_eq!(cache.status().unwrap().cancelled, 0);
+            leave.store(true, SeqCst);
+            assert!(matches!(by_flag.join().unwrap(), Err(Error::Cancelled)));
+        });
+        until("the cancelled download", || {
+            cache.status().unwrap().cancelled == 1
+        });
+        until("its reservation", || {
+            cache.status().unwrap().reserved_bytes == 0
+        });
+        assert_eq!(staged(root.path()), 0);
+        assert_eq!(cache.status().unwrap().files, 0);
+        backend.open.store(true, SeqCst);
+        assert_eq!(read_as(&cache, &proof, Waiter::default()).unwrap(), DATA);
+        assert_eq!(backend.gets.load(SeqCst), 2);
+        assert_eq!(cache.status().unwrap().failed, 0);
     }
 
     #[test]

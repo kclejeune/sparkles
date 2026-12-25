@@ -3118,6 +3118,7 @@ impl QueryCursor {
             let began = Instant::now();
             let attempt = depth::with_stack(self.depth, || {
                 self.ctx.check()?;
+                let _waiting = self.ctx.tier_wait();
                 self.root.as_mut().expect("open cursor").next_shared(
                     &self.ctx,
                     &self.options,
@@ -3202,6 +3203,7 @@ impl QueryCursor {
         let started = Instant::now();
         let result: Result<Option<Buffer>> = depth::with_stack(self.depth, || {
             self.ctx.check()?;
+            let _waiting = self.ctx.tier_wait();
             let root = self.root.as_mut().expect("an open cursor has an operator");
             let mut batch = match rows {
                 None if root.whole_morsel

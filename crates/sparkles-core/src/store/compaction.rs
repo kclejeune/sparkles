@@ -2048,7 +2048,7 @@ impl Store {
         // CURRENT and the local closure are durable. A tier failure cannot
         // roll back the switch or turn a committed compaction into an error.
         if o.format6
-            && self.tier_binding.is_some()
+            && self.tier_binding.as_ref().is_some_and(|b| !b.deferred())
             && relink.is_none()
             && let Err(error) = self.tier_current()
         {

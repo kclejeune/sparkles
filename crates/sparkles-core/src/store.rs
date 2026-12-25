@@ -2251,14 +2251,14 @@ impl Snapshot {
                 }
             }
         }
-        let local = tier::LocalOnly::active();
+        let policy = tier::Policy::capture();
         let tasks = visits
             .into_par_iter()
             // Only the read and the piece callbacks inherit the policy.
             // The join between them may run unrelated readers.
             .map(|v| {
                 let read = |mask| {
-                    let _local = local.then(tier::LocalOnly::enter);
+                    let _policy = policy.enter();
                     self.cache.get_cols(base, v.b, mask)
                 };
                 let (lo, hi) = &ranges[v.r];
@@ -2276,7 +2276,7 @@ impl Snapshot {
                     return starts
                         .into_par_iter()
                         .map(|a| {
-                            let _local = local.then(tier::LocalOnly::enter);
+                            let _policy = policy.enter();
                             f(&blk, a.min(e), (a + piece).min(e))
                         })
                         .collect::<Result<Vec<T>>>();
@@ -2342,7 +2342,7 @@ impl Snapshot {
                     .collect::<Vec<usize>>()
                     .into_par_iter()
                     .map(|a| {
-                        let _local = local.then(tier::LocalOnly::enter);
+                        let _policy = policy.enter();
                         f(&merged, a, (a + piece).min(merged.len()))
                     })
                     .collect::<Result<Vec<T>>>()
