@@ -236,7 +236,6 @@ fn main() {
             "--heap" => heap = true,
             "--owned" => owned = true,
             "--el-only" => el_only = true,
-            "--eager" => expansion = Expansion::Eager,
             "--expansion" => {
                 expansion = match args.next().as_deref() {
                     Some("cautious") => Expansion::Cautious,
@@ -284,7 +283,7 @@ fn main() {
         });
     let Some(input) = input else {
         eprintln!(
-            "usage: el_classify [--iri-mode strict|lenient] [--task classification|consistency|realization] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--horn-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--output FILE] [--] INPUT"
+            "usage: el_classify [--iri-mode strict|lenient] [--task classification|consistency|realization] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--horn-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--output FILE] [--] INPUT"
         );
         std::process::exit(2);
     };
