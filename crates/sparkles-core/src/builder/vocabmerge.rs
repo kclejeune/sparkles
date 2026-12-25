@@ -392,6 +392,7 @@ pub(super) fn merge(
     tmp_bytes: &TmpBytes,
     disk: &super::ParseDisk,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
+    progress: &(dyn Fn(f64) + Sync),
 ) -> Result<(u64, Maps)> {
     // Each range can open every nonempty part. Include reader and map,
     // two growable block buffers, key and tournament scratch, plus worker scratch.
@@ -491,6 +492,7 @@ pub(super) fn merge(
             merge_range(tmp, cursors, r, hi, &held, &map_file, interrupted)
         },
         |range, out| {
+            progress(range as f64 / ranges as f64);
             starts.push(w.len());
             key.clear();
             match out.keys {

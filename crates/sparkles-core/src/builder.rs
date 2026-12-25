@@ -56,6 +56,7 @@ use crate::index::{Key, Perm, PermWriter};
 use crate::io::{QuadSink, Source};
 use crate::sparql::cdt;
 use crate::store::QuadKey;
+use crate::task::{LoadPhase, LoadTracker};
 use crate::vocab::Vocab;
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
 use parking_lot::Mutex;
@@ -625,6 +626,7 @@ pub struct Builder {
     /// whether a quad is in a graph other than the default graph
     named_graphs: AtomicBool,
     progress: Option<MessageFn>,
+    load: Option<Arc<LoadTracker>>,
     interrupt: Option<InterruptFn>,
     /// bytes written to temporary files, for the phase log (see [`iostat`])
     tmp_bytes: iostat::TmpBytes,
@@ -847,6 +849,7 @@ impl Builder {
             preview_rows: None,
             named_graphs: AtomicBool::new(false),
             progress: None,
+            load: None,
             interrupt: None,
             tmp_bytes: Default::default(),
             phases: Mutex::new((iostat::Phases::start(), iostat::Phases::start())),
@@ -931,6 +934,24 @@ impl Builder {
     pub fn with_progress(mut self, f: MessageFn) -> Self {
         self.progress = Some(f);
         self
+    }
+
+    /// Report the phases and steps of the build to the load that `tracker` belongs to.
+    pub(crate) fn with_load_tracker(mut self, tracker: Option<Arc<LoadTracker>>) -> Self {
+        self.load = tracker;
+        self
+    }
+
+    fn begin(&self, phase: LoadPhase) {
+        if let Some(load) = &self.load {
+            load.begin(phase);
+        }
+    }
+
+    fn step(&self, phase: LoadPhase, part: f64) {
+        if let Some(load) = &self.load {
+            load.step(phase, part);
+        }
     }
 
     pub fn with_interrupt(mut self, f: InterruptFn) -> Self {
@@ -1084,7 +1105,10 @@ impl Builder {
             self.parse_disk.clone(),
         ));
         let sink_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
-        match lines::parse(src, self.memory, documents, || TrackedSink {
+        let document = self.load.as_deref().map(|load| load.document(src));
+        let read = document.as_ref().map(|d| move |n: u64| d.read(n));
+        let on_read = read.as_ref().map(|f| f as &(dyn Fn(u64) + Sync));
+        let parsed = lines::parse(src, self.memory, documents, on_read, || TrackedSink {
             src,
             preview_rows: self.preview_rows.as_ref(),
             inner: {
@@ -1095,8 +1119,14 @@ impl Builder {
                 encoder
             },
             sink_err: Arc::clone(&sink_err),
-        }) {
-            Ok(prefixes) => Ok(prefixes),
+        });
+        match parsed {
+            Ok(prefixes) => {
+                if let Some(document) = document {
+                    document.finish();
+                }
+                Ok(prefixes)
+            }
             Err(e) => {
                 if let Some(se) = sink_err.lock().take() {
                     return Err(AddSourceError::Sink(se));
@@ -1272,6 +1302,9 @@ impl Builder {
                 n.checked_add(quads.len() as u64)
             })
             .map_err(|_| Error::invalid("bulk input count overflow"))?;
+        if let Some(load) = &self.load {
+            load.encoded(quads.len() as u64);
+        }
         if quads.named_graphs() {
             self.named_graphs.store(true, Ordering::Relaxed);
         }
@@ -1370,6 +1403,7 @@ impl Builder {
 
         // ---- 2. vocabulary merge -------------------------------------------------
         self.interrupted()?;
+        self.begin(LoadPhase::Vocabulary);
         // Both the parallel range merge and the sequential passes bound
         // their combined input descriptors independently of batch count.
         let descriptors = batches
@@ -1418,6 +1452,7 @@ impl Builder {
                 &self.tmp_bytes,
                 &self.parse_disk,
                 &|| self.interrupted(),
+                &|part| self.step(LoadPhase::Vocabulary, part),
             )
         })?;
         for p in parts {
@@ -1462,6 +1497,7 @@ impl Builder {
         let narrow = terms <= 1 << 28
             && batches.iter().all(|b| b.narrow)
             && (self.full.is_none() || (!named && !batches.iter().any(|b| b.has_vocab_id)));
+        self.begin(LoadPhase::Sorting);
         let mut resident = None;
         let mut built = if total_in
             <= self
@@ -1497,6 +1533,7 @@ impl Builder {
             self.phase_done("permutations");
             built
         };
+        self.begin(LoadPhase::Writing);
         // statistics in Perm::ALL order: POS adds to the predicates PSO found
         built.sort_by_key(|(p, _, _, _)| p.index());
         let mut node_sets_seen = self.opts.node_sets_seen;
@@ -1554,6 +1591,7 @@ impl Builder {
                     self.report(&format!("skipped predicate patterns: {reason}"));
                 }
                 self.phase_done("predicate patterns");
+                self.step(LoadPhase::Writing, 0.3);
                 info
             }
             None => crate::patterns::PatternInfo::skipped(crate::patterns::DISABLED_FOR_BUILD),
@@ -1580,6 +1618,7 @@ impl Builder {
             c.node_rest = rest;
             c.links = Some(links);
             self.phase_done("node sets");
+            self.step(LoadPhase::Writing, 0.6);
         }
         let reifiers = if rdf_reifies.is_some() {
             self.interrupted()?;
@@ -1595,6 +1634,7 @@ impl Builder {
                 self.interrupted()
             })?;
             self.phase_done("reifier index");
+            self.step(LoadPhase::Writing, 0.7);
             info
         } else {
             crate::reifiers::ReifierInfo::empty()
@@ -1637,13 +1677,15 @@ impl Builder {
     }
 
     /// Read the batches of `chunk` into `buf`, remapped to global ids by `maps` and by
-    /// `hot` (the global id of each hot id), and delete them.
+    /// `hot` (the global id of each hot id), and delete them. `loaded` counts the quads of
+    /// all chunks, for the progress.
     fn load_chunk<R: sort::Row>(
         &self,
         chunk: &[BatchInfo],
         maps: &vocabmerge::Maps,
         hot: &[u64],
         buf: &mut Vec<R>,
+        loaded: &AtomicU64,
     ) -> Result<()> {
         let n: usize = chunk.iter().map(|b| b.quads as usize).sum();
         if n > self.memory.sort_mem_quads {
@@ -1725,6 +1767,11 @@ impl Builder {
                         return Err(bad());
                     }
                     std::fs::remove_file(&qp)?;
+                    let n = loaded.fetch_add(b.quads, Ordering::Relaxed) + b.quads;
+                    self.step(
+                        LoadPhase::Sorting,
+                        n as f64 / self.input_quads().max(1) as f64,
+                    );
                 }
                 Ok(())
             })
@@ -1763,6 +1810,7 @@ impl Builder {
             .max()
             .unwrap_or(0);
         let mut buf: Vec<R> = Vec::with_capacity(largest);
+        let loaded = AtomicU64::new(0);
         for (c, chunk) in chunks.iter().enumerate() {
             self.interrupted()?;
             self.report(&format!(
@@ -1771,7 +1819,7 @@ impl Builder {
                 chunks.len(),
                 chunk.iter().map(|b| b.quads).sum::<u64>()
             ));
-            self.load_chunk(chunk, &maps, hot, &mut buf)?;
+            self.load_chunk(chunk, &maps, hot, &mut buf, &loaded)?;
             let mut cur = Perm::Spo;
             for (o, (first, _)) in plan.orders.iter().enumerate() {
                 R::sort_as(&mut buf, cur, *first);
@@ -1805,6 +1853,7 @@ impl Builder {
     ) -> Result<Vec<Built>> {
         self.interrupted()?;
         self.report(&format!("building permutations {}", plan.names()));
+        self.begin_index(plan);
         let mut out = Vec::new();
         for (orders, paths) in plan
             .orders
@@ -1866,10 +1915,12 @@ impl Builder {
         resident: &mut Option<Vec<sort::Compact>>,
     ) -> Result<Vec<Built>> {
         let mut buf: Vec<R> = Vec::new();
+        let loaded = AtomicU64::new(0);
         let pool = self.workers.get()?;
-        pool.install(|| self.load_chunk(batches, &maps, &hot, &mut buf))?;
+        pool.install(|| self.load_chunk(batches, &maps, &hot, &mut buf, &loaded))?;
         drop(hot);
         maps.remove()?;
+        self.begin_index(plan);
         let mut cur = Perm::Spo;
         let mut out = Vec::new();
         // Finish with SPO so the node and sampled-link passes can consume
@@ -1895,6 +1946,13 @@ impl Builder {
         debug_assert_eq!(cur, Perm::Spo);
         *resident = R::retained_spo(buf);
         Ok(out)
+    }
+
+    /// Every sort order of `plan` feeds the input rows to its permutations once.
+    fn begin_index(&self, plan: &Plan) {
+        if let Some(load) = &self.load {
+            load.begin_index(self.input_quads().saturating_mul(plan.orders.len() as u64));
+        }
     }
 
     fn regroup<const N: usize>(
@@ -2004,8 +2062,13 @@ impl Builder {
             }
             let mut batch: Vec<Key> = Vec::with_capacity(BATCH);
             let mut last: Option<Key> = None;
+            let sent = std::cell::Cell::new(0u64);
             let send = |batch: &mut Vec<Key>| -> Result<()> {
                 self.interrupted()?;
+                if let Some(load) = &self.load {
+                    sent.set(sent.get() + batch.len() as u64);
+                    load.indexed(batch.len() as u64);
+                }
                 let b = Arc::new(std::mem::replace(batch, Vec::with_capacity(BATCH)));
                 for tx in &senders {
                     // a writer stopped: its error is reported below
@@ -2048,6 +2111,10 @@ impl Builder {
                         err.get_or_insert(e);
                     }
                 }
+            }
+            if let Some(load) = &self.load {
+                // Duplicates were dropped from the input rows before they were sent.
+                load.indexed(self.input_quads().saturating_sub(sent.get()));
             }
             match (err, fed) {
                 (Some(e), _) | (None, Err(e)) => Err(e),

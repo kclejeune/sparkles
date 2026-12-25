@@ -72,6 +72,7 @@ pub fn write_options_with_dry_run(
         preview_as_new_branch: false,
         preview_focus: None,
         before_publish: None,
+        load_progress: None,
         graphs: None,
         max_bulk_preview_quads: Some(st.max_bulk_preview_quads),
         dry_run: preview,

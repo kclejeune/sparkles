@@ -70,6 +70,7 @@ impl Source {
             name: &self.name,
             lenient: self.lenient,
             triples_only: self.triples_only,
+            on_read: None,
         }
     }
 
@@ -247,6 +248,24 @@ pub fn parse_source_into(
     sink: impl FnMut(Quad) -> Result<()>,
 ) -> Result<BTreeMap<String, String>> {
     sparkles_io::io::parse_source_into_ref(&src.as_io_ref(), sink)
+}
+
+/// [`parse_source_into`], counting the bytes of `src` for the load `tracker` belongs to.
+pub(crate) fn parse_source_tracked(
+    src: &Source,
+    tracker: Option<&crate::task::LoadTracker>,
+    sink: impl FnMut(Quad) -> Result<()>,
+) -> Result<BTreeMap<String, String>> {
+    let Some(tracker) = tracker else {
+        return parse_source_into(src, sink);
+    };
+    let document = tracker.document(src);
+    let on_read = |n| document.read(n);
+    let mut input = src.as_io_ref();
+    input.on_read = Some(&on_read);
+    let prefixes = sparkles_io::io::parse_source_into_ref(&input, sink)?;
+    document.finish();
+    Ok(prefixes)
 }
 
 /// Parse a borrowed, already-decoded RDF stream with the strict reader and nesting

@@ -1588,6 +1588,7 @@ impl Tools<'_> {
             max_bulk_preview_quads: opts.write.max_bulk_preview_quads,
             preview_focus: None,
             before_publish: None,
+            load_progress: None,
             graphs: opts.graphs.clone(),
             dry_run: dry_run.then_some(sparkles::preview::DryRun {
                 changes: 0,

@@ -449,6 +449,82 @@ pub struct SourceRef<'a> {
     pub name: &'a str,
     pub lenient: bool,
     pub triples_only: bool,
+    /// Called with the number of input bytes consumed since the last call, from the
+    /// threads that read or parse the source. A reader reports each read of the raw input,
+    /// and a parser of a mapped document estimates its position every
+    /// 65,536 quads, so the sum approximates the source's stored length.
+    pub on_read: Option<OnRead<'a>>,
+}
+
+/// The callback of [`SourceRef::on_read`].
+#[doc(hidden)]
+pub type OnRead<'a> = &'a (dyn Fn(u64) + Sync);
+
+/// A reader that reports the bytes it reads (see [`SourceRef::on_read`]).
+struct Metered<'a, R> {
+    inner: R,
+    on_read: OnRead<'a>,
+}
+
+impl<R: Read> Read for Metered<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        (self.on_read)(n as u64);
+        Ok(n)
+    }
+}
+
+/// Quads a slice parser yields between two reports of its estimated position.
+const METER_QUADS: u32 = 1 << 16;
+
+/// Estimates how far a slice parser has come. The parsers do not expose their offset, so
+/// the length of a quad is estimated from the line length of a sample, since serializers
+/// write about one triple on a line. A report never takes more than half of what is left,
+/// which keeps the sum below the slice's length until [`finish`](Self::finish).
+struct SliceMeter<'a> {
+    on_read: Option<OnRead<'a>>,
+    left: u64,
+    step: u64,
+    quads: u32,
+}
+
+impl<'a> SliceMeter<'a> {
+    /// A meter of `len` bytes that look like the middle of `sample`.
+    fn new(on_read: Option<OnRead<'a>>, sample: &[u8], len: usize) -> Self {
+        let step = if on_read.is_some() {
+            let mid = sample.len() / 2;
+            let sample = &sample[mid..sample.len().min(mid + (64 << 10))];
+            let lines = memchr::memchr_iter(b'\n', sample).count().max(1);
+            (sample.len() / lines).clamp(16, 4096) as u64 * u64::from(METER_QUADS)
+        } else {
+            0
+        };
+        Self {
+            on_read,
+            left: len as u64,
+            step,
+            quads: 0,
+        }
+    }
+
+    #[inline]
+    fn quad(&mut self) {
+        if let Some(on_read) = self.on_read {
+            self.quads += 1;
+            if self.quads == METER_QUADS {
+                self.quads = 0;
+                let n = self.step.min(self.left / 2);
+                self.left -= n;
+                on_read(n);
+            }
+        }
+    }
+
+    fn finish(self) {
+        if let Some(on_read) = self.on_read {
+            on_read(self.left);
+        }
+    }
 }
 
 impl SourceRef<'_> {
@@ -529,6 +605,7 @@ impl Source {
             name: &self.name,
             lenient: self.lenient,
             triples_only: self.triples_only,
+            on_read: None,
         }
     }
 
@@ -718,6 +795,17 @@ impl AsRef<[u8]> for Loaded<'_> {
     }
 }
 
+/// `raw`, reporting its reads when the source is observed.
+fn metered<'a>(src: &SourceRef<'a>, raw: impl Read + Send + 'a) -> Box<dyn Read + Send + 'a> {
+    match src.on_read {
+        Some(on_read) => Box::new(Metered {
+            inner: raw,
+            on_read,
+        }),
+        None => Box::new(raw),
+    }
+}
+
 fn load_bytes<'a, E: FromIoError>(src: &'a SourceRef<'a>) -> std::result::Result<Loaded<'a>, E> {
     let codec = src.codec::<E>()?;
     if codec == Codec::None
@@ -746,12 +834,15 @@ fn load_bytes<'a, E: FromIoError>(src: &'a SourceRef<'a>) -> std::result::Result
     };
     match src.data {
         SourceData::Bytes(b) if codec == Codec::None => Ok(Loaded::Slice(b)),
-        SourceData::Bytes(b) => inflate(&mut &b[..]),
-        SourceData::Reader(r) => buffer_stream(src, codec.reader(r.take()?, src.max_decompressed)?),
+        SourceData::Bytes(b) => inflate(&mut metered(src, &b[..])),
+        SourceData::Reader(r) => {
+            let raw = metered(src, r.take()?);
+            buffer_stream(src, codec.reader(raw, src.max_decompressed)?)
+        }
         SourceData::File(p) => {
             let mut f = File::open(p).map_err(Error::from)?;
             if codec != Codec::None {
-                inflate(&mut f)
+                inflate(&mut metered(src, &mut f))
             } else if f.metadata().map_err(Error::from)?.len() == 0 {
                 Ok(Loaded::Vec(Vec::new()))
             } else {
@@ -892,10 +983,12 @@ pub fn parse_source_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
             src,
             parser,
             load_bytes::<E>(src)?.as_ref(),
+            codec == Codec::None && !reader,
             parallelism,
             make_sink,
         );
     }
+    let mut from_reader = false;
     let bytes = if (codec == Codec::None
         && !reader
         && (splittable || matches!(src.data, SourceData::Bytes(_))))
@@ -946,9 +1039,17 @@ pub fn parse_source_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
             sink.finish()?;
             return Ok(prefixes);
         }
+        from_reader = true;
         Loaded::Vec(head)
     };
-    parse_slice(src, parser, bytes.as_ref(), parallelism, make_sink)
+    parse_slice(
+        src,
+        parser,
+        bytes.as_ref(),
+        !from_reader,
+        parallelism,
+        make_sink,
+    )
 }
 
 fn source_parser(src: &SourceRef<'_>) -> Result<RdfParser> {
@@ -974,9 +1075,9 @@ fn rdf_parser(format: RdfFormat, base: Option<&str>) -> Result<RdfParser> {
 
 fn source_reader<'a>(src: &'a SourceRef<'a>, codec: Codec) -> Result<Box<dyn Read + 'a>> {
     let raw: Box<dyn Read + 'a> = match src.data {
-        SourceData::File(p) => Box::new(File::open(p)?),
-        SourceData::Bytes(b) => Box::new(b.as_slice()),
-        SourceData::Reader(r) => r.take()?,
+        SourceData::File(p) => metered(src, File::open(p)?),
+        SourceData::Bytes(b) => metered(src, b.as_slice()),
+        SourceData::Reader(r) => metered(src, r.take()?),
     };
     // A smaller byte budget must still allow early quads to reach the sink.
     let capacity = src.max_decompressed.map_or(INPUT_BUFFER_BYTES, |limit| {
@@ -1556,14 +1657,18 @@ fn parse_rdf_reader_with<E: FromIoError>(
         .collect())
 }
 
+/// Parse a whole document in memory. `meter` says that no reader reported the document's
+/// bytes, so its position is estimated from the quads parsed.
 fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     src: &SourceRef<'_>,
     parser: RdfParser,
     slice: &[u8],
+    meter: bool,
     parallelism: usize,
     make_sink: F,
 ) -> std::result::Result<BTreeMap<String, String>, E> {
     let format = src.rdf_format()?;
+    let on_read = src.on_read.filter(|_| meter);
     crate::nesting::check(format, slice, src.name)?;
     // Each XML run needs a contiguous slice. Bound the sum of the runs,
     // repeated prologs and closing tags even for mapped and buffered inputs.
@@ -1604,13 +1709,17 @@ fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     let err = |e: &dyn std::fmt::Display| E::from(Error::RdfParse(format!("{}: {e}", src.name)));
     if n > 1 {
         let parsers = parser.split_slice_for_parallel_parsing(slice, n);
+        let share = slice.len() / parsers.len().max(1);
         parsers
             .into_par_iter()
             .try_for_each(|mut p| -> std::result::Result<(), E> {
                 let mut sink = make_sink();
+                let mut meter = SliceMeter::new(on_read, slice, share);
                 for q in p.by_ref() {
                     sink.quad(q.map_err(|e| err(&e))?)?;
+                    meter.quad();
                 }
+                meter.finish();
                 let mut pm = prefixes.lock();
                 for (k, v) in p.prefixes() {
                     pm.insert(k.to_string(), v.to_string());
@@ -1623,7 +1732,12 @@ fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         Ok(prefixes.into_inner())
     } else {
         let mut sink = make_sink();
-        let prefixes = parse_whole_slice(src, parser, slice, |q| sink.quad(q))?;
+        let mut meter = SliceMeter::new(on_read, slice, slice.len());
+        let prefixes = parse_whole_slice(src, parser, slice, |q| {
+            meter.quad();
+            sink.quad(q)
+        })?;
+        meter.finish();
         sink.finish()?;
         Ok(prefixes)
     }
@@ -2094,9 +2208,9 @@ fn open_stream_reader<'a, E: FromIoError>(
     codec: Codec,
 ) -> std::result::Result<Box<dyn Read + Send + 'a>, E> {
     let raw: Box<dyn Read + Send + 'a> = match src.data {
-        SourceData::File(p) => Box::new(File::open(p).map_err(Error::from)?),
-        SourceData::Bytes(b) => Box::new(&b[..]),
-        SourceData::Reader(r) => r.take()?,
+        SourceData::File(p) => metered(src, File::open(p).map_err(Error::from)?),
+        SourceData::Bytes(b) => metered(src, &b[..]),
+        SourceData::Reader(r) => metered(src, r.take()?),
     };
     Ok(codec.reader_send(raw, src.max_decompressed)?)
 }
@@ -2205,6 +2319,25 @@ fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     )
 }
 
+/// A borrowed sink that also advances a meter.
+struct MeteredSink<'a, 'b, S> {
+    inner: &'a mut S,
+    meter: SliceMeter<'b>,
+}
+
+impl<E, S: QuadSink<E>> QuadSink<E> for MeteredSink<'_, '_, S> {
+    #[inline]
+    fn quad(&mut self, q: Quad) -> std::result::Result<(), E> {
+        self.meter.quad();
+        self.inner.quad(q)
+    }
+
+    fn finish(self) -> std::result::Result<(), E> {
+        self.meter.finish();
+        Ok(())
+    }
+}
+
 /// Give each worker a complete range of strict records. The caller checks
 /// record lengths and may consume a proven subset directly before falling
 /// back to the ordinary parser for the unconsumed suffix.
@@ -2243,15 +2376,21 @@ pub fn parse_mapped_lines<E: FromIoError, S: QuadSink<E>>(
         let mut sink = make_sink();
         let used = consume(&mut sink, bytes)?;
         if used < bytes.len() {
+            let rest = &bytes[used..];
+            let mut sink = MeteredSink {
+                inner: &mut sink,
+                meter: SliceMeter::new(src.on_read, rest, rest.len()),
+            };
             parse_line_chunk(
                 src,
                 format,
                 &parser,
                 (start + used) as u64,
-                &bytes[used..],
+                rest,
                 &mut sink,
                 None,
             )?;
+            sink.meter.finish();
         }
         sink.finish()
     })
@@ -2273,6 +2412,7 @@ pub fn parse_line_stream_ref<'a, E: FromIoError, S: QuadSink<E>, F: Fn() -> S + 
             src,
             parser,
             buffer_stream::<E>(src, reader)?.as_ref(),
+            false,
             parallelism,
             make_sink,
         );
@@ -4419,6 +4559,63 @@ mod tests {
                 assert_eq!(v.matches(&long).count(), 1, "{v:?}");
                 assert_eq!(v.matches("<p:b>").count(), 100, "{v:?}");
             }
+        }
+    }
+
+    #[test]
+    fn on_read_counts_the_stored_bytes_of_each_path() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Discard;
+        impl QuadSink for Discard {
+            fn quad(&mut self, _: Quad) -> Result<()> {
+                Ok(())
+            }
+            fn finish(self) -> Result<()> {
+                Ok(())
+            }
+        }
+        // Enough rows for a report in the middle of each chunk, and enough bytes for two.
+        let text = "<urn:some-subject> <urn:some-predicate> \"a value with some text\" .\n"
+            .repeat(300_000)
+            .into_bytes();
+        assert!(text.len() > 2 * PARALLEL_MIN_CHUNK);
+        for format in [RdfFormat::NTriples, RdfFormat::Turtle, RdfFormat::TriG] {
+            for (stream, threads) in [(false, 1), (false, 2), (true, 2)] {
+                let src = if stream {
+                    Source::from_reader(Cursor::new(text.clone()), format, None)
+                } else {
+                    Source::from_bytes(text.clone(), format, None)
+                };
+                let (bytes, calls) = (AtomicU64::new(0), AtomicU64::new(0));
+                let on_read = |n: u64| {
+                    bytes.fetch_add(n, Ordering::Relaxed);
+                    calls.fetch_add(1, Ordering::Relaxed);
+                };
+                let mut input = src.as_source_ref();
+                input.on_read = Some(&on_read);
+                parse_source_ref::<Error, _, _>(&input, threads, || Discard).unwrap();
+                let what = format!("{format:?} stream={stream} threads={threads}");
+                assert_eq!(bytes.load(Ordering::Relaxed), text.len() as u64, "{what}");
+                assert!(calls.load(Ordering::Relaxed) > 2, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_meter_reports_its_whole_length_however_wrong_the_estimate() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        for (sample, len) in [("a\n", 10), ("no line end at all", 1 << 30), ("", 0)] {
+            let bytes = AtomicU64::new(0);
+            let on_read = |n: u64| {
+                bytes.fetch_add(n, Ordering::Relaxed);
+            };
+            let mut meter = SliceMeter::new(Some(&on_read), sample.as_bytes(), len);
+            for _ in 0..3 * METER_QUADS {
+                meter.quad();
+            }
+            assert!(bytes.load(Ordering::Relaxed) <= len as u64);
+            meter.finish();
+            assert_eq!(bytes.load(Ordering::Relaxed), len as u64);
         }
     }
 }

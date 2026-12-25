@@ -21,6 +21,8 @@ schema_version = 1
 #   DegradedIndex::index and the index argument of Snapshot::check_index_config
 #   now use sparkles::store::AuxiliaryIndex. Its as_str method preserves the
 #   existing lower-case names (CHANGELOG).
+# - sparkles::guard::WriteOptions::load_progress is a new public field. Callers using
+#   struct literals can set it to None or use ..Default::default() (CHANGELOG).
 # Rust and binding checks cover source declarations. Item 60 also owns binding
 # build reports and the release comparisons that depend on items 58 and 59.
 enforced = ["http", "cli", "rust-source", "binding-source", "cli-json-exit"]

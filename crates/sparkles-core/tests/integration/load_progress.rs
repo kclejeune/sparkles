@@ -1,0 +1,276 @@
+//! Every way of loading reports its phases in order, with a fraction that never goes back.
+use sparkles_core::commit::CommitKind;
+use sparkles_core::guard::WriteOptions;
+use sparkles_core::io::{ParseMode, RdfFormat, Source};
+use sparkles_core::store::{ReplaceTarget, Store, StoreOptions};
+use sparkles_core::task::{Control, LoadObserver, LoadPhase, LoadProgress, Progress};
+use sparkles_core::{Error, Result};
+use std::sync::{Arc, Mutex};
+
+type Seen = Arc<Mutex<Vec<LoadProgress>>>;
+
+fn observed() -> (WriteOptions, Seen) {
+    let seen = Seen::default();
+    let to = seen.clone();
+    let opts = WriteOptions {
+        load_progress: Some(LoadObserver::new(move |p| {
+            to.lock().unwrap().push(p.clone());
+        })),
+        ..Default::default()
+    };
+    (opts, seen)
+}
+
+/// A store whose loads are all bulk loads, or none.
+fn store(bulk: bool) -> Store {
+    Store::in_memory(StoreOptions {
+        bulk_threshold: if bulk { 0 } else { u64::MAX },
+        ..Default::default()
+    })
+}
+
+fn triples(from: usize, n: usize) -> Vec<u8> {
+    (from..from + n)
+        .map(|i| format!("<urn:s{i}> <urn:p{}> \"value {i}\" .\n", i % 7))
+        .collect::<String>()
+        .into_bytes()
+}
+
+fn source(data: Vec<u8>) -> Source {
+    Source::from_bytes(data, RdfFormat::NTriples, None)
+}
+
+/// The phases in order, after the checks that hold for every load.
+fn phases(seen: &Seen) -> Vec<LoadPhase> {
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.windows(2).all(|w| w[0].fraction <= w[1].fraction),
+        "{seen:#?}"
+    );
+    assert!(seen.windows(2).all(|w| w[0].elapsed <= w[1].elapsed));
+    let (last, before) = seen.split_last().unwrap();
+    assert_eq!((last.phase, last.fraction), (LoadPhase::Done, 1.0));
+    assert!(before.iter().all(|p| p.fraction < 1.0), "{seen:#?}");
+    for p in seen.iter() {
+        assert!((0.0..=1.0).contains(&p.fraction));
+        assert!(p.total_bytes.is_none_or(|n| p.bytes <= n), "{p:?}");
+        if p.elapsed.as_secs() < 1 || p.total_bytes.is_none() {
+            assert_eq!(p.estimated_remaining, None, "{p:?}");
+        }
+    }
+    let mut phases: Vec<_> = seen.iter().map(|p| p.phase).collect();
+    phases.dedup();
+    phases
+}
+
+const BULK: [LoadPhase; 6] = [
+    LoadPhase::Parsing,
+    LoadPhase::Vocabulary,
+    LoadPhase::Sorting,
+    LoadPhase::Indexing,
+    LoadPhase::Writing,
+    LoadPhase::Done,
+];
+
+const TRANSACTION: [LoadPhase; 3] = [LoadPhase::Parsing, LoadPhase::Writing, LoadPhase::Done];
+
+#[test]
+fn a_bulk_load_goes_through_every_phase() {
+    let store = store(true);
+    let (opts, seen) = observed();
+    let data = triples(0, 5000);
+    let len = data.len() as u64;
+    store
+        .load_with(&[source(data)], CommitKind::Load, &opts)
+        .unwrap();
+    assert_eq!(phases(&seen), BULK);
+    let last = seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!((last.bytes, last.total_bytes), (len, Some(len)));
+    assert_eq!(last.quads, 5000);
+    assert_eq!(last.message(), "done · 5.0k quads");
+
+    // The options can serve another load, which starts from zero.
+    seen.lock().unwrap().clear();
+    store
+        .load_with(&[source(triples(5000, 100))], CommitKind::Load, &opts)
+        .unwrap();
+    phases(&seen);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].fraction, 0.0);
+    assert_eq!(seen.last().unwrap().quads, 100);
+}
+
+#[test]
+fn every_parser_counts_its_input_once() {
+    let nt = triples(0, 3000);
+    let dir = tempfile::tempdir().unwrap();
+    let mut gz = Vec::new();
+    let codec = sparkles_core::codec::Codec::Gzip;
+    let mut w = codec.writer(&mut gz, None, 1).unwrap();
+    std::io::Write::write_all(&mut w, &nt).unwrap();
+    w.finish().unwrap();
+    for (name, data) in [("a.nt", &nt), ("a.ttl", &nt), ("a.nt.gz", &gz)] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, data).unwrap();
+        for mode in [ParseMode::Auto, ParseMode::Streaming, ParseMode::Buffered] {
+            for bulk in [true, false] {
+                let mut src = Source::from_path(&path, None).unwrap();
+                src.parse_mode = mode;
+                let (opts, seen) = observed();
+                let store = store(bulk);
+                store.load_with(&[src], CommitKind::Load, &opts).unwrap();
+                assert_eq!(store.snapshot().len(), 3000);
+                phases(&seen);
+                let last = seen.lock().unwrap().last().unwrap().clone();
+                assert_eq!(last.bytes, data.len() as u64, "{name} {mode:?} {bulk}");
+                assert_eq!(last.quads, 3000, "{name} {mode:?} {bulk}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_transactional_load_only_parses_and_writes() {
+    let store = store(false);
+    let (opts, seen) = observed();
+    // A load into data stays in a transaction below the threshold.
+    store.load(&[source(triples(0, 10))]).unwrap();
+    store
+        .load_with(
+            &[source(triples(10, 10)), source(triples(20, 10))],
+            CommitKind::Load,
+            &opts,
+        )
+        .unwrap();
+    assert_eq!(phases(&seen), TRANSACTION);
+    assert_eq!(seen.lock().unwrap().last().unwrap().quads, 20);
+}
+
+#[test]
+fn a_replace_reports_like_a_load() {
+    for bulk in [true, false] {
+        let store = store(bulk);
+        store.load(&[source(triples(0, 1000))]).unwrap();
+        let (opts, seen) = observed();
+        store
+            .replace_with(
+                ReplaceTarget::All,
+                &[source(triples(0, 500))],
+                CommitKind::GspPut,
+                &opts,
+            )
+            .unwrap();
+        assert_eq!(store.snapshot().len(), 500);
+        let expected: &[_] = if bulk { &BULK } else { &TRANSACTION };
+        assert_eq!(phases(&seen), expected);
+        assert_eq!(seen.lock().unwrap().last().unwrap().quads, 500);
+    }
+}
+
+#[test]
+fn an_empty_input_ends_at_one() {
+    for bulk in [true, false] {
+        let (opts, seen) = observed();
+        store(bulk)
+            .load_with(&[source(Vec::new())], CommitKind::Load, &opts)
+            .unwrap();
+        phases(&seen);
+        let last = seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!((last.bytes, last.total_bytes, last.quads), (0, Some(0), 0));
+        assert_eq!(last.message(), "done");
+    }
+}
+
+#[test]
+fn a_stream_has_no_fraction_while_it_is_parsed() {
+    let (opts, seen) = observed();
+    // A stream below 8 MiB is loaded in a transaction.
+    let src = Source::from_reader(
+        std::io::Cursor::new(triples(0, 300_000)),
+        RdfFormat::NTriples,
+        None,
+    );
+    store(true)
+        .load_with(&[src], CommitKind::Load, &opts)
+        .unwrap();
+    assert_eq!(phases(&seen), BULK);
+    for p in seen.lock().unwrap().iter() {
+        assert_eq!(p.total_bytes, None);
+        assert_eq!(p.estimated_remaining_ms(), None);
+        if p.phase == LoadPhase::Parsing {
+            assert_eq!(p.fraction, 0.0);
+        }
+    }
+}
+
+#[test]
+fn a_mapped_load_reports_without_a_size() {
+    let (opts, seen) = observed();
+    store(true)
+        .load_mapped_with(None, &opts, |emit| {
+            for i in 0..3000 {
+                emit(oxrdf::Quad::new(
+                    oxrdf::NamedNode::new_unchecked(format!("urn:s{i}")),
+                    oxrdf::NamedNode::new_unchecked("urn:p"),
+                    oxrdf::Literal::from(i),
+                    oxrdf::GraphName::DefaultGraph,
+                ))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    phases(&seen);
+    let last = seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!((last.quads, last.total_bytes), (3000, None));
+}
+
+#[test]
+fn a_failed_load_never_reports_the_end() {
+    for bulk in [true, false] {
+        let (opts, seen) = observed();
+        let mut data = triples(0, 1000);
+        data.extend_from_slice(b"<urn:s> <urn:p> .\n");
+        store(bulk)
+            .load_with(&[source(data)], CommitKind::Load, &opts)
+            .unwrap_err();
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|p| p.phase != LoadPhase::Done));
+        assert!(seen.iter().all(|p| p.fraction < 1.0));
+    }
+}
+
+#[test]
+fn a_control_cancels_a_load_from_its_own_progress() {
+    let store = store(true);
+    let mut ctl = Control::none();
+    let cancel = ctl.cancel.clone();
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let to = messages.clone();
+    ctl.progress = Progress::new(move |fraction, message: &str| {
+        to.lock().unwrap().push((fraction, message.to_owned()));
+        if message.starts_with("indexing") {
+            cancel.cancel();
+        }
+    });
+    let load = |ctl: &Control| -> Result<_> {
+        store.load_with_control(
+            &[source(triples(0, 5000))],
+            CommitKind::Load,
+            &Default::default(),
+            ctl,
+        )
+    };
+    assert!(matches!(load(&ctl), Err(Error::Cancelled)));
+    assert!(store.snapshot().is_empty());
+    let messages = messages.lock().unwrap();
+    assert_eq!(messages[0], (0.0, "parsing".to_owned()));
+    assert!(messages.last().unwrap().1.starts_with("indexing"));
+
+    let late = Control {
+        deadline: Some(std::time::Instant::now()),
+        ..Control::none()
+    };
+    assert!(matches!(load(&late), Err(Error::Timeout)));
+    assert!(load(&Control::none()).unwrap().committed);
+}

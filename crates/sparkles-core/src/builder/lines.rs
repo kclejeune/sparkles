@@ -81,9 +81,13 @@ pub(super) fn parse<S: LineSink>(
     src: &Source,
     plan: BuildPlan,
     documents: usize,
+    on_read: Option<sparkles_io::io::OnRead<'_>>,
     make_sink: impl Fn() -> S + Sync,
 ) -> Result<BTreeMap<String, String>> {
+    // Bytes the mapped fast path takes between two reports.
+    const REPORT: usize = 4 * MIB;
     let mut input = src.as_io_ref();
+    input.on_read = on_read;
     let workers = if documents == 1 { plan.workers } else { 1 };
     if documents > 1 {
         // Do not multiply the default Turtle/TriG probe by the number
@@ -122,6 +126,7 @@ pub(super) fn parse<S: LineSink>(
                 // parser. Never retry a row already handed to the encoder.
                 let mut start = 0;
                 let mut consumed = 0;
+                let mut reported = 0;
                 for end in memchr::memchr2_iter(b'\r', b'\n', bytes).chain([bytes.len()]) {
                     if end - start > limit {
                         return Err(exceeded(limit, end - start));
@@ -134,10 +139,21 @@ pub(super) fn parse<S: LineSink>(
                             sink.0.iris(spo, graph)?;
                             consumed = end + 1;
                         }
+                        if consumed - reported >= REPORT
+                            && let Some(on_read) = on_read
+                        {
+                            on_read((consumed - reported) as u64);
+                            reported = consumed;
+                        }
                     }
                     start = end + 1;
                 }
-                Ok(consumed.min(bytes.len()))
+                let consumed = consumed.min(bytes.len());
+                if let Some(on_read) = on_read {
+                    // The suffix that is left is reported by the general parser.
+                    on_read(consumed.saturating_sub(reported) as u64);
+                }
+                Ok(consumed)
             },
         )?;
         return Ok(BTreeMap::new());
@@ -604,7 +620,7 @@ mod tests {
             .build()
             .unwrap()
             .install(|| {
-                parse(&src, plan, 1, || {
+                parse(&src, plan, 1, None, || {
                     sinks.fetch_add(1, Ordering::Relaxed);
                     Sink(&rows)
                 })

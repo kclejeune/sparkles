@@ -192,6 +192,9 @@ pub struct WriteOptions {
     /// and nothing is published. The Python bindings use it to run the main thread's
     /// signal handlers before a load from a file object commits.
     pub before_publish: Option<PublishHook>,
+    /// Receives the phase, the fraction done and the predicted time remaining of a load or
+    /// a replace (see [`LoadObserver`](crate::task::LoadObserver)). Other writes ignore it.
+    pub load_progress: Option<crate::task::LoadObserver>,
 }
 
 /// Metadata tied to the reserved sequence of a data commit.
@@ -334,6 +337,35 @@ impl std::fmt::Debug for Precondition {
 }
 
 impl WriteOptions {
+    /// The tracker of the load that these options run in.
+    pub(crate) fn load_tracker(&self) -> Option<&Arc<crate::task::LoadTracker>> {
+        self.load_progress.as_ref()?.tracker()
+    }
+
+    /// Run `load` with options that track it as one load of `total` bytes, when these
+    /// options observe loads. A load that runs as a step of a tracked one is not tracked
+    /// on its own.
+    pub(crate) fn track_load<T, E>(
+        &self,
+        total: impl FnOnce() -> Option<u64>,
+        load: impl FnOnce(&WriteOptions) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let Some(observer) = &self.load_progress else {
+            return load(self);
+        };
+        let Some((observer, tracker)) = observer.start(total) else {
+            return load(self);
+        };
+        let tracked = WriteOptions {
+            load_progress: Some(observer),
+            ..self.clone()
+        };
+        tracker.begin(crate::task::LoadPhase::Parsing);
+        let result = load(&tracked)?;
+        tracker.done();
+        Ok(result)
+    }
+
     /// Publish a transactional load's prefixes with its data. This internal opt-in
     /// remains callable by external crates. Set it after installing any replacement
     /// publish hook. Cloning the options and composing hooks preserve it.

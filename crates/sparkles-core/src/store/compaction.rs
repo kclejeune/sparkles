@@ -2346,6 +2346,7 @@ impl Store {
     /// remaps the base blocks. Returns how it built, or `None` when neither applies and
     /// `dir` is gone, so that the caller builds with the reference builder. A staged
     /// incremental load merges its quads into the head this way (see `staged_load`).
+    /// The streaming build reports each of its steps to `progress`.
     pub(super) fn build_merged(
         &self,
         snap: &Snapshot,
@@ -2353,6 +2354,7 @@ impl Store {
         next_bnode: u64,
         interrupt: &crate::builder::InterruptFn,
         bopts: &crate::builder::BuildOptions,
+        progress: Option<crate::builder::MessageFn>,
     ) -> Result<Option<(IndexMeta, &'static str)>> {
         let mode = self.compaction.settings.lock().partial.unwrap_or_default();
         let codec = snap.generation.vocab_codec();
@@ -2376,7 +2378,10 @@ impl Store {
             return Ok(Some((meta, "partial")));
         }
         let peer_stop = AtomicBool::new(false);
-        let options = CompactOptions::default();
+        let options = CompactOptions {
+            progress,
+            ..CompactOptions::default()
+        };
         match streaming_full::try_build(
             self,
             snap,
@@ -6472,7 +6477,8 @@ mod tests {
                     &merge_dir,
                     0,
                     &interrupt,
-                    &store.build_options(&snap.generation)
+                    &store.build_options(&snap.generation),
+                    None
                 )
                 .unwrap()
                 .is_some_and(|(_, kind)| kind == "streaming"),
@@ -6559,7 +6565,8 @@ mod tests {
                     &out,
                     0,
                     &interrupt,
-                    &store.build_options(&snap.generation)
+                    &store.build_options(&snap.generation),
+                    None
                 )
                 .unwrap()
                 .is_none()

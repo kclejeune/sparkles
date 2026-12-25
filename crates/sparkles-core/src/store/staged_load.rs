@@ -894,6 +894,19 @@ struct Parsed {
     quads: u64,
 }
 
+/// Turns the messages of the streaming merge, one per step, into parts of the indexing
+/// phase. The second step, which writes the permutations, takes most of the time.
+fn merge_progress(o: &crate::guard::WriteOptions) -> Option<crate::builder::MessageFn> {
+    const DONE_BEFORE: [f64; 6] = [0.1, 0.25, 0.75, 0.85, 0.95, 1.0];
+    let tracker = o.load_tracker()?.clone();
+    let steps = AtomicUsize::new(0);
+    Some(Arc::new(move |_: &str| {
+        let step = steps.fetch_add(1, Ordering::Relaxed);
+        let part = DONE_BEFORE.get(step).copied().unwrap_or(1.0);
+        tracker.step(LoadPhase::Indexing, part);
+    }))
+}
+
 impl Store {
     /// Load `sources` as a staged incremental bulk load when the stage applies: `None`
     /// when it does not, before any source is read, or when a source turned out larger
@@ -943,6 +956,10 @@ impl Store {
         if stage_allowance == 0 {
             return Ok(None);
         }
+        let tracker = o.load_tracker();
+        if let Some(t) = tracker {
+            t.staged(captured.0.len());
+        }
         let stage_grant = if let Some(pool) = self.bulk_pool() {
             let bytes = (pool.capacity() / 4).min(stage_allowance).min(
                 pool.capacity()
@@ -963,6 +980,9 @@ impl Store {
         let Some(parsed) = self.stage_sources(sources, captured, o, retained_stage_bytes)? else {
             return Ok(None);
         };
+        if let Some(t) = tracker {
+            t.begin(LoadPhase::Indexing);
+        }
         self.failpoint("staged-load-parsed");
         let input = parsed.quads;
         self.publish_staged(
@@ -1046,14 +1066,24 @@ impl Store {
         let (mut stage, mut enc) = Stage::on(head, commit, next_bnode);
         let mut prefixes = BTreeMap::new();
         let mut over = false;
+        let tracker = o.load_tracker().map(|t| &**t);
+        // the quads of the stage that the tracker knows of
+        let mut counted = 0usize;
         for s in sources {
             o.check().map_err(SparqlLoadError::Store)?;
             let mut labels = std::collections::HashMap::new();
             let mut sink_err: Option<Error> = None;
             let mut batch = Vec::new();
             let mut bytes = 0u64;
-            let res = crate::io::parse_source_into(s, |q| {
+            let res = crate::io::parse_source_tracked(s, tracker, |q| {
                 let step = (|| -> Result<()> {
+                    let staged = stage.rows.len() + batch.len();
+                    if let Some(t) = tracker
+                        && staged - counted >= TRACK_QUADS
+                    {
+                        t.encoded((staged - counted) as u64);
+                        counted = staged;
+                    }
                     if (stage.rows.len() + batch.len()).is_multiple_of(INTERRUPT_EVERY as usize) {
                         o.check()?;
                     }
@@ -1140,6 +1170,10 @@ impl Store {
                 classify_source_error(e, matches!(s.data, crate::io::SourceData::File(_)))
             })?;
             prefixes.extend(p);
+            if let Some(t) = tracker {
+                t.encoded((stage.rows.len() - counted) as u64);
+                counted = stage.rows.len();
+            }
         }
         stage.end_bnode = enc.next_bnode;
         stage.head_room = remaining + fork_bytes;
@@ -1314,9 +1348,14 @@ impl Store {
                         self.bulk_pool().map_or(0, |p| p.granted()),
                     )));
                 }
-                if let Some((meta, how)) =
-                    self.build_merged(&view, &dir, stage.end_bnode, &interrupt, &bopts)?
-                {
+                if let Some((meta, how)) = self.build_merged(
+                    &view,
+                    &dir,
+                    stage.end_bnode,
+                    &interrupt,
+                    &bopts,
+                    merge_progress(o),
+                )? {
                     kinds.push(how);
                     return Ok(meta);
                 }
@@ -1560,6 +1599,9 @@ impl Store {
                 return Ok(None);
             }
             Err(e) => return refuse(e, built),
+        }
+        if let Some(t) = o.load_tracker() {
+            t.begin(LoadPhase::Writing);
         }
         // The load is ready to replace the generation: a running compaction gives up,
         // as it does once the unstaged path's build starts. Under `skip_if_unchanged`

@@ -1578,6 +1578,21 @@ impl Dataset {
         self.inner.store.load_as(&sources, CommitKind::Load)
     }
 
+    /// Load sources in one commit under `ctl`, which can cancel the load, bound its time
+    /// and receive its progress. Set
+    /// [`WriteOptions::load_progress`](crate::guard::WriteOptions::load_progress) on
+    /// [`Store::load_with`](crate::store::Store::load_with) instead to receive the
+    /// predicted time remaining as well.
+    pub fn load_sources_with_control(
+        &self,
+        sources: Vec<Source>,
+        ctl: &crate::task::Control,
+    ) -> Result<Receipt> {
+        self.inner
+            .store
+            .load_with_control(&sources, CommitKind::Load, &Default::default(), ctl)
+    }
+
     // ------------------------------------------------------------------ commits ------
 
     /// The dataset id: a UUID created with the database, naming its commit history.

@@ -10,6 +10,14 @@
 //! The option structs of the store and of the satellite crates keep their `cancel` and
 //! `progress` fields, and a `Control` fills them through [`Cancel::flag`] and
 //! [`Progress::as_fn`].
+//!
+//! A load reports more than a fraction. Its [`LoadObserver`] receives a [`LoadProgress`]
+//! with the phase, the counts and the predicted time remaining.
+
+mod load;
+
+pub use load::{LoadObserver, LoadPhase, LoadProgress, human_count};
+pub(crate) use load::{LoadTracker, total_bytes};
 
 use crate::error::{Error, Result};
 use std::sync::Arc;

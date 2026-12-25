@@ -214,6 +214,7 @@ use crate::error::{Error, Result};
 use crate::id::{self, Id, Tag};
 use crate::index::{Block, BlockCache, Key, Perm, PermIndex, pad};
 use crate::io::Source;
+use crate::task::LoadPhase;
 use crate::vocab::{DeltaVocab, Vocab};
 use arc_swap::ArcSwap;
 pub use keyset::KeySet;
@@ -232,6 +233,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 /// `open_base_controlled` avoids touching the base vocabulary until WAL replay
 /// encounters a triple-term quad.
 pub(crate) const RDF_REIFIES_UNRESOLVED: u64 = u64::MAX;
+
+/// Quads a load encodes one by one between two reports to its progress.
+const TRACK_QUADS: usize = 1 << 16;
 
 /// Immutable base index generation.
 pub struct Generation {
@@ -10109,7 +10113,8 @@ impl Store {
         self.load_with(sources, kind, &Default::default())
     }
 
-    /// [`load_as`](Self::load_as) with options for the write guard.
+    /// [`load_as`](Self::load_as) with options for the write guard. The options'
+    /// [`load_progress`](crate::guard::WriteOptions::load_progress) observes the load.
     pub fn load_with(
         &self,
         sources: &[Source],
@@ -10118,6 +10123,35 @@ impl Store {
     ) -> Result<Receipt> {
         self.load_counted_with(sources, kind, o)
             .map(|(_, receipt)| receipt)
+    }
+
+    /// [`load_with`](Self::load_with) under `ctl` as well. Its flag cancels the load, its
+    /// deadline applies unless `o` has an earlier one, and its progress receives the
+    /// fraction done with a message that names the phase. An observer that `o` already has
+    /// stays in place when `ctl` has no progress.
+    pub fn load_with_control(
+        &self,
+        sources: &[Source],
+        kind: CommitKind,
+        o: &crate::guard::WriteOptions,
+        ctl: &crate::task::Control,
+    ) -> Result<Receipt> {
+        let cancel = crate::task::Cancellation::from_flags([ctl.cancel.flag()]);
+        let mut o = o.clone();
+        o.cancellation = Some(match &o.cancellation {
+            Some(other) => other.combine(&cancel),
+            None => cancel,
+        });
+        o.deadline = match (o.deadline, ctl.deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if ctl.progress.is_some() {
+            o.load_progress = Some(crate::task::LoadObserver::from_progress(
+                ctl.progress.clone(),
+            ));
+        }
+        self.load_with(sources, kind, &o)
     }
 
     /// Load the sources and return their parsed quad count, including duplicates,
@@ -10149,6 +10183,16 @@ impl Store {
                 "mapped bulk input requires unrestricted, non-preview writes",
             ));
         }
+        // The producer has no size, so there is no fraction before it ends.
+        o.track_load(|| None, |o| self.load_mapped(graph, o, produce))
+    }
+
+    fn load_mapped(
+        &self,
+        graph: Option<&NamedNode>,
+        o: &crate::guard::WriteOptions,
+        produce: impl FnOnce(&mut dyn FnMut(Quad) -> Result<()>) -> Result<()>,
+    ) -> Result<(u64, Receipt)> {
         // A rendezvous bounds queued output even while the builder starts.
         // Only an explicit successful end can publish. A producer error or
         // channel disconnect aborts the candidate, including its last batch.
@@ -10327,6 +10371,21 @@ impl Store {
                 _ => {}
             }
         }
+        o.track_load(
+            || crate::task::total_bytes(sources),
+            |o| self.load_graph_tracked(sources, o, replace, graph, resolve),
+        )
+    }
+
+    fn load_graph_tracked(
+        &self,
+        sources: &[Source],
+        o: &crate::guard::WriteOptions,
+        replace: bool,
+        graph: Option<&NamedNode>,
+        resolve: impl Fn(&BlankNode) -> Option<Id>,
+    ) -> Result<Receipt> {
+        let tracker = o.load_tracker().map(|t| &**t);
         let bulk_add = !replace && self.load_rebuilds(sources, o)?;
         let mut txn = self.try_write_with(CommitKind::Load, o.clone())?;
         let mut early = None;
@@ -10344,11 +10403,16 @@ impl Store {
             for source in sources {
                 o.check()?;
                 let mut labels = std::collections::HashMap::new();
-                crate::io::parse_source_into(source, |q| {
+                crate::io::parse_source_tracked(source, tracker, |q| {
                     o.check()?;
                     parsed = parsed
                         .checked_add(1)
                         .ok_or_else(|| Error::invalid("load input count overflow"))?;
+                    if let Some(t) = tracker
+                        && parsed.is_multiple_of(TRACK_QUADS)
+                    {
+                        t.encoded(TRACK_QUADS as u64);
+                    }
                     keys = keys
                         .checked_add(parsed_quad_reifier_keys(&q))
                         .ok_or_else(|| Error::invalid("load reifier count overflow"))?;
@@ -10409,6 +10473,13 @@ impl Store {
                     }
                     Ok(())
                 })?;
+            }
+            if let Some(t) = tracker {
+                t.encoded((parsed % TRACK_QUADS) as u64);
+                // Runs can still go through a rebuild, which reports its own phases.
+                if runs.is_none() {
+                    t.begin(LoadPhase::Writing);
+                }
             }
             if let (Some(spool), Some(g)) = (runs, target) {
                 let runs = spool.finish_checked(|| o.check())?;
@@ -10493,10 +10564,15 @@ impl Store {
         let allow_source_io = sources
             .iter()
             .all(|s| matches!(s.data, crate::io::SourceData::File(_)));
-        let plan = self
-            .source_plan(entry, sources, o, false)
-            .map_err(|e| classify_source_error(e, allow_source_io))?;
-        self.load_planned(entry, sources, kind, o, hook, plan)
+        o.track_load(
+            || crate::task::total_bytes(sources),
+            |o| {
+                let plan = self
+                    .source_plan(entry, sources, o, false)
+                    .map_err(|e| classify_source_error(e, allow_source_io))?;
+                self.load_planned(entry, sources, kind, o, hook, plan)
+            },
+        )
     }
 
     /// Seed a test that inspects base files, statistics, or generation-relative
@@ -10535,6 +10611,10 @@ impl Store {
                 let mut hook = hook;
                 if let Some(receipt) = self.load_bulk_staged(entry, sources, kind, o, &mut hook)? {
                     return Ok(receipt);
+                }
+                if let Some(t) = o.load_tracker() {
+                    // A stage that was given up may have read the sources already.
+                    t.restart();
                 }
                 let mut w = self.bulk_writer(o).map_err(SparqlLoadError::Store)?;
                 if w.poisoned {
@@ -10590,6 +10670,7 @@ impl Store {
         hook: Option<crate::guard::CommitHook<'_>>,
         first_load: bool,
     ) -> std::result::Result<(u64, Receipt), SparqlLoadError> {
+        let tracker = o.load_tracker().map(|t| &**t);
         let mut txn: Option<WriteTxn<'s>> = None;
         let mut staged = staged::StagedQuads::new(self);
         let mut labels: Vec<std::collections::HashMap<String, Id>> = Vec::new();
@@ -10634,7 +10715,7 @@ impl Store {
                 o.check().map_err(SparqlLoadError::Store)?;
                 labels.push(std::collections::HashMap::new());
                 let mut sink_err: Option<Error> = None;
-                let res = crate::io::parse_source_into(s, |q| {
+                let res = crate::io::parse_source_tracked(s, tracker, |q| {
                     let step = (|| -> Result<()> {
                         if s.skip_dump_record(&q) {
                             return o.check();
@@ -10647,6 +10728,11 @@ impl Store {
                             .ok_or_else(|| Error::invalid("load reifier count overflow"))?;
                         if parsed % 65_536 == 1 {
                             o.check()?;
+                        }
+                        if let Some(t) = tracker
+                            && parsed.is_multiple_of(TRACK_QUADS)
+                        {
+                            t.encoded(TRACK_QUADS as u64);
                         }
                         let stage = if txn.is_none() {
                             crate::preview::RefusalStage::Prepare
@@ -10734,6 +10820,10 @@ impl Store {
                 txn.guard.next_bnode = txn.start_bnode;
             }
             return Err(self.classify_refusal_after_drain(is_source, error, o));
+        }
+        if let Some(t) = tracker {
+            t.encoded((parsed % TRACK_QUADS) as u64);
+            t.begin(LoadPhase::Writing);
         }
         let mut txn = txn.expect("the writer lock is taken before the commit");
         // A reviewed write must finish all prefix work under the transaction's
@@ -10868,6 +10958,22 @@ impl Store {
                 _ => {}
             }
         }
+        o.track_load(
+            || crate::task::total_bytes(sources),
+            |o| self.replace_tracked(target, sources, kind, o, hook, declared_prefixes),
+        )
+    }
+
+    fn replace_tracked(
+        &self,
+        target: ReplaceTarget,
+        sources: &[Source],
+        kind: CommitKind,
+        o: &crate::guard::WriteOptions,
+        hook: Option<crate::guard::CommitHook<'_>>,
+        declared_prefixes: BTreeMap<String, String>,
+    ) -> Result<(u64, Receipt)> {
+        let tracker = o.load_tracker().map(|t| &**t);
         if self.source_plan(load_plan::Entry::Replace, sources, o, false)? == LoadPlan::Bulk {
             return crate::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
                 self.replace_bulk(target, sources, kind, o, hook, declared_prefixes)
@@ -10879,7 +10985,7 @@ impl Store {
             o.check()?;
             let (mut quads, p) = if hook.is_some() {
                 let mut quads = Vec::new();
-                let prefixes = crate::io::parse_source_into(s, |q| {
+                let prefixes = crate::io::parse_source_tracked(s, tracker, |q| {
                     if quads.len().is_multiple_of(1024) {
                         o.check()?;
                     }
@@ -10888,11 +10994,23 @@ impl Store {
                 })?;
                 (quads, prefixes)
             } else {
-                crate::io::parse_to_vec(s)?
+                // This parser may split a document over several threads, so the document
+                // counts once it is parsed.
+                let parsed = crate::io::parse_to_vec(s)?;
+                if let Some(t) = tracker {
+                    t.document(s).finish();
+                }
+                parsed
             };
             quads.retain(|q| !s.skip_dump_record(q));
+            if let Some(t) = tracker {
+                t.encoded(quads.len() as u64);
+            }
             prefixes.extend(p);
             parsed.push(quads);
+        }
+        if let Some(t) = tracker {
+            t.begin(LoadPhase::Writing);
         }
         // the transaction checks the precondition when it opens, after this check
         let mut early = None;
@@ -12122,6 +12240,8 @@ impl Store {
             if let Some(i) = interrupt.clone() {
                 builder = builder.with_interrupt(i);
             }
+            let tracker = o.load_tracker();
+            builder = builder.with_load_tracker(tracker.cloned());
             if let Some(f) = fence {
                 builder = builder.with_graph_fence(f);
             }
@@ -12136,6 +12256,9 @@ impl Store {
             let check_interrupt = interrupt
                 .as_ref()
                 .map(|i| i.as_ref() as &(dyn Fn() -> Result<()> + Send + Sync));
+            if let Some(t) = tracker {
+                t.copying(existing.saturating_add(incoming));
+            }
             let runs_total = write_snapshot_with_runs(
                 &builder,
                 snap,
@@ -12151,6 +12274,9 @@ impl Store {
                 check_interrupt.map(|f| f as &dyn Fn() -> Result<()>),
             )
             .map_err(SparqlLoadError::Store)?;
+            if let Some(t) = tracker {
+                t.copied();
+            }
             if let Some(cap) = change_cap
                 && (extra_quads.len() as u64).saturating_add(runs_total) > cap
             {
