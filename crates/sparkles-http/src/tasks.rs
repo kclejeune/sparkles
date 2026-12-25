@@ -159,9 +159,10 @@ pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiRes
             w.finish()?;
             Ok(())
         })();
-        ctl.cancel.check()?;
+        ctl.check()?;
         written?;
         tmp.as_file().sync_all()?;
+        ctl.check()?;
         tmp.persist(&path)?;
         let size = std::fs::metadata(&path).map_or(0, |m| m.len());
         Ok(format!(

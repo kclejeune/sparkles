@@ -231,3 +231,48 @@ fn zstd_requires_the_native_feature() {
         Err(sparkles_core::Error::Unsupported(ref msg)) if msg.contains("built without zstd")
     ));
 }
+
+/// A cancellation or a deadline that comes too late for the checks between the quads
+/// still stops the backup before its file appears.
+#[test]
+fn a_backup_stopped_during_its_last_writes_leaves_no_file() {
+    use sparkles_core::Error;
+    use sparkles_core::task::{Cancel, Control, Progress};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::in_memory(StoreOptions::default());
+    let ttl = dir.path().join("d.ttl");
+    std::fs::write(&ttl, TTL).unwrap();
+    store
+        .load(&[Source::from_path(&ttl, None).unwrap()])
+        .unwrap();
+    let out = dir.path().join("backups");
+    let backup = |ctl: &Control| store.backup_controlled(&out, "db", Codec::Gzip, None, 1, ctl);
+
+    // The only report of a dump this small comes after its only check.
+    let cancel = Cancel::new();
+    let flag = cancel.flag();
+    let cancelled = Control {
+        cancel,
+        progress: Progress::new(move |_, _| {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }),
+        deadline: None,
+    };
+    assert!(matches!(backup(&cancelled), Err(Error::Cancelled)));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let late = Control {
+        cancel: Cancel::new(),
+        progress: Progress::new(move |_, _| {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }),
+        deadline: Some(deadline),
+    };
+    assert!(matches!(backup(&late), Err(Error::Timeout)));
+
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+    backup(&Control::none()).unwrap();
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+}

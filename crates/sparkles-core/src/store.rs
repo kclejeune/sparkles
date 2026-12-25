@@ -12907,7 +12907,11 @@ impl Store {
         let mut w = codec.writer(BufWriter::new(tmp.as_file()), level, threads)?;
         dump_snapshot_with(&self.snapshot().without_cache_fill(), &mut w, ctl)?;
         w.finish()?;
+        ctl.check()?;
         tmp.as_file().sync_all()?;
+        // A cancellation or a deadline that passed during the last writes still leaves no
+        // backup behind.
+        ctl.check()?;
         tmp.persist(&path).map_err(|e| Error::Io(e.error))?;
         Ok(path)
     }
