@@ -23,7 +23,7 @@ use oxrdf::{
 };
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use sparkles::embed::{GraphMatch, QuadPattern};
+use sparkles::embed::{GraphMatch, IdGraph, IdPattern, QuadPattern};
 use sparkles::id::{Id, Tag};
 use sparkles::store::Snapshot;
 use sparkles::{Error, Result};
@@ -109,6 +109,31 @@ impl Handle {
         if self.keep {
             *self.id.lock() = Known::Absent(stamp, dvocab_len);
         }
+    }
+
+    /// The term's id in `snap`, kept for the next request, or `None` when the snapshot
+    /// does not know the term.
+    fn find(&self, snap: &Snapshot, stamp: Stamp) -> Option<Id> {
+        match self.cached(stamp) {
+            // a term that a transaction added after this snapshot is not in it
+            Some(id) if id.tag() == Tag::Delta && id.payload() >= snap.dvocab_len => {
+                return None;
+            }
+            Some(id) => return Some(id),
+            None => {}
+        }
+        if self.known_absent(stamp, snap.dvocab_len) {
+            return None;
+        }
+        let found = match &self.cell {
+            Cell::DefaultGraph => Some(Id::DEFAULT_GRAPH),
+            Cell::Term(t) => snap.lookup_term(t),
+        };
+        match found {
+            Some(id) => self.remember(stamp, id),
+            None => self.remember_absent(stamp, snap.dvocab_len),
+        }
+        found
     }
 
     fn term(&self) -> Result<&Term> {
@@ -219,6 +244,15 @@ enum Probe {
     /// By the general pattern match: the row has a blank node or triple term, or reads the
     /// default graph as the union of the named graphs.
     Pattern,
+}
+
+/// A pattern looked up by the ids of its terms.
+pub enum Ids {
+    Pattern(IdPattern),
+    /// The snapshot does not know one of the terms, so nothing matches.
+    Absent,
+    /// The pattern has a blank node or a triple term, and is matched by its terms.
+    Unknown,
 }
 
 /// The most cells a request keeps inline. A request of one quad, such as a `has()` probe
@@ -546,6 +580,49 @@ impl Request {
         })
     }
 
+    /// Row `r` as a pattern of engine ids, through the kept ids where they are valid, so
+    /// that a repeated `match()` neither copies nor looks up its terms.
+    pub fn id_pattern(&self, r: usize, snap: &Snapshot, epoch: u64) -> Result<Ids> {
+        let row = self.row(r);
+        if row.len() != 4 {
+            return Err(Error::invalid("a quad pattern has four terms"));
+        }
+        let stamp = Stamp {
+            uid: snap.generation.uid,
+            epoch,
+        };
+        let mut ids = [None; 4];
+        let mut by_terms = false;
+        for (i, &cell) in row.iter().enumerate() {
+            if let Some(h) = self.handle(cell) {
+                h.check(i)?;
+                by_terms |= !h.keep;
+            }
+        }
+        if by_terms {
+            return Ok(Ids::Unknown);
+        }
+        for (id, &cell) in ids.iter_mut().zip(row) {
+            if let Some(h) = self.handle(cell) {
+                match h.find(snap, stamp) {
+                    Some(found) => *id = Some(found),
+                    None => return Ok(Ids::Absent),
+                }
+            }
+        }
+        let [subject, predicate, object, graph] = ids;
+        Ok(Ids::Pattern(IdPattern {
+            graph: match graph {
+                None => IdGraph::Any,
+                Some(Id::DEFAULT_GRAPH) => IdGraph::Default,
+                Some(id) => IdGraph::Named(id),
+            },
+            subject,
+            predicate,
+            object,
+        }))
+    }
+
     /// Insert every row in `tx`, through the kept ids where they are valid; the number
     /// of quads that were not there. Each distinct term of the request is looked up or
     /// added once.
@@ -672,27 +749,9 @@ impl Request {
         };
         let mut ids = [Id::DEFAULT_GRAPH; 4];
         for (id, h) in ids.iter_mut().zip(hs) {
-            *id = match h.cached(stamp) {
-                // a term that a transaction added after this snapshot is not in it
-                Some(id) if id.tag() == Tag::Delta && id.payload() >= snap.dvocab_len => {
-                    return Ok(Probe::Absent);
-                }
+            *id = match h.find(snap, stamp) {
                 Some(id) => id,
-                None => {
-                    if h.known_absent(stamp, snap.dvocab_len) {
-                        return Ok(Probe::Absent);
-                    }
-                    let found = match &h.cell {
-                        Cell::DefaultGraph => Some(Id::DEFAULT_GRAPH),
-                        Cell::Term(t) => snap.lookup_term(t),
-                    };
-                    let Some(id) = found else {
-                        h.remember_absent(stamp, snap.dvocab_len);
-                        return Ok(Probe::Absent);
-                    };
-                    h.remember(stamp, id);
-                    id
-                }
+                None => return Ok(Probe::Absent),
             };
         }
         Ok(Probe::Quad(ids))

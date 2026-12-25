@@ -1013,8 +1013,17 @@ impl NativeDataset {
             return Ok(None);
         }
         let request = input::read(&self.handles, &text, &data).map_err(err)?;
-        let scan =
-            sparkles::embed::quads_in(shared.ds.snapshot(), &request.pattern(0).map_err(err)?);
+        let snap = shared.ds.snapshot();
+        let ids = request
+            .id_pattern(0, &snap, self.handles.epoch())
+            .map_err(err)?;
+        let scan = match ids {
+            input::Ids::Pattern(ids) => sparkles::embed::quads_by_ids(snap, Some(&ids)),
+            input::Ids::Absent => sparkles::embed::quads_by_ids(snap, None),
+            input::Ids::Unknown => {
+                sparkles::embed::quads_in(snap, &request.pattern(0).map_err(err)?)
+            }
+        };
         let result = NativeResult::scan(scan)
             .with_first(first_batch(Some(first_rows), Some(first_bytes)))
             .map_err(err)?;
@@ -1439,6 +1448,8 @@ fn encode_batch(
     let max_bytes = max_bytes.clamp(1, 16 << 20) as usize;
     let mut mark = table.mark();
     let mut scanned = None;
+    // the key and the entry of each column's cell in the row above
+    let mut above: Vec<Option<(u64, u32)>> = Vec::new();
     loop {
         // A row is indivisible. Allow one oversized row for progress, otherwise
         // retry the last row against a fresh dictionary on the next pull.
@@ -1498,6 +1509,7 @@ fn encode_batch(
                     cancel,
                 )?;
                 table.next_query_batch();
+                above.clear();
             }
             let Some(batch) = &state.batch else {
                 drained = true;
@@ -1507,9 +1519,10 @@ fn encode_batch(
             // reserves its own storage before copying any bytes.
             width = batch.width();
             table.reserve_row(&mut cells, width)?;
-            for column in 0..width {
+            above.resize(width, None);
+            for (column, last) in above.iter_mut().enumerate() {
                 cells.push(match batch.key(state.row, column)? {
-                    Some(key) => table.keyed(key, || batch.term(state.row, column))?,
+                    Some(key) => table.repeated(last, key, || batch.term(state.row, column))?,
                     None => 0,
                 });
             }
@@ -1540,12 +1553,13 @@ fn encode_batch(
             }
             width = view.width();
             table.reserve_row(&mut cells, width)?;
-            for column in 0..width {
+            above.resize(width, None);
+            for (column, last) in above.iter_mut().enumerate() {
                 let id = view.get(pos, column)?;
                 cells.push(if id.is_undef() {
                     0
                 } else {
-                    table.keyed(id.0, || r.term(id))?
+                    table.repeated(last, id.0, || r.term(id))?
                 });
             }
             rows += 1;

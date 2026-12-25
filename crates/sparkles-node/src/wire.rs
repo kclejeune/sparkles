@@ -531,6 +531,27 @@ impl TermTable {
         Ok(entry)
     }
 
+    /// [`keyed`](Self::keyed) for a cell of a result column, whose `last` is the key of
+    /// the row above and its entry. The rows of a scan repeat a subject or predicate many
+    /// times in a run, and such a cell needs no search of the dictionary. The caller drops
+    /// `last` when a query batch or a wire batch begins, so that the first cell of a key in
+    /// each still asks the memory budget.
+    pub fn repeated(
+        &mut self,
+        last: &mut Option<(u64, u32)>,
+        key: u64,
+        decode: impl FnOnce() -> sparkles::Result<Option<OwnedTerm>>,
+    ) -> sparkles::Result<u32> {
+        if let Some((k, entry)) = *last
+            && k == key
+        {
+            return Ok(entry);
+        }
+        let entry = self.keyed(key, decode)?;
+        *last = Some((key, entry));
+        Ok(entry)
+    }
+
     fn datatype(&mut self, iri: &str) -> sparkles::Result<u32> {
         if let Some((_, id)) = self
             .datatypes
@@ -757,6 +778,36 @@ mod tests {
             drop(external);
             assert_eq!(live(), held - bytes - words);
         }
+    }
+
+    /// A cell that repeats the one above it is answered without a decode, and only that
+    /// cell is.
+    #[test]
+    fn a_repeated_cell_keeps_the_entry_above_it() {
+        let r = answer(false);
+        let id = r.table().get(0, 0).unwrap();
+        let mut table = TermTable::new(Budget::Scan).unwrap();
+        let mut last = None;
+        let first = table.repeated(&mut last, id.0, || r.term(id)).unwrap();
+        let again = table
+            .repeated(&mut last, id.0, || panic!("decoded a repeat"))
+            .unwrap();
+        assert_eq!(again, first);
+        // another key has an entry of its own, and coming back finds the first
+        let other = table.repeated(&mut last, id.0 + 1, || Ok(None)).unwrap();
+        assert_ne!(other, first);
+        assert_eq!(
+            table.keyed(id.0, || panic!("decoded twice")).unwrap(),
+            first
+        );
+        // a new query batch asks the budget again, once the caller drops the cell above
+        table.next_query_batch();
+        last = None;
+        let err = table
+            .repeated(&mut last, id.0, || Err(sparkles::Error::Cancelled))
+            .unwrap_err();
+        assert!(matches!(err, sparkles::Error::Cancelled));
+        assert!(last.is_none());
     }
 
     #[test]
