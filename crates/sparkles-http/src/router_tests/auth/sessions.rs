@@ -117,6 +117,62 @@ async fn password_login_and_session_csrf() {
     );
 }
 
+/// A logout whose session removal cannot be stored says so, since the stored session
+/// would be live again after a restart.
+#[tokio::test]
+async fn a_logout_that_cannot_be_stored_is_an_error() {
+    let s = auth_server();
+    let r = login(
+        &s,
+        r#"{"user":"bob","password":"bob-pw"}"#,
+        "http://localhost:3030",
+    )
+    .await;
+    let cookie = r.cookie("sparkles_session").unwrap();
+    let who = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "")
+        .await
+        .json();
+    let csrf = who["csrfToken"].as_str().unwrap().to_string();
+    let file = walkdir_find(s.dir.path(), "sessions.json").expect("no session file");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(file.join("x")).unwrap();
+    let lo = call(
+        &s.app,
+        "POST",
+        "/$/auth/logout",
+        &[("cookie", &cookie), ("x-sparkles-csrf", &csrf)],
+        "",
+    )
+    .await;
+    assert_eq!(
+        lo.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        lo.text()
+    );
+    assert_eq!(lo.json()["error"], "cannot store the logout");
+    // the browser forgets the cookie, and this server refuses it
+    assert!(
+        lo.set_cookie("sparkles_session")
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    let after = call(&s.app, "GET", "/$/whoami", &[("cookie", &cookie)], "").await;
+    assert_ne!(after.json()["principal"]["name"], "bob", "{}", after.text());
+}
+
+/// The file `name` under `dir`.
+fn walkdir_find(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).unwrap().flatten().find_map(|e| {
+        let p = e.path();
+        if p.is_dir() {
+            walkdir_find(&p, name)
+        } else {
+            (e.file_name() == name).then_some(p)
+        }
+    })
+}
+
 #[tokio::test]
 async fn login_failures_and_login_csrf() {
     let s = auth_server();

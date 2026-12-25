@@ -427,9 +427,14 @@ async fn logout(State(st): St, Extension(p): Extension<Principal>, headers: Head
     let policy = auth.policy();
     let mut redirect = J::Null;
     let mut r_headers = Vec::new();
+    let mut stored = true;
     if let Some(digest) = p.info.session {
         let id_token = auth.sessions.id_token(&digest);
-        let rec = auth.sessions.remove(&digest).ok().flatten();
+        let rec = auth.sessions.remove(&digest).unwrap_or_else(|e| {
+            tracing::error!(target: "sparkles::auth::handlers", "cannot store the logout: {e:#}");
+            stored = false;
+            None
+        });
         r_headers.push(auth.cookie_mode(&headers).set(SESSION_COOKIE, "", 0));
         if rec.as_ref().is_some_and(|r| r.method == Method::Oidc)
             && let (Some(client), Some(public)) = (auth.oidc.client(), &policy.public_url)
@@ -446,13 +451,20 @@ async fn logout(State(st): St, Extension(p): Extension<Principal>, headers: Head
             }
             redirect = J::String(u.into());
         }
-        tracing::info!(target: "sparkles::audit", event = "logout", principal = p.id().as_str());
+        let result = if stored { "ok" } else { "error" };
+        tracing::info!(target: "sparkles::audit", event = "logout", principal = p.id().as_str(), result);
     } else if p.scheme == Scheme::Proxy
         && let Some(u) = proxy_logout_url(&policy)
     {
         redirect = J::String(u);
     }
-    let mut r = axum::Json(json!({ "redirect": redirect })).into_response();
+    // the session has ended in this process, but a restart before the next write of the
+    // store would bring it back
+    let mut r = if stored {
+        axum::Json(json!({ "redirect": redirect })).into_response()
+    } else {
+        json_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the logout")
+    };
     for h in r_headers {
         r.headers_mut().append(header::SET_COOKIE, h);
     }

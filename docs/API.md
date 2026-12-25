@@ -13583,7 +13583,10 @@ routes return `404`. `token` is listed only when `session.token_login` is on.
   means policy reloads kept overlapping the sign-in, and the user can sign in again.
 * `POST /$/auth/logout` returns `{"redirect": url | null}`. The URL is the provider's
   end-session URL for OIDC sessions, and `proxy.logout_url` for proxy users, or
-  `/cdn-cgi/access/logout` with `[cloudflare_access]`.
+  `/cdn-cgi/access/logout` with `[cloudflare_access]`. When the server cannot write its
+  session store, the answer is `500` and still clears the cookie. The session has ended
+  on the running server, and the server removes it from the store with its next write, but
+  a restart before then makes it live again.
 * `POST /$/auth/oidc/backchannel-logout` takes the provider's logout token as the form
   field `logout_token` (OpenID Connect Back-Channel Logout 1.0). Register
   `{public_url}/$/auth/oidc/backchannel-logout` at the provider. The token must be

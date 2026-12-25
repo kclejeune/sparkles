@@ -17,7 +17,7 @@ use sparkles::access::authority::AuthorityRegistry;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Sessions kept at most. When the store is full, the owner that holds the most loses its
 /// oldest, never anyone else.
@@ -180,6 +180,9 @@ pub struct SessionStore {
     next_seq: AtomicU64,
     /// [`MAX_SESSIONS`] and [`MAX_SESSIONS_PER_OWNER`]
     caps: (usize, usize),
+    /// a write failed, so the file differs from `inner`: the next write is due even
+    /// when it changes nothing (read and set under the lock of `inner`)
+    unsaved: AtomicBool,
 }
 
 struct SessionCreation {
@@ -261,6 +264,7 @@ impl SessionStore {
             seen: Mutex::new(HashMap::new()),
             id_tokens: Mutex::new(HashMap::new()),
             next_seq: AtomicU64::new(next),
+            unsaved: AtomicBool::new(false),
             caps: (MAX_SESSIONS, MAX_SESSIONS_PER_OWNER),
         })
     }
@@ -285,7 +289,15 @@ impl SessionStore {
             format: 1,
             sessions,
         };
-        store::write_private(&self.path, &serde_json::to_vec_pretty(&f)?)
+        self.unsaved.store(true, Ordering::Relaxed);
+        store::write_private(&self.path, &serde_json::to_vec_pretty(&f)?)?;
+        self.unsaved.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether an earlier write failed and none succeeded since.
+    fn unsaved(&self) -> bool {
+        self.unsaved.load(Ordering::Relaxed)
     }
 
     /// Start a session; returns the raw session id (the cookie value before signing).
@@ -473,6 +485,9 @@ impl SessionStore {
         self.inner.lock().contains_key(digest)
     }
 
+    /// End a session. On an error it has ended in this process, but the file still holds
+    /// it, so it would be live again after a restart. The next call that writes the store,
+    /// which includes the hourly [`prune`](Self::prune), then removes it there too.
     pub fn remove(&self, digest: &[u8; 32]) -> Result<Option<SessionRecord>> {
         // Ordered against publications authorized by the session (see the token store).
         let _revocation = self.authority.begin_revocation();
@@ -480,7 +495,7 @@ impl SessionStore {
         self.seen.lock().remove(digest);
         let mut map = self.inner.lock();
         let r = map.remove(digest);
-        if r.is_some() {
+        if r.is_some() || self.unsaved() {
             self.save(&mut map)?;
         }
         Ok(r)
@@ -488,7 +503,7 @@ impl SessionStore {
 
     /// End the OIDC sessions a back-channel logout names: the one with provider session
     /// `sid` (of subject `sub` when both are given), or every session of `sub`. Returns
-    /// how many ended.
+    /// how many ended. An error means what it does for [`remove`](Self::remove).
     pub fn end_oidc(&self, sid: Option<&str>, sub: Option<&str>) -> Result<usize> {
         let _revocation = self.authority.begin_revocation();
         let mut map = self.inner.lock();
@@ -510,16 +525,18 @@ impl SessionStore {
         for k in &gone {
             map.remove(k);
         }
-        if !gone.is_empty() {
-            self.save(&mut map)?;
-        }
+        let saved = if gone.is_empty() && !self.unsaved() {
+            Ok(())
+        } else {
+            self.save(&mut map)
+        };
         drop(map);
         let (mut ids, mut seen) = (self.id_tokens.lock(), self.seen.lock());
         for k in &gone {
             ids.remove(k);
             seen.remove(k);
         }
-        Ok(gone.len())
+        saved.map(|()| gone.len())
     }
 
     /// Record the groups an identity has now in its sessions (an OIDC login refreshed
@@ -566,7 +583,7 @@ impl SessionStore {
         let before = map.len();
         let seen = self.seen.lock().clone();
         map.retain(|k, s| s.ends_at_with_seen(idle, seen.get(k).copied()) > now);
-        if map.len() != before || !seen.is_empty() {
+        if map.len() != before || !seen.is_empty() || self.unsaved() {
             self.save(&mut map)?;
         }
         Ok(())
@@ -574,10 +591,10 @@ impl SessionStore {
 
     /// Write the times of last use not yet written (graceful shutdown).
     pub fn flush(&self) -> Result<()> {
-        if self.seen.lock().is_empty() {
+        let mut map = self.inner.lock();
+        if self.seen.lock().is_empty() && !self.unsaved() {
             return Ok(());
         }
-        let mut map = self.inner.lock();
         self.save(&mut map)
     }
 
@@ -630,6 +647,62 @@ impl CookieMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Make writes to `path` fail while `f` runs, and leave the file as it was.
+    fn unwritable<T>(path: &std::path::Path, f: impl FnOnce() -> T) -> T {
+        let kept = path.with_extension("kept");
+        std::fs::rename(path, &kept).unwrap();
+        // a rename over a directory that is not empty fails for every user
+        std::fs::create_dir_all(path.join("x")).unwrap();
+        let r = f();
+        std::fs::remove_dir_all(path).unwrap();
+        std::fs::rename(&kept, path).unwrap();
+        r
+    }
+
+    #[test]
+    fn a_removal_that_could_not_be_stored_is_stored_by_the_next_write() {
+        type Step = fn(&SessionStore, &[u8; 32]) -> Result<()>;
+        let remove: Step = |s, d| s.remove(d).map(drop);
+        let end: Step = |s, _| s.end_oidc(Some("sid"), None).map(drop);
+        let prune: Step = |s, _| s.prune(110, None);
+        let flush: Step = |s, _| s.flush();
+        for (name, first, next) in [
+            ("remove again", remove, remove),
+            ("remove then prune", remove, prune),
+            ("remove then flush", remove, flush),
+            ("end again", end, end),
+            ("end then prune", end, prune),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("sessions.json");
+            let sessions = SessionStore::open(path.clone(), 0).unwrap();
+            let who = Identity {
+                kind: super::super::Kind::User,
+                name: "ana".into(),
+                groups: vec![],
+                display_name: None,
+            };
+            let (_, digest) = sessions
+                .create_oidc(
+                    Method::Oidc,
+                    who,
+                    None,
+                    100,
+                    1000,
+                    Some("sid".into()),
+                    Some("sub".into()),
+                    None,
+                )
+                .unwrap();
+            assert!(unwritable(&path, || first(&sessions, &digest)).is_err());
+            // the session has ended here although the file still has it
+            assert!(!sessions.contains(&digest), "{name}");
+            next(&sessions, &digest).unwrap();
+            let reopened = SessionStore::open(path, 110).unwrap();
+            assert!(!reopened.contains(&digest), "{name}: the session came back");
+        }
+    }
 
     #[test]
     fn pruning_never_moves_the_generation_and_removes_only_ended_sessions() {
