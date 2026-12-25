@@ -3,7 +3,7 @@
 use super::ctx::{Charge, Ctx};
 use super::extensions::{
     ArgumentShape, CallbackGuard, MAX_BATCH_BYTES, MAX_BATCH_ROWS, PropertyDescriptor,
-    PropertyInput, PropertyPosition, PropertyStream, ScalarError, term_bytes,
+    PropertyInput, PropertyPosition, PropertyStream, ScalarError, catch_callback, term_bytes,
 };
 use super::plan::{ActiveGraph, GraphFilter, Kind, Node, PT, Planner};
 use super::table::{Table, VarId};
@@ -668,8 +668,8 @@ fn dispatch<T>(
 ) -> Result<Option<T>> {
     ctx.check()?;
     let _owner = CallbackGuard::enter(ctx)?;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
-        .unwrap_or_else(|_| Err(ScalarError::Execution("property callback panicked".into())));
+    let result = catch_callback(call)
+        .unwrap_or_else(|| Err(ScalarError::Execution("property callback panicked".into())));
     if let Err(e) = &result {
         ctx.fail_extension(e.clone());
     }

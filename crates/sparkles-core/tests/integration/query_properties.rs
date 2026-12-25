@@ -1,3 +1,5 @@
+include!("../support/panicking_payload.rs");
+
 use oxrdf::{Literal, Term};
 use sparkles_core::sparql::extensions::{
     ArgumentShape, ExtensionRegistry, PropertyContext, PropertyDescriptor, PropertyFunction,
@@ -1663,4 +1665,100 @@ fn a_declared_prefix_output_streams_its_input() {
         3
     );
     assert_eq!(opens.load(Ordering::SeqCst), 5000);
+}
+
+struct PayloadFactory {
+    in_open: bool,
+    drops: Arc<AtomicUsize>,
+}
+struct PayloadStream {
+    pulls: usize,
+    drops: Arc<AtomicUsize>,
+}
+impl PropertyFunction for PayloadFactory {
+    fn open<'q>(
+        &self,
+        _: PropertyContext<'q>,
+        _: PropertyInput,
+    ) -> Result<Box<dyn PropertyStream + 'q>, ScalarError> {
+        if self.in_open {
+            panic_with_payload()
+        }
+        Ok(Box::new(PayloadStream {
+            pulls: 0,
+            drops: self.drops.clone(),
+        }))
+    }
+}
+impl PropertyStream for PayloadStream {
+    fn next(&mut self, _: &PropertyContext<'_>) -> Result<Option<PropertyRow>, ScalarError> {
+        self.pulls += 1;
+        if self.pulls > 1 {
+            panic_with_payload()
+        }
+        Ok(Some(row(7)))
+    }
+}
+impl Drop for PayloadStream {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A panic in `open` or `next` whose payload panics again when dropped fails the query
+/// with an execution error, eagerly, in a cursor and in an update, and the opened
+/// stream is still destroyed (roadmap item 1212).
+#[test]
+fn a_panicking_payload_of_open_or_next_is_an_execution_error() {
+    use sparkles_core::sparql::{CursorOptions, FallbackPolicy, select_cursor};
+    let s = store();
+    let source = format!("SELECT ?y {{ <urn:s> <{IRI}> ?y }}");
+    for in_open in [true, false] {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let o = options(
+            PropertyDescriptor::new(
+                IRI,
+                ArgumentShape::Term,
+                ArgumentShape::Term,
+                vec![],
+                vec![PropertyPosition::Object(0)],
+                PayloadFactory {
+                    in_open,
+                    drops: drops.clone(),
+                },
+            )
+            .unwrap(),
+        );
+        let check = |error: sparkles_core::Error| {
+            assert!(
+                error
+                    .to_string()
+                    .contains("application function execution error: property callback panicked"),
+                "{error}"
+            );
+            let opened = usize::from(!in_open);
+            assert_eq!(drops.swap(0, Ordering::SeqCst), opened);
+        };
+        check(query(s.snapshot(), &source, &o).err().unwrap());
+
+        let cursor = CursorOptions {
+            fallback: FallbackPolicy::AllowMaterialization,
+            ..Default::default()
+        };
+        let streamed = select_cursor(s.snapshot(), &source, &o, &cursor).and_then(|mut c| {
+            while c.next_batch()?.is_some() {}
+            Ok(())
+        });
+        check(streamed.unwrap_err());
+
+        let update = format!(
+            "INSERT DATA {{ <urn:prior> <urn:p> 1 }}; INSERT {{ <urn:new> <urn:p> ?y }} WHERE {{ <urn:s> <{IRI}> ?y }}"
+        );
+        check(
+            sparkles_core::sparql::update::update(&s, &update, &o)
+                .err()
+                .unwrap(),
+        );
+        assert!(run(&s, "SELECT * { ?s ?p ?o }", &Default::default()).is_empty());
+    }
 }

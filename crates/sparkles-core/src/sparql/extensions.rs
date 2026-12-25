@@ -227,20 +227,32 @@ impl CallbackGuard {
     }
 
     /// Drops `inner`, an application value, under the guard of `ctx` and without letting
-    /// its destructor unwind. A panic in the destructor is reported through `failed`, and
-    /// its payload is leaked rather than dropped.
+    /// its destructor unwind. A panic in the destructor is reported through `failed`.
     /// Without a configured context, which no opened value has, it is dropped unguarded.
     pub(crate) fn drop_owned<T>(ctx: &Ctx, inner: Option<T>, failed: &str) {
         let Some(inner) = inner else {
             return;
         };
         let _owner = Self::enter(ctx).ok();
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(inner)))
-        {
-            // The payload's own destructor is application code too, and a panic from it
-            // here could unwind out of a destructor, so it is leaked.
-            std::mem::forget(payload);
+        if catch_callback(|| drop(inner)).is_none() {
             ctx.fail_extension(ScalarError::Execution(failed.into()));
+        }
+    }
+}
+
+/// Runs application code and returns `None` when it panicked. Neither the panic nor one
+/// from the destructor of its payload leaves this function. The caller holds the
+/// `CallbackGuard`, if the context has one.
+pub(crate) fn catch_callback<T>(call: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            // The messages of `panic!` are freed. The destructor of any other payload
+            // is application code that could unwind again, so the payload is leaked.
+            if !payload.is::<&'static str>() && !payload.is::<String>() {
+                std::mem::forget(payload);
+            }
+            None
         }
     }
 }

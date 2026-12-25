@@ -1,5 +1,7 @@
 include!("../support/retained_rows_eq.rs");
 
+include!("../support/panicking_payload.rs");
+
 use oxrdf::{Literal, Term};
 use sparkles_core::sparql::extensions::{
     ExtensionRegistry, ScalarContext, ScalarDescriptor, ScalarError, ScalarFunction, ScalarResult,
@@ -742,6 +744,42 @@ fn protocol_panics_and_execution_errors_abort_all_result_shapes() {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn a_panicking_payload_of_a_scalar_call_is_an_execution_error() {
+    let store = Store::in_memory(StoreOptions::default());
+    let opts =
+        options(|_: &ScalarContext<'_>, _: &[Term]| -> ScalarResult { panic_with_payload() });
+    // COALESCE cannot turn the fatal failure into a value
+    let source = format!("SELECT ?x {{BIND(COALESCE(<{IRI}>(), 1) AS ?x)}}");
+    let error = query(store.snapshot(), &source, &opts).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("application function execution error: callback panicked"),
+        "{error}"
+    );
+    let source = format!(
+        "INSERT DATA {{<urn:s> <urn:before> 1}}; INSERT {{<urn:s> <urn:after> ?x}} WHERE {{BIND(<{IRI}>() AS ?x)}}"
+    );
+    assert!(sparkles_core::sparql::update::update(&store, &source, &opts).is_err());
+    assert!(
+        query(store.snapshot(), "SELECT * {?s ?p ?o}", &Default::default())
+            .unwrap()
+            .is_empty()
+    );
+    // the failed call left no callback frame that would refuse later work on the store
+    let safe = options(|_: &ScalarContext<'_>, _: &[Term]| text("safe"));
+    let source = format!("SELECT (<{IRI}>() AS ?x) {{}}");
+    assert_eq!(
+        query(store.snapshot(), &source, &safe)
+            .unwrap()
+            .row(0)
+            .unwrap()
+            .values()[0],
+        Some(Literal::from("safe").into())
+    );
 }
 
 #[test]

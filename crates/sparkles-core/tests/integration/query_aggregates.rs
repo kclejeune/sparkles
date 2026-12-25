@@ -2,6 +2,8 @@ include!("../support/retained_rows_eq.rs");
 
 include!("../support/fixture_rows_eq.rs");
 
+include!("../support/panicking_payload.rs");
+
 use oxrdf::{Literal, Term};
 use sparkles_core::sparql::extensions::{
     AggregateAccumulator, AggregateContext, AggregateDescriptor, AggregateFactory,
@@ -410,6 +412,69 @@ fn lifecycle_errors_and_panics_are_bounded_fatal_and_release_accumulators() {
             assert_eq!(drops.load(Ordering::SeqCst), 1);
             assert!(run(&store, "SELECT * {?s ?p ?o}", &Default::default()).is_empty());
         }
+    }
+}
+
+struct PayloadFault {
+    stage: Stage,
+    drops: Arc<AtomicUsize>,
+}
+
+impl PayloadFault {
+    fn fail(&self, stage: Stage) {
+        if self.stage == stage {
+            panic_with_payload()
+        }
+    }
+}
+
+impl AggregateAccumulator for PayloadFault {
+    fn add(&mut self, _: &AggregateContext<'_>, _: &Term) -> Result<(), ScalarError> {
+        self.fail(Stage::Add);
+        Ok(())
+    }
+    fn finish(&mut self, _: &AggregateContext<'_>) -> ScalarResult {
+        self.fail(Stage::Finish);
+        Ok(Literal::from(1).into())
+    }
+}
+
+impl Drop for PayloadFault {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+        self.fail(Stage::Drop);
+    }
+}
+
+#[test]
+fn a_panicking_payload_of_any_lifecycle_call_is_an_execution_error() {
+    let store = Store::in_memory(StoreOptions::default());
+    for (stage, message) in [
+        (Stage::Create, "aggregate callback panicked"),
+        (Stage::Add, "aggregate callback panicked"),
+        (Stage::Finish, "aggregate callback panicked"),
+        (Stage::Drop, "aggregate accumulator destructor panicked"),
+    ] {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let observed = drops.clone();
+        let opts = options(move |_: &AggregateContext<'_>| {
+            let accumulator = PayloadFault {
+                stage,
+                drops: drops.clone(),
+            };
+            accumulator.fail(Stage::Create);
+            Ok(Box::new(accumulator) as Box<dyn AggregateAccumulator>)
+        });
+        let error = query(store.snapshot(), &source("VALUES ?v {1}"), &opts)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("application function execution error: {message}")),
+            "{error}"
+        );
+        assert_eq!(observed.load(Ordering::SeqCst), 1);
     }
 }
 

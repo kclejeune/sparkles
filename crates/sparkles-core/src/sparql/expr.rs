@@ -2279,7 +2279,9 @@ fn registered(
     row: &Row<'_>,
     ctx: &Ctx,
 ) -> EvalResult<Val> {
-    use super::extensions::{CallbackGuard, MAX_BATCH_BYTES, ScalarContext, ScalarError};
+    use super::extensions::{
+        CallbackGuard, MAX_BATCH_BYTES, ScalarContext, ScalarError, catch_callback,
+    };
     if !descriptor.arity.contains(&args.len()) {
         return Err(TypeError);
     }
@@ -2327,10 +2329,8 @@ fn registered(
         TypeError
     })?;
     let arguments = [terms];
-    let results = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        descriptor.implementation.call_batch(&context, &arguments)
-    }))
-    .map_err(|_| fail(ScalarError::Execution("callback panicked".into())))?;
+    let results = catch_callback(|| descriptor.implementation.call_batch(&context, &arguments))
+        .ok_or_else(|| fail(ScalarError::Execution("callback panicked".into())))?;
     ctx.check().map_err(|e| fail(e.into()))?;
     if results.len() != 1 {
         return Err(fail(ScalarError::Execution(

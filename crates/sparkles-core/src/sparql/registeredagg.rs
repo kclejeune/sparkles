@@ -5,7 +5,7 @@ use super::ctx::{Charge, Ctx};
 use super::expr::{Row, eval};
 use super::extensions::{
     AggregateAccumulator, AggregateContext, AggregateDescriptor, CallbackGuard, ScalarContext,
-    ScalarError, term_bytes,
+    ScalarError, catch_callback, term_bytes,
 };
 use super::plan::Agg;
 use super::table::Table;
@@ -22,8 +22,8 @@ fn dispatch<T>(
         ctx.fail_extension(ScalarError::from_engine(error));
     })?;
     let _owner = CallbackGuard::enter(ctx)?;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
-        .unwrap_or_else(|_| Err(ScalarError::Execution("aggregate callback panicked".into())));
+    let result = catch_callback(call)
+        .unwrap_or_else(|| Err(ScalarError::Execution("aggregate callback panicked".into())));
     if let Err(error) = &result {
         ctx.fail_extension(error.clone());
     }
