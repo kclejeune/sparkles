@@ -538,6 +538,39 @@ fragment TypeRef on __Type {
 }
 "#;
 
+/// An installed schema that no longer compiles is the server's failure, and a schema that
+/// a caller sends is the caller's.
+#[tokio::test]
+async fn a_broken_installed_schema_is_an_internal_error() {
+    let Server {
+        _dir: dir,
+        state,
+        app,
+    } = server();
+    assert_eq!(install(&app, SDL).await.status, StatusCode::CREATED);
+    let broken = &SDL.replace("population: Integer", "population: MarkerSecret");
+    let r = install(&app, broken).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("MarkerSecret"), "{}", r.body);
+    drop((app, state));
+
+    let file = dir.path().join("databases/org/graphql.json");
+    let mut doc: J = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    doc["versions"][0]["config"]["sdl"] = json!(broken);
+    std::fs::write(&file, doc.to_string()).unwrap();
+    let state = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30));
+    let app = router(Arc::new(state.unwrap()));
+    for r in [
+        gql(&app, "{ __typename }").await,
+        get(&app, "/org/graphql/schema").await,
+    ] {
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
+        assert_eq!(r.json()["code"], "internal");
+        assert!(r.json()["requestId"].is_string(), "{}", r.body);
+        assert!(!r.body.contains("MarkerSecret"), "{}", r.body);
+    }
+}
+
 #[tokio::test]
 async fn wire_limit_keeps_nested_pages_and_partial_errors() {
     let dir = tempfile::tempdir().unwrap();

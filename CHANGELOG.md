@@ -4,10 +4,13 @@
 
 ### Internal errors
 
-- Unexpected failures no longer send their cause to clients. REST, GraphQL and MCP answer
-  a fixed message with the code `internal` and the request's id, and the server's log
-  holds the storage, dependency or panic text under that id. Failed tasks show the same
-  message with the task's id.
+- Unexpected failures no longer send their cause to clients. REST and MCP answer a fixed
+  message with the code `internal`, and GraphQL with the code `INTERNAL_SERVER_ERROR`.
+  Each names the request's id, and the server's log holds the storage, dependency or panic
+  text under that id. Failed tasks show the same message with the task's id.
+- A restored backup that does not open keeps the code `restore-mismatch` in the restore
+  task and in the verification's report, without the text of the storage failure. The
+  check report of a verification no longer names the server's staging directory.
 - The errors `catalog-unreadable`, `catalog-write-failed`, `governance-unavailable`,
   `governance-not-saved`, `watches-unavailable`, `watches-not-saved`,
   `import-map-unwritten` and `locked` keep their codes and no longer include file paths or

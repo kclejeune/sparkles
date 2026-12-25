@@ -21,6 +21,7 @@ use serde_json::{Map, Value as J, json};
 use sparkles::history::{At, Resolved};
 use sparkles_graphql::{Change, Code, Compiled, Config, GqlError, Request};
 use sparkles_runtime::auth::{Endpoint, Level, Principal};
+use sparkles_runtime::http::internal_error;
 use sparkles_runtime::obs::{GraphqlReport, Op, Outcome, RequestReport};
 use sparkles_runtime::state::{AppState, Dataset};
 use std::sync::Arc;
@@ -64,9 +65,15 @@ fn not_installed(ds: &str) -> GqlError {
     )
 }
 
-/// The installed schema, compiled.
+/// The installed schema, compiled. The server owns that schema, so one that does not
+/// compile is the server's failure and not the `400` of a schema that a caller sends.
 fn compiled(ds: &Dataset) -> Result<Option<Arc<Compiled>>, ApiError> {
-    ds.dataset.graphql().compiled().map_err(ApiError::from)
+    ds.dataset.graphql().compiled().map_err(|e| {
+        internal_error(format_args!(
+            "the GraphQL schema installed for /{} does not compile: {e}",
+            ds.name
+        ))
+    })
 }
 
 /// Put the request's id into the internal errors of a GraphQL response, where the other
@@ -621,13 +628,10 @@ fn api_message(e: &ApiError) -> String {
 /// `GET /{ds}/graphql/schema`: the API schema as SDL.
 pub(super) async fn api_schema(st: St, Path(ds_name): Path<String>) -> ApiResult {
     let ds = dataset(&st, &ds_name)?;
-    let sdl = ds
-        .dataset
-        .graphql()
-        .sdl()
-        .map_err(ApiError::from)?
+    let c = compiled(&ds)?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, not_installed(&ds.name).message))?;
-    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], sdl).into_response())
+    let content_type = [(header::CONTENT_TYPE, "text/plain; charset=utf-8")];
+    Ok((content_type, c.api_sdl.clone()).into_response())
 }
 
 fn etag(v: u64) -> HeaderValue {

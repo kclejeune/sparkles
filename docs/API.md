@@ -8224,7 +8224,8 @@ checks before it publishes a dataset:
 2. It checks every blob's length and SHA-256, and every file's SHA-256.
 3. It runs `sparkles check` on the restored directory, `quick` by default.
 4. It opens the directory and compares its head commit and quad count with the manifest.
-   A mismatch fails with `500 restore-mismatch`.
+   A mismatch, or a restored history that does not open, fails with
+   `500 restore-mismatch`. The storage failure behind it is in the server's log.
 
 **Names.** Repository and policy names follow `[a-z0-9][a-z0-9_-]{0,63}`. They share one
 namespace on a server, so a policy cannot take a repository's name and a repository

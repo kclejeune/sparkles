@@ -242,11 +242,14 @@ pub(super) async fn shacl(
                     (r.limit as u64 + 1) * sparkles_runtime::validation_common::MIN_RESULT_BYTES,
                 );
             }
-            match e.downcast::<Error>() {
-                Ok(e) => ApiError::from(e),
-                Err(_) if msg.contains("timed out") => err(StatusCode::REQUEST_TIMEOUT, msg),
-                Err(_) if msg.contains("cancelled") => ApiError::from(Error::Cancelled),
-                Err(_) => err(StatusCode::BAD_REQUEST, msg),
+            if e.is::<Error>() {
+                ApiError::from(e)
+            } else if msg.contains("timed out") {
+                err(StatusCode::REQUEST_TIMEOUT, msg)
+            } else if msg.contains("cancelled") {
+                ApiError::from(Error::Cancelled)
+            } else {
+                err(StatusCode::BAD_REQUEST, msg)
             }
         })?;
         tracing::debug!(

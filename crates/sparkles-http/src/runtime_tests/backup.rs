@@ -1753,6 +1753,52 @@ async fn e2e_damaged_blobs_fail_verifications_and_restores() {
     assert_eq!(d["backups"][0]["check"]["status"], "ok", "{d}");
 }
 
+/// A storage failure behind `restore-mismatch` keeps its code in the restore task and in
+/// the verification's detail, and its text stays out of both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_restore_mismatches_redact_the_storage_failure() {
+    let (s, repo) = with_local(false).await;
+    let ds = s.st.get("ds").unwrap();
+    ds.store
+        .create_snapshot("early", &sparkles::history::At::Commit(1), None)
+        .unwrap();
+    ds.store.compact().unwrap();
+    let t = run(
+        &s,
+        "/$/backups/ds",
+        json!({"repository": "local", "name": "b1", "includeHistory": true}),
+    )
+    .await;
+    assert_eq!(t.state, "done", "{:?}", t.message);
+    // the manifest no longer lists the retained generation's log
+    let file = repo.path().join("backups/b1.json");
+    let mut m: J = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let files = m["files"].as_array_mut().unwrap();
+    let n = files.len();
+    files.retain(|f| f["path"] != "gen-0001/wal.log");
+    assert_eq!(files.len(), n - 1);
+    std::fs::write(&file, serde_json::to_vec(&m).unwrap()).unwrap();
+
+    let t = run(&s, "/$/backups/ds/local/b1/restore", json!({"target": "x"})).await;
+    assert_eq!(t.state, "failed");
+    let msg = t.message.unwrap_or_default();
+    assert!(msg.starts_with("restore-mismatch: "), "{msg}");
+    assert!(msg.contains("does not open"), "{msg}");
+    assert!(msg.contains(&format!("(task {})", t.id)), "{msg}");
+    assert!(!msg.contains("gen-0001"), "{msg}");
+
+    let t = run(
+        &s,
+        "/$/backups/ds/local/b1/verify",
+        json!({"level": "restore"}),
+    )
+    .await;
+    let d = t.detail.unwrap();
+    assert_eq!(d["status"], "error", "{d}");
+    assert_eq!(d["backups"][0]["check"]["code"], "restore-mismatch", "{d}");
+    assert!(!d.to_string().contains("gen-0001"), "{d}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_gc_collects_the_blobs_of_deleted_backups() {
     let (s, _repo) = with_local(false).await;

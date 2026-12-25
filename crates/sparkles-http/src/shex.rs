@@ -509,11 +509,10 @@ mod enabled {
                 if let Some(s) = e.downcast_ref::<SchemaError>() {
                     return schema_error(s);
                 }
-                let msg = format!("{e:#}");
-                match e.downcast::<Error>() {
-                    Ok(e) => ApiError::from(e),
-                    Err(_) => err(StatusCode::BAD_REQUEST, msg),
+                if e.is::<Error>() {
+                    return ApiError::from(e);
                 }
+                err(StatusCode::BAD_REQUEST, format!("{e:#}"))
             })?;
             tracing::debug!(
                 target: "sparkles::http::shex::enabled",
@@ -641,11 +640,10 @@ mod enabled {
             if let Some(s) = e.downcast_ref::<SchemaError>() {
                 return schema_error(s);
             }
-            let msg = format!("{e:#}");
-            match e.downcast::<Error>() {
-                Ok(e) => ApiError::from(e),
-                Err(_) => err(StatusCode::BAD_REQUEST, msg),
+            if e.is::<Error>() {
+                return ApiError::from(e);
             }
+            err(StatusCode::BAD_REQUEST, format!("{e:#}"))
         })?;
         let buf = write_report(&results, r.p.format, r.p.stats);
         drop(results);

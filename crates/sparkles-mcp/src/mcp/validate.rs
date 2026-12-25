@@ -194,6 +194,8 @@ impl Tools<'_> {
                 t.hint = Some(VALIDATION_HINT.to_string());
                 t
             }
+            // `errors::public` logs the whole chain and redacts it
+            Ok(e) if e.is_internal() => ToolError::new(sparkles::error::INTERNAL_CODE, 500, msg),
             Ok(e) => ctx.engine(e),
             Err(_) if msg.contains("timed out") => timed_out(),
             Err(_) if msg.contains("cancelled") => ctx.engine(Error::Cancelled),

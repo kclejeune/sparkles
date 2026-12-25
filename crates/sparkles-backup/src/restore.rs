@@ -97,6 +97,21 @@ impl From<sparkles_core::Error> for Failure {
     }
 }
 
+/// The message of a restored database whose retained history does not open.
+pub(crate) const DOES_NOT_OPEN: &str =
+    "the restored database does not open with its recorded history; use another backup";
+
+/// Replace the staging directory `dir` with `.` in every string of a check report, which
+/// a task's detail shows.
+fn hide_dir(v: &mut J, dir: &str) {
+    match v {
+        J::String(s) if s.contains(dir) => *s = s.replace(dir, "."),
+        J::Array(a) => a.iter_mut().for_each(|v| hide_dir(v, dir)),
+        J::Object(o) => o.values_mut().for_each(|v| hide_dir(v, dir)),
+        _ => {}
+    }
+}
+
 /// Run blocking file work on Tokio's blocking pool.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> std::result::Result<T, Failure> + Send + 'static,
@@ -238,12 +253,16 @@ impl Repository {
             builder.mode(0o700);
         }
         builder.create(tmp).map_err(|e| {
-            let msg = if e.kind() == std::io::ErrorKind::AlreadyExists {
-                format!("the restore directory {} already exists", tmp.display())
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                let msg = format!("the restore directory {} already exists", tmp.display());
+                BackupError::new(Code::InvalidRequest, msg)
             } else {
-                format!("cannot create {}: {e}", tmp.display())
-            };
-            BackupError::new(Code::InvalidRequest, msg)
+                BackupError::caused(
+                    Code::InvalidRequest,
+                    "the restore directory cannot be created",
+                    format!("{}: {e}", tmp.display()),
+                )
+            }
         })?;
         let r = match lock::acquire(self, LockKind::Shared, op, &o.ctl).await {
             Ok(lock) => {
@@ -525,7 +544,8 @@ impl Repository {
                     Ok(sparkles_core::check::check(&dir, &CheckOptions { quick })?)
                 })
                 .await?;
-                let json = serde_json::to_value(&report).expect("a check report serializes");
+                let mut json = serde_json::to_value(&report).expect("a check report serializes");
+                hide_dir(&mut json, &tmp.display().to_string());
                 if report.status == Status::Error {
                     return Err(Failure::Check { report: json });
                 }
@@ -542,7 +562,7 @@ impl Repository {
                 Store::open(&dir, opts)?
             } else {
                 Store::open_for_restore_verification(&dir, opts, dataset_id)
-                    .map_err(|e| BackupError::new(Code::RestoreMismatch, e.to_string()))?
+                    .map_err(|e| BackupError::caused(Code::RestoreMismatch, DOES_NOT_OPEN, e))?
             };
             crate::history::check_restored(&s, &retained)?;
             let r = (s.head_commit().seq, s.snapshot().len(), s.dataset_id());
@@ -932,7 +952,7 @@ impl Repository {
                     Code::InvalidBackup | Code::IncompatibleFormat | Code::RestoreMismatch
                 ) =>
             {
-                v.check = Some(e.body());
+                v.check = Some(e.public().body());
             }
             Err(Failure::Other(e)) => return Err(e),
         }

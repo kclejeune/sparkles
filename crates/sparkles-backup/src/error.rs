@@ -222,15 +222,22 @@ impl std::fmt::Display for Code {
     }
 }
 
-/// An error of a backup operation.
+/// An error of a backup operation. Its text ends with the private cause, if it has one,
+/// so only [`BackupError::public`] is for remote callers.
 #[derive(Clone, Debug, thiserror::Error)]
-#[error("{message}")]
+#[error("{message}{}", cause_suffix(.cause))]
 pub struct BackupError {
     code: Code,
     message: String,
+    /// the text of the storage failure behind a stable code, for the operator only
+    cause: Option<String>,
     /// extra fields of the error body (`task` of `backup-in-progress`, `holder` of
     /// `repository-locked`, `field` of `invalid-backup`)
     extra: Option<serde_json::Map<String, J>>,
+}
+
+fn cause_suffix(cause: &Option<String>) -> String {
+    cause.as_ref().map(|c| format!(": {c}")).unwrap_or_default()
 }
 
 pub type Result<T, E = BackupError> = std::result::Result<T, E>;
@@ -240,7 +247,22 @@ impl BackupError {
         BackupError {
             code,
             message: message.into(),
+            cause: None,
             extra: None,
+        }
+    }
+
+    /// An error with a code of its own that an unexpected failure caused. The text of
+    /// `cause` can hold paths, so it is in the log and in the error's `Display`, and
+    /// never in [`message`](Self::message) or [`body`](Self::body).
+    pub fn caused(
+        code: Code,
+        message: impl Into<String>,
+        cause: impl std::fmt::Display,
+    ) -> BackupError {
+        BackupError {
+            cause: Some(cause.to_string()),
+            ..BackupError::new(code, message)
         }
     }
 
@@ -293,26 +315,48 @@ impl BackupError {
         self.code == Code::Cancelled
     }
 
-    /// The error for a remote caller. An `internal` error is logged for the operator and
-    /// keeps only a fixed message, since its text can hold paths and a dependency's own
-    /// error. The id of a missing or damaged blob is kept, because `verify` reports the
-    /// same id and the remedy is another backup. Every other code keeps its message.
+    /// The error for a remote caller: [`redacted`](Self::redacted), with the cause logged
+    /// for the operator, or the error itself when its text is public.
     pub fn public(&self) -> BackupError {
-        if self.code != Code::Internal {
-            return self.clone();
+        match self.redacted() {
+            Some(public) => {
+                sparkles_core::error::report_internal(self);
+                public
+            }
+            None => self.clone(),
         }
-        sparkles_core::error::report_internal(self);
+    }
+
+    /// The public form of an error whose text is for the operator only, or `None` when a
+    /// caller may read the text. The caller of this function logs the error. An
+    /// `internal` error keeps only a fixed message, since its text can hold paths and a
+    /// dependency's own error. The id of a missing or damaged blob is kept, because
+    /// `verify` reports the same id and the remedy is another backup. An error with a
+    /// private cause keeps its code and message.
+    pub fn redacted(&self) -> Option<BackupError> {
+        if self.code != Code::Internal {
+            return self.cause.is_some().then(|| BackupError {
+                cause: None,
+                ..self.clone()
+            });
+        }
         let extra = self.extra.as_ref();
         if let Some(id) = extra.and_then(|x| x.get("blob")?.as_str()) {
-            return BackupError::internal(format!(
-                "blob {id} of the backup is missing or damaged; verify the backup or restore another one"
-            ))
-            .with("blob", id);
+            return Some(
+                BackupError::internal(format!(
+                    "blob {id} of the backup is missing or damaged; verify the backup or restore another one"
+                ))
+                .with("blob", id),
+            );
         }
         if extra.is_some_and(|x| x.contains_key("check")) {
-            return BackupError::internal("the restored database fails its integrity check");
+            return Some(BackupError::internal(
+                "the restored database fails its integrity check",
+            ));
         }
-        BackupError::internal(sparkles_core::error::INTERNAL_MESSAGE)
+        Some(BackupError::internal(
+            sparkles_core::error::INTERNAL_MESSAGE,
+        ))
     }
 
     /// The HTTP error body: `{error, code, …extra}`.
@@ -446,6 +490,19 @@ mod tests {
             .public();
         assert!(damaged.message().contains("ab12"), "{damaged}");
         assert!(!damaged.body().to_string().contains("marker-secret"));
+
+        let mismatch = BackupError::caused(Code::RestoreMismatch, "it does not open", marker);
+        assert_eq!(
+            mismatch.to_string(),
+            format!("it does not open: {marker}"),
+            "the operator reads the cause"
+        );
+        for e in [&mismatch, &mismatch.public()] {
+            assert_eq!(e.code(), Code::RestoreMismatch);
+            assert_eq!(e.message(), "it does not open");
+            assert!(!e.body().to_string().contains("marker-secret"));
+        }
+        assert!(!mismatch.public().to_string().contains("marker-secret"));
 
         let locked = BackupError::new(Code::RepositoryLocked, "another backup holds the lock");
         assert_eq!(locked.public().message(), "another backup holds the lock");

@@ -2959,8 +2959,12 @@ impl std::error::Error for TaskFailure {}
 
 /// The message that the task list shows for a failed task. A [`TaskFailure`] and an
 /// engine or backup error that a caller can act on keep their text. Any other error is
-/// logged for the operator with the task's id, and the list shows a fixed message.
+/// logged for the operator with the task's id, and the list shows a fixed message that
+/// names the task. A backup error keeps its code and the id of a damaged blob.
 fn failure_text(id: &str, e: &anyhow::Error) -> String {
+    let log = || {
+        tracing::error!(target: "sparkles::error", task_id = id, "task failed: {e:#}");
+    };
     for cause in e.chain() {
         if let Some(f) = cause.downcast_ref::<TaskFailure>() {
             return f.0.clone();
@@ -2972,10 +2976,16 @@ fn failure_text(id: &str, e: &anyhow::Error) -> String {
         }
         #[cfg(feature = "backup")]
         if let Some(b) = cause.downcast_ref::<sparkles_backup::BackupError>() {
-            return format!("{}: {}", b.code(), b.public().message());
+            return match b.redacted() {
+                Some(public) => {
+                    log();
+                    format!("{}: {} (task {id})", b.code(), public.message())
+                }
+                None => format!("{}: {}", b.code(), b.message()),
+            };
         }
     }
-    tracing::error!(target: "sparkles::error", task_id = id, "task failed: {e:#}");
+    log();
     format!(
         "{}: {} (task {id})",
         sparkles::error::INTERNAL_CODE,

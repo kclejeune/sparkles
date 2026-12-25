@@ -114,7 +114,7 @@ impl Repository {
                     Err(err) => Item {
                         name: e.name,
                         manifest: None,
-                        error: Some(err.message().to_string()),
+                        error: Some(err.public().message().to_string()),
                     },
                 });
             }
@@ -136,7 +136,7 @@ impl Repository {
                     Err(e) if e.code() == Code::InvalidBackup => Item {
                         name: name.clone(),
                         manifest: None,
-                        error: Some(e.message().to_string()),
+                        error: Some(e.public().message().to_string()),
                     },
                     Err(e) => return Err(e),
                 });
@@ -156,7 +156,7 @@ impl Repository {
                     None
                 }
                 Err(e) if e.is_cancelled() => return Err(e),
-                Err(e) => Some(e.message().to_string()),
+                Err(e) => Some(e.public().message().to_string()),
             }
             .or_else(|| check_blob_ids(m).err());
             if let Some(msg) = bad {

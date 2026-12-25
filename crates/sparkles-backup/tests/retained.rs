@@ -243,6 +243,14 @@ async fn missing_retained_vocabulary_permutation_or_wal_prevents_publication() {
             sparkles_backup::Code::RestoreMismatch,
             "{path}: {error}"
         );
+        // a storage failure names the generation, and only the operator reads it
+        let body = error.public().body();
+        if path == "gen-0001/wal.log" {
+            assert!(error.to_string().contains("gen-0001"), "{error}");
+            assert!(error.message().contains("does not open"), "{error}");
+        }
+        assert_eq!(body["code"], "restore-mismatch", "{path}");
+        assert!(!body.to_string().contains("gen-0001"), "{path}: {body}");
         assert!(!out.exists());
         let report = repo
             .verify_restore("saved", &Default::default())
@@ -253,6 +261,7 @@ async fn missing_retained_vocabulary_permutation_or_wal_prevents_publication() {
             sparkles_backup::VerifyStatus::Error,
             "{path}"
         );
+        assert_eq!(report.check, Some(body), "{path}");
     }
 }
 

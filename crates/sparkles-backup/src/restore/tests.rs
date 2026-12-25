@@ -756,6 +756,8 @@ async fn verify_at_the_restore_level() {
     let check = v.check.unwrap();
     assert_eq!(check["mode"], "full");
     assert_eq!(check["status"], "ok", "{check:#}");
+    // the report does not name the server's directory
+    assert_eq!(check["root"], ".");
     assert!(v.missing.is_empty() && v.corrupt.is_empty());
     assert!(entries(&dir.path().join("tmp")).is_empty());
     assert_eq!(

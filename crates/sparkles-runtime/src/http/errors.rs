@@ -374,29 +374,31 @@ pub fn conflict(msg: impl Into<String>) -> ApiError {
     }
 }
 
+/// The answer to `e`, an engine error that [is internal](Error::is_internal). `context`
+/// goes to the operator's log: the error itself, or the whole chain that holds it.
+#[track_caller]
+fn internal_engine_error(e: &Error, context: impl std::fmt::Display) -> ApiError {
+    let answer = internal_error(context);
+    match e {
+        Error::Locked { .. } => err_code(
+            StatusCode::CONFLICT,
+            e.code(),
+            "the database is in use by another process or its lock changed; retry, or ask the server's operator to release it",
+        ),
+        Error::Io(io) if io.kind() == std::io::ErrorKind::OutOfMemory => err_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "out-of-memory",
+            "the server could not allocate memory for the request; retry later",
+        ),
+        _ => answer,
+    }
+}
+
 impl From<Error> for ApiError {
     #[track_caller]
     fn from(e: Error) -> Self {
         if e.is_internal() {
-            return match &e {
-                Error::Locked { .. } => {
-                    report_internal(&e);
-                    err_code(
-                        StatusCode::CONFLICT,
-                        e.code(),
-                        "the database is in use by another process or its lock changed; retry, or ask the server's operator to release it",
-                    )
-                }
-                Error::Io(io) if io.kind() == std::io::ErrorKind::OutOfMemory => {
-                    report_internal(&e);
-                    err_code(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "out-of-memory",
-                        "the server could not allocate memory for the request; retry later",
-                    )
-                }
-                _ => internal_error(&e),
-            };
+            return internal_engine_error(&e, &e);
         }
         let msg = e.to_string();
         if let Error::Conflict(m) = &e
@@ -590,6 +592,12 @@ pub fn syntax_error_body(msg: &str) -> J {
 impl From<anyhow::Error> for ApiError {
     #[track_caller]
     fn from(e: anyhow::Error) -> Self {
+        // the downcast below drops the context, which only the log shows
+        if let Some(engine) = e.downcast_ref::<Error>()
+            && engine.is_internal()
+        {
+            return internal_engine_error(engine, format_args!("{e:#}"));
+        }
         match e.downcast::<Error>() {
             Ok(e) => e.into(),
             Err(e) => internal_error(format_args!("{e:#}")),
@@ -863,12 +871,21 @@ mod tests {
             let _in = span.enter();
             let e = anyhow::anyhow!("open {MARKER}").context("reading the settings");
             let _ = super::ApiError::from(e);
+            let io = super::Error::Io(std::io::Error::other("wrapped-io-marker"));
+            let e = anyhow::Error::new(io).context("opening the index");
+            let super::ApiError(status, body) = super::ApiError::from(e);
+            assert_eq!(status, super::StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(body["error"], super::INTERNAL_MESSAGE);
         });
         let log = String::from_utf8(buf.0.lock().clone()).unwrap();
         assert!(log.contains("sparkles::error"), "{log}");
         assert!(log.contains("reading the settings: open"), "{log}");
         assert!(log.contains(MARKER), "{log}");
         assert!(log.contains("req-7"), "{log}");
+        // an engine error inside a chain is logged once, with the chain's context
+        assert!(log.contains("opening the index: "), "{log}");
+        assert!(log.contains("wrapped-io-marker"), "{log}");
+        assert_eq!(log.matches("ERROR").count(), 2, "{log}");
     }
 
     #[test]

@@ -394,3 +394,62 @@ fn app_state_builder_injects_mcp_hooks_per_instance() {
     assert!(deferred.mcp_hooks().render_metrics.is_some());
     assert!(deferred.mcp_hooks().on_dataset_delete.is_none());
 }
+
+/// The failures of backup tasks name the task in the message and in the log, and keep the
+/// id of a damaged blob.
+#[cfg(all(test, feature = "backup"))]
+#[test]
+fn internal_backup_failures_name_their_task() {
+    use sparkles_backup::{BackupError, Code};
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let marker = "/srv/marker-secret/repo";
+    let failures = [
+        (BackupError::internal(marker), "internal: ", ""),
+        (
+            BackupError::internal(marker).with("blob", "ab12"),
+            "internal: ",
+            "ab12",
+        ),
+        (
+            BackupError::caused(Code::RestoreMismatch, "it does not open", marker),
+            "restore-mismatch: ",
+            "it does not open",
+        ),
+    ];
+    for (failure, code, kept) in failures {
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let message = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            failure_text("task-7", &crate::backup::ops::task_error(failure))
+        });
+        assert!(message.starts_with(code), "{message}");
+        assert!(message.contains(kept), "{message}");
+        assert!(message.ends_with("(task task-7)"), "{message}");
+        assert!(!message.contains("marker-secret"), "{message}");
+        let log = String::from_utf8(buf.0.lock().clone()).unwrap();
+        assert!(log.contains(marker), "{log}");
+        assert!(log.contains("task-7"), "{log}");
+        assert_eq!(log.matches("ERROR").count(), 1, "{log}");
+    }
+    let busy = BackupError::new(Code::BackupBusy, "a restore of it runs");
+    assert_eq!(
+        failure_text("task-7", &crate::backup::ops::task_error(busy)),
+        "backup-busy: a restore of it runs"
+    );
+}
