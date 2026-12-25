@@ -132,11 +132,8 @@ identical hardware?
   aggregations over TDB2, TIM, `pyoxigraph`, `rdflib`, Oxigraph JS and Comunica, while direct
   in-runtime calls win tiny lookups ([methodology](benchmarks/bindings/README.md),
   [results](benchmarks/bindings/RESULTS.md)).
-- **Ask (local DBpedia 2022.12.01, development laptop):** on 150 unseen QALD-9-plus questions,
-  strict accuracy spans 63% for Haiku 5.5 ($0.0032/correct), 71% for GPT-6 Luna ($0.0029) and
-  75% for GPT-6.1 Sol ($0.0437); timings reflect a shared laptop
-  ([methodology](benchmarks/natural-language/README.md),
-  [results](benchmarks/natural-language/RESULTS.md#ask-across-providers)).
+- **Ask (DBpedia and domain RDF packs, shared workstations):** on 150 unseen DBpedia QALD-9-plus questions, strict accuracy spans 63% for Haiku 5.5 ($0.0032/correct), 71% for GPT-6 Luna ($0.0029) and 75% for GPT-6.1 Sol ($0.0437). Across eight domain RDF packs (245 answerable questions) on `wally`, Claude Opus 5.6 leads at 86.9% ($0.0329/correct), ahead of Claude Sonnet 5.6 and GPT-6.2 Sol (81.6%) and GPT-6.1 Terra (81.2%, $0.0069/correct); on six packs at 16,384 output tokens, Gemini 4 Neon reaches 85.5% and Helium 83.6% ([methodology](benchmarks/natural-language/README.md), [results](benchmarks/natural-language/RESULTS.md#ask-on-domain-rdf-packs)).
+- **GraphRAG global answering (demo organisation graph, `wally`):** with GPT-6.2 Sol building and answering and GPT-6.1 Terra judging 30 global questions, fine-level global answers win 0.85 comprehensiveness over local Ask and 0.93 over BM25, verify all 4,995 cited facts and classify 29/30 global and 20/20 local queries in `auto` mode ([results](benchmarks/natural-language/RESULTS.md#multi-model-graphrag-comparison)).
 
 ## Known tradeoffs
 
