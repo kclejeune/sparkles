@@ -1,0 +1,106 @@
+# Storage, catalog and backup library tests on Windows (`docs/DEVELOPMENT.md`,
+# "Continuous integration"). Runs daily on main and on manual dispatch rather than
+# blocking every push and pull request.
+#
+# The dependencies take a quarter of the build, and the sparkles-core tests compile
+# again whenever that crate changes, so this workflow keeps only Swatinem/rust-cache's
+# dependency cache and no mbx object store. The test build turns off dev LTO and compiles
+# sparkles-core at opt-level 0 without test debug info to keep Windows build times short.
+name: Windows storage
+
+on:
+  schedule:
+    - cron: '43 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-storage-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The target is a plain directory in the checkout, which rust-cache saves and restores,
+  # rather than a view into mbx's store.
+  MBX_TARGET_VIEWS: "0"
+  # mbx would replace each build script with a launcher whose binary lives in the target's
+  # profile directory, which rust-cache's cleanup removes, so build scripts run directly.
+  MBX_BUILD_SCRIPT_EXECUTION: "0"
+  CARGO_TERM_COLOR: always
+  # Disable dev LTO and test debug info so Windows builds stay fast and small.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_LTO: "off"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+  NEXTEST_VERSION: "0.9.146"
+
+jobs:
+  windows-storage:
+    name: Windows storage
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Avoid real-time scanning overhead during checkout, cache restore, compile and tests.
+      - name: Exclude workspace and temp directory from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:TEMP -ErrorAction Stop
+          } catch {
+            Write-Host "Skipping Defender exclusions: $_"
+          }
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with: { cache: false, rustflags: "" }
+      # The dependencies take a quarter of the build, and the sparkles-core tests compile
+      # again whenever that crate changes. So this job keeps the dependencies and no store.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          cache-bin: false
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST MBX
+          shared-key: windows-storage
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: jdx/mr-boxington-action@v1.7.3
+        with:
+          backend: local
+          version: 1.29.1
+          cache-links: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      # Build the three libraries together so they share one sparkles-core feature set.
+      - name: Storage, catalog and backup tests
+        run: |
+          mbx nextest run --locked \
+            --config 'profile.dev.package.sparkles-core.opt-level=0' \
+            --config 'profile.test.package.sparkles-core.opt-level=0' \
+            --config 'profile.test.debug=0' \
+            -p sparkles-core -p sparkles -p sparkles-backup --lib \
+            -E 'package(sparkles-backup) | (package(sparkles-core) & (test(~store::) | test(~disk::))) | (package(sparkles) & test(~catalog::))'
+
+  prune-caches:
+    name: Prune superseded caches
+    needs: [windows-storage]
+    if: ${{ always() && github.ref == 'refs/heads/main' && needs.windows-storage.result != 'skipped' }}
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/gha-cache-prune.py
+          sparse-checkout-cone-mode: false
+      - name: Delete superseded cache entries
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/gha-cache-prune.py v0-rust-windows-storage-

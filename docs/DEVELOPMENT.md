@@ -1404,7 +1404,6 @@ manual **compatibility-features** input.
 | Checks | Formatting of the Rust, UI, JavaScript and shell sources, shellcheck, the cited doc paths, the benchmark scripts' tests, the license notices, the generated TypeScript client against `docs/openapi.json`, the API compatibility inventory and checker fixtures, and the UI's build, type check and unit tests. It compiles small tooling fixtures and leaves the workspace crates unbuilt. |
 | Clippy | Clippy with warnings as errors on the workspace, on the formatter's wasm32 build and on the three binding crates with and without their default features. |
 | Build tests | Three jobs build disjoint parts of the workspace's tests with `scripts/ci-test-archive.sh` and upload a nextest archive each. `core` is `sparkles-core`, `owl` is `sparkles-owl`, and `rest` is every other package, the debug server binary and a small archive for the timing job. `scripts/ci-free-disk.sh` removes unused preinstalled toolchains from GitHub's runner when it has less than 60 GiB free and reports the least free disk the job reached. |
-| Windows storage | The store, disk, catalog and backup library tests run on `windows-2025`. |
 | Doctests | The workspace's doctests, which nextest does not run. They build in parallel with the test archive, so the test jobs do not wait for them. |
 | Test | Each part has its own shards, which start as soon as that part's archive is ready and split its tests by count. The `timing` job runs the `timing` group of `.config/nextest.toml`, which needs a machine to itself. |
 | Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
@@ -1469,7 +1468,8 @@ processes. The native key-policy test runs before that preparation to exercise t
 unprepared host policy. The engine's shared state goes through snapshot swaps, locks and channels, and
 its relaxed atomics are counters and flags, so the risk of a fault that only arm64's
 weaker memory ordering or macOS would show is low. Pushes run the full Linux x86_64
-suite and the Windows storage tests.
+suite, while Windows storage tests run separately on a daily schedule and on manual
+dispatch.
 
 The binding workflows, `python-wheels.yml`, `node-packages.yml` and `jvm-bindings.yml`,
 run on pushes to `main` and pull requests that touch the binding or a crate it builds on,
@@ -1486,6 +1486,13 @@ default six hours.
 Jena 6 removed the query builder's initial-binding API. Its compatibility run skips
 that API's test, and the Jena 5 run keeps it. The remaining small-query tests run on both
 versions. Substitution tests remain separate because their semantics differ.
+
+`windows-storage.yml` runs the store, disk, catalog and backup library tests on
+`windows-2025` daily at 04:43 UTC and on manual `workflow_dispatch`. It excludes the
+workspace and temp directories from Windows Defender when available, disables dev LTO,
+and overrides `sparkles-core` to `opt-level = 0` without test debug info to shorten
+Windows build times. It caches only dependencies through `Swatinem/rust-cache` and
+prunes superseded `v0-rust-windows-storage-` entries on `main`.
 
 `nix.yml` builds the flake's `cacheable` output with nix-fast-build on x86_64 Linux,
 arm64 Linux and arm64 macOS only when started manually through `workflow_dispatch`.

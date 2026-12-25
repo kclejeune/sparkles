@@ -61,8 +61,8 @@ class WorkflowTest(unittest.TestCase):
 
     def test_saving_workflows_prune_their_families_on_main(self):
         expected = {
-            "ci.yml": ["mbx-store-clippy-", "v0-rust-clippy-", "mbx-store-tests-", "v0-rust-tests-",
-                       "v0-rust-windows-storage-"],
+            "ci.yml": ["mbx-store-clippy-", "v0-rust-clippy-", "mbx-store-tests-", "v0-rust-tests-"],
+            "windows-storage.yml": ["v0-rust-windows-storage-"],
             "jvm-bindings.yml": ["mbx-store-jvm-", "v0-rust-jvm-"],
             "node-packages.yml": ["mbx-store-node-", "v0-rust-node-"],
             "python-wheels.yml": ["mbx-store-python-"],
@@ -78,7 +78,7 @@ class WorkflowTest(unittest.TestCase):
                 self.assertIn("actions: write", job)
 
     def test_pruning_waits_for_every_job_that_saves(self):
-        for name in ("ci.yml", "jvm-bindings.yml", "node-packages.yml", "python-wheels.yml"):
+        for name in ("ci.yml", "windows-storage.yml", "jvm-bindings.yml", "node-packages.yml", "python-wheels.yml"):
             with self.subTest(workflow=name):
                 workflow = (ROOT / ".github/workflows" / name).read_text()
                 jobs = dict(re.findall(r"^  ([a-z][a-z-]*):\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)", workflow, re.M | re.S))

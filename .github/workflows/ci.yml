@@ -19,7 +19,6 @@
 #                WebAssembly build and the three binding crates
 #   build-*      the workspace's tests built into nextest archives, in three parts that
 #                scripts/ci-test-archive.sh names: core, owl and rest
-#   windows-storage  storage, catalog and backup tests on Windows
 #   doctests     the workspace's doctests, which nextest does not run
 #   test-*       each part's tests in shards, with the W3C SPARQL and RDF, SHACL,
 #                ShEx and JSON-LD suites fetched at pinned commits
@@ -30,8 +29,9 @@
 #                build save
 #
 # A manual run can also test Linux arm64 and macOS on Apple silicon, for example before
-# a release. The server embeds ui/build, and its build script writes a placeholder page
-# when the UI is missing, so the Rust jobs do not build the UI.
+# a release. Windows storage, catalog and backup tests run daily and on manual dispatch
+# in windows-storage.yml. The server embeds ui/build, and its build script writes a
+# placeholder page when the UI is missing, so the Rust jobs do not build the UI.
 name: CI
 
 # A branch with a pull request runs once (for the pull request), not also for its pushes,
@@ -509,44 +509,6 @@ jobs:
     runs-on: *runner-large
     steps: *build-steps
 
-  windows-storage:
-    name: Windows storage
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: windows-2025
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v5
-        with: { persist-credentials: false }
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with: { cache: false, rustflags: "" }
-      # The dependencies take a quarter of the build, and the sparkles-core tests compile
-      # again whenever that crate changes. So this job keeps the dependencies and no store.
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          cache-bin: false
-          env-vars: *rust-cache-env
-          shared-key: windows-storage
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: jdx/mr-boxington-action@v1.7.3
-        with:
-          backend: local
-          version: 1.29.1
-          cache-links: false
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
-      # Build the three libraries together so they share one sparkles-core feature set.
-      - name: Storage, catalog and backup tests
-        run: |
-          mbx nextest run --locked -p sparkles-core -p sparkles -p sparkles-backup --lib \
-            -E 'package(sparkles-backup) | (package(sparkles-core) & (test(~store::) | test(~disk::))) | (package(sparkles) & test(~catalog::))'
-
   # nextest does not run doctests. They build the workspace's libraries again, from the
   # test build's dependency cache, in parallel with the test build.
   doctests:
@@ -898,7 +860,7 @@ jobs:
   # run was skipped, failed or was cancelled.
   result:
     name: CI result
-    needs: [changes, checks, clippy, build-core, build-owl, build-rest, windows-storage, doctests, test-core, test-owl, test-rest, test-timing, jena-clients]
+    needs: [changes, checks, clippy, build-core, build-owl, build-rest, doctests, test-core, test-owl, test-rest, test-timing, jena-clients]
     if: ${{ always() }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
@@ -921,7 +883,7 @@ jobs:
   # this job keeps the newest entry of each family and deletes the others.
   prune-caches:
     name: Prune superseded caches
-    needs: [clippy, build-core, build-owl, build-rest, windows-storage, other-platforms]
+    needs: [clippy, build-core, build-owl, build-rest, other-platforms]
     if: ${{ always() && github.ref == 'refs/heads/main' && (needs.clippy.result != 'skipped' || needs.build-rest.result != 'skipped' || needs.other-platforms.result != 'skipped') }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
@@ -937,4 +899,4 @@ jobs:
       - name: Delete superseded cache entries
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/gha-cache-prune.py mbx-store-clippy- v0-rust-clippy- mbx-store-tests- v0-rust-tests- v0-rust-windows-storage-
+        run: python3 scripts/gha-cache-prune.py mbx-store-clippy- v0-rust-clippy- mbx-store-tests- v0-rust-tests-
