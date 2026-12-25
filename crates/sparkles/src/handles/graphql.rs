@@ -426,9 +426,9 @@ pub fn draft_of(
             crate::schema::draft_shapes(&snap, &o).map_err(|e| Error::invalid(e.to_string()))?;
         let big = |class: &str, pred: &str| {
             crate::sparql::query(snap.clone(), &draft::big_integer_query(class, pred), &qopts)
-                .is_ok_and(|r| r.boolean)
+                .map(|r| r.boolean)
         };
-        let types = draft::read_observed(&shapes, &big);
+        let types = draft::read_observed(&shapes, &big)?;
         draft::render(types, Vec::new(), &prefixes, false, &header, "observed")
     };
     Ok((d, commit))

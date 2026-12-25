@@ -300,16 +300,19 @@ pub fn read_shapes(g: &Graph) -> (Vec<DraftType>, Vec<String>) {
     (types, skipped)
 }
 
-/// What C02's drafted shapes say, with the observations behind them.
-pub fn read_observed(
+/// What C02's drafted shapes say, with the observations behind them. `big` says whether a
+/// class has a value of an integer predicate outside 32 bits, and its error is returned,
+/// since a field drafted as `Int` without that answer could not hold such a value.
+pub fn read_observed<E>(
     d: &sparkles_schema::draft::ShapesDraft,
-    big: &dyn Fn(&str, &str) -> bool,
-) -> Vec<DraftType> {
+    big: &dyn Fn(&str, &str) -> Result<bool, E>,
+) -> Result<Vec<DraftType>, E> {
     use sparkles_schema::draft::ConstraintValue as V;
     let commit = d.snapshot.commit;
     d.shapes
         .iter()
-        .map(|s| DraftType {
+        .map(|s| {
+            Ok(DraftType {
             class: s.class.clone(),
             name: String::new(),
             description: None,
@@ -360,7 +363,7 @@ pub fn read_observed(
                         ));
                     }
                     let is_int = matches!(&range, Range::Datatype(dt) if int_type(dt));
-                    DraftField {
+                    Ok(DraftField {
                         path: p.path.clone(),
                         inverse: false,
                         sh_name: None,
@@ -369,15 +372,16 @@ pub fn read_observed(
                         single,
                         min_one: false,
                         required: false,
-                        big: is_int && big(&s.class, &p.path),
+                        big: is_int && big(&s.class, &p.path)?,
                         range,
                         lang,
                         notes,
                         name: String::new(),
                         ty: String::new(),
-                    }
+                    })
                 })
-                .collect(),
+                .collect::<Result<_, E>>()?,
+            })
         })
         .collect()
 }
@@ -655,6 +659,24 @@ mod tests {
             g.insert(&t.unwrap());
         }
         g
+    }
+
+    #[test]
+    fn an_integer_range_that_cannot_be_checked_fails_the_draft() {
+        use sparkles_core::io::{RdfFormat, Source};
+        let store = sparkles_core::store::Store::in_memory(Default::default());
+        store
+            .load(&[Source::from_bytes(
+                b"<urn:s> a <urn:C> ; <urn:n> 1 .".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let shapes = sparkles_schema::draft_shapes(&store.snapshot(), &Default::default()).unwrap();
+        let types = read_observed(&shapes, &|_, _| Ok::<_, String>(true)).unwrap();
+        assert!(types[0].fields.iter().any(|f| f.big));
+        let e = read_observed(&shapes, &|_, _| Err("timed out")).unwrap_err();
+        assert_eq!(e, "timed out");
     }
 
     #[test]
