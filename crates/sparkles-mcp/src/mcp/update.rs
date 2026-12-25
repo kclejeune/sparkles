@@ -379,6 +379,12 @@ impl Tools<'_> {
                     .branch_dataset_by_id(&main_ds, &plan.branch, id)
                     .map_err(|e| ctx.engine(e))?
             } else {
+                // The branch that was read is gone, and a new one would not be that branch.
+                if let Some(e) = expected
+                    && e.id.is_some()
+                {
+                    return Err(moved(e));
+                }
                 // Verify branch-creation grants and limits before either a first dry run
                 // or a committing write so both see the same admission contract.
                 self.check_can_create_scratch_branch(&main_ds, &plan.branch)?;

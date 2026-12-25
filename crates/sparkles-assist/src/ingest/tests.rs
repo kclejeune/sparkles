@@ -1680,9 +1680,8 @@ fn agent_7() -> crate::auth::Principal {
     )
 }
 
-/// Add a time to the session graph `g` with an update of `p` that is held on the review
-/// branch.
-fn held_fact(st: &Arc<AppState>, p: &crate::auth::Principal, g: &str, at: &str) -> Value {
+/// The result of the MCP tool `name`, called by `p`.
+fn mcp_tool(st: &Arc<AppState>, p: &crate::auth::Principal, name: &str, args: Value) -> Value {
     let cfg = crate::mcp::rest::config(st, crate::mcp::rest::Mode::Write);
     let server = crate::mcp::McpServer::new(st.clone(), cfg);
     let mut call = crate::mcp::Call {
@@ -1696,17 +1695,28 @@ fn held_fact(st: &Arc<AppState>, p: &crate::auth::Principal, g: &str, at: &str) 
         preparation: None,
         stored_writes: None,
     };
+    let Value::Object(args) = args else {
+        unreachable!()
+    };
+    server
+        .run_now(name, args, &mut call)
+        .unwrap()
+        .into_json_value()
+}
+
+/// Add a time to the session graph `g` with an update of `p` that is held on the review
+/// branch.
+fn held_fact(st: &Arc<AppState>, p: &crate::auth::Principal, g: &str, at: &str) -> Value {
     let u = format!(
         "INSERT DATA {{ GRAPH <{}> {{ <urn:x-{g}> <http://www.w3.org/ns/prov#generatedAtTime> \"{at}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> }} }}",
         session_iri(g)
     );
-    let Value::Object(args) = json!({ "dataset": "org", "update": u }) else {
-        unreachable!()
-    };
-    let out = server
-        .run_now("sparql_update", args, &mut call)
-        .unwrap()
-        .into_json_value();
+    let out = mcp_tool(
+        st,
+        p,
+        "sparql_update",
+        json!({ "dataset": "org", "update": u }),
+    );
     assert_eq!(out["reviewRequired"], true, "{out}");
     out
 }
@@ -1793,6 +1803,42 @@ async fn retention_judges_again_when_the_review_policy_changes_its_branch() {
             sparkles::sparql::query(on_branch.store.snapshot(), &q, &Default::default()).unwrap();
         assert_eq!(r.boolean, is_kept, "{g}: {out}");
     }
+}
+
+/// A review branch that is deleted between the scan and a deletion is not created again by
+/// that deletion. The graphs are judged again on `main`, even when the caller has no place
+/// left for a new branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_judges_again_when_its_review_branch_disappears() {
+    let (st, app) = app(None);
+    let mut settings = held_updates();
+    settings["scratchBranches"] = json!({ "maxPerPrincipal": 1 });
+    memory(&app, settings).await;
+    load_trig(&st, stamp("s1", OLD));
+    let p = agent_7();
+    let held = tokio::task::block_in_place(|| held_fact(&st, &p, "s1", OLD));
+    let review = held["reviewBranch"].as_str().unwrap();
+    let main = st.get("org").unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    let changed = std::cell::Cell::new(false);
+    let out = retain(&st, &p, |_| {
+        if !changed.replace(true) {
+            main.store.delete_branch(review, true).unwrap();
+            // takes the caller's only place, so creating the review branch is refused
+            mcp_tool(
+                &st,
+                &p,
+                "create_branch",
+                json!({ "dataset": "org", "name": "other" }),
+            );
+            load_trig(&st, stamp("s1", &now));
+        }
+    });
+    assert!(changed.get(), "{out}");
+    assert!(out.get("errors").is_none(), "{out}");
+    assert!(deleted(&out).is_empty(), "{out}");
+    assert_eq!(kept(&out, "s1"), "recent", "{out}");
+    assert!(main.store.branch_info(review).is_err(), "{out}");
 }
 
 /// The first deletion of a pass creates a missing review branch, and the later ones go to
