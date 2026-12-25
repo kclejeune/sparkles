@@ -118,7 +118,7 @@ pub fn valid_blob_id(s: &str) -> bool {
 }
 
 /// Files at the database root that a backup may hold.
-pub const ROOT_FILES: [&str; 34] = [
+pub const ROOT_FILES: [&str; 35] = [
     sparkles_core::store::source_manifests::CURRENT,
     "CURRENT",
     "dataset.json",

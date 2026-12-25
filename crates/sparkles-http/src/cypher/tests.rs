@@ -453,5 +453,6 @@ ex:Manager rdfs:subClassOf ex:Employee .",
         r.body
     );
     let r = post(&s.app, json!({ "query": query, "reasoning": false })).await;
+    assert_eq!(r.values(), json!([]));
     assert_eq!(r.header("sparkles-inferences"), "");
 }
