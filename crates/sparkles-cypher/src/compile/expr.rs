@@ -281,7 +281,6 @@ impl Compiler<'_> {
             return v.clone();
         }
         let v = self.var(&format!("{}_{name}", end.as_str()));
-        self.aliases.insert(v.clone());
         let home = t.home(&wanted.0);
         home.extend(
             &v,

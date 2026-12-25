@@ -12,7 +12,7 @@ use oxrdf::vocab::rdf;
 use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Variable};
 use spargebra::algebra::{AggregateFunction, PropertyPathExpression};
 use spargebra::term::{GroundTerm, TriplePattern};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -28,6 +28,45 @@ struct Lookup {
     r: Variable,
     /// the relationship must have a reifier
     required: bool,
+}
+
+/// A read of a multi-valued property: the subject, the property and the expression.
+type Read = ((Variable, NamedNode), Expr);
+
+/// Conditions that choose the values of the properties they read together.
+#[derive(Clone)]
+struct Group<'e> {
+    conditions: Vec<&'e Expr>,
+    reads: Vec<Read>,
+    /// how many groups this one is made of
+    merged: usize,
+}
+
+impl<'e> Group<'e> {
+    /// The groups with this one, merged with each that has a read that `touch` relates to
+    /// one of its own.
+    fn merge(
+        mut self,
+        groups: Vec<Group<'e>>,
+        touch: impl Fn(&(Variable, NamedNode), &(Variable, NamedNode)) -> bool,
+    ) -> Vec<Group<'e>> {
+        let (joined, mut apart): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| {
+            g.reads
+                .iter()
+                .any(|(a, _)| self.reads.iter().any(|(b, _)| touch(a, b)))
+        });
+        for g in joined {
+            self.conditions.extend(g.conditions);
+            for r in g.reads {
+                if !self.reads.iter().any(|(k, _)| *k == r.0) {
+                    self.reads.push(r);
+                }
+            }
+            self.merged += g.merged;
+        }
+        apart.push(self);
+        apart
+    }
 }
 
 /// The parts of a pattern that is being built.
@@ -666,7 +705,6 @@ impl Compiler<'_> {
             Direction::Both => {
                 let s = self.var(&format!("{hint}_start"));
                 let o = self.var(&format!("{hint}_end"));
-                self.aliases.extend([s.clone(), o.clone()]);
                 let branch = |a: &Variable, b: &Variable, inner: P| {
                     alg::extend(alg::extend(inner, &s, alg::var(a)), &o, alg::var(b))
                 };
@@ -1163,9 +1201,10 @@ impl Compiler<'_> {
         }
     }
 
-    /// The multi-valued properties that more than one of the conditions reads. One choice
-    /// of the value must satisfy all of them (spec F01 §4.4), so a condition on such a
-    /// property is still tested with the others after it has narrowed the pattern.
+    /// The multi-valued properties that more than one of the conditions reads, or that
+    /// they read through two variables, which can hold one node. One choice of the value
+    /// must satisfy all of them (spec F01 §4.4), so a condition on such a property is
+    /// still tested with the others after it has narrowed the pattern.
     fn shared_reads(
         &mut self,
         t: &Table,
@@ -1174,17 +1213,26 @@ impl Compiler<'_> {
     ) -> Result<HashSet<(Variable, NamedNode)>> {
         let mut seen = HashSet::new();
         let mut shared = HashSet::new();
-        // the reads of a property through a variable that can hold another one's node
-        let mut aliased: HashSet<NamedNode> = HashSet::new();
+        // the properties that a relationship's reifier, which can be a node too, reads
+        let mut reified: HashSet<NamedNode> = HashSet::new();
         for e in list {
             let mut reads = Vec::new();
+            let mut others = Vec::new();
             e.walk(&mut |x| {
-                if let Kind::Prop(base, key) = &x.kind
-                    && let Some(v) = self.node_of(t, core, base)
-                {
-                    reads.push((v, key));
+                if let Kind::Prop(base, key) = &x.kind {
+                    if let Some(v) = self.node_of(t, core, base) {
+                        reads.push((v, key));
+                    } else if let Kind::Var(name) = &base.kind
+                        && let Some(Binding::Rel(_)) =
+                            find(&core.scope, name).or_else(|| find(&t.scope, name))
+                    {
+                        others.push(key);
+                    }
                 }
             });
+            for key in others {
+                reified.extend(self.resolve(Role::Key, key)?);
+            }
             let mut own = HashSet::new();
             for (v, key) in reads {
                 if let Some(p) = self.resolve(Role::Key, key)?
@@ -1194,15 +1242,19 @@ impl Compiler<'_> {
                 }
             }
             for read in own {
-                if self.aliases.contains(&read.0) {
-                    aliased.insert(read.1.clone());
-                }
                 if !seen.insert(read.clone()) {
                     shared.insert(read);
                 }
             }
         }
-        shared.extend(seen.into_iter().filter(|(_, p)| aliased.contains(p)));
+        let mut readers: HashMap<NamedNode, usize> = HashMap::new();
+        for (_, p) in &seen {
+            *readers.entry(p.clone()).or_default() += 1;
+        }
+        shared.extend(
+            seen.into_iter()
+                .filter(|(_, p)| reified.contains(p) || readers.get(p).is_some_and(|n| *n > 1)),
+        );
         Ok(shared)
     }
 
@@ -1232,12 +1284,6 @@ impl Compiler<'_> {
                 _ => None,
             },
         }
-    }
-
-    /// Whether two reads can be of one property of one node, so that they choose its
-    /// value together.
-    fn touch(&self, a: &(Variable, NamedNode), b: &(Variable, NamedNode)) -> bool {
-        a.1 == b.1 && (a.0 == b.0 || self.aliases.contains(&a.0) || self.aliases.contains(&b.0))
     }
 
     /// The variable of a node that this clause binds.
@@ -1489,82 +1535,111 @@ impl Compiler<'_> {
     /// Add conditions to the filters of a table. A condition on a multi-valued property
     /// holds when some choice of its values makes it true (spec F01 §4.4).
     pub(super) fn conditions(&mut self, t: &mut Table, list: &[Expr]) -> Result<()> {
-        type Reads = Vec<((Variable, NamedNode), Expr)>;
-        let mut groups: Vec<(Vec<&Expr>, Reads)> = Vec::new();
+        let mut groups: Vec<Group<'_>> = Vec::new();
         for e in list {
-            let mut reads: Reads = Vec::new();
+            let mut reads = Vec::new();
             self.multi_reads(t, e, &mut reads)?;
             if reads.is_empty() {
                 let c = self.condition(t, e)?;
                 t.filters.push(c);
                 continue;
             }
-            // conditions on one property choose its value together
-            let mut group = (vec![e], reads);
-            let (joined, apart): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(_, r)| {
-                r.iter()
-                    .any(|(k, _)| group.1.iter().any(|(l, _)| self.touch(k, l)))
-            });
-            groups = apart;
-            for (es, rs) in joined {
-                group.0.extend(es);
-                for r in rs {
-                    if !group.1.iter().any(|(k, _)| *k == r.0) {
-                        group.1.push(r);
-                    }
-                }
-            }
-            groups.push(group);
+            // conditions on one property of one variable choose its value together
+            let group = Group {
+                conditions: vec![e],
+                reads,
+                merged: 1,
+            };
+            groups = group.merge(groups, |a, b| a == b);
         }
-        for (es, reads) in groups {
-            let mut p = P::default();
-            let mut choices: Vec<((Variable, NamedNode), Variable)> = Vec::new();
-            let mut nodes: Vec<Variable> = Vec::new();
-            for ((subject, key), read) in reads {
-                let on = self.key(t, &subject);
-                nodes.push(on.clone());
-                let v = self.var(crate::names::local_name(key.as_str()));
-                let mut test = alg::literal_check(&v);
-                if let Some(tier) = self.tier(&on, &key, &v) {
-                    test = alg::and(test, tier);
-                }
-                let value = alg::filter(
-                    alg::bgp(vec![alg::tp(on, key.clone(), v.clone())]),
-                    Some(test),
-                );
-                let mut strict = Vec::new();
-                for e in &es {
-                    rejecting_reads(e, &mut strict);
-                }
-                p = if strict.contains(&&read) {
-                    alg::join(p, value)
-                } else {
-                    alg::left_join(p, value, None)
-                };
-                choices.push(((subject, key), v));
-            }
-            // two variables that hold one node choose the same value
-            let mut tests = Vec::new();
-            for (i, (a, v)) in choices.iter().enumerate() {
-                for (j, (b, w)) in choices.iter().enumerate().skip(i + 1) {
-                    if self.touch(a, b) {
-                        let same = |a: &Variable, b: &Variable| alg::same(alg::var(a), alg::var(b));
-                        tests.push(E::Coalesce(vec![
-                            alg::or(alg::not(same(&nodes[i], &nodes[j])), same(v, w)),
-                            alg::boolean(true),
-                        ]));
+        // Two variables can hold one node, as the ends of a path of length zero do, and
+        // then their conditions choose its value together too. Most rows have two nodes
+        // there, so the test of all the conditions at once is for the other rows.
+        let mut wide: Vec<Group<'_>> = Vec::new();
+        for g in &groups {
+            let one = Group {
+                merged: 1,
+                ..g.clone()
+            };
+            wide = one.merge(wide, |a, b| a.1 == b.1);
+        }
+        for g in &groups {
+            let test = self.choice(t, g)?;
+            t.filters.push(test);
+        }
+        for g in wide.iter().filter(|g| g.merged > 1) {
+            let mut one_node: Option<E> = None;
+            for (i, ((a, p), _)) in g.reads.iter().enumerate() {
+                for ((b, q), _) in &g.reads[i + 1..] {
+                    if p == q && a != b {
+                        let (a, b) = (self.key(t, a), self.key(t, b));
+                        let same = E::Coalesce(vec![
+                            alg::same(alg::var(&a), alg::var(&b)),
+                            alg::boolean(false),
+                        ]);
+                        one_node = Some(match one_node.take() {
+                            Some(e) => alg::or(e, same),
+                            None => same,
+                        });
                     }
                 }
             }
-            let before = self.choices.len();
-            self.choices.extend(choices);
-            for e in es {
-                tests.push(self.condition(t, e)?);
+            if let Some(one_node) = one_node {
+                let test = self.choice(t, g)?;
+                t.filters.push(alg::iff(one_node, test, alg::boolean(true)));
             }
-            self.choices.truncate(before);
-            t.filters.push(alg::exists(alg::filter(p, alg::all(tests))));
         }
         Ok(())
+    }
+
+    /// Whether one choice of the values that a group reads makes its conditions true.
+    fn choice(&mut self, t: &mut Table, g: &Group<'_>) -> Result<E> {
+        let mut p = P::default();
+        let mut choices: Vec<((Variable, NamedNode), Variable)> = Vec::new();
+        let mut nodes: Vec<Variable> = Vec::new();
+        let mut strict = Vec::new();
+        for e in &g.conditions {
+            rejecting_reads(e, &mut strict);
+        }
+        for ((subject, key), read) in &g.reads {
+            let on = self.key(t, subject);
+            nodes.push(on.clone());
+            let v = self.var(crate::names::local_name(key.as_str()));
+            let mut test = alg::literal_check(&v);
+            if let Some(tier) = self.tier(&on, key, &v) {
+                test = alg::and(test, tier);
+            }
+            let value = alg::filter(
+                alg::bgp(vec![alg::tp(on, key.clone(), v.clone())]),
+                Some(test),
+            );
+            p = if strict.contains(&read) {
+                alg::join(p, value)
+            } else {
+                alg::left_join(p, value, None)
+            };
+            choices.push(((subject.clone(), key.clone()), v));
+        }
+        // two variables that hold one node choose the same value
+        let mut tests = Vec::new();
+        for (i, ((a, p), v)) in choices.iter().enumerate() {
+            for (j, ((b, q), w)) in choices.iter().enumerate().skip(i + 1) {
+                if p == q && a != b {
+                    let same = |a: &Variable, b: &Variable| alg::same(alg::var(a), alg::var(b));
+                    tests.push(E::Coalesce(vec![
+                        alg::or(alg::not(same(&nodes[i], &nodes[j])), same(v, w)),
+                        alg::boolean(true),
+                    ]));
+                }
+            }
+        }
+        let before = self.choices.len();
+        self.choices.extend(choices);
+        for e in &g.conditions {
+            tests.push(self.condition(t, e)?);
+        }
+        self.choices.truncate(before);
+        Ok(alg::exists(alg::filter(p, alg::all(tests))))
     }
 
     /// The reads of multi-valued properties in a condition.

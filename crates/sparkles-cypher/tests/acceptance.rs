@@ -1167,6 +1167,55 @@ fn an_end_of_a_relationship_shares_the_choice_of_its_node() {
     }
 }
 
+/// Two variables of one row can hold one node, whose value is chosen once.
+#[test]
+fn variables_that_hold_one_node_share_its_choice() {
+    let db = db("ex:bob ex:LIKES ex:bob .\n");
+    for pattern in [
+        "(a:Person)-[:KNOWS*0]->(b)",
+        "(b:Person)<-[:KNOWS*0]-(a)",
+        "(a:Person)-[:KNOWS*0..1]->(b)",
+        "(a:Person)-[:KNOWS*0..]->(b)",
+        "(a:Person)-[:LIKES]->(b)",
+        "(a:Person)-[:LIKES]-(b)",
+        "(a:Person), (b:Person)",
+    ] {
+        let rows = |filter: &str| {
+            db.rows(&format!(
+                "MATCH {pattern} WHERE {filter} RETURN DISTINCT a.age, b.age"
+            ))
+        };
+        let both = [json!([41, 41])];
+        assert!(
+            rows("a.name = 'Bob' AND b.name = 'Robert'").is_empty(),
+            "{pattern}"
+        );
+        assert!(
+            rows("a.name = 'Bob' AND b.name STARTS WITH 'Rob'").is_empty(),
+            "{pattern}"
+        );
+        assert!(
+            rows("a.age = 41 AND b.age = 41 AND a.name <> b.name").is_empty(),
+            "{pattern}"
+        );
+        assert_eq!(rows("a.name = 'Bob' AND b.name = 'Bob'"), both, "{pattern}");
+        assert_eq!(
+            rows("a.name = 'Robert' AND b.name STARTS WITH 'Rob'"),
+            both,
+            "{pattern}"
+        );
+    }
+    // different nodes choose apart
+    assert_eq!(
+        db.rows("MATCH (a:Person)-[:KNOWS*0..1]->(b) WHERE a.name = 'Alice' AND b.name = 'Robert' RETURN a.age, b.age"),
+        [json!([34, 41])]
+    );
+    assert_eq!(
+        db.rows("MATCH (a:Person)-[:KNOWS]->(b)-[:KNOWS]->(c) WHERE a.name = 'Alice' AND b.name = 'Bob' AND c.name = 'Carol' RETURN b.age"),
+        [json!([41])]
+    );
+}
+
 /// A join on a property with several values meets each of them.
 #[test]
 fn a_comparison_with_an_earlier_node_reads_every_value() {

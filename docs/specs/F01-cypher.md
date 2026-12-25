@@ -371,9 +371,10 @@ results change from run to run. Sparkles defines the value instead.
    `WHERE n.name = 'Robert'` both match a node named "Bob" and "Robert". The compiler
    evaluates such a condition as an `EXISTS` over the property's values, so it never
    multiplies rows. The conditions that one `WHERE` joins with `AND` share the choice for
-   a node's property, also when one of them reaches the node through `startNode(r)` or
-   `endNode(r)`. `WHERE a.name = 'Bob' AND startNode(r).name = 'Robert'` therefore does
-   not match a node `a` that starts `r` and has both names.
+   a node's property, also when two variables of the row hold that node or one of them
+   reaches it through `startNode(r)` or `endNode(r)`. `MATCH (a)-[:KNOWS*0]->(b) WHERE
+   a.name = 'Bob' AND b.name = 'Robert'` therefore does not match one node that has both
+   names.
 3. **Everywhere else,** in `RETURN`, `WITH`, `ORDER BY`, aggregates and expressions that
    build values, `n.p` is the least value in SPARQL's `ORDER BY` order under the default
    policy `multi-valued=first`. When a value was chosen from several, the response
