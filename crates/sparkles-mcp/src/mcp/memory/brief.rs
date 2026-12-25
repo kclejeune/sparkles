@@ -236,6 +236,8 @@ impl Tools<'_> {
         let mut heads: HashMap<String, Head> = HashMap::new();
         // the rendered graph → its IRI
         let mut graph_iris: HashMap<String, String> = HashMap::new();
+        // whether a cap cut the facts of the project
+        let mut truncated = false;
         let (label, cands) = match scope {
             "project" => {
                 let key = a
@@ -248,7 +250,7 @@ impl Tools<'_> {
                     key,
                     include_aliases: a.include_project_aliases,
                 };
-                let cands = match memory.imports.as_ref() {
+                let (cands, cut) = match memory.imports.as_ref() {
                     Some(im) => self
                         .project_facts(
                             &r,
@@ -259,8 +261,9 @@ impl Tools<'_> {
                             &mut graph_iris,
                         )
                         .map_err(eng)?,
-                    None => Vec::new(),
+                    None => (Vec::new(), false),
                 };
+                truncated = cut;
                 (format!("project:{key}"), cands)
             }
             _ => {
@@ -611,6 +614,9 @@ impl Tools<'_> {
             "citations": citations,
             "prefixes": prefixes_used,
         });
+        if truncated {
+            out["truncated"] = true.into();
+        }
         if let Some(r) = review {
             out["review"] = r;
         }
@@ -704,7 +710,7 @@ impl Tools<'_> {
     }
 
     /// The facts of the import graphs of one project, and the facts about their entities
-    /// in other graphs.
+    /// in other graphs, and whether the project holds more than the caps let it read.
     fn project_facts(
         &self,
         r: &Reader,
@@ -713,7 +719,7 @@ impl Tools<'_> {
         terms: &mut Terms,
         heads: &mut HashMap<String, Head>,
         graph_iris: &mut HashMap<String, String>,
-    ) -> Result<Vec<Cand>, Error> {
+    ) -> Result<(Vec<Cand>, bool), Error> {
         let segment_of = |key: &str| {
             sparkles_memory_import::ids::segment(&sparkles_memory_import::project::segment_of(key))
         };
@@ -736,13 +742,28 @@ impl Tools<'_> {
         } else {
             String::new()
         };
+        // The project is the third segment below the base. Without a recorded label the
+        // query tests it, so that the graphs of other projects never use up the cap.
+        let below = if project.include_aliases {
+            String::new()
+        } else {
+            format!(
+                " FILTER(REGEX(STR(?g), {}, \"s\"))",
+                Literal::new_simple_literal(format!(
+                    "^{}[^/]*/[^/]*/{}(?:/|$)",
+                    super::regex_text(base),
+                    super::regex_text(&segment)
+                ))
+            )
+        };
         let q = format!(
-            "SELECT DISTINCT ?g ?key WHERE {{ GRAPH ?g {{ ?g <{SPK}contentDigest> ?d . {selection} }} FILTER(STRSTARTS(STR(?g), {})) }} LIMIT {}",
+            "SELECT DISTINCT ?g ?key WHERE {{ GRAPH ?g {{ ?g <{SPK}contentDigest> ?d . {selection} }} FILTER(STRSTARTS(STR(?g), {})){below} }}",
             Literal::new_simple_literal(base),
-            MAX_GRAPHS * 4
         );
         let mut graphs: Vec<NamedNode> = Vec::new();
-        for row in r.rows(&q, Vec::new())? {
+        let read = r.rows_capped(&q, Vec::new(), MAX_GRAPHS * 4)?;
+        let mut truncated = read.truncated;
+        for row in read.rows {
             let [Some(Term::NamedNode(g)), key] = row.as_slice() else {
                 continue;
             };
@@ -752,14 +773,15 @@ impl Tools<'_> {
             };
             let rest = &g.as_str()[base.len().min(g.as_str().len())..];
             if rest.split('/').nth(2) == Some(recorded.as_deref().unwrap_or(&segment)) {
-                graphs.push(g.clone());
                 if graphs.len() == MAX_GRAPHS {
+                    truncated = true;
                     break;
                 }
+                graphs.push(g.clone());
             }
         }
         if graphs.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), truncated));
         }
         let excluded: Vec<String> = BOOKKEEPING.iter().map(|p| format!("<{p}>")).collect();
         let mut cands: Vec<Cand> = Vec::new();
@@ -769,12 +791,14 @@ impl Tools<'_> {
             let q = format!(
                 "SELECT ?s ?p ?o ?g WHERE {{ {} GRAPH ?g {{ ?s ?p ?o }} FILTER(?s != ?g) FILTER(?p NOT IN ({})) \
                  FILTER NOT EXISTS {{ GRAPH ?g {{ ?s <{RDF_REIFIES}> ?x }} }} \
-                 FILTER NOT EXISTS {{ GRAPH ?g {{ ?s a ?k VALUES ?k {{ <{PROV}Activity> <{PROV}SoftwareAgent> <{MEM}Project> }} }} }} }} LIMIT {}",
+                 FILTER NOT EXISTS {{ GRAPH ?g {{ ?s a ?k VALUES ?k {{ <{PROV}Activity> <{PROV}SoftwareAgent> <{MEM}Project> }} }} }} }}",
                 values_iris("g", chunk),
                 excluded.join(", "),
-                MAX_CANDIDATES
             );
-            for row in r.rows(&q, Vec::new())? {
+            let room = MAX_CANDIDATES.saturating_sub(cands.len());
+            let read = r.rows_capped(&q, Vec::new(), room)?;
+            truncated |= read.truncated;
+            for row in read.rows {
                 let [
                     Some(s),
                     Some(Term::NamedNode(p)),
@@ -793,22 +817,20 @@ impl Tools<'_> {
                     subjects.push(n.clone());
                 }
                 cands.push(build_cand(CandQuad { s, p, o, g }, 1.0, terms, graph_iris));
-                if cands.len() >= MAX_CANDIDATES {
-                    break;
-                }
             }
         }
         // the same entities in the other graphs: promoted copies and other facts
         for chunk in subjects.chunks(200) {
             let q = format!(
-                "SELECT ?s ?p ?o ?g WHERE {{ {} {} FILTER(!STRSTARTS(STR(?g), {})) FILTER(?p NOT IN ({})) }} LIMIT {}",
+                "SELECT ?s ?p ?o ?g WHERE {{ {} {} FILTER(!STRSTARTS(STR(?g), {})) FILTER(?p NOT IN ({})) }}",
                 values_iris("s", chunk),
                 r.quads("?s ?p ?o", &[]),
                 Literal::new_simple_literal(base),
                 excluded.join(", "),
-                MAX_CANDIDATES
             );
-            for row in r.rows(&q, Vec::new())? {
+            let read = r.rows_capped(&q, Vec::new(), MAX_CANDIDATES)?;
+            truncated |= read.truncated;
+            for row in read.rows {
                 let [
                     Some(s),
                     Some(Term::NamedNode(p)),
@@ -850,7 +872,7 @@ impl Tools<'_> {
             }
         }
         self.times(r, &mut cands, graph_iris)?;
-        Ok(cands)
+        Ok((cands, truncated))
     }
 
     /// The time and author of each fact from its live reifiers in its graph.
@@ -965,39 +987,20 @@ impl Tools<'_> {
             }
             return Ok(out);
         }
-        let mut rows: Vec<String> = Vec::new();
-        let mut keys: HashMap<String, (String, String, String)> = HashMap::new();
-        for c in cands {
-            let Some((s, p, o)) = &c.raw else { continue };
-            let (Some(s), Some(o)) = (super::values_term(s), super::values_term(o)) else {
-                continue;
-            };
-            let row = format!("({s} {p} {o})");
-            if !keys.contains_key(&row) && rows.len() < 500 {
-                keys.insert(row.clone(), (c.s.clone(), c.p.clone(), c.o.clone()));
-                rows.push(row);
-            }
-        }
-        for chunk in rows.chunks(100) {
-            let q = format!(
-                "SELECT DISTINCT ?s ?p ?o ?g WHERE {{ VALUES (?s ?p ?o) {{ {} }} {} }} LIMIT {}",
-                chunk.join(" "),
-                r.quads("?s ?p ?o", &[]),
-                chunk.len() * 8
-            );
-            for row in r.rows(&q, Vec::new())? {
-                if let [
-                    Some(s),
-                    Some(Term::NamedNode(p)),
-                    Some(o),
-                    Some(Term::NamedNode(g)),
-                ] = row.as_slice()
-                    && !memory.is_agent_graph(g.as_str())
-                    && let (Some(s), Some(o)) = (super::values_term(s), super::values_term(o))
-                    && let Some(k) = keys.get(&format!("({s} {p} {o})"))
-                {
-                    out.insert(k.clone());
-                }
+        let read: Vec<(&Cand, &(Term, NamedNode, Term))> = cands
+            .iter()
+            .filter_map(|c| Some((c, c.raw.as_ref()?)))
+            .collect();
+        let asserted = sparkles::agent_memory::stored::asserting_graphs(
+            r,
+            read.iter().map(|(_, (s, p, o))| (s, p, o)),
+        )?;
+        for (c, (s, p, o)) in read {
+            if asserted
+                .graphs(&super::triple_key(s, p, o))
+                .is_some_and(|gs| gs.iter().any(|g| !memory.is_agent_graph(g)))
+            {
+                out.insert((c.s.clone(), c.p.clone(), c.o.clone()));
             }
         }
         Ok(out)

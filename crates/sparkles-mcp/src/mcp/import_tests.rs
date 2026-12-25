@@ -3,11 +3,11 @@
 
 use super::*;
 
-const BASE: &str = "https://example.org/memory/import/";
+pub(super) const BASE: &str = "https://example.org/memory/import/";
 
 /// A writable server with dataset `org` holding `trig`, and memory settings whose
 /// import base is [`BASE`].
-async fn writable(trig: &str) -> (McpServer, axum::Router) {
+pub(super) async fn writable(trig: &str) -> (McpServer, axum::Router) {
     let mut st = AppState::standalone(StoreOptions::default(), Duration::from_secs(60));
     st.read_only = false;
     let st = Arc::new(st);
@@ -34,7 +34,7 @@ async fn writable(trig: &str) -> (McpServer, axum::Router) {
     (server, app)
 }
 
-async fn send(app: &axum::Router, method: &str, path: &str, body: &str) -> (u16, Value) {
+pub(super) async fn send(app: &axum::Router, method: &str, path: &str, body: &str) -> (u16, Value) {
     use tower::ServiceExt;
     let req = axum::http::Request::builder()
         .method(method)

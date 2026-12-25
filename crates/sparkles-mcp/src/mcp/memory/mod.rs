@@ -39,7 +39,7 @@ use std::time::Instant;
 pub use sparkles::agent_memory::reader::{
     DEFAULT_GRAPH, OWL_SAME_AS, PROV, RDF_REIFIES, RDF_TYPE, RDFS_SUBCLASS, RRF_K, Reader,
     ReaderSource, SKOS_ALT, SKOS_EXACT, SPK, age_days, exists_term, graphs_arg, iri, iri_arg,
-    is_vector, local_name, regex_text, score_json, values_iris, values_term,
+    is_vector, local_name, regex_text, score_json, values_iris,
 };
 pub use sparkles::agent_memory::stored::{Asserted, StoredTerms, triple_key};
 

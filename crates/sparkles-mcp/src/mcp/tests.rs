@@ -194,6 +194,9 @@ mod c18;
 #[path = "import_tests.rs"]
 mod import;
 
+#[path = "memory_reads_tests.rs"]
+mod memory_reads;
+
 #[cfg(feature = "ontology")]
 #[path = "ontology_tests.rs"]
 mod ontology;
