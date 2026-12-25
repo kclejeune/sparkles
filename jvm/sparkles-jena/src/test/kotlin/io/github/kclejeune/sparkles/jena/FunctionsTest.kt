@@ -184,6 +184,35 @@ class FunctionsTest {
         }
     }
 
+    @Test fun a_failure_to_close_an_accumulator_ends_the_query() {
+        val closed = AtomicInteger()
+        var failure: RuntimeException = IllegalStateException("secret value")
+        val f = SparklesFunctions.builder().aggregate(join, 1) {
+            object : SparklesAccumulator {
+                override fun add(arguments: List<Node>) {
+                    if (intOf(arguments[0]) == 0) throw ExprEvalException("zero")
+                }
+                override fun result(): Node? = int(1)
+                override fun close() { closed.incrementAndGet(); throw failure }
+            }
+        }.build()
+        open(f).use { ds ->
+            // The group ends with a value, at an unbound argument or at an error of `add`.
+            val queries = listOf("1", "1 UNDEF", "0").map { "SELECT (AGG <$join>(?v) AS ?r) { VALUES ?v { $it } }" }
+            for (query in queries) {
+                closed.set(0)
+                val e = assertThrows(SparklesInvalidException::class.java, { rows(ds, query, "r") }, query)
+                assertTrue(e.message!!.contains("java.lang.IllegalStateException"), e.message)
+                assertFalse(e.message!!.contains("secret"), e.message)
+                assertEquals(1, closed.get(), query)
+            }
+            failure = ExprEvalException("close")
+            closed.set(0)
+            assertNull(rows(ds, queries[1], "r").single().single())
+            assertEquals(1, closed.get())
+        }
+    }
+
     @Test fun an_aggregate_over_many_solutions_keeps_one_accumulator() {
         val open = AtomicInteger()
         val made = AtomicInteger()

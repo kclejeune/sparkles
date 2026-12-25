@@ -125,9 +125,10 @@ impl FfiAggregateFunction for Last {
         Ok(answer(&[last.last().cloned()]))
     }
 
-    fn discard(&self, group: u64) {
+    fn discard(&self, group: u64) -> Result<(), FfiCallbackError> {
         self.groups.lock().remove(&group);
         *self.discarded.lock() += 1;
+        Ok(())
     }
 }
 

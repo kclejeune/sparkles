@@ -83,7 +83,7 @@ internal object CallbackScope {
  * Run a callback. The query's error names only the class of an exception, since its message
  * can hold data and `toString` can run any code, and the log has the rest.
  */
-private fun guarded(iri: String, block: () -> ByteArray): ByteArray = try {
+private fun <T> guarded(iri: String, block: () -> T): T = try {
     CallbackScope.run(block)
 } catch (e: Throwable) {
     LOG.debug("<{}> failed", iri, e)
@@ -134,12 +134,12 @@ internal class AggregateBridge(
         }
     }
 
-    // The query is failing already, so its own error is the one to report.
-    override fun discard(group: ULong) {
+    // The engine reports a failure unless the query is failing already.
+    override fun discard(group: ULong): Unit = guarded(iri) {
         try {
-            CallbackScope.run { release(group) }
-        } catch (e: Throwable) {
-            LOG.debug("closing a group of <{}> failed", iri, e)
+            release(group)
+        } catch (_: ExprEvalException) {
+            // The group has no value already.
         }
     }
 

@@ -381,7 +381,8 @@ in `add_rows` with up to 1024 rows of its group. DISTINCT compares argument tupl
 argument in error makes the group's result unbound, as it does for one argument. The
 rows before it still reach the accumulator, and `settle` then lets an accumulator that
 defers its work finish it, so that a fatal error in those rows ends the query. The
-adapter for foreign aggregates uses `settle` to deliver the batch it holds back.
+adapter for foreign aggregates uses `settle` to deliver the batch it holds back and to
+release the group, so that a fatal error of a Java accumulator's `close` ends the query.
 
 The JVM binding registers Java scalar functions and aggregates through
 `SparklesFunctions`, for a dataset or for one query. A Jena function whose class or factory

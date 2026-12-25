@@ -83,8 +83,9 @@ pub trait FfiAggregateFunction: Send + Sync {
         finish: bool,
     ) -> Result<Vec<u8>, FfiCallbackError>;
 
-    /// Forget a group that ends without a value.
-    fn discard(&self, group: u64);
+    /// Forget a group that ends without a value. A failure ends the query unless it is
+    /// failing already.
+    fn discard(&self, group: u64) -> Result<(), FfiCallbackError>;
 }
 
 /// The volatility of a function (P03 §4).
@@ -349,7 +350,7 @@ impl ForeignAggregate for JavaAggregate {
             .map_err(malformed)
     }
 
-    fn discard(&self, group: u64) {
-        self.function.discard(group);
+    fn discard(&self, group: u64) -> Result<(), ScalarError> {
+        Ok(self.function.discard(group)?)
     }
 }

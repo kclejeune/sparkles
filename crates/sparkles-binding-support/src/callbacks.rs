@@ -120,8 +120,10 @@ pub trait ForeignAggregate: Send + Sync + 'static {
         finish: bool,
     ) -> Result<Accumulated, ScalarError>;
 
-    /// Release a group that ends without a value, after an error in the query.
-    fn discard(&self, group: u64);
+    /// Release a group that ends without a value. An execution error ends the query when
+    /// only the group failed, and is ignored when the query is already failing. The other
+    /// side has forgotten the group whatever the outcome.
+    fn discard(&self, group: u64) -> Result<(), ScalarError>;
 }
 
 struct Aggregate<F>(Arc<F>);
@@ -234,7 +236,13 @@ impl<F: ForeignAggregate> AggregateAccumulator for Accumulator<F> {
     }
 
     fn settle(&mut self, context: &AggregateContext<'_>) -> Result<(), ScalarError> {
-        self.deliver(context)
+        self.deliver(context)?;
+        // The query goes on, so a failure to release the group must reach it, which a
+        // destructor cannot report.
+        if std::mem::take(&mut self.live) {
+            self.foreign.discard(self.group)?;
+        }
+        Ok(())
     }
 
     fn finish(&mut self, context: &AggregateContext<'_>) -> ScalarResult {
@@ -253,7 +261,8 @@ impl<F: ForeignAggregate> AggregateAccumulator for Accumulator<F> {
 impl<F: ForeignAggregate> Drop for Accumulator<F> {
     fn drop(&mut self) {
         if self.live {
-            self.foreign.discard(self.group);
+            // The query is failing already, so its own error is the one to report.
+            let _ = self.foreign.discard(self.group);
         }
     }
 }

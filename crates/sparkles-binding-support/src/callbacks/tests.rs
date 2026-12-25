@@ -60,6 +60,7 @@ struct Total {
     events: Arc<Mutex<Vec<Event>>>,
     refuse: bool,
     fail: bool,
+    fail_discard: Option<ScalarError>,
 }
 
 impl ForeignAggregate for Total {
@@ -104,9 +105,10 @@ impl ForeignAggregate for Total {
         Ok(Accumulated::Value(Literal::from(total).into()))
     }
 
-    fn discard(&self, group: u64) {
+    fn discard(&self, group: u64) -> Result<(), ScalarError> {
         self.events.lock().unwrap().push(Event::Discard);
         self.groups.lock().unwrap().remove(&group);
+        self.fail_discard.clone().map_or(Ok(()), Err)
     }
 }
 
@@ -294,6 +296,42 @@ fn a_failed_argument_delivers_the_rows_before_it() {
     };
     let error = run(&ds, text, Double::default(), total.clone(), 1).unwrap_err();
     assert!(error.to_string().contains("boom"), "{error}");
+}
+
+/// The query goes on after a failed argument, so only the release itself can report that
+/// it failed.
+#[test]
+fn a_failed_release_after_a_failed_argument_ends_the_query() {
+    let ds = dataset(0);
+    let text = "SELECT (AGG <urn:test:total>(?v) AS ?t) { VALUES ?v { 1 UNDEF } }";
+    let run_with = |error: ScalarError| {
+        let total = Total {
+            fail_discard: Some(error),
+            ..Default::default()
+        };
+        let result = run(&ds, text, Double::default(), total.clone(), 1);
+        assert_eq!(
+            *total.events.lock().unwrap(),
+            [Event::Rows(1), Event::Discard]
+        );
+        result
+    };
+    let error = run_with(CallbackFailure::new("close failed").into()).unwrap_err();
+    assert!(error.to_string().contains("close failed"), "{error}");
+    // The group's value is unbound already.
+    assert_eq!(run_with(ScalarError::Expression).unwrap(), [[None]]);
+    // The error that ends the query comes before that of its cleanup.
+    let total = Total {
+        fail: true,
+        fail_discard: Some(CallbackFailure::new("close failed").into()),
+        ..Default::default()
+    };
+    let error = run(&ds, text, Double::default(), total.clone(), 1).unwrap_err();
+    assert!(error.to_string().contains("boom"), "{error}");
+    assert_eq!(
+        *total.events.lock().unwrap(),
+        [Event::Rows(1), Event::Discard]
+    );
 }
 
 #[test]

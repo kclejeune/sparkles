@@ -663,10 +663,11 @@ pub trait AggregateAccumulator: Send + 'static {
         Ok(())
     }
 
-    /// Finish the work that earlier `add` calls deferred. The engine calls it once, in
-    /// place of [`finish`](Self::finish), when an argument of a later solution fails. The
-    /// group's value is unbound whatever the outcome, and an execution error still ends
-    /// the query. An accumulator that handles its rows in `add` needs no implementation.
+    /// Finish the work that earlier `add` calls deferred, and any cleanup that can fail,
+    /// since a destructor cannot report an error. The engine calls it once, in place of
+    /// [`finish`](Self::finish), when an argument of a later solution fails. The group's
+    /// value is unbound whatever the outcome, and an execution error still ends the query.
+    /// An accumulator that does all its work in `add` needs no implementation.
     fn settle(&mut self, context: &AggregateContext<'_>) -> std::result::Result<(), ScalarError> {
         let _ = context;
         Ok(())
