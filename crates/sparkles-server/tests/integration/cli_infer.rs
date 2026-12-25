@@ -518,3 +518,35 @@ fn query_only_records_the_rules_without_a_run() {
         serde_json::from_slice(&std::fs::read(db.join("query-reasoning.json")).unwrap()).unwrap();
     assert_eq!(setting["profile"], "rules", "{setting}");
 }
+
+/// `infer --query-default` changes one member of the stored setting, so a setting it
+/// cannot read is an error and stays as it is.
+#[test]
+fn query_default_keeps_a_setting_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data.ttl");
+    std::fs::write(&data, "<urn:a> <urn:p> <urn:b> .").unwrap();
+    let db = dir.path().join("db");
+    let dbs = db.to_str().unwrap();
+    expect(
+        &["load", "--create", "--loc", dbs, data.to_str().unwrap()],
+        0,
+    );
+    let file = db.join("query-reasoning.json");
+    for text in [
+        r#"{"queryReasoningFormat": 2, "profile": "rules", "rules": "[r: (?a <urn:p> ?b) -> (?b <urn:p> ?a)]",}"#,
+        r#"{"queryReasoningFormat": 2, "profile": "no-such-profile"}"#,
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let o = expect(&["infer", "--loc", dbs, "--query-default", "auto"], 1);
+        assert!(
+            stderr(&o).contains("query-reasoning.json") || stderr(&o).contains("no-such-profile"),
+            "{}",
+            stderr(&o)
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+    std::fs::remove_file(&file).unwrap();
+    expect(&["infer", "--loc", dbs, "--query-default", "auto"], 0);
+    assert!(file.exists());
+}

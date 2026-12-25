@@ -463,7 +463,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     let store = open_for_write(&loc, opts, no_validate, false)?;
     if let Some(mode) = &query_default {
         use sparkles::reasoning::setting;
-        let mut s = setting::read(&loc).unwrap_or_default();
+        let mut s = setting::try_read(&loc)?.unwrap_or_default();
         s.default = Some(mode.clone());
         if query_only {
             if let Some(f) = &rules {
