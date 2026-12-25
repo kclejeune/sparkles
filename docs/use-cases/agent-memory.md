@@ -82,13 +82,30 @@ beside each entity so reviewers inspect claims without writing SPARQL.
 
 ## Local preview and guides
 
-Start a local server over a data directory that already holds a dataset to inspect memory
-graphs and the review inbox at `http://127.0.0.1:3030/ui/` (source builds require the
-optional UI build for `/ui/`):
+### Workbench demo
+
+Start a local server (source builds require the optional UI build for `/ui/`):
 
 ```sh
-sparkles serve --data ./data
+sparkles serve
 ```
+
+Open [http://localhost:3030/ui/datasets?demo=ops-demo](http://localhost:3030/ui/datasets?demo=ops-demo)
+to launch the **Service operations and agent memory** preset in **Load a demo dataset**.
+One click creates the `ops-demo` dataset with the runbook and migration-ticket claim
+graphs for `ops:billing` alongside the service catalog, then offers four prefilled starter
+queries and a **See what is known about Billing** link straight to Explore's Memory tab:
+
+- **What the agent claimed, and when it changed:** lists each claim about the billing
+  region with its source, quote, and end time.
+- **Services exposed to the advisory:** follows dependencies and library aliases from each
+  service to the affected library.
+- **One service under its monitoring names:** joins the metrics and traces graphs to the
+  catalog through their aliases.
+- **Regulated services and their regions:** checks where each regulated service runs
+  against the approved regions.
+
+### Related guides
 
 - [Agent memory](../ai/README.md#agent-memory) covers embedded bindings, recall
   parameters, review inboxes, and harness sync.

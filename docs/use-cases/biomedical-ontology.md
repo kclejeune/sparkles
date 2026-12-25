@@ -93,13 +93,28 @@ one interface.
 
 ## Local preview and guides
 
-Start a local server over a data directory that already holds a dataset to open Ontology
-Workbench, DL Query, and semantic diffs at `http://127.0.0.1:3030/ui/` (source builds
-require the optional UI build for `/ui/`):
+### Workbench demo
+
+Start a local server (source builds require the optional UI build for `/ui/`):
 
 ```sh
-sparkles serve --data ./data
+sparkles serve
 ```
+
+Open [http://localhost:3030/ui/datasets?demo=bio-demo](http://localhost:3030/ui/datasets?demo=bio-demo)
+to launch the **Biomedical ontology** preset in **Load a demo dataset**. One click creates
+the `bio-demo` dataset with the heart disorder ontology and SHACL shape graph, then offers
+three prefilled starter queries and a direct **Open the ontology editor** link on
+`Myocarditis`:
+
+- **The stated class hierarchy:** lists each class with the parents the ontology states,
+  before any reasoning.
+- **Why myocarditis is a cardiac disorder:** finds the part-of path from where a disorder
+  is located to the heart.
+- **Classes without a label:** returns the classes that the SHACL shape in this dataset
+  reports.
+
+### Related guides
 
 - [OWL 2 classification](../reasoning/owl-classification.md#owl-2-classification) details
   EL, Horn-SHIQ, and disjunctive tiers, automatic post-commit classification, and kept

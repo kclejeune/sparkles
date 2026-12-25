@@ -86,13 +86,27 @@ predicate-colored great-circle arcs across connected links.
 
 ## Local preview and guides
 
-Start a local server over a data directory that already holds a dataset to open Explore's
-Map view and run GeoSPARQL queries at `http://127.0.0.1:3030/ui/` (source builds require
-the optional UI build for `/ui/`):
+### Workbench demo
+
+Start a local server (source builds require the optional UI build for `/ui/`):
 
 ```sh
-sparkles serve --data ./data
+sparkles serve
 ```
+
+Open [http://localhost:3030/ui/datasets?demo=geo-demo](http://localhost:3030/ui/datasets?demo=geo-demo)
+to launch the **Geospatial network** preset in **Load a demo dataset**. One click creates
+the `geo-demo` dataset with the four substations, WKT coordinates, and weighted feeders,
+then offers three prefilled starter queries and a **See the feeders on the map** link into
+Explore:
+
+- **The three substations nearest an outage:** ranks the substations by distance in meters
+  from a reported point.
+- **The shortest feeder route by length:** finds the route from the reserve station with
+  the fewest kilometers in total.
+- **Feeders and their lengths:** reads the length that annotates each feeder.
+
+### Related guides
 
 - [GeoSPARQL](../search/README.md#geosparql) covers geometry literals, DE-9IM relations,
   coordinate systems, shift grids, and Hilbert R-tree configuration.

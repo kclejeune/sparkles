@@ -87,14 +87,30 @@ entities for audit.
 
 ## Local preview and guides
 
-Start a local server over a data directory that already holds a dataset with assistant and
-GraphRAG settings configured and community reports built to inspect Ask answers, audience
-graphs, and Leiden summaries at `http://127.0.0.1:3030/ui/` (source builds require the
-optional UI build for `/ui/`):
+### Workbench demo
+
+Start a local server (source builds require the optional UI build for `/ui/`):
 
 ```sh
-sparkles serve --data ./data
+sparkles serve
 ```
+
+Open [http://localhost:3030/ui/datasets?demo=docqa-demo](http://localhost:3030/ui/datasets?demo=docqa-demo)
+to launch the **Document question answering** preset in **Load a demo dataset**. One click
+creates the `docqa-demo` dataset with the public and internal named graphs, span-cited
+claims, and a full-text index on `urn:x-sparkles:quote`, then offers three prefilled
+starter queries and a **See what is known about Search** link to Explore's Memory tab.
+Ask answers and Leiden community reports still require the assistant and GraphRAG settings
+listed under Limits.
+
+- **Every claim with its passage:** shows each fact with its audience, source document,
+  and quoted passage.
+- **What the public documents say:** reads claims from the public graph alone, as an
+  external reader would.
+- **Search the passages for "replica lag":** ranks the quoted passages with full-text
+  search and returns the claims behind them.
+
+### Related guides
 
 - [Document ingestion](../ai/graphrag-and-ingestion.md#document-ingestion) covers file
   conversion, redaction settings, and claim-proposal mode.
