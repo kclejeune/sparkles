@@ -394,3 +394,31 @@ async fn running_queries_report_their_progress_and_limits() {
     assert!(j["memoryBytes"].as_u64().unwrap() > 0, "{j}");
     assert!(!stopped.text().contains("VALUES"), "{}", stopped.text());
 }
+
+/// The job records of a clone hold what every submitter sent, so administering the
+/// clone's name does not replace administering its source.
+#[tokio::test]
+async fn copying_job_records_needs_admin_on_the_source() {
+    let s = build_extra(format!(
+        r#"
+[[users]]
+name = "mover"
+password = "{}"
+datasets = {{ wiki = "read", "wiki-*" = "admin" }}
+"#,
+        user_pw("mover")
+    ));
+    let uri = "/$/datasets/wiki/clone";
+    let body = r#"{"name": "wiki-copy", "type": "mem", "jobs": "copy"}"#;
+    // the caller reads the source and administers the target
+    let r = get_as(&s.app, &format!("/wiki{ASK}"), Some(&b("mover"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = post_json_user(&s.app, "mover", uri, body).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert!(s.state.get("wiki-copy").is_none());
+    // carol administers both
+    let r = post_json_user(&s.app, "carol", uri, body).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(wait_done(&s.state, &id).await.state, "done");
+}

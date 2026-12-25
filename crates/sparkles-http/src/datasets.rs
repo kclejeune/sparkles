@@ -560,7 +560,11 @@ pub(super) async fn clone_dataset(
         && let Ok(v) = serde_json::from_slice::<J>(&body)
         && let Some(remote) = v.get("remote")
     {
-        refuse_archived_jobs(v["jobs"].as_str())?;
+        refuse_archived_jobs(Params::from_query(&uri).get("jobs"))?;
+        refuse_archived_jobs(match &v["jobs"] {
+            J::Null => None,
+            jobs => Some(jobs.as_str().unwrap_or("not a string")),
+        })?;
         let remote = serde_json::from_value(remote.clone())
             .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid remote: {e}")))?;
         return transfer(

@@ -372,11 +372,19 @@ async fn a_clone_copies_job_records_on_request() {
         json!({"name": "x", "jobs": "maybe"}),
         json!({"name": "x", "jobs": "copy", "at": head}),
         json!({"name": "x", "jobs": "copy", "graphs": ["default"]}),
+        json!({"name": "x", "jobs": "copy", "inferences": "drop"}),
         json!({"name": "x", "jobs": "copy", "remote": {"url": "http://localhost/d"}}),
+        json!({"name": "x", "jobs": true, "remote": {"url": "http://localhost/d"}}),
     ] {
         let (s, j, _) = call(&app, "POST", "/$/datasets/d/clone", None, Some(refused)).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
     }
+    // the query string asks for them as well as the body does
+    let remote = json!({"name": "x", "remote": {"url": "http://localhost/d"}});
+    let uri = "/$/datasets/d/clone?jobs=copy";
+    let (s, j, _) = call(&app, "POST", uri, None, Some(remote)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+    assert!(j["error"].as_str().unwrap().contains("job records"), "{j}");
 
     let detail = |name: &'static str, body: J| {
         let app = app.clone();
