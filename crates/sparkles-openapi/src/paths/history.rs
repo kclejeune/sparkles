@@ -675,7 +675,7 @@ pub(super) fn format_and_mcp(p: &mut Paths) {
             .errors(&[400, 403, 404, 408, 503, 507]);
 
         GET "/$/vector-projections/{ds}" => "listVectorProjections", "List the vector indexes a caller can project"
-            .doc("Returns the vector indexes whose projection the caller may read, with the methods open to it. `limited` is true for a caller whose access covers part of the dataset. The list then names only the indexes that hold a vector the caller may read, and `methods` is `pca` alone.")
+            .doc("Returns the vector indexes whose projection the caller may read, with the methods open to it, where `neighbours` needs an index with an HNSW graph. `limited` is true for a caller whose access covers part of the dataset. The list then names only the indexes that hold a vector the caller may read, and `methods` is `pca` alone.")
             .ok_inline("The indexes.", obj_schema! {
                 *"limited": boolean() => "Whether the caller's access covers part of the dataset.",
                 *"indexes": array(obj_schema! {

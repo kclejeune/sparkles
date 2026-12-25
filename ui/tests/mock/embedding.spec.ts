@@ -272,6 +272,89 @@ test('A caller limited to some graphs that hold no vector is told so', async ({ 
   );
 });
 
+test('The layouts on offer are those of the index', async ({ page }) => {
+  const index = (name: string, methods: string[]) => ({
+    name,
+    predicate: `http://example.org/ontology/${name}`,
+    dimension: 8,
+    metric: 'cosine',
+    methods,
+  });
+  await page.route('**/$/vector-projections/foaf', (r) =>
+    r.fulfill({
+      json: {
+        limited: false,
+        indexes: [index('embedding', ['pca', 'neighbours']), index('flat', ['pca'])],
+      },
+    }),
+  );
+  // `flat` has no graph, so only a PCA of it can be asked for
+  const asked: (string | null)[] = [];
+  await page.route('**/$/vector/foaf/flat/projection*', async (r) => {
+    asked.push(new URL(r.request().url()).searchParams.get('method'));
+    await r.fulfill({ status: 500, json: { error: 'not drawn in this test' } });
+  });
+  await page.goto('/ui/similar/map?ds=foaf&index=embedding');
+  const layout = page.getByLabel('Layout');
+  await expect(layout.locator('option')).toHaveText(['PCA', 'Neighbours']);
+  await layout.selectOption('neighbours');
+  await expect(page).toHaveURL(/method=neighbours/);
+  await page.getByLabel('Index', { exact: true }).selectOption('flat');
+  await expect(layout.locator('option')).toHaveText(['PCA']);
+  await expect(layout).toHaveValue('pca');
+  await expect(page).toHaveURL(/index=flat/);
+  await expect(page).not.toHaveURL(/method=/);
+  await expect.poll(() => asked.length).toBeGreaterThan(0);
+  expect(new Set(asked)).toEqual(new Set(['pca']));
+  // the choice is back with an index that has it
+  await page.getByLabel('Index', { exact: true }).selectOption('embedding');
+  await expect(layout.locator('option')).toHaveText(['PCA', 'Neighbours']);
+});
+
+test('An index without a graph is listed with the PCA alone', async ({ page }) => {
+  const at = '/$/vector/foaf/embedding';
+  const before = await (await page.request.get('/$/vector-projections/foaf')).json();
+  expect(before.indexes[0].methods).toEqual(['pca', 'neighbours']);
+  const { predicate, dimension, metric } = before.indexes[0];
+  const put = (hnsw: unknown) =>
+    page.request.put(at, { data: { predicate, dimension, metric, hnsw } });
+  expect((await put(false)).ok()).toBe(true);
+  const after = await (await page.request.get('/$/vector-projections/foaf')).json();
+  expect(after.indexes[0].methods).toEqual(['pca']);
+  expect((await put({ m: 16 })).ok()).toBe(true);
+});
+
+test("Explore links to the map of the open branch, with that branch's index", async ({ page }) => {
+  // the branch's readable indexes are not those of main
+  await page.route(/\/\$\/vector-projections\//, (r) => {
+    const u = new URL(r.request().url());
+    const branch = /(@|%40)dev$/.test(u.pathname) || u.searchParams.get('branch') === 'dev';
+    return r.fulfill({
+      json: {
+        limited: false,
+        indexes: [
+          {
+            name: branch ? 'only-dev' : 'only-main',
+            predicate: 'http://example.org/ontology/embedding',
+            dimension: 8,
+            metric: 'cosine',
+            methods: ['pca'],
+          },
+        ],
+      },
+    });
+  });
+  const iri = encodeURIComponent('http://example.org/resource/Frances_Allen');
+  const link = page.getByRole('link', { name: 'Embedding map' });
+  await page.goto(`/ui/explore?ds=foaf&branch=dev&iri=${iri}`);
+  await expect(link).toHaveAttribute(
+    'href',
+    /\/ui\/similar\/map\?ds=foaf&branch=dev&index=only-dev$/,
+  );
+  await page.goto(`/ui/explore?ds=foaf&iri=${iri}`);
+  await expect(link).toHaveAttribute('href', /\/ui\/similar\/map\?ds=foaf&index=only-main$/);
+});
+
 test('Shift+M colours the points by Leiden communities, and the address keeps it', async ({
   page,
 }) => {

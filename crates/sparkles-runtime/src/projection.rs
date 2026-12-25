@@ -466,10 +466,6 @@ pub async fn list(
     let (cancel, _guard) = crate::http::cancel_on_drop();
     let request = crate::server_memory::current_grant();
     blocking(move || {
-        let methods: &[&str] = match view {
-            None => &["pca", "neighbours"],
-            Some(_) => &["pca"],
-        };
         let indexes = match &view {
             None => ds.store.vector_index_configs()?,
             Some(v) => {
@@ -480,6 +476,12 @@ pub async fn list(
         let indexes: Vec<J> = indexes
             .into_iter()
             .map(|(name, c)| {
+                // the neighbour layout reads the index's graph, and a view gets the PCA only
+                let methods: &[&str] = if view.is_none() && c.hnsw.is_some() {
+                    &["pca", "neighbours"]
+                } else {
+                    &["pca"]
+                };
                 json!({
                     "name": name,
                     "predicate": c.predicate,

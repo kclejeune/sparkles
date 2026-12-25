@@ -75913,7 +75913,7 @@
     },
     "/$/vector-projections/{ds}": {
       "get": {
-        "description": "Returns the vector indexes whose projection the caller may read, with the methods open to it. `limited` is true for a caller whose access covers part of the dataset. The list then names only the indexes that hold a vector the caller may read, and `methods` is `pca` alone.",
+        "description": "Returns the vector indexes whose projection the caller may read, with the methods open to it, where `neighbours` needs an index with an HNSW graph. `limited` is true for a caller whose access covers part of the dataset. The list then names only the indexes that hold a vector the caller may read, and `methods` is `pca` alone.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#embedding-map"
         },

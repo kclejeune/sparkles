@@ -497,6 +497,34 @@ async fn requests_are_checked() {
     let _ = json!({});
 }
 
+/// The listing names the methods each index has: the neighbour layout reads the index's
+/// graph, so an index configured without one offers the PCA alone.
+#[tokio::test]
+async fn the_listing_names_the_methods_of_each_index() {
+    let s = server(5).await;
+    let flat =
+        format!(r#"{{"predicate":"{EX}other","dimension":{DIM},"metric":"cosine","hnsw":false}}"#);
+    let (st, j) = json_of(
+        &s.app,
+        Request::put("/$/vector/d/flat")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(flat))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{j}");
+    let (st, listed) = json_of(&s.app, get("/$/vector-projections/d")).await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    let methods: BTreeMap<&str, &J> = listed["indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["name"].as_str().unwrap(), &i["methods"]))
+        .collect();
+    assert_eq!(methods["e"], &json!(["pca", "neighbours"]));
+    assert_eq!(methods["flat"], &json!(["pca"]));
+}
+
 /// A projection of a branch is kept for that branch, not swept as a stale dataset.
 #[tokio::test]
 async fn a_branch_keeps_its_projection() {

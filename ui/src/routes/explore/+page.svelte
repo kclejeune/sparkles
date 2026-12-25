@@ -2742,17 +2742,18 @@
     });
   });
 
-  // the first vector index the caller can project, for the link to its embedding map
+  // the first vector index of the open branch that the caller can project, for the link to
+  // its embedding map
   let mapIndex = $state<string | null>(null);
   $effect(() => {
-    const name = ds;
+    const name = resourceTarget;
     mapIndex = null;
     if (!name) return;
     let live = true;
     api
       .vectorProjections(name)
       .then((s) => {
-        if (live && name === ds) mapIndex = s.indexes[0]?.name ?? null;
+        if (live && name === resourceTarget) mapIndex = s.indexes[0]?.name ?? null;
       })
       .catch(() => {});
     return () => {
@@ -3007,7 +3008,8 @@
                   <a
                     class="btn sm"
                     title="The entities of the vector index {mapIndex} projected to two dimensions"
-                    href={routes.similarMap(ds, { index: mapIndex })}>Embedding map</a
+                    href={routes.similarMap(ds, { branch: overviewBranch, index: mapIndex })}
+                    >Embedding map</a
                   >
                 {/if}
                 {#if canvasMode === 'graph'}

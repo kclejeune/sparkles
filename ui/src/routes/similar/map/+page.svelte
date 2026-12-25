@@ -94,7 +94,7 @@
       listed = s;
       statusError = null;
       if (!s.indexes.some((i) => i.name === indexName)) indexName = s.indexes[0]?.name ?? '';
-      // a link to the neighbour layout, opened by a caller who may not have it
+      // a link to the neighbour layout, for an index or a caller without it
       if (chosen && !chosen.methods.includes(method)) method = 'pca';
     } catch (e) {
       if (!owns()) return;
@@ -133,6 +133,12 @@
   /** The caller reads part of the dataset, so its map holds that part and is a PCA. */
   const limited = $derived(!!listed?.limited);
   const chosen = $derived(indexes.find((i) => i.name === indexName));
+
+  /** Move to another index, with the PCA when it does not have the current layout. */
+  function setIndex(name: string) {
+    indexName = name;
+    if (chosen && !chosen.methods.includes(method)) method = 'pca';
+  }
 
   // --- the projection ------------------------------------------------------------------
   // raw: the columns are large and replaced whole, so they need no deep proxies
@@ -813,7 +819,7 @@
     <div class="toolbar" role="toolbar" aria-label="Embedding map">
       <label class="field">
         Index
-        <select class="select" bind:value={indexName} aria-label="Index">
+        <select class="select" bind:value={() => indexName, setIndex} aria-label="Index">
           {#each indexes as i (i.name)}
             <option value={i.name}>{i.name} ({i.dimension} dims)</option>
           {/each}
@@ -823,7 +829,9 @@
         Layout
         <select class="select" bind:value={method} aria-label="Layout">
           <option value="pca">PCA</option>
-          {#if !limited}<option value="neighbours">Neighbours</option>{/if}
+          {#if !chosen || chosen.methods.includes('neighbours')}
+            <option value="neighbours">Neighbours</option>
+          {/if}
         </select>
       </label>
       <label class="field">

@@ -4296,7 +4296,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * List the vector indexes a caller can project
-         * @description Returns the vector indexes whose projection the caller may read, with the methods open to it. `limited` is true for a caller whose access covers part of the dataset. The list then names only the indexes that hold a vector the caller may read, and `methods` is `pca` alone.
+         * @description Returns the vector indexes whose projection the caller may read, with the methods open to it, where `neighbours` needs an index with an HNSW graph. `limited` is true for a caller whose access covers part of the dataset. The list then names only the indexes that hold a vector the caller may read, and `methods` is `pca` alone.
          */
         get: operations["listVectorProjections"];
         put?: never;

@@ -359,7 +359,8 @@ export async function handleVector(req, res, url, seg, ctx) {
           predicate: e.config.predicate,
           dimension: e.config.dimension,
           metric: e.config.metric,
-          methods: ['pca', 'neighbours'],
+          // the neighbour layout reads the index's graph
+          methods: e.config.hnsw ? ['pca', 'neighbours'] : ['pca'],
         })),
     });
     return true;
