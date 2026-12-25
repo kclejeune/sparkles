@@ -56,7 +56,7 @@ const summaries = new Map([
   ["Cold query", "Prefetching and read hints prepare data for a cold query."],
   ["Raw Run Records", "The catalog identifies the raw records behind generated results and manual reports."],
   ["Museum sources and passages", "Deterministic source assessment, claim review, valid-time and last-support checks stay separate from optional model-backed retrieval and generation."],
-  ["ex:almondFlour", "The croissant contains frangipane, which contains almond flour. Shared names join the triples into one graph."],
+  ["ops:ledger-db", "Checkout depends on billing-api, which depends on ledger-db, a PII store. Shared IRIs join the triples into one graph."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.
