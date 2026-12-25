@@ -2,6 +2,8 @@
 
 > **Status:** implemented in part (Phases 1 and 2a). Phases 2b and 3 are specified in
 > [§13](#13-replication-and-high-availability-design) and remain under roadmap item 66.
+> The codecs and the recovery of the ordered stream that Phase 2b builds on exist as library
+> parts, and no store selects them ([§13.9](#139-the-ordered-family-stream)).
 >
 > **Phases:** Phase 1 applies RDF Patch to a dataset, as Fuseki's `patch` operation does,
 > in the text and binary forms, with `H prev` as an optimistic concurrency check. It is
@@ -3296,6 +3298,176 @@ asynchronous modes.
 * Planned switchover drains data writes and DDL, confirms the full target cut, and has a
   pass rule of **≤ 5 seconds** measured from write-admission closure on the old primary to
   the first successful write on the new primary.
+
+### 13.9 The ordered family stream
+
+Phase 2b-0 gives every durable event of a family one order. This section specifies that
+order, the records that carry it and the decisions that later phases build on. The
+[Outcome](#outcome-of-phase-2b-0) says which parts exist.
+
+#### One sequence over distributed records
+
+Main and each branch keep their own log, writer and group commit, so independent members
+synchronize at the same time. The family's sequencer gives a sealed batch consecutive
+stream positions just before the batch is written, and it chains the batch's record hashes
+from the last allocated hash. The stamped transaction in the member's log is the durable
+allocation of its position. An ordinary commit therefore needs no second synchronous write
+and no counter on disk.
+
+A position is visible only when every position before it is durable and visible. A member
+that finishes its sync first waits for the earlier range, outside every lock that the
+earlier publisher needs. A capture, a stream, a callback, a read snapshot and a success
+response all stop at the visible prefix. A failure after the allocation stops the family's
+order at the failed range until the dataset is opened again. Earlier ranges still finish,
+and the process never uses the failed positions again.
+
+A writer that keeps its locks from the append to the publication takes an exclusive turn
+before those locks. It backs out when another range is in flight, and a write that must not
+wait reports a busy writer.
+
+Settings, lifecycle, control and term events have no member log. Each is one frame of
+`family.log`, appended and synchronized before its effect is applied. A bulk commit has no
+log either, and its generation's `commit.json` carries its position and hash. No position
+is ever committed by two independent writes.
+
+#### Recovery of the order
+
+An open merges the stamped transactions and the journal by position after the last pinned
+checkpoint. Each record must chain to its parent and belong to the current term. The open
+keeps the longest prefix without a hole, removes the rest of each file and synchronizes the
+removals before it allocates a new position.
+
+Only bytes that no sync covered can disappear in a crash. A hole is therefore legitimate
+only when no evidence shows that its position was durable. A published catalog entry, an
+applied cut, a selected base and a record written after a completed fence are such
+evidence. A hole at or below a proven position, two records at one position, and a record
+that does not chain are corruption, and the open refuses them without a repair.
+
+#### Format 2 records
+
+A format 2 record hash is `SHA256("sparkles-replication-record-v2\0" || u32(2) || streamId ||
+datasetId || lineage || streamPos || parentRecordHash || clusterIncarnation ||
+fencingEpoch || tag || payloadDigest)`. Integers are little-endian and UUIDs are their 16
+raw bytes. `payloadDigest` is the SHA-256 of the event's canonical payload, whose byte
+strings and lists carry `u64` lengths, whose maps are sorted by key, and whose booleans and
+option markers are one byte that is 0 or 1. The payload covers no generation number, local
+identifier, transfer mode or JSON serialization order.
+
+| Tag | Event | Payload |
+|---|---|---|
+| 1 | `data-commit` | The branch, the parent sequence, the format 1 commit metadata in its order, the default-graph flag, the optional merge source, blank-node map, configuration and control payload, and the digest of the net changes. |
+| 2 | `settings-update` | The previous and new tags, the exact bytes or deletion of each changed file, the changed prefixes, and the optional managed and evidence references. |
+| 3 | `branch-lifecycle` | The branch, ordinal, name, operation, fork, upstream and complete logical policy. |
+| 4 | `control-only` | The control sequence, the commit it follows, and the control frame. |
+| 5 | `term-start` | The previous dataset, the fork position and hash, the decision digest, and the new identity map with its digest. |
+
+`streamId` never changes. `datasetId` and `branchId` are the public IDs at the record's
+position. `lineage` is the digest of the public identity map, which holds the predecessor
+map's digest and each member's ordinal, ID and former IDs with their fork bounds. The first
+map holds main alone and has the zero predecessor. A record without a term has epoch zero
+and the nil incarnation, and a record with a term has neither.
+
+The wire form is an RDF Patch, text or binary. Its headers are `replicationFormat`,
+`streamId`, `datasetId`, `lineage`, `streamPos`, `parentRecordHash`, `clusterIncarnation`,
+`fencingEpoch`, `recordHash`, `variant` and `payload`, the canonical payload in lowercase
+hexadecimal. Each appears exactly once. A data commit frames its net changes in `TX` and
+`TC`. A bulk commit that the follower copies has the header `transfer` with the value `copy`
+and ends with `Z`, and so do the other events without that header. Both transfers of a bulk
+commit are the same record. A reader refuses unknown headers, variants, formats, payload
+bytes and spellings, and it validates a whole page before it applies any part of it.
+
+A record's position is the applied position plus one, its commit sequence is its parent's
+plus one, and its parent hash, lineage and term match the applied cut. Only `term-start`
+changes the lineage or the term. It takes the position after the fork, and on a stream with
+a term it must advance the epoch within the same incarnation. A manual promotion uses a
+decision digest over the stream, the previous dataset, the fork and the new lineage.
+
+A cut encodes the record header with its own hash in the parent's place, followed by the
+last term position, the anchor kind, each member's head, the control sequence, the settings
+tag and the evidence of the last term.
+
+#### Files
+
+| File | Version | Content |
+|---|---|---|
+| `dataset.json` | Reader 22 | An ordered root also has the marker `familyOrdering: 1`, because a reader level alone enables nothing. |
+| `wal.log` | 4 | A version 3 transaction with two more records before the commit record. The first has tag 6, `streamPos`, `fencingEpoch` and `clusterIncarnation`. The second has tag 7 and the record hash. Commit flag `0x10` keeps the default-graph hint. The two records add 66 bytes to each transaction. |
+| `family.log` | 1 | A 32-byte header with the magic `89 53 50 4b 46 41 4d 0a`, the version, the stream ID and a checksum. Each frame is a `u32` body length, a frame version, a kind, a payload and a CRC-32 over all of them. The first frame is a checkpoint and the others are format 2 events. A body is at most 64 MiB. |
+| `gen-*/commit.json` | 3 | The family base: the stream, the originating IDs, the lineage, the position and hash, the anchor kind and the last term. |
+| `replication.json` | 3 | The ordered cursor and lineage beside the existing role, holds and intents. |
+
+An append to `family.log` is synchronized before the next one starts, so only its last frame
+can be torn. A damaged frame before a complete one is corruption.
+
+Ordering is enabled by an explicit operation on a quiescent primary, and it cannot be
+undone. A legacy chain must be verified up to its head first, and its last hash becomes the
+parent of the first format 2 record. An unverifiable chain is refused.
+
+#### Stable storage identities
+
+`branches.json` format 9 gives main and each live, retired and deleted member a `storageId`
+that never changes, the current public `id`, and an ordered `lineage` of former IDs with
+their last sequence and stream position. Storage IDs key directories, physical links, holds,
+merge-log sources and merge frontiers. Public IDs in commit references translate through the
+member map within their fork bounds. A legacy member's storage ID is its original UUID.
+
+A promotion stages one complete map with fresh public IDs before it computes the decision
+digest, and every retry uses that map. An ID derived from the digest would be circular. One
+synchronized replacement of the table is the point of visibility. Branch directories are
+never renamed. The acceptance test compares a merge, a promotion and a second merge with an
+unpromoted control.
+
+#### Terms and stale suffixes
+
+A node that raises its fencing floor closes admission first. It then drains or rejects the
+work in flight across its families in a stable order, pins one cut for each, persists the
+floor with its watermarks and returns the cuts. A floor that is persisted before the
+admission closes would let an admitted append of the old term pass it.
+
+A returning node walks the committed decisions in order and clips its stream at the first
+fork that it has not installed. Clipping only at the newest fork can restore records that an
+earlier decision excluded. Lengths compare only between extensions of the selected chain. A
+term start alone does not prove that its decision was selected, so a stream without the
+decision's proof is refused. Removing a suffix needs a proof that the suffix was excluded
+and a rewind of everything that depends on it, and otherwise the node seeds again. This
+rewind is never part of crash recovery.
+
+The choice of an asynchronous successor prefers the furthest reachable cut that is verified
+and comparable within the activation budget, and it records the peers that it could not
+read.
+
+#### Visibility under strict acknowledgement
+
+Strict mode has separate durable, visible and quorum positions. The public cut never passes
+the last contiguous position that the local disk and `N` matching receipts of one cohort,
+term and lineage cover. Every read, feed, capture, archive, external effect and success
+response stops at that cut. The first timeout answers `504` with the uncertain position and
+hash, and new writes answer `503 replication-sync-stalled` until the whole tail is covered.
+A restart does not advance the public cut.
+
+#### Placement of files
+
+`crates/sparkles-core/src/replication/registry.rs` gives each registered file one placement:
+the stream, the followed settings, an unreplicated definition, cluster state, node-local
+state, derived state, a secret, or no part of a dataset. A test fails for a registered file
+without a placement, and another keeps the settings endpoint's allowlist equal to the
+followed files.
+
+#### Outcome of Phase 2b-0
+
+The format 2 codec, the page validation, the family sequencer, the `family.log` reader and
+writer, the version 4 transaction codec, the order's recovery and the file placements exist
+as library parts with tests. An exhaustive model covers two members and one journal event
+through every schedule and crash. A simulation runs 32 seeds over three real stores that
+exchange format 1 records and mirrors them as format 2 records.
+
+No store selects the ordered formats. This release refuses reader 22 and `wal.log` version 4
+before it changes a file. The store's commit, recovery, compaction, capture and adoption
+paths, the enabling operation, and the format 2 stream and captures over HTTP remain for
+[item 66](../ROADMAP-DETAILS.md).
+
+Format 1 is stricter than before. A replica refuses a data or bulk record whose position is
+not the applied position plus one, and a record that names another branch than main.
 
 ## Provenance
 

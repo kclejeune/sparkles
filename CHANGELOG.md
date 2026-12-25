@@ -1030,6 +1030,14 @@
   helpers across bindings, mirrored lints, consolidated workspace dependency pins, added
   crate repository metadata, pruned unused dependencies, removed the legacy incremental
   shim and cleaned up `ReasonOptions` docs and `Debug` formatting.
+- **Replication stream continuity and ordered-stream groundwork (F10 Phase 2b-0).** A
+  replica now refuses a format 1 data or bulk record whose `streamPos` skips a position or
+  whose branch is not main, and `Store::apply_replicated` positions new commits after a
+  cursor that settings records have moved. Added the format 2 record codec with
+  `term-start`, the family commit sequencer, the `family.log` journal, the version 4 WAL
+  transaction codec, the recovery of a family's order and a placement for every registered
+  file. No store selects the new formats, and this release refuses dataset reader 22 and
+  `wal.log` version 4.
 
 ### Query page
 
