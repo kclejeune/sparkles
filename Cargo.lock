@@ -5946,6 +5946,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkles-cypher"
+version = "0.1.0"
+dependencies = [
+ "oxrdf",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sparesults",
+ "spargebra",
+ "sparkles-core",
+ "tempfile",
+]
+
+[[package]]
 name = "sparkles-embed"
 version = "0.1.0"
 dependencies = [

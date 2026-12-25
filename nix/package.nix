@@ -15,7 +15,7 @@
 #      in the cache.
 #   2. `depsEngine` (`sparkles-deps-engine`): builds on `depsFoundation` and compiles
 #      `sparkles-core`, its satellites (`mapping`, `schema`, `incremental`, `reasoner`,
-#      `shacl`, `shex`, `graphql`, `backup`), and the `sparkles` facade, keeping
+#      `shacl`, `shex`, `graphql`, `cypher`, `backup`), and the `sparkles` facade, keeping
 #      `sparkles-runtime`, `sparkles-http`, `sparkles-mcp`, `sparkles-assist`, and `sparkles-server`
 #      stubbed. Editing the server crates hits Layers 0, 1, and 2 in the cache.
 #   3. `sparkles-cli` (`bin`): builds on `depsEngine`, compiling `sparkles-runtime`,

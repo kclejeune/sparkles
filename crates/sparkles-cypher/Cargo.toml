@@ -1,0 +1,22 @@
+[package]
+name = "sparkles-cypher"
+description = "Read-only openCypher adapter for Sparkles datasets (spec F01)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sparkles-core.workspace = true
+oxrdf.workspace = true
+sparesults.workspace = true
+spargebra.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

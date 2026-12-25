@@ -188,6 +188,7 @@ let
     "sparkles-incremental"
     "sparkles-backup"
     "sparkles-graphql"
+    "sparkles-cypher"
     "sparkles-shacl"
     "sparkles-shex"
     "sparkles-reasoner"
