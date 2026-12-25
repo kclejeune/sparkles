@@ -1178,8 +1178,29 @@ design remains part of its original record.
 
 ## Outcome
 
-The GraphQL adapter, schema configuration, schema drafts, generated mutations and the web UI's GraphQL page are available. HTTP GraphQL responses serialize wire output once under a shared byte grant while preserving partial errors (`dc9c49cda`). Seeded child execution, bounded per-parent windows and persisted queries are tracked under item 37.
+The GraphQL adapter, schema configuration, schema drafts, generated mutations and the web UI's GraphQL page are available. HTTP GraphQL responses serialize wire output once under a shared byte grant while preserving partial errors (`dc9c49cda`).
 
-See the [delivery record](OUTCOME.md#outcome) for implementation departures,
-validation, measurements and the detailed follow-ups. The [landing page](README.md)
-owns the current delivery status.
+Phase 2 (§14.2) is available, and its benchmark has not run.
+
+- **Seeded execution.** A child group starts from its parents as engine ids of the
+  request's snapshot, through `QueryOptions::seed`, and blank node parents need no branch
+  of their own. The explained text still lists the parents as terms.
+- **Windows per parent.** `first`, `last` and `offset` of a nested list are part of the
+  group's query, which the engine evaluates as one batched top-k per parent. The number of
+  rows a group returns is bounded by the parents times the window. The rows and the memory
+  of the windows count against the request's budgets. Groups under query-time reasoning
+  read whole lists and are cut afterwards.
+- **Nested connections.** Each list of nodes has a field `<name>Connection` with `edges`,
+  `nodes`, `pageInfo` and a `totalCount` per parent. A cursor names its parent, field,
+  arguments, position and commit.
+- **Stored queries.** C16's catalog holds GraphQL documents, which run by name on both
+  routes, in the CLI and as MCP tools. `persistedOnly` admits the definitions that the
+  whole dataset sees. A schema change that breaks one is refused unless it is forced.
+  Automatic persisted queries remain rejected, as §11 decides.
+
+Subscriptions stay deferred until a workload asks for them. The timing of the seeded
+windows and the follow-ups of the UI are tracked under item 37.
+
+See the [delivery record](OUTCOME.md#phase-2-seeded-windows-nested-connections-and-stored-queries)
+for implementation departures, validation, measurements and the detailed follow-ups. The
+[landing page](README.md) owns the current delivery status.

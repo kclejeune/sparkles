@@ -2477,7 +2477,27 @@ without `first` or `last`) and `--graphql-max-first` (1,000).
 The caller's graph view, protections of triples, budgets and rate limits apply as on
 `/{ds}/sparql`, and a grant can be limited to the `graphql` endpoint. Pages of a
 connection read the commit of their cursor, so they stay consistent while the data
-changes. [API.md](API.md#graphql) describes the directives, the generated schema, the
+changes.
+
+A list of nodes has a connection form of its own, with a count and cursors per parent.
+
+```graphql
+{ allPerson(first: 10) { nodes { name knowsConnection(first: 3) { totalCount nodes { name } pageInfo { endCursor hasNextPage } } } } }
+```
+
+A reviewed document is stored under a name and runs by that name.
+
+```bash
+echo 'query($name: String!) { allPerson(filter: { name: { eq: $name } }) { nodes { id } } }' > named.graphql
+sparkles queries put --loc db PeopleNamed --query named.graphql --graphql --description "People with a name"
+sparkles queries run --loc db PeopleNamed --set name=Ann
+curl 'localhost:3030/books/queries/PeopleNamed?name=Ann'
+```
+
+Setting `persistedOnly` to `true` in the configuration limits callers without `admin` to
+these stored queries. `schema put` and `schema delete` refuse a change that would break a
+stored query and name it, and `--force` makes the change anyway.
+[API.md](API.md#graphql) describes the directives, the generated schema, the
 filters and the errors.
 
 A schema serves queries only until its configuration has `mutations`. The configuration
@@ -5873,7 +5893,8 @@ of queries, [reuse the reported commit](#attach-schema-and-query-resources).
   object and graph. It answers when a fact changed and who changed it.
 * `graphql_query` runs read-only GraphQL on a dataset with a GraphQL schema installed.
   Called without a query, it returns the API schema to write queries against. It is
-  listed only while such a dataset exists.
+  listed only while such a dataset exists. A dataset whose schema sets `persistedOnly`
+  runs only the tools of its stored GraphQL queries for a caller without `admin`.
 * `draft_shapes` drafts SHACL shapes or a ShEx schema from the data, with the number of
   instances each constraint would exclude.
 * `diff_schema` lists the classes and predicates that changed between two commits or

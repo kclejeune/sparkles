@@ -1,8 +1,12 @@
 # C03: GraphQL adapter
 
-> **Status:** implemented in part (Phase 1)
+> **Status:** implemented in part (Phases 1 and 2, without the benchmark)
 
-The GraphQL adapter, schema configuration, schema drafts, generated mutations and the web UI's [GraphQL page](../../visualization/explore-and-query.md#graphql-page) are available. Seeded child execution, bounded per-parent windows and persisted queries are tracked under item 37.
+The GraphQL adapter, schema configuration, schema drafts, generated mutations, seeded
+child execution with a window per parent, nested connections, stored GraphQL queries,
+`persistedOnly` and the web UI's
+[GraphQL page](../../visualization/explore-and-query.md#graphql-page) are available. The
+benchmark of the seeded windows is tracked under item 37.
 
 ## Documents
 

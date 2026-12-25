@@ -64,7 +64,8 @@ Install an SDL schema with RDF mapping directives at `/$/graphql/{ds}` or via
 commit under caller grants, enforcing depth and node budgets with introspection,
 boolean filters and cursor pagination ([API.md](../API.md#graphql)). A schema can
 enable [mutations](../API.md#graphql-mutations), which run as one validated write per
-request. The web UI's [GraphQL page](../visualization/explore-and-query.md#graphql-page)
+request. [Stored GraphQL queries](../API.md#stored-graphql-queries) run by name, and
+`persistedOnly` limits readers to them. The web UI's [GraphQL page](../visualization/explore-and-query.md#graphql-page)
 runs requests and edits the schema.
 
 ### Stored queries

@@ -26,6 +26,22 @@
   beside an identity. Such a combination is refused when an ordinary repository is opened
   instead of when the options are checked.
 
+### GraphQL Phase 2
+
+- **Windows per parent.** Child queries of a GraphQL request start from their parents as
+  engine ids, and `first`, `last` and `offset` of a nested list are applied per parent by
+  the engine. `QueryOptions` has a new public field `seed`. The batched `LATERAL` top-k
+  also accepts bodies with grouping and optional parts.
+- **Nested connections.** Every list of nodes has a `<name>Connection` field with
+  `totalCount`, `pageInfo` and cursors per parent.
+- **Stored GraphQL queries.** A stored query with `language: "graphql"` holds a document,
+  runs by name at `/{ds}/queries/{name}` and through `extensions.sparkles.storedQuery`, and
+  is an MCP tool. `persistedOnly` limits callers without `admin` to them. A schema change
+  that breaks one answers `409` unless `force=true`. `persistedOnly` also covers mutations.
+  `queries.json` with a GraphQL definition has format 4 and `graphql.json` with
+  `persistedOnly` has format 3, which earlier releases refuse. The schema editor of the web
+  UI has a **Stored queries only** setting. `stored::Definition` has the new public fields `language` and
+  `operation_name`, and `stored::Kind` the variant `Graphql`.
 ### Read-only openCypher
 
 - Added `GET` and `POST /{ds}/cypher` and `sparkles cypher`, which run read-only openCypher

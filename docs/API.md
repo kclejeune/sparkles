@@ -5236,8 +5236,10 @@ growing the write-ahead log.
 
 A dataset can keep [named SPARQL queries and updates](specs/C16-stored-queries.md) with typed parameters. Clients run
 them by name, and the MCP server offers each one as a tool. The definitions are kept in
-the database directory as `queries.json` (format 3), which backups and clones include. An
-in-memory dataset keeps them in memory.
+the database directory as `queries.json`, which backups and clones include. The file has
+format 3, or format 4 when a kept version is a [GraphQL query](#stored-graphql-queries),
+and a release that does not know format 4 refuses it. An in-memory dataset keeps the
+definitions in memory.
 
 ```json
 {
@@ -5250,7 +5252,8 @@ in-memory dataset keeps them in memory.
 
 | Field | Meaning |
 |---|---|
-| `query` | One SPARQL query (`SELECT`, `ASK`, `CONSTRUCT` or `DESCRIBE`) or, with `kind: "update"`, one SPARQL Update request. |
+| `query` | One SPARQL query (`SELECT`, `ASK`, `CONSTRUCT` or `DESCRIBE`) or, with `kind: "update"`, one SPARQL Update request. With `language: "graphql"`, a GraphQL document. |
+| `language` | `"sparql"` (the default) or `"graphql"` for a [stored GraphQL query](#stored-graphql-queries), which may also have `operationName`. |
 | `kind` | `"query"` (default) or `"update"`. |
 | `description` | Shown in listings, in the UI and as the MCP tool's description. |
 | `parameters` | The parameters by variable name, without `?`. |
@@ -5299,7 +5302,7 @@ from `[A-Za-z0-9_-]` and starts with a letter or digit.
 
 | Method | Path | Needs | Description |
 |---|---|---|---|
-| GET | `/$/queries/{ds}` | `read` | `{dataset, queries: [...]}`: each definition the caller may see, without its text, with `name`, `kind` and `version`. |
+| GET | `/$/queries/{ds}` | `read` | `{dataset, queries: [...]}`: each SPARQL definition the caller may see, without its text, with `name`, `kind` and `version`. `graphql` lists the GraphQL definitions when there are any, with `language` in place of `kind`. |
 | GET | `/$/queries/{ds}/{name}` | `read` | The definition with `name`, `dataset`, `kind` and `version`. `?version=N` reads an older version while it is kept and the caller may see it. `ETag: "v<N>"`. |
 | GET | `/$/queries/{ds}/{name}/versions` | `read` | The kept versions the caller may see, newest first. |
 | PUT | `/$/queries/{ds}/{name}` | `read` through `query`, `admin` for a dataset-visible definition or an update | Stores the JSON definition as the next version. The body may also carry `message`, or the request a `Sparkles-Commit-Message` header. `201` for a new query and `200` otherwise, with `changed: false` when the definition was already current. A `GET` answer can be sent back as is. |
@@ -6078,6 +6081,8 @@ its page was read at, and a request with a cursor reads that commit, so pages do
 while the data changes. A cursor of a commit that is no longer readable is
 `CURSOR_EXPIRED`. Multi-valued object fields take `filter`, `orderBy`, `first` and
 `offset`, and multi-valued value fields take `first`, `offset` and `orderBy: ASC|DESC`.
+Every multi-valued object field whose values are nodes of a type also has a connection
+form, described under [nested connections](#nested-connections).
 String fields take `lang: ["fr", "en"]`, which returns the values of the first range that
 has any.
 
@@ -6095,12 +6100,12 @@ takes `NAME_ASC`, `AGE_DESC` and so on for single-valued value fields, and `ID_A
 
 | Method | Path | Needs | Description |
 |---|---|---|---|
-| GET, POST | `/{ds}/graphql` | `read` through the `graphql` endpoint | Runs a document. `POST` takes `application/json` with `query`, `operationName` and `variables`, or the document as `application/graphql`. `GET` takes the same parameters in the query string and runs queries only. |
+| GET, POST | `/{ds}/graphql` | `read` through the `graphql` endpoint | Runs a document. `POST` takes `application/json` with `query`, `operationName`, `variables` and `extensions`, or the document as `application/graphql`. `GET` takes the same parameters in the query string and runs queries only. `extensions.sparkles.storedQuery` names a [stored query](#stored-graphql-queries) in place of `query`. |
 | GET | `/{ds}/graphql/schema` | `read` through the `graphql` endpoint | The API schema as SDL. |
 | GET | `/$/graphql/{ds}` | `read` | The configuration with its version. `?version=N` reads a kept one. `ETag: "v<N>"`. |
 | GET | `/$/graphql/{ds}/versions` | `read` | The kept versions, newest first. |
-| PUT | `/$/graphql/{ds}` | `admin` | Installs a configuration as the next version. `201` for the first one, `200` otherwise, with `changed` and `warnings`. A body of `application/graphql` replaces the SDL and keeps the other fields. `If-Match` and `If-None-Match: *` apply. An invalid schema is `400` with each error and its line. |
-| DELETE | `/$/graphql/{ds}` | `admin` | Removes the configuration and its versions (`204`). |
+| PUT | `/$/graphql/{ds}` | `admin` | Installs a configuration as the next version. `201` for the first one, `200` otherwise, with `changed` and `warnings`. A body of `application/graphql` replaces the SDL and keeps the other fields. `If-Match` and `If-None-Match: *` apply. An invalid schema is `400` with each error and its line. A schema that breaks stored GraphQL queries is `409` and names them, unless `force=true`. |
+| DELETE | `/$/graphql/{ds}` | `admin` | Removes the configuration and its versions (`204`). While stored GraphQL queries fit the schema this is `409`, unless `force=true`. |
 | GET | `/$/graphql/{ds}/draft` | `read` | A drafted mapping schema as SDL, or with `format=json` its decisions. `source=shapes` drafts from the write-time guard's SHACL shapes or the graph `shapesGraph`, and `source=observed` from the shapes the data supports, with `support`, `graph`, `class` and `minInstances`. A caller that may not read every shapes graph of the guard gets the answer of a dataset without a guard. Nothing is installed. |
 
 The configuration is kept in the database directory as `graphql.json`, which backups and
@@ -6115,6 +6120,7 @@ installs the schema there.
   "reasoning": null,
   "introspection": true,
   "mutations": null,
+  "persistedOnly": false,
   "limits": { "maxDepth": 12, "maxNodes": 100000, "defaultFirst": 100, "maxFirst": 1000 }
 }
 ```
@@ -6122,10 +6128,12 @@ installs the schema there.
 `dataGraph` is `"default"`, `"union"` or a list of graph IRIs, and every query of the
 adapter reads it, as the caller's view allows. `reasoning` fixes whether the inferred
 graph is read, and `null` follows the SPARQL endpoint. `introspection: false` refuses
-`__schema` and `__type` to callers without `admin`. `mutations` is `{}` to enable
-[mutations](#graphql-mutations), with an optional `graph`, and `null` leaves the schema
-without them. A file in which some kept version enables mutations is written as format 2,
-which releases that know only format 1 refuse to open. `limits` may lower the server's
+`__schema` and `__type` to callers without `admin`. `persistedOnly: true` limits those
+callers to [stored queries](#stored-graphql-queries), which also refuses their mutations.
+`mutations` is `{}` to enable [mutations](#graphql-mutations), with an optional `graph`,
+and `null` leaves the schema without them. A file in which some kept version enables
+mutations is written as format 2, and one in which some kept version sets `persistedOnly`
+as format 3. Releases that do not know the format refuse to open it. `limits` may lower the server's
 `--graphql-max-depth`, `--graphql-max-nodes`, `--graphql-default-first` and
 `--graphql-max-first`. Each version records the same metadata as a stored query, and the
 last 20 are kept.
@@ -6149,12 +6157,15 @@ response is `application/graphql-response+json` when the client accepts it, and
 | The timeout | `408` | `408` |
 | Cancelled | `503` | `503` |
 | A mutation the store or the server refused ([mutations](#graphql-mutations)) | its own status | the same |
+| A document refused by `persistedOnly` | `422` | `200` |
+| A stored query that does not fit the installed schema | `409` | `409` |
 | No such dataset, or no schema installed | `404` | `404` |
 
 The errors carry `extensions.code`: `GRAPHQL_PARSE_FAILED`, `GRAPHQL_VALIDATION_FAILED`,
 `BAD_USER_INPUT`, `QUERY_TOO_COMPLEX` (with `limit`, `estimate` and `path`),
 `CURSOR_INVALID`, `CURSOR_EXPIRED`, `BUDGET_EXCEEDED` (with `budget`, `limit` and
-`requested`), `TIMEOUT`, and the field errors `MULTIPLE_VALUES`, `MISSING_VALUE`,
+`requested`), `TIMEOUT`, `PERSISTED_QUERY_REQUIRED`, `STORED_QUERY_INVALID` (with
+`storedQuery`), and the field errors `MULTIPLE_VALUES`, `MISSING_VALUE`,
 `INVALID_VALUE` and `UNRESOLVED_TYPE`. An unexpected failure has the code
 `INTERNAL_SERVER_ERROR` with `requestId`, and its message is
 [fixed](#internal-errors). A field error nulls the field, and the null
@@ -6171,6 +6182,103 @@ below 0 are `BAD_USER_INPUT`. Introspection does not count against depth or node
 fetch groups of a request share one deadline and one count of rows produced
 (`--max-rows-produced`), and the response counts against `--max-result-mb`.
 
+### Nested connections
+
+A multi-valued object field such as `knows: [Person!]!` has a second form in the API
+schema, `knowsConnection(filter:, orderBy:, first:, after:, last:, before:, offset:):
+PersonConnection!`, with the same `edges`, `nodes`, `pageInfo` and `totalCount` as a
+collection. `totalCount` counts the parent's nodes that match the filter. A mapping
+schema that declares a field of that name itself keeps its own field, and the connection
+form of the list is then left out.
+
+```graphql
+{
+  allPerson(first: 20) {
+    nodes {
+      name
+      knowsConnection(first: 5, orderBy: [NAME_ASC]) {
+        totalCount
+        nodes { name }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+```
+
+The next page of one person is a lookup of that person with the cursor, as in
+`person(id: $id) { knowsConnection(first: 5, orderBy: [NAME_ASC], after: $cursor) { … } }`.
+A nested cursor names the parent, the field with its filter and order, the position and
+the commit. A cursor used under another parent, field, filter or order is
+`CURSOR_INVALID`, and so is any nested cursor in a [mutation](#graphql-mutations). The
+order ends in `ID_ASC`, so the pages of one commit are exact and do not overlap.
+`hasPreviousPage` is true for any page with an `offset`, even past the end of the list.
+
+A list holds the values of the edges that the caller may read, as SPARQL returns them. A
+visible edge therefore names its node even when the node's own triples are hidden. The
+node's fields are then null, and a filter on them does not match it or count it.
+
+The nodes of a whole level are read by one query, which starts from the parents as
+internal ids of the snapshot. `first`, `last` and `offset` of a nested list or connection
+are a window per parent that the engine applies, so `allPerson(first: 1000) { nodes {
+knows(first: 10) { name } } }` produces at most 10,000 `knows` rows, however many people
+each person knows. A connection reads one row more per parent when it needs
+`hasNextPage`, and `totalCount` adds one grouped query per level. The rows and the memory of
+every window count against the budgets of the request. The engine still reads every edge
+of each parent to find the window. Under query-time reasoning the lists are read whole and
+cut afterwards. A single-valued object field reads all of its values, since a second one is an error.
+
+### Stored GraphQL queries
+
+A [stored query](#stored-queries) with `language: "graphql"` holds a GraphQL document. It
+has the versions, visibility, permissions and routes of the other stored queries.
+
+```json
+{
+  "language": "graphql",
+  "document": "query PeopleNamed($name: String!) { allPerson(filter: { name: { eq: $name } }) { nodes { id name } } }",
+  "operationName": "PeopleNamed",
+  "description": "People with a given name"
+}
+```
+
+`document` is another name of `query`, which reads return. Reads have `language` and no
+`kind`, since `kind` gives the SPARQL form. `operationName` picks the
+operation of a document with several. The parameters are the operation's variables, with
+their GraphQL types and defaults, so the definition has no `parameters` and no `results`.
+It takes no `preconditions`, `review` or `metric`, and its document may not hold a
+[mutation](#graphql-mutations).
+A variable may not have the name of a request parameter of a run, which adds `branch`,
+`explain`, `extensions`, `operationName` and `variables` to the reserved names of stored
+queries.
+
+A `PUT` validates the document against the installed schema. An invalid document is `400`,
+and a dataset without a schema answers `409`. Installing a schema that a stored query no
+longer fits, or removing the schema, answers `409` with the names of the queries. With
+`force=true` the change is made, and each run of such a query answers `409` with
+`STORED_QUERY_INVALID` until the query or the schema changes again. A query that was
+already broken does not hold a change back.
+
+There are two ways to run one. Both need `read` through the `graphql` endpoint, answer
+with a GraphQL response and send `Sparkles-Query-Version` and `Sparkles-Query-Digest`.
+
+* `GET` or `POST /{ds}/queries/{name}` takes the variables from the query string, a form
+  body or a JSON body. Text values take the types of their variables, and a list
+  repeats its name. A variable of an input object type takes its JSON text.
+* `/{ds}/graphql` takes `"extensions": { "sparkles": { "storedQuery": "PeopleNamed" } }`
+  and `variables` in place of `query`. A request with both a document and a stored query is
+  `400`, and an unknown or hidden name is `404`.
+
+With `persistedOnly: true` in the configuration, `/{ds}/graphql` refuses the documents of
+callers without `admin` with `PERSISTED_QUERY_REQUIRED`, mutations included. The stored
+queries that the whole dataset sees still run, by either route. A private stored query is
+refused as well, because any reader can store one. The admin routes of stored queries are therefore the
+allowlist: only a caller with `admin` adds to it. Apollo's automatic persisted queries are
+not supported, because they store any document that a client sends. A request with their
+`persistedQuery` extension and no document is `400`.
+
+### Access and tools
+
 **Access.** GraphQL requests belong to the endpoint `graphql` of grants. A grant whose
 `endpoints` list `query` covers `graphql` as well, and one that lists only `graphql` lets an
 application read through its schema without reaching `/{ds}/sparql`. Every fetch group
@@ -6182,7 +6290,10 @@ document hash and the number of groups, and are counted in the histogram
 
 `sparkles graphql --loc DB run|schema get|put|delete|versions|draft` runs documents and
 manages the configuration of a database directory (see [Usage](USAGE.md#graphql)). The
-Rust API is the crate `sparkles-graphql`.
+Rust API is the crate `sparkles-graphql`. The MCP server offers `graphql_query` and a tool
+per stored GraphQL query, whose input schema maps `Int` to `integer`, `Float` to
+`number`, `Boolean` to `boolean`, enums to `enum`, input objects to objects, lists to
+arrays and the other scalars to `string`.
 
 ### GraphQL mutations
 

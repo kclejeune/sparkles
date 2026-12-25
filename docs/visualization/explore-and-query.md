@@ -58,7 +58,8 @@ its own configuration, and a new branch starts without one.
   and downloads the SDL. A query or mutation field can be opened in the playground as a
   starting document.
 - **Configuration** shows the mapping schema, the graphs read, the limits, whether
-  mutations are generated, and the kept versions. Changing it needs admin access. An
+  mutations are generated, whether readers may run only
+  [stored queries](../API.md#stored-graphql-queries), and the kept versions. Changing it needs admin access. An
   admin can draft a schema from shapes or data, edit it and save it. **Draft options**
   choose the shapes graph, or the graph, classes, fewest instances, support and inferences
   of a draft from data. A save is refused when another version was installed since the form

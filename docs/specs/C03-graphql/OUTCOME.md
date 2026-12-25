@@ -245,11 +245,80 @@ read predicates. [F13](../F13-incremental-views-and-provenance.md)'s live querie
 incremental form: a subscription compiles its groups to F13 views and sends the
 changed nodes. It is built on F13 rather than as a re-run loop.
 
+### Phase 2: seeded windows, nested connections and stored queries
+
+Delivered on 2026-12-25 under item 37. Subscriptions stay deferred.
+
+- `sparql::Seed` in `sparkles-core` is a list of distinct ids with the snapshot they
+  belong to. `QueryOptions::seed` binds one variable to it as a leaf of known size, and a
+  seed of another snapshot is refused. The parent's ids come from its group's result and
+  are never decoded for the child query.
+- The window per parent is not a new `TopKPerGroup` node. A child query is written as
+  `LATERAL { SELECT … ORDER BY … OFFSET … LIMIT … }` over the seed, and the engine's
+  existing batched top-k for `LATERAL` runs it. That kernel gained bodies with grouping
+  and optional parts, which the order keys of §7.2 need, so a SPARQL query of the same
+  shape gains from it too. The explained text is the SPARQL query that runs.
+- `last` without `first` or a cursor reads the opposite order from its start, so it needs
+  no count. A window whose positions or flags need the count runs the count group first.
+- A group under query-time reasoning passes its parents as terms and reads whole lists,
+  which are cut afterwards. Under RDFS on read the parents are terms as well, and the
+  window reads distinct nodes, because one statement may have two derivations there.
+- A single-valued object field has no window. The number of its values decides between an
+  answer and `MULTIPLE_VALUES`, whose message counts them, and the budgets bound it.
+- Aliases of one field with the same filter and order share a group, which reads the
+  longest window among them.
+- A nested cursor holds the parent's id as a term next to the hash of §5.4, so a cursor of
+  another parent is `CURSOR_INVALID`. A cursor holds nothing about hidden nodes, and a
+  reader with a narrower view gets a page of its own view.
+- Stored definitions gained `language`, `operationName` and the alias `document`.
+  `queries.json` is written as format 4 only when a kept version is GraphQL, and
+  `graphql.json` as format 3 only when a kept version sets `persistedOnly`, so a dataset
+  that uses neither stays readable by the releases that knew formats 3 and 2.
+- A stored GraphQL query holds no mutation, and takes none of the preconditions, reviews
+  and metrics of C16. `persistedOnly` refuses the mutations of callers without `admin`,
+  because a mutation is a document that no admin stored.
+- The selection of a mutation may use nested connections, but not their `after` and
+  `before`. The result is read at the commit that the mutation makes, so no cursor of that
+  commit exists. Such a document is refused before it writes.
+- The schema editor of the web UI edits `persistedOnly`, so saving its form keeps the setting.
+- `persistedOnly` admits the stored queries that the whole dataset sees, and only an admin
+  stores those. A reader may store private queries (C16), so a private one does not count
+  as reviewed. This departs from the text of §11, which does not name private queries.
+- A read of a GraphQL definition has `language` and no `kind`, and a listing holds the
+  GraphQL definitions in `graphql`, apart from `queries`. A client written for SPARQL
+  definitions therefore finds the kinds it knows in `queries`.
+- `/{ds}/queries/{name}` admits a grant through any endpoint for `GET`, as it did for
+  `POST`. The handler then requires the endpoint of the definition's language, so a grant
+  of `graphql` alone runs a stored GraphQL query and no SPARQL one.
+- A definition that a forced change broke is not marked in the catalog. It is checked
+  against the installed schema when it runs, so installing a fitting schema repairs it.
+- The CLI has `queries put --graphql [--operation NAME]`, and `graphql schema put` and
+  `schema delete` have `--force`. The facade has `GraphQl::run_stored`, `put_with` and
+  `reset_with`.
+- A branch keeps its own `graphql.json` and `queries.json`, so its stored queries are
+  checked against its own schema.
+
+**Tests.** A second differential test builds random graphs, filters, orders and windows,
+and compares nested lists, nested connections with their counts and flags, and the pages of
+each parent in both directions with SPARQL. A unit test checks every window over short
+lists against the slicing algorithm of the Cursor Connections specification. The row bound
+of the acceptance above is a test: 1,000 people with 40 edges each and `knows(first: 10)`
+return 10,000 rows from the child group. Other tests cover the row and memory budgets
+inside nested groups, cursors of another parent or field, blank nodes and statements
+derived twice. The server's tests cover A16, nested connections and counts under graph
+views and protections of triples, stored queries and `persistedOnly` for each kind of
+grant, private definitions, and a grant limited to branches. The MCP tests cover the tool
+of a stored query and its input schema.
+
+**Measurements.** No timing has been taken. The change bounds rows, and its effect on the
+page of 1,000 people above is not claimed until a benchmark worker has measured both
+commits. Item 37 keeps this measurement.
+
 ### Completion contract
 
-The UI and schema editor of Phase 2 are delivered. Roadmap item 37 covers seeded
-execution, per-parent windows, nested connections and persisted queries with their
-MCP controls. Verify invalidation after schema edits, stored-only refusal, caller
+Phase 2 is delivered, as the sections above record. Roadmap item 37 covers the timing of
+the seeded windows, a configuration that a new branch takes from its parent and the
+follow-ups of the UI. Verify invalidation after schema edits, stored-only refusal, caller
 visibility and the existing differential query tests. The top-k acceptance counter
 must bound rows produced per parent, rather than only slicing the assembled JSON.
 
