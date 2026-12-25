@@ -11,7 +11,7 @@ import { downloadFormats, resultLength } from './query-result';
 import type { CommitGraphPage } from './commit-graph';
 import type { GateVerdict } from './merge-gate';
 import { cloneBody, type CloneMethod, type CloneOptions } from './clone';
-import { confirmedUpload, mappingPart, tableParams } from './upload';
+import { confirmedUpload, mappingPart, patchType, tableParams } from './upload';
 import type { UploadDestination, UploadRevision } from './upload';
 
 export type DatasetType = 'persistent' | 'mem';
@@ -2009,9 +2009,28 @@ export type UploadResult = {
     triples: number;
     warnings?: string[];
   }[];
+  /** An RDF Patch that ended in `TA`, so it changed nothing. */
+  aborted?: boolean;
   /** The commit the upload produced (absent on servers that predate commits). */
   receipt?: Receipt;
 };
+
+/** The multipart body of an upload. */
+export function uploadForm(files: File[], graph?: string, mapping?: File | null): FormData {
+  const form = new FormData();
+  if (graph) form.append('graph', graph);
+  if (mapping) form.append(mappingPart(mapping.name), mapping, mapping.name);
+  for (const f of files) form.append('file', f, f.name);
+  return form;
+}
+
+/** An RDF Patch file under its media type, which the browser does not know. */
+export const patchBody = (file: File, type: string) =>
+  new File([file], file.name, { type, lastModified: file.lastModified });
+
+/** The condition that a patch applies to one head of one branch. */
+export const patchExpect = (branchId: string, head: number) =>
+  `expect=${enc(`urn:uuid:${branchId}#commit:${head}`)}`;
 
 /**
  * A write on the condition that the branch is still at the reviewed head, whose receipt
@@ -2062,6 +2081,23 @@ export const replaceDataset = (
     signal,
   });
 
+/** Apply one RDF Patch file only while the branch is at the reviewed head. */
+export function uploadPatch(
+  ds: string,
+  file: File,
+  revision: UploadRevision,
+  signal?: AbortSignal,
+): Promise<UploadResult> {
+  const type = patchType(file.name);
+  if (!type) throw new Error(`${file.name} is not an RDF Patch.`);
+  const expect = patchExpect(revision.branchId, revision.head);
+  return reviewedWrite(ds, revision, branchPath(`/${enc(ds)}/patch?receipt=true&${expect}`), {
+    method: 'POST',
+    body: patchBody(file, type),
+    signal,
+  });
+}
+
 /**
  * Reviewed uploads refuse redirects and report indeterminate progress. Other uploads
  * use XHR for byte progress. All request a receipt. `tables` maps the CSV and TSV
@@ -2087,11 +2123,7 @@ export async function upload(
 ): Promise<UploadResult | string> {
   const csrf = await csrfFor('POST');
   opts.signal?.throwIfAborted();
-  const form = new FormData();
-  if (opts.graph) form.append('graph', opts.graph);
-  const mapping = opts.tables?.mapping;
-  if (mapping) form.append(mappingPart(mapping.name), mapping, mapping.name);
-  for (const f of files) form.append('file', f, f.name);
+  const form = uploadForm(files, opts.graph, opts.tables?.mapping);
   let params = opts.tables ? tableParams(opts.tables) : '';
   if (opts.dryRun) params = params ? `${params}&dryRun=true` : 'dryRun=true';
   const url = branchPath(`/${enc(ds)}/upload?receipt=true${params ? `&${params}` : ''}`);

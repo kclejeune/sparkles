@@ -1,5 +1,6 @@
-// RDF Patch stand-in for visual shape authoring. Real-server tests cover the actual
-// patch parser and stored blank identities; this mock preserves the same request flow.
+// RDF Patch stand-in for visual shape authoring and patch uploads. Real-server tests cover
+// the actual patch parser and stored blank identities; this mock preserves the same request
+// flow.
 import { randomUUID } from 'node:crypto';
 import ox from 'oxigraph';
 
@@ -8,18 +9,28 @@ export function handleShapePatch(
   res,
   ds,
   p,
-  { send, fail, headCommit, commitWrite, quadSet, overlaySummary, commitMessageOf },
+  {
+    send,
+    fail,
+    headCommit,
+    commitWrite,
+    quadSet,
+    overlaySummary,
+    commitMessageOf,
+    commitHeaders,
+    ifMatchFails,
+    sendPreview,
+    dry,
+  },
 ) {
   const body = String(p.get('__body') ?? '');
   const prev = /^H prev <urn:uuid:([^#>]+)#commit:(\d+)> \.$/m.exec(body);
   const head = headCommit(ds).seq;
-  const dry = p.get('dryRun') === 'true';
   const expected = `urn:uuid:${ds.branchId ?? ds.id}#commit:${head}`;
   if (
     p.get('expect') !== expected ||
-    !prev ||
-    prev[1] !== (ds.branchId ?? ds.id) ||
-    Number(prev[2]) !== head
+    (prev && (prev[1] !== (ds.branchId ?? ds.id) || Number(prev[2]) !== head)) ||
+    ifMatchFails(req, ds)
   ) {
     return send(
       res,
@@ -35,6 +46,22 @@ export function handleShapePatch(
         : { error: 'The patch expects an older head.', code: 'prev-mismatch' },
     );
   }
+  if (/^TA \.$/m.test(body))
+    return send(
+      res,
+      200,
+      {
+        inserted: 0,
+        deleted: 0,
+        aborted: true,
+        dataset: ds.name,
+        datasetId: ds.id,
+        committed: false,
+        commit: headCommit(ds),
+      },
+      'application/json',
+      commitHeaders(ds),
+    );
   const candidate = new ox.Store(ds.store.match());
   const local = randomUUID().replaceAll('-', '');
   try {
@@ -75,40 +102,21 @@ export function handleShapePatch(
     added = after.filter((q) => !had.has(String(q)));
   const validation = overlaySummary(ds, candidate);
   const rejected = !!validation && ds.guard?.mode === 'reject' && validation.blocking > 0;
-  if (dry) {
-    const quad = (op) => (q) => ({
-      op,
-      subject: String(q.subject),
-      predicate: String(q.predicate),
-      object: String(q.object),
-      graph: q.graph.termType === 'DefaultGraph' ? null : String(q.graph),
-    });
-    const changes = [...removed.map(quad('-')), ...added.map(quad('+'))];
-    const limit = Number(p.get('changes') ?? 50);
-    return send(res, rejected ? 422 : 200, {
-      dryRun: true,
-      committed: false,
-      wouldCommit: !rejected && !!changes.length,
-      outcome: rejected ? 'rejected' : changes.length ? 'commit' : 'no-change',
-      head,
-      commit: { seq: head + 1, inserted: added.length, deleted: removed.length },
-      changes: {
-        total: changes.length,
-        limit,
-        truncated: changes.length > limit,
-        quads: changes.slice(0, limit),
-      },
-      ...(validation ? { validation } : {}),
-    });
-  }
+  if (dry) return sendPreview(res, ds, before, candidate, Number(p.get('changes') ?? 50));
   if (rejected) return fail(res, 422, 'The write-time guard rejected the patch.');
   const old = quadSet(ds);
   ds.store = candidate;
   const receipt = commitWrite(ds, 'patch', old, { message: commitMessageOf(req) });
-  return send(res, 200, {
-    inserted: added.length,
-    deleted: removed.length,
-    prevChecked: true,
-    ...receipt,
-  });
+  return send(
+    res,
+    200,
+    {
+      inserted: added.length,
+      deleted: removed.length,
+      prevChecked: !!prev,
+      ...receipt,
+    },
+    'application/json',
+    commitHeaders(ds, receipt.commit.seq),
+  );
 }

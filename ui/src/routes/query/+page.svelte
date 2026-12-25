@@ -66,6 +66,13 @@
   import { closeDraft, draftKey, readDrafts, type QTab } from '$lib/query-drafts';
   import { load, save } from '$lib/storage';
   import { rejectionReport } from '$lib/write-validation';
+  import {
+    applyUpdate,
+    branchRevision,
+    confirmedReceipt,
+    previewUpdate,
+    type Revision,
+  } from '$lib/validation-overlay';
   import GuardReportView from '$components/GuardReportView.svelte';
   import GraphView from '$components/GraphView.svelte';
   import LargeGraphView, { type LEdge, type LNode } from '$components/LargeGraphView.svelte';
@@ -81,6 +88,7 @@
   import ResultMap from '$components/ResultMap.svelte';
   import Modal from '$components/Modal.svelte';
   import LiveQuery from '$components/LiveQuery.svelte';
+  import ReviewedWrite from '$components/ReviewedWrite.svelte';
   let liveOpen = $state(false);
   import { rowExplanations, rowWhyContext } from '$lib/result-why';
   import ResultTable from '$components/ResultTable.svelte';
@@ -2078,7 +2086,54 @@
     values: Record<string, string>;
   };
 
-  async function run(source: 'editor' | 'history' | StoredRun) {
+  /** The text of a previewed update and the head it was previewed on. */
+  type ReviewedUpdate = { text: string; revision: Revision };
+
+  /** Make a previewed update while its branch is at the reviewed head. */
+  async function commitUpdate(
+    target: string,
+    { text, revision }: ReviewedUpdate,
+    signal: AbortSignal,
+  ): Promise<api.UpdateResult> {
+    const res = await applyUpdate(target, text, revision, undefined, signal);
+    const body = (await res.clone().json()) as api.UpdateResult;
+    const receipt = await confirmedReceipt(target, revision, res).catch(() => {
+      throw new Error(
+        'The update receipt could not be verified. Check the history before running it again.',
+      );
+    });
+    return {
+      inserted: body.inserted,
+      deleted: body.deleted,
+      operations: body.operations,
+      timing: body.timing,
+      receipt,
+    };
+  }
+
+  let updatePreview = $state.raw<{
+    context: typeof runContext;
+    ds: string;
+    target: string;
+    opener: HTMLElement;
+  } | null>(null);
+  $effect(() => {
+    // a preview belongs to one tab, branch and time
+    if (updatePreview && updatePreview.context !== runContext) updatePreview = null;
+  });
+
+  async function reviewUpdate(name: string, target: string, signal: AbortSignal) {
+    const tab = active;
+    if (app.queryAt) throw new Error('Updates always apply to the head. Clear the At field.');
+    await app.loadPrefixes(name);
+    await auth.ensure();
+    signal.throwIfAborted();
+    // the preview runs the text that Commit sends
+    withPrefixes(tab, tab.query, name);
+    return branchRevision(target, signal);
+  }
+
+  async function run(source: 'editor' | 'history' | StoredRun, reviewed?: ReviewedUpdate) {
     const stored = typeof source === 'object' ? source : undefined;
     const write = source === 'editor' && kind === 'UPDATE';
     const tabId = activeId;
@@ -2101,7 +2156,8 @@
       preparing !== draft ||
       draft.context !== runContext ||
       ((write || kind === 'UPDATE') && !isCurrentDraft(draft));
-    if (!stored) {
+    if (reviewed && draft.text !== reviewed.text) return;
+    if (!stored && !reviewed) {
       // A cancelled preparation must not claim or abort an in-flight result.
       preparing = draft;
       try {
@@ -2114,7 +2170,7 @@
         if (preparing === draft) preparing = undefined;
       }
     }
-    const text = stored ? draft.text : withPrefixes(tab, draft.text, dsName);
+    const text = stored || reviewed ? draft.text : withPrefixes(tab, draft.text, dsName);
     const k = stored?.kind ?? queryKind(text) ?? 'SELECT';
     if (k === 'UPDATE' && (!write || !mayWrite(dsName))) return;
     let at: string | undefined;
@@ -2214,7 +2270,9 @@
     };
     try {
       if (k === 'UPDATE') {
-        const result = await api.update(dsTarget, text, controller.signal);
+        const result = reviewed
+          ? await commitUpdate(dsTarget, reviewed, controller.signal)
+          : await api.update(dsTarget, text, controller.signal);
         const ms = performance.now() - started;
         // the update was applied either way; only the outcome display is ownership-bound
         delete app.vocab[dsName];
@@ -4147,6 +4205,17 @@
         {#if outcome?.status === 'running' && outcome.controller}
           <button class="btn sm danger" onclick={cancel}><Icon name="x" size={14} /> Cancel</button>
         {:else}
+          {#if kind === 'UPDATE'}
+            <button
+              class="btn sm"
+              disabled={!canRun('editor') || !!app.queryAt}
+              title="Show what the update would change before it is committed"
+              onclick={(e) => {
+                if (ds && target)
+                  updatePreview = { context: runContext, ds, target, opener: e.currentTarget };
+              }}><Icon name="eye" size={12} /> Preview</button
+            >
+          {/if}
           <button
             class="btn sm primary"
             onclick={() => runCommand('editor')}
@@ -5600,6 +5669,40 @@
     {/if}
   {/if}
 {/snippet}
+
+{#if updatePreview}
+  {#key updatePreview}
+    {@const { ds: name, target, opener } = updatePreview}
+    <ReviewedWrite
+      ds={target}
+      subject="Update of {active.title}"
+      input={active.query}
+      review={(signal) => reviewUpdate(name, target, signal)}
+      read={(revision, { changes, signal, entailments, profile }) =>
+        previewUpdate(
+          target,
+          active.query,
+          revision,
+          changes,
+          signal,
+          undefined,
+          undefined,
+          entailments,
+          profile,
+        )}
+      label="Commit update"
+      oncommit={(revision) => {
+        const text = active.query;
+        updatePreview = null;
+        void run('editor', { text, revision });
+      }}
+      canWrite={mayWrite(name)}
+      prefixes={app.prefixes(name)}
+      {opener}
+      onclose={() => (updatePreview = null)}
+    />
+  {/key}
+{/if}
 
 <Modal bind:open={liveOpen} title="Live results on main" width={800}>
   {#if ds}{#key JSON.stringify([ds, activeId, active.query])}<LiveQuery

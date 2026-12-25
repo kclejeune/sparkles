@@ -4,11 +4,16 @@
   // own, so that a refused comparison does not take the preview with it.
   import type { WritePreview } from '$lib/validation-overlay';
   import type { WriteOpts } from '$lib/ontology';
-  import { failureOf, type ConsequenceReport, type PreviewRead } from '$lib/consequences';
+  import {
+    failureOf,
+    type ConsequenceReport,
+    type Failure,
+    type PreviewRead,
+  } from '$lib/consequences';
   import { splitTarget } from '$lib/branches';
   import type { PrefixMap } from '$lib/rdf';
   import { onDestroy } from 'svelte';
-  import ConsequenceDrawer from './ConsequenceDrawer.svelte';
+  import ConsequenceDrawer, { type DrawerCommit } from './ConsequenceDrawer.svelte';
 
   type Extra = Pick<WriteOpts, 'changes' | 'entailments' | 'profile' | 'signal'>;
 
@@ -18,12 +23,14 @@
     branchId,
     preview,
     busy,
+    failure = null,
     run,
     canWrite = false,
     prefixes,
     opener,
     onrefresh,
     refreshLabel = 'Refresh the preview',
+    commit,
     onclose,
   }: {
     ds: string;
@@ -32,6 +39,8 @@
     branchId?: string;
     preview: WritePreview | null;
     busy: boolean;
+    /** Why there is no preview, for an editor that does not show it. */
+    failure?: Failure | null;
     /** The same dry run again with other listing or analysis options. */
     run: (extra: Extra) => Promise<WritePreview>;
     canWrite?: boolean;
@@ -39,6 +48,7 @@
     opener: HTMLElement | null;
     onrefresh: () => void;
     refreshLabel?: string;
+    commit?: DrawerCommit;
     onclose: () => void;
   } = $props();
 
@@ -104,6 +114,7 @@
 
   const facts = $derived.by<PreviewRead>(() => {
     if (busy || more.busy) return { busy: true, report: null };
+    if (failure) return { busy: false, report: null, failure };
     if (more.failure) return more;
     const report: ConsequenceReport | null = more.report ?? preview;
     return { busy: false, report };
@@ -126,5 +137,6 @@
     : undefined}
   {onrefresh}
   {refreshLabel}
+  {commit}
   {onclose}
 />

@@ -206,6 +206,19 @@ export function snapshotUpload(
   };
 }
 
+/** What a preview of the queue depends on, as a key that changes with any of it. */
+export function uploadInput(
+  queue: readonly UploadEntry[],
+  graph: string,
+  { base, key, mapping }: UploadTableOptions,
+): string {
+  const files = queue.filter(selectedForUpload);
+  const tables = files.some(({ file }) => tableKind(file.name))
+    ? [base?.trim(), key?.trim(), mapping && [mapping.name, mapping.size, mapping.lastModified]]
+    : null;
+  return JSON.stringify([files.map(({ id }) => id), graph.trim(), tables]);
+}
+
 export type UploadStage =
   | { kind: 'indeterminate' | 'waiting' }
   | { kind: 'sending'; percent: number }
@@ -261,6 +274,8 @@ export const UPLOAD_ACCEPT = [
   '.zst',
   '.br',
   '.lz4',
+  '.rdfp',
+  '.trp',
 ].join(',');
 
 const COMPRESSED = /\.(gz|zst|br|lz4)$/i;
@@ -270,6 +285,28 @@ export function tableKind(name: string): 'csv' | 'tsv' | null {
   const plain = name.replace(COMPRESSED, '');
   if (/\.csv$/i.test(plain)) return 'csv';
   if (/\.(tsv|tab)$/i.test(plain)) return 'tsv';
+  return null;
+}
+
+/** The media type of an RDF Patch, by the extensions Jena gives its text and Thrift forms. */
+export function patchType(name: string): string | null {
+  if (/\.rdfp$/i.test(name)) return 'application/rdf-patch';
+  if (/\.trp$/i.test(name)) return 'application/rdf-patch+thrift';
+  return null;
+}
+
+/** Why a queue with an RDF Patch cannot be sent, or null when it can. */
+export function patchProblem(
+  files: readonly { name: string }[],
+  graph: string,
+  destination: UploadDestination,
+): string | null {
+  if (!files.some((f) => patchType(f.name))) return null;
+  if (files.length > 1)
+    return 'An RDF Patch is applied in a commit of its own. Remove or skip the other files.';
+  if (graph.trim()) return 'An RDF Patch names its own graphs. Clear the target graph.';
+  if (destination === 'unreviewed')
+    return 'An RDF Patch needs a server that confirms conditional uploads.';
   return null;
 }
 

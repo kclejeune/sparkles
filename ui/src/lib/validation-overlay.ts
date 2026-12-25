@@ -540,7 +540,13 @@ function envelope(body: Record<string, string | string[] | undefined>) {
 
 /** Only the writer can check this condition atomically. Once sent, a write must
  * finish independently of the panel's abortable reads. */
-export function applyUpdate(ds: string, sparql: string, reviewed: Revision, graph?: string) {
+export function applyUpdate(
+  ds: string,
+  sparql: string,
+  reviewed: Revision,
+  graph?: string,
+  signal?: AbortSignal,
+) {
   return request(`/${enc(ds)}/update?receipt=true`, {
     method: 'POST',
     redirect: 'error',
@@ -550,6 +556,7 @@ export function applyUpdate(ds: string, sparql: string, reviewed: Revision, grap
       'If-Match': revisionTag(reviewed),
     },
     body: envelope({ applyUpdate: sparql, datasetId: reviewed.datasetId, graph }),
+    signal,
   });
 }
 
@@ -575,11 +582,18 @@ type UpdateReport = WritePreview & {
   precondition?: { status: string };
 };
 
-function validSummary({ changes, commit, wouldCommit, head }: UpdateReport, limit: number) {
+function validSummary(
+  { changes, commit, wouldCommit, head }: UpdateReport,
+  limit: number,
+  exact: boolean,
+) {
   if (!commit || !count(commit.inserted) || !count(commit.deleted)) return false;
-  if (!changes || !count(commit.seq)) return false;
+  if (!count(commit.seq)) return false;
   if (wouldCommit ? commit.parent !== head || commit.seq <= head : commit.seq !== head)
     return false;
+  // a preview that asks for no list gets none
+  if (!limit) return changes === undefined;
+  if (!changes) return false;
   const { quads, total, truncated } = changes;
   const partial = total > limit;
   if (
@@ -601,6 +615,8 @@ function validSummary({ changes, commit, wouldCommit, head }: UpdateReport, limi
     return false;
   // On a no-op the commit describes the inherited head, not the proposed changes.
   if (!wouldCommit) return total === 0;
+  // A bulk commit may count the quads it was given instead of the net changes.
+  if (!exact) return true;
   const added = quads.filter((q) => q.op === '+').length;
   return (
     commit.inserted + commit.deleted === total &&
@@ -622,43 +638,30 @@ function validGuard(guard: WritePreview['validation']) {
   );
 }
 
-/** A marked refusal is a report too. Apply support comes only from this response's
- * Accept-Post, never from the body or a previous preview. */
-export async function previewUpdate(
-  ds: string,
-  sparql: string,
-  expected: Revision,
-  changes = 20,
-  signal?: AbortSignal,
-  graph?: string,
-  focus?: Term,
-  /** Compare the inferences of the recorded program before and after the write. */
-  entailments = false,
-): Promise<{ report: WritePreview; canApply: boolean }> {
-  let headers: Headers;
-  let status: number;
-  let body: unknown;
+type PreviewAnswer = { headers: Headers; status: number; body: unknown };
+
+/** The answer to a dry run. A refusal marked as a dry run is an answer too. */
+export async function previewAnswer(send: () => Promise<Response>): Promise<PreviewAnswer> {
   try {
-    const analysis = entailments ? '&entailments=true' : '';
-    const res = await request(`/${enc(ds)}/update?changes=${changes}${analysis}`, {
-      method: 'POST',
-      redirect: 'error',
-      headers: { 'Content-Type': PREVIEW, Accept: 'application/json' },
-      body: envelope({ previewUpdate: sparql, graph, focus: focus ? [nodeArg(focus)] : undefined }),
-      signal,
-    });
-    headers = res.headers;
-    status = res.status;
-    body = await res.json();
+    const res = await send();
+    return { headers: res.headers, status: res.status, body: await res.json() };
   } catch (e) {
-    if (!(e instanceof ApiError)) throw e;
-    if (e.status === 415 || (e.status === 400 && /missing '?update'? parameter/i.test(e.message)))
-      throw new Error('This server does not support safe update previews.');
-    if (!e.headers || e.body?.dryRun !== true) throw e;
-    headers = e.headers;
-    status = e.status;
-    body = e.body;
+    if (!(e instanceof ApiError) || !e.headers || e.body?.dryRun !== true) throw e;
+    return { headers: e.headers, status: e.status, body: e.body };
   }
+}
+
+/**
+ * The report of a dry run against `expected`, once its markers, its identity and its counts
+ * agree with each other. `exact` holds the commit's counts to the listed changes.
+ */
+export function acceptPreview(
+  ds: string,
+  expected: Revision,
+  { headers, status, body }: PreviewAnswer,
+  limit: number,
+  exact = true,
+): WritePreview {
   const served = servingRevision(ds, headers);
   const report = body as UpdateReport;
   if (
@@ -686,13 +689,61 @@ export async function previewUpdate(
         (report.storage !== undefined && report.storage?.status !== 'fits') ||
         (report.precondition !== undefined && report.precondition?.status !== 'passed'))) ||
     !validGuard(report.validation) ||
-    !validSummary(report, changes) ||
-    (graph !== undefined &&
-      report.changes?.quads.some((q) => q.graph !== (graph === 'default' ? null : `<${graph}>`)))
+    !validSummary(report, limit, exact)
+  )
+    throw new Error('The server did not return a consistent update preview. Apply is disabled.');
+  return report;
+}
+
+/** Apply support comes only from this response's Accept-Post, never from the body or a
+ * previous preview. */
+export async function previewUpdate(
+  ds: string,
+  sparql: string,
+  expected: Revision,
+  changes = 20,
+  signal?: AbortSignal,
+  graph?: string,
+  focus?: Term,
+  /** Compare the inferences of the recorded program before and after the write. */
+  entailments = false,
+  /** The program to compare them under in place of the recorded one. */
+  profile?: string,
+): Promise<{ report: WritePreview; canApply: boolean }> {
+  let answer: PreviewAnswer;
+  try {
+    const analysis = entailments
+      ? `&entailments=true${profile ? `&profile=${enc(profile)}` : ''}`
+      : '';
+    answer = await previewAnswer(() =>
+      request(`/${enc(ds)}/update?changes=${changes}${analysis}`, {
+        method: 'POST',
+        redirect: 'error',
+        headers: { 'Content-Type': PREVIEW, Accept: 'application/json' },
+        body: envelope({
+          previewUpdate: sparql,
+          graph,
+          focus: focus ? [nodeArg(focus)] : undefined,
+        }),
+        signal,
+      }),
+    );
+  } catch (e) {
+    if (
+      e instanceof ApiError &&
+      (e.status === 415 || (e.status === 400 && /missing '?update'? parameter/i.test(e.message)))
+    )
+      throw new Error('This server does not support safe update previews.');
+    throw e;
+  }
+  const report = acceptPreview(ds, expected, answer, changes);
+  if (
+    graph !== undefined &&
+    report.changes?.quads.some((q) => q.graph !== (graph === 'default' ? null : `<${graph}>`))
   )
     throw new Error('The server did not return a consistent update preview. Apply is disabled.');
   const canApply =
-    headers
+    answer.headers
       .get('Accept-Post')
       ?.split(',')
       .some((type) => type.trim().toLowerCase() === APPLY) ?? false;

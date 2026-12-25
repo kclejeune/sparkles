@@ -13,6 +13,8 @@ import {
   loadStage,
   newRequestId,
   partialUpload,
+  patchProblem,
+  patchType,
   queueFiles,
   selectedForUpload,
   snapshotUpload,
@@ -212,7 +214,13 @@ class UploadDrafts {
     )
       return;
     const batch = snapshotUpload(draft.target, draft.queue, draft.graph, draft.tables, reviewed);
-    if (!batch.files.length || tableProblem(batch.files, draft.tables)) return;
+    if (
+      !batch.files.length ||
+      tableProblem(batch.files, draft.tables) ||
+      patchProblem(batch.files, draft.graph, reviewed)
+    )
+      return;
+    const patch = batch.files.find((file) => patchType(file.name));
     const baseKey = batch.tables ? draft.basePreferenceKey : null;
     if (baseKey) saveRaw(baseKey, batch.tables?.base?.trim() || null);
 
@@ -241,23 +249,27 @@ class UploadDrafts {
       if (current() && !controller.signal.aborted) draft.stage = loadStage(task);
     });
     try {
-      const res = await api.upload(batch.target, batch.files, {
-        revision: batch.destination,
-        graph: batch.graph,
-        tables: batch.tables,
-        requestId,
-        onProgress: (progress) => {
-          const sending = draft.stage?.kind === 'indeterminate' || draft.stage?.kind === 'sending';
-          if (current() && !controller.signal.aborted && sending) {
-            draft.stage = uploadStage(progress);
-          }
-        },
-        onUploadComplete: () => {
-          if (current() && !controller.signal.aborted && draft.stage?.kind !== 'loading')
-            draft.stage = { kind: 'waiting' };
-        },
-        signal: controller.signal,
-      });
+      const res =
+        patch && batch.destination !== 'unreviewed'
+          ? await api.uploadPatch(batch.target, patch, batch.destination, controller.signal)
+          : await api.upload(batch.target, batch.files, {
+              revision: batch.destination,
+              graph: batch.graph,
+              tables: batch.tables,
+              requestId,
+              onProgress: (progress) => {
+                const sending =
+                  draft.stage?.kind === 'indeterminate' || draft.stage?.kind === 'sending';
+                if (current() && !controller.signal.aborted && sending) {
+                  draft.stage = uploadStage(progress);
+                }
+              },
+              onUploadComplete: () => {
+                if (current() && !controller.signal.aborted && draft.stage?.kind !== 'loading')
+                  draft.stage = { kind: 'waiting' };
+              },
+              signal: controller.signal,
+            });
       if (!current()) return;
       const result = typeof res === 'object' ? res : {};
       const quads = result.quadCount ?? result.tripleCount ?? result.count;
@@ -274,6 +286,7 @@ class UploadDrafts {
       const rows = tables.reduce((sum, table) => sum + (table.rows ?? 0), 0);
       const summary = [
         receipt ? receiptSummary(receipt) : quads != null ? fmtCount(quads, 'quad') + ' added' : '',
+        result.aborted ? 'The patch aborts itself' : '',
         batch.graph ? `Target graph ${batch.graph}` : '',
         tables.length ? `${fmtCount(rows, 'row')} from ${fmtCount(tables.length, 'table')}` : '',
       ]
@@ -322,7 +335,7 @@ class UploadDrafts {
         typeof e.body?.error === 'string' &&
         e.status >= 400 &&
         e.status < 500 &&
-        ![404, 408, 412].includes(e.status);
+        (![404, 408, 412].includes(e.status) || e.code === 'prev-mismatch');
       const message = controller.signal.aborted
         ? 'The upload request was interrupted.'
         : api.errorMessage(e);

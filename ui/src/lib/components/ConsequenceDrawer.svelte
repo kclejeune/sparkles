@@ -8,6 +8,16 @@
    * preview keeps them, so a branch replaced meanwhile is not taken for the one it read.
    */
   const seen = new WeakMap<object, { list: Branch[]; heads: ReadHead[] }>();
+
+  /** The write a preview stands for, when the drawer can make it. */
+  export type DrawerCommit = {
+    label: string;
+    /** Why this preview cannot be committed, or null. */
+    blocked: string | null;
+    /** The input changed, so only another preview can be committed. */
+    outdated: boolean;
+    run: () => void;
+  };
 </script>
 
 <script lang="ts">
@@ -57,6 +67,7 @@
     onmore,
     onrefresh,
     refreshLabel = 'Refresh the preview',
+    commit,
     onclose,
   }: {
     /** The write's target, as `name@branch` on a branch. */
@@ -87,6 +98,7 @@
     /** Read the preview again. */
     onrefresh: () => void;
     refreshLabel?: string;
+    commit?: DrawerCommit;
     onclose: () => void;
   } = $props();
 
@@ -172,6 +184,14 @@
     item('shapes', 'Shapes', view.shapes, counts.shapes),
     item('impact', 'Answers', view.impact),
   ]);
+
+  // Only a preview that would commit and still describes the target can become a write.
+  const committable = $derived(
+    !!commit &&
+      !commit.blocked &&
+      view.outcome === 'commit' &&
+      ['ready', 'incomplete'].includes(view.facts.state),
+  );
 
   const INSPECTION = 'Source branch inspection';
 
@@ -405,6 +425,24 @@
       {/if}
     {/if}
   </div>
+  {#if commit}
+    <footer>
+      {#if commit.blocked && view.facts.state !== 'loading' && view.facts.data}
+        <p class="warn" role="status">{commit.blocked}</p>
+      {/if}
+      <div class="row">
+        <span class="spacer"></span>
+        {#if commit.outdated}
+          <button type="button" class="btn sm" onclick={() => act(onrefresh)}>{refreshLabel}</button
+          >
+        {/if}
+        <button type="button" class="btn sm" onclick={onclose}>Cancel</button>
+        <button type="button" class="btn sm primary" disabled={!committable} onclick={commit.run}
+          >{commit.label}</button
+        >
+      </div>
+    </footer>
+  {/if}
   <WhyDrawer
     ds={proof?.ds ?? ds}
     target={proof?.target ?? null}
@@ -478,6 +516,15 @@
   header p {
     margin: 2px 0 0;
     font-size: var(--fs-sm);
+  }
+  footer {
+    padding: 10px 16px;
+    border-top: 1px solid var(--border);
+  }
+  footer p {
+    margin: 0 0 var(--sp-2);
+    font-size: var(--fs-sm);
+    overflow-wrap: anywhere;
   }
   .content {
     flex: 1 1 0;

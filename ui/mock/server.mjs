@@ -1796,7 +1796,22 @@ function handleDryRun(req, res, ds, p, reviewed = false) {
   } catch (e) {
     return send(res, 400, parseErr(e));
   }
-  const after = ds.store.match();
+  const candidate = new ox.Store(ds.store.match());
+  for (const q of ds.store.match()) ds.store.delete(q);
+  ds.store.load(dump, { format: 'application/n-quads' });
+  sendPreview(
+    res,
+    ds,
+    before,
+    candidate,
+    Number(p.get('changes') ?? 0),
+    reviewed ? { 'Accept-Post': APPLY_UPDATE } : {},
+  );
+}
+
+/** Answer a dry run that would take the quads `before` to the store `candidate`. */
+function sendPreview(res, ds, before, candidate, limit, headers = {}) {
+  const after = candidate.match();
   const key = (q) => String(q);
   const had = new Set(before.map(key));
   const has = new Set(after.map(key));
@@ -1809,14 +1824,11 @@ function handleDryRun(req, res, ds, p, reviewed = false) {
   });
   const removed = before.filter((q) => !has.has(key(q))).map(quad('-'));
   const added = after.filter((q) => !had.has(key(q))).map(quad('+'));
-  const validation = overlaySummary(ds, ds.store);
-  for (const q of ds.store.match()) ds.store.delete(q);
-  ds.store.load(dump, { format: 'application/n-quads' });
+  const validation = overlaySummary(ds, candidate);
   const head = headCommit(ds).seq;
   const changes = [...removed, ...added];
-  const limit = Number(p.get('changes') ?? 0);
   const wouldCommit = changes.length > 0;
-  const rejected = !!validation && ds.guard.mode === 'reject' && validation.blocking > 0;
+  const rejected = !!validation && ds.guard?.mode === 'reject' && validation.blocking > 0;
   const body = {
     dryRun: true,
     dataset: ds.name,
@@ -1848,7 +1860,7 @@ function handleDryRun(req, res, ds, p, reviewed = false) {
     ...commitHeaders(ds, head),
     'Sparkles-Dry-Run': 'true',
     'Sparkles-Dry-Run-Outcome': body.outcome,
-    ...(reviewed ? { 'Accept-Post': APPLY_UPDATE } : {}),
+    ...headers,
   });
 }
 
@@ -1994,8 +2006,33 @@ async function handleUpload(req, res, ds, url) {
   const body = await readBody(req);
   const precondition = ifMatchFails(req, ds);
   if (precondition) return fail(res, 412, precondition, { code: 'precondition-failed' });
-  const before = quadSet(ds);
   const parts = parseMultipart(body, req.headers['content-type'] ?? '');
+  if (asksDryRun(req, url.searchParams)) {
+    // the files load into a copy, which is the state the write would leave
+    const copy = { ...ds, store: new ox.Store(ds.store.match()), prefixes: { ...ds.prefixes } };
+    if (!loadParts(res, copy, url, parts)) return;
+    const limit = Number(url.searchParams.get('changes') ?? 50);
+    return sendPreview(res, ds, ds.store.match(), copy.store, limit);
+  }
+  const before = quadSet(ds);
+  const tables = loadParts(res, ds, url, parts);
+  if (!tables) return;
+  const receipt = commitWrite(ds, 'upload', before, { bulk: true });
+  const count = receipt.committed ? receipt.commit.inserted : 0;
+  ds.deltaInserts += count;
+  const out = { count, tripleCount: count, quadCount: count, ...(tables.length ? { tables } : {}) };
+  const headers = commitHeaders(ds, receipt.commit.seq);
+  if (wantsReceipt(req, url.searchParams))
+    return send(res, 200, { ...out, ...receipt }, 'application/x-sparkles+json', headers);
+  send(res, 200, out, 'application/json', headers);
+}
+
+/** Load the files of an upload and report its tables, or answer the refusal and give null. */
+function loadParts(res, ds, url, parts) {
+  const refuse = (...args) => {
+    fail(res, ...args);
+    return null;
+  };
   const graph = parts
     .find((x) => x.name === 'graph' && !x.filename)
     ?.data.toString('utf8')
@@ -2006,21 +2043,12 @@ async function handleUpload(req, res, ds, url) {
   const files = parts.filter((x) => x.filename && x.name !== 'mapping' && x.name !== 'template');
   const tableFiles = files.filter((x) => TABLE.test(x.filename));
   if (!tableFiles.length && mapped)
-    return fail(res, 400, 'a mapping or template was given, but no file named .csv or .tsv');
+    return refuse(400, 'a mapping or template was given, but no file named .csv or .tsv');
   if (tableFiles.length && key && mapped)
-    return fail(
-      res,
-      400,
-      'key applies to the default mapping only, not with a mapping or template',
-    );
+    return refuse(400, 'key applies to the default mapping only, not with a mapping or template');
   if (tableFiles.length && !mapped && !base)
-    return fail(
-      res,
-      400,
-      `${tableFiles[0].filename}: the default mapping needs a base IRI (base=)`,
-    );
+    return refuse(400, `${tableFiles[0].filename}: the default mapping needs a base IRI (base=)`);
   const tables = [];
-  let count = 0;
   for (const part of files) {
     if (TABLE.test(part.filename)) {
       const sep = /\.csv/i.test(part.filename) ? ',' : '\t';
@@ -2033,7 +2061,7 @@ async function handleUpload(req, res, ds, url) {
           key,
         );
       } catch (e) {
-        return fail(res, 400, `${part.filename}: ${e.message}`);
+        return refuse(400, `${part.filename}: ${e.message}`);
       }
       ds.store.load(t.nt, {
         format: 'application/n-triples',
@@ -2044,24 +2072,18 @@ async function handleUpload(req, res, ds, url) {
     }
     const ext = part.filename.split('.').pop()?.toLowerCase() ?? '';
     const format = EXT_FORMATS[ext] ?? part.type;
-    if (!format) return fail(res, 400, `Unknown RDF format for ${part.filename}`);
+    if (!format) return refuse(400, `Unknown RDF format for ${part.filename}`);
     const text = part.data.toString('utf8');
     try {
       ds.store.load(text, { format, ...(graph ? { to_graph_name: ox.namedNode(graph) } : {}) });
     } catch (e) {
-      return send(res, 400, { ...parseErr(e), error: `Failed to parse ${part.filename}` });
+      send(res, 400, { ...parseErr(e), error: `Failed to parse ${part.filename}` });
+      return null;
     }
     for (const [, pfx, iri] of text.matchAll(/@prefix\s+([\w-]*):\s*<([^>]+)>/gi))
       ds.prefixes[pfx] = iri;
   }
-  const receipt = commitWrite(ds, 'upload', before, { bulk: true });
-  count = receipt.committed ? receipt.commit.inserted : 0;
-  ds.deltaInserts += count;
-  const out = { count, tripleCount: count, quadCount: count, ...(tables.length ? { tables } : {}) };
-  const headers = commitHeaders(ds, receipt.commit.seq);
-  if (wantsReceipt(req, url.searchParams))
-    return send(res, 200, { ...out, ...receipt }, 'application/x-sparkles+json', headers);
-  send(res, 200, out, 'application/json', headers);
+  return tables;
 }
 
 /**
@@ -3442,6 +3464,10 @@ const server = http.createServer(async (req, res) => {
         quadSet,
         overlaySummary,
         commitMessageOf,
+        commitHeaders,
+        ifMatchFails,
+        sendPreview,
+        dry: asksDryRun(req, url.searchParams),
       });
     if (['', 'sparql', 'query'].includes(op)) {
       if (p.has('update')) return handleUpdate(req, res, ds, p);

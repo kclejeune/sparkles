@@ -702,7 +702,7 @@ export function delta(
   };
 }
 
-/** The exact branch UUID + head are mandatory: patch ignores If-Match. */
+/** The exact branch UUID and head are mandatory, since they are the patch's only condition. */
 export function shapePatch(
   before: ShapeGraph,
   after: ShapeGraph,

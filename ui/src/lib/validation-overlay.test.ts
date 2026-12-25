@@ -600,6 +600,29 @@ describe('reviewed validation writes', () => {
     });
   });
 
+  it('names the program of an inference comparison that lists no changes', async () => {
+    const { changes: _, ...unlisted } = report;
+    const send = vi.fn(async (_path: string) => Response.json(unlisted, { headers }));
+    vi.stubGlobal('fetch', send);
+    const read = (changes: number) =>
+      previewUpdate(
+        'ds@draft',
+        text,
+        draft,
+        changes,
+        undefined,
+        undefined,
+        undefined,
+        true,
+        'owl-rl',
+      );
+    await expect(read(0)).resolves.toMatchObject({ canApply: true });
+    expect(send.mock.calls[0][0]).toBe(
+      '/ds@draft/update?changes=0&entailments=true&profile=owl-rl',
+    );
+    await expect(read(20)).rejects.toThrow(/consistent/);
+  });
+
   it.each([400, 415])('never falls back to a raw write on legacy HTTP %i', async (status) => {
     const send = vi.fn(async () =>
       Response.json({ error: "missing 'update' parameter" }, { status }),

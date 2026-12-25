@@ -1158,7 +1158,7 @@ export async function runUpdate(
   return { inserted: Number(r.inserted ?? 0), deleted: Number(r.deleted ?? 0), receipt };
 }
 
-/** An authoring delta with a strict source identity and head; patch ignores If-Match. */
+/** An authoring delta with a strict source identity and head, sent as `prev` and `expect`. */
 export async function runPatch(
   target: string,
   patch: string,

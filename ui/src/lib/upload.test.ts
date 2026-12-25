@@ -6,6 +6,8 @@ import {
   uploadRevision,
   mappingPart,
   mappedSample,
+  patchProblem,
+  patchType,
   queueFiles,
   selectedForUpload,
   snapshotUpload,
@@ -13,6 +15,7 @@ import {
   tableParams,
   tableProblem,
   uploadBasePreferenceKey,
+  uploadInput,
   uploadSessionKey,
   uploadStage,
   loadStage,
@@ -364,4 +367,43 @@ it('previews keyed CSV and numbered TSV without inventing truncated values', () 
   expect(mappedSample('id\tname\n1\tAnn', '\t', 'urn:x:', '')?.subject).toBe('urn:x:row=2');
   expect(mappedSample('id\n123', ',', 'urn:x:', 'id', false)).toBeNull();
   expect(mappedSample('id\n123', ',', 'urn:x:', 'missing')).toBeNull();
+});
+
+describe('RDF Patch uploads', () => {
+  const files = (...names: string[]) => names.map((name) => ({ name }));
+
+  it('names the text and Thrift forms by extension', () => {
+    expect(patchType('Change.RDFP')).toBe('application/rdf-patch');
+    expect(patchType('change.trp')).toBe('application/rdf-patch+thrift');
+    expect(patchType('change.rdfp.gz')).toBeNull();
+    expect(patchType('data.ttl')).toBeNull();
+    for (const ext of ['.rdfp', '.trp']) expect(UPLOAD_ACCEPT.split(',')).toContain(ext);
+  });
+
+  it('takes one patch alone, without a graph, on a reviewed branch', () => {
+    expect(patchProblem(files('a.rdfp'), ' ', revision)).toBeNull();
+    expect(patchProblem(files('a.ttl', 'b.ttl'), 'urn:g', 'unreviewed')).toBeNull();
+    expect(patchProblem(files('a.rdfp', 'b.ttl'), '', revision)).toMatch(/commit of its own/);
+    expect(patchProblem(files('a.rdfp', 'b.trp'), '', revision)).toMatch(/commit of its own/);
+    expect(patchProblem(files('a.rdfp'), 'urn:g', revision)).toMatch(/own graphs/);
+    expect(patchProblem(files('a.rdfp'), '', 'unreviewed')).toMatch(/conditional uploads/);
+  });
+});
+
+it('keys a preview by everything the upload would send', () => {
+  const tables = { base: 'http://ex/', key: '', mapping: null };
+  const queue = queueFiles([], [new File(['a'], 'a.ttl'), new File(['b'], 'b.ttl')], 0);
+  const key = uploadInput(queue, '', tables);
+  expect(uploadInput(queue, ' ', { ...tables, base: 'http://other/' })).toBe(key);
+  expect(uploadInput(queue, 'urn:g', tables)).not.toBe(key);
+  expect(uploadInput(queue.slice(1), '', tables)).not.toBe(key);
+  // the same name and size queued again is another file
+  expect(uploadInput(queueFiles([], [new File(['a'], 'a.ttl')], 9), '', tables)).not.toBe(
+    uploadInput(queue.slice(0, 1), '', tables),
+  );
+  const csv = queueFiles([], [new File(['a'], 'a.csv')], 0);
+  const mapped = uploadInput(csv, '', tables);
+  expect(uploadInput(csv, '', { ...tables, base: 'http://other/' })).not.toBe(mapped);
+  expect(uploadInput(csv, '', { ...tables, key: 'id' })).not.toBe(mapped);
+  expect(uploadInput(csv, '', { ...tables, mapping: new File(['q'], 'm.rq') })).not.toBe(mapped);
 });

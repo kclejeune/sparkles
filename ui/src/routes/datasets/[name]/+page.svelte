@@ -48,19 +48,26 @@
   import { branchProvider } from '$lib/palette.svelte';
   import { cloneDetail, cloneMethodText, originSummary } from '$lib/clone';
   import {
+    patchProblem,
+    snapshotUpload,
     tableKind,
     tableProblem,
+    uploadInput,
     uploadRevision,
     type UploadDestination,
+    type UploadRevision,
     uploadSessionKey,
     UPLOAD_ACCEPT,
     type UploadStage,
   } from '$lib/upload';
+  import type { Revision } from '$lib/reviewed-revision';
+  import { previewUpload } from '$lib/write-preview';
   import { useUploadDrafts, type UploadDraft } from '$lib/upload-drafts.svelte';
   import BackupsPanel from '$components/BackupsPanel.svelte';
   import BranchesPanel from '$components/BranchesPanel.svelte';
   import CommunitiesPanel from '$components/CommunitiesPanel.svelte';
   import StatChips from '$components/StatChips.svelte';
+  import ReviewedWrite from '$components/ReviewedWrite.svelte';
   import CloneDialog from '$components/CloneDialog.svelte';
   import SourceWithdrawalExplorer from '$components/SourceWithdrawalExplorer.svelte';
   import type { WithdrawalTarget } from '$lib/source-withdrawal';
@@ -436,6 +443,40 @@
     if (draft !== uploadDraft) return;
     const next = uploadSubmit && !uploadSubmit.disabled ? uploadSubmit : reviewHistory;
     next?.focus();
+  }
+
+  let uploadPreview = $state.raw<{ draft: UploadDraft; opener: HTMLElement } | null>(null);
+  $effect(() => {
+    // leaving the destination, or a refresh that finds another one, ends its preview
+    if (uploadPreview && uploadIdentity && uploadPreview.draft !== uploadDraft)
+      uploadPreview = null;
+    if (uploadPreview && uploadPreview.draft.target !== target) uploadPreview = null;
+  });
+
+  /** The head of the draft's own branch now, which the preview puts under review. */
+  async function reviewUpload(draft: UploadDraft, signal: AbortSignal) {
+    const now = uploadRevision(
+      draft.target,
+      await api.branches(splitTarget(draft.target).name, signal),
+    );
+    if (!now || uploads().get(draft.target, now) !== draft)
+      throw new api.ApiError(412, 'The upload destination was replaced.');
+    if (!now.supported) throw new Error('This server does not support upload previews.');
+    return { datasetId: now.datasetId, branchId: now.branchId, commit: now.head };
+  }
+
+  const reviewedUpload = (r: Revision): UploadRevision => ({
+    datasetId: r.datasetId,
+    branchId: r.branchId,
+    head: r.commit,
+    supported: true,
+  });
+
+  function commitUpload(draft: UploadDraft, revision: Revision) {
+    uploadPreview = null;
+    if (draft !== uploadDraft || readOnly) return;
+    draft.reviewedHead = revision.commit;
+    void uploads().submit(draft, reviewedUpload(revision));
   }
 
   function uploadStatus(stage: UploadStage) {
@@ -1601,6 +1642,17 @@ ex:PersonShape a sh:NodeShape ;
               {@const files = draft.files}
               {@const uploading = draft.stage != null}
               {@const tableIssue = tableProblem(files, draft.tables)}
+              {@const patchIssue = patchProblem(files, draft.graph, destination)}
+              {@const held =
+                !files.length ||
+                activeTransfer != null ||
+                readOnly ||
+                tableIssue != null ||
+                patchIssue != null ||
+                draft.pendingDecisions ||
+                unsupported ||
+                draft.needsCheck ||
+                draft.blocked}
               {@const outcome = draft.outcome}
               <section class="panel" id="upload" tabindex="-1" use:importTarget>
                 <div class="panel-head"><h2>Upload data</h2></div>
@@ -1641,8 +1693,8 @@ ex:PersonShape a sh:NodeShape ;
                     {#if uploading}<span>New files will wait for the next upload.</span>{/if}
                     <span class="faint"
                       >Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, TriX, Jena's RDF Thrift,
-                      RDF Protobuf and RDF/JSON, and CSV or TSV tables. Format comes from the file
-                      extension.</span
+                      RDF Protobuf and RDF/JSON, CSV or TSV tables, and one RDF Patch at a time.
+                      Format comes from the file extension.</span
                     >
                   </div>
                   <input
@@ -1783,6 +1835,7 @@ ex:PersonShape a sh:NodeShape ;
                       {/if}
                     </fieldset>
                   {/if}
+                  {#if patchIssue}<p class="warn">{patchIssue}</p>{/if}
                   <label class="field">
                     Target graph <span class="faint"
                       >(optional; default graph when empty, ignored for quad formats)</span
@@ -1902,19 +1955,21 @@ ex:PersonShape a sh:NodeShape ;
                         check the branch or head.{:else}Head {destination.head}{/if}</span
                     >
                     <span class="spacer"></span>
+                    {#if destination !== 'unreviewed'}
+                      <button
+                        class="btn"
+                        aria-describedby="upload-target"
+                        title="Show what the files would change before they are committed"
+                        disabled={held}
+                        onclick={(e) => (uploadPreview = { draft, opener: e.currentTarget })}
+                        ><Icon name="eye" size={14} /> Preview</button
+                      >
+                    {/if}
                     <button
                       class="btn primary"
                       bind:this={uploadSubmit}
                       aria-describedby="upload-target"
-                      disabled={!files.length ||
-                        activeTransfer != null ||
-                        readOnly ||
-                        tableIssue != null ||
-                        draft.pendingDecisions ||
-                        unsupported ||
-                        draft.needsCheck ||
-                        draft.needsReview(destination) ||
-                        draft.blocked}
+                      disabled={held || draft.needsReview(destination)}
                       onclick={() => {
                         if (draft === uploadDraft && destination === uploadIdentity && !readOnly)
                           void uploads().submit(draft, destination);
@@ -2103,6 +2158,29 @@ ex:PersonShape a sh:NodeShape ;
     {/if}
   {/if}
 </div>
+
+{#if uploadPreview}
+  {#key uploadPreview}
+    {@const { draft, opener } = uploadPreview}
+    <ReviewedWrite
+      ds={draft.target}
+      subject="Upload of {fmtCount(draft.files.length, 'file')}"
+      input={uploadInput(draft.queue, draft.graph, draft.tables)}
+      review={(signal) => reviewUpload(draft, signal)}
+      read={async (revision, extra) => {
+        const to = reviewedUpload(revision);
+        const batch = snapshotUpload(draft.target, draft.queue, draft.graph, draft.tables, to);
+        return { report: await previewUpload(draft.target, batch, to, extra), canApply: true };
+      }}
+      label="Commit upload"
+      oncommit={(revision) => commitUpload(draft, revision)}
+      canWrite={canUpload && !readOnly}
+      {prefixes}
+      {opener}
+      onclose={() => (uploadPreview = null)}
+    />
+  {/key}
+{/if}
 
 <DatasetDialogs bind:deleteTarget ondeleted={() => goto(resolve('/datasets'))} />
 <CloneDialog
