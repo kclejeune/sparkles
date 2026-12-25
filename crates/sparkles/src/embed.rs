@@ -978,7 +978,7 @@ mod tests {
                         },
                         subject: terms.subject.as_ref().and_then(|_| id(&n("b").into())),
                         predicate: terms.predicate.as_ref().and_then(|_| id(&n("p").into())),
-                        object: terms.object.as_ref().and_then(&id),
+                        object: terms.object.as_ref().and_then(id),
                     };
                     let want: Vec<Quad> = quads_in(snap.clone(), &terms)
                         .collect::<Result<_>>()
