@@ -118,7 +118,7 @@ space, and dataset quotas and per-query spill limits apply separately.
 Uploads, tabular conversions and N-Quads backups reserve 64 MiB at a time, or more for a larger
 single write. A bulk load reserves space for its compressed batches and blank-node spills before
 writing them, including on temporary storage for in-memory datasets. When space is tight, the
-load's estimate counts output it has already written.
+check subtracts output already on disk from the estimated peak.
 
 Embedded datasets and catalogs can share a `QueryPool::with_retained_capacity`
 through `DatasetOptions::pool`. The retained allowance covers cache entries and
