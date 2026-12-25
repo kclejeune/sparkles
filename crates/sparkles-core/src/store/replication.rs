@@ -975,6 +975,17 @@ fn move_dir_into(src: &Path, dst: &Path) -> Result<()> {
     }
 }
 
+/// The role of a branch's dataset, held against a change.
+pub(super) type MainRole = parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, Role>;
+
+fn writable(role: &Role) -> Result<()> {
+    match role {
+        Role::Primary => Ok(()),
+        Role::Replica { .. } => Err(Error::ReadReplica { primary: None }),
+        Role::Demoted => Err(Error::Demoted),
+    }
+}
+
 impl Store {
     /// Current replication role of this dataset (`Primary`, `Replica`, or `Demoted`).
     pub fn role(&self) -> Role {
@@ -1010,11 +1021,25 @@ impl Store {
     /// (spec F10 §2.4, §2.7).
     #[doc(hidden)]
     pub fn check_writable_role(&self) -> Result<()> {
-        match &*self.role.read() {
-            Role::Primary => Ok(()),
-            Role::Replica { .. } => Err(Error::ReadReplica { primary: None }),
-            Role::Demoted => Err(Error::Demoted),
+        writable(&self.role.read())
+    }
+
+    /// For a branch, whose role is its own, refuse unless its dataset is a primary, and keep
+    /// a role change of the dataset waiting until the guard drops. The holder must not read
+    /// the dataset's role again, since a waiting change blocks new readers. `None` for the
+    /// dataset's own store, whose role changes under its writer lock.
+    pub(super) fn hold_main_role(&self) -> Result<Option<MainRole>> {
+        if !self.is_branch() {
+            return Ok(None);
         }
+        let role = self
+            .branching
+            .set()
+            .and_then(|set| set.main_role())
+            .ok_or_else(|| Error::Conflict("the dataset of the branch is closed".into()))?;
+        let held = role.read_arc();
+        writable(&held)?;
+        Ok(Some(held))
     }
 
     /// Previous dataset identities before promotions, oldest first (spec F10 §4.7).

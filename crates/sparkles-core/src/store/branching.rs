@@ -897,6 +897,7 @@ pub(crate) struct OpenCtx {
 
 // --------------------------------------------------------------- branch set ------
 
+type MainRoleLock = Arc<parking_lot::RwLock<crate::replication::Role>>;
 type MemoryBases = HashMap<(uuid::Uuid, u64), (CommitInfo, Arc<Snapshot>)>;
 
 /// A fork's hold of the upstream commit it captured, released when dropped.
@@ -993,6 +994,8 @@ pub struct BranchSet {
     // A branch cannot own the main store. Its clone still needs the
     // authoritative digest bindings and retained history at its fork.
     main_sources: Mutex<super::source_manifests::MainSources>,
+    /// the replication role of the dataset's own store, set at its open
+    main_role: Mutex<Option<MainRoleLock>>,
     pub(super) me: Arc<super::lifecycle::WeakLink<BranchSet>>,
     /// Outlive all resident member resources without owning the main Store.
     family: Arc<family::Family>,
@@ -1107,6 +1110,7 @@ impl BranchSet {
             unlinked: AtomicBool::new(false),
             main_current: Default::default(),
             main_sources: Default::default(),
+            main_role: Default::default(),
             me: super::lifecycle::WeakLink::new(me.clone()),
             family,
             #[cfg(any(test, feature = "failpoints"))]
@@ -1258,6 +1262,7 @@ impl BranchSet {
             unlinked: AtomicBool::new(false),
             main_current: Mutex::new(Weak::new()),
             main_sources: Default::default(),
+            main_role: Default::default(),
             me: super::lifecycle::WeakLink::new(me.clone()),
             family,
             #[cfg(any(test, feature = "failpoints"))]
@@ -1345,6 +1350,12 @@ impl BranchSet {
     pub(crate) fn set_main(&self, store: &Store) {
         *self.main_current.lock() = Arc::downgrade(&store.current);
         *self.main_sources.lock() = super::source_manifests::MainSources::new(store);
+        *self.main_role.lock() = Some(store.role.clone());
+    }
+
+    /// The role of the dataset's own store, once that store has opened.
+    pub(super) fn main_role(&self) -> Option<MainRoleLock> {
+        self.main_role.lock().clone()
     }
 
     pub(super) fn inherited_sources(

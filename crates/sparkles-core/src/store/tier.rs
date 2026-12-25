@@ -627,9 +627,11 @@ impl Target<'_> {
     }
 
     /// Whether the transfer may still change the generation. The caller holds the writer
-    /// lock, which a role change takes too.
-    fn check_current(&self) -> Result<()> {
+    /// lock, which a change of the store's own role takes too. The guard keeps the role of
+    /// a branch's dataset until the change is complete.
+    fn check_current(&self) -> Result<Option<super::replication::MainRole>> {
         self.store.check_writable_role()?;
+        let main = self.store.hold_main_role()?;
         self.store.check_branch_writable()?;
         if self.store.snapshot().generation.uid != self.generation.uid
             || fs::read_to_string(self.binding.root.join("CURRENT"))?.trim() != self.generation.name
@@ -637,13 +639,13 @@ impl Target<'_> {
         {
             return Err(Error::Conflict("tier generation superseded".into()));
         }
-        Ok(())
+        Ok(main)
     }
 
     // Pin the switched inode and release all guards before the first PUT.
     fn pin(&self, path: &Path, s: &Slot, perm: Perm, r: &Range) -> Result<Option<File>> {
         let _w = self.lock_writer()?;
-        self.check_current()?;
+        let _main = self.check_current()?;
         let _guard = s.lock(self.control)?;
         if !path.try_exists()? {
             Evidence::local(path, perm, r)?;
@@ -672,7 +674,7 @@ impl Target<'_> {
             .store
             .lock_branch_publish_fence_with(POLL, || self.control.check())?;
         self.store.failpoint("tier-publish-fenced");
-        self.check_current()?;
+        let _main = self.check_current()?;
         let _guard = s.lock(self.control)?;
         if !path.try_exists()? {
             return Ok(());
@@ -815,8 +817,8 @@ impl super::Store {
 
     /// [`tier_current`](Self::tier_current) with cancellation, a deadline and progress by
     /// bytes. `moved` adds up the ranges that moved, which stay moved when the transfer
-    /// then fails. A replica or a demoted dataset moves nothing, and a range larger than
-    /// the segment cache stays local, since no reader could fetch it.
+    /// then fails. A replica or a demoted dataset moves nothing, nor does a branch of one,
+    /// and a range larger than the segment cache stays local, since no reader could fetch it.
     pub fn tier_current_with(&self, control: &Control, moved: &mut Moved) -> Result<()> {
         allow_remote()?;
         let Some(binding) = &self.tier_binding else {

@@ -1188,6 +1188,100 @@ fn a_demoted_dataset_moves_nothing_and_keeps_what_has_moved() {
 }
 
 #[test]
+fn a_branch_stops_its_transfer_when_its_dataset_is_demoted() {
+    use sparkles_core::replication::Role;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, _tier, backend) = local(tmp.path(), 1 << 20);
+    assert_eq!(store.tier_current().unwrap(), 6);
+    let store = Arc::new(store);
+    store.create_branch("dev", &Default::default()).unwrap();
+    let dev = store.branch("dev").unwrap();
+    update(
+        &dev,
+        "INSERT DATA { <urn:s> <urn:p> <urn:x> }",
+        &Default::default(),
+    )
+    .unwrap();
+    let full = CompactOptions {
+        partial: Some(PartialMode::Off),
+        ..compact()
+    };
+    dev.compact_with(&full).unwrap();
+    assert_eq!(dev.tier_status().unwrap().pending_ranges, 6);
+    let transfer = || {
+        let mut moved = Moved::default();
+        (dev.tier_current_with(&Control::none(), &mut moved), moved)
+    };
+
+    // The dataset is demoted while the branch uploads.
+    backend.hold("create v1/objects/");
+    std::thread::scope(|scope| {
+        let running = scope.spawn(transfer);
+        backend.reached(0);
+        store.set_role(Role::Demoted).unwrap();
+        backend.hold("");
+        let (result, moved) = running.join().unwrap();
+        assert!(matches!(result, Err(Error::Demoted)), "{result:?}");
+        assert_eq!(moved, Moved::default());
+    });
+    assert_eq!(dev.role(), Role::Primary, "the branch keeps its own role");
+    let (result, moved) = transfer();
+    assert!(matches!(result, Err(Error::Demoted)), "{result:?}");
+    assert_eq!(moved, Moved::default());
+    assert_eq!(dev.tier_status().unwrap().pending_ranges, 6);
+    store.set_role(Role::Primary).unwrap();
+
+    // A demotion that comes during a publication waits for its end.
+    let demoted = Arc::new(AtomicBool::new(false));
+    let demotion = Arc::new(Mutex::new(None));
+    let (main, done, slot) = (store.clone(), demoted.clone(), demotion.clone());
+    dev.set_failpoint(
+        "tier-reader-raised",
+        Some(Arc::new(move |_| {
+            let (main, done) = (main.clone(), done.clone());
+            *slot.lock().unwrap() = Some(std::thread::spawn(move || {
+                main.set_role(Role::Demoted).unwrap();
+                done.store(true, SeqCst);
+            }));
+            std::thread::sleep(Duration::from_millis(100));
+        })),
+    );
+    let done = demoted.clone();
+    dev.set_failpoint(
+        "tier-data-unlinked",
+        Some(Arc::new(move |_| assert!(!done.load(SeqCst)))),
+    );
+    // The second range is published after the demotion, if its upload began before.
+    let slot = demotion.clone();
+    dev.set_failpoint(
+        "tier-before-publish",
+        Some(Arc::new(move |_| {
+            let running = slot.lock().unwrap().take();
+            if let Some(running) = running {
+                running.join().unwrap();
+            }
+        })),
+    );
+    let (result, moved) = transfer();
+    assert!(matches!(result, Err(Error::Demoted)), "{result:?}");
+    assert_eq!(moved.ranges, 1);
+    let running = demotion.lock().unwrap().take();
+    if let Some(running) = running {
+        running.join().unwrap();
+    }
+    assert!(demoted.load(SeqCst));
+    for point in [
+        "tier-reader-raised",
+        "tier-data-unlinked",
+        "tier-before-publish",
+    ] {
+        dev.set_failpoint(point, None);
+    }
+    store.set_role(Role::Primary).unwrap();
+    assert_eq!(dev.tier_current().unwrap(), 5);
+}
+
+#[test]
 fn ranges_above_the_cache_capacity_stay_local_and_readable() {
     let tmp = tempfile::tempdir().unwrap();
     let (store, tier, _backend) = local(tmp.path(), 1);

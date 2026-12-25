@@ -2051,6 +2051,7 @@ impl Store {
             && self.tier_binding.as_ref().is_some_and(|b| !b.deferred())
             && relink.is_none()
             && self.check_writable_role().is_ok()
+            && self.hold_main_role().is_ok()
         {
             let control = o.cancel.clone().map_or_else(
                 crate::task::Control::none,

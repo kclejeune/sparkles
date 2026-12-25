@@ -4026,7 +4026,7 @@ pub struct Store {
     prefix_filter: Mutex<(u64, Option<PrefixFilter>)>,
     dataset_id: ArcSwap<uuid::Uuid>,
     /// replication role (`primary`, `replica`, `demoted`), checked at every write path
-    role: parking_lot::RwLock<crate::replication::Role>,
+    role: Arc<parking_lot::RwLock<crate::replication::Role>>,
     /// prior dataset identities before promotions (spec F10 §4.7)
     lineage: parking_lot::RwLock<Vec<crate::replication::LineageEntry>>,
     /// persisted replication metadata and follower holds (spec F10)
@@ -4877,7 +4877,7 @@ impl Store {
             _close_complete: Arc::new(()),
             private_memory: None,
             dataset_id: ArcSwap::from_pointee(dataset_id),
-            role: parking_lot::RwLock::new(crate::replication::Role::Primary),
+            role: Arc::new(parking_lot::RwLock::new(crate::replication::Role::Primary)),
             lineage: parking_lot::RwLock::new(Vec::new()),
             replication: Mutex::new(replication::ReplicationRuntime::default()),
             replica_holds: Arc::new(ArcSwap::from_pointee(Vec::new())),
@@ -5690,7 +5690,7 @@ impl Store {
             _close_complete: Arc::new(()),
             private_memory: None,
             dataset_id: ArcSwap::from_pointee(dataset_id),
-            role: parking_lot::RwLock::new(initial_role),
+            role: Arc::new(parking_lot::RwLock::new(initial_role)),
             lineage: parking_lot::RwLock::new(commit::read_dataset_lineage(root)?),
             replication: Mutex::new(replication::ReplicationRuntime {
                 file: rep_file,
