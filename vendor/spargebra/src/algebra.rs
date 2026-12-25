@@ -347,23 +347,25 @@ impl fmt::Display for Expression {
                 write_arg_list(b, f)?;
                 f.write_str(")")
             }
+            // The operators associate to the left, so an operand of the same precedence
+            // needs parentheses on the right only.
             Self::Add(a, b) => {
-                write!(f, "{a} + {b}")
+                write!(f, "{} + {}", Operand(a, ADDITIVE), Operand(b, MULTIPLICATIVE))
             }
             Self::Subtract(a, b) => {
-                write!(f, "{a} - {b}")
+                write!(f, "{} - {}", Operand(a, ADDITIVE), Operand(b, MULTIPLICATIVE))
             }
             Self::Multiply(a, b) => {
-                write!(f, "{a} * {b}")
+                write!(f, "{} * {}", Operand(a, MULTIPLICATIVE), Operand(b, UNARY))
             }
             Self::Divide(a, b) => {
-                write!(f, "{a} / {b}")
+                write!(f, "{} / {}", Operand(a, MULTIPLICATIVE), Operand(b, UNARY))
             }
-            Self::UnaryPlus(e) => write!(f, "+{e}"),
-            Self::UnaryMinus(e) => write!(f, "-{e}"),
+            Self::UnaryPlus(e) => write!(f, "+{}", Operand(e, PRIMARY)),
+            Self::UnaryMinus(e) => write!(f, "-{}", Operand(e, PRIMARY)),
             Self::Not(e) => match e.as_ref() {
                 Self::Exists(p) => write!(f, "NOT EXISTS {{ {p} }}"),
-                e => write!(f, "!{e}"),
+                e => write!(f, "!{}", Operand(e, UNARY)),
             },
             Self::FunctionCall(function, parameters) => {
                 write!(f, "{function}")?;
@@ -376,6 +378,43 @@ impl fmt::Display for Expression {
                 f.write_str("COALESCE")?;
                 write_arg_list(parameters, f)
             }
+        }
+    }
+}
+
+/// The precedence of the text that [`Expression`] is written as, by the grammar's rules
+/// `AdditiveExpression`, `MultiplicativeExpression`, `UnaryExpression` and
+/// `PrimaryExpression`. The logical and relational operators write their own parentheses,
+/// so they are primary.
+const ADDITIVE: u8 = 0;
+const MULTIPLICATIVE: u8 = 1;
+const UNARY: u8 = 2;
+const PRIMARY: u8 = 3;
+
+impl Expression {
+    fn precedence(&self) -> u8 {
+        match self {
+            Self::Add(..) | Self::Subtract(..) => ADDITIVE,
+            Self::Multiply(..) | Self::Divide(..) => MULTIPLICATIVE,
+            // `NOT EXISTS { … }` is a function call of the grammar
+            Self::Not(e) if matches!(**e, Self::Exists(_)) => PRIMARY,
+            Self::UnaryPlus(_) | Self::UnaryMinus(_) | Self::Not(_) => UNARY,
+            _ => PRIMARY,
+        }
+    }
+}
+
+/// An expression where the grammar takes one of at least the given precedence, in
+/// parentheses when its own is lower.
+struct Operand<'a>(&'a Expression, u8);
+
+impl fmt::Display for Operand<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(e, least) = self;
+        if e.precedence() < *least {
+            write!(f, "({e})")
+        } else {
+            e.fmt(f)
         }
     }
 }

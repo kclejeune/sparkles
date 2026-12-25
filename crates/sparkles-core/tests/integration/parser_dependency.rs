@@ -57,3 +57,74 @@ fn shared_aggregate_registration_preserves_existing_names_when_extended() {
     );
     assert_eq!(names.len(), 1);
 }
+
+/// The text of `expression` as the parser reads it and `Display` writes it back.
+fn reformatted(expression: &str) -> (spargebra::Query, String) {
+    let query = SparqlParser::new()
+        .parse_query(&format!(
+            "SELECT * {{ ?s <urn:p> ?a, ?b, ?c FILTER({expression}) }}"
+        ))
+        .unwrap_or_else(|e| panic!("{expression}: {e}"));
+    let text = query.to_string();
+    (query, text)
+}
+
+#[test]
+fn displayed_expressions_parse_back_to_the_same_algebra() {
+    let mut expressions: Vec<String> = [
+        "-(-?a)",
+        "+(-?a)",
+        "-(!?a)",
+        "-(+?a)",
+        "!(-?a)",
+        "!!?a",
+        "!(?a + ?b)",
+        "!(?a = ?b)",
+        "-(?a + ?b)",
+        "-(?a * ?b)",
+        "-?a * ?b",
+        "-(?a) - -?b",
+        "?a - (-1)",
+        "-(-1)",
+        "(?a + ?b) IN (?a * (?b + ?c), -(?a - ?b))",
+        "(?a + ?b) * ?c = ?a - (?b - ?c)",
+        "(?a = ?b) + ?c",
+        "(?a || ?b) * ?c",
+        "(?a && ?b) || !(?a || ?b)",
+        "-(ABS(?a - (?b - ?c)))",
+        "!EXISTS { ?s ?p ?o }",
+        "!(NOT EXISTS { ?s ?p ?o })",
+        "IF(?a, (?a + ?b) * ?c, -(?a / ?b)) + 1",
+    ]
+    .map(String::from)
+    .into();
+    // every way to nest two arithmetic operators
+    for f in ["+", "-", "*", "/"] {
+        for g in ["+", "-", "*", "/"] {
+            expressions.push(format!("(?a {f} ?b) {g} ?c"));
+            expressions.push(format!("?a {f} (?b {g} ?c)"));
+            expressions.push(format!("(?a {f} ?b) {g} (?c {f} ?a)"));
+        }
+    }
+    for expression in expressions {
+        let (query, text) = reformatted(&expression);
+        let again = SparqlParser::new()
+            .parse_query(&text)
+            .unwrap_or_else(|e| panic!("{expression} was written as {text}: {e}"));
+        assert_eq!(query, again, "{expression} was written as {text}");
+    }
+}
+
+/// A remote endpoint may refuse deep brackets, as Sparkles does, so a chain that needs no
+/// parentheses gets none.
+#[test]
+fn displayed_arithmetic_chains_stay_flat() {
+    for chain in [
+        "?a + ?b - ?c + ?a",
+        "?a * ?b / ?c * ?a",
+        "?a * ?b + ?b / ?c",
+    ] {
+        let (_, text) = reformatted(chain);
+        assert!(text.contains(&format!("FILTER({chain})")), "{text}");
+    }
+}

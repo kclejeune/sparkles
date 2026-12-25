@@ -1364,3 +1364,29 @@ fn c29_ordinary_service_admits_guard_against_caller() {
 fn c29_bound_service_admits_guard_against_caller() {
     c29_local_guard(true);
 }
+
+/// The pattern of a SERVICE call is written back as text, which must keep the grouping
+/// of its expressions: `(3 + 1) * 2` is 8, and `3 + 1 * 2` is 5.
+#[test]
+fn service_expressions_keep_their_grouping() {
+    let remote = store_from_nt("<urn:s> <urn:p> 3 .");
+    let server = MockServiceHandler::start(remote);
+    let local = store_from_nt("");
+    for (expression, expected) in [
+        ("(?v + 1) * 2", "8"),
+        ("10 - (?v - 1)", "8"),
+        ("-(?v + 1)", "-4"),
+    ] {
+        let q = format!(
+            "SELECT ?r {{ SERVICE <{}> {{ ?s <urn:p> ?v BIND({expression} AS ?r) }} }}",
+            server.url()
+        );
+        let rows = sorted_bag(&local, &q, &service_opts());
+        assert_eq!(rows.len(), 1, "{expression}");
+        let value = rows[0][0].as_deref().unwrap();
+        assert!(
+            value.starts_with(&format!("\"{expected}\"")),
+            "{expression}: {value}"
+        );
+    }
+}

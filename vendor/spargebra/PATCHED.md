@@ -158,6 +158,14 @@ these patches.
   parses untrusted text. This is not a fix for upstream but a guard Sparkles needs: when
   this copy is dropped, the check must move to the callers.
 
+- **Parentheses around arithmetic operands** (`src/algebra.rs`). `Display` for `Expression`
+  puts an operand of `+`, `-`, `*`, `/`, a unary sign or `!` in parentheses when its
+  operator binds less tightly than its place in the grammar needs. 0.4.8 writes
+  `(?v + 1) * 2` as `?v + 1 * 2`, `?a - (?b - ?c)` as `?a - ?b - ?c` and `-(-?a)` as
+  `--?a`. `SERVICE` sends this text, so the remote endpoint computed another value or
+  refused the query. Chains that associate to the left stay without parentheses, which
+  keeps them below the bracket limit of an endpoint.
+
 - **A set for the selected variables.** `build_select` tests whether a variable is
   already selected through `add_var`, which scans the list of selected variables while it
   holds fewer than 32 and keeps a hash set of them from then on. 0.4.7 scanned the whole
