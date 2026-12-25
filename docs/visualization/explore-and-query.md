@@ -117,7 +117,7 @@ GeoSPARQL results open a **Map** tab powered by MapLibre GL JS and an offline Na
 
 ## History and time travel
 
-A time slider moves Query, Explore, Schema, and Memory across retained commits, compares commits or branch heads, plays history, and follows new commits ([USAGE.md](../USAGE.md#the-time-slider), [Storage guide](../storage/README.md#versioning-and-history)). Commit diffs render as graphs and time-lapses ([USAGE.md](../USAGE.md#commit-diffs-on-the-graph)), while History plots branch graphs with conflict-checked merge previews ([payments team example](ui-tour.md#history-diffs-and-branches)).
+A time slider moves Query, Explore, Schema, and Memory across retained commits, compares commits or branch heads, plays history, and follows new commits ([USAGE.md](../USAGE.md#the-time-slider), [Storage guide](../storage/README.md#versioning-and-history)). Commit diffs render as graphs and time-lapses ([USAGE.md](../USAGE.md#commit-diffs-on-the-graph)), while History plots branch graphs with conflict-checked merge previews ([payments team example](ui-tour.md#history-diffs-and-branches)). **Scrub** in the History panel shows how each commit changed the class hierarchy, entailments and shape violations, and marks the commits that changed ontology, rules or shapes ([USAGE.md](../USAGE.md#scrubbing-through-meaning)). It reads commits under current rules and shapes only (item 1769).
 
 ## Ask, GraphRAG, and agent memory
 

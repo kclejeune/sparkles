@@ -11,6 +11,14 @@
   generations and bytes per branch. Both pages tell a failed, refused or unsupported read
   apart from an empty one.
 
+### Scrubbing through meaning
+
+- Added **Scrub** to the History panel. It moves the time slider over a branch and shows
+  what each commit changed in the class hierarchy, the entailments and the SHACL results,
+  with explicit stale, unavailable and unsupported states. Commits that changed the
+  ontology, rules or shapes are marked on the slider, in the list and in the commit
+  graph.
+
 ### Storage formats, Core Horn, Windows and workspace hygiene
 
 - **Opt-in Format 6 and Format 7 storage formats (`W3-O1b`, Readers 18–20).** Added

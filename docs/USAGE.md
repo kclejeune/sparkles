@@ -4722,6 +4722,37 @@ to its URL while the slider is open, and Explore uses `at`, `from` and `against`
 existing `ds`, `iri` and `tab`. Opening such a link restores the same handles and the same
 table.
 
+### Scrubbing through meaning
+
+**Scrub** in the dataset page's History panel opens the slider over the branch's commits with
+three deltas below it. They compare the commit under the handle with its parent, or the two
+handles in compare mode. Dragging updates them when the handle pauses, and the arrow keys
+step from commit to commit.
+
+* **Class hierarchy** lists the classes, subclass and equivalence axioms added and removed in
+  the default graph and its imports ([ontology diff](API.md#ontology)).
+* **Entailments** counts the inferred triples gained and lost under the dataset's recorded
+  reasoning program ([entailment diff](API.md#entailment-diffs)).
+* **Shape violations** validates both commits against the shapes of the write-time SHACL
+  guard and lists the results introduced and resolved ([SHACL](API.md#shacl-validation)).
+
+Each delta names the commits it compares and has a state of its own. **Stale** marks a delta
+of the previous position while the next one loads. **Unavailable** marks a read that failed or
+a commit whose state is no longer kept, and is never shown as a commit without changes.
+**Unsupported** marks a question the server or the dataset cannot answer, such as shape
+violations without a SHACL guard. Each position derives and validates two whole states, so
+large datasets take longer to scrub. A move cancels the reads of the position before it.
+
+A square under a commit marks a change to the ontology, to rules or to shapes, and the History
+list and the commit graph name which. The marks come from the
+[change log](API.md#history-queries), so a commit that the log does not hold is marked **not
+classified** instead of passing for a data commit. Changes to the reasoning program or to the
+guard's configuration are not commits and carry no mark.
+
+**Current meaning** reads every commit under the rules and shapes in force now. **Recorded
+meaning** would read each commit under those in force when it was made. The server does not
+report them, so entailments and shape violations are unsupported in that mode.
+
 ### Commit diffs on the graph
 
 **Show on graph** draws the changes between two commits as a graph of their own in
