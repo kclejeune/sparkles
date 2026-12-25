@@ -69,6 +69,8 @@ class Generator:
         self.definitions = {}
         self.shapes = {}
         self.aliases = set()
+        self.alternatives = set()
+        self.constants = set()
 
     def model(self, name, schema):
         if name in self.shapes:
@@ -145,6 +147,20 @@ class Generator:
             raise ValueError(f"{name}: unsupported closed map")
         raise ValueError(f"{name}: unsupported schema {schema}")
 
+    def required(self, schema):
+        """The required members of an alternative, through its references."""
+        while "$ref" in schema:
+            schema = self.schemas[schema["$ref"].rsplit("/", 1)[1]]
+        return schema.get("required", [])
+
+    def constant(self, value):
+        """The decoder that accepts only this discriminator."""
+        function = "deserialize_const_" + snake(value).removeprefix("r#")
+        if any(value != other and function == known for other, known in self.constants):
+            raise ValueError(f"constant decoder collision: {value}")
+        self.constants.add((value, function))
+        return function
+
     def definition(self, name, schema):
         lines = [f"/// OpenAPI model `{name}`. Generated members retain unknown fields.", "#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]"]
         kinds = schema.get("type")
@@ -160,11 +176,13 @@ class Generator:
         if choices:
             # Prefer specific alternatives so a general page cannot swallow a dataset
             # listing into its extra map before the typed dataset variant is tried.
-            ordered = sorted(enumerate(choices, 1), key=lambda item: -len(item[1].get("required", [])))
+            ordered = sorted(enumerate(choices, 1), key=lambda item: -len(self.required(item[1])))
             # Boxing a variant would complicate matching for a value read once per call.
             lines += ["#[serde(untagged)]", "#[allow(clippy::large_enum_variant)]", f"pub enum {name} {{"]
             for index, choice in ordered:
                 variant = f"Alternative{index}"
+                if "$ref" not in choice:
+                    self.alternatives.add(name + variant)
                 lines.append(f"    {variant}({self.rust_type(choice, name + variant)}),")
             return "\n".join(lines + ["}"])
         if schema.get("type") != "object" or not schema.get("properties"):
@@ -185,7 +203,11 @@ class Generator:
                 if not ty.startswith("Option<"):
                     ty = f"Option<{ty}>"
                 lines.append('    #[serde(default, skip_serializing_if = "Option::is_none")]')
-            if ty == "i128":
+            constant = child.get("const")
+            if name in self.alternatives and key in required and ty == "String" and constant is not None:
+                # Without the check the open extras would accept any other alternative.
+                lines.append(f'    #[serde(deserialize_with = "{self.constant(constant)}")]')
+            elif ty == "i128":
                 lines.append('    #[serde(deserialize_with = "deserialize_integer")]')
             elif ty == "Option<i128>":
                 lines.append('    #[serde(deserialize_with = "deserialize_optional_integer")]')
@@ -247,6 +269,23 @@ fn deserialize_optional_integer<'de, D: serde::Deserializer<'de>>(deserializer: 
     let number = <Option<serde_json::Number> as serde::Deserialize>::deserialize(deserializer)?;
     number.map(integer).transpose().map_err(serde::de::Error::custom)
 }
+"""
+        if self.constants:
+            source += r"""
+fn constant<'de, D: serde::Deserializer<'de>>(deserializer: D, expected: &'static str) -> Result<String, D::Error> {
+    let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+    if value == expected {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::invalid_value(serde::de::Unexpected::Str(&value), &expected))
+    }
+}
+"""
+        for value, function in sorted(self.constants):
+            source += f"""
+fn {function}<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {{
+    constant(deserializer, {json.dumps(value)})
+}}
 """
         result = subprocess.run(["rustfmt", "--edition", "2024", "--emit", "stdout"], input=source, text=True, capture_output=True, check=True)
         return result.stdout

@@ -47,6 +47,26 @@ class GeneratorTests(unittest.TestCase):
         output = self.generator.definitions["Listing"]
         self.assertLess(output.index("Alternative2("), output.index("Alternative1("))
 
+    def test_union_references_count_their_required_members(self):
+        generator = module.Generator({
+            "Term": {"type": "object", "properties": {"type": {"type": "string"}, "value": {"type": "string"}}, "required": ["type", "value"]},
+        })
+        start = {"type": "object", "additionalProperties": False, "properties": {"type": {"const": "start"}}, "required": ["type"]}
+        for choices, term, other in (
+            ([{"$ref": "#/components/schemas/Term"}, start], 1, 2),
+            ([start, {"$ref": "#/components/schemas/Term"}], 2, 1),
+        ):
+            name = f"Shape{term}"
+            generator.model(name, {"anyOf": choices})
+            output = generator.definitions[name]
+            self.assertLess(output.index(f"Alternative{term}("), output.index(f"Alternative{other}("))
+            self.assertIn('deserialize_with = "deserialize_const_start"', generator.definitions[f"{name}Alternative{other}"])
+        self.assertEqual(generator.constants, {("start", "deserialize_const_start")})
+
+    def test_constants_outside_unions_stay_open(self):
+        self.generator.model("Open", {"type": "object", "properties": {"kind": {"const": "one"}}, "required": ["kind"]})
+        self.assertNotIn("deserialize_const", self.generator.definitions["Open"])
+
     def test_integer_fields_use_untagged_compatible_decoders(self):
         self.generator.model("Counts", {"type": "object", "properties": {"count": {"type": "integer"}, "optional": {"type": "integer"}}, "required": ["count"]})
         output = self.generator.definitions["Counts"]

@@ -2468,8 +2468,8 @@ pub struct RdfTerm {
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum RdfTermValue {
-    Alternative1(String),
     Alternative2(TripleTerm),
+    Alternative1(String),
 }
 
 /// OpenAPI model `RdfsRequest`. Generated members retain unknown fields.
@@ -3303,6 +3303,7 @@ pub struct ShexReportResultsItemAppinfoFailuresItemAlternative2 {
     #[serde(deserialize_with = "deserialize_integer")]
     pub count: i128,
     pub inverse: bool,
+    #[serde(deserialize_with = "deserialize_const_cardinality")]
     pub kind: String,
     #[serde(deserialize_with = "deserialize_optional_integer")]
     pub max: Option<i128>,
@@ -3327,6 +3328,7 @@ pub struct ShexReportResultsItemAppinfoFailuresItemAlternative3 {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ShexReportResultsItemAppinfoFailuresItemAlternative4 {
     pub detail: String,
+    #[serde(deserialize_with = "deserialize_const_no_match")]
     pub kind: String,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -3335,6 +3337,7 @@ pub struct ShexReportResultsItemAppinfoFailuresItemAlternative4 {
 /// OpenAPI model `ShexReportResultsItemAppinfoFailuresItemAlternative5`. Generated members retain unknown fields.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ShexReportResultsItemAppinfoFailuresItemAlternative5 {
+    #[serde(deserialize_with = "deserialize_const_reference")]
     pub kind: String,
     pub shape: String,
     pub value: RdfTerm,
@@ -3355,6 +3358,7 @@ pub struct ShexReportResultsItemAppinfoFailuresItemAlternative6 {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ShexReportResultsItemAppinfoFailuresItemAlternative7 {
     pub extension: String,
+    #[serde(deserialize_with = "deserialize_const_sem_act")]
     pub kind: String,
     pub message: String,
     #[serde(flatten)]
@@ -3366,13 +3370,14 @@ pub struct ShexReportResultsItemAppinfoFailuresItemAlternative7 {
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum ShexReportResultsItemShape {
-    Alternative2(ShexReportResultsItemShapeAlternative2),
     Alternative1(RdfTerm),
+    Alternative2(ShexReportResultsItemShapeAlternative2),
 }
 
 /// OpenAPI model `ShexReportResultsItemShapeAlternative2`. Generated members retain unknown fields.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ShexReportResultsItemShapeAlternative2 {
+    #[serde(deserialize_with = "deserialize_const_start")]
     pub r#type: String,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -3572,8 +3577,8 @@ pub struct SupportFact {
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum SupportFactGraph {
-    Alternative1(String),
     Alternative2(RdfTerm),
+    Alternative1(String),
 }
 
 /// OpenAPI model `Task`. Generated members retain unknown fields.
@@ -3902,8 +3907,8 @@ pub enum ValidationConfigDataGraph {
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum ValidationConfigRequest {
-    Alternative1(ValidationConfig),
     Alternative2(CombinedValidationConfig),
+    Alternative1(ValidationConfig),
 }
 
 /// OpenAPI model `ValidationConfigShapeMap`. Generated members retain unknown fields.
@@ -3949,6 +3954,7 @@ pub struct ValidationStatusAlternative1 {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ValidationStatusAlternative2 {
     pub config: CombinedValidationConfig,
+    #[serde(deserialize_with = "deserialize_const_combined")]
     pub language: String,
     pub status: ValidationStatusAlternative2Status,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4668,4 +4674,55 @@ fn deserialize_optional_integer<'de, D: serde::Deserializer<'de>>(
         .map(integer)
         .transpose()
         .map_err(serde::de::Error::custom)
+}
+
+fn constant<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    expected: &'static str,
+) -> Result<String, D::Error> {
+    let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+    if value == expected {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::invalid_value(
+            serde::de::Unexpected::Str(&value),
+            &expected,
+        ))
+    }
+}
+
+fn deserialize_const_cardinality<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    constant(deserializer, "cardinality")
+}
+
+fn deserialize_const_combined<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    constant(deserializer, "combined")
+}
+
+fn deserialize_const_no_match<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    constant(deserializer, "noMatch")
+}
+
+fn deserialize_const_reference<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    constant(deserializer, "reference")
+}
+
+fn deserialize_const_sem_act<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    constant(deserializer, "semAct")
+}
+
+fn deserialize_const_start<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    constant(deserializer, "start")
 }

@@ -11,8 +11,9 @@ use sparkles_client::admin_types::{
     AutoReasonRequest, BranchPatch, BranchSettings, CloneRequest, CompactionPolicy, ConflictReport,
     InferenceExplainRequest, InferenceExplainRequestTriple, LinkEntitiesRequest,
     LinkEntitiesRequestMentionsItem, MergeRequest, PickRequest, QueryReasoningSetting,
-    QuotaRequest, RdfTerm, RdfsRequest, RdfsStatus, ReasonRequest, RecallRequest, TextConfig,
-    TextStatus, ValidationConfig, ValidationStatus, VectorIndexConfig,
+    QuotaRequest, RdfTerm, RdfsRequest, RdfsStatus, ReasonRequest, RecallRequest,
+    ShexReportResultsItemShape, TextConfig, TextStatus, ValidationConfig, ValidationStatus,
+    VectorIndexConfig,
 };
 use sparkles_client::{
     AdminOptions, At, BranchDeleteOptions, ChangesOptions, Client, Error, Graph,
@@ -550,6 +551,10 @@ async fn validation() {
     let shex = ShexRequest::new("<urn:S> {}", "<urn:a>@<urn:S>");
     let report = ds.shex(&shex, &ValidationOptions::new()).await.unwrap();
     assert_eq!(report.results[0].status, "conformant");
+    assert!(matches!(
+        &report.results[0].shape,
+        ShexReportResultsItemShape::Alternative1(shape) if shape.as_str() == Some("urn:S")
+    ));
     let request = mock.request();
     assert_eq!(request.line, "POST /ds/shex?format=json");
     assert_eq!(
@@ -564,6 +569,16 @@ async fn validation() {
         mock.request().line,
         "POST /ds/shex?format=json&schema=guard&map=<urn:a>@START"
     );
+    mock.reply(
+        200,
+        SHEX.replace(r#"{"type":"uri","value":"urn:S"}"#, r#"{"type":"start"}"#),
+    );
+    let report = ds.shex(&shex, &ValidationOptions::new()).await.unwrap();
+    assert!(matches!(
+        &report.results[0].shape,
+        ShexReportResultsItemShape::Alternative2(start) if start.r#type == "start"
+    ));
+    mock.request();
     let error = ds.shex(&shex, &scope).await.unwrap_err();
     assert!(matches!(error, Error::Config(_)), "{error:?}");
 
