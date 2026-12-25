@@ -16,8 +16,19 @@ pub fn finalize_callback(kind: &'static str, callback: Callback) {
     }
 }
 
+/// What ended a body first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// a limit or the producer
+    Failed,
+    /// the client, by dropping it unread
+    Dropped,
+}
+
 #[derive(Default)]
 struct SignalState {
+    /// Recorded before the callbacks run, so that a drop between the two finds it.
+    end: Option<End>,
     aborted: bool,
     admission_bound: bool,
     observation_bound: bool,
@@ -32,6 +43,21 @@ pub struct Abort(Arc<Mutex<SignalState>>);
 impl Abort {
     pub fn is_aborted(&self) -> bool {
         self.0.lock().aborted
+    }
+
+    /// Record that the body failed. Returns whether it did so before the client dropped it.
+    pub fn latch_failure(&self) -> bool {
+        self.latch(End::Failed) == End::Failed
+    }
+
+    /// Record that the client dropped the body. Returns whether it did so before the body
+    /// failed.
+    pub fn latch_drop(&self) -> bool {
+        self.latch(End::Dropped) == End::Dropped
+    }
+
+    fn latch(&self, end: End) -> End {
+        *self.0.lock().end.get_or_insert(end)
     }
 
     pub fn bind_admission(&self, callback: impl FnOnce() + Send + 'static) {

@@ -1921,6 +1921,10 @@ and final quiescent publication. A prior producer or budget failure remains prim
 a later idle expiry aborts its body. A failed timer cannot yield clean EOF.
 
 After response publication, expiry truncates the transfer and cannot change its status.
+The abort signal records whether a failure or the client's drop ended the body first, at
+the moment either happens. The access log takes its status from that record, so an unread
+body that times out logs the response's own status even when the client drops it before
+the timer has run its callbacks. A body whose drop came first logs 499 and `cancelled`.
 It does not produce a clean native document or final compression trailer. Buffered
 small answers keep their existing early status and fast path, and every streamed body
 keeps the existing bounded chunk queue. One owned timer and final-tail producer join

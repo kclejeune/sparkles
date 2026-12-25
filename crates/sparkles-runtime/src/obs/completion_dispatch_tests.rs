@@ -160,3 +160,62 @@ fn body_first_deferred_abort_keeps_originating_dispatcher() {
 fn filtered_request_span_still_keeps_originating_access_dispatcher() {
     completed_on_foreign_thread(false, true);
 }
+
+/// Item 1165: the access log takes the body end that was latched first, whether or not the
+/// abort's callback ran before the client dropped the body.
+#[test]
+fn a_dropped_body_logs_the_end_that_was_latched_first() {
+    use crate::http::StreamAbort;
+    // a second live dispatcher, for the reason given in `completed_on_foreign_thread`
+    let _second = dispatch(Buffer::default(), false);
+    let logged = |limit_first: bool, callback_first: bool| {
+        let buffer = Buffer::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(
+            dir.path(),
+            sparkles::store::StoreOptions::default(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        state.access_log = true;
+        let state = Arc::new(state);
+        let deferred = DeferredReport::default();
+        tracing::dispatcher::with_default(&dispatch(buffer.clone(), false), || {
+            deferred.observe(
+                Pending::new(state.clone(), Span::none(), Op::Query, None, false),
+                200,
+                false,
+            );
+        });
+        let abort = StreamAbort::default();
+        let body = deferred.wrap(axum::body::Body::from("unread"), Some(abort.clone()));
+        let report = deferred.clone();
+        abort.bind_observation(move || report.abort_body());
+        let outcome = if limit_first {
+            assert!(abort.latch_failure());
+            Outcome::Timeout
+        } else {
+            Outcome::Cancelled
+        };
+        if callback_first {
+            abort.fire();
+        }
+        drop(body);
+        abort.fire();
+        deferred.producer_done(RequestReport {
+            operation: Some(Op::Query),
+            outcome: Some(outcome),
+            ..Default::default()
+        });
+        let access = buffer.access();
+        assert_eq!(access.len(), 1);
+        let fields = &access[0]["fields"];
+        (
+            fields["status"].as_u64().unwrap(),
+            fields["outcome"].as_str().unwrap().to_owned(),
+        )
+    };
+    assert_eq!(logged(true, true), (200, "timeout".into()));
+    assert_eq!(logged(true, false), (200, "timeout".into()));
+    assert_eq!(logged(false, false), (499, "cancelled".into()));
+}

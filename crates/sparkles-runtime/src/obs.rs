@@ -646,8 +646,9 @@ pub async fn observe(State(st): State<Arc<AppState>>, mut req: Request, next: Ne
     if let Some(deferred) = resp.extensions_mut().remove::<DeferredReport>() {
         deferred.observe(pending, resp.status().as_u16(), head);
         let body = std::mem::replace(resp.body_mut(), axum::body::Body::empty());
-        *resp.body_mut() = deferred.wrap(body);
-        if let Some(abort) = resp.extensions().get::<crate::http::StreamAbort>() {
+        let abort = resp.extensions().get::<crate::http::StreamAbort>().cloned();
+        *resp.body_mut() = deferred.wrap(body, abort.clone());
+        if let Some(abort) = abort {
             abort.bind_observation(move || deferred.abort_body());
         }
     } else {

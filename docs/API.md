@@ -305,7 +305,8 @@ of the request carries it.
   `Sparkles-Validation` header) and `validation_ms`.
 
 A request whose client disconnects is logged with `status=499` and `outcome=cancelled`. The
-499 is never sent. The span holds the matched route (`/{ds}/sparql`), never the raw URI.
+499 is never sent. A streamed answer that its idle or transfer limit ended before the client
+dropped it keeps the status it was sent with and `outcome=timeout`. The span holds the matched route (`/{ds}/sparql`), never the raw URI.
 Query and update text is logged only at DEBUG under `sparkles::query`
 (`RUST_LOG=sparkles::query=debug`), cut to 2048 characters. `--log-format json` writes one
 JSON object per line.

@@ -1,6 +1,7 @@
 //! Complete a cursor request once both its producer and response body terminate.
 
 use super::{Outcome, Pending, RequestReport};
+use crate::http::StreamAbort;
 use axum::body::{Body, Bytes};
 use http_body::{Body as _, Frame};
 use parking_lot::Mutex;
@@ -90,11 +91,13 @@ impl DeferredReport {
         ready.0.complete(ready.1, &ready.2);
     }
 
-    pub(super) fn wrap(&self, body: Body) -> Body {
+    /// Report how `body` ends. `abort` is the signal of a body with its own limits.
+    pub(super) fn wrap(&self, body: Body, abort: Option<StreamAbort>) -> Body {
         Body::new(ObservedBody {
             remaining: body.size_hint().exact(),
             inner: body,
             report: self.clone(),
+            abort,
             ended: false,
         })
     }
@@ -103,6 +106,7 @@ impl DeferredReport {
 struct ObservedBody {
     inner: Body,
     report: DeferredReport,
+    abort: Option<StreamAbort>,
     /// The data bytes remaining when the inner body advertises an exact length.
     remaining: Option<u64>,
     ended: bool,
@@ -160,8 +164,12 @@ impl Drop for ObservedBody {
             // bytes advertised by a fixed-length body.
             let end = if self.inner.is_end_stream() || self.remaining == Some(0) {
                 BodyEnd::Complete
-            } else {
+            } else if self.abort.as_ref().is_none_or(StreamAbort::latch_drop) {
                 BodyEnd::Dropped
+            } else {
+                // A limit or the producer ended the body first, and its callback has yet
+                // to report that.
+                BodyEnd::Failed
             };
             self.report.body_done(end);
         }

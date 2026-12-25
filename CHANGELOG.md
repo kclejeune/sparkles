@@ -132,6 +132,12 @@
 - A demand session that runs out of memory while it collects the changes for a kept table
   gives back its proof columns before it derives the table afresh.
 
+### Access log
+
+- A streamed answer that times out and is then dropped by the client always logs the
+  response's own status with `outcome=timeout`. It logged `499` when the drop came before
+  the timer had reported the timeout.
+
 ### MCP authorization
 
 - Deleting a protected branch whose directory is missing answers an MCP token without

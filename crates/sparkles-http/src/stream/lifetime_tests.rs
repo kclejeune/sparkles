@@ -306,7 +306,7 @@ async fn callback_panic_does_not_skip_other_callback_wake_or_notify() {
         tokio::pin!(notified);
         notified.as_mut().enable();
         let original = sparkles::Error::Io(io::Error::other("original producer failure"));
-        let action = Shared::abort_locked(&mut shared.state.lock(), &original);
+        let action = shared.abort_locked(&mut shared.state.lock(), &original);
         // Only the test contains the old function's unwind, after its receiver
         // was already dropped. No live worker or timer exists in this fixture.
         let escaped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -814,7 +814,7 @@ async fn earlier_failure_and_late_callbacks_are_preserved_once_outside_locks() {
     let (shared, tx) = shared(timeouts());
     let early = sparkles::Error::Io(io::Error::other("original failure"));
     Shared::remember(&mut shared.state.lock(), &early);
-    let action = Shared::abort_locked(&mut shared.state.lock(), &sparkles::Error::Timeout);
+    let action = shared.abort_locked(&mut shared.state.lock(), &sparkles::Error::Timeout);
     shared.complete_abort(action);
     let calls = Arc::new(AtomicUsize::new(0));
     for admission in [true, false] {
@@ -842,4 +842,32 @@ async fn earlier_failure_and_late_callbacks_are_preserved_once_outside_locks() {
             .contains("original failure")
     );
     assert!(tx.is_closed());
+}
+
+/// Item 1165: a limit that expires after the observer recorded the client's drop, and before
+/// the receiver's own drop, does not turn the cancelled body into a timed-out one.
+#[tokio::test(start_paused = true)]
+async fn the_first_end_of_a_body_decides_between_timeout_and_cancelled() {
+    for dropped_first in [true, false] {
+        let (shared, tx) = shared(timeouts());
+        tx.try_send(Ok(axum::body::Bytes::from_static(b"queued")))
+            .unwrap();
+        let (action, _) = shared.arm(&mut shared.state.lock(), Instant::now());
+        shared.complete_abort(action);
+        if dropped_first {
+            assert!(shared.abort.latch_drop());
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let action = shared.expire_locked(&mut shared.state.lock(), Instant::now());
+        // The limit is latched here and its callbacks have not run.
+        assert!(action.is_some() && !shared.abort.is_aborted());
+        assert_eq!(shared.abort.latch_drop(), dropped_first);
+        shared.complete_abort(action);
+        let state = shared.state.lock();
+        if dropped_first {
+            assert!(matches!(state.failure, Some(sparkles::Error::Cancelled)));
+        } else {
+            assert!(matches!(state.failure, Some(sparkles::Error::Timeout)));
+        }
+    }
 }

@@ -67,12 +67,15 @@ impl Shared {
             state.failure = Some(copy_error(error));
         }
     }
-    fn abort_locked(state: &mut State, error: &sparkles::Error) -> Option<AbortAction> {
+    fn abort_locked(&self, state: &mut State, error: &sparkles::Error) -> Option<AbortAction> {
         Self::remember(state, error);
         if state.aborted {
             return None;
         }
         state.aborted = true;
+        // The observer reads this if the body is dropped before `complete_abort` runs its
+        // callback. A drop that it has already recorded stays the first end.
+        self.abort.latch_failure();
         Some(AbortAction {
             receiver: state.receiver.take(),
             waker: state.waker.take(),
@@ -95,13 +98,13 @@ impl Shared {
     fn due(state: &State, now: Instant) -> bool {
         state.idle_at.is_some_and(|at| now >= at) || state.transfer_at.is_some_and(|at| now >= at)
     }
-    fn expire_locked(state: &mut State, now: Instant) -> Option<AbortAction> {
+    fn expire_locked(&self, state: &mut State, now: Instant) -> Option<AbortAction> {
         if state.aborted || state.terminal_requested {
             return None;
         }
         let cancel = state.task_cancel.as_ref();
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Self::abort_locked(state, &sparkles::Error::Cancelled);
+            return self.abort_locked(state, &sparkles::Error::Cancelled);
         }
         if Self::due(state, now) {
             let limit = if state.transfer_at.is_some_and(|at| now >= at) {
@@ -110,7 +113,14 @@ impl Shared {
                 "idle"
             };
             tracing::debug!(target: "sparkles::http::stream::lifetime", limit, "streamed response deadline expired");
-            Self::abort_locked(state, &sparkles::Error::Timeout)
+            // The observer can have recorded the client's drop just before the receiver's
+            // own drop gets here. That body did not time out.
+            let error = if self.abort.latch_failure() {
+                sparkles::Error::Timeout
+            } else {
+                sparkles::Error::Cancelled
+            };
+            self.abort_locked(state, &error)
         } else {
             None
         }
@@ -126,7 +136,7 @@ impl Shared {
                 }
                 None => {
                     return (
-                        Self::abort_locked(
+                        self.abort_locked(
                             state,
                             &sparkles::Error::Io(io::Error::other(
                                 "response idle deadline is not representable",
@@ -159,7 +169,8 @@ impl Shared {
         let action = {
             let mut state = self.state.lock();
             state.dropped = true;
-            Self::abort_locked(&mut state, &sparkles::Error::Cancelled)
+            self.abort.latch_drop();
+            self.abort_locked(&mut state, &sparkles::Error::Cancelled)
         };
         self.complete_abort(action);
     }
@@ -174,7 +185,7 @@ impl Shared {
                 let action = if end {
                     None
                 } else {
-                    Self::expire_locked(&mut state, Instant::now())
+                    self.expire_locked(&mut state, Instant::now())
                 };
                 let poll = state.task_cancel.is_some();
                 let poll_at = poll.then(|| Instant::now() + CANCEL_POLL);
@@ -252,7 +263,7 @@ impl Producer {
             published: false,
         };
         if timeouts.transfer.is_some() && transfer_at.is_none() {
-            let action = Shared::abort_locked(
+            let action = shared.abort_locked(
                 &mut shared.state.lock(),
                 &sparkles::Error::Io(io::Error::other(
                     "response transfer deadline is not representable",
@@ -299,7 +310,7 @@ impl Producer {
         item: Chunk,
     ) -> io::Result<Result<(), mpsc::error::TrySendError<Chunk>>> {
         let mut state = self.shared.state.lock();
-        let action = Shared::expire_locked(&mut state, Instant::now());
+        let action = self.shared.expire_locked(&mut state, Instant::now());
         if state.aborted {
             let error = Shared::failure_io(&state);
             drop(state);
@@ -326,7 +337,7 @@ impl Producer {
         item: Chunk,
     ) -> io::Result<()> {
         let mut state = self.shared.state.lock();
-        let action = Shared::expire_locked(&mut state, Instant::now());
+        let action = self.shared.expire_locked(&mut state, Instant::now());
         if state.aborted {
             let error = Shared::failure_io(&state);
             drop(state);
@@ -378,7 +389,7 @@ impl Producer {
             if let Some(task) = task
                 && let Err(error) = task.await
             {
-                let action = Shared::abort_locked(
+                let action = shared.abort_locked(
                     &mut shared.state.lock(),
                     &sparkles::Error::Io(io::Error::other(format!(
                         "response timer stopped unexpectedly: {error}"
@@ -415,7 +426,7 @@ impl Producer {
                     .failure
                     .as_ref()
                     .map(copy_error)
-                    .and_then(|error| Shared::abort_locked(&mut state, &error))
+                    .and_then(|error| self.shared.abort_locked(&mut state, &error))
             } else {
                 None
             };
@@ -431,7 +442,7 @@ impl Producer {
 impl Drop for Producer {
     fn drop(&mut self) {
         if !self.published {
-            let action = Shared::abort_locked(
+            let action = self.shared.abort_locked(
                 &mut self.shared.state.lock(),
                 &sparkles::Error::Io(io::Error::other("response producer stopped unexpectedly")),
             );
@@ -473,7 +484,7 @@ impl Stream for Receiver {
         }
         let mut state = this.shared.state.lock();
         state.waker = Some(cx.waker().clone());
-        let action = Shared::expire_locked(&mut state, Instant::now());
+        let action = self.shared.expire_locked(&mut state, Instant::now());
         let result = if state.aborted {
             Poll::Ready(Some(Err(Shared::failure_io(&state))))
         } else {
