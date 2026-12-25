@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Batched membership tests
+
+- `Dataset.contains_all` in Rust and Python, `containsAll` on the JVM and `hasAll` in Node
+  look a batch of 16 or more known quads up in the order of the index, so each index block
+  is read once for the batch. Answers keep the caller's order. The call holds about 80
+  bytes for each quad while it runs.
+- Added `Snapshot::contains_all` and `Snapshot::contains_all_checked` to the Rust engine
+  for batches of term ids. The second takes a check that can stop the call.
+
 ### Demo datasets
 
 - Added **Load a demo dataset** to the web console's Datasets page. It loads one of four

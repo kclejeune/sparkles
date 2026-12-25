@@ -498,10 +498,18 @@ no permit.
   transaction of its own. TIM answered the same batch one by one in 0.18 µs each in one
   transaction, and a single probe in its own transaction in 0.49 µs. A profile of the
   batch on the laptop puts 27% of its samples in the index probe, most of it the block cache lookup
-  that each quad makes, 14% in the lookup of term ids and 14% in the Kotlin writer. A
-  probe of a sorted batch that reads each block once is the step left for it, which is
-  [ROADMAP](../../ROADMAP.md) item 946. `find` over several subjects in one call is not
-  built.
+  that each quad makes, 14% in the lookup of term ids and 14% in the Kotlin writer.
+
+  These figures were taken with one index lookup for each quad. The native side now
+  resolves the ids of the whole batch first and passes them to `Snapshot::contains_all`,
+  which sorts them into the order of the SPO index. One forward pass over the delta and
+  then the base index answers the batch. Each block, or each segment of a block that few
+  quads fall in, is fetched from the block cache once, and the answers return in the
+  caller's order. A batch with fewer than 16 quads whose terms are all known keeps the
+  single lookups. The ids and the sorted copy take about 80 bytes for each quad while the
+  call runs. The new pass and the threshold of 16 have not been timed.
+  [ROADMAP](../../ROADMAP.md) item 946 keeps that measurement on an Intel host. `find`
+  over several subjects in one call is not built.
 * **JVM metrics** ([ROADMAP](../../ROADMAP.md) item 76). [FEATURES](../../FEATURES.md) lists no
   JVM metrics. The server's metrics are counted in `crates/sparkles-runtime/src/obs.rs` and
   are not reachable from the library, and the FFI exposes no dataset statistics. The

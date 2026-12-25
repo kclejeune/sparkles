@@ -1652,8 +1652,15 @@ it while its queries run.
   laptop puts 21%
   of its samples in the block cache lookup that each quad's index probe makes, 20% in
   reading the kept id of each term, 14% in reading the request and 17% in the
-  JavaScript term table and encoder. A probe of a sorted batch that reads each index
-  block once is the step left for it, which is ROADMAP item 946.
+  JavaScript term table and encoder.
+
+  These figures were taken with one index lookup for each quad. `hasAll` now collects the
+  ids of its rows and passes them to `Snapshot::contains_all`, which sorts a batch of 16
+  or more known quads into the index's order and reads each block once, as
+  [P04](P04-jvm-bindings/OUTCOME.md#roadmap-follow-ups-2026-10-12) describes. A row with
+  a blank node or a triple term, or one that reads the default graph as a union, is still
+  matched on its own. The effect has not been timed, and ROADMAP item 946 keeps that
+  measurement on an Intel host.
 * **Release work** (item 58), designed in [X12](X12-release-engineering.md):
   * *npm publishing.* `node-packages.yml` builds and checks the packages, and publishing
     needs an explicitly enabled npm environment. Switching it on needs the npm scope,
