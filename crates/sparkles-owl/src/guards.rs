@@ -340,6 +340,8 @@ enum Test<'a> {
     Prop(Box<Prop<'a>>),
     Datatype(&'a str),
     Literal,
+    /// an IRI or a blank node, which an individual is
+    Resource,
     /// a predicate of SHACL that a shape takes once, and its object
     Facet(&'static str, String),
 }
@@ -440,6 +442,46 @@ fn count<'a>(path: Path<'a>, min: Option<u32>, max: Option<u32>, filler: Test<'a
     p.max = max;
     p.qualified = qualified;
     p.test()
+}
+
+/// Whether every node that passes `t` is an IRI or a blank node.
+fn is_resource(t: &Test<'_>) -> bool {
+    match t {
+        Test::False | Test::Class(_) | Test::Resource => true,
+        Test::In(vs) => vs.iter().all(|v| matches!(v, Value::Iri(_))),
+        Test::And(ts) => ts.iter().any(is_resource),
+        Test::Or(ts) | Test::Xone(ts) => ts.iter().all(is_resource),
+        // a literal is the subject of no triple
+        Test::Prop(p) => matches!(p.path, Path::Direct(_)) && (p.min.is_some() || p.has.is_some()),
+        Test::True | Test::Not(_) | Test::Datatype(_) | Test::Literal | Test::Facet(..) => false,
+    }
+}
+
+/// Between `min` and `max` individuals that pass `filler` are values of the object property
+/// of `path`. A literal is no individual, so it is not counted, even where it would pass
+/// `filler`, as it passes the complement of a class. The values of an inverse path are
+/// subjects, which no literal is.
+fn individuals<'a>(
+    path: Path<'a>,
+    min: Option<u32>,
+    max: Option<u32>,
+    filler: Test<'a>,
+) -> Test<'a> {
+    let filler = match path {
+        Path::Direct(_) if !is_resource(&filler) => and(vec![Test::Resource, filler]),
+        _ => filler,
+    };
+    count(path, min, max, filler)
+}
+
+/// Between `min` and `max` literals that pass `filler`, a condition of a data range, are
+/// values of the data property of `path`.
+fn literals<'a>(path: Path<'a>, min: Option<u32>, max: Option<u32>, filler: Test<'a>) -> Test<'a> {
+    let filler = match filler {
+        Test::True => Test::Literal,
+        t => t,
+    };
+    count(path, min, max, filler)
 }
 
 /// Every value of `path` passes `filler`.
@@ -684,7 +726,7 @@ impl<'a> Compiler<'_, 'a> {
             }
             C::ObjectSomeValuesFrom(p, c) => {
                 let p = self.object(p)?;
-                count(p, Some(1), None, self.class(c, depth + 1)?)
+                individuals(p, Some(1), None, self.class(c, depth + 1)?)
             }
             C::ObjectAllValuesFrom(p, c) => {
                 let p = self.object(p)?;
@@ -694,19 +736,19 @@ impl<'a> Compiler<'_, 'a> {
             C::ObjectHasSelf(_) => return Err(Halt::Skip(SELF)),
             C::ObjectMinCardinality(n, p, c) => {
                 let p = self.object(p)?;
-                count(p, Some(*n), None, self.filler(c, depth)?)
+                individuals(p, Some(*n), None, self.filler(c, depth)?)
             }
             C::ObjectMaxCardinality(n, p, c) => {
                 let p = self.object(p)?;
-                count(p, None, Some(*n), self.filler(c, depth)?)
+                individuals(p, None, Some(*n), self.filler(c, depth)?)
             }
             C::ObjectExactCardinality(n, p, c) => {
                 let p = self.object(p)?;
-                count(p, Some(*n), Some(*n), self.filler(c, depth)?)
+                individuals(p, Some(*n), Some(*n), self.filler(c, depth)?)
             }
             C::DataSomeValuesFrom(ps, r) => {
                 let p = self.one(ps)?;
-                count(p, Some(1), None, self.range(r, depth + 1)?)
+                literals(p, Some(1), None, self.range(r, depth + 1)?)
             }
             C::DataAllValuesFrom(ps, r) => {
                 let p = self.one(ps)?;
@@ -715,15 +757,15 @@ impl<'a> Compiler<'_, 'a> {
             C::DataHasValue(p, l) => has(self.data(p)?, self.literal(l)?),
             C::DataMinCardinality(n, p, r) => {
                 let p = self.data(p)?;
-                count(p, Some(*n), None, self.data_filler(r, depth)?)
+                literals(p, Some(*n), None, self.data_filler(r, depth)?)
             }
             C::DataMaxCardinality(n, p, r) => {
                 let p = self.data(p)?;
-                count(p, None, Some(*n), self.data_filler(r, depth)?)
+                literals(p, None, Some(*n), self.data_filler(r, depth)?)
             }
             C::DataExactCardinality(n, p, r) => {
                 let p = self.data(p)?;
-                count(p, Some(*n), Some(*n), self.data_filler(r, depth)?)
+                literals(p, Some(*n), Some(*n), self.data_filler(r, depth)?)
             }
         })
     }
@@ -1085,10 +1127,10 @@ impl<'a> Compiler<'_, 'a> {
             target: p.target(),
             rest: None,
         };
-        let once = |p: Path<'a>| Compiled {
+        let once = |p: Path<'a>, test: Test<'a>| Compiled {
             shapes: vec![Shape {
                 targets: vec![p.target()],
-                test: count(p, None, Some(1), Test::True),
+                test,
             }],
             partial: None,
         };
@@ -1144,9 +1186,18 @@ impl<'a> Compiler<'_, 'a> {
                     partial: None,
                 }
             }
-            A::FunctionalObjectProperty(p) => once(self.object(p)?),
-            A::InverseFunctionalObjectProperty(p) => once(self.object(p)?.inverse()),
-            A::FunctionalDataProperty(p) => once(self.data(p)?),
+            A::FunctionalObjectProperty(p) => {
+                let p = self.object(p)?;
+                once(p, individuals(p, None, Some(1), Test::True))
+            }
+            A::InverseFunctionalObjectProperty(p) => {
+                let p = self.object(p)?.inverse();
+                once(p, individuals(p, None, Some(1), Test::True))
+            }
+            A::FunctionalDataProperty(p) => {
+                let p = self.data(p)?;
+                once(p, literals(p, None, Some(1), Test::True))
+            }
             A::DisjointObjectProperties(ps) => {
                 let ps: Result<Vec<_>, _> = ps.iter().map(|p| self.object(p)).collect();
                 self.disjoint_paths(&ps?)?
@@ -1338,6 +1389,7 @@ impl<'a> Compiler<'_, 'a> {
             }
             Test::Datatype(d) => self.single("sh:datatype", used, |c| c.pointed("", d, "")),
             Test::Literal => self.single("sh:nodeKind", used, |c| c.push("sh:Literal")),
+            Test::Resource => self.single("sh:nodeKind", used, |c| c.push("sh:BlankNodeOrIRI")),
             Test::Facet(p, v) => self.single(p, used, |c| c.push(v)),
             Test::Prop(p) => self.property(p, note),
         }

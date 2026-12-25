@@ -136,12 +136,12 @@ fn cardinalities_and_quantifiers_constrain_a_named_class() {
         &g,
         &[
             "sh:targetClass <http://ex.org/Course> ;",
-            "sh:property [ sh:path <http://ex.org/taughtBy> ; sh:minCount 1 ; ]",
+            "sh:property [ sh:path <http://ex.org/taughtBy> ; sh:qualifiedValueShape [ sh:nodeKind sh:BlankNodeOrIRI ; ] ; sh:qualifiedMinCount 1 ; ]",
             "sh:qualifiedValueShape [ sh:class <http://ex.org/Professor> ; ] ; sh:qualifiedMaxCount 3 ;",
             "sh:path <http://ex.org/taughtBy> ; sh:class <http://ex.org/Person> ; ]",
             "sh:qualifiedValueShape [ sh:class <http://ex.org/Programme> ; ] ; sh:qualifiedMinCount 1 ;",
             "sh:hasValue <http://ex.org/Campus> ;",
-            "sh:path <http://ex.org/title> ; sh:minCount 1 ; sh:maxCount 1 ;",
+            "sh:path <http://ex.org/title> ; sh:qualifiedValueShape [ sh:nodeKind sh:Literal ; ] ; sh:qualifiedMinCount 1 ; sh:qualifiedMaxCount 1 ;",
         ],
     );
 }
@@ -152,8 +152,44 @@ fn functional_properties_have_one_value() {
     holds(
         &g,
         &[
-            "sh:targetSubjectsOf <http://ex.org/head> ; sh:property [ sh:path <http://ex.org/head> ; sh:maxCount 1 ; ]",
+            "sh:targetSubjectsOf <http://ex.org/head> ; sh:property [ sh:path <http://ex.org/head> ; sh:qualifiedValueShape [ sh:nodeKind sh:BlankNodeOrIRI ; ] ; sh:qualifiedMaxCount 1 ; ]",
             "sh:targetObjectsOf <http://ex.org/head> ; sh:property [ sh:path [ sh:inversePath <http://ex.org/head> ] ; sh:maxCount 1 ; ]",
+        ],
+    );
+}
+
+#[test]
+fn a_count_takes_the_values_of_its_kind_of_property_alone() {
+    // no literal is an individual, and a literal passes the complement of a class
+    let g = guards(
+        "SubClassOf(:A ObjectMinCardinality(2 :p ObjectComplementOf(:B)))
+         SubClassOf(:A ObjectMaxCardinality(1 :q ObjectAllValuesFrom(:r :B)))
+         SubClassOf(:A DataMaxCardinality(3 :d))
+         FunctionalDataProperty(:e)",
+    );
+    assert_eq!((g.shapes, g.left.len()), (4, 0));
+    holds(
+        &g,
+        &[
+            "[ sh:nodeKind sh:BlankNodeOrIRI ; sh:not [ sh:class <http://ex.org/B> ; ] ; ] ; sh:qualifiedMinCount 2 ;",
+            "[ sh:nodeKind sh:BlankNodeOrIRI ; sh:property [ sh:path <http://ex.org/r> ; sh:class <http://ex.org/B> ; ] ; ] ; sh:qualifiedMaxCount 1 ;",
+            "[ sh:nodeKind sh:Literal ; ] ; sh:qualifiedMaxCount 3 ;",
+            "[ sh:nodeKind sh:Literal ; ] ; sh:qualifiedMaxCount 1 ;",
+        ],
+    );
+    // a filler of resources and an inverse path need no test of the kind
+    let g = guards(
+        "SubClassOf(:A ObjectMinCardinality(2 :p ObjectOneOf(:x :y)))
+         SubClassOf(:A ObjectMinCardinality(2 ObjectInverseOf(:p)))",
+    );
+    assert!(!g.turtle.contains("nodeKind"), "{}", g.turtle);
+    // a node whose only value is a literal is not what the left side describes
+    let g = guards("SubClassOf(ObjectSomeValuesFrom(:p owl:Thing) :A)");
+    holds(
+        &g,
+        &[
+            "sh:targetSubjectsOf <http://ex.org/p> ; sh:or ( [ sh:not [ sh:property [",
+            "sh:nodeKind sh:BlankNodeOrIRI",
         ],
     );
 }
@@ -247,7 +283,7 @@ fn an_intersection_on_the_left_is_a_condition() {
         &[
             "sh:targetClass <http://ex.org/Course> ; sh:or ( [ sh:not [ sh:property [",
             "sh:hasValue \"phd\" ;",
-            "[ sh:property [ sh:path <http://ex.org/taughtBy> ; sh:minCount 1 ; ] ; ] ) ;",
+            "[ sh:property [ sh:path <http://ex.org/taughtBy> ; sh:qualifiedValueShape [ sh:nodeKind sh:BlankNodeOrIRI ; ] ; sh:qualifiedMinCount 1 ; ] ; ] ) ;",
         ],
     );
 }

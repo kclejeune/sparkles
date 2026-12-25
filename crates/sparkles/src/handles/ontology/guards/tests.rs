@@ -80,6 +80,8 @@ fn the_shapes_accept_and_reject_data() {
     ));
     // one violation of each axiom
     for data in [
+        // a literal is no individual to be taught by
+        ":c a :Course ; :taughtBy \"Ada\" .",
         ":c a :Course .",
         ":c a :Course ; :taughtBy :p, :q . :p a :Professor . :q a :Professor .",
         ":c a :Course ; :taughtBy :p .",
@@ -89,6 +91,35 @@ fn the_shapes_accept_and_reject_data() {
     ] {
         assert!(!conforms(data), "{data}");
     }
+}
+
+#[cfg(feature = "shacl")]
+#[test]
+fn a_cardinality_counts_individuals_or_literals_and_not_both() {
+    let shapes = ":Course a owl:Class ; rdfs:subClassOf
+            [ a owl:Restriction ; owl:onProperty :taughtBy ;
+              owl:minCardinality \"1\"^^xsd:nonNegativeInteger ] ,
+            [ a owl:Restriction ; owl:onProperty :title ;
+              owl:minCardinality \"1\"^^xsd:nonNegativeInteger ] .
+        :taughtBy a owl:ObjectProperty . :title a owl:DatatypeProperty .";
+    let conforms = |data: &str| {
+        let ds = dataset(shapes);
+        let g = guards(&ds, &QueryOptions::default()).unwrap();
+        assert_eq!(g.unenforced, 0, "{:?}", g.listed);
+        let shapes =
+            sparkles_shacl::Shapes::parse(&g.turtle, oxrdfio::RdfFormat::Turtle, None).unwrap();
+        insert(&ds, data).unwrap();
+        ds.validation()
+            .shacl(&shapes, &Default::default())
+            .unwrap()
+            .conforms
+    };
+    assert!(conforms(":c a :Course ; :taughtBy :p ; :title \"Logic\" ."));
+    assert!(conforms(":c a :Course ; :taughtBy [] ; :title \"Logic\" ."));
+    assert!(!conforms(
+        ":c a :Course ; :taughtBy \"Ada\" ; :title \"Logic\" ."
+    ));
+    assert!(!conforms(":c a :Course ; :taughtBy :p ; :title :logic ."));
 }
 
 #[cfg(feature = "shacl")]

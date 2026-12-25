@@ -20,13 +20,13 @@
 //!     &GuardRequest::default(),
 //!     &Default::default(),
 //! )?;
-//! assert!(g.turtle.contains("sh:maxCount 1"));
+//! assert!(g.turtle.contains("sh:qualifiedMaxCount 1"));
 //! # Ok::<_, sparkles::Error>(())
 //! ```
 
 use super::classify::conservativity::unmapped_count;
 use super::classify::{stage_axioms, working};
-use super::{Ontologies, OntologyRequest, Opened, check};
+use super::{Ontologies, OntologyRequest, Opened, check, text};
 use crate::error::{Error, Result};
 use crate::sparql::QueryOptions;
 use sha2::{Digest, Sha256};

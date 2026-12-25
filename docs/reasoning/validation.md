@@ -136,7 +136,7 @@ sparkles ontology guards --loc db > guards.ttl
 sparkles settings validation set --loc db --mode reject --shapes guards.ttl
 ```
 
-The shapes treat different IRIs as different individuals and a missing value as a violation. They follow the class hierarchy only through `rdfs:subClassOf` triples in the validated graphs, and they do not follow subproperties. The guard keeps the compiled shapes when the ontology changes, so they are compiled again after an edit.
+The shapes treat different IRIs as different individuals and a missing value as a violation. A cardinality of an object property counts the values that are IRIs or blank nodes, and one of a data property counts the literals. They follow the class hierarchy only through `rdfs:subClassOf` triples in the validated graphs, and they do not follow subproperties. The guard keeps the compiled shapes when the ontology changes, so they are compiled again after an edit.
 
 ## Gate suite validation
 

@@ -684,7 +684,9 @@ answer accounts for every logical axiom of the terminology. A conjunct that SHAC
 cannot express is left out of a superclass expression and marks the axiom partial. A
 disjunct or a negated part cannot be left out, because the shape would then reject data
 the axiom allows, so such an axiom compiles to nothing. A named superclass stays an
-inference, and the converse of a definition is not enforced. Disjoint classes share one
+inference, and the converse of a definition is not enforced. A cardinality counts the
+individuals of an object property and the literals of a data property, so a value of the
+other kind neither meets nor exceeds it. Disjoint classes share one
 shape with `sh:xone`, whose size is linear in their number.
 
 The compiler polls its caller, admits each growth of its state before it allocates, and
