@@ -32,6 +32,9 @@ pub(crate) fn lower_bounds(ctx: &Ctx, a: &[Id], b: &[Id]) -> Result<Vec<u32>> {
     if b.len() > 8 * a.len() {
         let mut j = 0;
         for (i, &x) in a.iter().enumerate() {
+            if i.is_multiple_of(ZIP_CHECK_STEPS) {
+                ctx.check()?;
+            }
             if j < b.len() && b[j] < x {
                 j = gallop(b, j, |y| *y < x);
             }
@@ -274,8 +277,12 @@ fn zip_anti_keep(
     if i < a.len() {
         match sentinel {
             Some(s) => {
-                for r in i..a.len() {
-                    keep[r] = a[r] != s;
+                let rows = a[i..].chunks(ZIP_CHECK_STEPS);
+                for (a, keep) in rows.zip(keep[i..].chunks_mut(ZIP_CHECK_STEPS)) {
+                    ctx.check()?;
+                    for (k, x) in keep.iter_mut().zip(a) {
+                        *k = *x != s;
+                    }
                 }
             }
             None => keep[i..a.len()].fill(true),
@@ -554,4 +561,58 @@ fn zip_semi_count(
 /// counting each qualifying occurrence in `a` with zero heap allocation.
 pub(crate) fn anti_count(ctx: &Ctx, a: &[Id], b: &[Id]) -> Result<usize> {
     Ok(a.len() - semi_count(ctx, a, b)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Error;
+    use crate::sparql::ctx::CHECKS;
+    use crate::store::{Store, StoreOptions};
+    use std::sync::atomic::Ordering;
+
+    /// The cancellation checks that `f` makes.
+    fn checks<T>(f: impl FnOnce() -> T) -> (T, u64) {
+        let before = CHECKS.with(|n| n.get());
+        let out = f();
+        (out, (CHECKS.with(|n| n.get()) - before) as u64)
+    }
+
+    /// Galloping over a much longer `b` checks every [`ZIP_CHECK_STEPS`] rows of `a`.
+    #[test]
+    fn lower_bounds_check_while_galloping_over_b() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let n = 2 * ZIP_CHECK_STEPS + 1;
+        let a: Vec<Id> = (0..n as u64).map(|i| Id(9 * i)).collect();
+        let b: Vec<Id> = (0..9 * n as u64).map(Id).collect();
+        let (first, seen) = checks(|| lower_bounds(&ctx, &a, &b).unwrap());
+        assert_eq!(seen, 3);
+        assert!(first.iter().enumerate().all(|(i, &j)| j as usize == 9 * i));
+        ctx.cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(lower_bounds(&ctx, &a, &b), Err(Error::Cancelled)));
+    }
+
+    /// The rows of a lane that are left when its part of `b` has run out are compared
+    /// with the sentinel, with a check every [`ZIP_CHECK_STEPS`] rows.
+    #[test]
+    fn anti_keep_checks_in_the_sentinel_tail() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        // one zipper step uses up `b`, and the last row equals the sentinel
+        let n = 2 * ZIP_CHECK_STEPS + 1;
+        let a: Vec<Id> = (1..=n as u64).map(Id).collect();
+        let run = |keep: &mut [bool]| {
+            let sentinel = Some(Id(n as u64));
+            zip_anti_keep(&ctx, &a, &[Id(0)], sentinel, keep, 0, 0)
+        };
+        let mut keep = vec![false; n];
+        let (r, seen) = checks(|| run(&mut keep));
+        r.unwrap();
+        // one check of the zipper and three of the tail
+        assert_eq!(seen, 4);
+        assert!(keep[..n - 1].iter().all(|k| *k) && !keep[n - 1]);
+        ctx.cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(run(&mut keep), Err(Error::Cancelled)));
+    }
 }
