@@ -125,8 +125,8 @@ impl Ontologies {
     /// `None` when there is no such result, when it found the ontology inconsistent, and
     /// for `opts` with a graph view, since the hierarchy tells what the imports entail.
     /// An error says that a result may exist and could not be read, because `opts`
-    /// stopped the read, its memory was refused, or the file is unreadable or of a newer
-    /// format. A later call can succeed.
+    /// stopped the read, its memory was refused, or the file is unreadable, corrupt or of
+    /// a newer format. A later call can succeed.
     pub fn kept_hierarchy(
         &self,
         graph: Option<&str>,
@@ -149,7 +149,7 @@ impl Ontologies {
         if let Some(h) = self.hierarchy_in_memory(&SLOTS, graph, &snapshot) {
             return Ok(Some(h));
         }
-        let mut newer = None;
+        let mut unread = None;
         for mode in [Mode::Lenient, Mode::Strict] {
             for imports in [ImportMode::Dataset, ImportMode::None] {
                 let req = OntologyRequest {
@@ -164,8 +164,8 @@ impl Ontologies {
                     match self.reload_kept(&snapshot, slot, &key, &opts) {
                         Ok(()) => {}
                         // another slot can still hold a result this build reads
-                        Err(e @ Error::Unsupported(_)) => {
-                            newer = Some(e);
+                        Err(e @ (Error::Unsupported(_) | Error::Corrupt(_))) => {
+                            unread = Some(e);
                             continue;
                         }
                         Err(e) => return Err(e),
@@ -176,7 +176,7 @@ impl Ontologies {
                 }
             }
         }
-        newer.map_or(Ok(None), Err)
+        unread.map_or(Ok(None), Err)
     }
 
     /// The hierarchy of the newest result in memory among `slots` that a read at
@@ -414,6 +414,71 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), newer);
         // neither failure is remembered
         std::fs::write(&path, &bytes).unwrap();
+        check_names(&hierarchy(&ds, None).unwrap());
+    }
+
+    #[test]
+    fn a_corrupt_result_is_not_absent() {
+        use super::super::{Active, KeptQuery, Status};
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let ds = Dataset::open(dir.path()).unwrap();
+            ds.update(ONTOLOGY).unwrap();
+            classify(&ds, false);
+        }
+        let slot = SlotKey::new(false, false);
+        let path = slot.path_in(dir.path());
+        let bytes = std::fs::read(&path).unwrap();
+        let mut flipped = bytes.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        let req = OntologyRequest::default();
+        for corrupt in [&bytes[..6], &bytes[..bytes.len() - 5], &flipped[..]] {
+            std::fs::write(&path, corrupt).unwrap();
+            let ds = Dataset::open(dir.path()).unwrap();
+            let status = || {
+                ds.ontology()
+                    .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
+                    .unwrap()
+                    .status
+            };
+            // a reader of the result goes on without it, before and after this one, which
+            // is told each time
+            for _ in 0..2 {
+                assert_eq!(status(), Status::Unavailable);
+                assert!(matches!(
+                    read(&ds, &QueryOptions::default()),
+                    Err(Error::Corrupt(_))
+                ));
+            }
+            // also while a classification that will replace it runs
+            let snap = ds.store().snapshot();
+            let active = Active {
+                token: uuid::Uuid::new_v4(),
+                key: InputKey::of(&ds.ontology(), &req, &snap),
+                assertions: false,
+                el_only: false,
+                commit: snap.commit,
+                kind: "full",
+                retained_bytes: 0,
+            };
+            let run = |a| ds.state().classify_cache.lock().slot_for_mut(slot).active = a;
+            run(Some(Arc::new(active)));
+            assert!(matches!(
+                read(&ds, &QueryOptions::default()),
+                Err(Error::Corrupt(_))
+            ));
+            run(None);
+            // the file is read again once it is whole
+            std::fs::write(&path, &bytes).unwrap();
+            check_names(&hierarchy(&ds, None).unwrap());
+        }
+        // a result in another slot answers for a corrupt one
+        {
+            let ds = Dataset::open(dir.path()).unwrap();
+            classify(&ds, true);
+        }
+        std::fs::write(&path, &flipped).unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
         check_names(&hierarchy(&ds, None).unwrap());
     }
 }

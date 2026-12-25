@@ -491,8 +491,11 @@ pub(super) enum DiskState {
     /// Persisted disk file has not been inspected yet.
     #[default]
     Unchecked,
-    /// No readable persisted file exists (absent, in-memory store, or corrupt).
+    /// No persisted file exists (absent or in-memory store).
     Absent,
+    /// The persisted file was read and is corrupt. A read that can do without a result
+    /// treats it as absent and does not read it again.
+    Corrupt,
     /// Checked against the named generation and found pinned to another generation.
     MismatchedGen(String),
     /// Loaded from disk or populated by a live classification in this process.
@@ -1195,6 +1198,12 @@ fn entailments_unavailable(part: Part, status: entailments::Kept) -> Error {
         format!("the kept result's {what} {why}"),
     )))
 }
+fn corrupt_slot(slot: SlotKey) -> Error {
+    Error::Corrupt(format!(
+        "the persisted kept classification {} is corrupt",
+        slot.file_name()
+    ))
+}
 impl KeptRead {
     fn unavailable(commit: u64, reason: &'static str) -> Self {
         Self {
@@ -1226,7 +1235,7 @@ impl Ontologies {
         expected_input: &InputKey,
         opts: &QueryOptions,
     ) -> Result<()> {
-        match self.reload_kept(snapshot, slot_key, expected_input, opts) {
+        match self.reload_slot(snapshot, slot_key, expected_input, opts, false) {
             Err(Error::Io(err)) => {
                 tracing::warn!(
                     slot = slot_key.file_name(),
@@ -1235,19 +1244,34 @@ impl Ontologies {
                 );
                 Ok(())
             }
+            // logged when it was found
+            Err(Error::Corrupt(_)) => Ok(()),
             other => other,
         }
     }
 
     /// [`ensure_kept_loaded`](Self::ensure_kept_loaded) for a caller that must tell a
     /// result that is absent from one that could not be read: it also propagates
-    /// [`Error::Io`], after which a later call reads the file again.
+    /// [`Error::Io`] and [`Error::Corrupt`], after which a later call reads the file
+    /// again, whichever caller found it corrupt.
     pub(super) fn reload_kept(
         &self,
         snapshot: &Snapshot,
         slot_key: SlotKey,
         expected_input: &InputKey,
         opts: &QueryOptions,
+    ) -> Result<()> {
+        self.reload_slot(snapshot, slot_key, expected_input, opts, true)
+    }
+
+    /// Reload a slot, reading a file known to be corrupt again only with `reread`.
+    fn reload_slot(
+        &self,
+        snapshot: &Snapshot,
+        slot_key: SlotKey,
+        expected_input: &InputKey,
+        opts: &QueryOptions,
+        reread: bool,
     ) -> Result<()> {
         if opts.graphs.is_some() || !snapshot.cacheable {
             return Ok(());
@@ -1257,10 +1281,15 @@ impl Ontologies {
             let mut cache = state.classify_cache.lock();
             let slot = cache.slot_for_mut(slot_key);
             if slot.publication.is_some() || slot.active.is_some() {
+                // a classification that is under way has not replaced the corrupt file
+                if reread && slot.publication.is_none() && slot.disk_state == DiskState::Corrupt {
+                    return Err(corrupt_slot(slot_key));
+                }
                 false
             } else {
                 match &slot.disk_state {
                     DiskState::Absent => false,
+                    DiskState::Corrupt => reread,
                     DiskState::MismatchedGen(gen_name) if gen_name == &snapshot.generation.name => {
                         false
                     }
@@ -1299,14 +1328,22 @@ impl Ontologies {
                 let cache = state.classify_cache.lock();
                 let slot = cache.slot_for(slot_key);
                 if slot.publication.is_some() || slot.active.is_some() {
+                    if reread && slot.publication.is_none() && slot.disk_state == DiskState::Corrupt
+                    {
+                        return Err(corrupt_slot(slot_key));
+                    }
                     return Ok(());
                 }
                 match &slot.disk_state {
                     DiskState::Absent => return Ok(()),
+                    DiskState::Corrupt if !reread => return Ok(()),
                     DiskState::MismatchedGen(gen_name) if gen_name == &snapshot.generation.name => {
                         return Ok(());
                     }
-                    DiskState::Unchecked | DiskState::Loaded | DiskState::MismatchedGen(_) => {}
+                    DiskState::Unchecked
+                    | DiskState::Corrupt
+                    | DiskState::Loaded
+                    | DiskState::MismatchedGen(_) => {}
                 }
             }
 
@@ -1411,17 +1448,23 @@ impl Ontologies {
                 Err(e @ Error::Unsupported(_)) => Err(e),
                 Err(e @ (Error::Cancelled | Error::Timeout | Error::BudgetExceeded(_))) => Err(e),
                 Err(Error::Corrupt(msg)) => {
-                    tracing::warn!(
-                        slot = slot_key.file_name(),
-                        error = %msg,
-                        "ignoring corrupt persisted kept classification"
-                    );
-                    let mut cache = state.classify_cache.lock();
-                    let slot = cache.slot_for_mut(slot_key);
-                    if slot.publication.is_none() && slot.active.is_none() {
-                        slot.disk_state = DiskState::Absent;
+                    let known = {
+                        let mut cache = state.classify_cache.lock();
+                        let slot = cache.slot_for_mut(slot_key);
+                        let known = slot.disk_state == DiskState::Corrupt;
+                        if slot.publication.is_none() {
+                            slot.disk_state = DiskState::Corrupt;
+                        }
+                        known
+                    };
+                    if !known {
+                        tracing::warn!(
+                            slot = slot_key.file_name(),
+                            error = %msg,
+                            "corrupt persisted kept classification"
+                        );
                     }
-                    Ok(())
+                    Err(Error::Corrupt(msg))
                 }
                 Err(other) => Err(other),
             }
