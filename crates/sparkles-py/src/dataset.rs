@@ -9,19 +9,21 @@ use crate::results::{
     PyPatchStats, PyQuadIterator, PyQuerySolutions, PyQueryTriples, PyUpdateStats,
 };
 use crate::terms::{
-    PyQuad, PyTriple, PyVariable, graph_from_py, graph_to_py, iri_from_py, named_node_from_py, opt,
-    quad_from_py, subject_from_py, term_from_py,
+    PyBlankNode, PyDefaultGraph, PyLiteral, PyNamedNode, PyQuad, PyTriple, PyVariable,
+    graph_from_py, graph_to_py, iri_from_py, named_node_from_py, opt, quad_from_py,
+    subject_from_py, term_from_py,
 };
 use crate::txn::{PyTransaction, WriterSlot};
 use crate::{admin, interrupt};
-use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
+use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term, TermRef};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString};
+use sparkles::embed::{IdGraph, IdPattern, term_id_in};
 use sparkles::history::{At, HistoryOptions};
 use sparkles::sparql::describe::{DescribeMode, DescribeOptions};
 use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
-use sparkles::store::{Store, StoreOptions};
+use sparkles::store::{Snapshot, Store, StoreOptions};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -42,6 +44,83 @@ pub struct PyDataset {
     path: Option<String>,
     writer: WriterSlot,
     pub(crate) group: Option<crate::catalog::DatasetGroup>,
+}
+
+/// A quad pattern of this module's own terms, which borrows them from their Python
+/// objects. `None` is a wildcard, as in the arguments.
+struct NativePattern<'a> {
+    subject: Option<TermRef<'a>>,
+    predicate: Option<TermRef<'a>>,
+    object: Option<TermRef<'a>>,
+    /// `Some(None)` is the default graph
+    graph: Option<Option<TermRef<'a>>>,
+}
+
+impl<'a> NativePattern<'a> {
+    /// `None` when an argument is not a native term that its position takes.
+    fn new(
+        subject: Option<&'a Bound<'_, PyAny>>,
+        predicate: Option<&'a Bound<'_, PyAny>>,
+        object: Option<&'a Bound<'_, PyAny>>,
+        graph: Option<&'a Bound<'_, PyAny>>,
+    ) -> Option<Self> {
+        fn given<'a, 'py>(ob: Option<&'a Bound<'py, PyAny>>) -> Option<&'a Bound<'py, PyAny>> {
+            ob.filter(|o| !o.is_none())
+        }
+        fn iri<'a>(ob: &'a Bound<'_, PyAny>) -> Option<TermRef<'a>> {
+            let n = ob.cast::<PyNamedNode>().ok()?;
+            Some(n.get().inner.as_ref().into())
+        }
+        fn node<'a>(ob: &'a Bound<'_, PyAny>) -> Option<TermRef<'a>> {
+            iri(ob).or_else(|| {
+                let b = ob.cast::<PyBlankNode>().ok()?;
+                Some(b.get().inner.as_ref().into())
+            })
+        }
+        fn term<'a>(ob: &'a Bound<'_, PyAny>) -> Option<TermRef<'a>> {
+            node(ob).or_else(|| {
+                let l = ob.cast::<PyLiteral>().ok()?;
+                Some(l.get().inner.as_ref().into())
+            })
+        }
+        Some(NativePattern {
+            subject: match given(subject) {
+                Some(ob) => Some(node(ob)?),
+                None => None,
+            },
+            predicate: match given(predicate) {
+                Some(ob) => Some(iri(ob)?),
+                None => None,
+            },
+            object: match given(object) {
+                Some(ob) => Some(term(ob)?),
+                None => None,
+            },
+            graph: match given(graph) {
+                Some(ob) if ob.cast::<PyDefaultGraph>().is_ok() => Some(None),
+                Some(ob) => Some(Some(node(ob)?)),
+                None => None,
+            },
+        })
+    }
+
+    /// The pattern in the ids of `snap`, or `None` when `snap` does not know a term.
+    fn ids(&self, snap: &Snapshot) -> Option<IdPattern> {
+        let id = |term: Option<TermRef<'_>>| match term {
+            Some(term) => term_id_in(snap, term).map(Some),
+            None => Some(None),
+        };
+        Some(IdPattern {
+            graph: match self.graph {
+                None => IdGraph::Any,
+                Some(None) => IdGraph::Default,
+                Some(Some(name)) => IdGraph::Named(term_id_in(snap, name)?),
+            },
+            subject: id(self.subject)?,
+            predicate: id(self.predicate)?,
+            object: id(self.object)?,
+        })
+    }
 }
 
 /// Arguments shared by the query methods of datasets and transactions.
@@ -433,6 +512,16 @@ impl PyDataset {
             .unwrap()
             .clone()
             .ok_or_else(|| invalid(py, "the dataset is closed"))
+    }
+
+    /// The engine's handle of an open dataset in memory.
+    fn in_memory(&self) -> Option<sparkles::Dataset> {
+        self.inner
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|ds| ds.store().root().is_none())
+            .cloned()
     }
 
     /// The handle for an operation that takes the writer lock, including captures.
@@ -1357,6 +1446,17 @@ impl PyDataset {
         object: Option<&Bound<'_, PyAny>>,
         graph_name: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyQuadIterator> {
+        // Native terms are looked up where they lie, on a dataset in memory. Any other
+        // argument, one of the wrong type included, goes through the conversions below.
+        if let Some(ds) = self.in_memory()
+            && let Some(pattern) = NativePattern::new(subject, predicate, object, graph_name)
+        {
+            let snap = ds.store().snapshot();
+            let ids = pattern.ids(&snap);
+            return Ok(PyQuadIterator::from_memory_scan(
+                sparkles::embed::quads_by_ids(snap, ids.as_ref()),
+            ));
+        }
         let s: Option<NamedOrBlankNode> = opt(subject, subject_from_py)?;
         let p = opt(predicate, named_node_from_py)?;
         let o: Option<Term> = opt(object, term_from_py)?;

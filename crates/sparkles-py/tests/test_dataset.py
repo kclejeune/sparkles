@@ -123,6 +123,45 @@ def test_quads_for_pattern(ds: Dataset) -> None:
         ds.quads_for_pattern(None, "http://xmlns.com/foaf/0.1/name")  # type: ignore[arg-type]
 
 
+def test_quads_for_pattern_reads_every_choice_of_terms(tmp_path: Path) -> None:
+    """A dataset in memory looks native terms up where they are, and one on disk converts
+    them first. Both answer as a filter over all the quads does."""
+    data = """
+    <http://ex.org/a> <http://ex.org/p> "x" .
+    <http://ex.org/a> <http://ex.org/p> "x"@en .
+    <http://ex.org/a> <http://ex.org/q> <http://ex.org/b> <http://ex.org/g> .
+    <http://ex.org/b> <http://ex.org/p> "x" <http://ex.org/g> .
+    _:n <http://ex.org/p> "1"^^<http://www.w3.org/2001/XMLSchema#integer> .
+    _:n <http://ex.org/p> "x" _:n .
+    <http://ex.org/b> <http://ex.org/q> <<( <http://ex.org/a> <http://ex.org/p> "x" )>> .
+    """
+    with Dataset() as memory, Dataset(tmp_path / "db") as disk:
+        for ds in (memory, disk):
+            ds.load(data, "nq")
+            quads = list(ds)
+            assert len(quads) == 7
+            for probe in quads:
+                parts = (probe.subject, probe.predicate, probe.object, probe.graph_name)
+                for mask in range(16):
+                    s, p, o, g = (t if mask >> i & 1 else None for i, t in enumerate(parts))
+                    want = {
+                        q
+                        for q in quads
+                        if (s is None or q.subject == s)
+                        and (p is None or q.predicate == p)
+                        and (o is None or q.object == o)
+                        and (g is None or q.graph_name == g)
+                    }
+                    got = list(ds.quads_for_pattern(s, p, o, g))  # type: ignore[arg-type]
+                    assert len(got) == len(want)
+                    assert set(got) == want
+            for wrong in ((Literal("x"),), (None, BlankNode("n")), (None, None, None, Literal("x"))):
+                with pytest.raises(TypeError):
+                    ds.quads_for_pattern(*wrong)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="closed"):
+        memory.quads_for_pattern(ex("a"))
+
+
 def test_a13_streaming_iteration() -> None:
     ds = Dataset()
     n = 10_000

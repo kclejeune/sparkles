@@ -1251,6 +1251,12 @@ passes the memory ledger once per cell, which is a third of its samples, where t
 result writers reserve once per row. The value lookup and the subject scan still trail
 pyoxigraph.
 
+On a dataset in memory, `quads_for_pattern` looks this package's own terms up where they
+lie in their Python objects and scans by their ids. It copies no term. An rdflib term, a
+`str` graph name, a triple term or a dataset on disk goes through the conversions as
+before, with the same errors. The effect has not been timed, and item 33 keeps that
+measurement.
+
 ### Graph overview
 
 `Dataset.graph.groups(within, *, by=None, limit=None, at=None, ...)` binds the library's
