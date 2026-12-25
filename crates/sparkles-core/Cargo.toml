@@ -102,7 +102,7 @@ tracing-subscriber.workspace = true
 
 [features]
 # The cached outbound TLS configuration advertises h2 and HTTP/1.1.
-sparkles-tls = ["dep:sparkles-tls", "reqwest/http2"]
+sparkles-tls = ["dep:sparkles-tls", "sparkles-tls/http2", "reqwest/http2"]
 # Full-text search over string literals (Tantivy), `text:query` in SPARQL
 text = ["dep:tantivy", "sparkles-text/text"]
 # GeoSPARQL: `geof:` functions, `spatial:` property functions and a spatial index

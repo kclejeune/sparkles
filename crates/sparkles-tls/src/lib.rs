@@ -1,6 +1,17 @@
-//! Trust roots shared by the CLI, server and Rust client.
+//! TLS shared by the CLI, server and Rust client: trust roots, the cryptographic
+//! profiles, client certificates on both sides, and keys held by PKCS#11 tokens.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "pkcs11"), forbid(unsafe_code))]
+
+pub mod client;
+pub mod client_auth;
+mod der;
+pub mod pkcs11;
+pub mod profile;
+pub mod x509;
+
+pub use client::{ClientOptions, ClientTls};
+pub use profile::Profile;
 
 use std::io;
 use std::sync::LazyLock;

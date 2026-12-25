@@ -1,18 +1,30 @@
 [package]
 name = "sparkles-tls"
-description = "HTTP trust roots for Sparkles clients on minimal systems"
+description = "TLS for Sparkles: trust roots, cryptographic profiles, client certificates and PKCS#11 keys"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# offer HTTP/2 to servers; reqwest must be built with it
+http2 = ["reqwest/http2"]
+# client keys of smart cards and other tokens, through a module loaded at run time
+pkcs11 = ["dep:libloading"]
+
 [dependencies]
 rustls.workspace = true
+rustls-platform-verifier.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 [target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies]
 rustls-native-certs = "0.8"
 webpki-root-certs = "1"
+
+[target.'cfg(unix)'.dependencies]
+libloading = { version = "0.9", optional = true }
 
 [lints]
 workspace = true

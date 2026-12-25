@@ -1,0 +1,697 @@
+//! A PKCS#11 module and the key on one of its tokens, as a rustls signing key.
+
+use super::Uri;
+use super::sys::{self, *};
+use crate::client::PinPrompt;
+use crate::x509::Certificate;
+use rustls::pki_types::CertificateDer;
+use rustls::sign::{CertifiedKey, Signer, SigningKey};
+use rustls::{SignatureAlgorithm, SignatureScheme};
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use std::ffi::c_void;
+use std::fmt;
+use std::io;
+use std::path::Path;
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex, PoisonError};
+use zeroize::Zeroizing;
+
+/// More slots or objects than this are taken for a broken module.
+const MAX_ITEMS: usize = 1024;
+/// The largest certificate or identifier read from a token.
+const MAX_VALUE: usize = 1 << 20;
+
+const P256: &str = "1.2.840.10045.3.1.7";
+const P384: &str = "1.3.132.0.34";
+
+/// Load `path`, log in to the token that `uri` names and find the key.
+pub fn open(
+    path: &Path,
+    uri: &Uri,
+    pin: Option<Zeroizing<String>>,
+    prompt: Option<PinPrompt>,
+) -> io::Result<CertifiedKey> {
+    let module = Module::load(path)?;
+    let mut tokens = Vec::new();
+    for slot in module.slots()? {
+        if uri.slot_id.is_some_and(|id| id != slot) {
+            continue;
+        }
+        // a reader can hold a card that the module does not know
+        let Ok(info) = module.token(slot) else {
+            continue;
+        };
+        if matches(uri, &info) {
+            tokens.push((slot, info));
+        }
+    }
+    let (slot, info) = match tokens.len() {
+        0 => return Err(error("no token matches the PKCS#11 URI")),
+        1 => tokens.remove(0),
+        _ => {
+            let names: Vec<String> = tokens
+                .iter()
+                .map(|(slot, t)| {
+                    format!(
+                        "{} (serial {}, slot {slot})",
+                        field(&t.label),
+                        field(&t.serial)
+                    )
+                })
+                .collect();
+            return Err(error(format!(
+                "several tokens match the PKCS#11 URI, so it must name one by its token, \
+                 serial or slot-id: {}",
+                names.join(", ")
+            )));
+        }
+    };
+    let session = module.session(slot)?;
+    let (cert, id) = session.certificate(uri)?;
+    let parsed = Certificate::parse(&cert)
+        .map_err(|e| error(format!("the certificate on the token is unusable: {e}")))?;
+    let kind = match (&parsed.rsa_bits, parsed.curve.as_deref()) {
+        (Some(_), _) => KeyKind::Rsa,
+        (_, Some(P256)) => KeyKind::P256,
+        (_, Some(P384)) => KeyKind::P384,
+        _ => {
+            return Err(error(
+                "the certificate on the token has neither an RSA, a P-256 nor a P-384 key",
+            ));
+        }
+    };
+    let pin = session.login(&info, pin, prompt)?;
+    let key = session.private_key(&id)?;
+    let always_authenticate = session
+        .attribute(key, CKA_ALWAYS_AUTHENTICATE)
+        .is_ok_and(|v| v.first() == Some(&TRUE));
+    if always_authenticate && pin.is_none() && info.flags & CKF_PROTECTED_AUTHENTICATION_PATH == 0 {
+        return Err(error("the key needs its PIN for every signature"));
+    }
+    let key = TokenKey {
+        token: Arc::new(Token {
+            session: Mutex::new(session),
+            key,
+            // kept only when the token asks for it again
+            pin: pin.filter(|_| always_authenticate),
+            always_authenticate,
+        }),
+        kind,
+    };
+    Ok(CertifiedKey::new(
+        vec![CertificateDer::from(cert)],
+        Arc::new(key),
+    ))
+}
+
+fn matches(uri: &Uri, info: &TokenInfo) -> bool {
+    let is = |want: &Option<String>, have: &[u8]| want.as_ref().is_none_or(|w| *w == field(have));
+    is(&uri.token, &info.label)
+        && is(&uri.manufacturer, &info.manufacturer)
+        && is(&uri.model, &info.model)
+        && is(&uri.serial, &info.serial)
+}
+
+/// A text field, padded with blanks.
+fn field(b: &[u8]) -> String {
+    String::from_utf8_lossy(b)
+        .trim_end_matches([' ', '\0'])
+        .to_string()
+}
+
+/// A loaded module. It is neither finalized nor unloaded, since other code of the
+/// process may use the same library, and unloading some modules crashes at exit.
+#[derive(Clone, Copy)]
+struct Module(&'static FunctionList);
+
+// SAFETY: the function list is read-only and lives as long as the process. The module
+// is initialized for use from several threads, and one without that support is only
+// reached through the lock around its session.
+unsafe impl Send for Module {}
+
+impl Module {
+    fn load(path: &Path) -> io::Result<Module> {
+        let shown = path.display();
+        if !path.is_absolute() {
+            // dlopen would search the library path for a bare name
+            return Err(error(format!(
+                "the path of the PKCS#11 module must be absolute: {shown}"
+            )));
+        }
+        // SAFETY: loading runs the library's initializers. It is code the operator chose.
+        let library = unsafe { libloading::Library::new(path) }
+            .map_err(|e| error(format!("loading the PKCS#11 module {shown}: {e}")))?;
+        let library = Box::leak(Box::new(library));
+        // SAFETY: the specification gives this symbol this type.
+        let get: libloading::Symbol<'_, GetFunctionList> =
+            unsafe { library.get(b"C_GetFunctionList\0") }
+                .map_err(|_| error(format!("{shown} is not a PKCS#11 module")))?;
+        let mut list: *const FunctionList = null();
+        // SAFETY: `list` is valid for the write of one pointer.
+        check(unsafe { get(&mut list) }, "C_GetFunctionList")?;
+        // SAFETY: on success the pointer is null or a list that the module keeps for as
+        // long as it is loaded, and it is never unloaded.
+        let list = unsafe { list.as_ref() }
+            .ok_or_else(|| error(format!("{shown} has no PKCS#11 functions")))?;
+        if list.version.major != 2 {
+            return Err(error(format!(
+                "{shown} has version {}.{} of PKCS#11 and not 2.x",
+                list.version.major, list.version.minor
+            )));
+        }
+        let module = Module(list);
+        module.initialize()?;
+        Ok(module)
+    }
+
+    fn initialize(self) -> io::Result<()> {
+        let f = function(self.0.initialize)?;
+        let mut args = InitializeArgs {
+            mutex: [null_mut(); 4],
+            flags: CKF_OS_LOCKING_OK,
+            reserved: null_mut(),
+        };
+        // SAFETY: `args` is a valid CK_C_INITIALIZE_ARGS for the call.
+        let mut rv = unsafe { f((&raw mut args).cast()) };
+        if rv == CKR_CANT_LOCK {
+            // SAFETY: a null argument means use from one thread at a time, which the
+            // lock around the session gives.
+            rv = unsafe { f(null_mut()) };
+        }
+        if rv == CKR_CRYPTOKI_ALREADY_INITIALIZED {
+            return Ok(());
+        }
+        check(rv, "C_Initialize")
+    }
+
+    /// The slots that hold a token.
+    fn slots(self) -> io::Result<Vec<Slot>> {
+        let f = function(self.0.get_slot_list)?;
+        let mut n: Ulong = 0;
+        // SAFETY: a null list asks for the count alone.
+        check(unsafe { f(TRUE, null_mut(), &mut n) }, "C_GetSlotList")?;
+        let mut slots = vec![0; size(n, MAX_ITEMS)?];
+        n = slots.len() as Ulong;
+        // SAFETY: `slots` has room for `n` slots.
+        check(
+            unsafe { f(TRUE, slots.as_mut_ptr(), &mut n) },
+            "C_GetSlotList",
+        )?;
+        slots.truncate(n as usize);
+        Ok(slots)
+    }
+
+    fn token(self, slot: Slot) -> io::Result<TokenInfo> {
+        let mut info = TokenInfo::default();
+        // SAFETY: `info` is a valid CK_TOKEN_INFO to write.
+        check(
+            unsafe { function(self.0.get_token_info)?(slot, &mut info) },
+            "C_GetTokenInfo",
+        )?;
+        Ok(info)
+    }
+
+    fn session(self, slot: Slot) -> io::Result<OpenSession> {
+        let mut handle = 0;
+        // SAFETY: no callback is given, and `handle` is valid for the write.
+        check(
+            unsafe {
+                function(self.0.open_session)?(
+                    slot,
+                    CKF_SERIAL_SESSION,
+                    null_mut(),
+                    null(),
+                    &mut handle,
+                )
+            },
+            "C_OpenSession",
+        )?;
+        Ok(OpenSession {
+            module: self,
+            handle,
+        })
+    }
+}
+
+struct OpenSession {
+    module: Module,
+    handle: Session,
+}
+
+impl Drop for OpenSession {
+    fn drop(&mut self) {
+        if let Some(f) = self.module.0.close_session {
+            // SAFETY: the handle came from C_OpenSession and is not used again.
+            unsafe { f(self.handle) };
+        }
+    }
+}
+
+impl OpenSession {
+    /// The certificate `uri` names, and the `CKA_ID` it shares with its key.
+    fn certificate(&self, uri: &Uri) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let mut class = CKO_CERTIFICATE;
+        let mut kind = CKC_X_509;
+        let mut label = uri.object.clone().map(String::into_bytes);
+        let mut id = uri.id.clone();
+        let mut template = vec![
+            number(CKA_CLASS, &mut class),
+            number(CKA_CERTIFICATE_TYPE, &mut kind),
+        ];
+        template.extend(label.as_mut().map(|l| bytes(CKA_LABEL, l)));
+        template.extend(id.as_mut().map(|i| bytes(CKA_ID, i)));
+        let found = self.find(&mut template)?;
+        let object = match found[..] {
+            [] => {
+                return Err(error(
+                    "the token has no certificate that the PKCS#11 URI matches",
+                ));
+            }
+            [one] => one,
+            _ => {
+                let names: Vec<String> = found
+                    .iter()
+                    .map(|&o| {
+                        let label = self.attribute(o, CKA_LABEL).unwrap_or_default();
+                        let id = self.attribute(o, CKA_ID).unwrap_or_default();
+                        let id: String = id.iter().map(|b| format!("%{b:02x}")).collect();
+                        format!("{} (id={id})", String::from_utf8_lossy(&label))
+                    })
+                    .collect();
+                return Err(error(format!(
+                    "the token has several certificates, so the PKCS#11 URI must name one by \
+                     its id or object: {}",
+                    names.join(", ")
+                )));
+            }
+        };
+        let id = self.attribute(object, CKA_ID)?;
+        if id.is_empty() {
+            return Err(error(
+                "the certificate on the token has no id to find its key by",
+            ));
+        }
+        Ok((self.attribute(object, CKA_VALUE)?, id))
+    }
+
+    fn private_key(&self, id: &[u8]) -> io::Result<Object> {
+        let mut class = CKO_PRIVATE_KEY;
+        let mut id = id.to_vec();
+        let mut template = [number(CKA_CLASS, &mut class), bytes(CKA_ID, &mut id)];
+        match self.find(&mut template)?[..] {
+            [] => Err(error("the token has no private key for the certificate")),
+            [one] => Ok(one),
+            _ => Err(error(
+                "the token has several private keys for the certificate",
+            )),
+        }
+    }
+
+    fn find(&self, template: &mut [sys::Attribute]) -> io::Result<Vec<Object>> {
+        let next = function(self.module.0.find_objects)?;
+        let end = function(self.module.0.find_objects_final)?;
+        // SAFETY: the template's values are borrowed by the caller for the whole call.
+        check(
+            unsafe {
+                function(self.module.0.find_objects_init)?(
+                    self.handle,
+                    template.as_mut_ptr(),
+                    template.len() as Ulong,
+                )
+            },
+            "C_FindObjectsInit",
+        )?;
+        let mut found = Vec::new();
+        let result = loop {
+            let mut some = [0; 16];
+            let mut n = 0;
+            // SAFETY: `some` has room for the number of objects given.
+            let rv = unsafe { next(self.handle, some.as_mut_ptr(), some.len() as Ulong, &mut n) };
+            if let Err(e) = check(rv, "C_FindObjects") {
+                break Err(e);
+            }
+            let n = (n as usize).min(some.len());
+            if n == 0 || found.len() >= MAX_ITEMS {
+                break Ok(());
+            }
+            found.extend(&some[..n]);
+        };
+        // SAFETY: a search is active on the session.
+        let ended = check(unsafe { end(self.handle) }, "C_FindObjectsFinal");
+        result.and(ended).map(|()| found)
+    }
+
+    fn attribute(&self, object: Object, kind: Ulong) -> io::Result<Vec<u8>> {
+        let f = function(self.module.0.get_attribute_value)?;
+        let mut a = sys::Attribute {
+            kind,
+            value: null_mut(),
+            len: 0,
+        };
+        // SAFETY: a null value asks for the length alone.
+        check(
+            unsafe { f(self.handle, object, &mut a, 1) },
+            "C_GetAttributeValue",
+        )?;
+        let mut value = vec![0u8; size(a.len, MAX_VALUE)?];
+        a.value = value.as_mut_ptr().cast();
+        // SAFETY: `value` has room for the length that `a` gives.
+        check(
+            unsafe { f(self.handle, object, &mut a, 1) },
+            "C_GetAttributeValue",
+        )?;
+        value.truncate(size(a.len, MAX_VALUE)?);
+        Ok(value)
+    }
+
+    /// Log in with the configured PIN, or else one that `prompt` asks for. A PIN is
+    /// tried once, and a configured one never as the last try before the token locks.
+    fn login(
+        &self,
+        info: &TokenInfo,
+        pin: Option<Zeroizing<String>>,
+        prompt: Option<PinPrompt>,
+    ) -> io::Result<Option<Zeroizing<String>>> {
+        if info.flags & CKF_LOGIN_REQUIRED == 0 {
+            return Ok(pin);
+        }
+        let name = field(&info.label);
+        if info.flags & CKF_USER_PIN_LOCKED != 0 {
+            return Err(error(format!("the PIN of the token {name} is locked")));
+        }
+        if info.flags & CKF_PROTECTED_AUTHENTICATION_PATH != 0 {
+            // the reader has its own keypad
+            self.authenticate(CKU_USER, None)?;
+            return Ok(None);
+        }
+        let last = info.flags & CKF_USER_PIN_FINAL_TRY != 0;
+        let pin = match (pin, prompt) {
+            (Some(_), _) if last => {
+                return Err(error(format!(
+                    "one wrong PIN would lock the token {name}, so the configured PIN is not \
+                     tried; it must be entered at the prompt"
+                )));
+            }
+            (Some(pin), _) => pin,
+            (None, Some(prompt)) if last => {
+                prompt(&format!("{name} (the last try before it locks)"))?
+            }
+            (None, Some(prompt)) => prompt(&name)?,
+            (None, None) => {
+                return Err(error(format!(
+                    "the token {name} needs a PIN, from SPARKLES_TLS_PKCS11_PIN or the URI"
+                )));
+            }
+        };
+        if pin.is_empty() {
+            return Err(error("the PIN is empty"));
+        }
+        self.authenticate(CKU_USER, Some(&pin))?;
+        Ok(Some(pin))
+    }
+
+    fn authenticate(&self, user: Ulong, pin: Option<&str>) -> io::Result<()> {
+        let (p, len) = pin.map_or((null(), 0), |p| (p.as_ptr(), p.len() as Ulong));
+        // SAFETY: `p` is valid for `len` bytes, or null for a token with its own keypad.
+        let rv = unsafe { function(self.module.0.login)?(self.handle, user, p, len) };
+        if user == CKU_USER && rv == CKR_USER_ALREADY_LOGGED_IN {
+            return Ok(());
+        }
+        check(rv, "C_Login")
+    }
+
+    fn sign(&self, key: &Token, mechanism: &mut Mechanism, data: &[u8]) -> io::Result<Vec<u8>> {
+        // SAFETY: the mechanism and its parameter live through the call.
+        check(
+            unsafe { function(self.module.0.sign_init)?(self.handle, mechanism, key.key) },
+            "C_SignInit",
+        )?;
+        if key.always_authenticate {
+            self.authenticate(CKU_CONTEXT_SPECIFIC, key.pin.as_deref().map(String::as_str))?;
+        }
+        // enough for RSA keys of 8192 bits
+        let mut signature = vec![0u8; 1024];
+        let mut len = signature.len() as Ulong;
+        // SAFETY: `data` is valid for its length and `signature` for `len` bytes.
+        check(
+            unsafe {
+                function(self.module.0.sign)?(
+                    self.handle,
+                    data.as_ptr(),
+                    data.len() as Ulong,
+                    signature.as_mut_ptr(),
+                    &mut len,
+                )
+            },
+            "C_Sign",
+        )?;
+        signature.truncate(len as usize);
+        Ok(signature)
+    }
+}
+
+fn number(kind: Ulong, value: &mut Ulong) -> sys::Attribute {
+    sys::Attribute {
+        kind,
+        value: (value as *mut Ulong).cast::<c_void>(),
+        len: size_of::<Ulong>() as Ulong,
+    }
+}
+
+fn bytes(kind: Ulong, value: &mut Vec<u8>) -> sys::Attribute {
+    sys::Attribute {
+        kind,
+        value: value.as_mut_ptr().cast(),
+        len: value.len() as Ulong,
+    }
+}
+
+struct Token {
+    session: Mutex<OpenSession>,
+    key: Object,
+    pin: Option<Zeroizing<String>>,
+    always_authenticate: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyKind {
+    Rsa,
+    P256,
+    P384,
+}
+
+impl KeyKind {
+    /// What the key signs, the most preferred first. PKCS#1 v1.5 is left out.
+    fn schemes(self) -> &'static [SignatureScheme] {
+        match self {
+            KeyKind::Rsa => &[
+                SignatureScheme::RSA_PSS_SHA384,
+                SignatureScheme::RSA_PSS_SHA512,
+                SignatureScheme::RSA_PSS_SHA256,
+            ],
+            KeyKind::P256 => &[SignatureScheme::ECDSA_NISTP256_SHA256],
+            KeyKind::P384 => &[SignatureScheme::ECDSA_NISTP384_SHA384],
+        }
+    }
+}
+
+struct TokenKey {
+    token: Arc<Token>,
+    kind: KeyKind,
+}
+
+impl fmt::Debug for TokenKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenKey")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SigningKey for TokenKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        let scheme = *self.kind.schemes().iter().find(|s| offered.contains(s))?;
+        Some(Box::new(TokenSigner {
+            token: self.token.clone(),
+            scheme,
+        }))
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        match self.kind {
+            KeyKind::Rsa => SignatureAlgorithm::RSA,
+            KeyKind::P256 | KeyKind::P384 => SignatureAlgorithm::ECDSA,
+        }
+    }
+}
+
+struct TokenSigner {
+    token: Arc<Token>,
+    scheme: SignatureScheme,
+}
+
+impl fmt::Debug for TokenSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenSigner")
+            .field("scheme", &self.scheme)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TokenSigner {
+    fn signature(&self, message: &[u8]) -> io::Result<Vec<u8>> {
+        // the token gets the digest, so any size of message fits
+        let (digest, hash, mgf) = match self.scheme {
+            SignatureScheme::RSA_PSS_SHA512 => (
+                Sha512::digest(message).to_vec(),
+                CKM_SHA512,
+                CKG_MGF1_SHA512,
+            ),
+            SignatureScheme::RSA_PSS_SHA384 | SignatureScheme::ECDSA_NISTP384_SHA384 => (
+                Sha384::digest(message).to_vec(),
+                CKM_SHA384,
+                CKG_MGF1_SHA384,
+            ),
+            _ => (
+                Sha256::digest(message).to_vec(),
+                CKM_SHA256,
+                CKG_MGF1_SHA256,
+            ),
+        };
+        let session = self
+            .token
+            .session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(
+            self.scheme,
+            SignatureScheme::ECDSA_NISTP256_SHA256 | SignatureScheme::ECDSA_NISTP384_SHA384
+        ) {
+            let mut mechanism = Mechanism {
+                mechanism: CKM_ECDSA,
+                parameter: null_mut(),
+                len: 0,
+            };
+            let raw = session.sign(&self.token, &mut mechanism, &digest)?;
+            // r and s of the curve's size, which is the digest's for both curves
+            return ecdsa_der(&raw, digest.len())
+                .ok_or_else(|| error("the token returned a malformed ECDSA signature"));
+        }
+        let mut pss = PssParams {
+            hash,
+            mgf,
+            salt_len: digest.len() as Ulong,
+        };
+        let mut mechanism = Mechanism {
+            mechanism: CKM_RSA_PKCS_PSS,
+            parameter: (&raw mut pss).cast(),
+            len: size_of::<PssParams>() as Ulong,
+        };
+        session.sign(&self.token, &mut mechanism, &digest)
+    }
+}
+
+impl Signer for TokenSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        self.signature(message)
+            .map_err(|e| rustls::Error::General(format!("signing with the PKCS#11 key: {e}")))
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.scheme
+    }
+}
+
+/// `Ecdsa-Sig-Value` of the raw `r || s` that PKCS#11 returns.
+fn ecdsa_der(raw: &[u8], half: usize) -> Option<Vec<u8>> {
+    if raw.len() != 2 * half {
+        return None;
+    }
+    let mut body = Vec::with_capacity(raw.len() + 8);
+    for n in raw.chunks(half) {
+        let n = &n[n.iter().position(|b| *b != 0)?..];
+        // a leading one bit would make the integer negative
+        let pad = n[0] >> 7;
+        body.extend([0x02, n.len() as u8 + pad]);
+        body.extend(std::iter::repeat_n(0, pad.into()));
+        body.extend(n);
+    }
+    // at most 2 * (2 + 49) bytes, so the length has the short form
+    let mut out = vec![0x30, body.len() as u8];
+    out.extend(body);
+    Some(out)
+}
+
+fn function<F>(f: Option<F>) -> io::Result<F> {
+    f.ok_or_else(|| error("the PKCS#11 module lacks a function"))
+}
+
+fn size(n: Ulong, max: usize) -> io::Result<usize> {
+    usize::try_from(n)
+        .ok()
+        .filter(|n| *n <= max)
+        .ok_or_else(|| error("the PKCS#11 module returned an impossible size"))
+}
+
+fn check(rv: Rv, call: &str) -> io::Result<()> {
+    let known = match rv {
+        CKR_OK => return Ok(()),
+        CKR_PIN_INCORRECT | CKR_PIN_LEN_RANGE => "the PIN is wrong",
+        CKR_PIN_LOCKED => "the PIN is locked",
+        CKR_TOKEN_NOT_PRESENT | CKR_DEVICE_REMOVED | CKR_SESSION_HANDLE_INVALID => {
+            "the token was removed"
+        }
+        CKR_MECHANISM_INVALID | CKR_MECHANISM_PARAM_INVALID => {
+            "the token cannot make this kind of signature"
+        }
+        _ => {
+            return Err(error(format!(
+                "{call} failed with the PKCS#11 error {rv:#x}"
+            )));
+        }
+    };
+    Err(error(format!("{known} ({call})")))
+}
+
+fn error(message: impl Into<String>) -> io::Error {
+    io::Error::other(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ecdsa_signatures_become_minimal_der() {
+        let mut raw = [0u8; 64];
+        raw[31] = 5;
+        raw[32] = 0x80;
+        let der = ecdsa_der(&raw, 32).unwrap();
+        assert_eq!(der[..7], [0x30, 38, 0x02, 1, 5, 0x02, 33]);
+        assert_eq!(der[7..9], [0, 0x80]);
+        assert_eq!(der.len(), 40);
+        assert!(ecdsa_der(&raw[1..], 32).is_none());
+        assert!(ecdsa_der(&[0; 64], 32).is_none());
+        assert_eq!(ecdsa_der(&[0xff; 96], 48).unwrap().len(), 2 + 2 * 51);
+    }
+
+    #[test]
+    fn text_fields_lose_their_padding() {
+        let mut label = [b' '; 32];
+        label[..8].copy_from_slice(b"PIV_test");
+        let info = TokenInfo {
+            label,
+            ..TokenInfo::default()
+        };
+        assert!(matches(&"pkcs11:token=PIV_test".parse().unwrap(), &info));
+        assert!(matches(&Uri::default(), &info));
+        assert!(!matches(&"pkcs11:token=PIV".parse().unwrap(), &info));
+    }
+
+    #[test]
+    fn a_missing_or_relative_module_is_an_error() {
+        let none = |p: &str| open(Path::new(p), &Uri::default(), None, None).unwrap_err();
+        assert!(none("opensc-pkcs11.so").to_string().contains("absolute"));
+        assert!(none("/nonexistent/p11.so").to_string().contains("loading"));
+    }
+}
