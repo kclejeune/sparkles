@@ -98,6 +98,23 @@ fn group_apply_polls_cancellation_after_entry() {
     );
 }
 
+/// The loop that assigns the rows to their groups checks for cancellation as it goes.
+#[test]
+fn group_stops_between_the_rows_it_assigns() {
+    use crate::ops::cancel_tests::{Run, assert_stops_within, change, stops};
+    use crate::prov::Provenance;
+
+    let q = "SELECT ?a (COUNT(*) AS ?c) WHERE { ?a <urn:p> ?x } GROUP BY ?a";
+    let seen = |n: &Node| match &n.op {
+        Op::Group(g) => Some(vec![g.slots.len()]),
+        _ => None,
+    };
+    let init = stops(&change(&["p"], &[]), q, Provenance::None, Run::Init, seen);
+    assert_stops_within(&init, 0, 0, "init");
+    let delta = stops(&change(&[], &["p"]), q, Provenance::None, Run::Delta, seen);
+    assert_stops_within(&delta, 0, 1, "delta");
+}
+
 /// Regression test: a large delta adding many distinct decimals to a single existing
 /// group (including a delta that adds and then retracts those decimals in one `apply`)
 /// must admit accumulator growth during the fold under a tight circuit budget backed

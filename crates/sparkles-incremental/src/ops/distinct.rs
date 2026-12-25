@@ -21,6 +21,7 @@ impl Distinct {
         let mut out = Changes::new();
         let mut tracked = self.bytes();
         for (i, (r, w)) in c.into_iter().enumerate() {
+            p.tick()?;
             let old = self.weights.get(&r).unwrap_or_default();
             let new = old + w;
             if old == 0 && new != 0 {
@@ -36,7 +37,6 @@ impl Distinct {
                 _ => {}
             }
             if i % 1024 == 1023 {
-                p.tick()?;
                 p.sync_op_state(&mut tracked, self.bytes())?;
             }
         }
@@ -70,6 +70,7 @@ impl Distinct {
         let mut out = AChanges::new();
         let mut tracked = self.bytes();
         for (i, (r, w, a)) in c.into_iter().enumerate() {
+            p.tick()?;
             let old = self.weights.get(&r).unwrap_or_default();
             let new = old + w;
             if old == 0 && new != 0 {
@@ -88,7 +89,6 @@ impl Distinct {
                 out.push((r, d, a));
             }
             if i % 1024 == 1023 {
-                p.tick()?;
                 p.sync_op_state(&mut tracked, self.bytes())?;
             }
         }

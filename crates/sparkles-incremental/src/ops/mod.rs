@@ -6,6 +6,8 @@
 //! and after the commit, and updates its state. Rows are aligned to the node's schema.
 
 pub mod bgp;
+#[cfg(test)]
+mod cancel_tests;
 pub mod distinct;
 pub mod exists;
 pub mod group;

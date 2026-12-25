@@ -344,7 +344,10 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// Check the deadline and the cancel flag every so often.
+    /// Count one row or unit of work, and check the deadline and the cancel flag every
+    /// 1,024 calls. The throttle is in here, so a loop calls this once per row. A call
+    /// behind the loop's own interval would check only once per million rows; such a
+    /// place calls [`check_control`](Self::check_control) instead.
     pub fn tick(&self) -> Result<()> {
         self.work.set(self.work.get() + 1);
         if self.work.get().is_multiple_of(1024) {

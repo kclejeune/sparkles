@@ -81,10 +81,8 @@ impl Join {
             lann.clear();
             p.sync_op_state(&mut tracked, other)?;
             let mut eff = EffectiveChanges::new(p);
-            for (idx, (row, w, a)) in l.into_iter().enumerate() {
-                if idx % 1024 == 1023 {
-                    p.tick()?;
-                }
+            for (row, w, a) in l {
+                p.tick()?;
                 let est = other + larr.annotated_peak(lann, &row, w, &a);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
@@ -110,10 +108,8 @@ impl Join {
             rann.clear();
             p.sync_op_state(&mut tracked, other)?;
             let mut eff = EffectiveChanges::new(p);
-            for (idx, (row, w, a)) in r.into_iter().enumerate() {
-                if idx % 1024 == 1023 {
-                    p.tick()?;
-                }
+            for (row, w, a) in r {
+                p.tick()?;
                 let est = other + rarr.annotated_peak(rann, &row, w, &a);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
@@ -191,10 +187,8 @@ impl Join {
             let other = self.rarr.as_ref().map_or(0, |a| a.bytes())
                 + self.rann.as_ref().map_or(0, |m| prov::map_bytes(m, rw));
             let mut eff = EffectiveChanges::new(p);
-            for (idx, (row, w, a)) in dl.into_iter().enumerate() {
-                if idx % 1024 == 1023 {
-                    p.tick()?;
-                }
+            for (row, w, a) in dl {
+                p.tick()?;
                 let est = other + larr.annotated_peak(lann, &row, w, &a);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
@@ -251,10 +245,8 @@ impl Join {
             let other = self.larr.as_ref().map_or(0, |a| a.bytes())
                 + self.lann.as_ref().map_or(0, |m| prov::map_bytes(m, lw));
             let mut eff = EffectiveChanges::new(p);
-            for (idx, (row, w, a)) in dr.into_iter().enumerate() {
-                if idx % 1024 == 1023 {
-                    p.tick()?;
-                }
+            for (row, w, a) in dr {
+                p.tick()?;
                 let est = other + rarr.annotated_peak(rann, &row, w, &a);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
@@ -330,10 +322,8 @@ impl Join {
             let other = self.rarr.as_ref().map_or(0, |a| a.bytes()) + ann_other;
             larr.clear();
             p.sync_op_state(&mut tracked, other)?;
-            for (idx, (row, w)) in l.iter().enumerate() {
-                if idx % 1024 == 1023 {
-                    p.tick()?;
-                }
+            for (row, w) in &l {
+                p.tick()?;
                 let est = other + larr.bytes() + larr.growth_for(row, *w);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
@@ -346,10 +336,8 @@ impl Join {
             let other = self.larr.as_ref().map_or(0, |a| a.bytes()) + ann_other;
             rarr.clear();
             p.sync_op_state(&mut tracked, other)?;
-            for (idx, (row, w)) in r.iter().enumerate() {
-                if idx % 1024 == 1023 {
-                    p.tick()?;
-                }
+            for (row, w) in &r {
+                p.tick()?;
                 let est = other + rarr.bytes() + rarr.growth_for(row, *w);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
@@ -571,10 +559,8 @@ impl Join {
                 .map_or(0, |m| prov::map_bytes(m, self.right.schema.len()));
         if let Some(larr) = &mut self.larr {
             let other = self.rarr.as_ref().map_or(0, |a| a.bytes()) + ann_other;
-            for (idx, (row, w)) in dl.iter().enumerate() {
-                if idx % 1024 == 1023 {
-                    p.tick()?;
-                }
+            for (row, w) in &dl {
+                p.tick()?;
                 let est = other + larr.bytes() + larr.growth_for(row, *w);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
@@ -589,10 +575,8 @@ impl Join {
         self.probe_delta(p, &mut dr, false, &mut out, &mut out_lease)?;
         if let Some(rarr) = &mut self.rarr {
             let other = self.larr.as_ref().map_or(0, |a| a.bytes()) + ann_other;
-            for (idx, (row, w)) in dr.iter().enumerate() {
-                if idx % 1024 == 1023 {
-                    p.tick()?;
-                }
+            for (row, w) in &dr {
+                p.tick()?;
                 let est = other + rarr.bytes() + rarr.growth_for(row, *w);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;

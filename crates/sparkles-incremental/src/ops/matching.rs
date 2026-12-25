@@ -271,10 +271,8 @@ impl MatchOp {
             rann.clear();
             p.sync_op_state(&mut tracked, other)?;
             let mut eff = EffectiveChanges::new(p);
-            for (idx, (row, w, a)) in r.into_iter().enumerate() {
-                if idx % 1024 == 1023 {
-                    p.tick()?;
-                }
+            for (row, w, a) in r {
+                p.tick()?;
                 let est = other + rarr.annotated_peak(rann, &row, w, &a);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
@@ -593,10 +591,8 @@ impl MatchOp {
                 + prov::map_bytes(&lann, lw)
                 + sann.as_ref().map_or(0, |s| prov::map_bytes(s, lw));
             let mut eff = EffectiveChanges::new(p);
-            for (idx, (row, w, a)) in dr.into_iter().enumerate() {
-                if idx % 1024 == 1023 {
-                    p.tick()?;
-                }
+            for (row, w, a) in dr {
+                p.tick()?;
                 let est = other + rarr.annotated_peak(rann, &row, w, &a);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
@@ -745,6 +741,7 @@ impl MatchOp {
             scratch_lease.release(scratch_lease.bytes() - scratch_bytes);
         }
         for (idx, (a, (old, _), v)) in new.iter().enumerate() {
+            p.tick()?;
             let growth = if *old == 0 && v.0 != 0 {
                 self.lstate.growth()
             } else {
@@ -758,7 +755,6 @@ impl MatchOp {
             }
             self.set(a, *v);
             if idx % 1024 == 1023 {
-                p.tick()?;
                 p.sync_op_state(&mut tracked, (self.bytes() + ann_b).max(base))?;
             }
         }
@@ -1022,10 +1018,8 @@ impl MatchOp {
                 + self.rann.as_ref().map_or(0, |m| prov::map_bytes(m, rw));
             rarr.clear();
             p.sync_op_state(&mut tracked, other)?;
-            for (idx, (row, w)) in r.iter().enumerate() {
-                if idx % 1024 == 1023 {
-                    p.tick()?;
-                }
+            for (row, w) in &r {
+                p.tick()?;
                 let est = other + rarr.bytes() + rarr.growth_for(row, *w);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
@@ -1197,10 +1191,8 @@ impl MatchOp {
                     .map(|m| prov::map_bytes(m, lw))
                     .sum::<u64>()
                 + self.rann.as_ref().map_or(0, |m| prov::map_bytes(m, rw));
-            for (idx, (row, w)) in dr.iter().enumerate() {
-                if idx % 1024 == 1023 {
-                    p.tick()?;
-                }
+            for (row, w) in &dr {
+                p.tick()?;
                 let est = other + rarr.bytes() + rarr.growth_for(row, *w);
                 if est > tracked {
                     p.sync_op_state(&mut tracked, est)?;
@@ -1267,6 +1259,7 @@ impl MatchOp {
             scratch_lease.release(scratch_lease.bytes() - scratch_bytes);
         }
         for (idx, (a, (old, _), v)) in new.iter().enumerate() {
+            p.tick()?;
             let growth = if *old == 0 && v.0 != 0 {
                 self.lstate.growth()
             } else {
@@ -1278,7 +1271,6 @@ impl MatchOp {
             }
             self.set(a, *v);
             if idx % 1024 == 1023 {
-                p.tick()?;
                 p.sync_op_state(&mut tracked, self.bytes().max(base))?;
             }
         }
@@ -1407,6 +1399,36 @@ mod tests {
     use crate::terms::Terms;
     use sparkles_core::store::{Store, StoreOptions};
     use sparkles_core::task::Control;
+
+    /// The loops that arrange the right side and that write the new match counts check
+    /// for cancellation as they go.
+    #[test]
+    fn matching_stops_inside_its_loops() {
+        use crate::ops::Op;
+        use crate::ops::cancel_tests::{Run, assert_stops_within, change, stops};
+
+        let side = |v, p| format!("{{ SELECT DISTINCT ?a ?{v} WHERE {{ ?a <urn:{p}> ?{v} }} }}");
+        let q = format!(
+            "SELECT * WHERE {{ {} OPTIONAL {} }}",
+            side("x", "p"),
+            side("y", "q")
+        );
+        let seen = |n: &Node| match &n.op {
+            Op::Match(m) => Some(vec![
+                m.rarr.as_ref().expect("an arranged side").iter().count(),
+                m.lstate.iter().filter(|(_, (_, m))| *m > 0).count(),
+            ]),
+            _ => None,
+        };
+        for mode in [Provenance::None, Provenance::Count] {
+            let init = stops(&change(&["p", "q"], &[]), &q, mode, Run::Init, seen);
+            assert_stops_within(&init, 0, 0, &format!("init {mode:?}"));
+            let delta = stops(&change(&["p"], &["q"]), &q, mode, Run::Delta, seen);
+            for state in 0..2 {
+                assert_stops_within(&delta, state, 1, &format!("delta {mode:?}"));
+            }
+        }
+    }
 
     #[test]
     fn matching_keeps_effective_why_support_capacity_charged_between_rows() {

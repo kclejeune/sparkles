@@ -493,8 +493,8 @@ impl Group {
         let mut neg_slots: Vec<u32> = Vec::new();
         let mut neg_weights: Vec<i64> = Vec::new();
         for (i, (r, w)) in c.iter().enumerate() {
+            p.tick()?;
             if i.is_multiple_of(1024) {
-                p.tick()?;
                 p.sync_op_state(&mut tracked, self.bytes())?;
             }
             let w = *w;
