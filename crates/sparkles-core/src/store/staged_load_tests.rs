@@ -610,6 +610,62 @@ fn a_generation_a_compaction_publishes_during_the_stage_is_never_replaced() {
     assert_eq!(dump(&reopened), expected);
 }
 
+/// A compaction that converts the head to `partitioned` around a staged load is not
+/// undone by it: the load leaves its stage and builds on the partitioned head. The
+/// conversion lands before the stage captures its head, or after it parsed its sources.
+#[test]
+fn a_conversion_to_partitioned_during_a_staged_load_is_kept() {
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain = seeded(plain_dir.path());
+    unstaged(|| {
+        plain
+            .load_as(&[source(&load_text())], CommitKind::Load)
+            .unwrap()
+    });
+    let expected = dump(&plain);
+    for point in ["staged-load-applies", "staged-load-parsed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = seeded(dir.path());
+        assert!(store.snapshot().generation.meta.directory.is_none());
+        let converted: Arc<Mutex<Option<String>>> = Default::default();
+        let seen = converted.clone();
+        store.set_failpoint(
+            point,
+            Some(Arc::new(move |s: &Store| {
+                let mut seen = seen.lock();
+                if seen.is_none() {
+                    s.compact_with(&CompactOptions::new().with_format6(true))
+                        .unwrap();
+                    assert!(s.snapshot().generation.meta.directory.is_some());
+                    *seen = Some(s.snapshot().generation.name.clone());
+                }
+            })),
+        );
+        last_staged();
+        store
+            .load_as(&[source(&load_text())], CommitKind::Load)
+            .unwrap();
+        store.set_failpoint(point, None);
+        assert!(last_staged().is_none(), "{point}: the stage was published");
+        let converted = converted.lock().clone().expect("converted");
+        let current = current_generation(dir.path());
+        assert!(
+            commit::generation_number(&current) > commit::generation_number(&converted),
+            "{point}: {current} follows {converted}"
+        );
+        assert!(
+            store.snapshot().generation.meta.directory.is_some(),
+            "{point}: the load built a flat generation"
+        );
+        assert!(stages(dir.path()).is_empty(), "{point}");
+        assert_eq!(dump(&store), expected, "{point}");
+        drop(store);
+        let reopened = Store::open(dir.path(), options()).unwrap();
+        assert!(reopened.snapshot().generation.meta.directory.is_some());
+        assert_eq!(dump(&reopened), expected, "{point}");
+    }
+}
+
 #[test]
 fn an_unfinished_stage_is_reclaimed_on_open_whatever_the_current_generation() {
     let dir = tempfile::tempdir().unwrap();

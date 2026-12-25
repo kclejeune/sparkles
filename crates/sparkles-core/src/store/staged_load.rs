@@ -843,8 +843,11 @@ impl Stage {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<Stage>> {
         // A concurrent commit can grow the existing side of the key merge.
-        // Fall back before forking the new head or copying the staged rows.
-        if self.rows.len() > stage_row_limit(&head, &store.opts.build)
+        // Fall back before forking the new head or copying the staged rows. A
+        // concurrent compaction can also make the head partitioned, which the
+        // merge would replace with a flat generation.
+        if store.builds_partitioned(&head.generation, None)
+            || self.rows.len() > stage_row_limit(&head, &store.opts.build)
             || head_bytes(&self.head)
                 .checked_add(head_bytes(&head))
                 .is_none_or(|n| n > self.head_room)
@@ -926,6 +929,7 @@ impl Store {
         {
             return Ok(None);
         }
+        self.failpoint("staged-load-applies");
         let skip_if_unchanged = entry == load_plan::Entry::SparqlLoad;
         // Capture the head under the writer lock, so that it is a committed head with
         // its blank node counter. The branch's writability and protection are checked
@@ -943,7 +947,13 @@ impl Store {
                 self.check_protected(kind).map_err(SparqlLoadError::Store)?;
             }
             let head = self.snapshot();
-            if head.commit != w.head.seq || head.is_empty() || head.derived_layer().is_some() {
+            // A compaction may have made the head partitioned since `stage_applies`
+            // looked at it, and a stage merges into a flat generation only.
+            if head.commit != w.head.seq
+                || head.is_empty()
+                || head.derived_layer().is_some()
+                || self.builds_partitioned(&head.generation, None)
+            {
                 return Ok(None);
             }
             (head, w.head, w.next_bnode)
