@@ -44,7 +44,27 @@ describe('deltas', () => {
     } as unknown as OntologyDiff);
     expect(d.classesAdded).toEqual(['urn:A']);
     expect([d.linksAdded.length, d.linksRemoved.length, d.otherAdded]).toEqual([1, 1, 1]);
-    expect(hierarchyText(d)).toBe('classes +1 −0, links +1 −1 (at least)');
+    expect(hierarchyText(d)).toBe('classes at least +1 −0, links at least +1 −1 (incomplete)');
+  });
+
+  it('never calls an empty part of a truncated diff "no change"', () => {
+    const diff = (truncated: boolean) =>
+      hierarchyDelta({ added: [], removed: [], truncated } as unknown as OntologyDiff);
+    expect(hierarchyText(diff(true))).toBe('classes unknown, links unknown (incomplete)');
+    expect(hierarchyText(diff(false))).toBe('classes no change, links no change');
+  });
+
+  it('tells the SPARQL constraints of one shape apart', () => {
+    const by = (constraint: string) => ({
+      ...result('urn:a'),
+      sourceConstraint: uri(constraint),
+    });
+    const d = shapesDelta(
+      { conforms: false, results: [by('urn:first')] },
+      { conforms: false, results: [by('urn:second')] },
+    );
+    expect(d.introduced.map((r) => r.sourceConstraint?.value)).toEqual(['urn:second']);
+    expect(d.resolved.map((r) => r.sourceConstraint?.value)).toEqual(['urn:first']);
   });
 
   it('counts repeated results instead of collapsing them', () => {
@@ -107,7 +127,7 @@ describe('scrubReads', () => {
   const answer = (body: unknown, headers: Record<string, string> = {}) =>
     new Response(JSON.stringify(body), { headers });
 
-  it('names the branch where each route takes it and pins both commits', async () => {
+  it('binds every read to the branch and pins both commits', async () => {
     const urls: string[] = [];
     vi.stubGlobal('fetch', async (url: string) => {
       urls.push(decodeURIComponent(url));
@@ -123,10 +143,23 @@ describe('scrubReads', () => {
     await reads.shapes(range);
     expect(urls).toEqual([
       '/$/ontology/ds/diff?graph=default&from=3&to=4&branch=dev',
-      '/$/reason/ds/diff?from=dev@3&to=dev@4',
+      '/$/reason/ds/diff?from=3&to=4&branch=dev',
       '/ds@dev/shacl?shapes=guard&at=commit:3',
       '/ds@dev/shacl?shapes=guard&at=commit:4',
     ]);
+  });
+
+  it('reads the entailments under the program of the selected branch', async () => {
+    // the server takes the program from the branch of the request, not from the selectors
+    const program: Record<string, number> = { main: 1, dev: 7 };
+    vi.stubGlobal('fetch', async (url: string) => {
+      const branch = new URL(url, 'http://host').searchParams.get('branch') ?? 'main';
+      return answer({ from: { commit: 3 }, to: { commit: 4 }, added: program[branch], removed: 0 });
+    });
+    const range = { from: 3, to: 4 };
+    expect((await scrubReads('ds').entailments(range)).added).toBe(1);
+    expect((await scrubReads('ds@main').entailments(range)).added).toBe(1);
+    expect((await scrubReads('ds@dev').entailments(range)).added).toBe(7);
   });
 
   it('refuses an answer about other commits', async () => {
@@ -150,12 +183,12 @@ describe('TimeScrub', () => {
     resolved: [],
   };
   const hierarchy = (iri: string) => ({ classesAdded: [iri] }) as HierarchyDelta;
-  const at = (seq: number) => ({ at: `commit:${seq}`, from: '', compare: false });
+  const at = (seq: number) => ({ to: seq, from: null });
 
   function fake(over: Partial<ScrubReads> = {}): ScrubReads {
     return {
       commit: async (ref) => {
-        const seq = ref === 'head' ? 9 : Number(ref.replace('commit:', ''));
+        const seq = Number(ref.replace('commit:', ''));
         return { seq, parent: seq ? seq - 1 : null };
       },
       hierarchy: async (r) => hierarchy(`urn:c${r.to}`),
@@ -174,13 +207,43 @@ describe('TimeScrub', () => {
       }),
       0,
     );
-    await s.move({ at: '', from: '', compare: false });
-    await s.move({ at: '', from: 'commit:2', compare: true });
+    await s.move({ to: 9, from: null });
+    await s.move({ to: 9, from: 2 });
     expect(asked).toEqual([
       { from: 5, to: 9 },
       { from: 2, to: 9 },
     ]);
     expect(s.busy).toBe(false);
+  });
+
+  it('refuses the metadata of another commit before it reads a delta', async () => {
+    const hierarchyRead = vi.fn(fake().hierarchy);
+    const s = new TimeScrub(
+      fake({ commit: async () => ({ seq: 9, parent: 8 }), hierarchy: hierarchyRead }),
+      0,
+    );
+    await s.move(at(4));
+    for (const surface of [s.hierarchy, s.entailments, s.shapes])
+      expect(surface).toMatchObject({
+        status: 'unavailable',
+        message: 'The server did not confirm that it read commit 4.',
+        retry: true,
+      });
+    expect(s.range).toBeNull();
+    expect(hierarchyRead).not.toHaveBeenCalled();
+  });
+
+  it('reads nothing while the slider names no commit', async () => {
+    const commit = vi.fn(fake().commit);
+    const s = new TimeScrub(fake({ commit }), 0);
+    await s.setMeaning('current');
+    expect(commit).not.toHaveBeenCalled();
+    await s.move(at(3));
+    s.lost(new ApiError(500, 'offline'));
+    expect(s.hierarchy).toEqual({ status: 'unavailable', message: 'offline', retry: true });
+    expect(s.placed).toBe(false);
+    await s.refresh();
+    expect(commit).toHaveBeenCalledTimes(1);
   });
 
   it('drops the replies of earlier positions, in whatever order they arrive', async () => {
@@ -297,6 +360,7 @@ describe('TimeScrub', () => {
     };
     const s = new TimeScrub(fake({ recorded }), 0);
     await s.setMeaning('recorded');
+    await s.move(at(3));
     expect(s.entailments).toMatchObject({ status: 'ready', value: { added: 42 } });
   });
 

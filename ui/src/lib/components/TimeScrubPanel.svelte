@@ -5,7 +5,7 @@
   import { onDestroy, untrack } from 'svelte';
   import type { EntailmentDiff, ShaclResult } from '$lib/api';
   import { fmtInt } from '$lib/format';
-  import { marksSummary, type MeaningMarks } from '$lib/meaning-marks';
+  import { marksComplete, marksSummary, type MeaningMarks } from '$lib/meaning-marks';
   import type { AxiomItem } from '$lib/ontology';
   import { displayIri, type PrefixMap } from '$lib/rdf';
   import {
@@ -21,7 +21,7 @@
   import { TimeScrub } from '$lib/time-scrub.svelte';
   import EntailmentDiffView from './EntailmentDiffView.svelte';
   import TermView from './TermView.svelte';
-  import TimeSlider, { type TimeChange } from './TimeSlider.svelte';
+  import TimeSlider, { type TimePosition } from './TimeSlider.svelte';
 
   let {
     target,
@@ -47,19 +47,20 @@
   onDestroy(() => scrub.dispose());
 
   let slider = $state<TimeSlider>();
-  let at = $state('');
-  let from = $state('');
-  let compare = $state(false);
 
-  // a handle at the head follows it to the commit a write just made
+  // The slider alone says which commits to compare. It reads the catalog when it opens and
+  // on each refresh, and a handle at the head follows it to the commit a write just made.
+  const place = (c: TimePosition) => void scrub.move({ to: c.seq, from: c.fromSeq });
   $effect(() => {
     void refreshKey;
-    untrack(() => void scrub.move({ at, from, compare }));
+    untrack(() => scrub.hold());
   });
 
-  // the commit is named by its number, so a write in the meantime cannot move it
-  const onchange = (c: TimeChange & { seq: number }) =>
-    void scrub.move({ at: `commit:${c.seq}`, from: c.from, compare: c.compare });
+  function retry() {
+    if (scrub.placed) return void scrub.refresh();
+    scrub.hold();
+    void slider?.reload();
+  }
 
   // Play would run past a server that is down, one failed step after another
   $effect(() => {
@@ -130,7 +131,7 @@
       {#if s.status === 'unavailable'}
         {#if s.detail}<p class="faint">{s.detail}</p>{/if}
         {#if s.retry}
-          <button class="btn sm" onclick={() => void scrub.refresh()}>Retry</button>
+          <button class="btn sm" onclick={retry}>Retry</button>
         {/if}
       {/if}
     {/if}
@@ -227,9 +228,6 @@
     bind:this={slider}
     ds={target}
     {memory}
-    bind:at
-    bind:from
-    bind:compare
     {marks}
     {refreshKey}
     busy={scrub.busy}
@@ -237,7 +235,9 @@
     {announcement}
     label="Meaning"
     onpreview={() => scrub.hold()}
-    {onchange}
+    onresolve={place}
+    onchange={place}
+    onloaderror={(e) => scrub.lost(e)}
     {onclose}
   />
   <div class="controls">
@@ -248,7 +248,7 @@
             ><rect x="1" y="1" width="6" height="6" class="meaning" /></svg
           > changed ontology, rules or shapes</span
         >
-        {#if marks.unknown.length}
+        {#if !marksComplete(marks)}
           <span class="key"
             ><svg width="8" height="8" aria-hidden="true"
               ><circle cx="4" cy="4" r="2.6" class="unclassified" /></svg

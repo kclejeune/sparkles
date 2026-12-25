@@ -17,8 +17,15 @@ import {
 import type { EntailmentDiff } from './api';
 import type { Range } from './timeline';
 
-/** Where the slider rests, as its `onchange` says it. */
-export type Position = { at: string; from: string; compare: boolean };
+/**
+ * The commits the slider rests on. They are numbers, never `head`, so that a write in the
+ * meantime cannot make the deltas describe another commit than the slider shows.
+ */
+export type Position = {
+  to: number;
+  /** The left handle in compare mode, or null to compare `to` with its parent. */
+  from: number | null;
+};
 
 /** Held arrow keys pass through many commits. Only one the slider rests on is read. */
 const SETTLE_MS = 120;
@@ -45,7 +52,7 @@ export class TimeScrub {
   );
 
   #runs = new LatestRun();
-  #position: Position = { at: '', from: '', compare: false };
+  #position: Position | null = null;
 
   constructor(
     private reads: ScrubReads,
@@ -60,6 +67,16 @@ export class TimeScrub {
     this.entailments = held(this.entailments);
     this.shapes = held(this.shapes);
     return owns;
+  }
+
+  /**
+   * The commits could not be listed, so there is no position to read. `refresh` does nothing
+   * until the slider names one again.
+   */
+  lost(e: unknown): void {
+    this.hold();
+    this.#position = null;
+    this.hierarchy = this.entailments = this.shapes = scrubFailure('commit', e);
   }
 
   /** The handle came to rest: read the deltas of its position. */
@@ -82,9 +99,11 @@ export class TimeScrub {
     };
     let range: Range;
     try {
-      const commit = await this.reads.commit(position.at || 'head', signal);
+      const commit = await this.reads.commit(`commit:${position.to}`, signal);
       if (!owns()) return;
-      const from = position.compare ? seqOf(position.from) : commitParent(commit);
+      if (commit?.seq !== position.to)
+        throw new Error(`The server did not confirm that it read commit ${position.to}.`);
+      const from = position.from ?? commitParent(commit);
       if (from == null) {
         return failAll({
           status: 'unavailable',
@@ -118,9 +137,14 @@ export class TimeScrub {
     if (owns()) this.lastReadMs = performance.now() - started;
   }
 
-  /** Read the current position again, after a failure or a write. */
-  refresh(): Promise<void> {
-    return this.move(this.#position);
+  /** The slider has named a position to read. */
+  get placed(): boolean {
+    return this.#position !== null;
+  }
+
+  /** Read the current position again, after a failure. */
+  async refresh(): Promise<void> {
+    if (this.#position) await this.move(this.#position);
   }
 
   setMeaning(meaning: Meaning): Promise<void> {
@@ -137,9 +161,4 @@ export class TimeScrub {
 function held<T>(s: Surface<T>): Surface<T> {
   if (s.status === 'ready') return { ...s, status: 'stale' };
   return s.status === 'stale' ? s : { status: 'loading' };
-}
-
-function seqOf(selector: string): number | null {
-  const m = /^commit:(\d+)$/.exec(selector);
-  return m ? Number(m[1]) : null;
 }

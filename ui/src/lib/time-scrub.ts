@@ -3,7 +3,6 @@
 // answer live here, and lib/time-scrub.svelte.ts keeps them in step with the slider.
 import * as api from './api';
 import type { EntailmentDiff, ShaclReport, ShaclResult } from './api';
-import { MAIN, splitTarget } from './branches';
 import { fmtInt } from './format';
 import { ontologyDiff, type AxiomItem, type OntologyDiff } from './ontology';
 import { timeFailure, type Range } from './timeline';
@@ -116,6 +115,8 @@ export function shapesDelta(before: ShaclReport, after: ShaclReport): ShapesDelt
       r.value,
       r.sourceShape,
       r.sourceConstraintComponent,
+      // tells the SPARQL constraints of one shape apart
+      r.sourceConstraint ?? null,
       r.severity,
     ]);
   const only = (these: readonly ShaclResult[], those: readonly ShaclResult[]) => {
@@ -145,7 +146,6 @@ function confirm(range: Range, from: unknown, to: unknown) {
 
 /** The reads of a dataset or branch. */
 export function scrubReads(target: string): ScrubReads {
-  const { name, branch } = splitTarget(target);
   return {
     commit: (ref, signal) => api.commit(target, ref, signal),
     async hierarchy(range, signal) {
@@ -160,9 +160,11 @@ export function scrubReads(target: string): ScrubReads {
       return hierarchyDelta(d);
     },
     async entailments(range, signal) {
-      // the route names a branch in the selector, not in the path
-      const at = (seq: number) => `${branch || MAIN}@${seq}`;
-      const d = await api.entailmentDiff(name, at(range.from), at(range.to), { signal });
+      // The program is the one recorded on the branch the request is bound to, whatever
+      // branch a selector names, so the branch goes with the dataset.
+      const d = await api.entailmentDiff(target, String(range.from), String(range.to), {
+        signal,
+      });
       confirm(range, d.from?.commit, d.to?.commit);
       return d;
     },
@@ -210,13 +212,18 @@ export function scrubFailure(surface: SurfaceName | 'commit', e: unknown): Failu
 const change = (added: number, removed: number) =>
   added || removed ? `+${fmtInt(added)} −${fmtInt(removed)}` : 'no change';
 
-/** "classes +1 −0, links +2 −0", for a heading and for the live region. */
+/**
+ * "classes +1 −0, links +2 −0", for a heading and for the live region. In a truncated diff a
+ * count is a lower bound, and a zero says only that the listed part held none.
+ */
 export function hierarchyText(d: HierarchyDelta): string {
-  const text = `classes ${change(d.classesAdded.length, d.classesRemoved.length)}, links ${change(
-    d.linksAdded.length,
-    d.linksRemoved.length,
-  )}`;
-  return d.truncated ? `${text} (at least)` : text;
+  const part = (added: number, removed: number) => {
+    if (!d.truncated) return change(added, removed);
+    return added || removed ? `at least ${change(added, removed)}` : 'unknown';
+  };
+  const classes = part(d.classesAdded.length, d.classesRemoved.length);
+  const links = part(d.linksAdded.length, d.linksRemoved.length);
+  return `classes ${classes}, links ${links}${d.truncated ? ' (incomplete)' : ''}`;
 }
 
 export const entailmentsText = (d: Pick<EntailmentDiff, 'added' | 'removed'>) =>

@@ -4732,7 +4732,7 @@ step from commit to commit.
 * **Class hierarchy** lists the classes, subclass and equivalence axioms added and removed in
   the default graph and its imports ([ontology diff](API.md#ontology)).
 * **Entailments** counts the inferred triples gained and lost under the dataset's recorded
-  reasoning program ([entailment diff](API.md#entailment-diffs)).
+  reasoning program on the selected branch ([entailment diff](API.md#entailment-diffs)).
 * **Shape violations** validates both commits against the shapes of the write-time SHACL
   guard and lists the results introduced and resolved ([SHACL](API.md#shacl-validation)).
 
@@ -4746,7 +4746,10 @@ large datasets take longer to scrub. A move cancels the reads of the position be
 A square under a commit marks a change to the ontology, to rules or to shapes, and the History
 list and the commit graph name which. The marks come from the
 [change log](API.md#history-queries), so a commit that the log does not hold is marked **not
-classified** instead of passing for a data commit. Changes to the reasoning program or to the
+classified** instead of passing for a data commit. The log starts at commit 1, so the commit
+that created the dataset is not classified. The marks recognize the terms of RDFS, OWL, SHACL
+and SWRL. A change only to a `sparql:` or custom function in a node expression counts as data.
+Changes to the reasoning program or to the
 guard's configuration are not commits and carry no mark.
 
 **Current meaning** reads every commit under the rules and shapes in force now. **Recorded

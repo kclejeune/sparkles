@@ -397,7 +397,8 @@ export function handleHistoryChanges(req, res, url, seg, ctx) {
   const head = list.at(-1).seq;
   const sel = (v, d) =>
     v == null || v === '' || v === 'head' ? d : Number(String(v).replace(/^commit:/, ''));
-  const from = sel(p.get('from'), 0);
+  // the log starts at commit 1, as the server's does
+  const from = sel(p.get('from'), 1);
   const to = sel(p.get('to'), head);
   if (!Number.isInteger(from) || !Number.isInteger(to))
     return (ctx.fail(res, 400, 'the mock reads commit numbers only'), true);

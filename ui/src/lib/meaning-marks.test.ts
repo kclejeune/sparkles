@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { HistoryChange, HistoryChanges, HistoryOptions } from './api';
-import { markOf, marksSummary, markText, readMeaningMarks } from './meaning-marks';
+import { markOf, marksComplete, marksSummary, markText, readMeaningMarks } from './meaning-marks';
 
 const RDFS = 'http://www.w3.org/2000/01/rdf-schema#';
 const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
@@ -12,7 +12,12 @@ type Row = [commit: number, predicate: string, object?: string, graph?: string];
 /** A change log over `rows` that filters, orders and cuts as the server does. */
 function log(
   rows: Row[],
-  opts: { head?: number; limit?: number; unrecorded?: HistoryChanges['unrecorded'] } = {},
+  opts: {
+    from?: number;
+    head?: number;
+    limit?: number;
+    unrecorded?: HistoryChanges['unrecorded'];
+  } = {},
 ) {
   const asked: HistoryOptions[] = [];
   const read = async (_: string, o: HistoryOptions = {}): Promise<HistoryChanges> => {
@@ -34,7 +39,7 @@ function log(
       dataset: 'ds',
       datasetId: 'id',
       head,
-      from: 0,
+      from: opts.from ?? 1,
       to,
       truncated: found.length > limit,
       changes: found.slice(0, limit).map(
@@ -77,7 +82,7 @@ describe('readMeaningMarks', () => {
     expect(markOf(marks, 8).aspects).toEqual(['ontology', 'shapes']);
     // a run of commits has everything its commits have
     expect(markOf(marks, 4, 6).aspects).toEqual(['rules', 'shapes']);
-    expect(marksSummary(marks)).toBe('5 commits changed meaning');
+    expect(marksSummary(marks)).toBe('5 commits changed meaning, some not classified');
   });
 
   it('does not count materialized inferences as a change of the ontology', async () => {
@@ -97,6 +102,42 @@ describe('readMeaningMarks', () => {
     expect(markText(markOf(marks, 4), 'update')).toBe('Data only');
     // a commit made after the marks were read
     expect(markOf(marks, 10).unknown).toBe(true);
+  });
+
+  it('does not vouch for commits before the log', async () => {
+    const marks = await marksOf(log([]));
+    expect(marks).toMatchObject({ from: 1, to: 9 });
+    expect(markText(markOf(marks, 0), 'create')).toBe('Not classified');
+    expect(markOf(marks, 0, 3).unknown).toBe(true);
+    expect(markText(markOf(marks, 1), 'update')).toBe('Data only');
+    expect(marksComplete(marks)).toBe(false);
+    expect(marksSummary(marks)).toBe('No classified commit changed meaning');
+    // a log that covers every commit may say so
+    expect(marksSummary(await marksOf(log([], { from: 0 })))).toBe(
+      'No listed commit changed meaning',
+    );
+  });
+
+  it('knows the list constraints and node expressions of SHACL 1.2', async () => {
+    const predicates = [
+      ...[
+        ...['memberShape', 'minListLength', 'maxListLength', 'uniqueMembers', 'expression'],
+        ...['nodeByExpression', 'values', 'defaultValue', 'targetWhere', 'validator', 'message'],
+      ].map((n) => SH + n),
+      'http://www.w3.org/ns/shacl-node-expr#instancesOf',
+    ];
+    const l = log(
+      predicates.map((p, i): Row => [i + 1, p]),
+      { head: predicates.length },
+    );
+    const marks = await marksOf(l);
+    for (const [i, p] of predicates.entries())
+      expect(markOf(marks, i + 1).aspects, p).toEqual(['shapes']);
+    // a request with every term would be longer than proxies accept
+    for (const o of l.asked)
+      expect(
+        new URLSearchParams([o.predicate!].flat().map((p) => ['predicate', p])).toString().length,
+      ).toBeLessThan(7000);
   });
 
   it('does not guess what a list cell on its own belongs to', async () => {
@@ -132,7 +173,7 @@ describe('readMeaningMarks', () => {
     const rows = Array.from({ length: 9 }, (_, i): Row => [i + 1, `${RDFS}subClassOf`]);
     const marks = await marksOf(log(rows, { limit: 1 }));
     expect([...marks.changed.keys()].sort()).toEqual([5, 6, 7, 8, 9]);
-    expect(marks.unknown).toEqual([{ from: 0, to: 4 }]);
+    expect(marks.unknown).toEqual([{ from: 1, to: 4 }]);
   });
 
   it('fails as a whole when one question fails', async () => {

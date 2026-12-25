@@ -9,6 +9,13 @@
     /** In compare mode, the branch whose head the left side is, instead of an earlier commit. */
     against: string;
   };
+
+  /** The change with the commits the handles rest on, which `at` leaves out at the head. */
+  export type TimePosition = TimeChange & {
+    seq: number;
+    /** The left handle while comparing two commits, or null. */
+    fromSeq: number | null;
+  };
 </script>
 
 <script lang="ts">
@@ -89,6 +96,8 @@
     onshowdiff,
     onchange,
     onpreview,
+    onresolve,
+    onloaderror,
     onclose,
     onplaying,
   }: {
@@ -142,10 +151,13 @@
     playing?: boolean;
     /** **Show on graph** in compare mode: the diff between the two handles as a graph. */
     onshowdiff?: (from: string, to: string) => void;
-    /** `seq` is the commit the right handle rests on, which `at` leaves out at the head. */
-    onchange?: (c: TimeChange & { seq: number }) => void;
+    onchange?: (c: TimePosition) => void;
     /** A drag moved a handle. `onchange` follows once it rests or is let go. */
     onpreview?: () => void;
+    /** The commits were read, which places the handles again: `head` may be a new commit. */
+    onresolve?: (c: TimePosition) => void;
+    /** The commits could not be read, so the handles name nothing. */
+    onloaderror?: (e: unknown) => void;
     onclose?: () => void;
     /** Told when playback starts and stops, so overlays can pause (U07 §11.5). */
     onplaying?: (on: boolean) => void;
@@ -204,6 +216,7 @@
           zoomed = false;
           setTrack(buildBucketTrack(tl, { fork }));
           loadError = null;
+          onresolve?.(position());
           return;
         }
       }
@@ -231,8 +244,12 @@
         }),
       );
       loadError = null;
+      onresolve?.(position());
     } catch (e) {
-      if (owns()) loadError = api.errorMessage(e);
+      if (owns()) {
+        loadError = api.errorMessage(e);
+        onloaderror?.(e);
+      }
     } finally {
       if (owns()) loading = false;
     }
@@ -405,17 +422,23 @@
   function emit() {
     clearTimeout(timer);
     timer = undefined;
-    const nextAt = selectorOf(track, rightSeq);
-    const nextFrom = compare && !against ? fromSelector(leftSeq) : '';
-    at = nextAt;
-    from = nextFrom;
-    onchange?.({
-      at: nextAt,
+    const next = position();
+    at = next.at;
+    from = next.from;
+    onchange?.(next);
+  }
+
+  /** Where the handles rest. */
+  function position(): TimePosition {
+    const pair = compare && !against;
+    return {
+      at: selectorOf(track, rightSeq),
       seq: rightSeq,
-      from: nextFrom,
+      from: pair ? fromSelector(leftSeq) : '',
+      fromSeq: pair ? leftSeq : null,
       compare,
       against: compare ? against : '',
-    });
+    };
   }
 
   /** Emit after the handle has rested for 250 ms (a drag). */

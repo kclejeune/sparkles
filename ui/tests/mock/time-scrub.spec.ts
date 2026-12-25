@@ -100,7 +100,12 @@ test('commits that changed meaning are marked apart from data commits', async ({
   await expect(marks).toHaveCount(2);
   await expect(marks.nth(0)).toHaveAttribute('data-commits', '2-2');
   await expect(marks.nth(1)).toHaveAttribute('data-commits', '4-4');
-  await expect(page.getByText('2 commits changed meaning')).toBeVisible();
+  await expect(page.getByText('2 commits changed meaning, some not classified')).toBeVisible();
+  // the log starts at commit 1, so nothing is claimed about the creation of the dataset
+  await expect(slider(page).locator('[data-mark="unknown"]')).toHaveAttribute(
+    'data-commits',
+    '0-0',
+  );
   await stepTo(page, 4);
   await expect(handle(page)).toHaveAttribute('aria-valuetext', /Changed shapes/);
   await stepTo(page, 3);
@@ -217,4 +222,82 @@ test('a dataset without a program or shapes says so', async ({ page }) => {
   await expect(card(page, 'Entailments')).toContainText('no reasoning program');
   await state(page, 'Shape violations', 'unsupported');
   await expect(card(page, 'Shape violations')).toContainText('no write-time validation');
+});
+
+test('the first deltas are of the commit the slider shows, whatever head is by then', async ({
+  page,
+}) => {
+  const asked: string[] = [];
+  page.on('request', (r) => {
+    const path = new URL(r.url()).pathname;
+    if (/^\/\$\/commits\/scrubbed\/./.test(path)) asked.push(decodeURIComponent(path));
+  });
+  const catalog = await hold(
+    page,
+    (u) => u.pathname === '/$/commits/scrubbed' && u.searchParams.get('limit') === '500',
+    // the catalog was read before a write that made commit 6
+    async (r) => {
+      const answer = await r.fetch();
+      const body = await answer.json();
+      const commits = body.commits.filter((c: { seq: number }) => c.seq <= 5);
+      await r.fulfill({ response: answer, json: { ...body, head: 5, commits } });
+    },
+  );
+  await page.goto('/ui/datasets/scrubbed');
+  await page.getByRole('button', { name: 'Scrub', exact: true }).click();
+  await catalog.asked;
+  await state(page, 'Class hierarchy', 'loading');
+  await catalog.release();
+  await expect(handle(page)).toHaveAttribute('aria-valuenow', '5');
+  await expect(hierarchy(page)).toContainText('commit 4 → commit 5');
+  expect(new Set(asked)).toEqual(new Set(['/$/commits/scrubbed/commit:5']));
+});
+
+test('a catalog that cannot be read leaves the deltas unavailable, and Retry reads it', async ({
+  page,
+}) => {
+  let down = true;
+  await page.route('**/$/commits/scrubbed?limit=500*', (r) => (down ? offline(r) : r.fallback()));
+  await page.goto('/ui/datasets/scrubbed');
+  await page.getByRole('button', { name: 'Scrub', exact: true }).click();
+  await state(page, 'Class hierarchy', 'unavailable');
+  await state(page, 'Entailments', 'unavailable');
+  down = false;
+  await hierarchy(page).getByRole('button', { name: 'Retry' }).click();
+  await expect(handle(page)).toHaveAttribute('aria-valuenow', '6');
+  await expect(hierarchy(page)).toContainText('commit 5 → commit 6');
+});
+
+test('entailments follow the program of the branch on screen', async ({ page, request }) => {
+  const post = async (path: string, options: Parameters<typeof request.post>[1] = {}) => {
+    const r = await request.post(path, options);
+    expect(r.ok(), path).toBe(true);
+  };
+  const update = (target: string, insert: string) =>
+    post(`/${target}/update`, {
+      headers: { 'Content-Type': 'application/sparql-update' },
+      data: `${PREFIXES} INSERT DATA { ${insert} }`,
+    });
+  const recorded = (profile: string, query = '') =>
+    expect
+      .poll(async () => (await (await request.get(`/$/reason/programs${query}`)).json()).profile, {
+        timeout: 60_000,
+      })
+      .toBe(profile);
+  await post('/$/datasets', { data: { dbName: 'programs', dbType: 'persistent' } });
+  await update('programs', 'ex:knows a owl:SymmetricProperty');
+  await post('/$/reason/programs?profile=rdfs');
+  await recorded('rdfs');
+  await post('/$/branches/programs', { data: { name: 'dev' } });
+  await post('/$/reason/programs?profile=owl-rl&branch=dev');
+  await recorded('owl-rl', '?branch=dev');
+  await update('programs', 'ex:ada ex:knows ex:bob');
+  await update('programs@dev', 'ex:ada ex:knows ex:bob');
+
+  // the same change: only the program of `dev` derives the other direction
+  await open(page, 'programs');
+  await expect(card(page, 'Entailments')).toContainText('no change');
+  await page.goto('/ui/datasets/programs?branch=dev');
+  await state(page, 'Entailments', 'ready');
+  await expect(card(page, 'Entailments')).toContainText('+1 −0');
 });

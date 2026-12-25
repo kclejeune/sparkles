@@ -1659,7 +1659,8 @@ const allSubjects = (store) =>
 
 /**
  * `GET /$/reason/{ds}/diff`: the consequences of two commits under the recorded profile,
- * derived again in copies. A selector is a commit number or `branch@commit`.
+ * derived again in copies. A selector is a commit number or `branch@commit`. The profile is
+ * that of the branch the request is bound to, whatever branch the selectors name.
  */
 function entailmentDiff(ds, p) {
   if (!ds.reasoning)
@@ -1667,6 +1668,7 @@ function entailmentDiff(ds, p) {
       400,
       { error: 'entailment analysis needs an explicit program or a recorded materialization' },
     ];
+  const rules = ds.reasoning.profile === 'owl-rl' ? [...RDFS_RULES, ...OWL_RULES] : RDFS_RULES;
   const side = (key) => {
     const selector = p.get(key) ?? 'head';
     const i = selector.lastIndexOf('@');
@@ -1679,7 +1681,7 @@ function entailmentDiff(ds, p) {
     if (at.error) return at;
     const store = new ox.Store();
     for (const q of (at.store ?? of.store).match()) if (!q.graph.equals(INFERRED)) store.add(q);
-    for (let pass = 0; pass < 3; pass++) for (const r of RDFS_RULES) store.update(r);
+    for (let pass = 0; pass < 3; pass++) for (const r of rules) store.update(r);
     const triples = new Map(
       store
         .match(null, null, null, INFERRED)

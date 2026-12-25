@@ -12,6 +12,8 @@ export type Aspect = 'ontology' | 'rules' | 'shapes';
 export const ASPECTS: readonly Aspect[] = ['ontology', 'rules', 'shapes'];
 
 export type MeaningMarks = {
+  /** The first commit the marks cover. The log starts at commit 1, so commit 0 is unknown. */
+  from: number;
   /** The last commit the marks cover. Later commits are unknown. */
   to: number;
   /** What each marked commit changed. */
@@ -31,6 +33,7 @@ const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
 const RDFS = 'http://www.w3.org/2000/01/rdf-schema#';
 const OWL = 'http://www.w3.org/2002/07/owl#';
 const SH = 'http://www.w3.org/ns/shacl#';
+const SHNEX = 'http://www.w3.org/ns/shacl-node-expr#';
 const SWRL = 'http://www.w3.org/2003/11/swrl#';
 /** Materialized inferences follow from the meaning. They do not change it. */
 const INFERRED = '<urn:x-sparkles:inferred>';
@@ -58,16 +61,29 @@ const PREDICATES: Record<Aspect, string[]> = {
     ...words(SH, 'rule construct subject predicate object condition entailment'),
     ...words(SWRL, 'body head'),
   ],
-  shapes: words(
-    SH,
-    `targetClass targetNode targetSubjectsOf targetObjectsOf target targetWhere property path
+  shapes: [
+    ...words(
+      SH,
+      `targetClass targetNode targetSubjectsOf targetObjectsOf target targetWhere property path
      node class datatype nodeKind minCount maxCount minInclusive maxInclusive minExclusive
      maxExclusive minLength maxLength pattern flags languageIn uniqueLang equals disjoint
      lessThan lessThanOrEquals not and or xone qualifiedValueShape qualifiedMinCount
      qualifiedMaxCount qualifiedValueShapesDisjoint closed ignoredProperties hasValue in
      severity deactivated sparql select ask inversePath alternativePath zeroOrMorePath
-     oneOrMorePath zeroOrOnePath shapesGraph`,
-  ),
+     oneOrMorePath zeroOrOnePath shapesGraph memberShape minListLength maxListLength
+     uniqueMembers expression nodeByExpression values defaultValue nodes filterShape
+     intersection union sparqlExpr bodyExpression keyParameter parameter optional validator
+     nodeValidator propertyValidator prefixes declare prefix namespace message name
+     description order group`,
+    ),
+    // node expressions, in targets, values, defaults, `sh:deactivated` and `sh:expression`
+    ...words(
+      SHNEX,
+      `var pathValues exists if then else distinct intersection concat remove nodes
+       filterShape limit offset orderBy desc flatMap findFirst matchAll count min max sum
+       instancesOf nodesMatching conformsToShape arg`,
+    ),
+  ],
 };
 
 const TYPES: Record<Aspect, string[]> = {
@@ -83,7 +99,12 @@ const TYPES: Record<Aspect, string[]> = {
     ),
   ],
   rules: [...words(SH, 'TripleRule SPARQLRule'), ...words(SWRL, 'Imp')],
-  shapes: words(SH, 'NodeShape PropertyShape'),
+  shapes: words(
+    SH,
+    `NodeShape PropertyShape Shape PropertyGroup ConstraintComponent Parameter
+     SPARQLAskValidator SPARQLSelectValidator SPARQLFunction NamedParameterExpressionFunction
+     ListParameterExpressionFunction`,
+  ),
 };
 
 /** Cells of RDF lists: a member of `sh:in` or `owl:unionOf` can change with no other change. */
@@ -92,7 +113,16 @@ const LIST = words(RDF, 'first rest');
 /** Pages read for each question. The commits past the last page stay unknown. */
 const MAX_PAGES = 5;
 
-type Found = { to: number; commits: Set<number>; unknown: Range[] };
+/** Terms in one request, which keeps its URL within the 8 KiB that proxies accept. */
+const MAX_TERMS = 60;
+
+function chunks(terms: readonly string[]): string[][] {
+  const out: string[][] = [];
+  for (let i = 0; i < terms.length; i += MAX_TERMS) out.push(terms.slice(i, i + MAX_TERMS));
+  return out;
+}
+
+type Found = { from: number; to: number; commits: Set<number>; unknown: Range[] };
 
 /**
  * The commits with a change that matches `match`, newest first. A page is cut in the middle
@@ -104,6 +134,7 @@ async function matching(
 ): Promise<Found> {
   const commits = new Set<number>();
   const unknown: Range[] = [];
+  let from = 0;
   let to: number | undefined;
   let before: number | undefined;
   for (let page = 0; ; page++) {
@@ -113,6 +144,7 @@ async function matching(
       ...(before === undefined ? {} : { to: `commit:${before}` }),
     });
     if (to === undefined) {
+      from = h.from;
       to = h.to;
       unknown.push(...h.unrecorded.map(({ from, to }) => ({ from, to })));
     }
@@ -128,7 +160,7 @@ async function matching(
       break;
     }
   }
-  return { to: to ?? 0, commits, unknown };
+  return { from, to: to ?? 0, commits, unknown };
 }
 
 /** Read the marks of every commit of a branch from its change log. */
@@ -141,7 +173,9 @@ export async function readMeaningMarks(
   const [list, ...found] = await Promise.all([
     matching(read, { predicate: LIST }),
     ...ASPECTS.flatMap((aspect) => [
-      matching(read, { predicate: PREDICATES[aspect] }).then((f) => ({ aspect, ...f })),
+      ...chunks(PREDICATES[aspect]).map((predicate) =>
+        matching(read, { predicate }).then((f) => ({ aspect, ...f })),
+      ),
       matching(read, { predicate: `${RDF}type`, object: TYPES[aspect] }).then((f) => ({
         aspect,
         ...f,
@@ -158,6 +192,7 @@ export async function readMeaningMarks(
   // a list on its own may belong to an axiom, a shape or the data
   for (const seq of list.commits) if (!changed.has(seq)) unknown.push({ from: seq, to: seq });
   return {
+    from: Math.max(list.from, ...found.map((f) => f.from)),
     to: Math.min(list.to, ...found.map((f) => f.to)),
     changed,
     unknown: mergeRanges(unknown),
@@ -181,7 +216,10 @@ export function markOf(marks: MeaningMarks, first: number, last = first): Mark {
     if (seq >= first && seq <= last) for (const a of aspects) seen.add(a);
   return {
     aspects: ASPECTS.filter((a) => seen.has(a)),
-    unknown: last > marks.to || marks.unknown.some((r) => r.from <= last && r.to >= first),
+    unknown:
+      first < marks.from ||
+      last > marks.to ||
+      marks.unknown.some((r) => r.from <= last && r.to >= first),
   };
 }
 
@@ -203,10 +241,16 @@ export function markText(mark: Mark, kind?: string): string {
   return kind ? 'Data only' : 'No change of meaning';
 }
 
-/** "3 commits changed meaning" for the legend. */
+/** Whether the marks classify every commit from the first one to the last they were read at. */
+export const marksComplete = (marks: MeaningMarks): boolean =>
+  marks.from <= 0 && !marks.unknown.length;
+
+/** "3 commits changed meaning" for the legend. It never vouches for unclassified commits. */
 export function marksSummary(marks: MeaningMarks): string {
   const n = marks.changed.size;
-  return n === 0
-    ? 'No listed commit changed meaning'
-    : `${fmtInt(n)} ${n === 1 ? 'commit' : 'commits'} changed meaning`;
+  const partial = !marksComplete(marks);
+  if (n === 0)
+    return partial ? 'No classified commit changed meaning' : 'No listed commit changed meaning';
+  const text = `${fmtInt(n)} ${n === 1 ? 'commit' : 'commits'} changed meaning`;
+  return partial ? `${text}, some not classified` : text;
 }
