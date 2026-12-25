@@ -46,14 +46,7 @@ pub fn shapes_for_node_bounded(
     let normalized = deadline_options(opts, std::time::Instant::now());
     let opts = &normalized;
     let mut work = Work::new(opts, max_work);
-    let (mut data, ids) = DataGraph::new_checked(
-        snap.clone(),
-        opts.data_graph.as_deref(),
-        &opts.extra_graphs,
-        &opts.exclude_graphs,
-        shapes,
-        || work.check(),
-    )?;
+    let (mut data, ids) = DataGraph::selected(snap, opts, shapes, || work.check())?;
     let focus = crate::validate::resolve_focus(&mut data, node, shapes);
     let targets = Targets::new(&data, Engine::new(shapes, &data, ids, opts)?, &work);
     let mut out = Vec::new();
@@ -124,22 +117,8 @@ pub fn validate_affected(
     if let Some(e) = failure {
         return Err(e.into());
     }
-    let (mut post, ids) = DataGraph::new_checked(
-        after.clone(),
-        opts.data_graph.as_deref(),
-        &opts.extra_graphs,
-        &opts.exclude_graphs,
-        shapes,
-        || work.check(),
-    )?;
-    let (pre, pre_ids) = DataGraph::new_checked(
-        before.clone(),
-        opts.data_graph.as_deref(),
-        &opts.extra_graphs,
-        &opts.exclude_graphs,
-        shapes,
-        || work.check(),
-    )?;
+    let (mut post, ids) = DataGraph::selected(after, opts, shapes, || work.check())?;
+    let (pre, pre_ids) = DataGraph::selected(before, opts, shapes, || work.check())?;
     let mut triples = bounded::Delta::default();
     for quad in changes {
         work.charge()?;

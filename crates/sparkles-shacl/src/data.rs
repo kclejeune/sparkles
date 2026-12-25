@@ -90,6 +90,27 @@ impl DataGraph {
         Self::build(snap, data_graph, extra, exclude, shapes, None, check)
     }
 
+    /// The data graph that `opts` selects, without the graphs its grants do not read.
+    pub fn selected(
+        snap: &Arc<Snapshot>,
+        opts: &crate::ValidateOptions,
+        shapes: &Shapes,
+        check: impl Fn() -> sparkles_core::Result<()>,
+    ) -> Result<(DataGraph, Vec<Id>)> {
+        let (mut data, ids) = Self::new_checked(
+            snap.clone(),
+            opts.data_graph.as_deref(),
+            &opts.extra_graphs,
+            &opts.exclude_graphs,
+            shapes,
+            &check,
+        )?;
+        if let Some(access) = &opts.graphs {
+            data.graph.restrict(access, &check)?;
+        }
+        Ok((data, ids))
+    }
+
     fn build(
         snap: Arc<Snapshot>,
         data_graph: Option<&str>,

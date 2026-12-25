@@ -62,10 +62,10 @@ pub struct ValidateOptions {
     pub query_memory: Option<u64>,
     /// Admission shared by queries embedded in an enclosing rules run.
     pub query_memory_parent: Option<sparkles_budget::ParentHandle>,
-    /// The graphs that queries embedded in the shapes may read, `GRAPH` included (`None`:
-    /// every graph). The policy must be bound to the validated snapshot, which already
-    /// leaves out the triples it hides. It does not narrow the data graph itself, which
-    /// [`exclude_graphs`](Self::exclude_graphs) does.
+    /// The graphs that a validation may read (`None`: every graph): the data graph leaves
+    /// out the others, those named by blank nodes included, and so does `GRAPH` in the
+    /// queries embedded in the shapes. The policy must be bound to the validated snapshot,
+    /// which already leaves out the triples it hides.
     pub graphs: Option<Arc<sparkles_core::access::GraphAccess>>,
 }
 
@@ -224,14 +224,7 @@ fn validate_impl(
     max_report_bytes: Option<u64>,
 ) -> Result<ValidationReport> {
     let controls = ValidationControls::new(opts);
-    let (data, ids) = DataGraph::new_checked(
-        snap.clone(),
-        opts.data_graph.as_deref(),
-        &opts.extra_graphs,
-        &opts.exclude_graphs,
-        shapes,
-        || controls.check(),
-    )?;
+    let (data, ids) = DataGraph::selected(snap, opts, shapes, || controls.check())?;
     let mut engine = Engine::new_checked(shapes, &data, ids, opts, controls, None)?;
     engine.query_limits = query.cloned();
     if let Some(q) = query {
@@ -252,13 +245,7 @@ pub fn validate_nodes(
     nodes: &[Term],
     opts: &ValidateOptions,
 ) -> Result<ValidationReport> {
-    let (mut data, ids) = DataGraph::new(
-        snap.clone(),
-        opts.data_graph.as_deref(),
-        &opts.extra_graphs,
-        &opts.exclude_graphs,
-        shapes,
-    )?;
+    let (mut data, ids) = DataGraph::selected(snap, opts, shapes, || Ok(()))?;
     let focus: Vec<Id> = nodes
         .iter()
         .map(|n| resolve_focus(&mut data, n, shapes))
@@ -275,13 +262,7 @@ pub fn validate_node(
     node: &Term,
     opts: &ValidateOptions,
 ) -> Result<ValidationReport> {
-    let (mut data, ids) = DataGraph::new(
-        snap.clone(),
-        opts.data_graph.as_deref(),
-        &opts.extra_graphs,
-        &opts.exclude_graphs,
-        shapes,
-    )?;
+    let (mut data, ids) = DataGraph::selected(snap, opts, shapes, || Ok(()))?;
     let focus = resolve_focus(&mut data, node, shapes);
     let engine = Engine::new(shapes, &data, ids, opts)?;
     engine.run_nodes(&[focus])
@@ -296,13 +277,7 @@ pub fn shapes_for_node(
     node: &Term,
     opts: &ValidateOptions,
 ) -> Result<Vec<ShapeId>> {
-    let (mut data, ids) = DataGraph::new(
-        snap.clone(),
-        opts.data_graph.as_deref(),
-        &opts.extra_graphs,
-        &opts.exclude_graphs,
-        shapes,
-    )?;
+    let (mut data, ids) = DataGraph::selected(snap, opts, shapes, || Ok(()))?;
     let focus = resolve_focus(&mut data, node, shapes);
     let engine = Engine::new(shapes, &data, ids, opts)?;
     let mut out = Vec::new();
@@ -328,13 +303,7 @@ pub fn shapes_for_class(
     class: &Term,
     opts: &ValidateOptions,
 ) -> Result<Vec<ShapeId>> {
-    let (mut data, ids) = DataGraph::new(
-        snap.clone(),
-        opts.data_graph.as_deref(),
-        &opts.extra_graphs,
-        &opts.exclude_graphs,
-        shapes,
-    )?;
+    let (mut data, ids) = DataGraph::selected(snap, opts, shapes, || Ok(()))?;
     let cls = data.resolve(class, shapes.bnodes_in_store);
     let engine = Engine::new(shapes, &data, ids, opts)?;
     let mut out = Vec::new();

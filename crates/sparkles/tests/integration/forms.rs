@@ -934,3 +934,66 @@ fn data_reading_targets_keep_to_the_graphs_the_caller_reads() {
         [true, true, false]
     );
 }
+
+#[test]
+fn targets_of_a_union_leave_out_graphs_named_by_blank_nodes_without_a_grant() {
+    use oxrdf::{BlankNode, GraphName, Quad};
+    use sparkles::access::{GraphAccess, GraphRule, Graphs};
+    use sparkles::sparql::QueryOptions;
+    use std::sync::Arc;
+    let store = sparkles::store::Store::in_memory(sparkles::store::StoreOptions {
+        union_default_graph: true,
+        ..Default::default()
+    });
+    let ds = Dataset::from_store(store);
+    ds.update(&format!(
+        "PREFIX ex: <{EX}> INSERT DATA {{ GRAPH <urn:data> {{ ex:alice ex:name \"Alice\" }} }}"
+    ))
+    .unwrap();
+    ds.transaction(|txn| {
+        txn.insert(
+            Quad::new(
+                NamedNode::new(ex("alice")).unwrap(),
+                NamedNode::new(ex("secret")).unwrap(),
+                lit("x"),
+                GraphName::BlankNode(BlankNode::new("graph").unwrap()),
+            )
+            .as_ref(),
+        )
+        .map(|_| ())
+    })
+    .unwrap();
+    add_check_shape(
+        &ds,
+        "ex:Where a sh:NodeShape ; sh:targetWhere [ sh:property [ sh:path ex:secret ; sh:minCount 1 ] ] ; sh:property [ sh:path ex:name ] . \
+         ex:Subjects a sh:NodeShape ; sh:targetSubjectsOf ex:secret ; sh:property [ sh:path ex:name ] . \
+         ex:Open a sh:NodeShape ; sh:targetSubjectsOf ex:name ; sh:property [ sh:path ex:name ] .",
+    );
+    let settings = FormSettings {
+        shapes: ShapesSource::Graphs,
+        graphs: vec!["urn:shapes".into()],
+        ..Default::default()
+    };
+    let shapes_for = |blank_nodes: bool| {
+        let rule = GraphRule {
+            blank_nodes,
+            ..GraphRule::new(["urn:data", "urn:shapes"], &[])
+        };
+        let opts = QueryOptions {
+            graphs: Some(Arc::new(GraphAccess::graphs(
+                Graphs::Only(rule),
+                Graphs::none(),
+            ))),
+            ..Default::default()
+        };
+        let request = FormRequest::new(ex("alice"), settings.clone());
+        let model = ds.forms().model(&request, &opts).unwrap();
+        let json = serde_json::to_value(model).unwrap();
+        ["Where", "Subjects", "Open"].map(|s| {
+            let nodes = json["shapes"]["nodeShapes"].as_array().unwrap();
+            nodes.contains(&json!(ex(s)))
+        })
+    };
+    assert_eq!(shapes_for(true), [true, true, true]);
+    assert_eq!(shapes_for(false), [false, false, true]);
+}

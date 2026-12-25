@@ -789,8 +789,9 @@ impl Forms {
             (None, None) => None,
         };
         vopts.deadline = limits.deadline;
-        // a caller limited to some graphs: decide the targets without the others, in the
-        // data graph and in the queries of the shapes
+        // a caller limited to some graphs: the targets and the queries of the shapes are
+        // decided without the others, and the excluded names also leave the changes of
+        // those graphs out of a check
         vopts.graphs.clone_from(&access);
         if let Some(a) = access.as_deref()
             && !a.reads_all()

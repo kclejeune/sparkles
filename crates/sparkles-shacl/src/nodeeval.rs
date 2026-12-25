@@ -704,13 +704,7 @@ pub fn eval_expression(
     scope: &[(String, Term)],
     opts: &ValidateOptions,
 ) -> Result<Vec<Term>> {
-    let (mut data, ids) = crate::data::DataGraph::new(
-        snap.clone(),
-        opts.data_graph.as_deref(),
-        &opts.extra_graphs,
-        &opts.exclude_graphs,
-        shapes,
-    )?;
+    let (mut data, ids) = crate::data::DataGraph::selected(snap, opts, shapes, || Ok(()))?;
     let focus_id = match focus {
         Some(t) => data.resolve(t, shapes.bnodes_in_store),
         None => Id::UNDEF,

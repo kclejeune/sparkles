@@ -143,20 +143,76 @@ impl DataGraph {
             GraphSel::All if !excluded.is_empty() => GraphSel::AllExcept(excluded),
             s => s,
         };
-        let single = match &sel {
-            GraphSel::Set(gs) if gs.len() == 1 => Some(gs[0]),
-            _ => None,
-        };
-        let sole = match single {
-            Some(g) => snap.count(Perm::Gspo, &[g])? == snap.len(),
-            None => false,
-        };
+        let (single, sole) = Self::single(&snap, &sel)?;
         Ok(DataGraph {
             snap,
             sel,
             single,
             sole,
         })
+    }
+
+    /// The one graph of `sel`, and whether it holds every quad of `snap`.
+    fn single(snap: &Snapshot, sel: &GraphSel) -> Result<(Option<u64>, bool)> {
+        Ok(match sel {
+            GraphSel::Set(gs) if gs.len() == 1 => {
+                (Some(gs[0]), snap.count(Perm::Gspo, &[gs[0]])? == snap.len())
+            }
+            _ => (None, false),
+        })
+    }
+
+    /// Leave out the graphs that `access` does not read. It decides on the graph ids of the
+    /// snapshot, so a graph named by a blank node, which no IRI excludes, is covered too.
+    /// The policy must be bound to the snapshot.
+    pub fn restrict(
+        &mut self,
+        access: &crate::access::GraphAccess,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if access.reads_all() {
+            return Ok(());
+        }
+        let snap = self.snap.clone();
+        let readable = |g: Id| -> Result<bool> {
+            access.readable_id_controlled(&snap, g, |_, _| Ok(()), |_| Ok(()), &check)
+        };
+        let sel = match &self.sel {
+            GraphSel::Set(gs) => {
+                let mut kept = Vec::new();
+                for &g in gs {
+                    if readable(Id(g))? {
+                        kept.push(g);
+                    }
+                }
+                GraphSel::Set(kept)
+            }
+            all => {
+                let mut hidden = match all {
+                    GraphSel::AllExcept(gs) => gs.clone(),
+                    _ => Vec::new(),
+                };
+                if !readable(Id::DEFAULT_GRAPH)? {
+                    hidden.push(Id::DEFAULT_GRAPH.0);
+                }
+                snap.for_each_graph_id_checked(&check, |g| {
+                    if !readable(g)? {
+                        hidden.push(g.0);
+                    }
+                    Ok(())
+                })?;
+                hidden.sort_unstable();
+                hidden.dedup();
+                if hidden.is_empty() {
+                    GraphSel::All
+                } else {
+                    GraphSel::AllExcept(hidden)
+                }
+            }
+        };
+        (self.single, self.sole) = Self::single(&snap, &sel)?;
+        self.sel = sel;
+        Ok(())
     }
 
     /// Is the data graph one graph of the store? Then no triple occurs twice in it, and
@@ -521,6 +577,56 @@ ex:g2 { ex:a ex:p 4 . }
         assert_eq!(ex.sel.ids(&snap).unwrap().len(), 2);
         let err = DataGraph::new(snap.clone(), Some("http://ex.org/none"), &[], &[]);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn grants_leave_out_graphs_by_id_whatever_names_them() {
+        use crate::access::{GraphAccess, GraphRule, Graphs};
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                format!("{TRIG} _:g {{ <http://ex.org/d> <http://ex.org/p> 2 . }}").into_bytes(),
+                RdfFormat::TriG,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let names = ["a", "b", "c", "d"].map(|n| iri(&snap, n));
+        let [a, b, c, d] = names;
+        let p = iri(&snap, "p");
+        let subjects = |graph: Option<&str>, extra: &[&str], read: Graphs| {
+            let mut g = data(&snap, graph, extra);
+            let access = GraphAccess::graphs(read, Graphs::none());
+            g.restrict(&access, || Ok(())).unwrap();
+            let mut found = g.subjects(p, int(2)).unwrap();
+            found.sort_unstable();
+            (found, g.is_single_graph())
+        };
+        let only = |names: &[&str]| Graphs::Only(GraphRule::new(names, &[]));
+        let union = Some(UNION_GRAPH_IRI);
+        let g1 = "http://ex.org/g1";
+        let mut all = vec![a, b, c, d];
+        all.sort_unstable();
+        assert_eq!(subjects(union, &[], Graphs::All).0, all);
+        let mut default = vec![a, b];
+        default.sort_unstable();
+        assert_eq!(subjects(union, &[], only(&["default"])).0, default);
+        assert_eq!(subjects(union, &[], only(&[g1])).0, [c]);
+        let blank = Graphs::Only(GraphRule {
+            blank_nodes: true,
+            ..Default::default()
+        });
+        assert_eq!(subjects(union, &[], blank).0, [d]);
+        // a merge of listed graphs loses the unreadable ones
+        assert_eq!(subjects(None, &[g1], only(&[g1])), (vec![c], true));
+        assert_eq!(subjects(None, &[], only(&[g1])), (vec![], false));
+        // a refused control ends the selection
+        let access = GraphAccess::graphs(only(&[g1]), Graphs::none());
+        let mut g = data(&snap, union, &[]);
+        assert!(
+            g.restrict(&access, || Err(Error::invalid("stopped")))
+                .is_err()
+        );
     }
 
     #[test]
