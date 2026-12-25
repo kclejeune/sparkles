@@ -370,7 +370,10 @@ results change from run to run. Sparkles defines the value instead.
    holds when some choice of values makes it true. `MATCH (n {name: 'Robert'})` and
    `WHERE n.name = 'Robert'` both match a node named "Bob" and "Robert". The compiler
    evaluates such a condition as an `EXISTS` over the property's values, so it never
-   multiplies rows.
+   multiplies rows. The conditions that one `WHERE` joins with `AND` share the choice for
+   a node's property, also when one of them reaches the node through `startNode(r)` or
+   `endNode(r)`. `WHERE a.name = 'Bob' AND startNode(r).name = 'Robert'` therefore does
+   not match a node `a` that starts `r` and has both names.
 3. **Everywhere else,** in `RETURN`, `WITH`, `ORDER BY`, aggregates and expressions that
    build values, `n.p` is the least value in SPARQL's `ORDER BY` order under the default
    policy `multi-valued=first`. When a value was chosen from several, the response
@@ -410,7 +413,9 @@ alone, so the compiler prefers the plain operator whenever the types allow it.
 
 Cypher integers are 64-bit and overflow is an error. SPARQL integers do not overflow, and
 Sparkles keeps that. A value outside the 64-bit range is written as a JSON number in the
-Cypher JSON format and keeps its lexical form in the SPARQL formats.
+Cypher JSON format and keeps its lexical form in the SPARQL formats. An `xsd:float`
+is written with the value it has in single precision, so `"0.1"^^xsd:float` is
+`0.10000000149011612`. An ill-typed number is written as a string with its lexical form.
 
 ### 4.6 Parameters
 
@@ -721,6 +726,8 @@ count toward the `rows-produced` budget.
 A query opens as a cursor. Each pull returns a batch of typed values, and the shaper reads
 only the nodes, relationships and properties of that batch. It reserves memory on the
 request's account before it builds them, and the memory returns when the batch is dropped.
+Compiling charges the same account. One constant list or map may take at most 4 GiB in the
+compiled query, also when the request has no memory limit.
 
 ### 6.4 Statistics-driven choices
 
@@ -824,7 +831,8 @@ A query that starts with `EXPLAIN` is compiled and planned, not run. The respons
 the SSE algebra and the plan of `/{ds}/explain`. The generated SPARQL is text printed from
 the algebra, which helps users learn the mapping and move a query to SPARQL. `PROFILE`
 runs the query and returns the same object with actual row counts and times in the plan,
-plus the results. `/{ds}/explain` does not accept Cypher, so that its input stays a
+plus the results. Planning for either prefix charges the memory account of the request that
+compiled the query. `/{ds}/explain` does not accept Cypher, so that its input stays a
 SPARQL query.
 
 ### 7.4 Errors and notifications
@@ -1036,7 +1044,9 @@ pass, with one reason each. The expected reasons are the deviations of this spec
 identifiers, run-time type errors and integer division by zero that return null, numeric
 equivalence in `DISTINCT`, integer overflow, path multiplicity in default mode, reifiers
 that an unconstrained node pattern matches, the lost order of list-valued properties,
-queries that write, setups that the loader does not run, and features of a later phase. The acceptance bar for Phase 1 is that every in-scope scenario
+queries that write, setups that the loader does not run, features of a later phase, and
+errors about a parameter's value, which Sparkles raises while it compiles the query and the
+suite expects at run time. The acceptance bar for Phase 1 is that every in-scope scenario
 passes or is excluded for a listed reason, and that no reason is "unknown". The Outcome
 will record the counts.
 
