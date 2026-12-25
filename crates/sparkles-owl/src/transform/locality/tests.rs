@@ -184,6 +184,34 @@ fn modules_preserve_the_subsumptions_over_their_seed() {
     }
 }
 
+/// `count` axioms of which each alternating pass over the seed `S` removes only the last.
+fn alternating(count: usize) -> Vec<Axiom> {
+    let mut body = String::new();
+    for i in 0..count {
+        body.push_str(&match i % 2 {
+            0 => format!("SubClassOf(:X{i} ObjectIntersectionOf(:S :X{}))\n", i + 1),
+            _ => format!("SubClassOf(ObjectUnionOf(:S :X{}) :X{i})\n", i + 1),
+        });
+    }
+    read(&body)
+}
+
+#[test]
+fn a_star_module_is_extracted_until_no_pass_removes_an_axiom() {
+    let axioms = alternating(20);
+    let m = module(&axioms, &["S"], ModuleKind::Star);
+    assert_eq!(text(&m), [""; 0]);
+    assert_eq!(m.signature, [iri("S")]);
+    // one removal a pass costs quadratic work, which the bound refuses and never cuts
+    let axioms = alternating(4000);
+    let given: Vec<&Axiom> = axioms.iter().collect();
+    let s = iri("S");
+    assert_eq!(
+        extract(&given, &[&s], ModuleKind::Star, None, &|| false, &|_| true).unwrap_err(),
+        ModuleError::Work
+    );
+}
+
 #[test]
 fn a_module_past_its_limit_is_refused_and_not_cut() {
     let axioms = read(TREE);

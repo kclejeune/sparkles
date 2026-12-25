@@ -761,8 +761,9 @@ impl<'a> LocalityIndex<'a> {
             if !self.extract_pass(mode, &ids, None, &mut active, &mut active_sig, &work)? {
                 return Ok(None);
             }
-            let mut converged = false;
-            for _step in 1..16 {
+            // Every pass but the last removes an axiom and charges `work` for each one it
+            // looks at, so the alternation ends at its fixed point or at the work bound.
+            loop {
                 mode = match mode {
                     Mode::Top => Mode::Bottom,
                     Mode::Bottom => Mode::Top,
@@ -777,29 +778,11 @@ impl<'a> LocalityIndex<'a> {
                 )? {
                     return Ok(None);
                 }
-                let stopped_shrinking = next_active.len() == active.len();
+                let converged = next_active.len() == active.len();
                 std::mem::swap(&mut active, &mut next_active);
                 std::mem::swap(&mut active_sig, &mut next_sig);
-                if stopped_shrinking {
-                    converged = true;
+                if converged {
                     break;
-                }
-            }
-            if !converged {
-                // Recompute the exact preserved signature of the remaining module if 16
-                // alternating steps did not yet hit fixpoint.
-                active_sig.clear();
-                for &id in &ids {
-                    if !meter.push(&mut active_sig, id) {
-                        return Err(Stopped::Memory);
-                    }
-                }
-                for &j in &active {
-                    for &e in &self.ix.sigs[j as usize] {
-                        if !meter.push(&mut active_sig, e) {
-                            return Err(Stopped::Memory);
-                        }
-                    }
                 }
             }
             if max_axioms.is_some_and(|cap| active.len() > cap) {
