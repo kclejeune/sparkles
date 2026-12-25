@@ -181,6 +181,12 @@ impl Session {
         Ok(())
     }
 
+    /// Cold evaluation does not need the optional proof columns. Release their
+    /// charge when the budget refuses a restore, so that it has the room.
+    fn discard_proofs(&mut self) {
+        self.graph.as_mut().expect("prepared").discard_records();
+    }
+
     pub(super) fn restore_stage(&mut self, key: &tables::Key) -> Result<bool> {
         let previous = self.previous.take();
         let (table, old) = if let Some(t) = tables::get(key) {
@@ -213,9 +219,14 @@ impl Session {
             }
         }
         let mut changes = Vec::new();
-        let mut held = Held::new(&self.budget);
+        #[cfg(test)]
+        let budget = self.changes_budget.as_ref().unwrap_or(&self.budget);
+        #[cfg(not(test))]
+        let budget = &self.budget;
+        let mut held = Held::new(budget);
         if let Some(old) = &old {
             let mut visited = 0usize;
+            let mut refused = false;
             let whole = self.snap.delta.changes_since(&old.delta, |q| {
                 visited += 1;
                 if visited > crate::reuse::MAX_CHANGES
@@ -223,10 +234,17 @@ impl Session {
                 {
                     return false;
                 }
-                !self.graphs.contains(&q[3])
-                    || push_charged(&mut changes, [q[0].0, q[1].0, q[2].0], &mut held).is_ok()
+                if self.graphs.contains(&q[3]) {
+                    refused =
+                        push_charged(&mut changes, [q[0].0, q[1].0, q[2].0], &mut held).is_err();
+                }
+                !refused
             });
             (self.stop)()?;
+            if refused {
+                self.discard_proofs();
+                return Ok(false);
+            }
             if !whole {
                 return Ok(false);
             }
@@ -254,6 +272,7 @@ impl Session {
                     _ => continue,
                 };
                 if push_charged(target, t, &mut held).is_err() {
+                    self.discard_proofs();
                     return Ok(false);
                 }
             }
@@ -357,8 +376,7 @@ impl Session {
             Ok(Some(graph)) => self.graph = Some(graph),
             Ok(None) => return Ok(false),
             Err(e) if BudgetFailure::from_anyhow(&e).is_some() => {
-                // Cold evaluation does not need the optional proof columns.
-                self.graph.as_mut().unwrap().discard_records();
+                self.discard_proofs();
                 return Ok(false);
             }
             Err(e) if e.is::<crate::incremental::Fallback>() || e.is::<InferredLimitExceeded>() => {

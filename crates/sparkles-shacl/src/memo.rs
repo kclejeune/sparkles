@@ -580,6 +580,15 @@ pub(crate) fn query_is_replayable(q: &Query, inputs: &[String]) -> bool {
     dataset.is_none() && stable_pattern(root, Some(inputs))
 }
 
+/// Whether a pattern calls `se:cacheLs`. Its solutions are the `SERVICE` results cached at
+/// the moment it runs, which no change to the input graphs announces.
+fn lists_service_cache(patterns: &[TriplePattern]) -> bool {
+    patterns.iter().any(|t| {
+        matches!(&t.predicate, NamedNodePattern::NamedNode(p)
+            if p.as_str() == sparkles_core::sparql::svccache::CACHE_LS)
+    })
+}
+
 fn stable_pattern(root: &GraphPattern, replay_inputs: Option<&[String]>) -> bool {
     enum Item<'a> {
         Pat(&'a GraphPattern),
@@ -592,7 +601,11 @@ fn stable_pattern(root: &GraphPattern, replay_inputs: Option<&[String]>) -> bool
         match item {
             Item::Pat(gp) => match gp {
                 GraphPattern::Bgp { patterns } => {
-                    if replay_inputs.is_none() && !bgp_is_plain(patterns) {
+                    let stable = match replay_inputs {
+                        None => bgp_is_plain(patterns),
+                        Some(_) => !lists_service_cache(patterns),
+                    };
+                    if !stable {
                         return false;
                     }
                 }

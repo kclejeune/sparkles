@@ -538,8 +538,9 @@ overlay charged to the run.
 
 The plan checks compiled SPARQL in translated rules, conditions and expressions.
 A dataset clause, a variable graph, the union graph, a named graph outside the
-inputs or a volatile or unknown function blocks replay. These programs require
-full evaluation. The independent comparison copies the graphs read by embedded
+inputs, a volatile or unknown function or `se:cacheLs` blocks replay. The last lists
+the `SERVICE` results cached when it runs, and no change to the input graphs
+announces a change to them. These programs require full evaluation. The independent comparison copies the graphs read by embedded
 queries into its isolated store and preserves blank node identity across them.
 It keeps the original selection for the default graph.
 

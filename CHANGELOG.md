@@ -120,6 +120,13 @@
 - A long view-maintenance pass of one dataset no longer holds up the views of other
   datasets, which run their passes on their own threads until the shared workers are free.
 
+### Reasoning
+
+- A SHACL or SPIN rule that reads `se:cacheLs` is evaluated in full on every run instead of
+  being replayed from changes to the input graphs, which left its inferences stale.
+- A demand session that runs out of memory while it collects the changes for a kept table
+  gives back its proof columns before it derives the table afresh.
+
 ### MCP authorization
 
 - Deleting a protected branch whose directory is missing answers an MCP token without

@@ -1039,6 +1039,9 @@ pub(crate) struct Session {
     previous: Option<Arc<crate::reuse::Anchor>>,
     #[cfg(test)]
     advanced: bool,
+    /// Charges the change buffers of a restore, to refuse them at a chosen size.
+    #[cfg(test)]
+    changes_budget: Option<Arc<Budget>>,
     /// under such an anchor, the length of its commit's delta vocabulary: a table with a
     /// later term is not kept under the anchor's key
     publish_limit: Option<u64>,
@@ -1300,6 +1303,8 @@ impl Session {
             anchored: publish_limit.is_some(),
             #[cfg(test)]
             advanced: false,
+            #[cfg(test)]
+            changes_budget: None,
             publish_limit,
             warnings,
             demands: Vec::new(),
@@ -4410,6 +4415,54 @@ mod owl_ql_session_tests {
                     let t = [&iri(x), &iri("q"), &iri(y)];
                     assert_eq!(holds(&session, t), holds(&cold, t), "{change} {x} {y}");
                 }
+            }
+        }
+    }
+
+    /// Item 1761: a restore whose change buffers are refused gives back the proof columns,
+    /// so the cold derivation that follows runs without their charge.
+    #[test]
+    fn refused_change_buffers_release_the_proof_columns() {
+        let qr = QueryReasoner::new(
+            Profile::Rules(
+                "@prefix ex: <http://ex.org/> . [copy: (?x ex:p ?y) -> (?x ex:q ?y)]".into(),
+            ),
+            &Extras::default(),
+            Inputs::default(),
+        )
+        .unwrap();
+        let demand = Demand {
+            s: DemandTerm::Var,
+            p: DemandTerm::Const(iri("q")),
+            o: DemandTerm::Var,
+        };
+        // The change list takes four triples at first. The smaller limit refuses it, and
+        // the larger one admits it and refuses the list of inserted triples.
+        let four = 4 * size_of::<Triple>();
+        for (limit, restored) in [(four - 1, false), (four, false), (2 * four, true)] {
+            let store = store("ex:a ex:p ex:b .");
+            let session = |limit: Option<usize>| {
+                let mut request = req(&store);
+                request.no_cache = false;
+                let mut s = Session::new(qr.shared.clone(), request).unwrap();
+                s.changes_budget = limit.map(|n| Budget::new(Some(n)));
+                s.derive_all(std::slice::from_ref(&demand)).unwrap();
+                s
+            };
+            assert!(session(None).graph().unwrap().tier().records.is_some());
+            sparkles_core::sparql::update::update(
+                &store,
+                "PREFIX ex: <http://ex.org/> INSERT DATA { ex:c ex:p ex:d }",
+                &Default::default(),
+            )
+            .unwrap();
+            let s = session(Some(limit));
+            assert_eq!(s.advanced, restored, "{limit}");
+            let records = s.graph().unwrap().tier().records.is_some();
+            assert_eq!(records, restored, "{limit}");
+            for t in [["a", "q", "b"], ["c", "q", "d"]] {
+                let [a, p, b] = t.map(iri);
+                assert!(holds(&s, [&a, &p, &b]), "{limit} {t:?}");
             }
         }
     }

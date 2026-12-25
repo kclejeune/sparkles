@@ -1353,6 +1353,10 @@ fn replay_rejects_dataset_and_volatile_reads_in_the_compiled_program() {
         "WHERE { BIND(NOW() AS ?v) }",
         "WHERE { BIND(RAND() AS ?v) }",
         "WHERE { BIND(UUID() AS ?v) }",
+        // the service cache changes without a change to the input graphs
+        "WHERE { ?v <http://jena.apache.org/service-enhancer#cacheLs> () }",
+        "WHERE { BIND(1 AS ?v) FILTER NOT EXISTS {
+            ?id <http://jena.apache.org/service-enhancer#cacheLs> ?service } }",
     ] {
         blocked(&format!("ex:S a sh:NodeShape ; sh:targetNode ex:a ;
             sh:rule [ a sh:SPARQLRule ; sh:construct '''CONSTRUCT {{ $this <urn:seen> ?v }} {clause}''' ] ."));

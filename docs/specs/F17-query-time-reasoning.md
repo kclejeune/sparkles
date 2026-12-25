@@ -1175,8 +1175,9 @@ fresh evaluation. Programs with list dependencies, generated values, negation or
 declared relations use ordinary demand evaluation. The request pays for the private
 candidate and the compacted result while the cache holds the old rows. The
 session keeps its seed graph intact until the entire result and its proof records
-fit. A memory refusal releases the private graphs before ordinary evaluation
-starts. Copying rows and repacking proofs poll the request's cancellation check.
+fit. A memory refusal releases the private graphs and the session's own proof
+columns before ordinary evaluation starts. This includes a refusal while the net
+delta is still being collected. Copying rows and repacking proofs poll the request's cancellation check.
 The differential test in `query.rs` checks actual advancement and compares every
 reachable pair with a fresh run.
 
