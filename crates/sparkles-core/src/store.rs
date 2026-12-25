@@ -6214,14 +6214,57 @@ impl Store {
         at: &crate::history::At,
         preparation: &crate::access::Preparation,
     ) -> Result<Arc<Snapshot>> {
+        self.resolve_controlled(None, at, preparation)
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// The state at `at` for a read under `opts`. The replay and the read share one
+    /// timeout and one memory budget. What the snapshot keeps stays charged until its last
+    /// clone is dropped, and `opts` is left with the time and the memory that remain.
+    /// `main` is the family's owning store when this store is a branch, where a commit
+    /// that the branch shares with its upstream is read.
+    pub fn snapshot_for_read(
+        &self,
+        main: Option<&Store>,
+        at: &crate::history::At,
+        opts: &mut crate::sparql::QueryOptions,
+    ) -> Result<(Arc<Snapshot>, crate::history::Resolved)> {
+        let started = std::time::Instant::now();
+        let preparation = crate::access::Preparation::for_request(opts)?;
+        let read = self.resolve_controlled(main, at, &preparation)?;
+        opts.max_memory_bytes = opts
+            .max_memory_bytes
+            .map(|most| most.saturating_sub(preparation.used()));
+        opts.timeout = opts
+            .timeout
+            .map(|timeout| timeout.saturating_sub(started.elapsed()));
+        Ok(read)
+    }
+
+    fn resolve_controlled(
+        &self,
+        main: Option<&Store>,
+        at: &crate::history::At,
+        preparation: &crate::access::Preparation,
+    ) -> Result<(Arc<Snapshot>, crate::history::Resolved)> {
         preparation.check()?;
         let (allowance, mut held) = preparation.reserve_available()?;
-        let (mut snap, resolved, charge) =
-            self.snapshot_at_inner(at, preparation, Some(allowance))?;
+        let own = self.snapshot_at_inner(at, preparation, Some(allowance));
+        let (mut snap, resolved, charge, owner) = match (own, main) {
+            (Err(e), Some(main)) if crate::branch::inherited_commit(&e).is_some() => {
+                let (snap, resolved, _, charge) =
+                    main.snapshot_at_prepared(self, at, preparation, allowance)?;
+                (snap, resolved, charge, main)
+            }
+            (own, _) => {
+                let (snap, resolved, charge) = own?;
+                (snap, resolved, charge, self)
+            }
+        };
         held.release_to(charge.total());
         if !matches!(at, crate::history::At::Head) && self.configuration_activated() {
             let (pinned, pin) =
-                self.pin_historical_evidence(self, at, resolved.commit.seq, snap, preparation)?;
+                owner.pin_historical_evidence(self, at, resolved.commit.seq, snap, preparation)?;
             held.merge(pin);
             snap = pinned;
         }
@@ -6229,7 +6272,7 @@ impl Store {
         let snapshot = Arc::make_mut(&mut snap);
         Arc::make_mut(snapshot.overlay_holds.get_or_insert_with(Default::default))
             .push(Arc::new(held));
-        Ok(snap)
+        Ok((snap, resolved))
     }
 
     /// Maximum memory capacity available for historical replay/cache entries on this store.

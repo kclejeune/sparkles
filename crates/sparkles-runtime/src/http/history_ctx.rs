@@ -105,6 +105,23 @@ pub fn snapshot_for_limited(
     Ok((snap, Some(r), retained))
 }
 
+/// Like [`snapshot_for`], for a read under `opts` that shares its timeout and its memory
+/// budget with the replay of the state: the snapshot keeps its bytes charged while it is
+/// held, and `opts` is left with the time and the memory that remain.
+pub fn snapshot_for_read(
+    ds: &Dataset,
+    at: Option<&At>,
+    opts: &mut QueryOptions,
+) -> sparkles::Result<(Arc<Snapshot>, Option<Resolved>)> {
+    let Some(at) = at else {
+        return Ok((ds.store.snapshot(), None));
+    };
+    let main = ds.main();
+    let main = main.as_ref().map(|main| &*main.store);
+    let (snap, resolved) = ds.store.snapshot_for_read(main, at, opts)?;
+    Ok((snap, Some(resolved)))
+}
+
 /// `Sparkles-At`, `Sparkles-Head`, and for a past state the Memento headers:
 /// `Memento-Datetime` and `Link: <original>; rel="original"` (RFC 7089).
 pub fn history_headers(mut resp: Response, r: Option<&Resolved>, uri: &Uri) -> Response {

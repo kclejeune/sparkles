@@ -51,14 +51,7 @@ fn controlled_read<T: Send + 'static>(
         opts.cancel = Some(flag);
         let snap = match &at {
             None => ds.snapshot(),
-            Some(at) => {
-                let prep = sparkles::access::Preparation::for_request(&opts)?;
-                let snap = ds.store().snapshot_at_controlled(at, &prep)?;
-                opts.max_memory_bytes = opts
-                    .max_memory_bytes
-                    .map(|cap| cap.saturating_sub(prep.used()));
-                snap
-            }
+            Some(at) => ds.store().snapshot_for_read(None, at, &mut opts)?.0,
         };
         f(&ds, snap, &opts)
     })
