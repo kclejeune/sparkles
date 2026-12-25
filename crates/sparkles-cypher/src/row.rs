@@ -318,13 +318,14 @@ fn measure(v: &Value, form: Form, level: u32, seen: &mut Seen, meter: &mut Meter
 
 /// The size of a literal. Its JSON can be longer than its lexical form, as the double
 /// nearest to a value of single precision is, so a number is measured as it is written.
+/// The digits of a long number are counted where they are, without a copy.
 fn literal_size(l: &Literal) -> Size {
-    let json = match Scalar::of(l) {
-        Scalar::String(_) => return Size::literal(l, None),
-        Scalar::Number(t) => Size::plain(t.len()),
+    let json = match Reading::of(l) {
+        Reading::Digits(d) => Size::plain(d.len()),
+        Reading::Scalar(Scalar::String(_)) => return Size::literal(l, None),
         // `NaN` and the infinities are strings
-        Scalar::Float(x) if !x.is_finite() => Size::text("-Infinity"),
-        s => {
+        Reading::Scalar(Scalar::Float(x)) if !x.is_finite() => Size::text("-Infinity"),
+        Reading::Scalar(s) => {
             let mut out = Length(0);
             match serde_json::to_writer(&mut out, &s) {
                 Ok(()) => Size::plain(out.0),
@@ -539,50 +540,85 @@ pub enum Scalar<'a> {
 
 impl<'a> Scalar<'a> {
     pub fn of(l: &'a Literal) -> Scalar<'a> {
+        match Reading::of(l) {
+            Reading::Scalar(s) => s,
+            Reading::Digits(d) => Scalar::Number(d.text()),
+        }
+    }
+}
+
+/// A literal as it is read, before the digits of a long number are copied.
+enum Reading<'a> {
+    Scalar(Scalar<'a>),
+    Digits(Digits<'a>),
+}
+
+impl<'a> Reading<'a> {
+    fn of(l: &'a Literal) -> Reading<'a> {
         let text = l.value();
+        let string = Reading::Scalar(Scalar::String(text));
         let dt = l.datatype();
         let Some(name) = dt.as_str().strip_prefix(XSD) else {
-            return Scalar::String(text);
+            return string;
         };
         // the other datatypes have no scalar, and an ill-typed literal has no value
         if !SCALARS.contains(&name) || !sparkles_core::xsd::is_valid(l) {
-            return Scalar::String(text);
+            return string;
         }
         let t = text.trim_matches([' ', '\t', '\n', '\r']);
         let float = |x: Option<f64>| x.map_or(Scalar::String(text), Scalar::Float);
-        match name {
+        Reading::Scalar(match name {
             "boolean" => Scalar::Boolean(matches!(t, "true" | "1")),
             "double" => float(t.parse().ok()),
             // the value is the nearest of single precision, as SPARQL computes with it
             "float" => float(t.parse::<f32>().ok().map(f64::from)),
-            _ => {
-                if let Ok(n) = t.parse::<i64>() {
-                    return Scalar::Integer(n);
-                }
-                Scalar::Number(json_number(t))
-            }
-        }
+            _ => match t.parse::<i64>() {
+                Ok(n) => Scalar::Integer(n),
+                Err(_) => return Reading::Digits(Digits::of(t)),
+            },
+        })
     }
 }
 
 /// The digits of a valid decimal or integer as JSON writes them: without a plus sign or
 /// leading zeros, and with a digit on each side of the point.
-fn json_number(t: &str) -> Cow<'_, str> {
-    let t = t.strip_prefix('+').unwrap_or(t);
-    if is_json_number(t) {
-        return Cow::Borrowed(t);
+struct Digits<'a> {
+    /// the text without a plus sign
+    text: &'a str,
+    /// the sign, the digits before the point, the point and the digits after it
+    parts: [&'a str; 4],
+}
+
+impl<'a> Digits<'a> {
+    fn of(t: &'a str) -> Digits<'a> {
+        let text = t.strip_prefix('+').unwrap_or(t);
+        let (sign, digits) = match text.strip_prefix('-') {
+            Some(digits) => ("-", digits),
+            None => ("", text),
+        };
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        let whole = match whole.trim_start_matches('0') {
+            "" => "0",
+            whole => whole,
+        };
+        let point = if fraction.is_empty() { "" } else { "." };
+        Digits {
+            text,
+            parts: [sign, whole, point, fraction],
+        }
     }
-    let (sign, digits) = match t.strip_prefix('-') {
-        Some(digits) => ("-", digits),
-        None => ("", t),
-    };
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    let whole = match whole.trim_start_matches('0') {
-        "" => "0",
-        whole => whole,
-    };
-    let point = if fraction.is_empty() { "" } else { "." };
-    Cow::Owned(format!("{sign}{whole}{point}{fraction}"))
+
+    fn len(&self) -> usize {
+        self.parts.iter().map(|p| p.len()).sum()
+    }
+
+    fn text(&self) -> Cow<'a, str> {
+        if is_json_number(self.text) {
+            Cow::Borrowed(self.text)
+        } else {
+            Cow::Owned(self.parts.concat())
+        }
+    }
 }
 
 /// Whether a text is a number of the JSON grammar.
@@ -834,6 +870,24 @@ mod tests {
         ] {
             let v = literal(Literal::new_typed_literal(text, t));
             assert!(size(&v).unwrap().json() >= json(&v).len() as u64, "{text}");
+        }
+        // a long number is counted from its slices, whether or not its text is normal
+        let long = "7".repeat(1 << 20);
+        for text in [
+            format!(".{long}"),
+            format!("-.{long}"),
+            format!("+000{long}."),
+            format!("-00{long}.{long}"),
+            format!("0.{long}"),
+            long,
+        ] {
+            let l = Literal::new_typed_literal(text, xsd::DECIMAL);
+            let Reading::Digits(d) = Reading::of(&l) else {
+                panic!("the number has no 64-bit value");
+            };
+            assert_eq!(d.len(), d.text().len());
+            let v = literal(l.clone());
+            assert_eq!(size(&v).unwrap().json(), json(&v).len() as u64);
         }
         // the lexical form alone would pass
         let tenth = literal(Literal::new_typed_literal("0.1", xsd::FLOAT));
