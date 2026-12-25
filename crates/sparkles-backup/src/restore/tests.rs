@@ -832,7 +832,8 @@ fn hiding_the_directory_changes_only_paths_and_diagnostics() {
     let c = &report.checks[0];
     assert_eq!((&c.name, &c.summary), (&name, &text(".")));
     assert_eq!(c.issues[0].message, text("."));
-    assert_eq!(c.issues[0].file.as_deref(), Some("./CURRENT"));
+    let file = c.issues[0].file.as_deref().unwrap();
+    assert_eq!(Path::new(file), Path::new(".").join("CURRENT"));
     assert_eq!(c.issues[0].id.as_deref(), Some("ok"));
 }
 
