@@ -127,7 +127,8 @@ Target-node expressions and the filters of `sh:targetWhere` run in the validatio
 with the discovery's allowance as a shared meter. Every row, value and nested query they
 evaluate counts. Targets, filters and queries read only the graphs the caller can read, and
 a graph named by a blank node needs its own grant. Leaving out the other graphs counts each
-graph of each state. An evaluation either finishes with a
+graph of each state, and a change in a graph the caller cannot read selects no target, also
+when it creates or empties that graph. An evaluation either finishes with a
 complete answer or stops with the budget error before it outgrows the allowance. The same
 evaluation decides which fields a form model has. When the dependencies of such a target
 cannot be followed from the change, the check computes the targets in the base and the

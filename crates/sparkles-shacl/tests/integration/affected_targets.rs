@@ -676,6 +676,84 @@ fn union_reading(rule: sparkles_core::access::GraphRule) -> ValidateOptions {
 }
 
 #[test]
+fn a_change_that_creates_or_empties_an_unreadable_graph_selects_no_target() {
+    use oxrdf::{GraphName, Quad};
+    use sparkles_core::access::GraphRule;
+    use sparkles_core::store::bnode_for;
+    let shapes = Shapes::parse(UNION_SHAPES, RdfFormat::Turtle, None).unwrap();
+    let node = |iri: &str| NamedNode::new(iri).unwrap();
+    for blank in [false, true] {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                b"<urn:other> <urn:q> <urn:value> .".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let absent = store.snapshot();
+        let mut txn = store.write();
+        let [s, p, o] =
+            ["urn:root", "urn:p", "urn:value"].map(|t| txn.intern(&node(t).into()).unwrap());
+        let g = if blank {
+            txn.new_bnode()
+        } else {
+            txn.intern(&node("urn:hidden").into()).unwrap()
+        };
+        assert!(txn.insert([s, p, o, g]).unwrap());
+        txn.commit().unwrap();
+        let present = store.snapshot();
+        let mut txn = store.write();
+        assert!(txn.delete([s, p, o, g]).unwrap());
+        txn.commit().unwrap();
+        let emptied = store.snapshot();
+        let changes = [Quad::new(
+            node("urn:root"),
+            node("urn:p"),
+            node("urn:value"),
+            if blank {
+                GraphName::BlankNode(bnode_for(g))
+            } else {
+                node("urn:hidden").into()
+            },
+        )];
+        let found = |before, after, opts: &ValidateOptions| {
+            validate_affected(
+                before,
+                after,
+                &shapes,
+                &changes,
+                &[],
+                opts,
+                AffectedLimits::default(),
+            )
+            .unwrap()
+            .results
+            .len()
+        };
+        let hidden = union_reading(GraphRule::new(["default"], &[]));
+        let granted = union_reading(GraphRule {
+            blank_nodes: true,
+            ..GraphRule::new(["default", "urn:hidden"], &[])
+        });
+        for (before, after) in [(&absent, &present), (&present, &emptied)] {
+            assert_eq!(found(before, after, &granted), 1, "blank: {blank}");
+            assert_eq!(found(before, after, &hidden), 0, "blank: {blank}");
+        }
+        if !blank {
+            // an excluded graph whose name the change brings into the store
+            let excluded = ValidateOptions {
+                graphs: None,
+                exclude_graphs: vec!["urn:hidden".into()],
+                ..hidden
+            };
+            assert_eq!(found(&absent, &present, &excluded), 0);
+            assert_eq!(found(&present, &emptied, &excluded), 0);
+        }
+    }
+}
+
+#[test]
 fn unreadable_graphs_count_against_the_discovery_allowance() {
     use sparkles_core::access::GraphRule;
     use sparkles_core::error::{BudgetKind, Error};

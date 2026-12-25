@@ -11,6 +11,7 @@ use rustc_hash::FxHashSet;
 use sparkles_core::error::{Budget, BudgetKind, Error};
 use sparkles_core::id::Id;
 use sparkles_core::store::Snapshot;
+use sparkles_core::validation::graph_readable;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -96,6 +97,26 @@ fn select(
     )
 }
 
+/// Whether the grants of `opts` read the graph id `g`, with or without quads in `snap`.
+fn granted(
+    snap: &Snapshot,
+    opts: &ValidateOptions,
+    g: Id,
+    work: &mut Work<'_>,
+) -> sparkles_core::Result<bool> {
+    let Some(access) = opts.graphs.as_deref().filter(|a| !a.reads_all()) else {
+        return Ok(true);
+    };
+    let work = RefCell::new(work);
+    graph_readable(
+        snap,
+        access,
+        g,
+        || work.borrow().check(),
+        |units| work.borrow_mut().charge_units(units),
+    )
+}
+
 fn deadline_options(opts: &ValidateOptions, start: std::time::Instant) -> ValidateOptions {
     let mut normalized = opts.clone();
     normalized.deadline = crate::validate::normalize_deadline(opts.deadline, opts.timeout, start);
@@ -161,7 +182,13 @@ pub fn validate_affected(
             GraphName::NamedNode(n) => after.lookup_iri(n.as_str()),
             GraphName::BlankNode(b) => after.lookup_term(&Term::BlankNode(b.clone())),
         };
-        if !graph.is_some_and(|g| post.sel.accepts(g.0) || pre.sel.accepts(g.0)) {
+        // `after` knows every name that `before` does, so its selection leaves out each
+        // excluded name. A selection leaves out only the unreadable graphs that its snapshot
+        // has, so the grants decide a graph that the change creates or empties.
+        let Some(graph) = graph.filter(|g| post.sel.accepts(g.0)) else {
+            continue;
+        };
+        if !granted(after, opts, graph, &mut work)? {
             continue;
         }
         let terms = [
