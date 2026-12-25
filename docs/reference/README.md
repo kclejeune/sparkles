@@ -4,31 +4,30 @@ description: Look up commands, HTTP endpoints, settings, environment variables, 
 
 # Reference
 
-Reference pages state options, defaults and limits. The [guides](../guides/README.md) show
-how to use them.
+Reference pages specify options, defaults, routes and limits for the current source build.
+Task workflows live in the [guides](../guides/README.md).
 
 ## Interfaces
 
 ### CLI
 
-The [command index](cli.md) lists each command. The [usage manual](../USAGE.md) has every
-flag with examples.
+The [command index](cli.md) lists subcommands, locks and exit codes. The
+[usage manual](../USAGE.md) adds full flags and examples.
 
 ### HTTP API
 
-The [endpoint index](http-api.md) groups routes by task. The
-[API specification](../API.md) defines requests, responses and
-[errors](../API.md#errors), and a server publishes the same contract as
-[OpenAPI](../API.md#openapi-description).
+The [endpoint index](http-api.md) groups routes and permissions by task. The
+[API specification](../API.md) defines payloads and [errors](../API.md#errors), matching
+the server's [OpenAPI document](../API.md#openapi-description).
 
 ### Libraries
 
-[Bindings and clients](bindings.md) cover Rust, Python, the JVM and JavaScript. The
-[integrations guide](../integrations/README.md) compares them.
+[Bindings and clients](bindings.md) cover Rust, Python, JVM and JavaScript APIs. The
+[integrations guide](../integrations/README.md) compares runtime ownership and limits.
 
 ### Vocabulary
 
-Sparkles terms use IRIs under `urn:x-sparkles:`. The specification describes them with
+Sparkles terms use IRIs under `urn:x-sparkles:`. The API specification defines terms for
 [search](../API.md#vector-similarity), [paths](../API.md#path-search) and
 [graph algorithms](../API.md#graph-algorithms).
 
@@ -36,12 +35,12 @@ Sparkles terms use IRIs under `urn:x-sparkles:`. The specification describes the
 
 ### Configuration
 
-The [server and deployment reference](deployment.md) covers `sparkles serve`, Docker, Helm
-and Nix options.
+The [server and deployment reference](deployment.md) covers `sparkles serve`, Docker, Helm,
+NixOS and Home Manager options.
 
 ### Environment
 
-[Environment variables](../ENVIRONMENT.md) override settings at run time.
+[Environment variables](../ENVIRONMENT.md) configure and override runtime defaults.
 
 ## Guarantees and limits
 
@@ -60,12 +59,12 @@ and Nix options.
 
 ### Architecture
 
-[System design](../ARCHITECTURE.md) covers the crates, storage and executor. The
-[query](../internals/OPTIMIZATIONS.md) and [reasoning](../reasoning/optimizations.md) pages
-describe individual optimizations.
+[System design](../ARCHITECTURE.md) covers crates, storage and execution. Optimization
+notes cover [queries](../internals/OPTIMIZATIONS.md) and
+[reasoning](../reasoning/optimizations.md).
 
 ### Status and roadmap
 
-- [Features](../FEATURES.md) by area, with links to the guides
+- [Features](../FEATURES.md) by area, with guide links
 - [Status of each capability](../CAPABILITIES.md)
 - [Roadmap](../ROADMAP.md)
