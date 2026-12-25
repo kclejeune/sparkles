@@ -2609,14 +2609,14 @@ Use `sparkles backup repo` to manage repositories. The top-level `sparkles repo`
 supports the same subcommands, options, and output. Both require the `backup` build
 feature, which is enabled by default.
 
-In-memory datasets (`--mem`, or `dbType=mem`) are backed up by the server too. They have
-no files on disk, so each backup first writes the dataset's current state to a temporary
-index generation in `<data>/tmp`. That needs about as much free disk space as the
-compacted dataset, on top of the `--min-free-disk-mb` reserve. The copy is removed when
-the upload ends. A backup taken this way restores as a new persistent dataset, with the
-same content, prefixes, validation and index settings. Each server start gives an
-in-memory dataset a new id, and retention keeps `min_count` backups per id. A policy for
-such datasets should therefore set `expire_after` with `min_count = 0` (see
+The server also backs up in-memory datasets (`--mem`, or `dbType=mem`). Each backup first writes
+the dataset's current state to a temporary index in `<data>/tmp`, which needs about as much free
+disk as the compacted dataset on top of the `--min-free-disk-mb` reserve. The copy is removed when
+the upload ends. The backup restores as a new persistent dataset with the same content, prefixes,
+validation and index settings.
+
+An in-memory dataset gets a new id at each server start, and retention keeps `min_count` backups
+per id. Its policy should therefore set `expire_after` with `min_count = 0` (see
 [API.md](API.md#lifecycle-policies)).
 
 `--repo` takes either a name from the backup config file or a URL. The config file is
@@ -2673,21 +2673,25 @@ optional `--no-wait` and `--insecure`) runs `backup create`, `list`, `show`, `re
 `verify` and `delete`, as well as `repo list`, `show`, `test`, `verify`, `copy`, `gc` and
 `locks`, against a running server with saved credentials.
 
-Whole-server and multi-dataset runs publish as one atomic manifest and restore offline
-with `sparkles backup restore-server` (alias `restore-run`) into an absent or empty data
-directory. Restore quarantines backup policies, repository registrations with their
-storage sidecars, notifications, watches, connections, `models.json` and dataset
-`vector.json` embedding settings under `restore-paused/` so startup starts no external
-work; stop the server and move selected files back to their active relative paths to
-resume them. Server runs capture `auth/tokens.json` and sealed files under `secrets/`, while
-excluding `secrets.key` (generated inside `<data>` by default unless `--secrets-key`
-supplies an external key or disables sealing). Operators must keep an independent copy
-of `secrets.key` (or supply `--secrets-key`) alongside operator-managed files outside
-`<data>` (`auth.toml`, `--backup-config` TOML files, `--settings` files and repository
-encryption keys) to recover a server. Passing `--include-history` (`--history`) on a persistent
-`main` dataset includes retained generations, named snapshot pins and `history.json`,
-verifying each generation on restore and resuming retention expiry at the first normal
-open.
+A whole-server or multi-dataset run publishes one atomic manifest. `sparkles backup restore-server`
+(alias `restore-run`) restores it offline into an absent or empty data directory.
+
+The restore puts everything that would contact the outside world under `restore-paused/`: backup
+policies, repository registrations and their storage files, notifications, watches, connections,
+`models.json` and the `vector.json` embedding settings of each dataset. To resume one, stop the
+server and move its file back to the active relative path.
+
+A server run captures `auth/tokens.json` and the sealed files under `secrets/`, but not
+`secrets.key`. That key is generated inside `<data>` unless `--secrets-key` supplies an external key
+or disables sealing. Recovering a server also needs these files, so keep independent copies:
+
+- `secrets.key`, or the key given to `--secrets-key`
+- files outside `<data>`, such as `auth.toml`, the `--backup-config` and `--settings` files
+- repository encryption keys
+
+`--include-history` (`--history`) on a persistent `main` dataset adds the retained generations, named
+snapshot pins and `history.json`. The restore verifies each generation, and retention expiry resumes
+at the first normal open.
 
 `restore --identity auto|new|keep` picks the dataset id. `auto` keeps the id unless a
 dataset in the target data directory already has it. `--check quick|full|none` picks the
@@ -2766,28 +2770,31 @@ recover a single dataset under a new name and always assign a new ID.
 
 ### Encrypted repositories
 
-The standard CLI and server include encrypted repository support. Repositories stay
-plaintext unless encryption is configured. Linux and Android keep repository keys in
-locked pages excluded from core dumps. On macOS, an encrypted CLI operation first
-sets both process core-dump limits to zero before resolving key inputs. That limit
-cannot be raised again by an unprivileged process and is inherited by child processes.
-Embedded callers explicitly call `sparkles_backup::crypto::prepare_key_memory_for_process`
-or establish the same limits themselves. Generic key constructors refuse an
-unprepared macOS process. Keys are zeroed before their pages are unlocked and unmapped. The CLI and a server
-started with `serve --backup-config FILE` support the same local key providers. The
-HTTP API refuses encryption settings when it registers or updates a repository, so only
-the operator controls keys and the references to them.
+The standard CLI and server support encrypted repositories, and a repository stays plaintext
+unless encryption is configured. The CLI and a server started with `serve --backup-config FILE`
+support the same local key providers. The HTTP API refuses encryption settings when it registers or
+updates a repository, so only the operator controls keys and the references to them.
 
-Store keys outside datasets, catalogs and the backup repository. A key file must be a
-regular file owned by the user that runs Sparkles or by root, with no group or other
-permissions. Each local key is exactly 32 raw bytes, 64 hexadecimal characters, or the
-canonical base64 encoding of 32 bytes. The hex and base64 forms may have ASCII
-whitespace around them. Raw input made only of printable ASCII is refused, because a
-typed 32-character password would otherwise become the key. If an existing key is such
-text, give the same bytes in hex instead, for example with `xxd -p -c 64 key`, and the
-existing slots keep opening. A passphrase file holds 1 to 4096 bytes, used exactly as
-written, so a final newline is part of the passphrase. Provider output is limited to
-4096 bytes. Configuration and flags hold references to keys, never the keys themselves.
+Keys are kept out of core dumps and zeroed before their memory is released. Linux and Android use
+locked pages. On macOS, an encrypted CLI operation sets both core-dump limits of the process to
+zero before it reads a key. An unprivileged process cannot raise that limit again, and child
+processes inherit it. Embedded callers on macOS must call
+`sparkles_backup::crypto::prepare_key_memory_for_process` or set the same limits, because the key
+constructors refuse an unprepared process.
+
+Store keys outside datasets, catalogs and the backup repository. Configuration and flags hold
+references to keys, never the keys themselves. A key file must be a regular file owned by root or by
+the user that runs Sparkles, with no group or other permissions.
+
+| Source | Accepted content |
+|---|---|
+| Local key | Exactly 32 raw bytes, 64 hexadecimal characters or the canonical base64 encoding of 32 bytes. ASCII whitespace may surround the hex and base64 forms. |
+| Passphrase file | 1 to 4096 bytes, used exactly as written, so a final newline is part of the passphrase. |
+| Provider output | At most 4096 bytes. |
+
+A raw key made only of printable ASCII is refused, because a typed 32-character password would
+otherwise become the key. If an existing key is such text, give the same bytes in hex, for example
+from `xxd -p -c 64 key`. The existing slots keep opening.
 
 ```sh
 sparkles backup repo add secure --path /srv/backups/secure --encrypt \
@@ -2800,43 +2807,46 @@ sparkles backup repo key remove --repo secure --slot UUID
 sparkles backup repo key retire --repo secure --epoch 1
 ```
 
-Creating an encrypted repository requires two independent keys unless
-`--single-key-ok` accepts one. Keep a recovery key offline. `backup repo key add` wraps
-a key into every readable epoch without adding its reference to the online configuration,
-and it requires `--key-label`. Running the same addition again with the same label and
-key finishes an interrupted addition without creating a duplicate. `backup repo key remove`
-refuses to remove the last available wrap of an epoch. Rotation starts a new
-master-key epoch for new backups, and older backups stay readable. An epoch can be
-retired only when no remaining manifest or blob refers to it, so delete obsolete
-backups and run garbage collection first. Once that check succeeds, retirement goes
-ahead even when offline recovery keys are not available.
+Creating an encrypted repository requires two independent keys, unless `--single-key-ok` accepts
+one. Keep a recovery key offline.
 
-Creation and `backup repo key add` also accept `--key-env VARIABLE`, `--key-credential NAME`
-(from `$CREDENTIALS_DIRECTORY`), or
-`--key-command-argv '["/absolute/provider","argument"]'`. Sparkles runs the command's
-argv as given, without a shell. The timeout is 10 seconds by default and
-`--key-command-timeout` sets it between 1 and 300 seconds. The command gets no stdin,
-and its stderr is discarded. On a timeout or cancellation, Sparkles kills the
-provider's process group and reaps the provider.
-A provider starts with an empty environment plus `PATH`, `HOME`, `LANG`,
-`XDG_RUNTIME_DIR` and `CREDENTIALS_DIRECTORY` when Sparkles has them, so it never sees
-other repositories' `--key-env` keys or cloud credentials. A provider that needs
-another non-secret setting can take it through `/usr/bin/env NAME=value` in its argv.
-Variables named by `--key-env` stay in the Sparkles process environment after they are
-read. Put secrets in the provider's input source, never in its argv. Credential names are
-simple identifiers and their files must remain inside the credential directory.
+- `backup repo key add` gives a key access to every readable epoch without adding its reference to
+  the online configuration. It requires `--key-label`. Repeating it with the same label and key
+  finishes an interrupted addition without creating a duplicate.
+- `backup repo key remove` refuses to remove the last available key of an epoch.
+- `backup repo key rotate-master` starts a new master-key epoch for new backups. Older backups stay
+  readable.
+- `backup repo key retire` removes an epoch that no remaining manifest or blob uses. Delete obsolete
+  backups and run garbage collection first. It works even when offline recovery keys are not
+  available.
 
-Rotation is protected against rollback. The marker records which key epoch is active,
-and that record is authenticated by the active master key. Each host also remembers
-the newest epoch it has seen for each repository, in memory and in
-`.key-epoch.json` inside the repository's cache directory. After a rotation, a bucket
-writer who holds the old key cannot make Sparkles seal new backups with it again. If a
-whole repository is deliberately restored from an older copy of its bucket, delete that
-file and restart before opening it. Sparkles can open a repository whose marker
-lacks an authentication tag. The next `backup repo key rotate-master` or
-`backup repo key retire` adds the tag. These commands and `backup repo key add`
-use a key slot format that older builds cannot read. A bucket writer can put back
-an older backup under its name without Sparkles detecting the rollback.
+Creation and `backup repo key add` also accept `--key-env VARIABLE`, `--key-credential NAME` (from
+`$CREDENTIALS_DIRECTORY`) or `--key-command-argv '["/absolute/provider","argument"]'`. Credential
+names are simple identifiers, and their files must remain inside the credential directory. A variable
+named by `--key-env` stays in the environment of the Sparkles process after it is read.
+
+Sparkles runs a provider command without a shell and with these limits:
+
+- The timeout is 10 seconds, and `--key-command-timeout` sets it between 1 and 300 seconds. On a
+  timeout or cancellation, Sparkles kills the provider's process group.
+- The command gets no stdin, and its stderr is discarded.
+- Its environment holds only `PATH`, `HOME`, `LANG`, `XDG_RUNTIME_DIR` and `CREDENTIALS_DIRECTORY`,
+  so it never sees other repositories' keys or cloud credentials. Pass another non-secret setting
+  through `/usr/bin/env NAME=value` in the argv.
+- Secrets belong in the provider's input source, never in its argv.
+
+Rotation is protected against rollback. The repository marker records the active key epoch,
+authenticated by the active master key. Each host also remembers the newest epoch it has seen, in
+memory and in `.key-epoch.json` in the repository's cache directory. Someone who can write to the
+bucket and holds the old key therefore cannot make Sparkles seal new backups with it. They can still
+put back an older backup under its name without Sparkles detecting it.
+
+If a whole repository is deliberately restored from an older copy of its bucket, delete
+`.key-epoch.json` and restart before opening it.
+
+Sparkles can open a repository whose marker lacks an authentication tag, and the next
+`backup repo key rotate-master` or `backup repo key retire` adds the tag. These commands and
+`backup repo key add` use a key slot format that older builds cannot read.
 
 A local key can move between file, environment, credential and command providers
 without changing its bytes or adding a slot. The slot still records the original
@@ -2872,31 +2882,28 @@ for cloud KMS, Vault or encrypting the database directory.
 
 ### Encrypted repositories in the server
 
-With `backup-encryption` enabled, `serve --backup-config FILE` also opens the encrypted
-repositories that the operator defines in that file. Persistent repositories can use
-the same key file, environment variable, systemd credential, passphrase file and
-command providers, all given as references. An encrypted `type = "memory"` repository
-is refused, because it cannot keep its identity and data across a reload or restart.
-The server reads the keys when it first needs a repository, including the background
-checks at startup and after SIGHUP, and then caches the opened repository in protected
-memory. The listener starts without waiting for those checks. Backups, restores,
-verification, garbage collection and scheduled policies all use the cached repository.
-Secret files must stay outside the server's data directory and the repository
-directories. The API refuses an `encryption` field when it registers or updates a
-repository, so key references and key management stay with the operator.
+With `backup-encryption` enabled, `serve --backup-config FILE` also opens the encrypted repositories
+that the operator defines in that file. Persistent repositories can use the same key files,
+environment variables, systemd credentials, passphrase files and command providers. An encrypted
+`type = "memory"` repository is refused, because it cannot keep its identity and data across a reload
+or restart. Secret files must stay outside the server's data directory and the repository
+directories.
 
-On SIGHUP, the server validates the new configuration before it changes the registry.
-It then drops every opened encrypted repository, even when its key references are the
-same, so send SIGHUP after replacing the contents of a key file or credential. A missing
-or wrong key makes the repository unavailable or locked, and the server never opens a
-plaintext repository in its place. A reload that keeps a repository at the same
-location still checks its registered UUID. Cancelling a backup or scheduled-policy task
-interrupts provider commands and the wait for another task that is opening the same
-repository. Opening the storage backend keeps its own deadlines, and the server checks
-for cancellation before it caches the result. Operations that had already started can
-finish with the repository they opened. Later operations open it with the new
-configuration, and an open that started before the reload is never returned or cached
-for the new entry.
+The server reads a repository's keys when it first needs them, and then caches the opened repository
+in protected memory for backups, restores, verification, garbage collection and scheduled policies.
+Background checks at startup and after SIGHUP also open repositories, but the listener does not wait
+for them.
+
+On SIGHUP, the server validates the new configuration and then drops every opened encrypted
+repository, even when its key references are unchanged. Send SIGHUP after replacing the contents of
+a key file or credential. A missing or wrong key makes the repository unavailable or locked, and the
+server never opens a plaintext repository in its place. A repository that stays at the same location
+still has its registered UUID checked.
+
+Operations that had already started can finish with the repository they opened, and later ones use the
+new configuration. Cancelling a backup or scheduled-policy task interrupts provider commands and the
+wait for another task that is opening the same repository. Opening the storage backend keeps its own
+deadlines.
 
 The Rust registry methods `load` and `replace_config` still accept only plaintext
 repositories. A server integration that needs the trusted encryption references uses
@@ -2905,15 +2912,14 @@ leave those references out.
 
 ## Checking a database
 
-`sparkles check --loc db` verifies a database directory without modifying it. It takes
-no lock, truncates no WAL, repairs no catalog and rebuilds no full-text index, so it can
-run next to a server that holds the database. `--data DIR` checks every database in a
-server's data directory. It leaves out directories whose names start with a dot, which
-hold unfinished clones and the copies that `sparkles migrate` builds or keeps. Each
-check prints one line, `ok`, `warning` or `error`, and lists the file, offset, block,
-row, commit or id of every problem below it. `--format json` prints the same report as
-JSON. The exit status is 0 when everything is clean, 1 when any check found an error,
-and 2 when there are warnings only.
+`sparkles check --loc db` verifies a database directory without modifying it. It takes no lock and
+repairs nothing, so it can run next to a server that holds the database. `--data DIR` checks every
+database in a server's data directory. It leaves out directories whose names start with a dot, which
+hold unfinished clones and the copies that `sparkles migrate` builds or keeps.
+
+Each check prints one line, `ok`, `warning` or `error`, and lists the location of every problem below
+it. `--format json` prints the same report as JSON. The exit status is 0 when everything is clean, 1
+when any check found an error and 2 when there are only warnings.
 
 | Check | What it verifies |
 |---|---|
@@ -2997,75 +3003,59 @@ sparkles migrate --loc db --check --format json
 while a server holds the data directory, and it upgrades the persistent datasets that
 `config.json` registers, or those that `--dataset` names.
 
-`--check` plans without changing anything. It lists each database's `dataset.json`
-versions, the version of every generation's index, log and update vocabulary, whether
-the current build opens the database, and the steps an upgrade would run. It does not finish
-or undo an earlier run, which it reports as `interrupted`. The exit status is 1 when a
-database is outside the window or has an interrupted run, which a server refuses until
-`sparkles migrate` runs without `--check`, and 0 otherwise. The JSON report gives both
-answers, `inWindow` for the formats and `opens` for whether this build opens the
-database now. A generation whose `meta.json` has no usable version is listed as refused,
-and the report goes on with the other generations and databases.
+`--check` plans without changing anything. For each database it lists the versions in `dataset.json`,
+the version of every generation's index, log and update vocabulary, whether the current build opens
+the database, and the steps an upgrade would run. A generation whose `meta.json` has no usable version
+is listed as refused, and the report continues.
 
-The format check covers the root of a database and every branch, and a newer settings file of
-a dataset or of one of its branches can prevent opening the database. The informational files
-`origin.json` and `restore.json` are the exception, because a store ignores a newer one
-with a warning. Startup checks the dataset metadata and settings of every active and
-retained branch before it rewrites the root's metadata, and it reads the same branch
-directories as migration planning. Both leave out unpublished `.create-*` directories and
-`.deleting` tombstones, which planning leaves unchanged and which startup's branch
-recovery removes once these checks pass. An incompatible branch refuses its dataset
-before any cleanup, and the other datasets stay available.
+The exit status is 1 when a database is outside the supported versions or has an interrupted
+migration, and 0 otherwise. An interrupted migration is reported as `interrupted`, and a server refuses
+that database until `sparkles migrate` runs without `--check`. The JSON report gives `inWindow` for the
+formats and `opens` for whether this build opens the database now.
 
-The command makes the database path absolute before it changes anything. If the path
-contains `..`, the command resolves the existing parent through the filesystem and keeps
-the final database name. This keeps a valid `db/../db` path usable during the swap and
-follows the physical meaning of symlink parents. If an interrupted run made such a path
-unresolvable, recover through the database's stable parent path. Paths without `..`
-still support a missing database and new nested directories.
+The format check covers the root of a database and every branch. An incompatible settings file in any
+active or retained branch refuses the whole dataset before startup changes any file, and the other
+datasets stay available. The informational files `origin.json` and `restore.json` are exceptions, since
+a store ignores a newer one with a warning. Unpublished `.create-*` directories and `.deleting`
+tombstones are left out of the check, and startup removes them after it passes.
 
-Without `--check`, the command copies each database that has steps to run into a
-sibling directory named `.migrate-<name>` and runs the steps on the copy. It then checks
-the copy as `sparkles check` does and swaps it in with two renames. The copy needs as much
-free space as the database. It keeps the mode and the owner of every file and directory,
-and a file that a step rewrites keeps those of the file it replaces. The command must
-therefore run as the user that owns the database or as root, and it refuses to start
-otherwise. It also refuses a database directory that its owner cannot write, and a
-database named through a symlink, which the swap would replace with a directory. Run it
-on the directory the link points to. The dataset id, the commit numbers, the commit catalog, the branches and the
-snapshots stay as they were. `--keep-old` keeps the database as it was in
-`.pre-migrate-<version>-<name>`, and without it that directory is removed. The command
-refuses to start while that directory exists, so it never deletes an earlier kept copy.
-A dataset delete does not remove a kept copy either. The command also refuses a database
-that holds a symlink or another entry that is not a regular file or directory, because
-the copy would leave it out. Replace the entry with the files it points to and run again.
+A database path that contains `..` is resolved through the filesystem before anything changes, so it
+follows symlinked parents. If an interrupted run made such a path unresolvable, recover through the
+database's stable parent path.
 
-The command takes the lock file `.migrate.lock-<name>` next to the database, which a
-second `sparkles migrate` and a `--check` of the same database respect. It also takes
-the database's own lock, which a server or any other process that has the database open
-holds, so it fails with a locked error while a server runs on the database. The lock
-file stays in place after the command finishes. A server, or any other open of the
-database, refuses a database with a pending `.migrate-<name>` until `sparkles migrate`
-has run on it again, so a stopped run never leads to an empty database. After it checks
-for a pending migration, startup verifies that its locked file still belongs to the
-current database directory. If a migration replaced that directory while startup was
-taking its lock, the open refuses with a locked error and can be retried.
+Without `--check`, the command copies each database that has steps to run into a sibling directory named
+`.migrate-<name>`, runs the steps on the copy, checks it as `sparkles check` does and swaps it in with two
+renames. The dataset id, commit numbers, commit catalog, branches and snapshots do not change.
 
-Until the copy has passed its check and carries a durable mark that says so, any error
-removes the copy and leaves the database as it was. That covers a step that fails, a
-check that finds errors or fails to run, and a mark that cannot be written. If the
-command stops before the swap, the next run removes the copy, and the database is
-unchanged. If it stops between the two renames, the next run renames the checked copy
-into place. A copy without the mark of a passed check is never renamed into place, and
-the command reports it and leaves both directories alone.
+Before a run, make sure of the following:
 
-The mark is versioned and records the exact old sibling directory and whether to keep
-it. Recovery uses that recorded directory even when another release finishes the run, so
-it preserves unrelated kept copies. An unknown or damaged mark, or one with a known field
-given twice, refuses recovery without changing the copies. A bare legacy `keep-old` or
-`remove-old` mark also refuses automatic recovery, because it does not name the original
-old directory. In those cases inspect the sibling copies, then recover through a known
-original location or restore by hand.
+- The disk has as much free space as the database occupies.
+- The command runs as root or as the user that owns the database, because the copy keeps the mode and
+  owner of every file. The owner must be able to write the directory.
+- The path names the database directory itself. A database named through a symlink is refused.
+- The database contains only regular files and directories. The command refuses a symlink or other
+  entry inside it, because the copy would leave it out. Replace the entry with the files it points to.
+- No kept copy from an earlier run exists. `--keep-old` keeps the original in
+  `.pre-migrate-<version>-<name>`, and the command refuses to start while that directory exists. A
+  dataset delete does not remove it. Without `--keep-old` the original is removed after the swap.
+
+The command holds the database's own lock and a second one, `.migrate.lock-<name>`, which stays in place
+afterwards. It therefore fails with a locked error while a server or another process has the database
+open, and two migrations of one database cannot run together. A server refuses a database with a pending
+`.migrate-<name>` until `sparkles migrate` has run on it again. If a migration replaces the directory while
+a server is starting, the open fails with a locked error and can be retried.
+
+An interrupted or failed run is safe to repeat:
+
+- Any error before the copy passes its check removes the copy and leaves the database as it was.
+- If the command stops before the swap, the next run removes the copy and the database is unchanged.
+- If it stops between the two renames, the next run moves the checked copy into place. A copy that never
+  passed its check is not moved, and the command reports it and leaves both directories alone.
+
+A checked copy carries a durable mark that names the exact original directory and whether to keep it, so
+recovery preserves unrelated kept copies. An unknown or damaged mark refuses recovery without changing
+the copies. So does a bare `keep-old` or `remove-old` mark from an older build, because it does not name the
+original directory. In those cases, inspect the sibling copies and restore by hand.
 
 A backup restore refuses to replace a database while a migration is pending, including
 when the database directory is missing between the two renames. An offline restore also
@@ -3076,26 +3066,25 @@ The only migration step rewrites a legacy update vocabulary (`delta.vocab`) in t
 format, which the first write to it would also do. A server opens such a database
 without the step.
 
-A server that finds a dataset in a version it does not read leaves that dataset closed,
-logs why, and serves the others. That covers an index or a log in a newer version, a
-`dataset.json` that needs a later reader, and a settings file such as `describe.json`,
-`rdfs.json` or `assistant.json` with a newer `format`, which a store checks at open before
-it writes any file. The dataset stays registered, `GET /$/server` lists it under
-`refusedDatasets`, and the server reports itself `degraded` and not ready
-([API.md](API.md#startup)). A caller sees the refused datasets it may read, and a server
-administrator sees all of them and alone gets the full reason, which names paths. The
-other callers get a fixed sentence. Once startup is over, `DELETE /$/datasets/{ds}`
-deletes a refused dataset like an open one, removing its directory and freeing its name
-for a new dataset. During startup and shutdown the delete answers `503`. The delete
-answers `409` when the dataset's `dataset.json` does not name the identity that
-`config.json` records, when the row in `config.json` records no identity while the
-directory exists, or when the dataset's path is not a directory. Such a dataset is removed
-by hand while the server is stopped, and the server log names what the delete found. A refused dataset
-cannot be renamed through the API while it is closed. To keep its data, stop the server
-and run `sparkles migrate`, or edit `config.json`. After `sparkles migrate`, or after the
-database is replaced, the next start opens it. A dataset that an interrupted delete,
-rename or restore left closed for recovery is neither deleted nor created again until the
-server restarts and recovers it.
+A server that finds a dataset in a version it does not read leaves that dataset closed, logs why and
+serves the others. The cause can be a newer index or log, a `dataset.json` that needs a later reader, or a
+settings file such as `describe.json`, `rdfs.json` or `assistant.json` with a newer `format`.
+
+The dataset stays registered. `GET /$/server` lists it under `refusedDatasets`, and the server reports
+itself `degraded` and not ready ([API.md](API.md#startup)). A caller sees the refused datasets it may read.
+Only a server administrator gets the full reason, which names paths.
+
+To keep the data, stop the server and run `sparkles migrate`. The next start opens the dataset. It cannot be
+renamed through the API while it is closed.
+
+To discard the data, send `DELETE /$/datasets/{ds}` once startup is over, which removes the directory and
+frees the name. The delete answers `503` during startup and shutdown. It answers `409` when the directory's
+identity does not match `config.json`, when `config.json` records no identity for an existing directory, or
+when the path is not a directory. Remove such a dataset by hand while the server is stopped, using the
+details in the server log.
+
+A dataset that an interrupted delete, rename or restore left closed can be neither deleted nor created
+again until the server restarts and recovers it.
 
 ## Outbound requests (SERVICE and LOAD)
 
