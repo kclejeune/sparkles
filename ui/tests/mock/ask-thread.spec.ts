@@ -473,3 +473,18 @@ test('a terminal Ask error retains the server explanation without a usage event'
     'model provider is not responding',
   );
 });
+
+test('a question carries the shared reasoning mode and the turn names it', async ({ page }) => {
+  await openAsk(page);
+  await page.getByRole('combobox', { name: 'Reasoning for Ask' }).selectOption('auto');
+  await page.getByRole('combobox', { name: 'Rules for Ask' }).selectOption('owl-rl');
+  const sent = page.waitForRequest(
+    (r) => new URL(r.url()).pathname === '/org/ask' && r.method() === 'POST',
+  );
+  await askIn(thread(page), 'How many people are there?');
+  expect((await sent).postDataJSON()).toMatchObject({
+    reasoning: 'auto',
+    reasoningProfile: 'owl-rl',
+  });
+  await expect(turn(thread(page), 'How many people are there?')).toContainText('Auto · OWL 2 RL');
+});

@@ -343,7 +343,7 @@ test('a set without literal properties says so', async ({ page }) => {
   const panel = page.getByTestId('facet-panel');
   // the set picker offers the class and the drawn entities; the cities have only labels
   // and geometries, which make no facets
-  const sets = panel.locator('.fsub select');
+  const sets = panel.getByRole('combobox', { name: 'Count' });
   const labels = await sets.locator('option').allInnerTexts();
   await sets.selectOption({ label: labels.find((o) => o.startsWith('Instances of'))! });
   await expect(panel).toContainText('These entities have no literal properties to facet.');
@@ -380,4 +380,29 @@ test.describe('at 390 px', () => {
     await expect(panel.getByTestId('facet-count')).toContainText(/of 41 match/);
     await expectNoSidewaysScroll(page, 'Explore with the facets');
   });
+});
+
+test('the facets count with the shared reasoning mode', async ({ page }) => {
+  const sent: URLSearchParams[] = [];
+  page.on('request', (r) => {
+    const u = new URL(r.url());
+    if (u.pathname.endsWith('/$/graph/world/facets')) sent.push(u.searchParams);
+  });
+  const panel = await openFacets(page);
+  expect(sent.every((p) => !p.has('reasoning'))).toBe(true);
+  const mode = panel.getByRole('combobox', { name: 'Reasoning for facets' });
+  await mode.selectOption('demand');
+  await panel.getByRole('combobox', { name: 'Rules for facets' }).selectOption('rdfs');
+  await expect
+    .poll(() => [sent.at(-1)?.get('reasoning'), sent.at(-1)?.get('reasoningProfile')])
+    .toEqual(['demand', 'rdfs']);
+  await mode.selectOption('false');
+  await expect.poll(() => sent.at(-1)?.get('reasoning')).toBe('false');
+  expect(sent.at(-1)?.has('reasoningProfile')).toBe(false);
+  // the Query and GraphQL pages read with the same mode
+  await page.goto('/ui/query?ds=world');
+  await page.getByRole('button', { name: /^Options/ }).click();
+  await expect(page.getByRole('combobox', { name: 'Reasoning', exact: true })).toHaveValue('false');
+  await page.goto('/ui/graphql?ds=world');
+  await expect(page.getByRole('combobox', { name: 'Reasoning', exact: true })).toHaveValue('false');
 });
