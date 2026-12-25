@@ -178,7 +178,7 @@ impl Runtime {
         let entry = &*entry;
         // checked again on every attach, since a change of the host's epoch or a
         // rebuild clears the error
-        if let Some(e) = unsupported(&entry.def) {
+        if let Some(e) = entry.refusal() {
             persist(&entry.def)?;
             let entry = reg.views.get_mut(name).expect("checked above");
             entry.error = Some(e);

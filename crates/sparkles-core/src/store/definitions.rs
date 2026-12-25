@@ -83,6 +83,7 @@ impl Store {
                 Err(e @ Error::Unsupported(_)) => Some(e.to_string()),
                 _ => None,
             };
+            let unreadable = parsed.as_ref().err().map(unreadable);
             let def = if file.kind == FAILED_VIEW {
                 parsed
                     .ok()
@@ -97,6 +98,7 @@ impl Store {
                 def,
                 paused: Some(Paused::now("cloned")),
                 newer,
+                unreadable,
                 file: file.clone(),
             });
         }
@@ -322,7 +324,18 @@ pub struct StoredView {
     pub def: views::ViewDef,
     pub paused: Option<Paused>,
     pub newer: Option<String>,
+    /// why the file could not be parsed, in which case `def` is only a placeholder
+    pub unreadable: Option<String>,
     pub file: DefinitionFile,
+}
+
+/// Why a view whose definition failed to parse with `e` does not run.
+fn unreadable(e: &Error) -> String {
+    match e {
+        // its display speaks of a corrupt index
+        Error::Corrupt(m) => format!("invalid-view: {m}"),
+        e => format!("{}: {e}", e.code()),
+    }
 }
 
 /// Visit each stored view in name order without retaining the whole set of
@@ -392,6 +405,7 @@ fn visit_views(root: &Path, strict: bool, mut visit: impl FnMut(StoredView)) -> 
             other => (other.and_then(|v| views::parse_value(&path, v)), None),
         };
         let mut newer = None;
+        let mut reason = None;
         let (mut def, mut paused) = match parsed {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -401,6 +415,7 @@ fn visit_views(root: &Path, strict: bool, mut visit: impl FnMut(StoredView)) -> 
                 if matches!(err, Error::Unsupported(_)) {
                     newer = Some(err.to_string());
                 }
+                reason = Some(unreadable(&err));
                 (views::ViewDef::default(), None)
             }
         };
@@ -431,6 +446,7 @@ fn visit_views(root: &Path, strict: bool, mut visit: impl FnMut(StoredView)) -> 
             def,
             paused,
             newer,
+            unreadable: reason,
             file,
         });
     }

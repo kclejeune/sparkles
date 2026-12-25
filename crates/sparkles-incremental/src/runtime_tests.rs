@@ -1891,8 +1891,9 @@ fn unsupported_options_on_disk_do_not_run() {
 }
 
 /// The members that only format 3 holds (spec F13 §8.4), `onFailure` and `declassify`,
-/// in a format 1 `view.json` mark that view failed unless they hold their defaults. They do not make the whole set unreadable, so the other
-/// views of the dataset still run and can still be changed.
+/// in a format 1 `view.json` mark that view failed unless they hold their defaults. They
+/// do not make the whole set unreadable, so the other views of the dataset still run and
+/// can still be changed.
 #[test]
 fn later_members_in_format_1_fail_only_their_view() {
     let dir = tempfile::tempdir().unwrap();

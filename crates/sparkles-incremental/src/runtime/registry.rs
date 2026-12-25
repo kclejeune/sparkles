@@ -12,6 +12,8 @@ pub(super) struct ViewEntry {
     // Keep the failed revision in the same snapshot as the parsed entries.
     // A later put/delete can replace the disk file before the uploader runs.
     pub(super) failed: Option<Arc<[u8]>>,
+    /// why the stored definition could not be parsed, when `def` is only a placeholder
+    unreadable: Option<String>,
     pub(super) cell: Option<Arc<Cell>>,
     pub(super) access: Option<Arc<GraphAccess>>,
     /// suspended by its budget until a rebuild
@@ -91,7 +93,7 @@ fn paused_reason(p: &definitions::Paused) -> String {
 /// refuses such a definition, and a `view.json` on disk that holds one, written by
 /// hand or by another release at the same format, is marked failed instead of running
 /// as a table view.
-pub(super) fn unsupported(def: &ViewDef) -> Option<String> {
+fn unsupported(def: &ViewDef) -> Option<String> {
     def.check().err().map(|e| format!("{}: {e}", e.code()))
 }
 
@@ -100,7 +102,17 @@ impl ViewEntry {
     /// resumed. Every entry is checked here, so a definition this release does not run
     /// is failed from the start, whether it comes from `put` or from disk.
     pub(super) fn new(name: &str, def: ViewDef, paused: Option<&definitions::Paused>) -> Self {
-        let error = unsupported(&def);
+        Self::stored(name, def, paused, None)
+    }
+
+    /// The entry of a stored definition, which `unreadable` tells could not be parsed.
+    fn stored(
+        name: &str,
+        def: ViewDef,
+        paused: Option<&definitions::Paused>,
+        unreadable: Option<String>,
+    ) -> Self {
+        let error = unreadable.clone().or_else(|| unsupported(&def));
         if let Some(e) = &error {
             tracing::warn!(
                 target: "sparkles::incr::runtime",
@@ -112,6 +124,7 @@ impl ViewEntry {
             build: ViewBuild::default(),
             def,
             failed: None,
+            unreadable,
             cell: None,
             access: None,
             // a restored or cloned view waits until it is resumed
@@ -123,6 +136,11 @@ impl ViewEntry {
             paused: paused.is_some(),
             output: Default::default(),
         }
+    }
+
+    /// Why the definition does not run in this release.
+    pub(super) fn refusal(&self) -> Option<String> {
+        self.unreadable.clone().or_else(|| unsupported(&self.def))
     }
 }
 
@@ -152,7 +170,12 @@ impl Registry {
     }
 
     pub(super) fn insert_stored(&mut self, stored: definitions::StoredView) {
-        let mut entry = ViewEntry::new(&stored.name, stored.def, stored.paused.as_ref());
+        let mut entry = ViewEntry::stored(
+            &stored.name,
+            stored.def,
+            stored.paused.as_ref(),
+            stored.unreadable,
+        );
         if stored.file.kind == definitions::FAILED_VIEW {
             entry.failed = Some(stored.file.bytes);
         }
