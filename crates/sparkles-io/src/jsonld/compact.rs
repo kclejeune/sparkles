@@ -519,6 +519,11 @@ impl Processor<'_> {
                     }
                     None => None,
                 },
+                // a term keeps its name. Compacting its IRI could give the name of another
+                // term or none, since that choice depends on the type of the value
+                Some(term) if context.term(term).is_some() => {
+                    take_first(&mut compacted, term, as_array)
+                }
                 Some(index_key) => {
                     let property = self
                         .expand_vocab(context, index_key)?

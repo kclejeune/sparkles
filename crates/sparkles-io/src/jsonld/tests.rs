@@ -866,6 +866,26 @@ mod compaction {
     }
 
     #[test]
+    fn a_property_index_is_found_by_its_term() {
+        for ty in ["@vocab", "@id", "http://t.test/"] {
+            // another term for the property, which untyped values take
+            let context = json!({
+                "@vocab": "http://v.test/",
+                "states": {"@container": "@index", "@index": "kind"},
+                "kind": {"@type": ty},
+                "k": "kind"
+            });
+            let input = json!({
+                "@context": context,
+                "states": {"http://k.test/": {"object": 1}, "@none": {"k": "text"}}
+            });
+            let long = expanded(input.clone());
+            let result = compact(&long, &context, &options()).unwrap();
+            assert_eq!(result, input, "{ty}");
+        }
+    }
+
+    #[test]
     fn iris_are_relative_to_the_base() {
         let input = json!([{"@id": "http://b.test/x", "http://p.test/": [{"@value": 1}]}]);
         let relative = Options {
