@@ -118,7 +118,7 @@ impl Compiler<'_> {
             self.refuse_aggregate(f)?;
             list.extend(f.conjuncts().into_iter().cloned());
         }
-        self.shared = self.shared_reads(&core, &list)?;
+        self.shared = self.shared_reads(t, &core, &list)?;
         let mut rest = Vec::new();
         for e in list {
             if !self.fast(t, &mut core, &e, mode)? {
@@ -211,7 +211,7 @@ impl Compiler<'_> {
         }
         let mut core = self.core(t, std::slice::from_ref(part), Mode::Exists)?;
         let list = std::mem::take(&mut core.conditions);
-        let shared = self.shared_reads(&core, &list)?;
+        let shared = self.shared_reads(t, &core, &list)?;
         let enclosing = std::mem::replace(&mut self.shared, shared);
         let mut rest = Vec::new();
         for e in list {
@@ -666,6 +666,7 @@ impl Compiler<'_> {
             Direction::Both => {
                 let s = self.var(&format!("{hint}_start"));
                 let o = self.var(&format!("{hint}_end"));
+                self.aliases.extend([s.clone(), o.clone()]);
                 let branch = |a: &Variable, b: &Variable, inner: P| {
                     alg::extend(alg::extend(inner, &s, alg::var(a)), &o, alg::var(b))
                 };
@@ -1167,16 +1168,19 @@ impl Compiler<'_> {
     /// property is still tested with the others after it has narrowed the pattern.
     fn shared_reads(
         &mut self,
+        t: &Table,
         core: &Core,
         list: &[Expr],
     ) -> Result<HashSet<(Variable, NamedNode)>> {
         let mut seen = HashSet::new();
         let mut shared = HashSet::new();
+        // the reads of a property through a variable that can hold another one's node
+        let mut aliased: HashSet<NamedNode> = HashSet::new();
         for e in list {
             let mut reads = Vec::new();
             e.walk(&mut |x| {
                 if let Kind::Prop(base, key) = &x.kind
-                    && let Some(v) = self.own_node(core, base)
+                    && let Some(v) = self.node_of(t, core, base)
                 {
                     reads.push((v, key));
                 }
@@ -1190,12 +1194,50 @@ impl Compiler<'_> {
                 }
             }
             for read in own {
+                if self.aliases.contains(&read.0) {
+                    aliased.insert(read.1.clone());
+                }
                 if !seen.insert(read.clone()) {
                     shared.insert(read);
                 }
             }
         }
+        shared.extend(seen.into_iter().filter(|(_, p)| aliased.contains(p)));
         Ok(shared)
+    }
+
+    /// The variable of a node that an expression names: a node in scope, or the end of a
+    /// relationship in scope.
+    fn node_of(&self, t: &Table, core: &Core, e: &Expr) -> Option<Variable> {
+        let named = |e: &Expr| match &e.kind {
+            Kind::Var(name) => find(&core.scope, name)
+                .or_else(|| find(&t.scope, name))
+                .cloned(),
+            _ => None,
+        };
+        match &e.kind {
+            Kind::Call { name, args, .. } => match (name.as_str(), args.as_slice()) {
+                ("startnode", [r]) => match named(r)? {
+                    Binding::Rel(r) => Some(r.s),
+                    _ => None,
+                },
+                ("endnode", [r]) => match named(r)? {
+                    Binding::Rel(r) => Some(r.o),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => match named(e)? {
+                Binding::Node(v) => Some(v),
+                _ => None,
+            },
+        }
+    }
+
+    /// Whether two reads can be of one property of one node, so that they choose its
+    /// value together.
+    fn touch(&self, a: &(Variable, NamedNode), b: &(Variable, NamedNode)) -> bool {
+        a.1 == b.1 && (a.0 == b.0 || self.aliases.contains(&a.0) || self.aliases.contains(&b.0))
     }
 
     /// The variable of a node that this clause binds.
@@ -1265,6 +1307,13 @@ impl Compiler<'_> {
             }
         });
         if !earlier || mode == Mode::Exists {
+            return Ok(false);
+        }
+        // any value of a property with several can satisfy the condition, and a join would
+        // meet the least alone
+        let mut several = Vec::new();
+        self.multi_reads(t, b, &mut several)?;
+        if !several.is_empty() {
             return Ok(false);
         }
         let x = self.expr(t, b)?;
@@ -1452,9 +1501,10 @@ impl Compiler<'_> {
             }
             // conditions on one property choose its value together
             let mut group = (vec![e], reads);
-            let (joined, apart): (Vec<_>, Vec<_>) = groups
-                .into_iter()
-                .partition(|(_, r)| r.iter().any(|(k, _)| group.1.iter().any(|(l, _)| k == l)));
+            let (joined, apart): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(_, r)| {
+                r.iter()
+                    .any(|(k, _)| group.1.iter().any(|(l, _)| self.touch(k, l)))
+            });
             groups = apart;
             for (es, rs) in joined {
                 group.0.extend(es);
@@ -1468,9 +1518,11 @@ impl Compiler<'_> {
         }
         for (es, reads) in groups {
             let mut p = P::default();
-            let mut choices = Vec::new();
+            let mut choices: Vec<((Variable, NamedNode), Variable)> = Vec::new();
+            let mut nodes: Vec<Variable> = Vec::new();
             for ((subject, key), read) in reads {
                 let on = self.key(t, &subject);
+                nodes.push(on.clone());
                 let v = self.var(crate::names::local_name(key.as_str()));
                 let mut test = alg::literal_check(&v);
                 if let Some(tier) = self.tier(&on, &key, &v) {
@@ -1491,9 +1543,21 @@ impl Compiler<'_> {
                 };
                 choices.push(((subject, key), v));
             }
+            // two variables that hold one node choose the same value
+            let mut tests = Vec::new();
+            for (i, (a, v)) in choices.iter().enumerate() {
+                for (j, (b, w)) in choices.iter().enumerate().skip(i + 1) {
+                    if self.touch(a, b) {
+                        let same = |a: &Variable, b: &Variable| alg::same(alg::var(a), alg::var(b));
+                        tests.push(E::Coalesce(vec![
+                            alg::or(alg::not(same(&nodes[i], &nodes[j])), same(v, w)),
+                            alg::boolean(true),
+                        ]));
+                    }
+                }
+            }
             let before = self.choices.len();
             self.choices.extend(choices);
-            let mut tests = Vec::new();
             for e in es {
                 tests.push(self.condition(t, e)?);
             }

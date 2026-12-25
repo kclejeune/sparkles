@@ -281,6 +281,7 @@ impl Compiler<'_> {
             return v.clone();
         }
         let v = self.var(&format!("{}_{name}", end.as_str()));
+        self.aliases.insert(v.clone());
         let home = t.home(&wanted.0);
         home.extend(
             &v,
@@ -744,6 +745,50 @@ impl Compiler<'_> {
         Ok(Ex::new(alg::spk("cypherAdd", vec![x.e, y.e]), ty, false))
     }
 
+    /// `'key' IN keys(base)`: null when the node, relationship or map is.
+    fn has_key(&mut self, t: &mut Table, base: &Expr, key: Name, pos: Pos) -> Result<Ex> {
+        let Some(owner) = self.entity(t, base)? else {
+            let there = self.present(t, base)?;
+            let read = Expr {
+                kind: Kind::Prop(Box::new(base.clone()), key),
+                pos,
+                depth: base.depth + 1,
+            };
+            let test = self.present(t, &read)?;
+            return Ok(if there == alg::boolean(true) {
+                Ex::new(test, Ty::Bool, true)
+            } else {
+                Ex::new(alg::iff(there, test, alg::null()), Ty::Bool, false)
+            });
+        };
+        let known = self.resolve(Role::Key, &key)?;
+        let test = match (known, owner.subject().cloned()) {
+            (Some(p), Some(subject)) => {
+                let on = self.key(t, &subject);
+                let o = self.var("value");
+                alg::exists(alg::filter(
+                    alg::bgp(vec![alg::tp(on, p, o.clone())]),
+                    Some(alg::literal_check(&o)),
+                ))
+            }
+            // no node has the key, or the relationship has no reifier to hold one
+            _ => alg::boolean(false),
+        };
+        let guard = match owner {
+            Entity::Node(v) => v,
+            Entity::Rel(r) => r.presence(),
+        };
+        Ok(if t.is_nullable(&guard) {
+            Ex::new(
+                alg::iff(E::Bound(guard), test, alg::null()),
+                Ty::Bool,
+                false,
+            )
+        } else {
+            Ex::new(test, Ty::Bool, true)
+        })
+    }
+
     /// `x IN list`
     fn contained(&mut self, t: &mut Table, a: &Expr, b: &Expr) -> Result<Ex> {
         // membership in the labels or keys of a node is a pattern
@@ -760,12 +805,7 @@ impl Compiler<'_> {
             if name == "labels" {
                 return self.has_labels(t, arg, &[wanted], b.pos);
             }
-            let read = Expr {
-                kind: Kind::Prop(Box::new(arg.clone()), wanted),
-                pos: a.pos,
-                depth: arg.depth + 1,
-            };
-            return Ok(Ex::new(self.present(t, &read)?, Ty::Bool, true));
+            return self.has_key(t, arg, wanted, a.pos);
         }
         let Some(list) = self.constant(t, b)? else {
             let y = self.expr(t, b)?;

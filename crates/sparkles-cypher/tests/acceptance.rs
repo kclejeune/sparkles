@@ -1058,3 +1058,77 @@ fn a_long_membership_list_is_admitted_first() {
     let a = db.ask(q, json!({ "list": [34, 41] }), &options).unwrap();
     assert_eq!(rows(&a), [json!([2])]);
 }
+
+#[test]
+fn an_end_of_a_relationship_shares_the_choice_of_its_node() {
+    let db = db("");
+    for q in [
+        "MATCH (a:Person)-[r:KNOWS]->() WHERE a.name = 'Bob' AND startNode(r).name = 'Robert' RETURN a.age",
+        "MATCH (a:Person)<-[r:KNOWS]-() WHERE endNode(r).name = 'Robert' AND a.name = 'Bob' RETURN a.age",
+        "MATCH (a:Person {name: 'Bob'})-[r:KNOWS]->() WHERE startNode(r).name = 'Robert' RETURN a.age",
+        "MATCH (a:Person)-[r:KNOWS]-(b:Person {name: 'Carol'}) WHERE a.name = 'Bob' AND startNode(r).name = 'Robert' RETURN a.age",
+        "MATCH (a:Person)-[r:KNOWS]-(b:Person) WHERE a.name = 'Bob' AND startNode(r).name = 'Robert' AND b.name = 'Carol' RETURN a.age",
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[r:KNOWS]->() WITH a, r WHERE a.name = 'Bob' AND startNode(r).name = 'Robert' RETURN a.age",
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[r:KNOWS]->() WITH a, startNode(r) AS n WHERE a.name = 'Bob' AND n.name = 'Robert' RETURN a.age",
+    ] {
+        assert!(db.rows(q).is_empty(), "{q}");
+    }
+    let bob = [json!([41])];
+    for q in [
+        "MATCH (a:Person)-[r:KNOWS]->() WHERE a.name = 'Bob' AND startNode(r).name = 'Bob' RETURN a.age",
+        "MATCH (a:Person)-[r:KNOWS]->() WHERE a.name = 'Robert' AND startNode(r).name STARTS WITH 'R' RETURN a.age",
+        "MATCH (a:Person)-[r:KNOWS]->(b) WHERE a.name = 'Bob' AND endNode(r).name = 'Carol' RETURN a.age",
+        "MATCH (a:Person)-[r:KNOWS]-(b) WHERE a.name = 'Bob' AND startNode(r).name = 'Alice' RETURN a.age",
+        "MATCH (a:Person)-[r:KNOWS]-(b) WHERE a.name = 'Robert' AND startNode(r).name = 'Robert' RETURN a.age",
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[r:KNOWS]->() WITH a, r WHERE a.name = 'Bob' AND startNode(r).name = 'Bob' RETURN a.age",
+    ] {
+        assert_eq!(db.rows(q), bob, "{q}");
+    }
+}
+
+/// A join on a property with several values meets each of them.
+#[test]
+fn a_comparison_with_an_earlier_node_reads_every_value() {
+    let db =
+        db("ex:bobby a ex:Child ; ex:name \"Robert\" .\nex:rob a ex:Child ; ex:name \"Bob\" .\n");
+    assert_eq!(
+        sorted(db.rows(
+            "MATCH (a:Person {age: 41}) MATCH (c:Child) WHERE c.name = a.name RETURN c.name"
+        )),
+        [json!(["Bob"]), json!(["Robert"])]
+    );
+}
+
+#[test]
+fn membership_in_the_keys_of_null_is_null() {
+    let db = db("");
+    let dave = "MATCH (a:Person {name: 'Dave'}) OPTIONAL MATCH (a)-[r:KNOWS]->(b)";
+    for with in ["", " WITH r, b"] {
+        for of in ["r", "b", "startNode(r)", "endNode(r)"] {
+            for test in [
+                format!("'name' IN keys({of})"),
+                format!("NOT 'name' IN keys({of})"),
+                format!("'nothing' IN keys({of})"),
+            ] {
+                let q = format!("{dave}{with} RETURN {test} AS x");
+                assert_eq!(db.rows(&q), [json!([null])], "{q}");
+            }
+        }
+    }
+    for q in [
+        format!("{dave} WITH a, r WHERE 'name' IN keys(startNode(r)) RETURN a.name"),
+        format!("{dave} WITH a, r WHERE NOT 'name' IN keys(startNode(r)) RETURN a.name"),
+    ] {
+        assert!(db.rows(&q).is_empty(), "{q}");
+    }
+    assert_eq!(
+        db.rows(
+            "MATCH (a:Person {name: 'Alice'})-[r:KNOWS]->(b) RETURN 'name' IN keys(startNode(r)), 'role' IN keys(b), 'since' IN keys(r), NOT 'name' IN keys(r)"
+        ),
+        [json!([true, false, true, true])]
+    );
+    // several values are one key, which is no reason for a notification
+    let a = db.get("MATCH (b:Person {age: 41}) RETURN 'name' IN keys(b)");
+    assert_eq!(rows(&a), [json!([true])]);
+    assert!(codes(&a).is_empty(), "{a}");
+}

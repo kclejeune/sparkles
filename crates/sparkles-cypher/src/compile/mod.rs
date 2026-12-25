@@ -465,6 +465,9 @@ pub(crate) struct Compiler<'a> {
     choices: Vec<((Variable, NamedNode), Variable)>,
     /// the multi-valued properties that several conditions of the clause in hand read
     shared: HashSet<(Variable, NamedNode)>,
+    /// variables that can hold the same node as another variable of their row: the ends
+    /// of an undirected relationship or of one that may be null, and computed nodes
+    aliases: HashSet<Variable>,
     /// property reads whose null makes the condition in hand false or null
     strict_reads: Vec<Expr>,
     /// whether the next projection hides how often a row occurs
@@ -497,6 +500,7 @@ pub fn compile(
         notes: Vec::new(),
         choices: Vec::new(),
         shared: HashSet::new(),
+        aliases: HashSet::new(),
         strict_reads: Vec::new(),
         dedup: false,
     };
@@ -624,6 +628,7 @@ impl Compiler<'_> {
             return k.clone();
         }
         let k = self.var(&format!("{}_key", v.as_str()));
+        self.aliases.insert(k.clone());
         home.extend(
             &k,
             E::Coalesce(vec![
@@ -1068,6 +1073,7 @@ impl Compiler<'_> {
             _ => {}
         }
         let x = self.expr(t, e)?;
+        let computed = !matches!(x.e, E::Variable(_));
         let v = match x.e {
             E::Variable(v) => v,
             e => {
@@ -1080,7 +1086,12 @@ impl Compiler<'_> {
             }
         };
         Ok(match x.ty {
-            Ty::Node => Binding::Node(v),
+            Ty::Node => {
+                if computed {
+                    self.aliases.insert(v.clone());
+                }
+                Binding::Node(v)
+            }
             ty => Binding::Cell(v, ty),
         })
     }
