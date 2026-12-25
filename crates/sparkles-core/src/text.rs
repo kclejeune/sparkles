@@ -2557,7 +2557,7 @@ mod imp {
                 }
                 if files.insert(file.clone()) {
                     std::fs::copy(source.join("text").join(&file), tmp.path().join(&file))?;
-                    std::fs::File::open(tmp.path().join(&file))?.sync_all()?;
+                    crate::fsutil::sync_file(&tmp.path().join(&file))?;
                 }
             }
         }
@@ -4402,7 +4402,13 @@ mod imp {
                 let cur = root.join("text");
                 let old = root.join("text.old");
                 if cur.exists() {
-                    std::fs::rename(&cur, &old)?;
+                    // An interrupted replacement can leave a directory here. Anything else
+                    // is refused, because a rename on Windows would replace a file.
+                    match std::fs::remove_dir_all(&old) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                        _ => {}
+                    }
+                    crate::fsutil::set_aside_index(&cur, &old)?;
                     #[cfg(test)]
                     crate::store::text_recovery::hook(root, "old-renamed");
                 }

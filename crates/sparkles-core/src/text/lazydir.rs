@@ -36,6 +36,7 @@
 //! stop Tantivy publication. The checkpoint streams file handles rather than pinning
 //! every segment at once, so its handle count does not grow with the index.
 
+use crate::fsutil::sync_dir;
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -117,10 +118,6 @@ impl std::fmt::Debug for LazySyncDir {
 /// synchronizations together, so a pass over newly written files costs a few journal
 /// commits rather than one for each file.
 const SYNC_THREADS: usize = 8;
-
-fn sync_dir(p: &Path) -> io::Result<()> {
-    File::open(p)?.sync_all()
-}
 
 impl LazySyncDir {
     /// The directory `root` (which must exist), with `marker` outside it.
@@ -299,7 +296,7 @@ impl LazySyncDir {
     }
 
     fn sync_file(&self, path: &Path) -> io::Result<()> {
-        match File::open(self.shared.root.join(path)) {
+        match crate::fsutil::open_for_sync(&self.shared.root.join(path)) {
             Ok(f) => {
                 #[cfg(test)]
                 {

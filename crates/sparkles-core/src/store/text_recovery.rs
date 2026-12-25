@@ -2149,6 +2149,52 @@ mod tests {
         assert_eq!(count(&s), 1);
     }
 
+    /// Windows refuses to rename the index directory while a search holds its files, so the
+    /// files move one at a time. The searches of the old index keep their files.
+    #[test]
+    fn a_refused_index_rename_moves_the_files_and_keeps_old_searches() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        populate(root);
+        let store = Store::open(root, Default::default()).unwrap();
+        wait(&store);
+        let held = store.snapshot();
+        // left by an earlier replacement that could not delete it
+        std::fs::create_dir(root.join("text.old")).unwrap();
+        std::fs::write(root.join("text.old/leftover"), b"old").unwrap();
+        crate::fsutil::DENY_INDEX_RENAME.set(true);
+        let rebuilt = store.rebuild_text().unwrap();
+        assert!(!crate::fsutil::DENY_INDEX_RENAME.get());
+        assert_eq!(rebuilt.state, "ready");
+        assert!(!root.join("text.old").exists());
+        assert_eq!(query(held, QUERY, &Default::default()).unwrap().len(), 1);
+        update(
+            &store,
+            r#"INSERT DATA { <http://ex/b> <http://www.w3.org/2000/01/rdf-schema#label> "fox again" }"#,
+        );
+        assert_eq!(count(&store), 2);
+        drop(store);
+        let reopened = Store::open(root, Default::default()).unwrap();
+        assert!(reopened.text_recovery.load().is_none());
+        assert_eq!(count(&reopened), 2);
+    }
+
+    /// The metadata moves first, so an index whose files moved only in part is rebuilt.
+    #[test]
+    fn an_index_move_interrupted_after_its_metadata_recovers_on_open() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        populate(root);
+        std::fs::create_dir(root.join("text.old")).unwrap();
+        std::fs::rename(root.join("text/meta.json"), root.join("text.old/meta.json")).unwrap();
+        let store = Store::open(root, Default::default()).unwrap();
+        wait(&store);
+        assert_eq!(count(&store), 1);
+        assert!(!root.join("text.old").exists());
+    }
+
     #[test]
     fn interrupted_recovery_child() {
         let Some(root) = std::env::var_os("SPARKLES_TEXT_RECOVERY_CHILD") else {

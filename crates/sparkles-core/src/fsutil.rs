@@ -31,12 +31,32 @@ pub(crate) fn entry_metadata(entry: &std::fs::DirEntry) -> io::Result<std::fs::M
 
 /// Flush a regular file after copying it. Windows requires write access
 /// for FlushFileBuffers even when all writes went through another handle.
-pub(crate) fn sync_file(path: &Path) -> io::Result<()> {
+pub fn sync_file(path: &Path) -> io::Result<()> {
+    open_for_sync(path)?.sync_all()
+}
+
+/// Open an existing file with the access that flushing it needs, as [`sync_file`] does.
+pub(crate) fn open_for_sync(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
-    let file = File::options().write(true).open(path)?;
+    return File::options().write(true).open(path);
     #[cfg(not(windows))]
-    let file = File::open(path)?;
-    file.sync_all()
+    File::open(path)
+}
+
+/// Move the full-text index directory `dir` to the unused name `aside`, while searches may
+/// still read its files. Windows refuses to rename a directory that holds an open file,
+/// and a mapped file stays open, so there the files move one at a time.
+#[cfg(feature = "text")]
+pub(crate) fn set_aside_index(dir: &Path, aside: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if DENY_INDEX_RENAME.replace(false) {
+        return windows::drain_index(dir, aside);
+    }
+    match std::fs::rename(dir, aside) {
+        #[cfg(windows)]
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => windows::drain_index(dir, aside),
+        result => result,
+    }
 }
 
 /// Flush a directory's entries (created, renamed or removed files) to stable storage.
@@ -77,6 +97,10 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 thread_local! {
+    /// Treat this thread's next [`set_aside_index`] rename as refused, as Windows does
+    /// while a search holds a file of the index open.
+    #[cfg(feature = "text")]
+    pub(crate) static DENY_INDEX_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(unix)]
     pub(crate) static FAIL_DIR_SYNC: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     /// Whether [`replace_together`] fails to lock its directory on this thread.
@@ -546,6 +570,20 @@ mod tests {
         assert_eq!(files.len(), 2, "{files:?}");
         #[cfg(unix)]
         assert_eq!(files[0].1, files[1].1);
+    }
+
+    #[test]
+    fn sync_file_flushes_an_existing_file_and_creates_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copied");
+        assert_eq!(
+            sync_file(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!path.exists());
+        std::fs::write(&path, b"bytes").unwrap();
+        sync_file(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
     }
 
     #[cfg(unix)]

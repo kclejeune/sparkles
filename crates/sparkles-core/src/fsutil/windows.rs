@@ -147,6 +147,24 @@ pub(crate) fn retire_branch(dir: &Path, doomed: &Path) -> io::Result<()> {
     }
 }
 
+/// Move the files of a full-text index one at a time. `meta.json` goes first, so that an
+/// interrupted move leaves a directory that the next open rebuilds from the RDF data
+/// rather than an index that refers to missing files.
+#[cfg(feature = "text")]
+pub(crate) fn drain_index(dir: &Path, doomed: &Path) -> io::Result<()> {
+    const META: &str = "meta.json";
+    let pin = pin_directory(dir)?;
+    fs::create_dir(doomed)?;
+    match fs::rename(dir.join(META), doomed.join(META)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            let _ = fs::remove_dir(doomed);
+            return Err(e);
+        }
+        _ => {}
+    }
+    drain(dir, pin, doomed, None)
+}
+
 // This is the unmodified, versioned generation commit. Its temporary
 // name identifies the unpublished source until the final file moves.
 const RETIRING: &str = "commit.json.deleting";
