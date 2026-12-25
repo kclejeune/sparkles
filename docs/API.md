@@ -803,7 +803,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | Method | Path                         | Description |
 |--------|------------------------------|-------------|
 | GET    | `/$/datasets`                | `{ "datasets": [DatasetInfo] }` |
-| POST   | `/$/datasets`                | Creates a dataset. The form or JSON body has `dbName`, `dbType` = `persistent` \| `mem`, and optionally `geo` and `text`. `name` and `type` are accepted in place of `dbName` and `dbType`, and a request that gives both spellings with different values is a `400`. Fuseki's `dbType` values `tdb2` and `tdb` mean `persistent`, and `dbName` and `dbType` may also be query parameters. `geo` = `true` adds a spatial index with the defaults, and `text` = `true` enables full-text search with the defaults. In a JSON body `geo` can also be a `GeoConfig` (see [GeoSPARQL](#geosparql)) and `text` a `TextConfig` (see [Full-text search](#full-text-search)). An invalid one is a `400` and creates no dataset, and a build without the `geo` or `text` feature returns `501`. A body in an RDF syntax is a Fuseki service description; see [Assembler bodies](#assembler-bodies). `201` on success, `409` if the dataset exists. |
+| POST   | `/$/datasets`                | Creates a dataset. The form or JSON body has `dbName`, `dbType` = `persistent` \| `mem`, and optionally `geo` and `text`. `name` and `type` are accepted in place of `dbName` and `dbType`, and a request that gives both spellings with different values is a `400`. Fuseki's `dbType` values `tdb2` and `tdb` mean `persistent`, and `dbName` and `dbType` may also be query parameters. `geo` = `true` adds a spatial index with the defaults, and `text` = `true` enables full-text search with the defaults. In a JSON body `geo` can also be a `GeoConfig` (see [GeoSPARQL](#geosparql)) and `text` a `TextConfig` (see [Full-text search](#full-text-search)). An invalid one is a `400` and creates no dataset, and a build without the `geo` or `text` feature returns `501`. A body in an RDF syntax is a Fuseki service description, which `?dryRun=true` checks without creating anything; see [Assembler bodies](#assembler-bodies). `201` on success, `202` with a `Task` when a description has data to load or inferences to materialize, `409` if the dataset exists. |
 | GET    | `/$/datasets/{ds}`           | `DatasetInfo` |
 | POST   | `/$/datasets/{ds}?state=offline\|active` | Fuseki's dataset state. An offline dataset answers `503 {code: "dataset-offline"}` on its own endpoints (`/{ds}/…`) and keeps its admin routes. The state is not persisted, so a restart brings every dataset back. `400` without `state` or for another value. Needs `admin` on the dataset. |
 | POST   | `/$/datasets/{ds}/rename`    | Renames the dataset with the JSON body `{ "name": "new-name" }`, keeping its identity and data. Returns `200` with `{ "name", "renamedFrom" }` and `Location`. Requires server administration. `400` for invalid names, `404` for a missing source. `409` for an existing target, live requests or views, reservations, a running compaction or reasoning task, a backup policy of the config file that names the dataset, or a grant, protection or active minted token scope that covers one of the two names and not the other. A pattern that covers both names, such as `*`, does not block a rename. Live requests block it only if they still hold the dataset after a wait of up to two seconds. The dataset's own views worker does not block it, since a round in progress gets up to two more seconds to end and no new round starts during the rename. The conflict lists the blockers. The rename carries the dataset's request metrics, compaction scheduler state and pending automatic reasoning run over to the new name, and rewrites the backup policies made through the API that name the dataset exactly. A policy that selects it with a glob is left as written, so it selects the dataset afterwards only if the glob matches the new name. |
@@ -1126,14 +1126,32 @@ way older Fuseki versions did. Fuseki 6 itself refuses such bodies. The syntaxes
   unless its location is `--mem--`. A `ja:MemoryDataset`, `ja:DatasetTxnMem` or
   `ja:RDFDataset` becomes an in-memory dataset.
 
+* A `text:TextDataset`, a GeoSPARQL dataset, an `ja:RDFDataset` with an inference model
+  and a `ja:DatasetRDFS` become a dataset with the matching full-text index, spatial
+  index, reasoning or RDFS on read. The conversion is the one that
+  `serve --fuseki-config` makes at startup.
+* `ja:data`, and schema and rule files, name files on the server. They follow the rule of
+  `LOAD <file:…>`, so they must be in the directory of `serve --load-dir`, and relative
+  names are relative to it. All files are checked before the dataset is created.
+
+The answer is `201` with the `DatasetInfo` when creating the dataset is all there is to do.
+When there is data to load or inferences to materialize, it is `202` with a cancellable
+`Task` and a `Location` that names the dataset. The load is one commit, so a file that does
+not parse leaves the new dataset empty. A materialization that follows a load is a task of
+its own, whose id is `reasonTask` in the `detail` of the load. Both answers have a `report`,
+an array that says what each part of the description became.
+
+`?dryRun=true` creates nothing. It answers `200` with `{ "dryRun": true, "accepted": true,
+"name", "type", "text", "geo", "report" }`, or with `accepted: false` and the report of a
+description that would be refused.
+
 `tdb2:location` is otherwise ignored, because Sparkles keeps its databases under its data
-directory. `tdb2:unionDefaultGraph` must match `--union-default-graph`. Everything else
-is refused with a `400` that names it. That covers other dataset types such as text
-indexes, inference and GeoSPARQL, data to load with `ja:data`, contexts, access control in
-the description and custom endpoint names. A service without a write endpoint
-is refused too, since Sparkles serves every endpoint of a dataset. Where Sparkles has
-another way to get the same result, the error names it, such as `PUT /$/text/{ds}` for a
-text index or `--auth-config` for access control.
+directory. `tdb2:unionDefaultGraph` must match `--union-default-graph`. Inferences are
+materialized once, and later writes follow `--auto-reason` or `PUT /$/reason/{ds}/auto`.
+Anything without a counterpart is refused with a `400` that names it. That covers access
+control in the description, which belongs in the `--auth-config` file, timeouts, which
+apply to the whole server, custom endpoint names and Java classes. A service without a
+write endpoint is refused too, since Sparkles serves every endpoint of a dataset.
 `sparkles config import fuseki` translates a whole configuration, with its indexes,
 inference, timeouts and access rules, into server flags and settings files
 ([Usage: Migrating from Fuseki](USAGE.md#migrating-from-fuseki)).

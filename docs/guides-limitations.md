@@ -76,7 +76,7 @@ This page consolidates the current technical and operational boundaries across a
 - The JVM binding runs Java functions in ARQ, failed algorithm write-backs can leave partial batches, and stored queries omit list parameters.
 - Python, Node.js, and JVM bindings expose views, live queries, stored updates, kept-classification selectors, durable job read/submit/cancel controls, and query-time reasoning settings; binding worker lease operations and parameterized plan reuse remain open.
 - [Direct Rust branch mutations](architecture-limitations.md#versioning-and-branches) detect conflicts on the calling thread only and may miss worker conflicts.
-- Fuseki assemblers cover single datasets and omit text, spatial, inference and `ja:data` assembler bodies, while per-dataset direct Graph Store naming and JVM metrics are available alongside the unsupported query extensions listed in [COMPARISON.md](COMPARISON.md).
+- A Fuseki service description sent to a running server creates one dataset, and must have a write endpoint. Access rules, timeouts, custom endpoint names and Java classes in it are refused, as [Assembler bodies](API.md#assembler-bodies) describes. Direct Graph Store naming is set per dataset on the command line and has no runtime route. [COMPARISON.md](COMPARISON.md) lists the unsupported query extensions.
 - Protected branches enforce gate suites across HTTP, MCP, bindings and the web UI, while CLI and C gate controls remain open.
 - Change feeds refuse data-dependent triple protections, and visible triples can still reference hidden IRIs.
 - GraphQL lacks mutations, subscriptions, persisted queries, and a UI page.

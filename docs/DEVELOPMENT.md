@@ -684,6 +684,13 @@ check and exits with the number of failures. Jena and a JDK come from nixpkgs un
 `JENA_HOME` and `JAVA` name them, `SPARKLES_BIN` picks another server binary, and `PORT`
 another port. The task is not part of `mise run ci`.
 
+The JVM binding's tests compile the same file. `JenaClientsTest` runs its SPARQL and Graph
+Store protocol checks against Jena's Fuseki, first over Jena's in-memory dataset and then
+over a `sparkles:DatasetSparkles` that Fuseki's assembler opens, and fails when Sparkles
+does not pass a check that Jena passes. It also runs the connection checks on an embedded
+`RDFConnection.connect(dataset)` over both. These run with `mise run jvm:test`, so the
+file keeps to Java 17 and to Jena's own classes.
+
 ### Browser integration tests
 
 `mise run ui:e2e` builds the formatter's WebAssembly module, the UI with the module and a

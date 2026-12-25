@@ -577,6 +577,28 @@ direct naming per dataset.** The item's third part, JVM metrics, belongs to
   with `read` and one with `off`, answer a direct `GET`, a direct `PUT` and a request to
   the other dataset as the setting says.
 
+**Landed for item 76: assembler bodies.** `POST /$/datasets` reads a service description
+with the converter of this spec. `fuseki_config::runtime` holds the entry point, and
+`Mode::Runtime` marks what differs from a configuration file: data loads once, a setting
+that would be ignored at start is refused, and files are resolved under `serve --load-dir`
+without probing outside it. Text indexes, GeoSPARQL, RDFS on read, aggregate errors,
+`ja:data` and inference are applied. The load commits every file or none and runs as a
+task, and the first materialization is a second task. `?dryRun=true` answers with the
+report. [API.md](../API.md#assembler-bodies) describes the contract. The tests are the
+`an_assembler_*` and `a_dry_run_reports_a_refused_assembler` cases in
+`router_tests/fuseki.rs`, the unit tests in `fuseki/assembler.rs`, and A10 in
+`runtime_tests/fuseki_assembler.rs`, which compares the settings of a posted description
+with those of `serve --fuseki-config` for the same file.
+
+The implementation departs from the design above in three ways.
+
+* The answer without a task stays `201`, as for every other created dataset, and not `200`.
+* A service without a write endpoint is still refused. Sparkles would serve the update
+  endpoints that the description leaves out, so the query-only GeoSPARQL and inference
+  examples of `testsuite/fuseki/jena` need an update endpoint. A10 adds one to them.
+* Direct naming keeps its modes per dataset on the command line. The `gspDirectNaming`
+  setting and its route are not built and remain with item 76.
+
 #### Interop and query surfaces workstream
 
 These phases belong to [ROADMAP](../ROADMAP.md) item 465, the interop and query surfaces workstream. Each phase gets its own numbered item when it is ready to start.

@@ -47,6 +47,8 @@ Test clients against a fresh dataset before switching production URLs
 - **Configure and test:** dataset URLs, auth grants, CORS, timeouts,
   [server defaults](#server-defaults), direct Graph Store naming and the Fuseki config
   importer report ([conversion rules](specs/G08-fuseki-configuration.md)).
+  `--fuseki-config` converts supported entries at startup, and `POST /$/datasets` converts
+  one service at runtime.
 - **Needs replacement:** Java servlets and Fuseki modules cannot load in the native server,
   and TDB2 stores dump to N-Quads (keep TDB2 for rollback). Use the
   [JVM binding](integrations/README.md#libraries-and-bindings) for `DatasetGraph` callers.

@@ -13,7 +13,7 @@ The recorded dates and measurements below describe their original delivery stage
 > branches, backups, settings, history, indexes, stored queries, schema, GraphQL,
 > reasoning and validation extend the SDK. Release workflows assemble three native
 > platforms (Linux on x86_64 and arm64, macOS on Apple silicon), classifier jars, a Fuseki bundle and source/documentation artifacts;
-> Linux is validated locally. Administration helpers are implemented; batched fallback graph patterns,
+> Linux is validated locally. Administration helpers and batched fallback graph patterns are implemented;
 > Java callbacks, musl and comparative performance targets remain follow-up work.
 > The [Outcome](SPEC.md#outcome) records the supported scope and deferrals.
 >
@@ -547,20 +547,37 @@ no permit.
 
 ### Remaining integration contract
 
-Automatic ARQ fallback can submit an unbound multi-triple basic graph pattern
-on the original default graph as one native SELECT. Jena evaluates the enclosing
-functions and filters. Nonidentity inputs, custom stages and other graph views
-continue through ARQ. The HTTP client accepts DESCRIBE and all query budget
-options. The automatic module name, current allocator and transaction worker
-remain the supported configuration. Their alternatives have no parity claim.
+Automatic ARQ fallback runs basic graph patterns in Sparkles while Jena evaluates the
+enclosing functions and filters (`engine/StageBatching.kt`). A pattern of two or more
+triple patterns whose input is one empty solution is one native SELECT. A pattern with an
+input of four or more solutions is one SELECT per chunk of 16 to 1,024 of them, which
+carries the solutions in a `VALUES` block with a row number, so duplicate input solutions
+stay apart and each answer keeps its parent binding. Both forms read the default graph, a
+named graph or the union graph. Variables are renamed in the generated query, which lets
+the blank nodes of a query take part.
 
-Typed branch relink is available, as the later
+ARQ keeps the patterns with triple terms, the chunks that bind a blank node or an IRI that
+cannot be written in a query, patterns evaluated once per outer solution, queries with
+`FROM`, custom stages, and views that wrap the dataset. `GRAPH ?g` stops submitting whole
+patterns after 16 graphs, which bounds the cost on a dataset with many small graphs. No
+performance claim is made for batching, because no comparison has been measured.
+
+`StageBatchingTest` compares the answers with a Jena in-memory dataset, including repeated
+solutions, unbound variables, filters, blank nodes, named and union graphs, a write
+transaction, a filtered access view and cancellation. `ParityAndMetricsTest` covers the
+JVM metrics.
+
+`JenaClientsTest` runs the protocol checks of `testsuite/jena-clients/JenaClients.java`
+against Jena's Fuseki over a `sparkles:DatasetSparkles` and over Jena's own dataset, and
+the connection checks against an embedded `RDFConnection.connect(dataset)`. Together with
+`mise run test:jena-clients`, which runs the same file against the Sparkles server, the
+checks cover all three ways a Jena client reaches Sparkles.
+
+The HTTP client accepts DESCRIBE and all query budget options. The automatic module name,
+current allocator and transaction worker remain the supported configuration. Their
+alternatives have no parity claim. Typed branch relink is available, as the later
 [F09 Outcome](../F09-branches-and-merges.md#outcome) records. Earlier omissions above
-describe the original landing. Roadmap item 76 owns batched ARQ fallback graph
-patterns, JVM metrics and expansion of the standalone HTTP harness to its
-accepted 77-case scope. Acceptance compares supported native and fallback queries
-with reference Jena datasets, including blank nodes, transactions, access and
-cancellation, and checks that batching preserves duplicate solutions and filters.
+describe the original landing.
 
 Reusable plans, native foreign callbacks and per-call performance remain items 32,
 25 and 33. Publication and platform verification remain item 58. The optional explicit

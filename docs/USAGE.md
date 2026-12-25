@@ -287,7 +287,7 @@ work too: `POST /$/datasets?dbName=ds&dbType=tdb2`, a `config.ttl` body on
 `POST /$/datasets`, `POST /$/backup/ds` and its alias `POST /$/backups/ds`,
 `GET /$/backups-list`, `POST /$/compact/ds?deleteOld=true`, `GET /$/tasks/{id}`,
 `GET /$/stats`, `POST /$/datasets/ds?state=offline` and the `/$/validate/*` services.
-[API.md](API.md#datasets-admin) lists where Sparkles differs, such as the assembler
+[API.md](API.md#assembler-bodies) lists where Sparkles differs, such as the assembler
 settings it refuses.
 
 Fuseki's `patch` operation is `/ds/patch`, which applies an RDF Patch in one commit.
@@ -8059,7 +8059,7 @@ requests it was given from any thread.
 
 ## JVM (Apache Jena)
 
-[Kept classification](#reading-a-kept-classification-on-the-jvm) · [Opening a dataset](#opening-a-jena-dataset) · [Transactions](#jena-transactions) · [Queries](#jena-queries-and-updates) · [TDB2 import](#loads-receipts-and-the-tdb2-import) · [Catalog](#catalog-history-and-administration) · [Assembler](#fuseki-assembler) · [Blank nodes](#blank-node-labels) · [Exceptions](#jena-exceptions) · [Differences from TDB2](#differences-from-tdb2)
+[Kept classification](#reading-a-kept-classification-on-the-jvm) · [Opening a dataset](#opening-a-jena-dataset) · [Transactions](#jena-transactions) · [Queries](#jena-queries-and-updates) · [TDB2 import](#loads-receipts-and-the-tdb2-import) · [Catalog](#catalog-history-and-administration) · [Assembler](#fuseki-assembler) · [ARQ fallback](#queries-that-fall-back-to-arq) · [Blank nodes](#blank-node-labels) · [Exceptions](#jena-exceptions) · [Differences from TDB2](#differences-from-tdb2)
 
 The `sparkles-jena` library embeds the same engine in a JVM process behind Apache Jena's
 own interfaces. `SparklesDatasets.open` returns a `DatasetGraph`, and code written for
@@ -8312,6 +8312,24 @@ also accepts `readOnly`, `autocommit`, `unionDefaultGraph`, `fallback`,
 `sparkles:aggregateErrors "sparkles"` sets the dataset's reading of errors in aggregates
 when the dataset has no setting of its own, and a query whose context sets
 `Sparkles.AGGREGATE_ERRORS` keeps its own reading.
+
+### Queries that fall back to ARQ
+
+A query that uses something only Java can evaluate, such as a function registered with
+Jena, runs in ARQ. In the `AUTO` fallback mode Sparkles still runs the query's basic graph
+patterns, over the default graph, a named graph or the union graph.
+
+* A pattern of two or more triple patterns with nothing to join runs as one native query.
+  `GRAPH ?g` does this for the first 16 graphs of a query, and later graphs use `find`.
+* A pattern that joins earlier solutions runs as one native query for each chunk of them.
+  Chunks grow from 16 to 1,024 solutions, so a query that stops early reads little.
+
+ARQ reads the other patterns with `find`. These are patterns inside a `GRAPH` or a
+subpattern that ARQ evaluates once per outer solution, patterns with triple terms, and
+chunks that bind a blank node or an IRI that cannot be written in a query. A query with
+`FROM`, a custom stage generator or a dataset view that wraps the Sparkles dataset also
+keeps ARQ's own evaluation. A budget such as `Sparkles.MAX_ROWS` applies to each native
+query on its own.
 
 ### Blank node labels
 

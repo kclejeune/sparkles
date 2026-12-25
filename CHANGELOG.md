@@ -235,6 +235,11 @@
   Graphalytics reference adapter and native runner to CDLP, LCC and weighted SSSP, so all
   six algorithms are compared through `SERVICE algo:` on both example graphs, and added
   query editor completion of graph algorithms, their parameters, outputs and values.
+- **Fuseki and Jena integration (`F2`, item 76).** `POST /$/datasets` reads service
+  descriptions with text, GeoSPARQL and inference datasets and `ja:data`, loads as a task
+  and reports a `?dryRun=true`. ARQ fallback on the JVM runs basic graph patterns natively
+  over named and union graphs and joins them with earlier solutions in chunks. The Jena
+  client checks also run against Fuseki over an embedded Sparkles dataset.
 - **Release gate replay and UI screenshots (`F8`, `F9` Part 1).** Added functional
   multi-dataset catalog recovery replay (`restore.py`) verifying branches, pinned C25
   evidence, paused C26 jobs, search indexes and changed grants alongside Demo 2.1 and
