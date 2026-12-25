@@ -1136,6 +1136,7 @@ fn fetch_eager_table(
             Ok((remote, n))
         }
         Err(e) if spec.silent && is_eager_suppressible(ctx, &e) => {
+            ctx.note_partial();
             drop(remote);
             remote_charge.resize(0)?;
             ctx.produced(1)?;
@@ -1164,6 +1165,7 @@ pub(super) fn execute(
     // Check SERVICE permission / enabled flag BEFORE decoding or charging join keys.
     if let Err(e) = super::enhancer::check_allowed(ctx) {
         if spec.silent && is_eager_suppressible(ctx, &e) {
+            ctx.note_partial();
             ctx.produced(1)?;
             let out = finish_join(ctx, spec, left, &Table::unit(), out_vars)?;
             return Ok((out, BoundServiceStats::default()));
@@ -1321,6 +1323,7 @@ fn fetch_cursor_table(
             Ok((remote, n))
         }
         Err(e) if spec.silent && is_cursor_suppressible(ctx, &e) => {
+            ctx.note_partial();
             drop(remote);
             remote_charge.resize(0)?;
             ctx.produced(1)?;
@@ -1352,6 +1355,7 @@ pub(super) fn execute_cursor(
     // Check SERVICE permission / enabled flag BEFORE decoding or charging join keys.
     if let Err(e) = super::enhancer::check_allowed(ctx) {
         if spec.silent && is_cursor_suppressible(ctx, &e) {
+            ctx.note_partial();
             ctx.produced(1)?;
             let out = finish_join(ctx, spec, left, &Table::unit(), out_vars)?;
             return Ok((out, BoundServiceStats::default()));

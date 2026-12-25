@@ -118,6 +118,7 @@ mod ontology {
 }
 mod patch;
 pub mod queries;
+mod read_receipt;
 mod temporal;
 pub mod views;
 pub use views::start as start_views;
@@ -303,6 +304,7 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
         header::HeaderName::from_static(queries::SPARKLES_QUERY_DIGEST),
         header::HeaderName::from_static(sparql::SPARKLES_GRAPH_SCOPE),
         header::HeaderName::from_static(describe::SPARKLES_DESCRIBE_TRUNCATED),
+        header::HeaderName::from_static(read_receipt::SPARKLES_READ_RECEIPT),
         header::HeaderName::from_static(sparkles_runtime::resources::export::WARNING_HEADER),
         header::CONTENT_LOCATION,
         header::VARY,

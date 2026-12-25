@@ -40,7 +40,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         "bytes": count() => "Bytes of the serialized result.",
         "timeMs": count() => "The deadline in milliseconds.",
     }};
-    put_obj! { put, "ReadReceiptV1", "What a read answered from. No operation returns it yet. Later releases add optional members only, so a reader ignores members it does not know and refuses a `version` it does not know. An absent member is left out and never null.", a => {
+    put_obj! { put, "ReadReceiptV1", "What a read answered from. A SPARQL query and a Graph Store read return it when the request has `receipt=true`. Later releases add optional members only, so a reader ignores members it does not know and refuses a `version` it does not know. An absent member is left out and never null.", a => {
         *"version": int().extra("const", 1) => "The version of the envelope.",
         *"dataset": string() => "The dataset's name at the time of the read, without a branch.",
         "datasetId": id() => "The dataset's durable id, which a rename keeps.",

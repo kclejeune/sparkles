@@ -476,6 +476,10 @@ impl ReasoningProvider for QueryReasoner {
         format!("demand, profile {}", self.shared.profile.name())
     }
 
+    fn profile(&self) -> Option<String> {
+        Some(self.shared.profile.name().to_string())
+    }
+
     /// A session for one query. Under `owl-ql` it derives the patterns the rewriting
     /// leaves with the rules of the OWL 2 QL axioms of the input graphs the caller reads
     /// (`qlrewrite::FallbackRules`), so it reads no axiom outside the profile.

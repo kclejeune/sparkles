@@ -801,7 +801,7 @@ fn parameters(setting_kinds: &[&str]) -> Map<String, J> {
             "receipt",
             "receipt",
             boolean(),
-            "Add a commit receipt to the body.",
+            "A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header.",
         ),
         (
             "validate",

@@ -40,6 +40,12 @@ impl QueryInferences {
         Self((!opts.default_graph_extra.is_empty()).then(|| ds.dataset.query_config_revision()))
     }
 
+    /// The dataset's reasoning revision before the query ran, when the query included
+    /// the inferred graph.
+    pub(super) fn revision(self) -> Option<u64> {
+        self.0
+    }
+
     pub(super) fn headers(
         self,
         response: Response,
@@ -618,6 +624,7 @@ pub(super) fn serialize_result(
     seq: u64,
     dataset_id: &str,
     io: Option<&sparkles::ioacct::Profile>,
+    read_receipt: Option<&sparkles::read_receipt::ReadReceiptV1>,
     sent: &results::RowCount,
 ) -> sparkles::Result<()> {
     let prefix_list: Vec<(String, String)>;
@@ -635,6 +642,7 @@ pub(super) fn serialize_result(
                 commit: seq,
                 dataset_id,
                 io,
+                read_receipt,
             });
         }
     }

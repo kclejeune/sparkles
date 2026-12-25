@@ -850,6 +850,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
             "rowsProduced": int(),
             "commit": int(),
             "datasetId": string(),
+            "readReceipt": sref("ReadReceiptV1") => "Present when the request has `receipt=true`. It is written after the rows, so its completion status covers the whole answer.",
             "io": open_schema! {
                 "pagesTruncated": boolean() => "True when the shared profiling epoch omitted pages because of its 65,536-entry inventory or range cap. False records no cap omission and does not promise complete coverage. Process counter snapshots omit this field.",
             } => "Reads of the index and vocabulary files; present when the request has `profile=io`. Page fields describe the first-admitted best-effort sample shared by overlapping profiles. Touched and resident counts are additive lower bounds; broughtIn is the nonnegative sample resident-count delta, not a lower bound on the full-set delta or physical I/O. Numeric observations cover actual mapped value, kind and rank loads independently of advice; resident head copies add no mapped observations.",

@@ -1297,6 +1297,14 @@ fn native_json_writer_matches_document_values_for_all_result_kinds() {
         }
     }
     let mut out = Vec::new();
+    let receipt = crate::read_receipt::ReadReceiptV1::new(
+        "ds",
+        "main",
+        7,
+        crate::read_receipt::EvidenceSource::Asserted,
+        crate::read_receipt::EffectiveReasoning::none(),
+        crate::read_receipt::CompletionStatus::Complete,
+    );
     results::write_native_json(
         &r,
         &mut out,
@@ -1305,6 +1313,7 @@ fn native_json_writer_matches_document_values_for_all_result_kinds() {
             commit: 7,
             dataset_id: "dataset",
             io: None,
+            read_receipt: Some(&receipt),
         }),
     )
     .unwrap();
@@ -1312,6 +1321,8 @@ fn native_json_writer_matches_document_values_for_all_result_kinds() {
     let mut want = document(&r, Some(1));
     want["meta"]["commit"] = 7.into();
     want["meta"]["datasetId"] = "dataset".into();
+    let cut = r.len() > 1;
+    want["meta"]["readReceipt"] = serde_json::to_value(receipt.settled(cut, false)).unwrap();
     want["meta"]["timing"] = got["meta"]["timing"].clone();
     assert_eq!(got, want);
     let timing = &got["meta"]["timing"];

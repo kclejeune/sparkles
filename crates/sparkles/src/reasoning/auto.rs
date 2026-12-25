@@ -133,6 +133,10 @@ impl ReasoningProvider for AutoReasoner {
         format!("auto, profile {}", self.inner.profile().name())
     }
 
+    fn profile(&self) -> Option<String> {
+        Some(self.inner.profile().name().to_string())
+    }
+
     fn auto(&self) -> bool {
         true
     }
@@ -160,6 +164,7 @@ impl ReasoningProvider for AutoReasoner {
             decision: m,
             warnings: Vec::new(),
             warning,
+            profile: None,
         }))
     }
 
@@ -327,6 +332,14 @@ impl Limited {
 impl ReasoningProvider for Limited {
     fn label(&self) -> String {
         self.inner.label()
+    }
+
+    fn profile(&self) -> Option<String> {
+        self.inner.profile()
+    }
+
+    fn rewriting_profile(&self) -> Option<String> {
+        self.inner.rewriting_profile()
     }
 
     fn auto(&self) -> bool {
@@ -684,6 +697,11 @@ impl ReasoningProvider for AutoProfileProvider {
         }
     }
 
+    /// Only a query routed to OWL 2 QL is rewritten.
+    fn rewriting_profile(&self) -> Option<String> {
+        Some(Profile::OwlQl.name().to_string())
+    }
+
     fn auto(&self) -> bool {
         self.allow_materialized
     }
@@ -733,6 +751,7 @@ impl ReasoningProvider for AutoProfileProvider {
             decision: mat,
             warnings: decision.warnings,
             warning,
+            profile: Some(decision.resolved_profile.name().to_string()),
         }))
     }
 
@@ -810,6 +829,7 @@ impl ReasoningProvider for AutoProfileProvider {
             };
         Ok(Box::new(RoutedSession {
             inner,
+            profile: decision.resolved_profile.name().to_string(),
             extra_warnings: decision.warnings,
         }))
     }
@@ -817,6 +837,7 @@ impl ReasoningProvider for AutoProfileProvider {
 
 struct RoutedSession {
     inner: Box<dyn ReasoningSession>,
+    profile: String,
     extra_warnings: Vec<String>,
 }
 
@@ -854,6 +875,10 @@ impl ReasoningSession for RoutedSession {
 
     fn materialization(&self) -> Materialization {
         self.inner.materialization()
+    }
+
+    fn profile(&self) -> Option<String> {
+        Some(self.profile.clone())
     }
 }
 

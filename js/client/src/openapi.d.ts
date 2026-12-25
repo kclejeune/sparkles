@@ -13288,7 +13288,7 @@ export interface components {
             /** @description The deadline in milliseconds. */
             timeMs?: number;
         };
-        /** @description What a read answered from. No operation returns it yet. Later releases add optional members only, so a reader ignores members it does not know and refuses a `version` it does not know. An absent member is left out and never null. */
+        /** @description What a read answered from. A SPARQL query and a Graph Store read return it when the request has `receipt=true`. Later releases add optional members only, so a reader ignores members it does not know and refuses a `version` it does not know. An absent member is left out and never null. */
         ReadReceiptV1: {
             /** @description The branch's name, `main` included. */
             branch: string;
@@ -15237,6 +15237,8 @@ export interface components {
                 };
                 memory?: Record<string, never>;
                 plan?: components["schemas"]["PlanNode"] | components["schemas"]["CursorPlan"];
+                /** @description Present when the request has `receipt=true`. It is written after the rows, so its completion status covers the whole answer. */
+                readReceipt?: components["schemas"]["ReadReceiptV1"];
                 rowsProduced?: number;
                 sentRows?: number;
                 /**
@@ -16931,6 +16933,8 @@ export interface components {
                 "Sparkles-Commit"?: number;
                 /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
                 "Sparkles-License-Warning"?: "license-policy-warning";
+                /** @description A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change. */
+                "Sparkles-Read-Receipt"?: string;
                 [name: string]: unknown;
             };
             content: {
@@ -17021,6 +17025,8 @@ export interface components {
                 "Sparkles-Dataset-Id"?: string;
                 /** @description ID for inspection and cancellation. Usually X-Request-Id, with a fresh ID for anonymous queries and concurrent reuse in the same scope. */
                 "Sparkles-Query-Id"?: string;
+                /** @description A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change. */
+                "Sparkles-Read-Receipt"?: string;
                 [name: string]: unknown;
             };
             content: {
@@ -17235,7 +17241,7 @@ export interface components {
         reasoning: boolean;
         /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
         reasoningProfile: "auto" | "rdfs" | "rdfs-simple" | "owl-rl" | "owl-ql";
-        /** @description Add a commit receipt to the body. */
+        /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
         receipt: boolean;
         /** @description A commit: `42`, `commit:42` or `head`. */
         reference: string;
@@ -24606,7 +24612,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -24911,7 +24917,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -25518,7 +25524,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -25968,7 +25974,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -26077,7 +26083,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -26472,7 +26478,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -33445,6 +33451,8 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
                 /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
@@ -33530,7 +33538,7 @@ export interface operations {
                 timeout?: components["parameters"]["timeout"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -33624,7 +33632,7 @@ export interface operations {
                 timeout?: components["parameters"]["timeout"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -33773,6 +33781,8 @@ export interface operations {
                     "Sparkles-Commit"?: number;
                     /** @description The dataset id. */
                     "Sparkles-Dataset-Id"?: string;
+                    /** @description A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change. */
+                    "Sparkles-Read-Receipt"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -33853,7 +33863,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -34327,6 +34337,8 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
                 /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
                 minCommit?: components["parameters"]["minCommit"];
                 /** @description Maximum seconds to wait for `minCommit` before returning 503. */
@@ -34405,7 +34417,7 @@ export interface operations {
                 timeout?: components["parameters"]["timeout"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -34508,7 +34520,7 @@ export interface operations {
                 timeout?: components["parameters"]["timeout"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -34613,7 +34625,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -34699,6 +34711,8 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
                 /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
                 minCommit?: components["parameters"]["minCommit"];
                 /** @description Maximum seconds to wait for `minCommit` before returning 503. */
@@ -34986,6 +35000,8 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
                 /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
                 minCommit?: components["parameters"]["minCommit"];
                 /** @description Maximum seconds to wait for `minCommit` before returning 503. */
@@ -35050,6 +35066,8 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
                 /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
                 minCommit?: components["parameters"]["minCommit"];
                 /** @description Maximum seconds to wait for `minCommit` before returning 503. */
@@ -35553,7 +35571,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -35750,7 +35768,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -35845,7 +35863,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -36174,7 +36192,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -36264,6 +36282,8 @@ export interface operations {
                     "Sparkles-Dataset-Id"?: string;
                     /** @description The version run. */
                     "Sparkles-Query-Version"?: number;
+                    /** @description A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change. */
+                    "Sparkles-Read-Receipt"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -36347,6 +36367,8 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
                 /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
@@ -36439,6 +36461,8 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
                 /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
@@ -36781,6 +36805,8 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
                 /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
@@ -36873,6 +36899,8 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
                 /** @description Query execution mode. Both `auto` (the default) and `streaming` execute through the cursor executor with bounded batches and visible, budgeted materialization barriers, including queries with initial bindings; ASK stops after a qualifying solution. `auto` buffers small responses up to the response threshold before committing HTTP headers so pre-commit errors return an error status, and switches to streaming once the answer grows past that threshold. `streaming` commits headers and begins streaming immediately. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
@@ -37208,7 +37236,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -37458,7 +37486,7 @@ export interface operations {
                 timeout?: components["parameters"]["timeout"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -37552,6 +37580,8 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
                 /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
                 minCommit?: components["parameters"]["minCommit"];
                 /** @description Maximum seconds to wait for `minCommit` before returning 503. */
@@ -37628,7 +37658,7 @@ export interface operations {
                 timeout?: components["parameters"]["timeout"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -37729,7 +37759,7 @@ export interface operations {
                 timeout?: components["parameters"]["timeout"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -37832,7 +37862,7 @@ export interface operations {
                 dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
-                /** @description Add a commit receipt to the body. */
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
                 receipt?: components["parameters"]["receipt"];
                 /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
                 validate?: components["parameters"]["validate"];
@@ -37916,6 +37946,8 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
+                /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
+                receipt?: components["parameters"]["receipt"];
                 /** @description Minimum commit sequence a dataset read must observe (read-your-writes). */
                 minCommit?: components["parameters"]["minCommit"];
                 /** @description Maximum seconds to wait for `minCommit` before returning 503. */

@@ -619,6 +619,9 @@ fn eager_native_trailer(
             commit: metadata.as_ref().map(|m| m.commit),
             dataset_id: metadata.as_ref().map(|m| m.dataset_id),
             io: metadata.as_ref().and_then(|m| m.io).map(|p| p.report()),
+            read_receipt: metadata
+                .as_ref()
+                .and_then(|m| m.settled_receipt(r.cut_at(n), r.is_partial())),
         },
     )?;
     out.write_all(b"}")?;
@@ -1109,6 +1112,8 @@ pub(super) fn write_select_cursor_native_trailer(
         dataset_id: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         io: Option<crate::ioacct::IoReport>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        read_receipt: Option<crate::read_receipt::ReadReceiptV1>,
     }
     let stats = cursor.stats();
     let mut timing = stats.timing.clone();
@@ -1132,6 +1137,9 @@ pub(super) fn write_select_cursor_native_trailer(
                 commit: metadata.as_ref().map(|m| m.commit),
                 dataset_id: metadata.as_ref().map(|m| m.dataset_id),
                 io: metadata.as_ref().and_then(|m| m.io).map(|p| p.report()),
+                read_receipt: metadata
+                    .as_ref()
+                    .and_then(|m| m.settled_receipt(stats.truncated(), stats.partial)),
             },
         )
     })?;
@@ -1444,6 +1452,10 @@ pub(super) fn write_graph_cursor_native_trailer(
         if let Some(p) = meta.io {
             out.write_all(b",\"io\":")?;
             json(&mut *out, &p.report())?;
+        }
+        if let Some(receipt) = meta.settled_receipt(stats.truncated(), stats.partial) {
+            out.write_all(b",\"readReceipt\":")?;
+            json(&mut *out, &receipt)?;
         }
     }
     out.write_all(b"}}")?;

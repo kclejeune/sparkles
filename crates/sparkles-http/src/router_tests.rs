@@ -42,6 +42,7 @@ mod inline;
 mod loads;
 mod mappings;
 mod query_defaults;
+mod read_receipt;
 #[cfg(feature = "reasoning")]
 pub(super) mod reasoning;
 mod recreate;

@@ -1426,9 +1426,20 @@ fn writer_failures_leave_partial_output_and_fuse_production() {
 
 #[test]
 fn native_cursor_json_has_final_metadata_and_unknown_total_when_stopped() {
+    use sparkles_core::read_receipt::{
+        CompletionStatus, EffectiveReasoning, EvidenceSource, ReadReceiptV1,
+    };
     use sparkles_core::sparql::results::{NativeJsonMetadata, write_cursor_native_json};
     let s = store(19);
     let q = "SELECT ?s ?o ?blank WHERE { ?s <urn:p> ?o BIND(BNODE() AS ?blank) }";
+    let receipt = ReadReceiptV1::new(
+        "ds",
+        "main",
+        42,
+        EvidenceSource::Asserted,
+        EffectiveReasoning::none(),
+        CompletionStatus::Complete,
+    );
     for send in [None, Some(0), Some(3), Some(100)] {
         let mut c = open(&s, q, 4);
         let mut output = Vec::new();
@@ -1440,6 +1451,7 @@ fn native_cursor_json_has_final_metadata_and_unknown_total_when_stopped() {
                 commit: 42,
                 dataset_id: "dataset-id",
                 io: None,
+                read_receipt: Some(&receipt),
             }),
         )
         .unwrap();
@@ -1451,6 +1463,11 @@ fn native_cursor_json_has_final_metadata_and_unknown_total_when_stopped() {
         assert_eq!(j["meta"]["sentRows"], n);
         assert_eq!(j["meta"]["commit"], 42);
         assert_eq!(j["meta"]["datasetId"], "dataset-id");
+        assert_eq!(j["meta"]["readReceipt"]["commit"], 42);
+        assert_eq!(
+            j["meta"]["readReceipt"]["completionStatus"],
+            if n == 19 { "complete" } else { "truncated" }
+        );
         assert_eq!(
             j["meta"]["totalRows"],
             if n == 19 {

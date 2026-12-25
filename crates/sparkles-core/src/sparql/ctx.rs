@@ -1466,6 +1466,8 @@ pub struct Ctx {
     /// the planner met a `SERVICE` of the graph-algorithm namespace (see
     /// [`Ctx::calls_algorithm`])
     algorithmic: AtomicBool,
+    /// a `SERVICE SILENT` call failed and its failure was hidden (see [`Ctx::is_partial`])
+    partial: AtomicBool,
     /// The plan of the operator that failed, as far as it ran, keyed by the address of
     /// its node, until its parent takes it (see [`Ctx::take_failed`]). Execution state:
     /// a plan shared between executions must not keep it.
@@ -2131,6 +2133,7 @@ impl Ctx {
             geo: Default::default(),
             warnings: Default::default(),
             algorithmic: AtomicBool::new(false),
+            partial: AtomicBool::new(false),
             failed: Default::default(),
             sampled: Default::default(),
             stars: Default::default(),
@@ -2401,6 +2404,18 @@ impl Ctx {
 
     pub(super) fn note_algorithm_call(&self) {
         self.algorithmic.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the answer so far lacks a source: a `SERVICE SILENT` call failed, and one
+    /// empty solution took the place of its answer.
+    pub fn is_partial(&self) -> bool {
+        self.partial.load(Ordering::Relaxed)
+    }
+
+    /// Record that a `SERVICE SILENT` call failed, beside the empty solution that stands
+    /// for its answer.
+    pub(super) fn note_partial(&self) {
+        self.partial.store(true, Ordering::Relaxed);
     }
 
     /// The warnings recorded so far.

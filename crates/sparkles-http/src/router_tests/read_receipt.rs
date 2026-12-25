@@ -1,0 +1,256 @@
+//! Read receipts over HTTP (spec C35): `receipt=true` on the query and Graph Store
+//! routes, in the header or in the Sparkles JSON metadata.
+
+use super::*;
+use axum::http::HeaderMap;
+use serde_json::json;
+use sparkles::read_receipt::ReadReceiptV1;
+
+const JSON: &str = "application/sparql-results+json";
+const NATIVE: &str = "application/x-sparkles+json";
+const ALL: &str = "SELECT ?s { ?s <urn:p> ?o } ORDER BY ?s";
+
+/// A dataset `ds` of `n` triples whose outbound calls may reach this machine.
+fn server_of(n: usize) -> Server {
+    let s = server_with(
+        StoreOptions::default(),
+        |st| st.outbound.allow_private = true,
+        Some(("ds", DbType::Mem)),
+    );
+    let data: String = (0..n)
+        .map(|i| format!("<urn:subject:of:the:receipt:tests:{i:06}> <urn:p> \"{i}\" .\n"))
+        .collect();
+    load_rdf(
+        &s.state.get("ds").unwrap().store,
+        &data,
+        oxrdfio::RdfFormat::NTriples,
+    );
+    s
+}
+
+async fn read(
+    app: &Router,
+    path: &str,
+    params: &str,
+    query: &str,
+    accept: &str,
+) -> (Resp, HeaderMap) {
+    let uri = format!("{path}?{params}&query={}", enc(query));
+    let (r, h) = send_with_headers(app, "GET", &uri, &[("accept", accept)], "").await;
+    assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());
+    (r, h)
+}
+
+/// The receipt in the header, which also reads as the envelope's Rust type.
+fn header_receipt(h: &HeaderMap) -> Option<J> {
+    let text = h.get("sparkles-read-receipt")?.to_str().unwrap();
+    serde_json::from_str::<ReadReceiptV1>(text).unwrap();
+    Some(serde_json::from_str(text).unwrap())
+}
+
+#[tokio::test]
+async fn a_receipt_is_sent_when_asked_for() {
+    let s = server_of(3);
+    for params in ["", "receipt=false"] {
+        let (_, h) = read(&s.app, "/ds/sparql", params, ALL, JSON).await;
+        assert!(header_receipt(&h).is_none());
+        let (r, h) = read(&s.app, "/ds/sparql", params, ALL, NATIVE).await;
+        assert!(header_receipt(&h).is_none());
+        assert!(r.json()["meta"].get("readReceipt").is_none());
+    }
+    for path in ["/ds/sparql", "/ds/query", "/ds"] {
+        let (_, h) = read(&s.app, path, "receipt=true", ALL, JSON).await;
+        let receipt = header_receipt(&h).unwrap();
+        assert_eq!(receipt["version"], 1);
+        assert_eq!(receipt["dataset"], "ds");
+        assert_eq!(receipt["branch"], "main");
+        assert_eq!(receipt["commit"], commit_header(&h));
+        assert_eq!(receipt["evidenceSource"], "asserted");
+        assert_eq!(
+            receipt["effectiveReasoning"],
+            json!({ "profile": "none", "freshness": "notApplicable" })
+        );
+        assert_eq!(receipt["completionStatus"], "complete");
+        assert!(receipt["caps"].get("rows").is_none());
+        assert_eq!(receipt["caps"]["timeMs"], 30_000);
+    }
+    // a failed read has none
+    let uri = "/ds/sparql?receipt=true&query=SELECT";
+    let (r, h) = send_h(&s.app, empty_req("GET", uri)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(header_receipt(&h).is_none());
+}
+
+#[tokio::test]
+async fn the_native_format_has_the_receipt_in_its_metadata() {
+    let s = server_of(3);
+    let (_, h) = read(&s.app, "/ds/sparql", "receipt=true", ALL, JSON).await;
+    let expected = header_receipt(&h).unwrap();
+    let (r, h) = read(&s.app, "/ds/sparql", "receipt=true", ALL, NATIVE).await;
+    assert!(header_receipt(&h).is_none());
+    let meta = &r.json()["meta"];
+    assert_eq!(meta["readReceipt"], expected);
+    assert_eq!(meta["readReceipt"]["commit"], meta["commit"]);
+    assert_eq!(meta["readReceipt"]["datasetId"], meta["datasetId"]);
+}
+
+#[tokio::test]
+async fn a_send_limit_truncates() {
+    let s = server_of(3);
+    for (send, status) in [(2, "truncated"), (50, "complete")] {
+        let params = format!("receipt=true&send={send}");
+        let (_, h) = read(&s.app, "/ds/sparql", &params, ALL, JSON).await;
+        let header = header_receipt(&h).unwrap();
+        let (r, _) = read(&s.app, "/ds/sparql", &params, ALL, NATIVE).await;
+        for receipt in [&header, &r.json()["meta"]["readReceipt"]] {
+            assert_eq!(receipt["completionStatus"], status, "{receipt}");
+            assert_eq!(receipt["caps"]["rows"], send, "{receipt}");
+        }
+    }
+    // `LIMIT` is part of the question and `send` does not apply to ASK
+    let limit = format!("{ALL} LIMIT 1");
+    let (_, h) = read(&s.app, "/ds/sparql", "receipt=true", &limit, JSON).await;
+    assert_eq!(header_receipt(&h).unwrap()["completionStatus"], "complete");
+    let ask = "ASK { ?s ?p ?o }";
+    let (_, h) = read(&s.app, "/ds/sparql", "receipt=true&send=1", ask, JSON).await;
+    let receipt = header_receipt(&h).unwrap();
+    assert_eq!(receipt["completionStatus"], "complete");
+    assert!(receipt["caps"].get("rows").is_none());
+}
+
+/// A header leaves before the end of a long answer, so it makes no claim about an end
+/// that can still be cut. The metadata of the native format follows the rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_answer_makes_no_early_claim() {
+    let s = server_of(30_000);
+    let q = "SELECT ?s ?o { ?s <urn:p> ?o }";
+    let (_, h) = read(&s.app, "/ds/sparql", "receipt=true", q, JSON).await;
+    assert_eq!(header_receipt(&h).unwrap()["completionStatus"], "complete");
+    let limited = "receipt=true&send=29000";
+    let (_, h) = read(&s.app, "/ds/sparql", limited, q, JSON).await;
+    assert!(header_receipt(&h).is_none());
+    let (r, _) = read(&s.app, "/ds/sparql", limited, q, NATIVE).await;
+    let receipt = &r.json()["meta"]["readReceipt"];
+    assert_eq!(receipt["completionStatus"], "truncated");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_service_failure_is_partial() {
+    let s = server_of(3);
+    // a port that was free a moment ago refuses the call
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let q = format!(
+        "SELECT * {{ ?s <urn:p> ?o SERVICE SILENT <http://127.0.0.1:{port}/sparql> {{ ?s ?p ?x }} }}"
+    );
+    let (_, h) = read(&s.app, "/ds/sparql", "receipt=true", &q, JSON).await;
+    let receipt = header_receipt(&h).unwrap();
+    assert_eq!(receipt["evidenceSource"], "external");
+    assert_eq!(receipt["completionStatus"], "partial");
+    let (r, _) = read(&s.app, "/ds/sparql", "receipt=true", &q, NATIVE).await;
+    assert_eq!(
+        r.json()["meta"]["readReceipt"]["completionStatus"],
+        "partial"
+    );
+}
+
+#[tokio::test]
+async fn a_receipt_names_the_branch_and_the_past_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_st, app) = branches::setup(dir.path()).await;
+    let r = post_json_body(&app, "/$/branches/ds", r#"{"name":"dev"}"#).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let branch = r.json()["id"].clone();
+    let q = "ASK { ?s ?p ?o }";
+    let (_, h) = read(&app, "/ds/sparql", "receipt=true", q, JSON).await;
+    let main = header_receipt(&h).unwrap();
+    assert_eq!(main["branchId"], main["datasetId"]);
+    let (_, h) = read(&app, "/ds/sparql", "receipt=true&branch=dev", q, JSON).await;
+    let dev = header_receipt(&h).unwrap();
+    assert_eq!(dev["dataset"], "ds");
+    assert_eq!(dev["datasetId"], main["datasetId"]);
+    assert_eq!(dev["branch"], "dev");
+    assert_eq!(dev["branchId"], branch);
+    let (_, h) = read(&app, "/ds/sparql", "receipt=true&at=1", q, JSON).await;
+    assert_eq!(header_receipt(&h).unwrap()["commit"], 1);
+}
+
+#[tokio::test]
+async fn a_graph_store_read_has_a_receipt() {
+    let s = server_of(3);
+    let uri = "/ds/data?default&receipt=true";
+    for method in ["GET", "HEAD"] {
+        let (r, h) = send_h(&s.app, empty_req(method, uri)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let receipt = header_receipt(&h).unwrap();
+        assert_eq!(receipt["commit"], commit_header(&h));
+        assert_eq!(receipt["evidenceSource"], "asserted");
+        assert_eq!(receipt["completionStatus"], "complete");
+    }
+    let (_, h) = send_h(&s.app, empty_req("GET", "/ds/data?default")).await;
+    assert!(header_receipt(&h).is_none());
+    let etag = h["etag"].to_str().unwrap();
+    let (r, h) = send_with_headers(&s.app, "GET", uri, &[("if-none-match", etag)], "").await;
+    assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+    assert!(header_receipt(&h).is_none());
+}
+
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn a_receipt_agrees_with_the_inference_header() {
+    const DATA: &str = "@prefix ex: <http://ex.org/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+ex:C rdfs:subClassOf ex:B . ex:x a ex:C .";
+    const B: &str = "SELECT ?s { ?s a <http://ex.org/B> }";
+    let dir = tempfile::tempdir().unwrap();
+    let st = open_app_state(dir.path(), StoreOptions::default(), |_| {});
+    st.create("t", DbType::Persistent).unwrap();
+    let ds = st.get("t").unwrap();
+    load_rdf(&ds.store, DATA, oxrdfio::RdfFormat::Turtle);
+    let app = router(st.clone());
+    let read = |params: &'static str| read(&app, "/t/sparql", params, B, JSON);
+
+    let (_, h) = read("receipt=true&reasoning=demand&reasoningProfile=rdfs-simple").await;
+    let receipt = header_receipt(&h).unwrap();
+    assert_eq!(receipt["evidenceSource"], "derived");
+    assert_eq!(
+        receipt["effectiveReasoning"],
+        json!({ "profile": "rdfs-simple", "freshness": "fresh" })
+    );
+
+    let request = sparkles::reasoning::ReasonRequest::default();
+    ds.dataset.reasoning().run(&request).unwrap();
+    let (_, h) = read("receipt=true").await;
+    assert!(!h.contains_key("sparkles-inferences"));
+    let receipt = header_receipt(&h).unwrap();
+    assert_eq!(receipt["evidenceSource"], "materialized");
+    assert_eq!(receipt["effectiveReasoning"]["freshness"], "fresh");
+    let materialized = commit_header(&h);
+
+    load_rdf(
+        &ds.store,
+        "<http://ex.org/y> a <http://ex.org/C> .",
+        oxrdfio::RdfFormat::Turtle,
+    );
+    let (_, h) = read("receipt=true").await;
+    assert_eq!(h["sparkles-inferences"], "stale; commits-since=1");
+    let receipt = header_receipt(&h).unwrap();
+    assert_eq!(receipt["evidenceSource"], "materialized");
+    assert_eq!(receipt["effectiveReasoning"]["freshness"], "stale");
+    assert_eq!(receipt["effectiveReasoning"]["commitsSince"], 1);
+
+    // the record describes the head, so a past state's inferences are of unknown age
+    let past = format!("/t/sparql?receipt=true&at={materialized}&query={}", enc(B));
+    let (r, h) = send_h(&app, empty_req("GET", &past)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let reasoning = header_receipt(&h).unwrap()["effectiveReasoning"].clone();
+    assert_eq!(reasoning["freshness"], "unknown");
+    assert!(reasoning.get("commitsSince").is_none());
+
+    let (_, h) = read("receipt=true&reasoning=false").await;
+    let receipt = header_receipt(&h).unwrap();
+    assert_eq!(receipt["evidenceSource"], "asserted");
+    assert_eq!(receipt["effectiveReasoning"]["profile"], "none");
+}

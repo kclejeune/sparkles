@@ -268,6 +268,17 @@ pub struct CursorStats {
     /// as [`super::QueryResult::describe_truncated`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub describe_truncated: bool,
+    /// Whether the rows so far lack the answer of a `SERVICE SILENT` call that failed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+impl CursorStats {
+    /// Whether the answer stopped short of its end: at the consumer's limit of rows, or a
+    /// DESCRIBE at its limit of triples.
+    pub fn truncated(&self) -> bool {
+        self.status == CursorStatus::Stopped || self.describe_truncated
+    }
 }
 
 /// See [`QueryCursor::memory_meter`]. A meter keeps the query's context, and with it
@@ -2439,6 +2450,7 @@ impl QueryExecution {
                 timing: r.result().timing.clone(),
                 error: None,
                 describe_truncated: r.result().describe_truncated,
+                partial: r.result().is_partial(),
             },
         }
     }
@@ -2632,6 +2644,7 @@ impl QueryCursor {
             timing,
             error: self.failure.clone(),
             describe_truncated: false,
+            partial: self.ctx.is_partial(),
         }
     }
 

@@ -106,6 +106,8 @@ pub struct MaterializedRead {
     pub decision: Materialization,
     pub warnings: Vec<String>,
     pub warning: Option<ReadWarning>,
+    /// the profile that automatic selection resolved to, when the provider selects one
+    pub profile: Option<String>,
 }
 
 /// A term that a derivation made and the store does not have.
@@ -371,6 +373,15 @@ impl GuardedRewritten {
 pub trait ReasoningProvider: Send + Sync {
     /// The mode and profile, for EXPLAIN, such as `demand, profile owl-rl`.
     fn label(&self) -> String;
+    /// The name of the profile, such as `owl-rl`, or `None` when the provider selects one
+    /// for each query. The session or the materialized read names it then.
+    fn profile(&self) -> Option<String> {
+        None
+    }
+    /// The name of the profile under which the provider rewrites a query.
+    fn rewriting_profile(&self) -> Option<String> {
+        self.profile()
+    }
     /// A session for one query.
     fn start(&self, req: SessionRequest) -> Result<Box<dyn ReasoningSession>>;
     /// Whether the provider chooses per pattern between the materialized inferences and
@@ -405,6 +416,7 @@ pub trait ReasoningProvider: Send + Sync {
                 decision,
                 warnings,
                 warning: None,
+                profile: None,
             })
     }
     /// Only probes that reserve query memory need a parent. Simple freshness
@@ -517,6 +529,10 @@ pub trait ReasoningSession: Send {
     fn read_warning(&self) -> Option<ReadWarning> {
         None
     }
+    /// The profile selected for this query, when the provider selects one per query.
+    fn profile(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The estimated cost of reading a pattern's facts from the inferred graph and of
@@ -597,6 +613,8 @@ pub fn check_form(_q: &spargebra::Query) -> Result<()> {
 #[derive(Clone, Debug, Default)]
 pub struct Applied {
     pub label: String,
+    /// the profile after automatic selection, or `None` when the provider does not say
+    pub profile: Option<String>,
     pub report: Report,
     /// a `Derive` node per intensional pattern
     pub nodes: Vec<PlanInfo>,
@@ -993,6 +1011,7 @@ pub(crate) fn apply(
             };
             ctx.reasoning = Some(Arc::new(Applied {
                 label: provider.label(),
+                profile: provider.rewriting_profile(),
                 nodes: r.nodes.clone(),
                 rdfs_skipped,
                 millis: t0.elapsed().as_secs_f64() * 1000.0,
@@ -1128,6 +1147,7 @@ fn apply_derive(
         }
         ctx.reasoning = Some(Arc::new(Applied {
             label: provider.label(),
+            profile: read.profile.or_else(|| provider.profile()),
             rdfs_skipped,
             millis: t0.elapsed().as_secs_f64() * 1000.0,
             auto,
@@ -1358,6 +1378,7 @@ fn apply_derive(
         decide(&mut pats, &infos);
     }
     let label = provider.label();
+    let profile = session.profile().or_else(|| provider.profile());
     let reason_text = |auto: bool, mat: &Materialization| -> Option<String> {
         if !auto {
             return None;
@@ -1464,6 +1485,7 @@ fn apply_derive(
         }
         ctx.reasoning = Some(Arc::new(Applied {
             label,
+            profile,
             report: Report::default(),
             nodes,
             rdfs_skipped,
@@ -1624,6 +1646,7 @@ fn apply_derive(
     }
     ctx.reasoning = Some(Arc::new(Applied {
         label,
+        profile,
         report,
         nodes,
         rdfs_skipped,

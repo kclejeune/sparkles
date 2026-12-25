@@ -72,6 +72,8 @@ pub(super) struct Serve {
     pub io: Option<Arc<sparkles::ioacct::Profile>>,
     pub timeout: Option<std::time::Duration>,
     pub inferences: QueryInferences,
+    /// the read receipt the request asked for
+    receipt: Option<read_receipt::Open>,
     /// the start of the query, for the phase spans (`None` when OTel is off)
     pub t0: Option<std::time::SystemTime>,
     /// The quick-query key of an answer that automatic execution chose to stream, and
@@ -105,6 +107,7 @@ struct OpenMeta {
     warning: Option<sparkles::sparql::reasoning::ReadWarning>,
     algorithmic: bool,
     fmt: ResolvedFormat,
+    receipt: Option<read_receipt::Open>,
     t0: Option<std::time::SystemTime>,
     quick_began: Instant,
 }
@@ -113,6 +116,7 @@ struct OpenState {
     cursor: QueryExecution,
     seq: u64,
     fmt: ResolvedFormat,
+    receipt: Option<read_receipt::Open>,
     /// whether the answer's spans include the cursor's operators
     keep_plan: bool,
 }
@@ -164,6 +168,7 @@ fn write_cursor_execution(
     seq: u64,
     dataset_id: &str,
     io: Option<&sparkles::ioacct::Profile>,
+    receipt: Option<&read_receipt::Open>,
     send: Option<usize>,
     prefix_map: &std::collections::BTreeMap<String, String>,
     prefixes: &[(String, String)],
@@ -173,10 +178,12 @@ fn write_cursor_execution(
     stats_slot: &parking_lot::Mutex<Option<Ended>>,
     keep_plan: bool,
 ) -> sparkles::Result<()> {
+    let read_receipt = receipt.map(|open| &**open.receipt());
     let metadata = Some(results::NativeJsonMetadata {
         commit: seq,
         dataset_id,
         io,
+        read_receipt,
     });
     let result = match cursor {
         QueryExecution::Eager(result) => {
@@ -190,6 +197,7 @@ fn write_cursor_execution(
                 seq,
                 dataset_id,
                 io,
+                read_receipt,
                 &sent,
             );
             *sent_slot.lock() = Some(sent.get());
@@ -308,6 +316,7 @@ fn build_cursor_headers(
     warning: Option<sparkles::sparql::reasoning::ReadWarning>,
     content_type: &'static str,
     describe_truncated: bool,
+    receipt: Option<header::HeaderValue>,
     body: Body,
 ) -> axum::response::Response {
     let ct = if params.has("force-accept") {
@@ -327,6 +336,11 @@ fn build_cursor_headers(
             describe::SPARKLES_DESCRIBE_TRUNCATED,
             header::HeaderValue::from_static("true"),
         );
+    }
+    if let Some(receipt) = receipt {
+        response
+            .headers_mut()
+            .insert(read_receipt::SPARKLES_READ_RECEIPT, receipt);
     }
     let response = history::history_headers(response, resolved, uri);
     inferences.headers(
@@ -372,6 +386,10 @@ fn finish_serialized_response(
     };
     let abort = serialized.abort_handle();
     let mut describe_truncated = false;
+    let receipt = meta.receipt.as_ref().and_then(|open| match &serialized {
+        stream::Serialized::Whole { .. } => open.header(ended.lock().as_ref()),
+        _ => open.header(None),
+    });
     let body = match serialized {
         // An automatic answer whose whole body is known is sent with its length, as an
         // eager one is, and has no query left to cancel.
@@ -409,6 +427,7 @@ fn finish_serialized_response(
         meta.warning,
         meta.fmt.content_type,
         describe_truncated,
+        receipt,
         body,
     );
     response.extensions_mut().insert(deferred);
@@ -463,6 +482,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
     let at = history::at_param(&params)?;
     let timeout = options.timeout;
     let inferences = QueryInferences::new(&ds, &options);
+    let wants_receipt = read_receipt::wanted(&params);
     let send = params.get("send").and_then(|s| s.parse::<usize>().ok());
     let t0 = sparkles_runtime::otel::start();
     let prefixes = prefix_map
@@ -499,6 +519,15 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
             #[cfg(all(test, feature = "reasoning"))]
             crate::router_tests::reasoning::change_on_read(&open_ds, false);
             let seq = snapshot.commit;
+            let draft = read_receipt::Draft::of_query(
+                wants_receipt,
+                &open_ds,
+                &snapshot,
+                resolved.as_ref(),
+                &query,
+                &options,
+                limit,
+            );
             let cursor = super::sparql::parse_cache::query_execution_cached(
                 snapshot,
                 &query,
@@ -513,6 +542,19 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
             let algorithmic = cursor.uses_algorithms();
             let kind = cursor.kind();
             let fmt = ResolvedFormat::new(kind, formats.check(kind)?);
+            let receipt = draft.map(|draft| {
+                draft.open(
+                    &open_ds,
+                    inferences,
+                    read_receipt::Opened {
+                        kind,
+                        native: fmt.sparkles_error_plan,
+                        send,
+                        applied: derived.as_deref(),
+                        warning,
+                    },
+                )
+            });
             let control = stream::StreamControl::new(
                 cursor.cancellation_token(),
                 cursor.deadline(),
@@ -534,6 +576,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
                     warning,
                     algorithmic,
                     fmt,
+                    receipt: receipt.clone(),
                     t0,
                     quick_began,
                 },
@@ -542,6 +585,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
                     cursor,
                     seq,
                     fmt,
+                    receipt,
                     keep_plan: sparkles_runtime::otel::wants_plan(t0),
                 },
             })
@@ -553,6 +597,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
                 state.seq,
                 &dataset_id,
                 io.as_deref(),
+                state.receipt.as_ref(),
                 send,
                 &prefix_map,
                 &prefixes,
@@ -625,6 +670,7 @@ pub(super) async fn run_auto_pool(
     } = req;
     let timeout = options.timeout;
     let inferences = QueryInferences::new(&ds, &options);
+    let wants_receipt = read_receipt::wanted(params);
     let send = params.get("send").and_then(|s| s.parse::<usize>().ok());
     let failed_plan_flag = format == SolutionsFormat::Sparkles;
     let prefixes = prefix_map
@@ -659,6 +705,15 @@ pub(super) async fn run_auto_pool(
             #[cfg(all(test, feature = "reasoning"))]
             crate::router_tests::reasoning::change_on_read(&open_ds, false);
             let seq = snap.commit;
+            let draft = read_receipt::Draft::of_query(
+                wants_receipt,
+                &open_ds,
+                &snap,
+                resolved.as_ref(),
+                &query,
+                &options,
+                limit,
+            );
             let cursor = match super::sparql::parse_cache::query_execution_with_plan_cached(
                 snap,
                 &query,
@@ -678,6 +733,19 @@ pub(super) async fn run_auto_pool(
             let algorithmic = cursor.uses_algorithms();
             let kind = cursor.kind();
             let fmt = ResolvedFormat::new(kind, formats.check(kind)?);
+            let receipt = draft.map(|draft| {
+                draft.open(
+                    &open_ds,
+                    inferences,
+                    read_receipt::Opened {
+                        kind,
+                        native: fmt.sparkles_error_plan,
+                        send,
+                        applied: derived.as_deref(),
+                        warning,
+                    },
+                )
+            });
             let control = stream::StreamControl::new(
                 cursor.cancellation_token(),
                 cursor.deadline(),
@@ -699,6 +767,7 @@ pub(super) async fn run_auto_pool(
                     warning,
                     algorithmic,
                     fmt,
+                    receipt: receipt.clone(),
                     t0,
                     quick_began: t,
                 },
@@ -707,6 +776,7 @@ pub(super) async fn run_auto_pool(
                     cursor,
                     seq,
                     fmt,
+                    receipt,
                     keep_plan: sparkles_runtime::otel::wants_plan(t0),
                 },
             })
@@ -718,6 +788,7 @@ pub(super) async fn run_auto_pool(
                 state.seq,
                 &dataset_id,
                 io.as_deref(),
+                state.receipt.as_ref(),
                 send,
                 &prefix_map,
                 &prefixes,
@@ -853,6 +924,7 @@ async fn run_in_place_mode(
     } = req;
     let timeout = options.timeout;
     let inferences = QueryInferences::new(&ds, &options);
+    let wants_receipt = read_receipt::wanted(params);
     let send = params.get("send").and_then(|s| s.parse::<usize>().ok());
     let failed_plan_flag = format == SolutionsFormat::Sparkles;
     let dataset_id = ds.store.dataset_id().to_string();
@@ -881,6 +953,15 @@ async fn run_in_place_mode(
         #[cfg(all(test, feature = "reasoning"))]
         crate::router_tests::reasoning::change_on_read(&run_ds, false);
         let seq = snap.commit;
+        let draft = read_receipt::Draft::of_query(
+            wants_receipt,
+            &run_ds,
+            &snap,
+            resolved.as_ref(),
+            &query,
+            &options,
+            limit,
+        );
         let execution = match super::sparql::parse_cache::query_execution_with_plan_cached(
             snap,
             &query,
@@ -911,6 +992,20 @@ async fn run_in_place_mode(
             },
         };
         let fmt = ResolvedFormat::new(kind, selected);
+        let receipt = draft.map(|draft| {
+            draft.open(
+                &run_ds,
+                inferences,
+                read_receipt::Opened {
+                    kind,
+                    native: fmt.sparkles_error_plan,
+                    send,
+                    applied: derived.as_deref(),
+                    warning,
+                },
+            )
+        });
+        let read_receipt = receipt.as_ref().map(|open| open.receipt().clone());
         let control = stream::StreamControl::new(
             execution.cancellation_token(),
             execution.deadline(),
@@ -924,6 +1019,7 @@ async fn run_in_place_mode(
             warning,
             algorithmic,
             fmt,
+            receipt,
             t0,
             quick_began: t,
         };
@@ -939,6 +1035,7 @@ async fn run_in_place_mode(
                     commit: seq,
                     dataset_id: &dataset_id,
                     io: run_io.as_deref(),
+                    read_receipt: read_receipt.as_deref(),
                 });
                 let rows = results::RowCount::new();
                 let options = results::WriteOptions {
@@ -1007,6 +1104,7 @@ async fn run_in_place_mode(
                         commit: seq,
                         dataset_id,
                         io: run_io,
+                        read_receipt,
                     });
                 let opts = CursorWriteOptions {
                     format: meta.fmt.writer,
@@ -1087,6 +1185,7 @@ async fn run_in_place_mode(
                     commit: seq,
                     dataset_id,
                     io: run_io,
+                    read_receipt,
                 });
                 let prefixes = run_prefixes.into_iter().collect::<Vec<(String, String)>>();
                 let opts = CursorWriteOptions {
@@ -1207,6 +1306,7 @@ async fn run_in_place_mode(
             };
             let deferred = DeferredReport::default();
             deferred.producer_done(report);
+            let receipt = meta.receipt.as_ref().and_then(|r| r.header(Some(&stats)));
             let mut response = build_cursor_headers(
                 &ds,
                 params,
@@ -1218,6 +1318,7 @@ async fn run_in_place_mode(
                 meta.warning,
                 meta.fmt.content_type,
                 stats.describe_truncated,
+                receipt,
                 Body::from(body),
             );
             response.extensions_mut().insert(deferred);
@@ -1385,6 +1486,7 @@ async fn run_in_place_mode(
                     io,
                     timeout,
                     inferences,
+                    receipt: meta.receipt,
                     t0: meta.t0,
                     quick: Some((quick_key, meta.quick_began)),
                 },
@@ -1426,6 +1528,7 @@ pub(super) async fn serve(
         io,
         timeout,
         inferences,
+        receipt,
         t0,
         quick,
     } = serve;
@@ -1435,6 +1538,7 @@ pub(super) async fn serve(
     let algorithmic = cursor.uses_algorithms();
     let kind = cursor.kind();
     let write_fmt = fmt;
+    let write_receipt = receipt.clone();
     let prefixes = prefix_map
         .iter()
         .map(|(a, b)| (a.clone(), b.clone()))
@@ -1478,6 +1582,7 @@ pub(super) async fn serve(
                 seq,
                 &dataset_id,
                 io.as_deref(),
+                write_receipt.as_ref(),
                 send,
                 &prefix_map,
                 &prefixes,
@@ -1515,6 +1620,7 @@ pub(super) async fn serve(
             warning,
             algorithmic,
             fmt,
+            receipt,
             t0,
             quick_began,
         },

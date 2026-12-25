@@ -1667,6 +1667,21 @@ pub struct NativeJsonMetadata<'a> {
     /// the request asked for the I/O profile (`profile=io`): its report goes into the
     /// metadata, written after the rows
     pub io: Option<&'a crate::ioacct::Profile>,
+    /// the read receipt the request asked for, which the metadata carries with the status
+    /// that the answer's end decided
+    pub read_receipt: Option<&'a crate::read_receipt::ReadReceiptV1>,
+}
+
+impl NativeJsonMetadata<'_> {
+    /// The receipt of an answer that ended `truncated`, `partial` or neither.
+    fn settled_receipt(
+        &self,
+        truncated: bool,
+        partial: bool,
+    ) -> Option<crate::read_receipt::ReadReceiptV1> {
+        self.read_receipt
+            .map(|receipt| receipt.clone().settled(truncated, partial))
+    }
 }
 
 /// Write the rich native result without building an intermediate JSON document.
@@ -1810,6 +1825,10 @@ impl Serialize for NativeJson<'_> {
                     .as_ref()
                     .and_then(|m| m.io)
                     .map(|p| p.report()),
+                read_receipt: self
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.settled_receipt(r.cut_at(self.n), r.is_partial())),
             },
         )?;
         map.end()
@@ -1831,6 +1850,8 @@ struct NativeMeta<'a> {
     dataset_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     io: Option<crate::ioacct::IoReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_receipt: Option<crate::read_receipt::ReadReceiptV1>,
 }
 
 #[derive(Serialize)]

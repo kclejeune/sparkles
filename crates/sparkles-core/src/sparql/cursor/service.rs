@@ -723,6 +723,7 @@ impl<'a> Service<'a> {
         if is_non_suppressible(&err) {
             return Err(err);
         }
+        ctx.note_partial();
         ctx.check_output_rows(1)?;
         let mut unit = Buffer::new(ctx, &self.vars, 1)?;
         let row = vec![Id::UNDEF; self.vars.len()];

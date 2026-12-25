@@ -505,7 +505,7 @@
         }
       },
       "receipt": {
-        "description": "Add a commit receipt to the body.",
+        "description": "A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header.",
         "in": "query",
         "name": "receipt",
         "schema": {
@@ -966,6 +966,12 @@
               ],
               "type": "string"
             }
+          },
+          "Sparkles-Read-Receipt": {
+            "description": "A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change.",
+            "schema": {
+              "type": "string"
+            }
           }
         }
       },
@@ -1148,6 +1154,12 @@
           },
           "Sparkles-Query-Id": {
             "description": "ID for inspection and cancellation. Usually X-Request-Id, with a fresh ID for anonymous queries and concurrent reuse in the same scope.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          "Sparkles-Read-Receipt": {
+            "description": "A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change.",
             "schema": {
               "type": "string"
             }
@@ -27510,7 +27522,7 @@
         "type": "object"
       },
       "ReadReceiptV1": {
-        "description": "What a read answered from. No operation returns it yet. Later releases add optional members only, so a reader ignores members it does not know and refuses a `version` it does not know. An absent member is left out and never null.",
+        "description": "What a read answered from. A SPARQL query and a Graph Store read return it when the request has `receipt=true`. Later releases add optional members only, so a reader ignores members it does not know and refuses a `version` it does not know. An absent member is left out and never null.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#read-receipts"
         },
@@ -34149,6 +34161,10 @@
                     "$ref": "#/components/schemas/CursorPlan"
                   }
                 ]
+              },
+              "readReceipt": {
+                "$ref": "#/components/schemas/ReadReceiptV1",
+                "description": "Present when the request has `receipt=true`. It is written after the rows, so its completion status covers the whole answer."
               },
               "rowsProduced": {
                 "type": "integer"
@@ -78138,6 +78154,9 @@
             "$ref": "#/components/parameters/send"
           },
           {
+            "$ref": "#/components/parameters/receipt"
+          },
+          {
             "$ref": "#/components/parameters/execution"
           },
           {
@@ -78868,6 +78887,12 @@
               },
               "Sparkles-Dataset-Id": {
                 "description": "The dataset id.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Read-Receipt": {
+                "description": "A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change.",
                 "schema": {
                   "type": "string"
                 }
@@ -80329,6 +80354,9 @@
             "$ref": "#/components/parameters/reasoning"
           },
           {
+            "$ref": "#/components/parameters/receipt"
+          },
+          {
             "$ref": "#/components/parameters/ifMatch"
           },
           {
@@ -80437,6 +80465,9 @@
           },
           {
             "$ref": "#/components/parameters/reasoning"
+          },
+          {
+            "$ref": "#/components/parameters/receipt"
           },
           {
             "$ref": "#/components/parameters/ifMatch"
@@ -81619,6 +81650,9 @@
             "$ref": "#/components/parameters/reasoning"
           },
           {
+            "$ref": "#/components/parameters/receipt"
+          },
+          {
             "$ref": "#/components/parameters/ifMatch"
           },
           {
@@ -81727,6 +81761,9 @@
           },
           {
             "$ref": "#/components/parameters/reasoning"
+          },
+          {
+            "$ref": "#/components/parameters/receipt"
           },
           {
             "$ref": "#/components/parameters/ifMatch"
@@ -84864,6 +84901,12 @@
                 "schema": {
                   "type": "integer"
                 }
+              },
+              "Sparkles-Read-Receipt": {
+                "description": "A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change.",
+                "schema": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -85018,6 +85061,9 @@
           },
           {
             "$ref": "#/components/parameters/send"
+          },
+          {
+            "$ref": "#/components/parameters/receipt"
           },
           {
             "$ref": "#/components/parameters/execution"
@@ -85184,6 +85230,9 @@
           },
           {
             "$ref": "#/components/parameters/send"
+          },
+          {
+            "$ref": "#/components/parameters/receipt"
           },
           {
             "$ref": "#/components/parameters/execution"
@@ -86048,6 +86097,9 @@
             "$ref": "#/components/parameters/send"
           },
           {
+            "$ref": "#/components/parameters/receipt"
+          },
+          {
             "$ref": "#/components/parameters/execution"
           },
           {
@@ -86212,6 +86264,9 @@
           },
           {
             "$ref": "#/components/parameters/send"
+          },
+          {
+            "$ref": "#/components/parameters/receipt"
           },
           {
             "$ref": "#/components/parameters/execution"
@@ -88404,6 +88459,9 @@
             "$ref": "#/components/parameters/reasoning"
           },
           {
+            "$ref": "#/components/parameters/receipt"
+          },
+          {
             "$ref": "#/components/parameters/ifMatch"
           },
           {
@@ -88509,6 +88567,9 @@
           },
           {
             "$ref": "#/components/parameters/reasoning"
+          },
+          {
+            "$ref": "#/components/parameters/receipt"
           },
           {
             "$ref": "#/components/parameters/ifMatch"

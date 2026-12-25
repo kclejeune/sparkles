@@ -1967,6 +1967,7 @@ fn failed(
     if !rl.silent || ctx.outbound_budget.remaining_time().is_zero() {
         return Err(e);
     }
+    ctx.note_partial();
     for i in chunk {
         inputs[*i].rows = Some(unit());
     }

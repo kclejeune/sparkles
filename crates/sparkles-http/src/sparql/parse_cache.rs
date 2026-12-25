@@ -439,6 +439,17 @@ fn get_or_parse_for_http(
     Ok(Some((parsed, parse_ms)))
 }
 
+/// The algebra of `query` for `opts`, which a request's own parse then finds in the
+/// cache. It leaves the list bindings out.
+pub(crate) fn parsed(query: &str, opts: &QueryOptions) -> sparkles::Result<Arc<ParsedQuery>> {
+    PARSE_CACHE.get_or_parse(
+        query,
+        opts.base_iri.as_deref(),
+        &opts.prefixes,
+        DEFAULT_SYNTAX_FLAGS,
+    )
+}
+
 /// [`sparkles::sparql::query_with_plan`] using the bounded HTTP parsed-algebra cache.
 #[cfg(test)]
 pub(crate) fn query_with_plan_cached(

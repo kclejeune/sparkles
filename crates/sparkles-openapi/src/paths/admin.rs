@@ -844,19 +844,24 @@ pub(super) fn queries(p: &mut Paths) {
                 );
                 cm.insert("application/rdf-patch".into(), text());
             }
-            let headers = commit_headers().extra("Sparkles-Query-Version", ver_hdr);
+            let headers = commit_headers()
+                .extra("Sparkles-Query-Version", ver_hdr)
+                .extra("Sparkles-Read-Receipt", super::read_receipt_header());
             o = o
                 .resp_h("200", "A stored query's results, or a stored update's statistics with a receipt or a dry run's report when asked.", Some(content), headers)
                 .errors(&[400, 403, 404, 405, 408, 409, 412, 413, 415, 422, 507])
                 .pipe(super::write_source);
         } else {
             o = o
-                .param("timeout")
+                .params(&["timeout", "receipt"])
                 .resp_h(
                     "200",
                     "The results.",
                     Some(query_results()),
-                    headers! { "Sparkles-Query-Version": ver_hdr },
+                    headers! {
+                        "Sparkles-Query-Version": ver_hdr,
+                        "Sparkles-Read-Receipt": super::read_receipt_header(),
+                    },
                 )
                 .errors(&[400, 403, 404, 405, 408, 412, 422, 507]);
         }

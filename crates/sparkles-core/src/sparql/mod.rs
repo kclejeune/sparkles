@@ -25,6 +25,7 @@ pub mod describe;
 mod distinct;
 pub mod enhancer;
 mod eqkey;
+pub mod evidence;
 pub mod exec;
 mod exists;
 pub mod expr;
@@ -693,6 +694,16 @@ impl QueryResult {
     /// Whether this query actually called an algorithm.
     pub fn uses_algorithms(&self) -> bool {
         self.inner.ctx.calls_algorithm()
+    }
+
+    /// Whether the first `n` rows or triples are less than the whole answer.
+    fn cut_at(&self, n: usize) -> bool {
+        self.describe_truncated || (self.kind != QueryKind::Ask && n < self.len())
+    }
+
+    /// Whether the answer lacks a source, since a `SERVICE SILENT` call failed.
+    pub fn is_partial(&self) -> bool {
+        self.inner.ctx.is_partial()
     }
 
     /// The C08 warning selected with this result's materialization.

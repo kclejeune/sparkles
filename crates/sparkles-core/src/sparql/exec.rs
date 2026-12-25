@@ -2246,6 +2246,7 @@ pub(super) fn apply_kernel<'ctx>(
                         table
                     }
                     Err(e) if *silent && !super::cursor::is_non_suppressible_service_error(&e) => {
+                        ctx.note_partial();
                         Table::unit()
                     }
                     Err(e) => return Err(e),

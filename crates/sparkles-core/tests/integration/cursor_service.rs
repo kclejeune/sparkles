@@ -488,6 +488,12 @@ fn failures_end_the_stream_and_silent_runs_natively() {
         assert!(svc.full_input_before_output && svc.growing_state && svc.reason.is_some());
     }
 
+    // The statistics say that the answer lacks its source, once the call has failed.
+    let mut cursor = select_cursor(snap.clone(), &silent_broken, &opts(), &strict(1)).unwrap();
+    assert!(!cursor.stats().partial);
+    while cursor.next_batch().unwrap().is_some() {}
+    assert!(cursor.stats().partial && !cursor.stats().truncated());
+
     // A clean 0-row SILENT SERVICE emits 0 rows (not an empty solution).
     let empty_ep = Endpoint::start(answer(0));
     let silent_empty = format!(

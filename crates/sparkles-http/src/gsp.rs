@@ -383,6 +383,7 @@ pub(super) async fn gsp_on(
             };
             opts.union_default_graph = Some(false);
             opts.graphs = view.clone();
+            let wants_receipt = read_receipt::wanted(&params);
             let hidden = |v: &Option<Arc<sparkles::access::GraphAccess>>, t: &Target| match (v, t) {
                 (Some(v), Target::Default) => !v.read.default_graph(),
                 (Some(v), Target::Named(iri)) => !v.read.allows_iri(iri),
@@ -404,7 +405,7 @@ pub(super) async fn gsp_on(
             }
             let policy = export::requested_policy(st.license_policy, &headers);
             let (cancel, cancel_guard) = cancel_on_drop();
-            let (snap, what, resolved, view, prepared, warning, opts) = blocking({
+            let (snap, what, resolved, view, prepared, warning, opts, receipt) = blocking({
                 let st = st.clone();
                 let ds = ds.clone();
                 let read_view = view.clone();
@@ -502,13 +503,29 @@ pub(super) async fn gsp_on(
                     )?;
                     let warning = export::http(policy, blocked, "graph-store")?;
                     drop(includes);
+                    let receipt = wants_receipt.then(|| {
+                        let inferred = match &target {
+                            Target::Default => false,
+                            Target::Named(iri) => iri == sparkles::store::INFERRED_GRAPH,
+                            Target::Union | Target::Dataset => true,
+                        };
+                        read_receipt::of_export(
+                            &ds,
+                            &snap,
+                            resolved.as_ref(),
+                            inferred,
+                            &opts,
+                            view.as_deref(),
+                            st.limits.max_export_bytes,
+                        )
+                    });
                     // The cursor binds and masks the same original snapshot.
                     let (snap, prepared) = if opts.rdfs.is_some() {
                         (original, None)
                     } else {
                         (snap, prepared)
                     };
-                    Ok((snap, what, resolved, view, prepared, warning, opts))
+                    Ok((snap, what, resolved, view, prepared, warning, opts, receipt))
                 }
             })
             .await?;
@@ -532,7 +549,8 @@ pub(super) async fn gsp_on(
                 conditional::etag(id, seq, fmt.file_extension())
             };
             let negotiated = format_param(&params).is_none();
-            let resp = match conditional::check_read(&headers, id, seq, &tag)? {
+            let receipt = receipt.as_ref().and_then(read_receipt::header_value);
+            let mut resp = match conditional::check_read(&headers, id, seq, &tag)? {
                 conditional::ReadOutcome::NotModified => conditional::not_modified(&tag),
                 conditional::ReadOutcome::Send if head => ct.into_response(),
                 conditional::ReadOutcome::Send => {
@@ -559,6 +577,10 @@ pub(super) async fn gsp_on(
                     response
                 }
             };
+            if let Some(receipt) = receipt.filter(|_| resp.status() == StatusCode::OK) {
+                resp.headers_mut()
+                    .insert(read_receipt::SPARKLES_READ_RECEIPT, receipt);
+            }
             let mut resp = with_commit(conditional::with_etag(resp, &tag, negotiated), &ds, seq);
             resp.headers_mut().append(
                 header::VARY,

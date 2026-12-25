@@ -511,12 +511,41 @@ impl ReadReceiptV1 {
             signature: None,
         }
     }
+
+    /// The receipt of an answer that has ended without an error, with the status that its
+    /// end decided. `partial` takes precedence over `truncated`.
+    pub fn settled(mut self, truncated: bool, partial: bool) -> ReadReceiptV1 {
+        self.completion_status = match (partial, truncated) {
+            (true, _) => CompletionStatus::Partial,
+            (false, true) => CompletionStatus::Truncated,
+            (false, false) => CompletionStatus::Complete,
+        };
+        self
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value as J, json};
+
+    #[test]
+    fn a_settled_receipt_names_the_first_reason() {
+        let open = ReadReceiptV1::new(
+            "uni",
+            "main",
+            3,
+            EvidenceSource::Asserted,
+            EffectiveReasoning::none(),
+            CompletionStatus::Complete,
+        );
+        let status =
+            |truncated, partial| open.clone().settled(truncated, partial).completion_status;
+        assert_eq!(status(false, false), CompletionStatus::Complete);
+        assert_eq!(status(true, false), CompletionStatus::Truncated);
+        assert_eq!(status(false, true), CompletionStatus::Partial);
+        assert_eq!(status(true, true), CompletionStatus::Partial);
+    }
 
     fn minimal() -> J {
         json!({

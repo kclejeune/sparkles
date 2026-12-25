@@ -40,6 +40,8 @@ mod ontology;
 mod overview;
 mod paths;
 mod proxy;
+#[cfg(feature = "reasoning")]
+mod read_receipt;
 mod refused;
 mod rename;
 mod sessions;

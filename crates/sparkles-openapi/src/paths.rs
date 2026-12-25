@@ -95,6 +95,13 @@ pub(super) fn commit_headers() -> J {
     }
 }
 
+/// The receipt of a read whose format has no member for it.
+pub(super) fn read_receipt_header() -> J {
+    hdr_str(
+        "A `ReadReceiptV1` as JSON in ASCII, when the request has `receipt=true` and the format is not Sparkles JSON. It is left out of a streamed answer that a row limit or a failed `SERVICE SILENT` call could still change.",
+    )
+}
+
 /// The parameters of a SPARQL query beyond `query`.
 fn query_params(o: Op) -> Op {
     o.q_bool("rdfs", "Set false to omit RDFS on read, including DESCRIBE results.").q_str("provenance","Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.").params(&[
@@ -108,6 +115,7 @@ fn query_params(o: Op) -> Op {
         "at",
         "branch",
         "send",
+        "receipt",
         "execution",
         "profile",
         "nocache",
@@ -296,6 +304,7 @@ pub(super) fn shared_responses() -> Map<String, J> {
         "ID for inspection and cancellation. Usually X-Request-Id, with a fresh ID for anonymous queries and concurrent reuse in the same scope.",
         string(),
     );
+    query_headers["Sparkles-Read-Receipt"] = read_receipt_header();
     m.insert("QueryResults".into(), props! {
         "description": "The results, negotiated with `Accept` or `format`: results for SELECT and ASK, RDF for CONSTRUCT and DESCRIBE.".into(),
         "headers": query_headers,
@@ -309,6 +318,7 @@ pub(super) fn shared_responses() -> Map<String, J> {
                 "ETag" => "A weak tag naming the commit and the serialization.",
                 "Sparkles-Commit": hdr("The commit read.", int()),
                 "Sparkles-License-Warning": license_warning(),
+                "Sparkles-Read-Receipt": read_receipt_header(),
             },
             "content": rdf(),
         },
@@ -428,6 +438,7 @@ fn graph_store(p: &mut Paths, route: &'static str, prefix: &str, methods: &[Meth
                 "format",
                 "at",
                 "reasoning",
+                "receipt",
                 "ifMatch",
                 "ifNoneMatch",
                 "acceptDatetime",
@@ -631,7 +642,7 @@ fn protocol(p: &mut Paths) {
                 "application/json",
                 props! { "schema": any_of([sref("UpdateResult"), sref("WriteCount"), sref("PatchResult"), sref("Receipt"), sref("DryRunReport"), sref("DryRunEstimate")]) },
             )),
-            commit_headers(),
+            commit_headers().extra("Sparkles-Read-Receipt", read_receipt_header()),
         )
         .resp("201", "A graph was created.", None)
         .errors(&[400, 408, 412, 413, 415, 422, 507])

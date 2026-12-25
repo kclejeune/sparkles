@@ -36,6 +36,7 @@ pub struct OwnedNativeJsonMetadata {
     pub commit: u64,
     pub dataset_id: String,
     pub io: Option<Arc<crate::ioacct::Profile>>,
+    pub read_receipt: Option<Arc<crate::read_receipt::ReadReceiptV1>>,
 }
 
 impl OwnedNativeJsonMetadata {
@@ -44,6 +45,7 @@ impl OwnedNativeJsonMetadata {
             commit: self.commit,
             dataset_id: &self.dataset_id,
             io: self.io.as_deref(),
+            read_receipt: self.read_receipt.as_deref(),
         }
     }
 }
