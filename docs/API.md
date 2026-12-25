@@ -877,7 +877,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | DELETE | `/$/running/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
 | GET    | `/$/tasks`                   | `[Task]` |
 | GET    | `/$/tasks/{id}`              | `Task` |
-| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, the evaluation of a view, an archive export, a vector projection, or a backfill or search of the data quality history. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset, or on the branch when the task works on a single branch, `read` on the whole dataset or branch for a `vector-projection`, `read` on the branch for a search for introducing commits, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) or a stored mapping run may also cancel it. |
+| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, the evaluation of a view, an archive export, a vector projection, or a backfill or search of the data quality history. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset, or on the branch when the task works on a single branch, `read` on the whole dataset or branch for a `vector-projection`, `read` on the branch for a search for introducing commits, or `server-admin` for a server-wide task or one whose branch was renamed or deleted. The caller that started a background view-only algorithm run (`algo-view`) or a stored mapping run may also cancel it. |
 | POST   | `/$/cache/clear/{ds}`        | *Extension (no Fuseki equivalent).* Drops the dataset's cached query results and its cached remote SERVICE results ([SERVICE options](#service-options-loop-bulk-and-cache)). Returns `{ "cleared": number /* entries */, "bytes": number, "serviceCleared": number, "serviceBytes": number }`. |
 | GET    | `/$/prefixes/{ds}`           | `{ "prefixes": { "rdf": "http://…#", … } }`: the dataset's effective prefixes, which are the well-known ones, the prefixes the settings file declares and the dataset's own, as the [prefixes kind](#prefixes) computes them. |
 | GET    | `/{ds}/prefixes`             | Modelled on Fuseki's prefixes service. `?prefix=p` returns `{ prefix, uri }`, or `404` if `p` is unbound. `?uri=u` returns `{ uri, prefixes: [...] }`. With neither, the response is `{ prefixes: {...} }` with the stored prefixes only. Declared and well-known prefixes are not listed here, and `?prefix=` and `?uri=` look only at the stored ones. |
@@ -989,9 +989,11 @@ finished ones. An automatic compaction starts only when a slot is free, and neve
 backup task that was started with `?branch=` belongs to that branch. Only callers with
 `read` on the whole branch see it, and `admin` on the branch cancels it. Callers whose
 grants cover `main` alone get `404`. A verification or a restore belongs to the branch that
-its backup was taken of, also when the request names `main`. Only server administrators see
-a task whose branch was renamed or deleted after it started. Readers of the dataset that a
-clone or a restore creates see the task as well.
+its backup was taken of, also when the request names `main`. Readers of the dataset that a
+clone or a restore creates see the task as well, but cancelling it still needs `admin` on
+the source branch. Once a branch was renamed or deleted, only server administrators cancel
+the tasks that started on it, also when a new branch has taken the name. Apart from the
+readers of a created dataset, only they see those tasks.
 
 ### Task progress
 

@@ -2181,6 +2181,98 @@ branches = ["{branch}"]
     release.send(()).unwrap();
 }
 
+/// The readers of the dataset that a restore or a clone creates see its task after the source
+/// branch was replaced. An admin of the new branch of that name does not cancel the work on
+/// the old one.
+#[tokio::test(start_paused = true)]
+async fn a_reused_branch_name_does_not_cancel_the_restore_of_the_old_branch() {
+    let user = |name: &str, branch_level: &str| {
+        format!(
+            r#"
+[[users]]
+name = "{name}"
+password = "{}"
+[[users.grants]]
+dataset = "copy"
+level = "read"
+[[users.grants]]
+dataset = "br"
+level = "{branch_level}"
+branches = ["dev"]
+"#,
+            user_pw(name)
+        )
+    };
+    let s = br_server(&format!(
+        "{}{}
+[[users]]
+name = \"both\"
+password = \"{}\"
+datasets = {{ br = \"admin\", copy = \"admin\" }}
+
+[[users]]
+name = \"operator\"
+password = \"{}\"
+server = [\"server-admin\"]
+",
+        user("devadmin", "admin"),
+        user("devreader", "read"),
+        user_pw("both"),
+        user_pw("operator"),
+    ));
+    let release = hold_tasks(&s);
+    let main = s.state.get("br").unwrap();
+    for kind in ["backup-restore", "clone"] {
+        create_branches(&s.app, &["dev"]).await;
+        let start = || {
+            let dev = s.state.branch_dataset(&main, "dev").unwrap();
+            let scope = sparkles_runtime::state::BranchScope::of(&dev);
+            assert!(scope.is_some());
+            let id = s.state.next_task_id();
+            s.state
+                .start_task_on(id, kind, "br", scope, Some("copy"), true, |_| {
+                    Ok("done".into())
+                })
+        };
+        let (current, old) = (start(), start());
+        let uri = format!("/$/tasks/{}", current.id);
+        for (user, cancelled) in [
+            ("devreader", StatusCode::FORBIDDEN),
+            ("devadmin", StatusCode::ACCEPTED),
+        ] {
+            assert_eq!(
+                task_statuses(&s.app, user, &uri).await,
+                (StatusCode::OK, cancelled),
+                "{kind} as {user}"
+            );
+        }
+        // dev is deleted and listed again under its name
+        let force = sparkles::branch::DeleteOptions {
+            force: true,
+            ..Default::default()
+        };
+        main.store.delete_branch_with("dev", &force).unwrap();
+        create_branches(&s.app, &["dev"]).await;
+        let uri = format!("/$/tasks/{}", old.id);
+        for user in ["devreader", "devadmin", "both"] {
+            assert_eq!(
+                task_statuses(&s.app, user, &uri).await,
+                (StatusCode::OK, StatusCode::FORBIDDEN),
+                "{kind} of the old branch as {user}"
+            );
+        }
+        assert!(!old.cancel.load(Ordering::Acquire), "{kind}");
+        assert_eq!(
+            task_statuses(&s.app, "operator", &uri).await,
+            (StatusCode::OK, StatusCode::ACCEPTED),
+            "{kind} of the old branch as the server admin"
+        );
+        assert_eq!(ended(&s, &old.id).state, "cancelled", "{kind}");
+        main.store.delete_branch_with("dev", &force).unwrap();
+    }
+    release.send(()).unwrap();
+}
+
 /// A task's target is a dataset only when the task creates one. A backup may have the name
 /// of a dataset that others read.
 #[tokio::test(start_paused = true)]

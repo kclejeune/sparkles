@@ -181,6 +181,22 @@ pub fn algo_view_metrics(out: &mut String) {
     algo::view::metrics(out);
 }
 
+/// Whether the branches that task `t` started on are still listed under their names, in
+/// the same dataset. `false` once the dataset or a branch was removed, replaced or
+/// renamed: a grant on the name then covers other data. `true` for a task without
+/// recorded branches.
+fn branches_current(st: &AppState, t: &sparkles_runtime::state::Task) -> bool {
+    t.branches.is_empty()
+        || st.get(&t.dataset).is_some_and(|ds| {
+            Some(ds.store.owner_dataset_id()) == t.dataset_id
+                && t.branches.iter().all(|(b, id)| {
+                    ds.store.branch_incarnation(b).is_ok_and(|(now, epoch)| {
+                        now == *id && t.branch_epoch.is_none_or(|started| started == epoch)
+                    })
+                })
+        })
+}
+
 /// Whether `p` may see task `t`: read on its dataset or the dataset it creates;
 /// `server-admin` for a server-scoped task (no dataset).
 fn task_visible(st: &AppState, p: &Principal, t: &sparkles_runtime::state::Task) -> bool {
@@ -206,15 +222,7 @@ fn task_visible(st: &AppState, p: &Principal, t: &sparkles_runtime::state::Task)
         if creates_seen {
             return true;
         }
-        let same = st.get(&t.dataset).is_some_and(|ds| {
-            Some(ds.store.owner_dataset_id()) == t.dataset_id
-                && t.branches.iter().all(|(b, id)| {
-                    ds.store.branch_incarnation(b).is_ok_and(|(now, epoch)| {
-                        now == *id && t.branch_epoch.is_none_or(|started| started == epoch)
-                    })
-                })
-        });
-        if !same {
+        if !branches_current(st, t) {
             return p.has(sparkles_runtime::auth::ServerPerm::ServerAdmin);
         }
         // the caller that started a mapping run follows it with the grants it ran with,
@@ -272,7 +280,7 @@ pub(super) async fn get_task(
 
 /// `DELETE /$/tasks/{id}`: cancel a task. Needs `admin` on the task's dataset, or on its
 /// branch for one that works on a single branch (`server-admin`
-/// for a server-scoped task), or for a background view-only algorithm run or a stored
+/// for a server-scoped task or one whose branch was replaced or renamed), or for a background view-only algorithm run or a stored
 /// mapping run, to be the caller that started it. `202` with the task when it accepted,
 /// `409 not-cancellable` when it does not accept cancellation or has finished.
 pub(super) async fn cancel_task(
@@ -294,7 +302,11 @@ pub(super) async fn cancel_task(
     let on_one_branch = t.branches.len() == 1
         || t.kind == sparkles_runtime::state::EXPORT_TASK
         || t.kind == "backfill";
-    let allowed = if t.dataset.is_empty() {
+    // Readers of the dataset that a clone or a restore creates see its task whatever became
+    // of the source branch, so being visible does not say that the names of the branches
+    // still stand for the branches the task started on.
+    let server_only = t.dataset.is_empty() || !branches_current(&st, &t);
+    let allowed = if server_only {
         p.has(sparkles_runtime::auth::ServerPerm::ServerAdmin)
     } else if matches!(
         t.kind.as_str(),
@@ -306,13 +318,11 @@ pub(super) async fn cancel_task(
         // them visible
         true
     } else if t.kind == mappings::TASK {
-        // Visibility already checked that this is the same branch incarnation.
         // Fail closed if a mapping task does not identify exactly one branch.
         mappings::started_task(&p, &t)
             || matches!(t.branches.as_slice(), [(branch, _)]
                 if p.can(&sparkles_runtime::auth::on_branch(&t.dataset, branch), Level::Admin))
     } else if on_one_branch {
-        // Visibility already checked that this is the same branch incarnation.
         // Fail closed if such a task does not identify exactly one branch.
         matches!(t.branches.as_slice(), [(branch, _)]
             if p.can(&sparkles_runtime::auth::on_branch(&t.dataset, branch), Level::Admin))
@@ -327,7 +337,7 @@ pub(super) async fn cancel_task(
                 && !p.restricted(&t.dataset))
     };
     if !allowed {
-        let msg = if t.dataset.is_empty() {
+        let msg = if server_only {
             "server-admin permission required".to_string()
         } else {
             match t.branches.as_slice() {
