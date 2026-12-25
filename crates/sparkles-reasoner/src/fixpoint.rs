@@ -139,7 +139,9 @@ fn budget_failure_to_core(e: crate::budget::BudgetFailure, requested: u64) -> sp
     }
     let limit = match e {
         crate::budget::BudgetFailure::Local(m) => m.limit as u64,
-        crate::budget::BudgetFailure::Parent { .. } => 0,
+        crate::budget::BudgetFailure::Parent { .. } | crate::budget::BudgetFailure::Capacity(_) => {
+            0
+        }
     };
     sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
         kind: sparkles_core::BudgetKind::Memory,

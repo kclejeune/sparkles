@@ -472,6 +472,71 @@ fn f16_estimates_follow_the_new_base() {
     );
 }
 
+/// The last row ids are given out and the next fact is refused, before anything is added
+/// or prepared, on each path that adds facts.
+#[test]
+fn exhausted_row_ids_are_refused_before_a_fact_is_added() {
+    let budget = Budget::unlimited();
+    let near_the_end = || {
+        let mut g = Graph::try_with_capacity(0, &budget).unwrap();
+        g.tier.set_offset(u32::MAX - 3);
+        g
+    };
+    let facts: Vec<Triple> = (0..4).map(|i| [i, 27, i + 1]).collect();
+    let exhausted = |e: anyhow::Error| {
+        assert!(e.to_string().contains("row id space exhausted"), "{e:#}");
+        assert!(!e.is::<crate::MemoryLimitExceeded>());
+    };
+    let full = |g: &Graph| {
+        assert_eq!((g.len(), g.live()), (u32::MAX, 3));
+        assert_eq!(
+            rows(g.cands(None, Some(27), None, 0, u32::MAX)),
+            [u32::MAX - 3, u32::MAX - 2, u32::MAX - 1]
+        );
+    };
+
+    for strict in [true, false] {
+        let mut g = near_the_end();
+        assert_eq!(
+            g.add_batch_with(facts[..3].iter().copied(), strict)
+                .unwrap(),
+            3
+        );
+        full(&g);
+        // a fact the graph holds needs no id
+        assert_eq!(g.add_batch_with([facts[1]], strict).unwrap(), 0);
+        exhausted(g.add_batch_with([facts[3]], strict).unwrap_err().into());
+        full(&g);
+    }
+
+    let mut g = near_the_end();
+    let used = budget.used();
+    let mut check = || anyhow::Ok(());
+    exhausted(
+        g.prepare_batch(&facts, None, None, "", &mut check)
+            .err()
+            .unwrap(),
+    );
+    assert_eq!((g.derived_len(), budget.used()), (0, used));
+    let batch = g
+        .prepare_batch(&facts[..3], None, None, "", &mut check)
+        .unwrap();
+    g.commit_batch(&facts[..3], batch);
+    full(&g);
+    exhausted(
+        g.prepare_batch(&facts[3..], None, None, "", &mut check)
+            .err()
+            .unwrap(),
+    );
+
+    let mut g = near_the_end();
+    exhausted(
+        g.append_unique_unindexed(&facts, Held::new(&budget))
+            .unwrap_err(),
+    );
+    assert_eq!(g.derived_len(), 0);
+}
+
 /// The base tier takes one id whatever its size, and the counts the estimates read hold
 /// its facts all the same, before and after the base is replaced.
 #[test]

@@ -39,7 +39,7 @@ pub(crate) mod run;
 
 use crate::budget::{BudgetFailure, Held, Meter, table_bytes};
 use compact::Batch;
-use ids::IdList;
+use ids::{CHECK_EVERY, IdList};
 use order::Order;
 use rayon::prelude::*;
 use run::Run;
@@ -90,6 +90,10 @@ enum Part<'a> {
     /// ids of a run, filtered by the range when the flag is set
     Ids(&'a [u32], bool),
     Range(u32, u32),
+    /// the ids of a relation in `[lo, hi)`, read from its segments as they are visited, so
+    /// that a list of many segments takes no more room here than one. It is empty only
+    /// when `lo == hi`.
+    List(&'a IdList, u32, u32),
 }
 
 impl<'a> Cands<'a> {
@@ -129,10 +133,18 @@ impl<'a> Cands<'a> {
         }
     }
 
-    /// Add a piece of a relation's ids, all of which the range admits.
+    /// Add a relation's ids in the range as one piece, which needs no heap however many
+    /// segments they are in.
     #[inline]
-    fn push_batch(&mut self, b: Batch<'a>) {
-        self.add(Part::of(b));
+    fn push_list(&mut self, ids: &'a IdList) {
+        let mut pieces = ids.pieces(self.lo, self.hi);
+        if let Some(b) = pieces.next() {
+            self.parts.push(if pieces.next().is_none() {
+                Part::of(b)
+            } else {
+                Part::List(ids, self.lo, self.hi)
+            });
+        }
     }
 
     /// Add a piece, pre-admitting any `SmallVec` heap spill into `held` before allocating
@@ -145,28 +157,7 @@ impl<'a> Cands<'a> {
         held: &mut Held,
         charged: &mut usize,
     ) -> Result<(), BudgetFailure> {
-        self.try_add_charged(Part::Ids(ids, filtered), held, charged)
-    }
-
-    /// [`push_batch`](Self::push_batch), charged like
-    /// [`try_push_ids_charged`](Self::try_push_ids_charged).
-    #[inline]
-    fn try_push_batch_charged(
-        &mut self,
-        b: Batch<'a>,
-        held: &mut Held,
-        charged: &mut usize,
-    ) -> Result<(), BudgetFailure> {
-        self.try_add_charged(Part::of(b), held, charged)
-    }
-
-    fn try_add_charged(
-        &mut self,
-        p: Part<'a>,
-        held: &mut Held,
-        charged: &mut usize,
-    ) -> Result<(), BudgetFailure> {
-        if p.len() == 0 {
+        if ids.is_empty() {
             return Ok(());
         }
         if self.parts.len() == self.parts.capacity() {
@@ -187,20 +178,14 @@ impl<'a> Cands<'a> {
                 *charged = actual;
             }
         }
-        self.parts.push(p);
+        self.parts.push(Part::Ids(ids, filtered));
         Ok(())
     }
 
     /// The ids visited at most.
     #[inline]
     pub fn len(&self) -> usize {
-        self.parts
-            .iter()
-            .map(|p| match p {
-                Part::Ids(s, _) => s.len(),
-                Part::Range(a, b) => (b - a) as usize,
-            })
-            .sum()
+        self.parts.iter().map(Part::len).sum()
     }
 
     #[inline]
@@ -255,25 +240,24 @@ impl<'a> Cands<'a> {
         };
         let len: usize = parts.iter().map(Part::len).sum();
         let step = len.div_ceil(n).max(1);
-        (0..len)
-            .step_by(step)
-            .filter_map(|k| Self::nth(&parts, k))
-            .collect()
-    }
-
-    /// Candidate `k` in order, of pieces that the range does not filter.
-    fn nth(parts: &[Part<'a>], mut k: usize) -> Option<u32> {
-        for p in parts {
-            let n = p.len();
-            if k < n {
-                return Some(match *p {
-                    Part::Ids(s, _) => s[k],
-                    Part::Range(a, _) => a + k as u32,
-                });
+        let mut out = Vec::with_capacity(len.div_ceil(step));
+        // the candidates before the next one to take, counted from the next piece on
+        let mut skip = 0;
+        let mut take = |b: Batch<'_>| {
+            while skip < b.len() {
+                out.push(b.get(skip));
+                skip += step;
             }
-            k -= n;
+            skip -= b.len();
+        };
+        for p in &parts {
+            match *p {
+                Part::Ids(s, _) => take(Batch::Ids(s)),
+                Part::Range(a, b) => take(Batch::Range(a, b)),
+                Part::List(l, lo, hi) => l.pieces(lo, hi).for_each(&mut take),
+            }
         }
-        None
+        out
     }
 
     /// The ids, in order.
@@ -284,6 +268,7 @@ impl<'a> Cands<'a> {
             Part::Ids(s, false) => Iter::Ids(s.iter()),
             Part::Ids(s, true) => Iter::Filtered(s.iter(), lo, hi),
             Part::Range(a, b) => Iter::Range(a..b),
+            Part::List(l, lo, hi) => Iter::List(l.pieces(lo, hi), Batch::Range(0, 0)),
         })
     }
 
@@ -313,6 +298,17 @@ impl<'a> Cands<'a> {
                 Part::Range(a, b) => {
                     for id in a..b {
                         if !f(id) {
+                            return false;
+                        }
+                    }
+                }
+                Part::List(l, lo, hi) => {
+                    for b in l.pieces(lo, hi) {
+                        let go = match b {
+                            Batch::Range(a, b) => (a..b).all(&mut f),
+                            Batch::Ids(s) => s.iter().all(|&id| f(id)),
+                        };
+                        if !go {
                             return false;
                         }
                     }
@@ -357,7 +353,7 @@ impl<'a> Cands<'a> {
                     ));
                     room = n;
                 }
-                if b.len() == 0 {
+                if b.is_empty() {
                     break;
                 }
                 p = b;
@@ -370,7 +366,7 @@ impl<'a> Cands<'a> {
     }
 
     fn add(&mut self, p: Part<'a>) {
-        if p.len() > 0 {
+        if !p.is_empty() {
             self.parts.push(p);
         }
     }
@@ -382,6 +378,8 @@ impl<'a> Cands<'a> {
             cands: self,
             part: 0,
             pos: 0,
+            piece: Batch::Range(0, 0),
+            from: 0,
         }
     }
 }
@@ -391,6 +389,9 @@ pub(crate) struct CandsCursor<'a> {
     cands: Cands<'a>,
     part: usize,
     pos: usize,
+    /// what is left of the current piece of a [`Part::List`], and the id after the piece
+    piece: Batch<'a>,
+    from: u32,
 }
 
 impl<'a> CandsCursor<'a> {
@@ -431,6 +432,17 @@ impl<'a> CandsCursor<'a> {
                         return Some(cur);
                     }
                 }
+                Part::List(l, lo, hi) => {
+                    if let Some(id) = self.piece.pop_front() {
+                        return Some(id);
+                    }
+                    if let Some(b) = l.pieces(self.from.max(lo), hi).next() {
+                        self.from = b.get(b.len() - 1) + 1;
+                        self.piece = b;
+                        continue;
+                    }
+                    self.from = 0;
+                }
             }
             self.part += 1;
             self.pos = 0;
@@ -452,17 +464,36 @@ impl<'a> Part<'a> {
         match self {
             Part::Ids(s, _) => s.len(),
             Part::Range(a, b) => (b - a) as usize,
+            Part::List(l, lo, hi) => l.count(*lo, *hi),
+        }
+    }
+
+    /// Whether there is no id, without a count of them.
+    fn is_empty(&self) -> bool {
+        match self {
+            Part::Ids(s, _) => s.is_empty(),
+            Part::Range(a, b) | Part::List(_, a, b) => a == b,
         }
     }
 
     fn split_at(self, n: usize) -> (Part<'a>, Part<'a>) {
-        let n = n.min(self.len());
         match self {
             Part::Ids(s, f) => {
-                let (a, b) = s.split_at(n);
+                let (a, b) = s.split_at(n.min(s.len()));
                 (Part::Ids(a, f), Part::Ids(b, f))
             }
-            Part::Range(a, b) => (Part::Range(a, a + n as u32), Part::Range(a + n as u32, b)),
+            Part::Range(a, b) => {
+                let mid = a + n.min((b - a) as usize) as u32;
+                (Part::Range(a, mid), Part::Range(mid, b))
+            }
+            Part::List(l, lo, hi) => {
+                // the first id of the second part, which is empty without one
+                let mid = match n {
+                    0 => lo,
+                    n => l.nth(lo, hi, n).unwrap_or(hi),
+                };
+                (Part::List(l, lo, mid), Part::List(l, mid, hi))
+            }
         }
     }
 }
@@ -471,6 +502,8 @@ enum Iter<'a> {
     Ids(std::slice::Iter<'a, u32>),
     Filtered(std::slice::Iter<'a, u32>, u32, u32),
     Range(std::ops::Range<u32>),
+    /// the pieces left and what is left of the current one
+    List(ids::Pieces<'a>, Batch<'a>),
 }
 
 impl Iterator for Iter<'_> {
@@ -482,6 +515,50 @@ impl Iterator for Iter<'_> {
             Iter::Ids(it) => it.next().copied(),
             Iter::Filtered(it, lo, hi) => it.find(|&&id| id >= *lo && id < *hi).copied(),
             Iter::Range(r) => r.next(),
+            Iter::List(pieces, b) => loop {
+                if let Some(id) = b.pop_front() {
+                    return Some(id);
+                }
+                *b = pieces.next()?;
+            },
+        }
+    }
+}
+
+/// Why new facts were not indexed.
+#[derive(Debug)]
+pub(crate) enum IndexError {
+    Budget(BudgetFailure),
+    /// the run was cancelled or passed its deadline
+    Stopped,
+}
+
+/// [`IndexError::Stopped`] in an [`anyhow::Error`].
+#[derive(Debug, thiserror::Error)]
+#[error("reasoning cancelled")]
+pub(crate) struct IndexStopped;
+
+impl IndexError {
+    /// The error of an indexing that nothing stops.
+    pub fn unstopped(self) -> BudgetFailure {
+        match self {
+            IndexError::Budget(e) => e,
+            IndexError::Stopped => unreachable!("nothing stops this indexing"),
+        }
+    }
+}
+
+impl From<BudgetFailure> for IndexError {
+    fn from(e: BudgetFailure) -> Self {
+        IndexError::Budget(e)
+    }
+}
+
+impl From<IndexError> for anyhow::Error {
+    fn from(e: IndexError) -> Self {
+        match e {
+            IndexError::Budget(e) => e.into(),
+            IndexError::Stopped => IndexStopped.into(),
         }
     }
 }
@@ -511,16 +588,25 @@ impl Rel {
     /// Drop the dead ids from `ids`, noting the largest in
     /// [`dropped_hi`](Self::dropped_hi) and the count in [`dropped`](Self::dropped). The
     /// ids left are `kept`, and the list gets room for `room` more when it is rebuilt
-    /// ([`IdList::retain`]), whose bytes the caller charges first.
-    fn retain_alive(&mut self, kept: usize, room: usize, keep: impl Fn(u32) -> bool) {
+    /// ([`IdList::retain`]), whose bytes the caller charges first. An error of `check`
+    /// drops nothing.
+    fn retain_alive<E>(
+        &mut self,
+        kept: usize,
+        room: usize,
+        keep: impl Fn(u32) -> bool,
+        check: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut hi = self.dropped_hi;
         let mut dropped = self.dropped;
-        self.ids.retain(kept, room, keep, |id| {
+        let note = |id: u32| {
             hi = hi.max(id + 1);
             dropped += 1;
-        });
+        };
+        self.ids.retain(kept, room, keep, note, check)?;
         self.dropped_hi = hi;
         self.dropped = dropped;
+        Ok(())
     }
 }
 
@@ -604,6 +690,19 @@ impl Tier {
     #[inline]
     pub fn len(&self) -> u32 {
         self.offset + self.rows.len() as u32
+    }
+
+    /// Refuse `n` more facts when their ids, or the end of their range, would pass
+    /// `u32::MAX`.
+    #[inline]
+    pub fn admit_ids(&self, n: usize) -> Result<(), BudgetFailure> {
+        let first = self.len();
+        if n <= (u32::MAX - first) as usize {
+            return Ok(());
+        }
+        Err(BudgetFailure::capacity(format!(
+            "derived tier row id space exhausted: {first} + {n} exceeds u32::MAX"
+        )))
     }
 
     /// The facts, dead ones included.
@@ -923,9 +1022,7 @@ impl Tier {
             }
             (None, Some(p), None) => {
                 if let Some(r) = self.rel(p) {
-                    for b in r.ids.pieces(lo, hi) {
-                        c.push_batch(b);
-                    }
+                    c.push_list(&r.ids);
                 }
             }
             (Some(s), None, o) => match (&self.by_s, o, &self.by_o) {
@@ -976,13 +1073,12 @@ impl Tier {
                     .try_probe_charged(o, lo, hi, &key_o, &mut c, held, &mut charged),
                 None => Ok(()),
             },
-            (None, Some(p), None) => match self.rel(p) {
-                Some(r) => r
-                    .ids
-                    .pieces(lo, hi)
-                    .try_for_each(|b| c.try_push_batch_charged(b, held, &mut charged)),
-                None => Ok(()),
-            },
+            (None, Some(p), None) => {
+                if let Some(r) = self.rel(p) {
+                    c.push_list(&r.ids);
+                }
+                Ok(())
+            }
             (Some(s), None, o) => match (&self.by_s, o, &self.by_o) {
                 (Some(m), _, _) => {
                     m.try_probe_charged(s, lo, hi, &key_s, &mut c, held, &mut charged)
@@ -1065,10 +1161,31 @@ impl Tier {
         Ok(())
     }
 
+    /// [`index_new_controlled`](Self::index_new_controlled), which nothing stops.
+    #[cfg(test)]
+    pub fn index_new(&mut self, start: usize, m: &mut Meter<'_>) -> Result<(), BudgetFailure> {
+        self.index_new_controlled(start, m, &|| false)
+            .map_err(IndexError::unstopped)
+    }
+
     /// Index the facts from row index `start` on: compact the runs each of their
     /// relations has below the floor, then append the new facts as one run per order,
-    /// sorted. Growth is charged to `m` (and its strictness) before it is allocated.
-    pub fn index_new(&mut self, start: usize, m: &mut Meter<'_>) -> Result<(), BudgetFailure> {
+    /// sorted. Growth is charged to `m` (and its strictness) before it is allocated. The
+    /// scans of ids and rows ask `stopped` every [`CHECK_EVERY`] of them, and the tasks
+    /// before each relation and order; the tier is unusable after an error.
+    pub fn index_new_controlled(
+        &mut self,
+        start: usize,
+        m: &mut Meter<'_>,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), IndexError> {
+        let check = || {
+            if stopped() {
+                Err(IndexError::Stopped)
+            } else {
+                Ok(())
+            }
+        };
         let n = self.rows.len() - start;
         if n == 0 {
             return Ok(());
@@ -1081,9 +1198,20 @@ impl Tier {
         // a batch of one relation, such as a closure, is an interval of ids and needs no
         // grouping
         let only = self.rows.get(start).ri;
-        let one = nrels == 1 || (start + 1..start + n).all(|i| self.rows.get(i).ri == only);
+        let mut one = true;
+        if nrels > 1 {
+            for i in 0..n {
+                if i.is_multiple_of(CHECK_EVERY) {
+                    check()?;
+                }
+                if self.rows.get(start + i).ri != only {
+                    one = false;
+                    break;
+                }
+            }
+        }
         // the grouped ids, the two counting arrays and the tasks' results
-        let mut scratch = nrels * size_of::<Result<(usize, usize), BudgetFailure>>();
+        let mut scratch = nrels * size_of::<Result<(usize, usize), IndexError>>();
         if !one {
             scratch += n * size_of::<u32>() + 2 * (nrels + 1) * size_of::<usize>();
         }
@@ -1094,8 +1222,11 @@ impl Tier {
             Vec::new()
         } else {
             counts = vec![0usize; nrels + 1];
-            for i in start..self.rows.len() {
-                let r = self.rows.get(i);
+            for i in 0..n {
+                if i.is_multiple_of(CHECK_EVERY) {
+                    check()?;
+                }
+                let r = self.rows.get(start + i);
                 counts[r.ri as usize + 1] += 1;
             }
             for i in 0..nrels {
@@ -1104,6 +1235,9 @@ impl Tier {
             let mut at = counts.clone();
             let mut grouped = vec![0u32; n];
             for j in 0..n {
+                if j.is_multiple_of(CHECK_EVERY) {
+                    check()?;
+                }
                 let r = self.rows.get(start + j);
                 grouped[at[r.ri as usize]] = first + j as u32;
                 at[r.ri as usize] += 1;
@@ -1126,10 +1260,10 @@ impl Tier {
         let key_o = move |id: u32| rows.get((id - off) as usize).o;
         let narrow = rows.packed();
         let (budget, strict) = (m.budget(), m.strict());
-        let (grouped_ref, counts) = (&grouped, &counts);
+        let (grouped_ref, counts_ref) = (&grouped, &counts);
         let new_of = |ri: usize| {
             if !one {
-                Batch::Ids(&grouped_ref[counts[ri]..counts[ri + 1]])
+                Batch::Ids(&grouped_ref[counts_ref[ri]..counts_ref[ri + 1]])
             } else if ri == only as usize {
                 whole
             } else {
@@ -1138,7 +1272,8 @@ impl Tier {
         };
         let t0 = std::time::Instant::now();
         // the bytes the task charged and the entries its compactions rewrote
-        let task = |(ri, rel): (usize, &mut Rel)| -> Result<(usize, usize), BudgetFailure> {
+        let task = |(ri, rel): (usize, &mut Rel)| -> Result<(usize, usize), IndexError> {
+            check()?;
             let mut meter = Meter::new(budget, strict);
             let new = new_of(ri);
             let mut rewrote = 0;
@@ -1148,11 +1283,16 @@ impl Tier {
                 if all {
                     let (mut kept, old) = (0, rel.ids.heap_bytes());
                     if !rel.ids.is_flat() {
-                        kept = rel.ids.iter().filter(|&id| keep(id)).count();
+                        for (i, id) in rel.ids.iter().enumerate() {
+                            if i.is_multiple_of(CHECK_EVERY) {
+                                check()?;
+                            }
+                            kept += usize::from(keep(id));
+                        }
                     }
                     let grow = rel.ids.retain_bytes(kept, 0);
                     meter.add(grow)?;
-                    rel.retain_alive(kept, 0, keep);
+                    rel.retain_alive(kept, 0, keep, check)?;
                     if grow > 0 {
                         meter.sub(old);
                     }
@@ -1185,7 +1325,7 @@ impl Tier {
             }
             Ok((meter.into_bytes(), rewrote))
         };
-        let done: Vec<Result<(usize, usize), BudgetFailure>> = if n < PAR_MIN {
+        let done: Vec<Result<(usize, usize), IndexError>> = if n < PAR_MIN {
             rels.iter_mut().enumerate().map(task).collect()
         } else {
             rels.par_iter_mut().enumerate().map(task).collect()
@@ -1208,10 +1348,11 @@ impl Tier {
         }
         let t_rels = std::time::Instant::now();
         // the orders over the whole tier take the new facts as one run each
-        drop(grouped);
+        drop((grouped, counts));
         m.sub(scratch);
         for (order, subjects) in [(by_s, true), (by_o, false)] {
             let Some(order) = order else { continue };
+            check()?;
             if floor > 0 {
                 let all = order.dead > 0 && order.dead as usize * 4 >= order.len();
                 let (d, w) = if subjects {
@@ -1262,6 +1403,8 @@ impl Tier {
         check: &mut dyn FnMut() -> anyhow::Result<()>,
     ) -> anyhow::Result<PreparedTierBatch> {
         check()?;
+        self.admit_ids(triples.len())
+            .map_err(|e| e.with_context(ctx.into()))?;
         if let Some(r) = max_kill {
             let (grow, _) = self.dead_growth(r);
             commit_held
@@ -1479,9 +1622,12 @@ impl Tier {
         let dead = &self.dead;
         let rel = &mut self.rels[ri];
         if let Some(kept) = batch.ids_kept {
-            rel.retain_alive(kept, IdList::room(triples.len()), |id| {
-                alive_in(dead, (id - off) as usize)
-            });
+            let Ok(()) = rel.retain_alive(
+                kept,
+                IdList::room(triples.len()),
+                |id| alive_in(dead, (id - off) as usize),
+                || Ok::<(), std::convert::Infallible>(()),
+            );
         }
         rel.ids
             .append(Batch::Range(first, first + triples.len() as u32));
@@ -2074,6 +2220,165 @@ mod tests {
             let all = t.count_rows_where(0, end + 1, |p| p == 10);
             let rows = t.facts().filter(|x| x[1] == 10).count();
             assert_eq!(all, rows);
+        }
+    }
+
+    /// A batch of many relations charges its counts until they are freed, through the
+    /// orders over the whole tier, where the peak is.
+    #[test]
+    fn the_counts_of_many_relations_stay_charged() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut t = Tier::new(1);
+            let b = Budget::unlimited();
+            let mut m = Meter::new(&b, true);
+            t.ensure_order(true, &mut m).unwrap();
+            t.ensure_order(false, &mut m).unwrap();
+            // the counts take 64 kB, more than the steps the meters take beyond their needs
+            for i in 0..64_000u64 {
+                t.push([(i * 7919) % 10_007, 10 + i % 8000, i]);
+            }
+            let b = Budget::unlimited();
+            let mut m = Meter::new(&b, true);
+            let (r, heap) = crate::alloc_probe::peak_of(|| t.index_new(0, &mut m));
+            r.unwrap();
+            assert!(heap <= b.peak() + 4096, "heap {heap}, charged {}", b.peak());
+        });
+    }
+
+    /// The ids of a relation in many separate intervals take no heap to read, so a budget
+    /// without room for one more byte admits them, and every way to read them agrees.
+    #[test]
+    fn separated_intervals_are_read_without_allocating() {
+        let mut t = Tier::new(1);
+        let b = Budget::unlimited();
+        let mut m = Meter::new(&b, true);
+        let mut want = Vec::new();
+        for round in 0..9u64 {
+            let start = t.count();
+            // every third batch is short, so lists stand between the intervals
+            let n = if round % 3 == 2 { 7 } else { 1500 };
+            for i in 0..n {
+                want.push(t.len());
+                t.push([i, 10, round]);
+            }
+            t.index_new(start, &mut m).unwrap();
+            let start = t.count();
+            t.push([round, 11, round]);
+            t.index_new(start, &mut m).unwrap();
+        }
+        let end = t.len();
+        assert_eq!(t.rel(10).unwrap().ids.pieces(0, end).count(), 9);
+        let full = Budget::new(Some(0));
+        for (lo, hi) in [(0, end), (2, end - 3), (1600, 4600), (1500, 1503), (5, 5)] {
+            let mut held = Held::new(&full);
+            let ((c, d), heap) = crate::alloc_probe::peak_of(|| {
+                let c = t.cands(None, Some(10), None, lo, hi);
+                let d = t.try_cands_charged(None, Some(10), None, lo, hi, &mut held);
+                (c, d.unwrap())
+            });
+            assert_eq!((heap, d.1, held.bytes()), (0, 0, 0));
+            let want: Vec<u32> = want
+                .iter()
+                .copied()
+                .filter(|&id| id >= lo && id < hi)
+                .collect();
+            assert_eq!((c.len(), c.count()), (want.len(), want.len()));
+            assert_eq!(c.is_empty(), want.is_empty());
+            assert_eq!(ids(c.clone()), want);
+            let mut seen = Vec::new();
+            assert!(c.try_each(|id| {
+                seen.push(id);
+                true
+            }));
+            assert_eq!(seen, want);
+            if want.len() > 20 {
+                let mut left = 20;
+                assert!(!c.try_each(|_| {
+                    left -= 1;
+                    left > 0
+                }));
+                assert_eq!(left, 0);
+            }
+            let mut cursor = d.0.into_cursor();
+            assert_eq!(cursor.spilled_bytes(), 0);
+            assert!(std::iter::from_fn(|| cursor.next()).eq(want.iter().copied()));
+            for n in [1, 9, 1000] {
+                let step = want.len().div_ceil(n).max(1);
+                let spread: Vec<u32> = want.iter().copied().step_by(step).collect();
+                assert_eq!(c.spread(n), spread);
+            }
+            for n in [0, 1, 1499, 1500, 1501, 1507, want.len(), want.len() + 1] {
+                let (a, b) = c.split_at(n);
+                let (x, y) = want.split_at(n.min(want.len()));
+                assert_eq!((a.is_empty(), b.is_empty()), (x.is_empty(), y.is_empty()));
+                assert_eq!(ids(a), x);
+                assert_eq!(ids(b), y);
+            }
+            for n in [64, 1500, 1501, 100_000] {
+                let chunks = c.chunks(n);
+                assert_eq!(chunks.len(), want.len().div_ceil(n));
+                assert!(
+                    chunks
+                        .iter()
+                        .zip(want.chunks(n))
+                        .all(|(a, b)| a.iter().eq(b.iter().copied()))
+                );
+            }
+        }
+    }
+
+    /// The scan that finds a batch of one relation and those of a rebuild stop with their
+    /// run, at whichever check it stops.
+    #[test]
+    fn indexing_stops_at_its_checks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // two intervals of predicate 10, a third of them dead, then a batch of it
+        let build = || {
+            let mut t = Tier::new(1);
+            let b = Budget::unlimited();
+            let mut m = Meter::new(&b, true);
+            for p in [10, 11, 10] {
+                let start = t.count();
+                for i in 0..3000 {
+                    t.push([i, p, start as u64]);
+                }
+                t.index_new(start, &mut m).unwrap();
+            }
+            for id in (1..t.len()).filter(|id| id.is_multiple_of(3)) {
+                t.kill(id);
+            }
+            for i in 0..3000 {
+                t.push([i, 10, 77]);
+            }
+            t
+        };
+        let run = |stop_at: usize| {
+            let mut t = build();
+            let b = Budget::unlimited();
+            let mut m = Meter::new(&b, true);
+            let asked = AtomicUsize::new(0);
+            let r = t.index_new_controlled(9000, &mut m, &|| {
+                asked.fetch_add(1, Ordering::Relaxed) >= stop_at
+            });
+            (r, asked.into_inner(), t)
+        };
+        let (r, checks, t) = run(usize::MAX);
+        r.unwrap();
+        // three of the detection, one per relation, and those of the two scans of the ids
+        assert!(checks >= 3 + 2 + 2 * 5, "{checks} checks");
+        assert_eq!(t.rel(10).unwrap().ids.len(), 4000 + 3000);
+        for stop_at in 0..checks {
+            let (r, asked, t) = run(stop_at);
+            assert!(matches!(r, Err(IndexError::Stopped)), "check {stop_at}");
+            assert!(asked > stop_at);
+            if stop_at < 3 {
+                assert_eq!(asked, stop_at + 1);
+                assert_eq!(t.rel(10).unwrap().ids.len(), 6000);
+            }
         }
     }
 

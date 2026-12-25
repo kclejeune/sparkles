@@ -21,6 +21,9 @@ enum Seg {
     List(Vec<u32>),
 }
 
+/// The ids a scan reads between two checks of whether its run stopped.
+pub(crate) const CHECK_EVERY: usize = 1024;
+
 const SEG: usize = size_of::<Seg>();
 const ID: usize = size_of::<u32>();
 
@@ -65,6 +68,33 @@ enum Step {
     Grow(Option<usize>),
 }
 
+/// The pieces of an [`IdList`] in a range of ids, read from its segments as they are
+/// visited.
+#[derive(Clone)]
+pub(crate) struct Pieces<'a> {
+    segs: std::slice::Iter<'a, Seg>,
+    lo: u32,
+    hi: u32,
+}
+
+impl<'a> Iterator for Pieces<'a> {
+    type Item = Batch<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Batch<'a>> {
+        loop {
+            let s = self.segs.next()?;
+            if s.lo() >= self.hi {
+                return None;
+            }
+            let b = s.clip(self.lo, self.hi);
+            if !b.is_empty() {
+                return Some(b);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct IdList {
     segs: Vec<Seg>,
@@ -106,13 +136,24 @@ impl IdList {
 
     /// The ids in `[lo, hi)`, in order, as pieces that are not empty.
     #[inline]
-    pub fn pieces(&self, lo: u32, hi: u32) -> impl Iterator<Item = Batch<'_>> + '_ {
+    pub fn pieces(&self, lo: u32, hi: u32) -> Pieces<'_> {
         let from = self.segs.partition_point(|s| s.hi() <= lo);
-        self.segs[from..]
-            .iter()
-            .take_while(move |s| s.lo() < hi)
-            .map(move |s| s.clip(lo, hi))
-            .filter(|b| !b.is_empty())
+        Pieces {
+            segs: self.segs[from..].iter(),
+            lo,
+            hi,
+        }
+    }
+
+    /// Id `k` in order of those in `[lo, hi)`, if they are more than `k`.
+    pub fn nth(&self, lo: u32, hi: u32, mut k: usize) -> Option<u32> {
+        for b in self.pieces(lo, hi) {
+            if k < b.len() {
+                return Some(b.get(k));
+            }
+            k -= b.len();
+        }
+        None
     }
 
     /// The number of ids in `[lo, hi)`.
@@ -251,14 +292,17 @@ impl IdList {
 
     /// Keep the ids `keep` accepts, `kept` of them, and call `dropped` with the others. A
     /// flat list is filtered in place, and `kept` is not read. Any other becomes one list
-    /// with room for `room` more ids and one more segment.
-    pub fn retain(
+    /// with room for `room` more ids and one more segment, and an error of `check`, which
+    /// is asked every [`CHECK_EVERY`] ids, leaves it as it was.
+    pub fn retain<E>(
         &mut self,
         kept: usize,
         room: usize,
         keep: impl Fn(u32) -> bool,
         mut dropped: impl FnMut(u32),
-    ) {
+        mut check: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        check()?;
         let mut visit = |id: u32| {
             let alive = keep(id);
             if !alive {
@@ -271,15 +315,23 @@ impl IdList {
                 v.retain(|&id| visit(id));
                 self.len = v.len();
             }
-            return;
+            return Ok(());
         }
         let mut v = Vec::with_capacity(kept + room);
-        v.extend(self.iter().filter(|&id| visit(id)));
+        for (i, id) in self.iter().enumerate() {
+            if i % CHECK_EVERY == CHECK_EVERY - 1 {
+                check()?;
+            }
+            if visit(id) {
+                v.push(id);
+            }
+        }
         debug_assert_eq!(v.len(), kept);
         self.len = v.len();
         let mut segs = Vec::with_capacity(2);
         segs.push(Seg::List(v));
         self.segs = segs;
+        Ok(())
     }
 }
 
@@ -355,6 +407,31 @@ mod tests {
         assert_eq!(l.heap_bytes(), SEG);
     }
 
+    /// A stopped retain leaves a list of several segments as it was.
+    #[test]
+    fn a_stopped_retain_changes_nothing() {
+        let mut l = IdList::default();
+        l.append(Batch::Range(0, 3000));
+        l.append(Batch::Range(4000, 7000));
+        let want: Vec<u32> = l.iter().collect();
+        for stop_at in 0..4 {
+            let mut asked = 0;
+            let r = l.retain(
+                3000,
+                0,
+                |id| id.is_multiple_of(2),
+                |_| {},
+                || {
+                    asked += 1;
+                    if asked > stop_at { Err(asked) } else { Ok(()) }
+                },
+            );
+            assert_eq!(r, Err(stop_at + 1));
+            assert_eq!(l.len(), want.len());
+            assert!(l.iter().eq(want.iter().copied()));
+        }
+    }
+
     /// A retain and the batch after it allocate what [`IdList::admit`] says, whether the
     /// list is flat or not and whether the batch is short or long.
     #[test]
@@ -381,7 +458,9 @@ mod tests {
                     let admitted = l.admit(Some(kept), b);
                     let mut dropped = 0;
                     let ((), peak) = peak_of(|| {
-                        l.retain(kept, IdList::room(b.len()), keep, |_| dropped += 1);
+                        let check = || Ok::<(), std::convert::Infallible>(());
+                        let Ok(()) =
+                            l.retain(kept, IdList::room(b.len()), keep, |_| dropped += 1, check);
                         l.append(b);
                     });
                     assert!(peak <= admitted, "peak {peak} over {admitted}");

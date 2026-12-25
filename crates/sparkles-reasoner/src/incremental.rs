@@ -770,11 +770,7 @@ impl Closure {
                     }
                 }
                 None => {
-                    if strict {
-                        self.graph.try_add_batch([n])?;
-                    } else {
-                        self.graph.add_batch([n]);
-                    }
+                    self.graph.add_batch_with([n], strict)?;
                     let r = self.graph.len() - 1;
                     self.set_flag_with(r, flag, strict)?;
                     self.graph.move_record(src, r)?;
@@ -804,11 +800,7 @@ impl Closure {
         }
         let live: Vec<(Triple, bool)> = self.live().collect();
         let mut graph = g.try_like(live.len(), &budget, strict)?;
-        if strict {
-            graph.try_add_batch(live.iter().map(|x| x.0))?;
-        } else {
-            graph.add_batch(live.iter().map(|x| x.0));
-        }
+        graph.add_batch_with(live.iter().map(|x| x.0), strict)?;
         let first = graph.offset();
         for (r, (_, b)) in live.iter().enumerate() {
             if *b {

@@ -4034,7 +4034,10 @@ pub(crate) fn run_from_with_dirty(
         if append_admitted {
             g.append_admitted(outs, outs_held, cancelled, || limits.stop_error())
         } else {
-            g.merge(outs.collect(), outs_held).map(|_| ())
+            g.merge_controlled(outs.collect(), outs_held, &cancelled, || {
+                limits.stop_error()
+            })
+            .map(|_| ())
         }
         .map_err(|e| match BudgetFailure::from_anyhow(&e) {
             Some(m) => memory(m.with_context(overflow.clone()), iteration),

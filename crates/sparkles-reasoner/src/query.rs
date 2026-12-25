@@ -675,6 +675,12 @@ pub(crate) fn memory_error(e: BudgetFailure, what: &str) -> Error {
             format!("memory ownership refusal while deriving {what}: {e}"),
         );
     }
+    if matches!(&e, BudgetFailure::Capacity(_)) {
+        return component(
+            "reasoning-failed",
+            format!("query-time reasoning failed while deriving {what}: {e}"),
+        );
+    }
     component(
         BUDGET_CODE,
         format!("query-time reasoning passed the query's memory budget while deriving {what}: {e}"),

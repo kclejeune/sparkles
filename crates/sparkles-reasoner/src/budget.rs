@@ -48,6 +48,17 @@ impl MemoryExceeded {
     }
 }
 
+/// A run needs more ids than the 32-bit numbers of an index have. No memory limit or
+/// retry changes that, so it is not a [`MemoryExceeded`], whose handlers would run the
+/// same derivation again.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{what}{context}")]
+pub(crate) struct CapacityExceeded {
+    what: String,
+    /// what was being done, for the message (with a leading space), or empty
+    context: String,
+}
+
 /// Private failure preserves the public local error's downcast and the exact
 /// parent scope. It deliberately has no StdError implementation: conversion into
 /// anyhow unwraps Local instead of hiding it behind a new public root error.
@@ -62,8 +73,16 @@ pub(crate) enum BudgetFailure {
         refusal: ParentRefused,
         context: String,
     },
+    /// an index is full; no charge fails with this
+    Capacity(CapacityExceeded),
 }
 impl BudgetFailure {
+    pub fn capacity(what: String) -> Self {
+        Self::Capacity(CapacityExceeded {
+            what,
+            context: String::new(),
+        })
+    }
     pub fn local(limit: usize, context: String) -> Self {
         Self::Local(MemoryExceeded { limit, context })
     }
@@ -74,7 +93,8 @@ impl BudgetFailure {
                     error.context = context;
                 }
             }
-            Self::Parent { context: first, .. } => {
+            Self::Capacity(CapacityExceeded { context: first, .. })
+            | Self::Parent { context: first, .. } => {
                 if first.is_empty() {
                     *first = context;
                 }
@@ -115,7 +135,8 @@ impl BudgetFailure {
         ))
     }
 
-    /// Recover a typed budget error from an anyhow chain without string matching.
+    /// Recover a typed budget error from an anyhow chain without string matching. A
+    /// [`CapacityExceeded`] is not one: it stays the error it is.
     pub fn from_anyhow(error: &anyhow::Error) -> Option<Self> {
         if let Some(local) = error.downcast_ref::<MemoryExceeded>() {
             return Some(Self::Local(local.clone()));
@@ -140,6 +161,7 @@ impl std::fmt::Display for BudgetFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Local(error) => error.fmt(f),
+            Self::Capacity(error) => error.fmt(f),
             Self::Parent { refusal, context } => write!(f, "{refusal}{context}"),
         }
     }
@@ -150,6 +172,7 @@ impl From<BudgetFailure> for anyhow::Error {
             let core = error.core_error();
             match error {
                 BudgetFailure::Local(local) => anyhow::Error::new(local),
+                BudgetFailure::Capacity(error) => anyhow::Error::new(error),
                 BudgetFailure::Parent { refusal, context } => {
                     let mut error = anyhow::Error::new(refusal);
                     if let Some(core) = core {
@@ -318,6 +341,7 @@ impl Budget {
                             scope: Scope::Local,
                         },
                         BudgetFailure::Parent { refusal, .. } => refusal,
+                        BudgetFailure::Capacity(_) => ParentRefused::Overflow,
                     })
             },
             move |bytes| give.release(bytes as usize),
@@ -517,6 +541,7 @@ impl<'a> PreparationMemory<'a> {
                     scope: Scope::Local,
                 },
                 BudgetFailure::Parent { refusal, .. } => refusal,
+                BudgetFailure::Capacity(_) => ParentRefused::Overflow,
             })?;
         self.detached += bytes;
         Ok(self.budget.parent.as_ref().map(|backing| {

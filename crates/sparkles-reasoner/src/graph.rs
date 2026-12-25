@@ -23,7 +23,7 @@
 
 use crate::budget::{Budget, BudgetFailure, Held, Meter, table_bytes, table_capacity};
 use crate::facts::{Base, Memo, Probe, ProbeFilter};
-use crate::tier::{PreparedTierBatch, ROW, Tier, rows};
+use crate::tier::{IndexError, IndexStopped, PreparedTierBatch, ROW, Tier, rows};
 use hashbrown::HashTable;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -983,9 +983,20 @@ impl Graph {
     /// Add triples (duplicates are skipped) on the calling thread; returns the number of
     /// new triples. The base tier is not consulted: the caller adds facts that are not in
     /// it.
+    #[cfg(any(test, feature = "bench-internals"))]
     pub fn add_batch(&mut self, ts: impl IntoIterator<Item = Triple>) -> usize {
         let n = self.add_rows(ts, false, true, true);
         n.expect("charges that may pass the limit do not fail")
+    }
+
+    /// [`try_add_batch`](Self::try_add_batch), which without `strict` charges past the
+    /// limit and fails only when the row ids run out.
+    pub fn add_batch_with(
+        &mut self,
+        ts: impl IntoIterator<Item = Triple>,
+        strict: bool,
+    ) -> Result<usize, BudgetFailure> {
+        self.add_rows(ts, strict, true, true)
     }
 
     /// [`add_batch`](Self::add_batch), failing when a buffer or table that has to grow
@@ -1019,6 +1030,9 @@ impl Graph {
             "prepare_batch over an unindexed tail"
         );
         check()?;
+        self.tier
+            .admit_ids(triples.len())
+            .map_err(|e| e.with_context(ctx.into()))?;
         let budget = self.held.budget();
         let mut commit_held = Held::new(budget);
         let mut scratch_held = Held::new(budget);
@@ -1236,6 +1250,7 @@ impl Graph {
                 let h = hash3(&t);
                 let tbl = &mut index[shard3(&t)];
                 if tbl.find(h, |&r| tier.eq(r, &t)).is_none() {
+                    tier.admit_ids(1)?;
                     let (rel_grow, rel_old) = tier.rel_growth(t[1]);
                     m.add(rel_grow)?;
                     let old = tier.capacity();
@@ -1275,7 +1290,10 @@ impl Graph {
         })();
         let new = self.tier.count() - start;
         self.live += new;
-        let r = r.and_then(|()| self.index_from(start, index, &mut m));
+        let r = r.and_then(|()| {
+            self.index_from(start, index, &mut m, &|| false)
+                .map_err(IndexError::unstopped)
+        });
         if batch && new > 0 {
             self.tier.lower_floor(self.offset() + start as u32);
         }
@@ -1302,7 +1320,29 @@ impl Graph {
     /// allocated; a charge past the limit fails the merge, and the graph is unusable
     /// after an error.
     pub fn merge(&mut self, outs: Vec<Vec<Triple>>, outs_held: Held) -> anyhow::Result<usize> {
-        let n = self.merge_charged(outs, outs_held, true)?;
+        let n = self.merge_charged(outs, outs_held, true, &|| false)?;
+        self.try_settle()?;
+        Ok(n)
+    }
+
+    /// [`merge`](Self::merge), whose indexing of a large batch fails with `stop_error`
+    /// once `stopped`.
+    pub fn merge_controlled(
+        &mut self,
+        outs: Vec<Vec<Triple>>,
+        outs_held: Held,
+        stopped: &(dyn Fn() -> bool + Sync),
+        stop_error: impl Fn() -> anyhow::Error,
+    ) -> anyhow::Result<usize> {
+        let n = self
+            .merge_charged(outs, outs_held, true, stopped)
+            .map_err(|e| {
+                if e.is::<IndexStopped>() {
+                    stop_error()
+                } else {
+                    e
+                }
+            })?;
         self.try_settle()?;
         Ok(n)
     }
@@ -1314,7 +1354,7 @@ impl Graph {
     /// as one merge of the whole would have added them. No probe may read the graph
     /// before that, so the caller keeps it to itself meanwhile.
     pub fn merge_unindexed(&mut self, out: Vec<Triple>, out_held: Held) -> anyhow::Result<usize> {
-        let n = self.merge_charged(vec![out], out_held, false)?;
+        let n = self.merge_charged(vec![out], out_held, false, &|| false)?;
         self.try_settle()?;
         Ok(n)
     }
@@ -1325,7 +1365,7 @@ impl Graph {
         &mut self,
         outputs: impl IntoIterator<Item = Vec<Triple>>,
         held: Held,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
         stop_error: impl Fn() -> anyhow::Error,
     ) -> anyhow::Result<()> {
         for out in outputs {
@@ -1337,8 +1377,11 @@ impl Graph {
             }
         }
         drop(held);
-        self.index_pending()?;
-        Ok(())
+        self.index_pending_controlled(&cancelled)
+            .map_err(|e| match e {
+                IndexError::Stopped => stop_error(),
+                e => e.into(),
+            })
     }
 
     /// Fast path of [`merge_unindexed`](Self::merge_unindexed) for a batch whose triples
@@ -1361,15 +1404,7 @@ impl Graph {
         }
         let start = self.tier.count();
         let first_id = self.len();
-        let remaining_ids = (u32::MAX - first_id) as usize;
-        if new > remaining_ids {
-            drop(out_held);
-            anyhow::bail!(
-                "derived tier row id space exhausted: {} + {} exceeds u32::MAX",
-                first_id,
-                new
-            );
-        }
+        self.tier.admit_ids(new)?;
         let budget = self.held.budget().clone();
         let mut commit_held = Held::new(&budget);
         let mut scratch_held = Held::new(&budget);
@@ -1565,16 +1600,28 @@ impl Graph {
 
     /// Sort the facts [`merge_unindexed`](Self::merge_unindexed) appended into their
     /// relations' orders, charging the sort's scratch and the runs first.
+    #[cfg(test)]
     pub fn index_pending(&mut self) -> Result<(), BudgetFailure> {
+        self.index_pending_controlled(&|| false)
+            .map_err(IndexError::unstopped)
+    }
+
+    /// Sort the facts [`merge_unindexed`](Self::merge_unindexed) appended into their
+    /// relations' orders, charging the sort's scratch and the runs first, and failing once
+    /// `stopped`. The graph is unusable after an error.
+    pub fn index_pending_controlled(
+        &mut self,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), IndexError> {
         let Some(start) = self.pending.take() else {
             return Ok(());
         };
         let budget = self.held.budget().clone();
         let mut m = Meter::new(&budget, true);
-        let r = self.tier.index_new(start, &mut m);
+        let r = self.tier.index_new_controlled(start, &mut m, stopped);
         self.held.adopt(m.into_bytes());
         r?;
-        self.try_settle()
+        Ok(self.try_settle()?)
     }
 
     /// Index the facts from column index `start` on, or note them as pending.
@@ -1583,10 +1630,11 @@ impl Graph {
         start: usize,
         index: bool,
         m: &mut Meter<'_>,
-    ) -> Result<(), BudgetFailure> {
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), IndexError> {
         if index {
             debug_assert!(self.pending.is_none(), "a merge over an unindexed tail");
-            self.tier.index_new(start, m)
+            self.tier.index_new_controlled(start, m, stopped)
         } else {
             self.pending = Some(self.pending.map_or(start, |p| p.min(start)));
             Ok(())
@@ -1598,6 +1646,7 @@ impl Graph {
         mut outs: Vec<Vec<Triple>>,
         outs_held: Held,
         index: bool,
+        stopped: &(dyn Fn() -> bool + Sync),
     ) -> anyhow::Result<usize> {
         outs.retain(|o| !o.is_empty());
         let total: usize = outs.iter().map(Vec::len).sum();
@@ -1837,29 +1886,21 @@ impl Graph {
             }
         }
         let first_id = self.len();
-        let remaining_ids = (u32::MAX - first_id) as usize;
         let mut before = Vec::with_capacity(words);
         let mut n = 0u32;
         for w in &bits {
             before.push(n);
             let Some(next_n) = n.checked_add(w.count_ones()) else {
                 drop(outs_held);
-                anyhow::bail!(
-                    "derived tier row id space exhausted: {} + batch exceeds u32::MAX",
-                    first_id
-                );
+                return Err(BudgetFailure::capacity(format!(
+                    "derived tier row id space exhausted: {first_id} + batch exceeds u32::MAX"
+                ))
+                .into());
             };
             n = next_n;
         }
         let new = n as usize;
-        if new > remaining_ids {
-            drop(outs_held);
-            anyhow::bail!(
-                "derived tier row id space exhausted: {} + {} exceeds u32::MAX",
-                first_id,
-                new
-            );
-        }
+        self.tier.admit_ids(new)?;
         let start = self.tier.count();
         // the grown columns and index tables, while the old ones are alive; the columns
         // double at least, as `add_rows` grows them, since the operators merge a closure
@@ -1924,7 +1965,7 @@ impl Graph {
         drop(kept);
         self.live += new;
         let mut m = Meter::new(&budget, true);
-        let filled = self.index_from(start, index, &mut m);
+        let filled = self.index_from(start, index, &mut m, stopped);
         work.adopt(m.into_bytes());
         filled?;
         tracing::trace!(

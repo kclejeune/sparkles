@@ -223,10 +223,13 @@ without the triple index is item 863.
 
 The base tier takes one id, 0, whatever its size, since an access reads all of it or none.
 The derived ids start at 1 and may fill the rest of the 32 bits, so the size of the input
-does not reduce them and no size of input is refused for its row numbers. The planner's
+does not reduce them and no size of input is refused for its row numbers. Every path that
+adds derived facts refuses a fact past the last id before it adds or prepares anything. The planner's
 estimates and the bound of a deletion's visits read the base tier's size from the tier
 rather than from the id range. A closure operator numbers the nodes and distinct edges of
-one relation in 32 bits, and a relation past that is refused with an error.
+one relation in 32 bits, and a relation past that is refused. Both refusals are capacity
+errors and not memory errors, so a run does not answer them by deriving again without
+derivation records.
 
 The candidates of every probe are visited by ascending id, as the row lists gave them:
 the id list of a predicate ascends, a probe with a bound subject or object finds ids

@@ -207,6 +207,8 @@ struct Sink<'g> {
     disjoint: bool,
     /// merges done, for the log
     merges: usize,
+    /// stops the sort of the merged pairs
+    cancel: Option<&'g AtomicBool>,
 }
 
 impl<'g> Sink<'g> {
@@ -221,6 +223,7 @@ impl<'g> Sink<'g> {
             batch: batch(),
             disjoint,
             merges: 0,
+            cancel: None,
         }
     }
 
@@ -288,7 +291,7 @@ impl<'g> Sink<'g> {
     /// Merge the buffered pairs and index the predicate's new facts.
     fn finish(mut self) -> anyhow::Result<usize> {
         self.flush()?;
-        self.g.index_pending()?;
+        self.index()?;
         Ok(self.total)
     }
 
@@ -298,7 +301,13 @@ impl<'g> Sink<'g> {
     fn discard(mut self) -> anyhow::Result<()> {
         self.out = Vec::new();
         self.held = Held::new(self.budget());
-        self.g.index_pending()?;
+        self.index()
+    }
+
+    fn index(&mut self) -> anyhow::Result<()> {
+        let cancel = self.cancel;
+        self.g
+            .index_pending_controlled(&|| cancel.is_some_and(|c| c.load(Ordering::Relaxed)))?;
         Ok(())
     }
 
@@ -1377,6 +1386,7 @@ impl Closures {
                 let g_records = g.tier().records.is_some();
                 let rows0 = g.len();
                 let mut sink = Sink::new(g, budget, total, max_out);
+                sink.cancel = cancel;
                 let closed = match effective_shape {
                     Shape::Transitive => {
                         if op.irreflexive && local.literal_subject(terms) {
@@ -1879,17 +1889,18 @@ struct Local {
     _held: Held,
 }
 
-/// Refuse `n` nodes or edges of one relation past what the 32-bit numbers of [`Local`]
-/// count. The base tier has no such bound of its own, so an input can reach this one.
-fn index_room(n: usize, held: &Held) -> Result<(), BudgetFailure> {
-    if n < u32::MAX as usize {
+/// Refuse a [`Local`] of `n` nodes or `n` edges when `n` is more than `u32::MAX`. That
+/// many nodes have the numbers below `u32::MAX`, which marks no node, and that many edges
+/// have offsets up to it. The base tier has no such bound of its own, so an input can
+/// reach this one.
+fn index_room(n: usize) -> Result<(), BudgetFailure> {
+    if n <= u32::MAX as usize {
         return Ok(());
     }
-    let budget = held.budget();
-    Err(BudgetFailure::local(
-        budget.used().saturating_add(budget.available()),
-        format!(" (a closure over {n} nodes or edges exceeds its 32-bit index)"),
-    ))
+    Err(BudgetFailure::capacity(format!(
+        "the closure of one relation exceeds its 32-bit index: {n} nodes or edges are more \
+         than u32::MAX"
+    )))
 }
 
 struct Builder {
@@ -1965,7 +1976,7 @@ impl Builder {
         if let Some(&n) = self.at.get(&id) {
             return Ok((n, false));
         }
-        index_room(self.ids.len(), &self.held)?;
+        index_room(self.ids.len() + 1)?;
         self.room(1)?;
         let n = self.ids.len() as u32;
         self.ids.push(id);
@@ -1999,7 +2010,7 @@ impl Builder {
         let mut pairs = std::mem::take(&mut self.pairs);
         pairs.sort_unstable();
         pairs.dedup();
-        index_room(pairs.len(), &self.held)?;
+        index_room(pairs.len())?;
         self.held
             .try_grow((n + 1 + pairs.len()) * size_of::<u32>())?;
         let mut off = vec![0u32; n + 1];
@@ -3996,15 +4007,35 @@ mod directed_tests {
         b.finish(Vec::new()).unwrap()
     }
 
-    /// An input past 32-bit counts is refused instead of wrapping its offsets.
+    /// An input past 32-bit counts is refused instead of wrapping its offsets, and not
+    /// with a memory error, which a run answers by deriving again without records.
     #[test]
     fn a_relation_past_the_local_index_is_refused() {
-        let held = Held::new(&Budget::unlimited());
-        index_room(u32::MAX as usize - 1, &held).unwrap();
-        for n in [u32::MAX as usize, 1 << 33] {
-            let e = index_room(n, &held).unwrap_err();
+        index_room(u32::MAX as usize).unwrap();
+        for n in [u32::MAX as usize + 1, 1 << 33] {
+            let e: anyhow::Error = index_room(n).unwrap_err().into();
             assert!(e.to_string().contains("32-bit index"), "{e}");
+            assert!(!e.is::<crate::budget::MemoryExceeded>());
+            assert!(e.is::<crate::budget::CapacityExceeded>());
+            assert!(BudgetFailure::from_anyhow(&e).is_none());
         }
+    }
+
+    /// The sort of a predicate's merged pairs stops with a cancelled run.
+    #[test]
+    fn indexing_the_merged_pairs_observes_cancellation() {
+        let budget = Budget::unlimited();
+        let mut g = Graph::with_capacity(0);
+        g.charge_to(&budget).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut sink = Sink::new(&mut g, &budget, 0, usize::MAX);
+        sink.cancel = Some(&cancel);
+        for i in 0..3000 {
+            sink.emit([i, 8, i + 1]).unwrap();
+        }
+        cancel.store(true, Ordering::Relaxed);
+        let e = sink.finish().unwrap_err();
+        assert_eq!(e.to_string(), "reasoning cancelled");
     }
 
     #[test]

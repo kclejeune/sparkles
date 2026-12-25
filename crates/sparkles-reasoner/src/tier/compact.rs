@@ -139,6 +139,22 @@ impl Batch<'_> {
         }
     }
 
+    /// Take the first id off the batch.
+    #[inline]
+    pub fn pop_front(&mut self) -> Option<u32> {
+        match self {
+            Batch::Range(lo, hi) => (lo < hi).then(|| {
+                *lo += 1;
+                *lo - 1
+            }),
+            Batch::Ids(s) => {
+                let (&first, rest) = s.split_first()?;
+                *s = rest;
+                Some(first)
+            }
+        }
+    }
+
     pub fn extend_into(&self, out: &mut Vec<u32>) {
         match *self {
             Batch::Range(lo, hi) => out.extend(lo..hi),

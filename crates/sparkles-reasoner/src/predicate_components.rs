@@ -481,12 +481,8 @@ impl PredicateComponent {
             return Ok(idx);
         }
         let idx = u32::try_from(self.nodes.len()).map_err(|_| {
-            BudgetFailure::local(
-                self.held
-                    .budget()
-                    .used()
-                    .saturating_add(self.held.budget().available()),
-                " (compact predicate component node index overflow)".into(),
+            BudgetFailure::capacity(
+                "the nodes of the compact components of one relation exceed u32::MAX".into(),
             )
         })?;
         push_charged(&mut self.nodes, term, &mut self.held)?;
