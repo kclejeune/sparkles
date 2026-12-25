@@ -56,7 +56,7 @@ generation is published.
 
 A build-memory limit, which a server applies through its memory pool, also bounds the
 partial compaction of a `partitioned` dataset. The compaction charges the vocabulary it
-adds, its buffers, the statistics, the predicate patterns and the reifier index against
+adds, its buffers as they grow, the statistics, the predicate patterns and the reifier index against
 the limit. When that working set does not fit, it removes what it wrote and runs a full
 build, which spills to disk, and the compaction report gives the reason. A caller that
 passes `CompactOptions::max_memory_bytes` always gets a full build. Below 128 MiB that

@@ -1272,7 +1272,9 @@ phases then run one after another and each holds a lease for its working set: th
 writers, a run flush, the statistics update, the pattern tables and the reifier sort. The
 statistics cache, the hub tallies, the FSST batch and the reifier sort buffer shrink with
 the budget, so that a small delta fits the smallest server grant of 128 MiB. The phases of
-known size are tested before any member is written. A refused charge removes the members
+known size are tested before any member is written. Buffers that hold keys, the partition
+fences and the new vocabulary are charged for their capacity before they are allocated, so
+that long keys cannot exceed the budget. A refused charge removes the members
 written so far and selects the full build, whose sorts spill within the same budget. An
 explicit `CompactOptions::max_memory_bytes` still selects a full build, and below 128 MiB
 that build streams a `flat` generation.

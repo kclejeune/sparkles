@@ -914,6 +914,7 @@ fn format7_existing_format6_tier_and_link_fold() {
             .arg(name)
             .env("SPARKLES_LEGACY_SEED", &root)
             .env("SPARKLES_FORMAT7_LSM", "0")
+            .env_remove("SPARKLES_INDEX_FORMAT")
             .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "0")
             .status()
             .unwrap()

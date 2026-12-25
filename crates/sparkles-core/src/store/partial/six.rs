@@ -6,8 +6,11 @@ use crate::format6::{
     Directory, File as Descriptor, Partition, Range, bad, key_hex,
     writer::{Build, binary_stats, sidecar, targets},
 };
-use crate::vocab::VocabRank;
+use crate::history::{HistoryOptions, ReadControl, ReadLimit};
+use crate::store::cold::ColdBudget;
+use crate::vocab::{FSST_CODING, VocabRank};
 use std::{
+    cell::{Cell, RefCell},
     fs,
     io::Write,
     ops::Bound::{Excluded, Included, Unbounded},
@@ -93,9 +96,10 @@ pub(super) fn place(
     Ok(Some(result))
 }
 
-/// Buffers of the phase that writes vocabulary partitions, then permutation ranges, one
-/// writer at a time: the file buffers, the FSST batch's entries and coded blocks, and
-/// two decoded blocks.
+/// The fixed buffers of the phase that writes vocabulary partitions, then permutation
+/// ranges, one writer at a time: the file buffers, the FSST samples, the FSST batch's
+/// entries and first block buffers, and two decoded blocks. The buffers that grow with
+/// the keys are charged by [`Members::hold`].
 const OUTPUT_BYTES: u64 = 12 << 20;
 /// The directory entry, open handles and fences of one partition or range, in the old
 /// and the new generation.
@@ -112,7 +116,7 @@ struct Working {
 }
 
 impl Working {
-    fn new(opts: &crate::builder::BuildOptions, g: &Generation, old: &Directory) -> Result<Self> {
+    fn new(opts: &crate::builder::BuildOptions, old: &Directory) -> Result<Self> {
         let pool = partial_pool_for(opts);
         let mut work = Working {
             limit: opts.memory_budget,
@@ -124,12 +128,8 @@ impl Working {
             .map(|p| old.permutations.get(*p).len())
             .sum();
         let members = (old.partitions.len() + ranges) as u64;
-        // The new vocabulary is open beside the base's from its writing on.
-        work.standing.try_admit(
-            g.vocab
-                .resident_bytes()
-                .saturating_add(members.saturating_mul(MEMBER_BYTES)),
-        )?;
+        work.standing
+            .try_admit(members.saturating_mul(MEMBER_BYTES))?;
         Ok(work)
     }
 
@@ -149,8 +149,8 @@ impl Working {
     }
 
     fn output(&self) -> u64 {
-        // the batch with the room its growth takes, and its coded blocks
-        OUTPUT_BYTES + 4 * self.fsst_batch().min(64 << 20) as u64
+        // a batch of short keys with the room its growth takes, and its coding
+        OUTPUT_BYTES + (3 + FSST_CODING) * self.fsst_batch().min(64 << 20) as u64
     }
 
     fn stats(&self) -> u64 {
@@ -175,14 +175,127 @@ impl Working {
     }
 }
 
+/// What the phase that writes the members holds, and the part of it that the new
+/// directory keeps.
+struct Members {
+    output: MemoryLease,
+    kept: MemoryLease,
+}
+
+impl Members {
+    /// Charge the phase for `bytes` of buffers besides [`OUTPUT_BYTES`]. The charge does
+    /// not fall before the phase ends.
+    fn hold(&mut self, bytes: u64) -> Result<()> {
+        let more = OUTPUT_BYTES
+            .saturating_add(bytes)
+            .saturating_sub(self.output.bytes());
+        self.output.try_admit(more)
+    }
+}
+
+/// Charges the allocations of a member reader to a lease before the reader makes them.
+struct Credit<'a> {
+    lease: RefCell<&'a mut MemoryLease>,
+    /// what the lease held before
+    held: u64,
+    refused: Cell<Option<crate::Budget>>,
+    interrupt: &'a dyn Fn() -> Result<()>,
+}
+
+impl ReadControl for Credit<'_> {
+    fn check_read(&self) -> Result<()> {
+        (self.interrupt)()
+    }
+
+    fn admit_read_bytes(&self, bytes: u64) -> Result<()> {
+        let mut lease = self.lease.borrow_mut();
+        let more = bytes.saturating_sub(lease.bytes() - self.held);
+        lease.try_admit(more).inspect_err(|e| {
+            if let Error::BudgetExceeded(budget) = e {
+                self.refused.set(Some(*budget));
+            }
+        })
+    }
+
+    fn sync_read_bytes(&self, bytes: u64) {
+        let mut lease = self.lease.borrow_mut();
+        let less = (lease.bytes() - self.held).saturating_sub(bytes);
+        lease.release_some(less);
+    }
+
+    fn temporary(&self, memory_bytes: u64) -> Result<crate::access::Preparation> {
+        HistoryOptions::default().temporary(memory_bytes)
+    }
+}
+
+/// Run `open`, charging `lease` for what it allocates and leaving the charge of what it
+/// returns. A reader can go on without an optional structure that its budget refuses.
+/// Here every refusal is an error, since the full build is the better fallback.
+fn open_charged<T>(
+    lease: &mut MemoryLease,
+    interrupt: &dyn Fn() -> Result<()>,
+    open: impl FnOnce(&mut ColdBudget<'_>) -> Result<T>,
+) -> Result<T> {
+    let credit = Credit {
+        held: lease.bytes(),
+        lease: RefCell::new(lease),
+        refused: Cell::new(None),
+        interrupt,
+    };
+    let mut budget = ColdBudget::new(ReadLimit {
+        options: &credit,
+        memory: None,
+        held: 0,
+    })?;
+    let value = open(&mut budget)?;
+    credit.sync_read_bytes(budget.used());
+    match credit.refused.get() {
+        Some(budget) => Err(Error::BudgetExceeded(budget)),
+        None => Ok(value),
+    }
+}
+
+/// Open the new vocabulary, charging `lease` when the build has a limit.
+fn open_vocabulary(
+    dir: &Path,
+    d: &Directory,
+    work: &mut Working,
+    interrupt: &dyn Fn() -> Result<()>,
+) -> Result<Vocab> {
+    if work.limit.is_none() {
+        return Ok(Vocab::open_partitioned(dir, d, &mut Unlimited)?.value);
+    }
+    // The open compares the two fences of one partition at a time: the keys, a decode
+    // buffer and their hexadecimal forms.
+    let fences = d.partitions.iter().map(fence_bytes).max().unwrap_or(0);
+    let _fences = work.lease(2 * fences)?;
+    open_charged(&mut work.standing, interrupt, |budget| {
+        Ok(Vocab::open_partitioned(dir, d, budget)?.value)
+    })
+}
+
+/// The bytes of a partition's first and last key as the directory holds them.
+fn fence_bytes(p: &Partition) -> u64 {
+    (p.first.len() + p.last.len()) as u64
+}
+
 struct Candidate<'a> {
     build: Build<'a>,
     uuid: uuid::Uuid,
     source: &'a Path,
     store: &'a Store,
     fsst_batch: usize,
+    members: &'a RefCell<Members>,
 }
 impl Candidate<'_> {
+    fn hold(&self, bytes: u64) -> Result<()> {
+        self.members.borrow_mut().hold(bytes)
+    }
+
+    fn keep(&self, bytes: u64) -> Result<()> {
+        self.members.borrow_mut().kept.try_admit(bytes)
+    }
+
     // Seal the translated delta against the prior logical generation. The
     // metadata and every derived sidecar below use that same net edit.
     fn flush(
@@ -299,11 +412,28 @@ impl Candidate<'_> {
         // Translate merged ranks without materializing the old vocabulary or a
         // full rank vector, including for full-mode label tables.
         let locate = |rank| labels.binary_search_by_key(&rank, |p| p.rank);
-        let key = |rank| match locate(rank) {
-            Ok(i) => Ok(extension.unwrap().keys[i].clone()),
+        // Lend one key, whose reconstruction is charged before it is allocated.
+        let read_key = |rank, read: &mut dyn FnMut(&[u8]) -> Result<()>| match locate(rank) {
+            Ok(i) => read(&extension.unwrap().keys[i]),
             Err(i) => v
-                .get(VocabRank(rank - i as u64))
+                .get_with_shared_prefix_controlled_in(
+                    rank - i as u64,
+                    &mut Vec::new(),
+                    |old, new| self.hold((old + new) as u64),
+                    |_| Ok(()),
+                    |_| Ok(()),
+                    |_, key| read(key),
+                )?
                 .ok_or_else(|| bad("missing source key")),
+        };
+        let fence = |rank| -> Result<String> {
+            let mut hex = String::new();
+            read_key(rank, &mut |key| {
+                self.keep(2 * key.len() as u64)?;
+                hex = key_hex(key);
+                Ok(())
+            })?;
+            Ok(hex)
         };
         let payload = |rank| match locate(rank) {
             Ok(i) => labels[i].id.payload(),
@@ -334,6 +464,7 @@ impl Candidate<'_> {
                     }
                 }
                 grid += p.grid_count;
+                self.keep(fence_bytes(p))?;
                 out.push(p.clone());
                 start = end;
                 continue;
@@ -348,32 +479,45 @@ impl Candidate<'_> {
                     .next_multiple_of(crate::vocab::FC_BLOCK as u64);
                 let stop = (start + width).min(end);
                 let terms = stop - start;
-                let mut writer = b.vocab_writer(p.codec, start, stop, key)?;
+                let mut writer = b.vocab_writer(p.codec, start, stop, read_key)?;
                 writer.limit_fsst_batch(self.fsst_batch);
                 let first_new = labels.partition_point(|p| p.rank < start);
                 let past_new = labels.partition_point(|p| p.rank < stop);
                 let mut next = first_new;
                 let mut rank = start;
                 let mut grid_count = 0u64;
+                // The buffers of the source's reader and of the writer grow in turn, and
+                // each growth is charged beside what the other one holds.
+                let (reading, writing) = (Cell::new(0u64), Cell::new(0u64));
                 let mut push = |rank: u64, value: &[u8]| -> Result<()> {
                     if rank.is_multiple_of(4096) {
                         (b.interrupt)()?;
                     }
+                    writing.set(writer.push_bytes(value.len()));
+                    self.hold(reading.get().saturating_add(writing.get()))?;
                     writer.push(value)?;
                     grid_count += u64::from(on_grid(payload(rank)));
                     Ok(())
                 };
                 let new_keys = &extension.ok_or_else(|| bad("missing extension"))?.keys;
-                v.for_each_range(start - first_new as u64..stop - past_new as u64, |value| {
-                    while next < past_new && labels[next].rank == rank {
-                        push(rank, &new_keys[next])?;
-                        next += 1;
+                v.for_each_range(
+                    start - first_new as u64..stop - past_new as u64,
+                    |bytes| {
+                        self.hold(writing.get().saturating_add(bytes))?;
+                        reading.set(bytes);
+                        Ok(())
+                    },
+                    |value| {
+                        while next < past_new && labels[next].rank == rank {
+                            push(rank, &new_keys[next])?;
+                            next += 1;
+                            rank += 1;
+                        }
+                        push(rank, value)?;
                         rank += 1;
-                    }
-                    push(rank, value)?;
-                    rank += 1;
-                    Ok(())
-                })?;
+                        Ok(())
+                    },
+                )?;
                 while next < past_new && labels[next].rank == rank {
                     push(rank, &new_keys[next])?;
                     next += 1;
@@ -418,8 +562,8 @@ impl Candidate<'_> {
                     owner,
                     codec: p.codec,
                     terms,
-                    first: key_hex(&key(start)?),
-                    last: key_hex(&key(stop - 1)?),
+                    first: fence(start)?,
+                    last: fence(stop - 1)?,
                     first_id: payload(start),
                     last_id: payload(stop - 1),
                     grid_start: grid,
@@ -706,7 +850,7 @@ pub(in crate::store) fn compact(
             return Ok(Err("missing numeric column".into()));
         }
     }
-    let mut work = Working::new(bopts, g, old)?;
+    let mut work = Working::new(bopts, old)?;
     let extension = match new_terms(snap, &**interrupt, &mut |bytes| {
         work.standing.try_admit(bytes)
     })? {
@@ -736,6 +880,10 @@ pub(in crate::store) fn compact(
     drop(work.lease(largest.into_iter().max().unwrap_or(0))?);
 
     fs::create_dir_all(dir)?;
+    let members = RefCell::new(Members {
+        output: work.lease(work.output())?,
+        kept: work.lease(0)?,
+    });
     let scratch = tempfile::tempdir_in(dir)?;
     let c = Candidate {
         build: Build {
@@ -752,8 +900,8 @@ pub(in crate::store) fn compact(
         source,
         store,
         fsst_batch: work.fsst_batch(),
+        members: &members,
     };
-    let output = work.lease(work.output())?;
     let (target, blocks) = targets(terms, quads);
     let mut d = Directory {
         layout: None,
@@ -770,7 +918,7 @@ pub(in crate::store) fn compact(
         // Every vocabulary member was linked or copied and verified above.
         g.vocab.clone()
     } else {
-        std::sync::Arc::new(Vocab::open_partitioned(dir, &d, &mut Unlimited)?.value)
+        std::sync::Arc::new(open_vocabulary(dir, &d, &mut work, &**interrupt)?)
     };
     let mut copied = 0;
     let mut rewritten = 0;
@@ -795,7 +943,11 @@ pub(in crate::store) fn compact(
         }
     }
     scratch.close()?;
+    let Members { output, mut kept } = members.into_inner();
     drop(output);
+    work.standing
+        .try_merge(&mut kept)
+        .expect("both leases are of one pool");
     let phase = work.lease(work.stats())?;
     let stats = update_stats(
         snap,
@@ -816,10 +968,26 @@ pub(in crate::store) fn compact(
     })?;
     drop(phase);
     d.patterns_file = sidecar(dir, &**interrupt, "patterns.bin", patterns.format != 0)?;
-    let phase = work.lease(if reifies { work.reifiers(g) } else { 0 })?;
-    let reifiers = rebuild_reifiers(dir, &v, interrupt, work.limit, || {
-        PermIndex::open_ranges(dir, Perm::Pos, &d, &mut Unlimited)
-    })?;
+    let phase = RefCell::new(work.lease(if reifies {
+        crate::reifiers::working_bytes(work.limit)
+    } else {
+        0
+    })?);
+    let reifiers = rebuild_reifiers(
+        dir,
+        &v,
+        interrupt,
+        work.limit,
+        &mut |bytes| phase.borrow_mut().try_admit(bytes),
+        || {
+            if work.limit.is_none() {
+                return PermIndex::open_ranges(dir, Perm::Pos, &d, &mut Unlimited);
+            }
+            open_charged(&mut phase.borrow_mut(), &**interrupt, |budget| {
+                PermIndex::open_ranges(dir, Perm::Pos, &d, budget)
+            })
+        },
+    )?;
     drop(phase);
     d.reifiers_file = sidecar(dir, &**interrupt, "reifiers.bin", reifiers.bytes > 0)?;
     let mut meta = IndexMeta::generation(
@@ -831,6 +999,14 @@ pub(in crate::store) fn compact(
         patterns,
         reifiers,
     );
+    // the encoded directory, with the room its buffer takes as it grows
+    let members: usize = d.partitions.len()
+        + Perm::ALL
+            .iter()
+            .map(|p| d.permutations.get(*p).len())
+            .sum::<usize>();
+    let fences: u64 = d.partitions.iter().map(fence_bytes).sum();
+    let _encoding = work.lease(4 * fences + members as u64 * MEMBER_BYTES)?;
     d.attach(&mut meta)?;
     store.require_generation_reader(meta.required_reader(false))?;
     IndexMeta::sync_generation(dir, meta.encoded()?, || Ok(()))?;
@@ -864,6 +1040,177 @@ mod tests {
             let last = END - step;
             assert_eq!(run(last - step, END, g, 1).unwrap(), [last]);
             assert_eq!(run(last, END, g, 1).is_some(), g > 0);
+        }
+    }
+
+    fn within(limit: Option<u64>) -> Working {
+        let opts = crate::builder::BuildOptions {
+            memory_budget: limit,
+            ..Default::default()
+        };
+        let pool = partial_pool_for(&opts);
+        Working {
+            limit,
+            standing: pool.reserve(0).unwrap(),
+            pool,
+        }
+    }
+
+    fn members(work: &Working) -> RefCell<Members> {
+        RefCell::new(Members {
+            output: work.lease(work.output()).unwrap(),
+            kept: work.lease(0).unwrap(),
+        })
+    }
+
+    // `delta_key_copies` is not built for every target without the geo feature.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_term_is_never_copied() {
+        use crate::vocab::delta::delta_key_copies;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path(), Default::default()).unwrap();
+        let insert = |term: &str| {
+            crate::sparql::update::update(
+                &store,
+                &format!("INSERT DATA {{ <urn:a> <urn:b> <{term}> }}"),
+                &Default::default(),
+            )
+            .unwrap();
+        };
+        insert("urn:c");
+        store
+            .compact_with(&CompactOptions {
+                format6: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let long = format!("urn:{}", "x".repeat(1 << 20));
+        insert(&long);
+        let snap = store.snapshot();
+        let before = delta_key_copies();
+        let mut asked = 0;
+        let result = new_terms(&snap, &|| Ok(()), &mut |bytes| {
+            asked = bytes;
+            Err(Error::BudgetExceeded(crate::Budget {
+                kind: crate::BudgetKind::Memory,
+                limit: 0,
+                requested: bytes,
+            }))
+        });
+        assert!(matches!(result, Err(Error::BudgetExceeded(_))));
+        assert!(asked > long.len() as u64, "{asked}");
+        assert_eq!(delta_key_copies(), before, "a refused key was copied");
+        let extension = new_terms(&snap, &|| Ok(()), &mut |_| Ok(()));
+        assert!(matches!(extension, Ok(Ok(Some(_)))));
+        assert_eq!(delta_key_copies(), before + 1);
+    }
+
+    /// Keys of 2 MiB, which one FSST batch of 4 MiB still collects to the end of their
+    /// block of 16, are charged as the writer's buffers grow, and so are their fences
+    /// and the vocabulary that holds them.
+    #[test]
+    fn long_keys_cannot_exceed_the_grant_of_the_partition_writer() {
+        use crate::builder::{MIN_PLAN_BYTES, VocabCodec};
+        const LONG: usize = 2 << 20;
+        for (codec, limit, fits) in [
+            (VocabCodec::Fsst, MIN_PLAN_BYTES, false),
+            (VocabCodec::Fsst, 512 << 20, true),
+            (VocabCodec::Front, MIN_PLAN_BYTES, true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let scratch = tempfile::tempdir_in(dir).unwrap();
+            let next = tempfile::tempdir_in(dir).unwrap();
+            let store = Store::in_memory(Default::default());
+            let build = Build {
+                dir,
+                scratch: scratch.path(),
+                dataset: store.dataset_id(),
+                generation: 1,
+                shift: 48,
+                interrupt: &|| Ok(()),
+            };
+            let mut m = IndexMeta {
+                quads: 64,
+                terms: 64,
+                created: crate::builder::now_rfc3339(),
+                ..Default::default()
+            };
+            build
+                .fixture(
+                    &mut m,
+                    |i| format!("<urn:s{i:02}").into_bytes(),
+                    16,
+                    16,
+                    codec,
+                )
+                .unwrap();
+            let old = m.directory.as_deref().unwrap();
+            let v = Vocab::open_partitioned(dir, old, &mut Unlimited)
+                .unwrap()
+                .value;
+            let entries = (0..16)
+                .map(|i| {
+                    let mut key = format!("<urn:s18!{i:02}").into_bytes();
+                    key.resize(LONG, b'x');
+                    (key, Id::delta(i))
+                })
+                .collect::<Vec<_>>();
+            let placements = place(&v, 48, &entries, &|| Ok(())).unwrap().unwrap();
+            let extension = Extension {
+                keys: entries.into_iter().map(|(k, _)| k).collect(),
+                placements,
+                translated: Box::new((*store.snapshot()).clone()),
+            };
+            let mut work = within(Some(limit));
+            let members = members(&work);
+            let before = members.borrow().output.bytes();
+            let c = Candidate {
+                build: Build {
+                    dir: next.path(),
+                    generation: 2,
+                    ..build
+                },
+                uuid: uuid::Uuid::new_v4(),
+                source: dir,
+                store: &store,
+                fsst_batch: work.fsst_batch(),
+                members: &members,
+            };
+            let result = c.partitions(old, &v, Some(&extension), 16);
+            if !fits {
+                assert!(matches!(result, Err(Error::BudgetExceeded(b)) if b.limit == limit));
+                continue;
+            }
+            let mut d = old.clone();
+            d.build = c.uuid;
+            d.partitions = result.unwrap();
+            if codec == VocabCodec::Fsst {
+                assert!(
+                    members.borrow().output.bytes() > before,
+                    "the batch's long keys were not charged"
+                );
+            }
+            // Both long fences of the two partitions, as hexadecimal text.
+            let fences: u64 = d.partitions.iter().map(fence_bytes).sum();
+            assert!(fences > 4 * LONG as u64);
+            assert!(members.borrow().kept.bytes() >= fences);
+            drop(members);
+
+            // The new vocabulary keeps the last key of each partition.
+            let new = open_vocabulary(next.path(), &d, &mut work, &|| Ok(())).unwrap();
+            assert!(work.standing.bytes() >= LONG as u64);
+            for (key, p) in extension.keys.iter().zip(&extension.placements) {
+                assert_eq!(new.find_id(key), Some(p.id));
+            }
+            drop(new);
+            // room to compare the fences, but not to open the vocabulary
+            let mut small = within(Some(9 << 20));
+            assert!(matches!(
+                open_vocabulary(next.path(), &d, &mut small, &|| Ok(())),
+                Err(Error::BudgetExceeded(_))
+            ));
         }
     }
 
@@ -966,6 +1313,7 @@ mod tests {
             placements,
             translated: Box::new(snap),
         };
+        let members = members(&within(None));
         let c = Candidate {
             build: Build {
                 dir: next.path(),
@@ -976,6 +1324,7 @@ mod tests {
             source: dir,
             store: &store,
             fsst_batch: usize::MAX,
+            members: &members,
         };
         let mut d = old.clone();
         d.build = c.uuid;

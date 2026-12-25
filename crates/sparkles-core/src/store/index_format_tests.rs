@@ -1,5 +1,6 @@
 //! The index format of a new dataset, and the datasets that keep another one.
 
+use super::compaction::in_writer_profile;
 use super::*;
 use crate::builder::{BuildOptions, IndexFormat, MIN_PLAN_BYTES};
 use crate::io::{RdfFormat, Source};
@@ -470,6 +471,74 @@ fn a_partial_compaction_too_large_for_its_limit_falls_back_to_a_full_build() {
         insert(&s, "urn:small");
         let report = s.compact_with(&always()).unwrap();
         assert_eq!(report.mode, "partial", "{case}: {report:?}");
+        let expected = dump(&s);
+        drop(s);
+        sound(dir.path(), &expected);
+    }
+}
+
+/// A test that needs the default writer gets it in its own process when the suite runs
+/// with `lsm` selected by name.
+#[test]
+fn a_writer_profile_overrides_an_inherited_named_format() {
+    const INHERITED: &str = "SPARKLES_TEST_INHERITED_FORMAT";
+    if std::env::var_os(INHERITED).is_some() {
+        if in_writer_profile(false) {
+            assert!(!*crate::format6::runs::WRITE);
+            assert_eq!(IndexFormat::process_default(), IndexFormat::Partitioned);
+        }
+        return;
+    }
+    for name in ["lsm", "7"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(INHERITED, "1")
+            .env("SPARKLES_INDEX_FORMAT", name)
+            .env_remove("SPARKLES_FORMAT7_LSM")
+            .env_remove("SPARKLES_TEST_WRITER_PROFILE")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name}");
+    }
+}
+
+/// `SPARKLES_INDEX_FORMAT=lsm` alone selects the run writer, whose flushes run within a
+/// build-memory limit.
+#[cfg(unix)]
+#[test]
+fn a_named_lsm_dataset_flushes_runs_within_a_memory_limit() {
+    if !in_writer_profile(true) {
+        return;
+    }
+    for (pool, budget) in [(Some(256 << 20), None), (None, Some(MIN_PLAN_BYTES))] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = partitioned(
+            dir.path(),
+            3000,
+            BuildOptions {
+                memory_budget: budget,
+                ..Default::default()
+            },
+        );
+        assert_eq!(format(&s), 7);
+        let pool = pool.map(crate::sparql::pool::QueryPool::new);
+        if let Some(pool) = &pool {
+            s.bind_bulk_pool(pool);
+        }
+        for round in 1..=3 {
+            insert(&s, &format!("urn:new{round}"));
+            let expected = dump(&s);
+            let report = s.compact_with(&always()).unwrap();
+            assert_eq!(report.mode, "partial", "{report:?}");
+            let snap = s.snapshot();
+            assert!(snap.delta.is_empty());
+            let directory = snap.generation.meta.directory.as_ref().unwrap();
+            assert_eq!(directory.layout.as_ref().unwrap().runs.len(), round);
+            assert_eq!(dump(&s), expected);
+            if let Some(pool) = &pool {
+                assert_eq!(pool.granted(), 0, "the flush returned its grant");
+            }
+        }
         let expected = dump(&s);
         drop(s);
         sound(dir.path(), &expected);

@@ -230,34 +230,36 @@ fn new_terms(
                 check()?;
             }
             let id = Id(key[0]);
-            if ids.insert(id, Id::UNDEF).is_none() {
-                let refusal =
-                    || Err("inserted terms not in the vocabulary would move existing IDs".into());
-                if g.vocab.is_empty() {
-                    return Ok(refusal());
-                }
-                if g.meta.directory.is_none() && last.is_none() {
-                    last = Some(
-                        g.vocab
-                            .get(crate::vocab::VocabRank(g.vocab.len() - 1))
-                            .ok_or_else(|| Error::Corrupt("invalid final vocabulary key".into()))?,
-                    );
-                }
-                let term = g
-                    .dvocab
-                    .get(id.payload())
-                    .ok_or_else(|| Error::Corrupt("missing delta vocabulary key".into()))?;
-                admit(term.capacity() as u64 + TERM_BYTES)?;
-                // No literal or triple-term boundary, numeric value, FSST
-                // split or existing ID may move under a partial rewrite.
-                if last
-                    .as_ref()
-                    .is_some_and(|key| !term.starts_with(b"<") || *key >= term)
-                {
-                    return Ok(refusal());
-                }
-                entries.push((term, id));
+            if ids.contains_key(&id) {
+                continue;
             }
+            let refusal =
+                || Err("inserted terms not in the vocabulary would move existing IDs".into());
+            if g.vocab.is_empty() {
+                return Ok(refusal());
+            }
+            if g.meta.directory.is_none() && last.is_none() {
+                last = Some(
+                    g.vocab
+                        .get(crate::vocab::VocabRank(g.vocab.len() - 1))
+                        .ok_or_else(|| Error::Corrupt("invalid final vocabulary key".into()))?,
+                );
+            }
+            // Charge the key and its entries before copying any of its bytes.
+            let term = g
+                .dvocab
+                .get_admitted(id.payload(), |len| admit(len as u64 + TERM_BYTES))?
+                .ok_or_else(|| Error::Corrupt("missing delta vocabulary key".into()))?;
+            ids.insert(id, Id::UNDEF);
+            // No literal or triple-term boundary, numeric value, FSST
+            // split or existing ID may move under a partial rewrite.
+            if last
+                .as_ref()
+                .is_some_and(|key| !term.starts_with(b"<") || *key >= term)
+            {
+                return Ok(refusal());
+            }
+            entries.push((term, id));
         }
     }
     if entries.is_empty() {
@@ -339,13 +341,14 @@ fn rebuild_reifiers(
     vocabulary: &Vocab,
     interrupt: &crate::builder::InterruptFn,
     limit: Option<u64>,
+    admit: &mut dyn FnMut(u64) -> Result<()>,
     open_pos: impl FnOnce() -> Result<PermIndex>,
 ) -> Result<crate::reifiers::ReifierInfo> {
     let Some(id) = vocabulary.find_id(crate::reifiers::RDF_REIFIES_KEY) else {
         return Ok(crate::reifiers::ReifierInfo::empty());
     };
     let pos = open_pos()?;
-    crate::reifiers::build_within(dir, vocabulary, &pos, Some(id), limit, &|| interrupt())
+    crate::reifiers::build_within(dir, vocabulary, &pos, id, limit, &|| interrupt(), admit)
 }
 
 fn rewrite_patterns(
@@ -773,7 +776,7 @@ pub(crate) fn write(
             stats.value.quads
         )));
     }
-    let reifiers = rebuild_reifiers(dir, vocabulary, interrupt, None, || {
+    let reifiers = rebuild_reifiers(dir, vocabulary, interrupt, None, &mut |_| Ok(()), || {
         PermIndex::open(dir, Perm::Pos)
     })?;
     let features = if plan.extension.is_some() {

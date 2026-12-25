@@ -3384,10 +3384,12 @@ impl Vocab {
     }
 
     /// Stream a contiguous interval through one checked reconstruction
-    /// buffer. A partition may start partway through a global block.
+    /// buffer. A partition may start partway through a global block. `admit` is given
+    /// the most bytes the buffer has taken, before it grows to them.
     pub(crate) fn for_each_range(
         &self,
         range: std::ops::Range<u64>,
+        mut admit: impl FnMut(u64) -> Result<()>,
         mut emit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         if range.start > range.end || range.end > self.len {
@@ -3399,8 +3401,11 @@ impl Vocab {
             reserve: |n: usize| {
                 // Include the old buffer throughout each replacement.
                 let bytes = (n as u64).saturating_mul(2);
-                charge.reserve(bytes.saturating_sub(high))?;
-                high = high.max(bytes);
+                if bytes > high {
+                    admit(bytes)?;
+                    charge.reserve(bytes - high)?;
+                    high = bytes;
+                }
                 Ok(())
             },
         };
@@ -3478,6 +3483,10 @@ const FSST_BATCH: usize = FC_BLOCK * 4096;
 /// the end of a block, so that long keys do not hold [`FSST_BATCH`] of them.
 const FSST_BATCH_BYTES: usize = 64 << 20;
 
+/// What coding a batch takes at most, as a multiple of the bytes it holds: the compressor
+/// output with twice the room of its input, the codes, and the coded blocks as they grow.
+pub(crate) const FSST_CODING: u64 = 8;
+
 /// The keys of an FSST-coded vocabulary not written yet (see [`VocabWriter::flush_fsst`]).
 struct FsstWriter {
     enc: fsst::Encoder,
@@ -3523,6 +3532,28 @@ impl VocabWriter {
     /// Number of completed FSST batch flushes executed by this writer so far.
     pub(crate) fn fsst_flushes(&self) -> u64 {
         self.fsst.as_ref().map_or(0, |f| f.flushes)
+    }
+
+    /// The most heap bytes that the buffers which grow with the keys take while the
+    /// writer accepts a key of `len` bytes and then codes all it has collected. The file
+    /// buffers and the batch's entries have a fixed size and are not included.
+    pub(crate) fn push_bytes(&self, len: usize) -> u64 {
+        // A buffer that grows is copied, so the old one is live beside the new one.
+        let grown = |capacity: usize, used: usize, add: usize| -> u64 {
+            let next = sparkles_budget::sizes::vec_grown(capacity, used, add, 1);
+            let old = if next == capacity { 0 } else { capacity };
+            (next as u64).saturating_add(old as u64)
+        };
+        // the numeric column parses a copy of a literal
+        let keys = grown(self.prev.capacity(), 0, len).saturating_add(2 * len as u64);
+        keys.saturating_add(match &self.fsst {
+            None => grown(self.buf.capacity(), 20, len),
+            Some(f) => {
+                let held = f.bytes.len().saturating_add(len) as u64;
+                grown(f.bytes.capacity(), f.bytes.len(), len)
+                    .saturating_add(held.saturating_mul(FSST_CODING))
+            }
+        })
     }
 
     /// Physical capacity of the previous-key scratch buffer.
@@ -7095,16 +7126,23 @@ mod tests {
                 Sparse::encode(&entries).unwrap()
             );
             let mut rank = 13;
-            v.for_each_range(13..4199, |key| {
-                assert_eq!(key, keys[rank]);
-                rank += 1;
-                Ok(())
-            })
+            v.for_each_range(
+                13..4199,
+                |_| Ok(()),
+                |key| {
+                    assert_eq!(key, keys[rank]);
+                    rank += 1;
+                    Ok(())
+                },
+            )
             .unwrap();
             assert_eq!(rank, 4199);
-            assert!(v.for_each_range(4203..4204, |_| Ok(())).is_err());
             assert!(
-                v.for_each_range(0..2, |_| Err(crate::Error::invalid("stop")))
+                v.for_each_range(4203..4204, |_| Ok(()), |_| Ok(()))
+                    .is_err()
+            );
+            assert!(
+                v.for_each_range(0..2, |_| Ok(()), |_| Err(crate::Error::invalid("stop")))
                     .is_err()
             );
         }

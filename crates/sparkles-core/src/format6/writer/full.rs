@@ -349,7 +349,7 @@ impl Build<'_> {
             32 << 20,
         );
         full.rows = range_rows;
-        let writer = self.vocab_writer(codec, 0, n, |i| Ok(key(i)))?;
+        let writer = self.vocab_writer(codec, 0, n, |i, read| read(&key(i)))?;
         let mut vocabulary = Vocabulary::new(Some(&mut full), writer, &|| Ok(()), 16);
         for i in 0..n {
             vocabulary.push(&key(i))?;

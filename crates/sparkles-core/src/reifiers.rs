@@ -426,7 +426,8 @@ fn reduce_runs(
 }
 
 /// Collect `(graph, term_hash, reifier, triple_term)` keys for `reifies` from `pos`,
-/// spilling sorted runs of at most `chunk_entries` into `spill_dir` when needed.
+/// spilling sorted runs of at most `chunk_entries` into `spill_dir` when needed. `admit`
+/// is asked for the bytes that rebuilding a triple term's key takes before it does.
 fn collect_pos_runs(
     spill_dir: &mut impl FnMut() -> Result<PathBuf>,
     vocab: &Vocab,
@@ -434,6 +435,7 @@ fn collect_pos_runs(
     reifies: Id,
     chunk_entries: usize,
     interrupt: &dyn Fn() -> Result<()>,
+    admit: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<(Vec<Key>, RunGuard, Vec<PathBuf>)> {
     let chunk_entries = chunk_entries.max(1);
     let (lo, hi) = pos.block_range(&[reifies.0]);
@@ -445,6 +447,7 @@ fn collect_pos_runs(
     }
     let mut last_o: Option<Id> = None;
     let mut last_hashes: (Option<u64>, Option<u64>) = (None, None);
+    let mut scratch = 0;
 
     for b in lo..hi {
         interrupt()?;
@@ -469,11 +472,17 @@ fn collect_pos_runs(
                 let h = vocab
                     .get_with_checked(
                         vocab.rank_or_end(o),
-                        |_| Ok::<(), ()>(()),
+                        |capacity| {
+                            // the old buffer and the new one while it grows
+                            let bytes = 2 * capacity as u64;
+                            if bytes > scratch {
+                                admit(bytes - scratch)?;
+                                scratch = bytes;
+                            }
+                            Ok::<(), Error>(())
+                        },
                         triple_key_term_hashes,
-                    )
-                    .ok()
-                    .flatten()
+                    )?
                     .flatten()
                     .unwrap_or((None, None));
                 last_o = Some(o);
@@ -508,9 +517,9 @@ pub fn build(
         vocab,
         pos,
         reifies,
-        SORT_CHUNK_ENTRIES,
-        MAX_MERGE_FANIN,
+        (SORT_CHUNK_ENTRIES, MAX_MERGE_FANIN),
         interrupt,
+        &mut |_| Ok(()),
     )
 }
 
@@ -529,23 +538,25 @@ pub(crate) fn working_bytes(limit: Option<u64>) -> u64 {
     (3 * chunk_within(limit) * ENTRY + MAX_MERGE_FANIN * (64 << 10) + (1 << 20)) as u64
 }
 
-/// [`build`] with a sort buffer sized for a memory limit of `limit` bytes.
+/// [`build`] with a sort buffer sized for a memory limit of `limit` bytes. `admit` is
+/// asked for what rebuilding a long key takes besides [`working_bytes`].
 pub(crate) fn build_within(
     dir: &Path,
     vocab: &Vocab,
     pos: &PermIndex,
-    reifies: Option<Id>,
+    reifies: Id,
     limit: Option<u64>,
     interrupt: &dyn Fn() -> Result<()>,
+    admit: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<ReifierInfo> {
     build_with_limits(
         dir,
         vocab,
         pos,
-        reifies,
-        chunk_within(limit),
-        MAX_MERGE_FANIN,
+        Some(reifies),
+        (chunk_within(limit), MAX_MERGE_FANIN),
         interrupt,
+        admit,
     )
 }
 
@@ -554,9 +565,9 @@ fn build_with_limits(
     vocab: &Vocab,
     pos: &PermIndex,
     reifies: Option<Id>,
-    chunk_entries: usize,
-    max_fanin: usize,
+    (chunk_entries, max_fanin): (usize, usize),
     interrupt: &dyn Fn() -> Result<()>,
+    admit: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<ReifierInfo> {
     let Some(reifies) = reifies else {
         let _ = std::fs::remove_file(dir.join(FILE));
@@ -569,6 +580,7 @@ fn build_with_limits(
         reifies,
         chunk_entries,
         interrupt,
+        admit,
     )?;
 
     if active.is_empty() {
@@ -1062,6 +1074,7 @@ fn verify_with_limits(
             reifies,
             chunk_entries,
             &|| Ok(()),
+            &mut |_| Ok(()),
         )?;
         if active.is_empty() {
             buf.sort_unstable();
@@ -1252,13 +1265,21 @@ mod tests {
             &vocab,
             &pos,
             reifies,
-            10_000,
-            64,
+            (10_000, 64),
             &|| Ok(()),
+            &mut |_| Ok(()),
         )
         .unwrap();
-        let info_spill =
-            build_with_limits(dir_spill.path(), &vocab, &pos, reifies, 7, 2, &|| Ok(())).unwrap();
+        let info_spill = build_with_limits(
+            dir_spill.path(),
+            &vocab,
+            &pos,
+            reifies,
+            (7, 2),
+            &|| Ok(()),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
         assert_eq!(info_spill, info_mem);
         assert!(info_spill.entries > 45);
         assert_eq!(

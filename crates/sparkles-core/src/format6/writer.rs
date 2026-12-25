@@ -43,6 +43,10 @@ pub(crate) fn binary_stats(dir: &Path, interrupt: &dyn Fn() -> Result<()>) -> Re
     )
 }
 
+/// The keys a partition's FSST tables are trained on, and the bytes sampled of each.
+const SAMPLES: u64 = 256;
+const SAMPLE_BYTES: usize = 1024;
+
 pub(crate) struct Build<'a> {
     pub dir: &'a Path,
     pub scratch: &'a Path,
@@ -104,15 +108,10 @@ impl Build<'_> {
         codec: VocabCodec,
         base: u64,
         end: u64,
-        key: impl Fn(u64) -> Result<Vec<u8>>,
+        read: impl Fn(u64, &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>,
     ) -> Result<VocabWriter> {
         Ok(if codec == VocabCodec::Fsst {
-            let mut samples = [Vec::new(), Vec::new()];
-            for i in (base..end).step_by((end - base).div_ceil(256) as usize) {
-                let mut k = key(i)?;
-                k.truncate(1024);
-                samples[usize::from(!fsst::is_first_kind(&k))].push(k);
-            }
+            let samples = fsst_samples(base, end, read)?;
             let refs = samples
                 .each_ref()
                 .map(|keys| keys.iter().map(Vec::as_slice).collect::<Vec<_>>());
@@ -160,6 +159,25 @@ impl Build<'_> {
     }
 }
 
+/// Sample the prefixes of evenly spaced keys of `base..end`, by the table that codes
+/// them. `read` lends each key, of which only [`SAMPLE_BYTES`] are copied, so that the
+/// samples of long keys keep no larger allocation.
+fn fsst_samples(
+    base: u64,
+    end: u64,
+    read: impl Fn(u64, &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>,
+) -> Result<[Vec<Vec<u8>>; 2]> {
+    let mut samples = [Vec::new(), Vec::new()];
+    for i in (base..end).step_by((end - base).div_ceil(SAMPLES) as usize) {
+        read(i, &mut |key| {
+            let prefix = &key[..key.len().min(SAMPLE_BYTES)];
+            samples[usize::from(!fsst::is_first_kind(key))].push(prefix.to_vec());
+            Ok(())
+        })?;
+    }
+    Ok(samples)
+}
+
 impl Directory {
     /// Negotiate from the completed directory, including inherited BP01
     /// ranges. A standalone build has no live store to upgrade here.
@@ -182,6 +200,19 @@ mod tests {
     use super::*;
     use crate::id::{Id, Tag};
     use crate::index::BlockCache;
+
+    #[test]
+    fn samples_of_long_keys_keep_only_their_prefixes() {
+        let long = vec![b'x'; 1 << 20];
+        let samples = fsst_samples(7, 1007, |_, read| read(&long)).unwrap();
+        let keys: Vec<_> = samples.iter().flatten().collect();
+        assert_eq!(keys.len(), 250);
+        for key in keys {
+            assert_eq!(key[..], long[..SAMPLE_BYTES]);
+            assert!(key.capacity() <= SAMPLE_BYTES, "{}", key.capacity());
+        }
+    }
+
     #[test]
     fn format6_many_partitions_and_ranges() {
         let temp = tempfile::tempdir().unwrap();

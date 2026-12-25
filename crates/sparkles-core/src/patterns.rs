@@ -1137,16 +1137,43 @@ pub fn touched_subjects(snap: &Snapshot, scope: Scope, limit: usize) -> Option<V
 /// The predicates subject `s` has in `scope`'s graphs of `snap`, base and delta merged,
 /// into `out` (cleared first), in id order.
 pub fn current_predicates(snap: &Snapshot, scope: Scope, s: u64, out: &mut Vec<u64>) -> Result<()> {
+    current_predicates_admitted(snap, scope, s, out, &mut |_| Ok(()))
+}
+
+/// [`current_predicates`], passing the bytes of each allocation of `out` to `admit`
+/// before `out` grows into it.
+fn current_predicates_admitted(
+    snap: &Snapshot,
+    scope: Scope,
+    s: u64,
+    out: &mut Vec<u64>,
+    admit: &mut dyn FnMut(u64) -> Result<()>,
+) -> Result<()> {
     out.clear();
-    let mut add = |k: &Key| {
+    let mut add = |k: &Key| -> Result<()> {
         if scope.accepts(k[3]) && out.last() != Some(&k[1]) {
+            if out.len() == out.capacity() {
+                let grown = sparkles_budget::sizes::vec_grown(
+                    out.capacity(),
+                    out.len(),
+                    1,
+                    size_of::<u64>(),
+                );
+                admit((grown * size_of::<u64>()) as u64)?;
+                out.reserve_exact(grown - out.len());
+            }
             out.push(k[1]);
         }
+        Ok(())
     };
     snap.scan(Perm::Spo, &[s], |c| {
         match c {
-            Chunk::Block(b, lo, hi) => (lo..hi).for_each(|i| add(&b.key(i))),
-            Chunk::Row(k) => add(&k),
+            Chunk::Block(b, lo, hi) => {
+                for i in lo..hi {
+                    add(&b.key(i))?;
+                }
+            }
+            Chunk::Row(k) => add(&k)?,
         }
         Ok(true)
     })
@@ -1184,8 +1211,7 @@ fn correction_admitted(
             check()?;
         }
         let base = cursor.seek(s)?;
-        current_predicates(snap, scope, s, &mut now)?;
-        admit((now.capacity() * size_of::<u64>()) as u64)?;
+        current_predicates_admitted(snap, scope, s, &mut now, admit)?;
         touched.push(Touched {
             subject: s,
             base,
@@ -1977,6 +2003,46 @@ mod tests {
 
     fn dg() -> u64 {
         Id::DEFAULT_GRAPH.0
+    }
+
+    #[test]
+    fn predicates_are_admitted_before_their_vector_grows() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let data: String = (0..100)
+            .map(|i| format!("<urn:s> <urn:p{i}> <urn:o> .\n"))
+            .collect();
+        crate::sparql::update::update(
+            &store,
+            &format!("INSERT DATA {{ {data} }}"),
+            &Default::default(),
+        )
+        .unwrap();
+        let snap = store.snapshot();
+        let s = snap.delta.ins[Perm::Spo.index()].iter().next().unwrap()[0];
+        for limit in [0u64, 32, 200] {
+            let mut out = Vec::new();
+            let mut admitted = 0;
+            let result =
+                current_predicates_admitted(&snap, Scope::Default, s, &mut out, &mut |bytes| {
+                    if admitted + bytes > limit {
+                        return Err(Error::BudgetExceeded(crate::Budget {
+                            kind: crate::BudgetKind::Memory,
+                            limit,
+                            requested: admitted + bytes,
+                        }));
+                    }
+                    admitted += bytes;
+                    Ok(())
+                });
+            assert!(matches!(result, Err(Error::BudgetExceeded(_))), "{limit}");
+            assert!(
+                (out.capacity() * size_of::<u64>()) as u64 <= admitted,
+                "{limit}: a refused growth was allocated"
+            );
+        }
+        let mut out = Vec::new();
+        current_predicates(&snap, Scope::Default, s, &mut out).unwrap();
+        assert_eq!(out.len(), 100);
     }
 
     #[test]

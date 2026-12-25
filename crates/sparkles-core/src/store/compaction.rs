@@ -5336,15 +5336,31 @@ pub(super) fn in_writer_profile(partitioned: bool) -> bool {
     if *crate::format6::runs::WRITE == partitioned && !*crate::format6::WRITE_DEFAULT_GSPO {
         return true;
     }
-    assert!(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap()])
-            .env("SPARKLES_FORMAT7_LSM", if partitioned { "1" } else { "0" })
-            .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "0")
-            .status()
-            .unwrap()
-            .success()
+    // A child that did not get its profile would start another one without end.
+    const CHILD: &str = "SPARKLES_TEST_WRITER_PROFILE";
+    let profile = if partitioned { "lsm" } else { "default" };
+    assert_ne!(
+        std::env::var(CHILD).as_deref(),
+        Ok(profile),
+        "the writer profile did not take effect"
     );
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(CHILD, profile)
+        .env("SPARKLES_FORMAT6_DEFAULT_GSPO", "0");
+    // Either the name or the older switch selects the lsm writer, so neither may be
+    // inherited by a child of the other profile.
+    if partitioned {
+        child
+            .env("SPARKLES_INDEX_FORMAT", "lsm")
+            .env_remove("SPARKLES_FORMAT7_LSM");
+    } else {
+        child
+            .env_remove("SPARKLES_INDEX_FORMAT")
+            .env("SPARKLES_FORMAT7_LSM", "0");
+    }
+    assert!(child.status().unwrap().success());
     false
 }
 
