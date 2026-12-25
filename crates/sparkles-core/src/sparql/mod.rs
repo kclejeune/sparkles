@@ -2990,14 +2990,16 @@ fn graph_root(kind: QueryKind, mut where_plan: PlanInfo, stage: Instant) -> Plan
 /// without executing it.
 pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(String, PlanInfo)> {
     let (parsed, unlisted) = parse_query_for(q, opts)?;
-    explain_query(snap, &parsed, &unlisted)
+    explain_query(snap, &parsed, &unlisted, None)
 }
 
-/// [`explain`] for a query that is already algebra, as the Cypher compiler builds it.
+/// [`explain`] for a query that is already algebra, as the Cypher compiler builds it. With
+/// `budget`, planning charges the memory of that request.
 pub fn explain_query(
     snap: Arc<Snapshot>,
     parsed: &Query,
     opts: &QueryOptions,
+    budget: Option<&output::OutputBudget>,
 ) -> Result<(String, PlanInfo)> {
     let _local = snap
         .generation
@@ -3010,7 +3012,20 @@ pub fn explain_query(
         let (_, dataset, base) = split(parsed);
         extensions::check_family(snap.dataset_id)?;
         let (demand_opts, rdfs_skipped) = demand_options(opts);
-        let mut ctx = make_ctx(snap, demand_opts.as_ref().unwrap_or(opts), dataset, base)?;
+        let parent = budget
+            .map(output::OutputBudget::memory_parent)
+            .transpose()?;
+        let mut ctx = make_ctx_input_policy(
+            snap,
+            demand_opts.as_ref().unwrap_or(opts),
+            dataset,
+            base,
+            None,
+            None,
+            parent,
+            None,
+            None,
+        )?;
         let rewritten = match &opts.reasoning {
             Some(provider) => reasoning::rewrite(&ctx, provider, parsed, opts)?,
             None => None,
@@ -3069,6 +3084,8 @@ pub fn explain_query(
         drop(rewrite_charge);
         depth::check_plan(node.depth())?;
         let mut info = exec::try_describe(&ctx, &node)?;
+        // a constant that the memory limit refused leaves no value in the plan
+        ctx.check()?;
         if let Some(a) = &ctx.reasoning {
             info = a.wrap(info);
         }

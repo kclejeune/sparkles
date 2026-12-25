@@ -222,12 +222,17 @@ impl Prepared {
     pub fn explain(self) -> Result<Explained> {
         let mut held = Meter::new(&self.reader.budget)?;
         let (sparql, algebra) = self.texts(&mut held)?;
-        // the planner writes the algebra once more
-        held.many(1, algebra.len())?;
+        // the planner copies the algebra, rewrites it and writes it once more
+        held.many(4, algebra.len())?;
         drop(algebra);
         let mut o = self.reader.options.clone();
         o.initial_bindings = self.plan.seeds.clone();
-        let (algebra, plan) = explain_query(self.reader.snap.clone(), &self.plan.query, &o)?;
+        let (algebra, plan) = explain_query(
+            self.reader.snap.clone(),
+            &self.plan.query,
+            &o,
+            Some(&self.reader.budget),
+        )?;
         Ok(Explained {
             sparql,
             algebra,

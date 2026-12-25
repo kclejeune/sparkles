@@ -1166,3 +1166,31 @@ fn a_request_account_is_shared_by_its_cursors() {
     assert!(budget.live_bytes() <= base + (16 << 10));
     assert!(open().is_ok());
 }
+
+/// An EXPLAIN on a request's account cannot plan on an allowance of its own.
+#[test]
+fn an_explain_charges_the_request() {
+    use crate::sparql::{QueryOptions, explain_query};
+    let store = Store::in_memory(StoreOptions::default());
+    let opts = QueryOptions {
+        max_memory_bytes: Some(4 << 20),
+        ..Default::default()
+    };
+    let budget = OutputBudget::for_request(store.snapshot(), &opts).unwrap();
+    // planning keeps a copy of a constant that the store does not hold
+    let text = "x".repeat(256 << 10);
+    let query = spargebra::SparqlParser::new()
+        .parse_query(&format!("SELECT ?x {{ VALUES ?x {{ \"{text}\" }} }}"))
+        .unwrap();
+    let explain = |budget| explain_query(store.snapshot(), &query, &opts, budget).map(|_| ());
+    explain(Some(&budget)).unwrap();
+    let held = budget.reserve(budget.room()).unwrap();
+    assert!(matches!(
+        explain(Some(&budget)),
+        Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+    ));
+    // without the account the same options start a new allowance
+    explain(None).unwrap();
+    drop(held);
+    explain(Some(&budget)).unwrap();
+}
