@@ -391,7 +391,7 @@ fn a_stream_that_fails_before_it_is_parsed_is_named_by_the_last_report() {
     for (what, data) in [
         // before the bytes that tell the codec
         ("start", Vec::new()),
-        // while the stream is read ahead to choose a path
+        // while the stream is parsed, since a mixed load probes no size
         ("plain", nt.clone()),
         ("gzip", gzip(&nt)[..200].to_vec()),
         ("corrupt gzip", corrupt),
@@ -410,6 +410,84 @@ fn a_stream_that_fails_before_it_is_parsed_is_named_by_the_last_report() {
                 assert_ne!(last.phase, LoadPhase::Done, "{what}");
                 assert_eq!(last.files[1].state, LoadFileState::Failed, "{what}");
                 assert_eq!(last.count_files(LoadFileState::Failed), 1, "{what}");
+            }
+        }
+    }
+}
+
+/// Two streams, whose size a load probes before it parses either of them. The second one
+/// holds `data` and then fails, or stops the load through `cancel`.
+fn probe_streams(
+    data: &[u8],
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    replace: bool,
+    opts: &WriteOptions,
+) -> Error {
+    let good = std::io::Cursor::new(triples(0, 10));
+    let bad = Broken {
+        data: std::io::Cursor::new(data.to_vec()),
+        cancel,
+    };
+    let sources = [
+        Source::from_reader(good, RdfFormat::NTriples, None),
+        Source::from_reader(bad, RdfFormat::NTriples, None),
+    ];
+    // A load into an empty store always probes streams. A replace does so when the
+    // threshold is neither zero nor too large to count in bytes.
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 1_000_000,
+        ..Default::default()
+    });
+    if replace {
+        store
+            .replace_with(ReplaceTarget::All, &sources, CommitKind::GspPut, opts)
+            .unwrap_err()
+    } else {
+        store
+            .load_with(&sources, CommitKind::Load, opts)
+            .unwrap_err()
+    }
+}
+
+#[test]
+fn a_stream_that_fails_while_its_size_is_probed_is_named() {
+    let nt = triples(100, 3000);
+    for (what, data) in [("plain", nt.clone()), ("gzip", gzip(&nt)[..200].to_vec())] {
+        for replace in [true, false] {
+            let what = format!("{what} replace={replace}");
+            let (opts, seen) = observed();
+            // The codec is known before the stream fails.
+            assert!(data.len() > sparkles_core::codec::Codec::MAGIC_LEN);
+            let e = probe_streams(&data, None, replace, &opts);
+            assert!(e.to_string().contains("connection was lost"), "{what}: {e}");
+            let seen = seen.lock().unwrap();
+            let states = |p: &LoadProgress| [p.files[0].state, p.files[1].state];
+            // The good stream comes first, so it would be done if the parsing had begun.
+            assert_eq!(
+                states(seen.last().unwrap()),
+                [LoadFileState::Pending, LoadFileState::Failed],
+                "{what}"
+            );
+            for p in seen.iter() {
+                assert_eq!(p.count_files(LoadFileState::Parsing), 0, "{what}");
+                assert_eq!(p.quads, 0, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_load_stopped_while_a_size_is_probed_blames_no_stream() {
+    let nt = triples(100, 3000);
+    for data in [nt.clone(), gzip(&nt)] {
+        for replace in [true, false] {
+            let (mut opts, seen) = observed();
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            opts.cancel = Some(cancel.clone());
+            let e = probe_streams(&data, Some(cancel), replace, &opts);
+            assert!(matches!(e, Error::Cancelled), "{e}");
+            for p in seen.lock().unwrap().iter() {
+                assert_eq!(p.count_files(LoadFileState::Pending), 2);
             }
         }
     }
