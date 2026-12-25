@@ -671,6 +671,36 @@ async fn projectable(app: &Router, user: &str) -> Vec<String> {
     names
 }
 
+/// What a caller reads of the index's predicate need not be a vector of the index: an
+/// ordinary literal and a vector of another dimension name it to no caller, whether the
+/// index file or the delta would hold them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_listing_ignores_readable_values_that_are_no_vectors_of_the_index() {
+    const LITERAL: &str = r#"@prefix ex: <http://ex/> .
+<http://ex/ga> { ex:p1 a ex:Person ; ex:emb "[1, 0, 0]" . }
+"#;
+    const OTHER_DIMENSION: &str = r#"@prefix ex: <http://ex/> .
+<http://ex/ga> { ex:p2 a ex:Person ; ex:emb "[1, 0]"^^<urn:x-sparkles:vector> . }
+"#;
+    for part in [LITERAL, OTHER_DIMENSION] {
+        for packed in [2, 1] {
+            let (_dir, st, app) = vectors(&[HIDDEN, part], packed);
+            assert!(projectable(&app, "oga").await.is_empty(), "{part}");
+            for method in ["POST", "GET"] {
+                let r = projection(&app, "oga", method, "").await;
+                assert_eq!(r.status, StatusCode::NOT_FOUND, "{part}: {}", r.text());
+            }
+            // one vector of the index's dimension beside them is enough
+            let store = &st.get("ov").unwrap().store;
+            auth_test_support::load_rdf(store, READABLE, oxrdfio::RdfFormat::TriG);
+            assert_eq!(projectable(&app, "oga").await, ["v"]);
+            let r = projection(&app, "oga", "POST", "").await;
+            assert_eq!(r.status, StatusCode::OK, "{part}: {}", r.text());
+            assert_eq!(r.json()["entities"], 3, "{part}");
+        }
+    }
+}
+
 /// The listing names an index to a restricted caller exactly when the caller can project
 /// it: when it reads one of its vectors, in the index file or in the delta.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

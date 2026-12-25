@@ -496,8 +496,23 @@ impl Rows {
     }
 }
 
-/// Whether a view reads a row of `pred`: exactly when [`Rows::count`] counts one for it. It
-/// stops at the first row.
+/// The vector that the inserted quad `k` adds to a projection: a literal in a graph the view
+/// reads whose value is a vector of the index's dimension. The object of any other quad of
+/// the predicate is no vector of the index, though [`Rows::count`] counts it as room.
+fn inserted_vector(
+    snap: &Snapshot,
+    readable: &Readable,
+    k: &[u64; 4],
+    dim: usize,
+) -> Option<Vec<f32>> {
+    if !readable.reads(k[3]) {
+        return None;
+    }
+    from_key(&snap.key(Id(k[2]))?).filter(|v| v.len() == dim)
+}
+
+/// Whether [`project_readable`] finds a vector of `pred` to project for a view. It stops at
+/// the first one.
 pub(crate) fn any_row(
     snap: &Snapshot,
     readable: &Readable,
@@ -505,10 +520,13 @@ pub(crate) fn any_row(
     seg: &Segment,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<bool> {
+    if seg.dim == 0 {
+        return Ok(false);
+    }
     let pi = Perm::Pso.index();
     for (i, k) in snap.delta.ins[pi].range(keys_of(pred)).enumerate() {
         tick(i, check)?;
-        if readable.reads(k[3]) {
+        if inserted_vector(snap, readable, k, seg.dim).is_some() {
             return Ok(true);
         }
     }
@@ -623,12 +641,7 @@ pub(crate) fn project_readable(
     let mut inserted: rustc_hash::FxHashMap<(u64, u64), usize> = Default::default();
     for (i, k) in snap.delta.ins[pi].range(keys_of(pred)).enumerate() {
         tick(i, check)?;
-        if !readable.reads(k[3]) {
-            continue;
-        }
-        if let Some(v) = snap.key(Id(k[2])).and_then(|key| from_key(&key))
-            && v.len() == dim
-        {
+        if let Some(v) = inserted_vector(snap, readable, k, dim) {
             if neighbours.is_some() {
                 inserted.insert((k[1], k[2]), rows.len());
             }
