@@ -7886,6 +7886,81 @@ mod source_tests {
         assert!(main.branch("dev").is_ok());
     }
 
+    /// The build threads count the merged rows, so their callback is as able to delete the
+    /// branch that is compacted as the message callback is.
+    #[test]
+    fn compaction_merged_rows_callback_force_delete_refuses_without_deadlock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for controlled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let main =
+                Arc::new(Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap());
+            crate::sparql::update::update(
+                &main,
+                "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
+                &Default::default(),
+            )
+            .unwrap();
+            // the rows that the merge counts are those of the old generation
+            main.compact().unwrap();
+            main.create_branch("dev", &BranchOptions::default())
+                .unwrap();
+            let dev = main.branch("dev").unwrap().shared().unwrap();
+            crate::sparql::update::update(
+                &dev,
+                "INSERT DATA { <urn:dev1> <urn:p> \"v1\" . <urn:dev2> <urn:p> \"v2\" . }",
+                &Default::default(),
+            )
+            .unwrap();
+
+            let deleted: Arc<Mutex<Option<Result<()>>>> = Arc::new(Mutex::new(None));
+            let delete = {
+                let (main, deleted) = (main.clone(), deleted.clone());
+                move || {
+                    let mut slot = deleted.lock();
+                    if slot.is_none() {
+                        *slot = Some(main.delete_branch("dev", true));
+                    }
+                }
+            };
+            let mut opts = super::compaction::CompactOptions {
+                threads: Some(1),
+                partial: Some(super::PartialMode::Off),
+                ..Default::default()
+            };
+            let mut ctl = crate::task::Control::none();
+            if controlled {
+                ctl.progress = crate::task::Progress::new(move |_, message: &str| {
+                    if message.ends_with(" rows") {
+                        delete();
+                    }
+                });
+            } else {
+                opts.merged_rows = Some(Arc::new(move |_, _| delete()));
+            }
+
+            let dev_compact = dev.clone();
+            let (done_tx, done_rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done_tx.send(dev_compact.compact_controlled(&opts, &ctl));
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("compaction with a merged-rows callback must not deadlock")
+                .unwrap();
+
+            let err = deleted
+                .lock()
+                .take()
+                .expect("the merge should have counted its rows")
+                .expect_err("forced delete from a build thread must return Conflict");
+            assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+            assert!(main.branch("dev").is_ok());
+        }
+    }
+
     #[test]
     fn retired_branch_refuses_all_durable_replication_writes_and_generation_adoption() {
         let dir = tempfile::tempdir().unwrap();

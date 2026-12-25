@@ -1566,15 +1566,22 @@ impl Store {
             started: false,
             active: Arc::new(AtomicBool::new(true)),
         };
-        // Wrap any user progress callback so invocations from Rayon build-pool workers
-        // or helper threads also carry the active-compaction registration.
-        let wrapped_opts = o.progress.as_ref().map(|p| {
-            let p = p.clone();
+        // Wrap the user's callbacks so invocations from Rayon build-pool workers or
+        // helper threads also carry the active-compaction registration.
+        let wrapped_opts = (o.progress.is_some() || o.merged_rows.is_some()).then(|| {
             let mut cloned = o.clone();
-            cloned.progress = Some(Arc::new(move |msg: &str| {
-                let _guard = ActiveCompactionGuard::enter(id);
-                p(msg);
-            }));
+            if let Some(p) = cloned.progress.take() {
+                cloned.progress = Some(Arc::new(move |msg: &str| {
+                    let _guard = ActiveCompactionGuard::enter(id);
+                    p(msg);
+                }));
+            }
+            if let Some(f) = cloned.merged_rows.take() {
+                cloned.merged_rows = Some(Arc::new(move |rows, total| {
+                    let _guard = ActiveCompactionGuard::enter(id);
+                    f(rows, total);
+                }));
+            }
             cloned
         });
         let o = wrapped_opts.as_ref().unwrap_or(o);
