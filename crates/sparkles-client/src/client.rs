@@ -5,6 +5,7 @@ use crate::body::{RdfBody, UploadPart};
 use crate::credentials::{self, Credentials};
 use crate::error::{Error, Result, StatusCause, StatusError};
 use crate::input::Source;
+use crate::pace::{RateLimitPolicy, RateLimits, Route};
 use crate::retry::{self, RetryPolicy};
 use crate::routes::Op;
 use bytes::Bytes;
@@ -212,6 +213,7 @@ pub(crate) struct Inner {
     pub base: Option<Url>,
     pub auth: Auth,
     pub retry: RetryPolicy,
+    rate_limits: Option<RateLimits>,
     pub insecure_http: bool,
     pub timeout: Option<Duration>,
 }
@@ -229,6 +231,10 @@ impl std::fmt::Debug for Client {
             .field("base", &self.inner.base.as_ref().map(Url::as_str))
             .field("auth", &self.inner.auth)
             .field("retry", &self.inner.retry)
+            .field(
+                "rate_limit",
+                &self.inner.rate_limits.as_ref().map(|limits| &limits.policy),
+            )
             .finish()
     }
 }
@@ -240,6 +246,7 @@ pub struct ClientBuilder {
     auth: Option<Auth>,
     saved: bool,
     retry: Option<RetryPolicy>,
+    rate_limit: Option<RateLimitPolicy>,
     timeout: Option<Duration>,
     connect_timeout: Option<Duration>,
     insecure_http: bool,
@@ -305,6 +312,13 @@ impl ClientBuilder {
     /// The retry policy (default: [`RetryPolicy::default`]).
     pub fn retry(mut self, policy: RetryPolicy) -> Self {
         self.retry = Some(policy);
+        self
+    }
+
+    /// Wait out the server's rate limits under this policy. Without one, a `429` counts
+    /// against the retry policy like any other refusal and no request is held back.
+    pub fn rate_limit(mut self, policy: RateLimitPolicy) -> Self {
+        self.rate_limit = Some(policy);
         self
     }
 
@@ -415,6 +429,7 @@ impl ClientBuilder {
                 base,
                 auth,
                 retry: self.retry.unwrap_or_default(),
+                rate_limits: self.rate_limit.map(RateLimits::new),
                 insecure_http: self.insecure_http,
                 timeout: self.timeout,
             }),
@@ -644,10 +659,33 @@ impl Client {
         } else {
             policy.max_retries
         };
+        let limits = self
+            .inner
+            .rate_limits
+            .as_ref()
+            .map(|limits| (limits, Route::new(&r.method, &r.url)));
         let mut attempt = 0u32;
+        // The refusals and waits charged to the rate limit policy.
+        let mut limited = 0u32;
+        let mut waited = Duration::ZERO;
         let mut refreshed = false;
         let mut auth = self.auth_header(false).await?;
         loop {
+            if let Some((limits, route)) = &limits {
+                while let Err((policy, wait)) = limits.admit(route, Instant::now()) {
+                    let late = end
+                        .is_some_and(|end| wait >= end.saturating_duration_since(Instant::now()));
+                    let total = waited.saturating_add(wait);
+                    if late || total > limits.policy.max_wait {
+                        return Err(Error::RateLimited {
+                            policy,
+                            retry_after: wait,
+                        });
+                    }
+                    waited = total;
+                    tokio::time::sleep(wait).await;
+                }
+            }
             let req = self.build(r, auth.as_deref(), end).await?;
             if r.call
                 .cancel
@@ -664,6 +702,10 @@ impl Client {
             let wait = match self.inner.http.execute(req).await {
                 Ok(resp) => {
                     let status = resp.status();
+                    let refused = status == StatusCode::TOO_MANY_REQUESTS;
+                    if let Some((limits, route)) = &limits {
+                        limits.observe(route, refused, resp.headers(), Instant::now());
+                    }
                     if status.is_success() || status == StatusCode::NOT_MODIFIED {
                         return Ok(resp);
                     }
@@ -677,18 +719,33 @@ impl Client {
                         continue;
                     }
                     let delay = retry::server_delay(resp.headers());
-                    let retry = attempt < max
-                        && retry::retryable_status(status, resp.headers(), r.safe)
-                        && delay.is_none_or(|d| d <= policy.max_retry_after);
+                    let limits = limits.as_ref().filter(|_| refused).map(|(l, _)| &l.policy);
+                    let (wait, retry) = if let Some(limits) = limits {
+                        let wait = delay.unwrap_or_else(|| policy.backoff(limited));
+                        let total = waited.saturating_add(wait);
+                        let retry = !r.call.no_retry
+                            && limited < limits.max_retries
+                            && total <= limits.max_wait;
+                        limited += 1;
+                        waited = total;
+                        (wait, retry)
+                    } else {
+                        let wait = delay.unwrap_or_else(|| policy.backoff(attempt));
+                        let retry = attempt < max
+                            && retry::retryable_status(status, resp.headers(), r.safe)
+                            && delay.is_none_or(|d| d <= policy.max_retry_after);
+                        attempt += 1;
+                        (wait, retry)
+                    };
                     // Only a read can skip a proxy's non-JSON diagnostic. A write
                     // needs an explicit, verifiable refusal before any replay.
                     if !retry || !r.safe || json_diagnostic(resp.headers()) {
-                        let failure = status_error(r, resp, deadline).await?;
+                        let failure = status_error(r, resp, deadline, limits.is_some()).await?;
                         if !retry || !failure.retryable {
                             return Err(Error::Status(failure));
                         }
                     }
-                    delay.unwrap_or_else(|| policy.backoff(attempt))
+                    wait
                 }
                 Err(e) => {
                     if e.is_timeout() {
@@ -703,7 +760,9 @@ impl Client {
                             source: e,
                         });
                     }
-                    policy.backoff(attempt)
+                    let wait = policy.backoff(attempt);
+                    attempt += 1;
+                    wait
                 }
             };
             if let (Some(d), Some(end)) = (deadline, end)
@@ -715,7 +774,6 @@ impl Client {
                 .checked_add(wait)
                 .ok_or_else(|| Error::config("retry delay is too large"))?;
             tokio::time::sleep_until(wake.into()).await;
-            attempt += 1;
         }
     }
 
@@ -867,11 +925,34 @@ fn write_refused(bytes: &[u8]) -> bool {
     })
 }
 
+/// Whether a `429` body is the one Sparkles' limiter answers before it starts a request. It
+/// names no write outcome, so only a client with a rate limit policy takes it as leave to
+/// repeat a write.
+fn limiter_refused(bytes: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Limited<'a> {
+        limit_class: &'a str,
+        reason: &'a str,
+        retry_after_seconds: Option<u64>,
+        write_outcome: Option<serde::de::IgnoredAny>,
+        retryable: Option<bool>,
+    }
+    serde_json::from_slice::<Limited>(bytes).is_ok_and(|limited| {
+        !limited.limit_class.is_empty()
+            && matches!(limited.reason, "rate" | "failures")
+            && limited.retry_after_seconds.is_some()
+            && limited.write_outcome.is_none()
+            && limited.retryable != Some(false)
+    })
+}
+
 /// The error of a non-2xx response, with the server's JSON error body when it has one.
 async fn status_error(
     r: &Req,
     mut resp: reqwest::Response,
     deadline: Option<Duration>,
+    limiter: bool,
 ) -> Result<Box<StatusError>> {
     const MAX_DIAGNOSTIC: usize = 64 * 1024;
     let status = resp.status();
@@ -930,7 +1011,11 @@ async fn status_error(
         && !matches!(write_outcome.as_deref(), Some("committed" | "unknown"))
         // Serde also accepts a positional array for a struct. Replay requires
         // named fields on a complete object, with duplicate keys rejected.
-        && (r.safe || (!truncated && body.is_object() && json_diagnostic(&headers) && write_refused(&bytes)));
+        && (r.safe
+            || (!truncated
+                && body.is_object()
+                && json_diagnostic(&headers)
+                && (write_refused(&bytes) || (limiter && limiter_refused(&bytes)))));
     let status = status.as_u16();
     let message = (!r.safe && matches!(status, 301 | 302 | 303 | 307 | 308))
         .then(|| "refusing to redirect a write".to_owned())
@@ -993,10 +1078,30 @@ async fn an_interrupted_refusal_cannot_authorize_a_write() {
         Method::POST,
         Url::parse("https://example.org/update").unwrap(),
     );
-    let failure = status_error(&req, response.into(), None).await.unwrap();
+    let failure = status_error(&req, response.into(), None, false)
+        .await
+        .unwrap();
     assert!(failure.truncated);
     assert!(!failure.retryable);
     assert!(failure.write_outcome.is_none());
+}
+
+#[test]
+fn only_the_limiter_body_shows_a_write_was_not_started() {
+    assert!(limiter_refused(
+        br#"{"error":"slow","limitClass":"update","reason":"rate","retryAfterSeconds":1}"#
+    ));
+    for body in [
+        r#"{"limitClass":"update","reason":"rate"}"#,
+        r#"{"limitClass":"update","reason":"mint","retryAfterSeconds":1}"#,
+        r#"{"limitClass":"update","reason":"rate","retryAfterSeconds":1,"retryable":false}"#,
+        r#"{"limitClass":"update","reason":"rate","retryAfterSeconds":1,"writeOutcome":"unknown"}"#,
+        r#"{"limitClass":"a","limitClass":"b","reason":"rate","retryAfterSeconds":1}"#,
+        r#"{"error":"slow down"}"#,
+        "",
+    ] {
+        assert!(!limiter_refused(body.as_bytes()), "{body}");
+    }
 }
 
 /// Base64 for the Basic header, without a dependency.

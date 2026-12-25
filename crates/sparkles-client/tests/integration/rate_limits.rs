@@ -1,0 +1,258 @@
+//! The opt-in rate limit policy against a mock server that answers as scripted: retries
+//! after a `429`, their caps, writes and proactive pacing.
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::State;
+use axum::response::Response;
+use sparkles_client::{
+    CancellationToken, Client, ClientBuilder, Error, QueryOptions, RateLimitPolicy, RetryPolicy,
+    UpdateOptions,
+};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+type Fields = &'static [(&'static str, &'static str)];
+
+/// Replies in order, then success for every further request.
+#[derive(Clone)]
+struct Mock {
+    replies: Arc<Mutex<VecDeque<(u16, Fields, &'static str)>>>,
+    seen: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl Mock {
+    fn hits(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+    /// The time between the first two requests.
+    fn gap(&self) -> Duration {
+        let seen = self.seen.lock().unwrap();
+        seen[1] - seen[0]
+    }
+}
+
+async fn handle(State(mock): State<Mock>) -> Response {
+    mock.seen.lock().unwrap().push(Instant::now());
+    let reply = mock.replies.lock().unwrap().pop_front();
+    let (status, fields, body) = reply.unwrap_or((200, &[], r#"{"head":{},"boolean":true}"#));
+    let kind = if status == 200 {
+        "application/sparql-results+json"
+    } else {
+        "application/json"
+    };
+    let mut response = Response::builder()
+        .status(status)
+        .header("content-type", kind);
+    for (name, value) in fields {
+        response = response.header(*name, *value);
+    }
+    response.body(Body::from(body)).unwrap()
+}
+
+async fn start(replies: Vec<(u16, Fields, &'static str)>) -> (String, Mock) {
+    let mock = Mock {
+        replies: Arc::new(Mutex::new(replies.into())),
+        seen: Arc::default(),
+    };
+    let app = Router::new().fallback(handle).with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, mock)
+}
+
+/// A client whose ordinary retries are off, so only the rate limit policy repeats a call.
+fn client(base: &str, policy: RateLimitPolicy) -> Client {
+    ClientBuilder::new()
+        .base_url(base)
+        .retry(RetryPolicy::none())
+        .rate_limit(policy)
+        .build()
+        .unwrap()
+}
+
+fn reactive() -> RateLimitPolicy {
+    RateLimitPolicy {
+        proactive: false,
+        ..RateLimitPolicy::default()
+    }
+}
+
+const ONE_SECOND: Fields = &[("retry-after", "1")];
+const NOW: Fields = &[("retry-after", "0")];
+const LONG: Fields = &[("retry-after", "30")];
+const LIMITER: &str =
+    r#"{"error":"too many","limitClass":"update","reason":"rate","retryAfterSeconds":0}"#;
+
+#[tokio::test]
+async fn a_429_waits_for_retry_after() {
+    let (base, mock) = start(vec![(429, ONE_SECOND, "{}")]).await;
+    let ds = client(&base, reactive()).dataset("ds");
+    assert!(ds.ask("ASK {}").await.unwrap());
+    assert_eq!(mock.hits(), 2);
+    assert!(mock.gap() >= Duration::from_secs(1), "{:?}", mock.gap());
+}
+
+#[tokio::test]
+async fn the_policy_is_opt_in() {
+    let (base, mock) = start(vec![(429, NOW, "{}")]).await;
+    let ds = ClientBuilder::new()
+        .base_url(&base)
+        .retry(RetryPolicy::none())
+        .build()
+        .unwrap()
+        .dataset("ds");
+    assert_eq!(ds.ask("ASK {}").await.unwrap_err().status(), Some(429));
+    assert_eq!(mock.hits(), 1);
+}
+
+#[tokio::test]
+async fn retries_and_total_wait_are_capped() {
+    // the retry count
+    let (base, mock) = start(vec![(429, NOW, "{}"); 5]).await;
+    let policy = RateLimitPolicy {
+        max_retries: 2,
+        ..reactive()
+    };
+    let ds = client(&base, policy).dataset("ds");
+    assert_eq!(ds.ask("ASK {}").await.unwrap_err().status(), Some(429));
+    assert_eq!(mock.hits(), 3);
+
+    // one delay over the cap returns the refusal without waiting
+    let (base, mock) = start(vec![(429, LONG, "{}")]).await;
+    let policy = RateLimitPolicy {
+        max_wait: Duration::from_secs(5),
+        ..reactive()
+    };
+    let ds = client(&base, policy).dataset("ds");
+    let start_time = Instant::now();
+    match ds.ask("ASK {}").await.unwrap_err() {
+        Error::Status(status) => {
+            assert_eq!(status.status, 429);
+            assert_eq!(status.retry_after, Some(Duration::from_secs(30)));
+        }
+        error => panic!("{error:?}"),
+    }
+    assert!(start_time.elapsed() < Duration::from_secs(5));
+    assert_eq!(mock.hits(), 1);
+
+    // the cap is on the sum of the waits
+    let (base, mock) = start(vec![(429, ONE_SECOND, "{}"); 5]).await;
+    let policy = RateLimitPolicy {
+        max_wait: Duration::from_millis(1500),
+        ..reactive()
+    };
+    let ds = client(&base, policy).dataset("ds");
+    assert_eq!(ds.ask("ASK {}").await.unwrap_err().status(), Some(429));
+    assert_eq!(mock.hits(), 2);
+}
+
+#[tokio::test]
+async fn deadlines_cancellation_and_no_retry_end_the_wait() {
+    let (base, mock) = start(vec![(429, LONG, "{}"); 3]).await;
+    let ds = client(&base, reactive()).dataset("ds");
+    let begun = Instant::now();
+    let limit = Duration::from_secs(2);
+    let error = ds
+        .query_with("ASK {}", &QueryOptions::new().deadline(limit))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Deadline(d) if d == limit),
+        "{error:?}"
+    );
+    assert_eq!(mock.hits(), 1);
+
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+    });
+    let error = ds
+        .query_with("ASK {}", &QueryOptions::new().cancel(token))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Cancelled), "{error:?}");
+    assert_eq!(mock.hits(), 2);
+
+    let error = ds
+        .query_with("ASK {}", &QueryOptions::new().no_retry())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status(), Some(429));
+    assert_eq!(mock.hits(), 3);
+    assert!(begun.elapsed() < Duration::from_secs(20));
+}
+
+#[tokio::test]
+async fn a_write_is_repeated_only_after_the_limiter_refused_it() {
+    // A fixed reply after the retry ends the call, so the receipt does not matter.
+    const STOP: (u16, Fields, &str) = (400, &[], r#"{"error":"stop"}"#);
+    let update = "INSERT DATA { <urn:a> <urn:p> 1 }";
+
+    let (base, mock) = start(vec![(429, NOW, LIMITER), STOP]).await;
+    let ds = client(&base, reactive()).dataset("ds");
+    assert_eq!(ds.update(update).await.unwrap_err().status(), Some(400));
+    assert_eq!(mock.hits(), 2);
+
+    let (base, mock) = start(vec![(429, NOW, r#"{"error":"proxy"}"#), STOP]).await;
+    let ds = client(&base, reactive()).dataset("ds");
+    assert_eq!(ds.update(update).await.unwrap_err().status(), Some(429));
+    assert_eq!(mock.hits(), 1);
+
+    // a client without the policy keeps the strict rule
+    let (base, mock) = start(vec![(429, NOW, LIMITER), STOP]).await;
+    let ds = Client::new(&base).unwrap().dataset("ds");
+    let error = ds
+        .update_with(update, &UpdateOptions::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status(), Some(429));
+    assert_eq!(mock.hits(), 1);
+}
+
+#[tokio::test]
+async fn an_exhausted_limit_holds_the_next_request() {
+    const BODY: &str = r#"{"head":{},"boolean":true}"#;
+    const SPENT: Fields = &[
+        ("ratelimit", "\"query\";r=0;t=1"),
+        ("ratelimit-policy", "\"query\";q=1;w=1"),
+    ];
+    let (base, mock) = start(vec![(200, SPENT, BODY)]).await;
+    let client_a = client(&base, RateLimitPolicy::default());
+    assert!(client_a.dataset("ds").ask("ASK {}").await.unwrap());
+    // a clone shares the state
+    assert!(client_a.clone().dataset("ds").ask("ASK {}").await.unwrap());
+    assert_eq!(mock.hits(), 2);
+    assert!(mock.gap() >= Duration::from_millis(900), "{:?}", mock.gap());
+}
+
+#[tokio::test]
+async fn a_hold_beyond_the_deadline_or_cap_is_an_error() {
+    const BODY: &str = r#"{"head":{},"boolean":true}"#;
+    const SPENT: Fields = &[("ratelimit", "\"query\";r=0;t=90")];
+    let (base, mock) = start(vec![(200, SPENT, BODY)]).await;
+    let ds = client(&base, RateLimitPolicy::default()).dataset("ds");
+    assert!(ds.ask("ASK {}").await.unwrap());
+    for options in [
+        QueryOptions::new(),
+        QueryOptions::new().deadline(Duration::from_secs(10)),
+    ] {
+        let begun = Instant::now();
+        match ds.query_with("ASK {}", &options).await.map(|_| ()) {
+            Err(Error::RateLimited {
+                policy,
+                retry_after,
+            }) => {
+                assert_eq!(policy, "query");
+                assert!(retry_after > Duration::from_secs(60), "{retry_after:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(begun.elapsed() < Duration::from_secs(5));
+    }
+    assert_eq!(mock.hits(), 1);
+}

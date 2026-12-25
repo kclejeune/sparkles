@@ -55,6 +55,31 @@
 //! reads at most 64 KiB of diagnostics. It waits for `Retry-After`, the reset time
 //! of an exhausted `RateLimit` field or exponential backoff with jitter.
 //!
+//! # Rate limits
+//!
+//! [`ClientBuilder::rate_limit`] opts into a [`RateLimitPolicy`], which gives `429`
+//! replies their own retry count and a cap on the total time one call waits for them. A
+//! delay beyond the cap or the deadline returns the error at once. The policy also paces
+//! requests: the clones of a client remember the `RateLimit` and `RateLimit-Policy` fields
+//! of each route and hold a request until the server would admit it, or fail with
+//! [`Error::RateLimited`] when that takes too long. Under the policy a write is repeated
+//! after the refusal of Sparkles' own limiter, which answers before it starts a request.
+//! Any other `429` to a write still needs the diagnostic described above.
+//!
+//! ```no_run
+//! use sparkles_client::{Client, RateLimitPolicy};
+//! use std::time::Duration;
+//!
+//! # fn run() -> sparkles_client::Result<()> {
+//! let client = Client::builder("http://localhost:3030")
+//!     .rate_limit(RateLimitPolicy {
+//!         max_wait: Duration::from_secs(20),
+//!         ..RateLimitPolicy::default()
+//!     })
+//!     .build()?;
+//! # Ok(()) }
+//! ```
+//!
 //! # Cancellation
 //!
 //! Dropping a future or a result stream closes the connection, and Sparkles then
@@ -76,6 +101,7 @@ mod endpoint;
 mod error;
 mod history;
 mod input;
+mod pace;
 mod progress;
 pub use progress::{Index, IndexStatus, Observation, WaitOptions, WaitState};
 mod results;
@@ -100,6 +126,7 @@ pub use endpoint::{
 };
 pub use error::{Error, Result, StatusCause, StatusError};
 pub use history::{BranchDeleteOptions, DiffOptions, HistoryOptions};
+pub use pace::RateLimitPolicy;
 pub use results::{Quads, QueryResults, ResponseMeta, Solutions, Triples};
 pub use retry::{RateLimit, RetryPolicy};
 pub use types::{

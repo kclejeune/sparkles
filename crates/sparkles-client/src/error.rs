@@ -30,6 +30,14 @@ pub enum Error {
     /// The server sent no data while the client was waiting for a body chunk.
     #[error("no response data arrived within {0:?}")]
     TransferIdle(Duration),
+    /// The client held the request back for a rate limit the server reported, and the wait
+    /// exceeds the call's deadline or its rate limit policy. The request was not sent.
+    #[error("rate limit '{policy}' admits the next request in {retry_after:?}")]
+    RateLimited {
+        /// The limit's name, or the method and path that the server refused without one.
+        policy: String,
+        retry_after: Duration,
+    },
     /// The call's cancellation token was cancelled.
     #[error("the call was cancelled")]
     Cancelled,

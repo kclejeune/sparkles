@@ -111,23 +111,79 @@ pub struct RateLimit {
 /// Parse `RateLimit: "query";r=57;t=1` (the first item when several are listed).
 pub(crate) fn rate_limit(headers: &HeaderMap) -> Option<RateLimit> {
     let v = headers.get("ratelimit")?.to_str().ok()?;
-    let item = v.split(',').next()?.trim();
-    let mut parts = item.split(';');
-    let policy = parts.next()?.trim().trim_matches('"').to_string();
-    let (mut r, mut t) = (None, None);
-    for p in parts {
-        let (k, v) = p.trim().split_once('=')?;
-        match k.trim() {
-            "r" => r = v.trim().parse::<u64>().ok(),
-            "t" => t = v.trim().parse::<u64>().ok(),
-            _ => {}
-        }
-    }
+    rate_limit_item(v.split(',').next()?)
+}
+
+fn rate_limit_item(item: &str) -> Option<RateLimit> {
+    let (policy, r, t) = limit_item(item, "r", "t")?;
     Some(RateLimit {
         policy,
         remaining: r?,
         reset: Duration::from_secs(t.unwrap_or(0)),
     })
+}
+
+/// The name of one list member and two of its integer parameters.
+fn limit_item(item: &str, first: &str, second: &str) -> Option<(String, Option<u64>, Option<u64>)> {
+    let mut parts = item.split(';');
+    let policy = parts.next()?.trim().trim_matches('"').to_string();
+    let (mut a, mut b) = (None, None);
+    for p in parts {
+        let (k, v) = p.trim().split_once('=')?;
+        let k = k.trim();
+        if k == first {
+            a = v.trim().parse::<u64>().ok();
+        } else if k == second {
+            b = v.trim().parse::<u64>().ok();
+        }
+    }
+    Some((policy, a, b))
+}
+
+/// The members of a list field, over all of its lines.
+fn members<'a>(headers: &'a HeaderMap, name: &str) -> impl Iterator<Item = &'a str> {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+}
+
+/// Every item of the `RateLimit` field, as several limits can apply to one request.
+pub(crate) fn rate_limits(headers: &HeaderMap) -> Vec<RateLimit> {
+    members(headers, "ratelimit")
+        .filter_map(rate_limit_item)
+        .collect()
+}
+
+/// One item of the `RateLimit-Policy` field: `"query";q=100;w=60`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Quota {
+    pub policy: String,
+    pub requests: u64,
+    pub window: Duration,
+}
+
+impl Quota {
+    /// The time in which one request of the quota becomes available again.
+    pub(crate) fn refill(&self) -> Option<Duration> {
+        self.window
+            .checked_div(u32::try_from(self.requests).unwrap_or(u32::MAX))
+    }
+}
+
+/// The usable items of the `RateLimit-Policy` field.
+pub(crate) fn quotas(headers: &HeaderMap) -> Vec<Quota> {
+    members(headers, "ratelimit-policy")
+        .filter_map(|item| {
+            let (policy, q, w) = limit_item(item, "q", "w")?;
+            Some(Quota {
+                policy,
+                requests: q.filter(|q| *q > 0)?,
+                window: Duration::from_secs(w.filter(|w| *w > 0)?),
+            })
+        })
+        .collect()
 }
 
 /// The server's delay for a refused request: `Retry-After`, else the reset time of an
@@ -193,6 +249,28 @@ mod tests {
         );
         assert_eq!(server_delay(&h("ratelimit", "\"query\";r=5;t=3")), None);
         assert_eq!(rate_limit(&h("ratelimit", "garbage")), None);
+    }
+
+    #[test]
+    fn every_limit_and_quota_is_read() {
+        let mut m = h("ratelimit", "\"a\";r=1;t=2, \"b\";r=3");
+        m.append("ratelimit", HeaderValue::from_static("\"c\";r=0;t=9"));
+        let limits = rate_limits(&m);
+        let names: Vec<&str> = limits.iter().map(|l| l.policy.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        let quotas = quotas(&h(
+            "ratelimit-policy",
+            "\"a\";q=4;w=60, \"none\";q=0;w=1, \"b\";q=2",
+        ));
+        assert_eq!(
+            quotas,
+            [Quota {
+                policy: "a".into(),
+                requests: 4,
+                window: Duration::from_secs(60)
+            }]
+        );
+        assert_eq!(quotas[0].refill(), Some(Duration::from_secs(15)));
     }
 
     #[test]
