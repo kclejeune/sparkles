@@ -41,7 +41,7 @@ Sparkles separates in-process bindings from remote HTTP clients
 | JS / TS | [`@sparkles-rdf/engine`](../USAGE.md#javascript-and-typescript): Node-API, Node 22.12+ | [`@sparkles-rdf/client`](../../js/client/README.md): Fetch and Streams |
 
 Python releases the GIL during engine calls, Node.js streams rows lazily, and the JVM
-binding falls back to ARQ for Java-only functions. Both HTTP clients support standard
+binding falls back to ARQ for functions that only Jena knows. Both HTTP clients support standard
 SPARQL and Graph Store endpoints plus typed Sparkles admin calls. The Rust client honors
 cancellation, deadlines and `Retry-After` without retrying uncertain writes.
 
@@ -55,6 +55,10 @@ Readers and term streams are single-use unless a replay staging budget is config
 
 - **Batch membership:** `contains_all` (Rust, Python), `containsAll` (JVM) and `hasAll`
   (Node.js) test quads against one snapshot in order ([Python](../USAGE.md#python)).
+- **Query functions (Rust and JVM):** applications register scalar functions and aggregates
+  that the engine calls with batches of rows ([Rust](../USAGE.md#registered-scalar-functions),
+  [Java](../USAGE.md#java-query-functions)). Python and Node.js have no such registry, and
+  the JVM has none for property functions.
 - **Dump controls:** a dump in Python, the JVM and Node.js can be cancelled while it is
   written. Node.js dumps and query byte streams also take a deadline, `maxBytes` and
   `chunkBytes` ([Node.js](../../js/engine/README.md#loading-and-exporting-rdf)).

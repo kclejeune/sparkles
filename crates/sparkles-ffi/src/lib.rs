@@ -28,6 +28,7 @@ mod c_api;
 mod catalog;
 mod documents;
 mod evidence;
+mod extensions;
 mod helpers;
 #[cfg(feature = "ontology")]
 mod ontology;
@@ -67,6 +68,9 @@ mod read;
 
 pub use cursor::FfiSelectCursor;
 pub use error::{ErrorKind, FfiError, FfiResult};
+pub use extensions::{
+    FfiAggregateFunction, FfiCallbackError, FfiExtensions, FfiScalarFunction, FfiVolatility,
+};
 pub use query::{Execution, FfiPlan, FfiQuery, FfiQueryKind, QueryOpts, TimedExecution, Timing};
 pub use read::{Batch, FfiCursor, FindResult};
 

@@ -2,18 +2,22 @@ package io.github.kclejeune.sparkles.jena.internal
 
 import io.github.kclejeune.sparkles.jena.CommitInfo
 import io.github.kclejeune.sparkles.jena.CommitReceipt
+import io.github.kclejeune.sparkles.jena.SparklesFunctions
 import io.github.kclejeune.sparkles.jena.SparklesInvalidException
 import io.github.kclejeune.sparkles.jena.SparklesOptions
 import io.github.kclejeune.sparkles.jena.SparklesBulkSink
+import io.github.kclejeune.sparkles.jena.SparklesVolatility
 import org.apache.jena.sparql.JenaTransactionException
 import io.github.kclejeune.sparkles.jena.internal.ffi.Capabilities
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiDataset
+import io.github.kclejeune.sparkles.jena.internal.ffi.FfiExtensions
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiReadTxn
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiWriteTxn
 import io.github.kclejeune.sparkles.jena.internal.ffi.Receipt
 import io.github.kclejeune.sparkles.jena.internal.ffi.SparklesJni
 import org.apache.jena.query.ReadWrite
 import org.apache.jena.query.TxnType
+import org.apache.jena.sparql.function.FunctionFactory
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -88,6 +92,32 @@ internal class Handle(val key: String?, val ffi: FfiDataset, val options: Sparkl
     val knownAggregates: Set<String> by lazy { capabilities.aggregates.toHashSet() }
     val knownPropertyFunctions: Set<String> by lazy { capabilities.propertyFunctions.toHashSet() }
 
+    /** The registrations of recent queries that call pure functions of Jena's registry. */
+    private val jenaCalls = ConcurrentHashMap<JenaCalls, FfiExtensions>()
+
+    /**
+     * The functions of `base` and those of `jena`, by IRI. A query makes no registration of
+     * its own when an earlier one called the same functions.
+     */
+    fun extensions(base: SparklesFunctions?, jena: Map<String, FunctionFactory>): FfiExtensions {
+        val calls = JenaCalls(base, jena.toMap())
+        jenaCalls[calls]?.let { return it }
+        val entries = ArrayList<SparklesFunctions.Entry>()
+        base?.entries?.let(entries::addAll)
+        for ((iri, factory) in jena) {
+            entries.add(
+                SparklesFunctions.Entry.Scalar(
+                    iri, 0, SparklesFunctions.MAX_ARITY, SparklesVolatility.IMMUTABLE, jenaFunction(iri, factory),
+                ),
+            )
+        }
+        val made = SparklesFunctions.install(entries)
+        // A query that runs keeps its own reference, and the collector frees the rest.
+        if (jenaCalls.size >= MAX_JENA_CALLS) jenaCalls.clear()
+        jenaCalls[calls] = made
+        return made
+    }
+
     /** The dataset's prefixes, read once and kept up to date by this JVM's changes. */
     val prefixes: ConcurrentHashMap<String, String> by lazy { ConcurrentHashMap(ffi { ffi.prefixes() }) }
 
@@ -126,8 +156,16 @@ internal class Handle(val key: String?, val ffi: FfiDataset, val options: Sparkl
     }
 }
 
+private const val MAX_JENA_CALLS = 64
+
+/** The key of a registration. Functions and factories compare by identity unless they define equality. */
+private data class JenaCalls(val base: SparklesFunctions?, val jena: Map<String, FunctionFactory>)
+
 /** The transaction of one thread. */
 internal class TxnState(val handle: Handle, val type: TxnType) {
+    /** How many query functions the thread was in when the transaction began. */
+    val depth: Int = CallbackScope.depth()
+
     @Volatile
     var mode: ReadWrite = if (type == TxnType.WRITE) ReadWrite.WRITE else ReadWrite.READ
 

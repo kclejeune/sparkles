@@ -7565,9 +7565,19 @@ the same process, its `work` hook or its cancellation checks, can see batch leng
 change between releases and optimizer settings.
 
 The default volatility is `Volatile`. Queries that call registered functions skip the
-result cache. The batch interface receives one row of arguments per call. Registered
-functions are reached only by calling their IRI directly. Dynamic dispatch and
-callbacks written in other languages are not supported.
+result cache. A computed target such as `fn:apply(?f, ?x)` also reaches registered
+functions.
+
+A closure receives one row of arguments per call. A type that implements
+`ScalarFunction` can override `call_batch`, which receives up to 1024 rows in input order
+and returns one result per row. The engine fills those batches for calls that every row
+reaches in a projection, BIND, FILTER, group key or the argument of a built-in aggregate.
+Other calls, such as one in a later arm of `IF`, receive single rows. Batches use more memory,
+and the batches of one call run in sequence. Override `batch_rows` to return 1 for a
+function that gains nothing from batches, so that its calls can use the worker pool.
+
+Java applications can register functions as [the JVM section](#java-query-functions)
+describes. Python and Node.js applications cannot.
 
 ### Registered aggregates
 
@@ -7617,8 +7627,12 @@ let result = ds.query_with(
 )?;
 ```
 
-A registered aggregate takes one argument and receives the values one at a time, in
-sequence. Without GROUP BY, empty input still creates one accumulator and finishes it.
+The number passed to `AggregateDescriptor::new` is the aggregate's arity, from 0 to 128. A
+query writes `AGG <iri>()` or `AGG <iri>(?x, ?y)`, and a call with another number of
+arguments fails when the query is planned. An accumulator with several arguments
+implements `add_row`, which receives one solution's arguments in order. It can implement
+`add_batch` to receive up to 1024 solutions of its group at a time. DISTINCT removes
+repeated argument tuples and needs at least one argument. Without GROUP BY, empty input still creates one accumulator and finishes it.
 With GROUP BY, empty input creates none. An unbound argument or an expression error
 makes that group's result unbound. A group's values arrive in the order of its input
 rows in both execution modes. A streaming cursor reads the input in group-key order,
@@ -7631,9 +7645,8 @@ protocol errors and failing destructors abort the query, and the transaction it 
 to does not commit partially. Aggregates follow the same rules as scalar callbacks for
 nested access to the dataset and for living no longer than the query.
 
-Registration cannot override built-in scalar or aggregate IRIs. Dynamic dispatch,
-callbacks written in other languages and parallel partial aggregation are not
-supported.
+Registration cannot override built-in scalar or aggregate IRIs. Parallel partial
+aggregation is not supported.
 
 ### Registered property functions
 
@@ -7749,8 +7762,8 @@ result cache and any optimization that would move a callback to another place in
 plan. OPTIONAL and LATERAL still call the function once per input row. EXISTS is still
 planned when it runs, so a missing required input fails only when the query enters that
 EXISTS. Property function IRIs are registered separately from scalar function and
-aggregate IRIs. Callbacks written in other languages and batching calls across rows are
-not supported.
+aggregate IRIs. Property functions written in other languages and batching their calls
+across rows are not supported.
 
 ### Dataset administration
 
@@ -8707,8 +8720,9 @@ batches. CONSTRUCT and DESCRIBE queries also run in the engine when they take th
 native path. Timeouts and `abort()` cancel the native query.
 
 A query runs in ARQ over the dataset's `find()` when it uses something that Sparkles
-cannot see. The first case is a function that Jena's `FunctionRegistry` knows and
-Sparkles does not, or a `java:` function. The second is a property function or a custom
+cannot see. The first case is a `java:` function, or a function that Jena's
+`FunctionRegistry` knows and Sparkles does not, unless it is
+[marked as pure](#java-query-functions). The second is a property function or a custom
 aggregate that is registered in Jena and unknown to Sparkles. The third is a dataset
 description that names `urn:x-arq:UnionGraph` or `urn:x-arq:DefaultGraph`. A query that
 Sparkles rejects as a syntax error or as unsupported also runs in ARQ. Functions that
@@ -8732,6 +8746,7 @@ in the dataset's `getContext()` or on one execution.
 | `Sparkles.FALLBACK` | The fallback mode, as a `SparklesFallback` or its name. |
 | `Sparkles.INCLUDE_INFERRED` | The reasoner's `urn:x-sparkles:inferred` graph is part of the default graph. |
 | `Sparkles.MAX_ROWS`, `MAX_MEMORY_BYTES`, `MAX_ROWS_PRODUCED` | The request's budgets. |
+| `Sparkles.FUNCTIONS` | The [Java functions](#java-query-functions) of the request, in place of the dataset's. |
 | `Sparkles.NO_CACHE` | The request neither reads nor fills the result cache. |
 | `Sparkles.AGGREGATE_ERRORS` | Set [aggregate error handling](#aggregate-errors) with an `AggregateErrors` value or its name. |
 | `Sparkles.AT` | A historical reference such as `snapshot:before-edit` or `commit:42`. |
@@ -8744,6 +8759,51 @@ The `ALWAYS` fallback mode runs the query in ARQ.
 The union default graph has TDB2's scope. It changes what queries and updates see as the
 default graph, while `getDefaultGraph()` and `find` on the default graph still reach the
 stored default graph.
+
+### Java query functions
+
+`SparklesFunctions` registers scalar functions and aggregates in Java or Kotlin that the
+Sparkles engine calls while it runs a query. The rest of the query stays in the engine.
+
+```java
+var functions = SparklesFunctions.builder()
+    .function("urn:app:initial", 1, args ->
+        NodeFactory.createLiteralString(args.get(0).getLiteralLexicalForm().substring(0, 1)))
+    .aggregate("urn:app:longest", 1, Longest::new)
+    .build();
+var options = SparklesOptions.builder().functions(functions).build();
+var dataset = SparklesDatasets.open(Path.of("db"), options);
+```
+
+A query calls a function as `<urn:app:initial>(?name)` and an aggregate as
+`AGG <urn:app:longest>(?name)`. The context symbol `Sparkles.FUNCTIONS` gives one query
+other functions than its dataset's.
+
+`function` takes one solution's arguments per call. `batchFunction` takes a list of up to
+1024 solutions and returns one value for each. Both cross from the engine into Java once
+per batch where every solution reaches the call. An aggregate's `SparklesAccumulator`
+receives its group's solutions through `add` and gives the value in `result`, and `close` runs
+once when the group ends. A function or aggregate can take 0 to 128 arguments. Functions are volatile
+unless they are registered with another `SparklesVolatility`.
+
+Returning `null` or throwing Jena's `ExprEvalException` is a SPARQL expression error. Any
+other exception ends the query with an error that names the exception's class. The full
+exception goes to the debug log. Functions can run on several of the engine's threads at
+once. They must not use the dataset that the query reads or a transaction that the
+query's thread has open, and the query fails if one does. Cancellation takes effect between batches and does not interrupt a function that
+is running.
+
+A function in Jena's `FunctionRegistry` normally sends its query to ARQ. When the
+function's class or its factory implements the marker interface `SparklesPureFunction`, the
+query runs in Sparkles and calls the function in batches. The marker declares that the
+value depends only on the arguments and that the function ignores its `FunctionEnv`.
+Prepared plans from `dsg.prepare` call the functions of `SparklesFunctions` and do not
+call marked Jena functions.
+
+ARQ does not know the functions of `SparklesFunctions`, so a query that needs ARQ and calls
+one fails with an error. The native library keeps the functions alive while the
+`SparklesFunctions` object is reachable. A function that refers to that object, or to a
+dataset that uses it, is never collected.
 
 ### Loads, receipts and the TDB2 import
 

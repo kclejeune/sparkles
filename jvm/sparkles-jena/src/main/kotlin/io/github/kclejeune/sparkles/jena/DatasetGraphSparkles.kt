@@ -2,6 +2,7 @@ package io.github.kclejeune.sparkles.jena
 
 import io.github.kclejeune.sparkles.jena.internal.CancelWatcher
 import io.github.kclejeune.sparkles.jena.internal.GraphViewSparkles
+import io.github.kclejeune.sparkles.jena.internal.CallbackScope
 import io.github.kclejeune.sparkles.jena.internal.Handle
 import io.github.kclejeune.sparkles.jena.internal.LoadInput
 import io.github.kclejeune.sparkles.jena.internal.PatternBatch
@@ -80,7 +81,11 @@ public class DatasetGraphSparkles internal constructor(
      */
     private val txns: ThreadLocal<TxnState?> = if (pinned == null) handle.txns else ThreadLocal()
 
-    internal fun txn(): TxnState? = txns.get()
+    internal fun txn(): TxnState? {
+        val t = txns.get() ?: return null
+        if (t.depth < CallbackScope.depth()) throw CallbackScope.refuse()
+        return t
+    }
 
     /** What reads run on for this thread: its transaction, or the head snapshot. */
     internal fun source(): Source {
@@ -814,6 +819,7 @@ public class DatasetGraphSparkles internal constructor(
             bindingValues = ByteArray(0),
             noCache = false,
             aggregateErrors = null,
+            extensions = options.functions?.native,
         )
         val plan = ffi { handle.ffi.preparePlan(query, opts) }
         return SparklesPreparedQuery(this, plan)

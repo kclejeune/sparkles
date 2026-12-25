@@ -110,7 +110,7 @@ internal object SmallQueries {
         }
         val graph = if (unionDefaultGraph(dsg, context)) Quad.unionGraph else Quad.defaultGraphIRI
         val count = { p: Node, o: Node -> dsg.countQuads(graph, null, p, o) }
-        val finds = estimate(query, input, knownOf(dsg).propertyFunctions, context, count) ?: return false
+        val finds = estimate(query, input, dsg.handle.knownPropertyFunctions, context, count) ?: return false
         if (finds > limit) return false
         // Only the native engine applies dataset inference defaults.
         return !requiresInference(dsg, context)

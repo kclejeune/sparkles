@@ -72,6 +72,10 @@ public object Sparkles {
     @JvmField
     public val SMALL_QUERY_FINDS: Symbol = Symbol.create(NS + "smallQueryFinds")
 
+    /** The Java functions of one query, a [SparklesFunctions] in place of the dataset's. */
+    @JvmField
+    public val FUNCTIONS: Symbol = Symbol.create(NS + "functions")
+
     /** The fallback mode of one query: a [SparklesFallback] or its name. */
     @JvmField
     public val FALLBACK: Symbol = Symbol.create(NS + "fallback")

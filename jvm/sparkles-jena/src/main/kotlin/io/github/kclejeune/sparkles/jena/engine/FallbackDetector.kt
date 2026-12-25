@@ -2,6 +2,8 @@
 @file:Suppress("DEPRECATION")
 package io.github.kclejeune.sparkles.jena.engine
 
+import io.github.kclejeune.sparkles.jena.SparklesFunctions
+import io.github.kclejeune.sparkles.jena.SparklesPureFunction
 import org.apache.jena.graph.Node
 import org.apache.jena.query.ARQ
 import org.apache.jena.query.Query
@@ -11,6 +13,7 @@ import org.apache.jena.sparql.expr.Expr
 import org.apache.jena.sparql.expr.ExprAggregator
 import org.apache.jena.sparql.expr.ExprFunction
 import org.apache.jena.sparql.expr.ExprFunctionOp
+import org.apache.jena.sparql.expr.ExprList
 import org.apache.jena.sparql.expr.ExprNone
 import org.apache.jena.sparql.expr.ExprTripleTerm
 import org.apache.jena.sparql.expr.ExprVar
@@ -19,6 +22,7 @@ import org.apache.jena.sparql.expr.NodeValue
 import org.apache.jena.sparql.expr.aggregate.AggCustom
 import org.apache.jena.sparql.expr.aggregate.AggregateRegistry
 import org.apache.jena.sparql.expr.aggregate.lib.AggURI
+import org.apache.jena.sparql.function.FunctionFactory
 import org.apache.jena.sparql.function.FunctionRegistry
 import org.apache.jena.sparql.modify.request.UpdateDeleteWhere
 import org.apache.jena.sparql.modify.request.UpdateModify
@@ -46,6 +50,8 @@ internal class Known(
     val functions: Set<String>,
     val aggregates: Set<String>,
     val propertyFunctions: Set<String>,
+    /** The Java functions registered with Sparkles, which its engine calls. */
+    val registered: SparklesFunctions? = null,
 )
 
 private const val XSD = "http://www.w3.org/2001/XMLSchema#"
@@ -54,7 +60,9 @@ private const val XSD = "http://www.w3.org/2001/XMLSchema#"
  * Finds what in a query only Java can evaluate (P04 §3.5, rules 1 to 3): a function that
  * Jena's registry resolves and Sparkles does not list, or a `java:` function; a property
  * function registered in Jena that Sparkles does not list; a custom aggregate registered
- * in Jena that Sparkles does not list. An IRI that both know runs in Sparkles.
+ * in Jena that Sparkles does not list. An IRI that both know runs in Sparkles, and so does
+ * one registered with [SparklesFunctions]. A function that Jena's registry resolves and that
+ * declares itself a [SparklesPureFunction] is called from Sparkles.
  */
 internal object FallbackDetector {
     private val functionsAtInit = HashMap<String, Any>()
@@ -90,11 +98,19 @@ internal object FallbackDetector {
         if (executor != null && executor !== executorAtInit && executor !== OpExecutor.stdFactory) return "a custom ARQ operator executor"
         return null
     }
-    /** The reason the query must run in ARQ, or `null`. */
-    fun check(query: Query, context: Context, known: Known): String? {
+    /**
+     * The reason the query must run in ARQ, or `null`. The pure functions of Jena's registry
+     * that the query calls are added to `pure`, and without it they are a reason.
+     */
+    fun check(
+        query: Query,
+        context: Context,
+        known: Known,
+        pure: MutableMap<String, FunctionFactory>? = null,
+    ): String? {
         hooks(context)?.let { return it }
         if (query.isJsonType) return "the JSON query form"
-        val w = Walk(context, known)
+        val w = Walk(context, known, pure)
         w.query(query)
         w.reason?.let { return it }
         // Jena gives its union and default graph names a meaning of their own in FROM and
@@ -112,20 +128,63 @@ internal object FallbackDetector {
     private const val UNION = "urn:x-arq:UnionGraph"
     private const val DEFAULT = "urn:x-arq:DefaultGraph"
 
-    /** The reason an update operation must run in ARQ, or `null`. */
-    fun check(update: Update, context: Context, known: Known): String? {
+    /** The reason an update operation must run in ARQ, or `null`, with `pure` as for a query. */
+    fun check(
+        update: Update,
+        context: Context,
+        known: Known,
+        pure: MutableMap<String, FunctionFactory>? = null,
+    ): String? {
         hooks(context)?.let { return it }
-        val w = Walk(context, known)
-        when (update) {
-            is UpdateModify -> update.wherePattern?.let(w::element)
-            is UpdateDeleteWhere -> {}
-            else -> {}
-        }
+        val w = Walk(context, known, pure)
+        w.update(update)
         return w.reason
     }
 
-    private class Walk(private val context: Context, private val known: Known) {
+    /**
+     * Why ARQ cannot answer the query, or `null`: it calls a function registered with
+     * Sparkles alone, which ARQ would answer with an expression error.
+     */
+    fun arqCannotCall(query: Query, context: Context, known: Known): String? {
+        if (known.registered == null) return null
+        return Walk(context, known, null, onlyRegistered = true).also { it.query(query) }.refusal()
+    }
+
+    fun arqCannotCall(update: Update, context: Context, known: Known): String? {
+        if (known.registered == null) return null
+        return Walk(context, known, null, onlyRegistered = true).also { it.update(update) }.refusal()
+    }
+
+    private class Walk(
+        private val context: Context,
+        private val known: Known,
+        private val pure: MutableMap<String, FunctionFactory>?,
+        /** Look for calls of functions registered with Sparkles, and give no other reason. */
+        private val onlyRegistered: Boolean = false,
+    ) {
         var reason: String? = null
+            set(value) {
+                if (!onlyRegistered) field = value
+            }
+
+        /** The first call of a function registered with Sparkles. */
+        private var registered: String? = null
+
+        fun refusal(): String? = registered?.let { "ARQ cannot call <$it>, which is registered with Sparkles" }
+
+        private fun registered(iri: String, iris: Set<String>?): Boolean {
+            if (iris == null || iri !in iris) return false
+            if (registered == null) registered = iri
+            return true
+        }
+
+        fun update(update: Update) {
+            when (update) {
+                is UpdateModify -> update.wherePattern?.let(::element)
+                is UpdateDeleteWhere -> {}
+                else -> {}
+            }
+        }
 
         /** whether a GRAPH names Jena's union or default graph */
         var specialGraph = false
@@ -185,18 +244,37 @@ internal object FallbackDetector {
             Walker.walk(e, visitor)
         }
 
-        private fun function(iri: String) {
-            if (reason != null) return
+        /**
+         * Whether Sparkles can call the function of Jena's registry in ARQ's place. ARQ
+         * makes the function and checks its arguments when it builds a query, and reports
+         * what is wrong with them.
+         */
+        private fun isPure(iri: String, args: List<Expr>): Boolean {
+            if (pure == null || iri in known.functions || iri.startsWith(XSD) || args.size > SparklesFunctions.MAX_ARITY) return false
+            val factory = functions.get(iri) ?: return false
+            try {
+                val function = factory.create(iri)
+                if (factory !is SparklesPureFunction && function !is SparklesPureFunction) return false
+                function.build(iri, ExprList(args), context)
+            } catch (_: RuntimeException) {
+                return false
+            }
+            pure[iri] = factory
+            return true
+        }
+
+        private fun function(iri: String, args: List<Expr>) {
+            if (reason != null || registered(iri, known.registered?.functions)) return
             if (iri.startsWith("java:")) {
                 reason = "the function <$iri> is a Java class"
             } else if (functions.isRegistered(iri) && ((iri !in known.functions && !iri.startsWith(XSD)) || (iri in known.functions && functions.get(iri) !== functionsAtInit[iri]))) {
-                reason = "the function <$iri> is registered in Jena and not in Sparkles"
+                if (!isPure(iri, args)) reason = "the function <$iri> is registered in Jena and not in Sparkles"
             }
         }
 
         private val visitor = object : ExprVisitorFunction() {
             override fun visitExprFunction(func: ExprFunction) {
-                if (func is E_Function) function(func.functionIRI)
+                if (func is E_Function) function(func.functionIRI, func.args)
             }
 
             override fun visit(op: ExprFunctionOp) {
@@ -212,7 +290,7 @@ internal object FallbackDetector {
                 val agg = eAgg.aggregator
                 if (agg is AggCustom) {
                     val iri = agg.iri
-                    if (reason == null && AggregateRegistry.isRegistered(iri) && (iri !in known.aggregates || AggregateRegistry.getAccumulatorFactory(iri) !== aggregatesAtInit[iri])) {
+                    if (reason == null && !registered(iri, known.registered?.aggregates) && AggregateRegistry.isRegistered(iri) && (iri !in known.aggregates || AggregateRegistry.getAccumulatorFactory(iri) !== aggregatesAtInit[iri])) {
                         reason = "the aggregate <$iri> is registered in Jena and not in Sparkles"
                     }
                 }

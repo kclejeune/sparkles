@@ -49,6 +49,7 @@ import org.apache.jena.sparql.engine.iterator.QueryIterPlainWrapper
 import org.apache.jena.sparql.engine.main.QueryEngineMain
 import org.apache.jena.sparql.engine.main.StageBuilder
 import io.github.kclejeune.sparkles.jena.internal.GraphViewSparkles
+import org.apache.jena.sparql.function.FunctionFactory
 import org.apache.jena.sparql.serializer.SerializationContext
 import org.apache.jena.sparql.serializer.SerializerRegistry
 import org.apache.jena.sparql.syntax.ElementGroup
@@ -117,10 +118,11 @@ public object QueryEngineSparkles {
             }
         }
         val mode = fallbackMode(dsg, context)
+        val pure = LinkedHashMap<String, FunctionFactory>()
         val reason = if (mode == SparklesFallback.ALWAYS) {
             "the fallback mode is ALWAYS"
         } else {
-            FallbackDetector.check(query, context, knownOf(dsg))
+            reasonForArq(dsg, context, pure) { FallbackDetector.check(query, context, knownOf(dsg, context), pure) }
         }
         if (reason != null) {
             if (mode == SparklesFallback.NEVER) {
@@ -129,6 +131,12 @@ public object QueryEngineSparkles {
             }
             if (mode == SparklesFallback.ALWAYS && requiresInference(dsg, context)) {
                 throw QueryExecException("ARQ cannot apply Sparkles query inference")
+            }
+            if (mode == SparklesFallback.ALWAYS) {
+                FallbackDetector.arqCannotCall(query, context, knownOf(dsg, context))?.let {
+                    dsg.handle.queryFailures.incrementAndGet()
+                    throw QueryExecException("the query needs ARQ: $reason, but $it")
+                }
             }
             if (mode == SparklesFallback.AUTO) {
                 arqCannotRead(query, dsg, context)?.let {
@@ -165,7 +173,7 @@ public object QueryEngineSparkles {
         }
         dsg.handle.nativeQueries.incrementAndGet()
         val text = sparklesText(query)
-        val opts = requestOptions(dsg, context, input.takeUnless { it.isEmpty })
+        val opts = requestOptions(dsg, context, input.takeUnless { it.isEmpty }, pure)
         val iter = QueryIterSparkles(dsg, query, text, opts, input, context, mode)
         return PlanOp(OpLabel.create("sparkles", OpTable.unit()), null, iter)
     }

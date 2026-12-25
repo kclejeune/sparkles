@@ -60,8 +60,8 @@ unsupported queries immediately. Inspect `dsg.stats()` and
 #### Jena and Fuseki feature coverage
 
 - **ARQ and stored queries:** test [ARQ extensions](querying/README.md#jena-arq-extensions)
-  and per-query [Rust callbacks](specs/P03-query-extensions.md); replace Java substitution
-  with typed [stored queries](server/README.md#stored-queries).
+  and per-query [Rust and Java callbacks](specs/P03-query-extensions.md); replace Java
+  substitution with typed [stored queries](server/README.md#stored-queries).
 - **Federation and Graph Store:** `SERVICE` adds bound joins, bulk calls and caching
   without endpoint limit discovery ([federation](querying/README.md#federated-queries)).
   Direct naming is opt-in, the union graph is read-only and each HTTP request runs one

@@ -14,6 +14,7 @@ import org.apache.jena.query.TxnType
 import org.apache.jena.sparql.core.DatasetGraph
 import org.apache.jena.sparql.core.Quad
 import org.apache.jena.sparql.engine.binding.Binding
+import org.apache.jena.sparql.function.FunctionFactory
 import org.apache.jena.sparql.modify.UpdateEngine
 import org.apache.jena.sparql.modify.UpdateEngineFactory
 import org.apache.jena.sparql.modify.UpdateEngineRegistry
@@ -74,6 +75,9 @@ public object UpdateEngineSparkles {
         private var ownTxn = false
         private var failed = false
         private var pending = UpdateRequest()
+
+        /** The pure functions of Jena's registry that the pending operations call. */
+        private var pendingPure: Map<String, FunctionFactory> = emptyMap()
         private val hasInput = inputBinding != null && !inputBinding.isEmpty
         private val worker by lazy {
             val constructors = UpdateEngineWorker::class.java.constructors
@@ -136,9 +140,11 @@ public object UpdateEngineSparkles {
             if (pending.operations.isEmpty()) return
             val ops = pending.operations.toList()
             val text = pending.toString()
+            val pure = pendingPure
             pending = UpdateRequest()
+            pendingPure = emptyMap()
             try {
-                dsg.nativeUpdate(text, requestOptions(dsg, context, null))
+                dsg.nativeUpdate(text, requestOptions(dsg, context, null, pure))
                 dsg.handle.nativeUpdates.addAndGet(ops.size.toLong())
             } catch (e: FfiException.Engine) {
                 if (e.kind == ErrorKind.SPARQL_SYNTAX && fallbackMode(dsg, context) != SparklesFallback.NEVER) {
@@ -158,6 +164,9 @@ public object UpdateEngineSparkles {
         }
 
         fun runInArq(update: Update) {
+            FallbackDetector.arqCannotCall(update, context, knownOf(dsg, context))?.let {
+                throw QueryExecException("the update needs ARQ, but $it")
+            }
             dsg.handle.fallbackUpdates.incrementAndGet()
             update.visit(worker)
         }
@@ -176,13 +185,15 @@ public object UpdateEngineSparkles {
                         dsg.handle.nativeUpdates.incrementAndGet()
                     }
                     else -> {
+                        val pure = LinkedHashMap(pendingPure)
                         val reason = if (hasInput) {
                             "the request has an initial binding"
                         } else {
-                            FallbackDetector.check(update, context, knownOf(dsg))
+                            reasonForArq(dsg, context, pure) { FallbackDetector.check(update, context, knownOf(dsg, context), pure) }
                         }
                         if (reason == null) {
                             pending.add(update)
+                            pendingPure = pure
                         } else {
                             if (fallbackMode(dsg, context) == SparklesFallback.NEVER) {
                                 throw QueryExecException("the update needs ARQ, and the fallback mode is NEVER: $reason")

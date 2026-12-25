@@ -93,6 +93,15 @@
   shorter delay trades page faults for memory.
 - The effects on time and resident memory are not measured yet.
 
+### Query extensions
+
+- **Batched callbacks, aggregate arities and Java functions (item 25).** Registered scalar
+  functions with a batch form receive up to 1024 rows per call in projections, BIND,
+  FILTER, group keys and aggregate arguments. Registered aggregates take 0 to 128
+  arguments with `AGG <iri>(…)` and receive their rows in batches. `SparklesFunctions`
+  registers scalar functions and aggregates in Java, and Jena functions marked with
+  `SparklesPureFunction` run from the Sparkles engine instead of sending the query to ARQ.
+
 ### SPARQL and ARQ completeness
 
 - Added ARQ's `EXISTS { … }` and `NOT EXISTS { … }` group elements to the query parser,

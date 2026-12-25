@@ -6,8 +6,11 @@ import io.github.kclejeune.sparkles.jena.InferenceOverrides
 import io.github.kclejeune.sparkles.jena.InferenceMode
 import io.github.kclejeune.sparkles.jena.Sparkles
 import io.github.kclejeune.sparkles.jena.SparklesFallback
+import io.github.kclejeune.sparkles.jena.SparklesFunctions
+import io.github.kclejeune.sparkles.jena.SparklesInvalidException
 import io.github.kclejeune.sparkles.jena.SparklesOutbound
 import io.github.kclejeune.sparkles.jena.internal.encodeTerms
+import io.github.kclejeune.sparkles.jena.internal.ffi.FfiExtensions
 import io.github.kclejeune.sparkles.jena.internal.ffi.QueryOpts
 import org.apache.jena.graph.Node
 import org.apache.jena.query.ARQ
@@ -31,6 +34,7 @@ import org.apache.jena.sparql.expr.ExprAggregator
 import org.apache.jena.sparql.expr.ExprFunctionOp
 import org.apache.jena.sparql.expr.ExprFunction
 import org.apache.jena.sparql.expr.aggregate.Aggregator
+import org.apache.jena.sparql.function.FunctionFactory
 import org.apache.jena.sparql.util.Context
 import org.apache.jena.sparql.util.Symbol
 
@@ -40,8 +44,47 @@ private val TDB_UNION = listOf(
     Symbol.create("http://jena.hpl.hp.com/TDB#unionDefaultGraph"),
 )
 
-internal fun knownOf(dsg: DatasetGraphSparkles): Known =
-    Known(dsg.handle.knownFunctions, dsg.handle.knownAggregates, dsg.handle.knownPropertyFunctions)
+internal fun knownOf(dsg: DatasetGraphSparkles, context: Context?): Known =
+    Known(dsg.handle.knownFunctions, dsg.handle.knownAggregates, dsg.handle.knownPropertyFunctions, functionsOf(dsg, context))
+
+/** The Java functions of a request: the context's, else the dataset's. */
+internal fun functionsOf(dsg: DatasetGraphSparkles, context: Context?): SparklesFunctions? =
+    when (val v = context?.get<Any>(Sparkles.FUNCTIONS)) {
+        null -> dsg.options.functions
+        is SparklesFunctions -> v
+        else -> throw IllegalArgumentException("${Sparkles.FUNCTIONS.symbol} must be a SparklesFunctions, not a ${v.javaClass.name}")
+    }
+
+/** What the engine may call in Java: the request's functions, and `pure` ones of Jena's registry. */
+internal fun extensionsOf(
+    dsg: DatasetGraphSparkles,
+    context: Context,
+    pure: Map<String, FunctionFactory>,
+): FfiExtensions? {
+    val functions = functionsOf(dsg, context)
+    return if (pure.isEmpty()) functions?.native else dsg.handle.extensions(functions, pure)
+}
+
+/**
+ * The reason that `check` finds for running a request in ARQ, or `null`. The engine can
+ * refuse to register a function of Jena's, such as one whose IRI is relative, which is a
+ * reason too.
+ */
+internal fun reasonForArq(
+    dsg: DatasetGraphSparkles,
+    context: Context,
+    pure: MutableMap<String, FunctionFactory>,
+    check: () -> String?,
+): String? {
+    check()?.let { return it }
+    if (pure.isEmpty()) return null
+    return try {
+        extensionsOf(dsg, context, pure)
+        null
+    } catch (e: SparklesInvalidException) {
+        "Sparkles cannot call a function of Jena's registry: ${e.message}"
+    }
+}
 
 /** The fallback mode of a request: the context's, else the dataset's. */
 internal fun fallbackMode(dsg: DatasetGraphSparkles, context: Context?): SparklesFallback {
@@ -87,7 +130,12 @@ private fun timeoutMs(context: Context): Long? = when (val v = context.get<Any>(
 }?.takeIf { it > 0 }?.let { minOf(it, Long.MAX_VALUE - TIMEOUT_BACKSTOP_SLACK_MS) + TIMEOUT_BACKSTOP_SLACK_MS }
 
 /** The engine's options for a query or update on `dsg` in `context`. */
-internal fun requestOptions(dsg: DatasetGraphSparkles, context: Context, input: Binding?): QueryOpts {
+internal fun requestOptions(
+    dsg: DatasetGraphSparkles,
+    context: Context,
+    input: Binding?,
+    pure: Map<String, FunctionFactory> = emptyMap(),
+): QueryOpts {
     val names = ArrayList<String>()
     val values = ArrayList<Node?>()
     input?.forEach { v, n ->
@@ -109,6 +157,7 @@ internal fun requestOptions(dsg: DatasetGraphSparkles, context: Context, input: 
         bindingValues = if (names.isEmpty()) ByteArray(0) else encodeTerms(values),
         noCache = context.isTrue(Sparkles.NO_CACHE),
         aggregateErrors = aggregateErrors(context)?.name?.lowercase(),
+        extensions = extensionsOf(dsg, context, pure),
     )
 }
 
@@ -178,6 +227,7 @@ internal fun readsErrorsIn(op: Op): Boolean = ReadingAggregates().also { it.op(o
  * another reading cannot fall back to it.
  */
 internal fun arqCannotRead(query: Query, dsg: DatasetGraphSparkles, context: Context): String? {
+    FallbackDetector.arqCannotCall(query, context, knownOf(dsg, context))?.let { return it }
     if (requiresInference(dsg, context)) return "ARQ cannot apply Sparkles query inference"
     if (!readsErrorsIn(Algebra.compile(query))) return null
     val reading = aggregateErrors(context) ?: dsg.settings().aggregateErrors().get()

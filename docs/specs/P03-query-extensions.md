@@ -1,17 +1,19 @@
 # P03: Registered query functions, property functions and aggregates
 
-> **Status:** implemented in part (Rust scalar, aggregate and property registries)
+> **Status:** implemented in part (Rust registries, batched calls and JVM callbacks)
 >
 > **Phases:** The Rust scalar registry comes first. Property functions and aggregates
 > follow it. Foreign-language callbacks come after the Rust execution contract is
-> tested. Rust scalar registration by direct IRI, single-argument aggregates called
-> with `AGG`, and property functions over the captured view are implemented. Dynamic
-> registered dispatch and foreign callbacks remain open. Existing built-in extension
-> IRIs continue to work.
+> tested. Rust scalar functions by direct or computed IRI, aggregates of any fixed arity
+> called with `AGG`, and property functions over the captured view are implemented, and
+> so are Java scalar functions and aggregates called in batches. Python and Node
+> callbacks and property functions in Java remain open. Existing built-in extension IRIs
+> continue to work.
 >
 > **User docs:** [Registered scalar functions](../USAGE.md#registered-scalar-functions),
 > [registered aggregates](../USAGE.md#registered-aggregates),
-> [registered property functions](../USAGE.md#registered-property-functions).
+> [registered property functions](../USAGE.md#registered-property-functions),
+> [Java functions](../USAGE.md#java-query-functions).
 
 ## 1. Purpose and scope
 
@@ -93,10 +95,14 @@ query. A ThreadLocal set only on the caller's thread would not be enough, becaus
 foreign callback can be dispatched from a native worker. The callback's own external
 work remains the application's responsibility.
 
-The first Rust slice resolves registered scalars through direct IRI calls. Dynamic
-dispatch through `fn:apply` or `afn:eval` keeps the existing built-in catalog.
-Registered dynamic dispatch needs a separate design for how the optimizer and the cache
-activate it.
+A call that every row of an input batch reaches receives those rows in chunks of at most
+1024. These are calls in a projection, a BIND, a FILTER, a group key or the argument of a
+built-in aggregate. A call that only some rows reach, such as one in a later arm of IF or
+COALESCE or on the right of AND and OR, keeps receiving single rows, so short-circuit
+evaluation does not change. `ScalarFunction::batch_rows` bounds a function's chunks. A
+closure answers 1, because it has no batch form, and its expressions can still run on the
+worker pool. The engine does not merge equal argument rows, since a volatile function may
+answer them differently.
 
 Input batches and decoded output batches have both row and byte ceilings. The byte
 ceiling is 1 MiB. One argument row whose terms exceed it, or one returned term that
@@ -128,8 +134,10 @@ calls. Every query that invokes a callback bypasses the result cache. Cache supp
 later needs evidence that the key represents registry identity, the identity of the
 captured dataset and view, and volatility correctly. An optimization may not
 duplicate, eliminate or move a volatile call across operators if that changes the
-evaluations a caller observes. A batch preserves input order, but there is no global
-evaluation order across independent algebra operators.
+evaluations a caller observes. A batch preserves input order, and the chunks of one call
+expression run one after another in input order. Calls that receive single rows may run
+on the worker pool, and there is no global evaluation order across independent algebra
+operators.
 
 An empty registry keeps the current dispatch path. Queries that never reference a
 registered extension must not allocate anything for callbacks per row. EXPLAIN records
@@ -174,7 +182,9 @@ capability needs an explicit associative contract and its own tests.
 
 The parser already supports custom aggregate IRIs for built-in extensions. The
 implementation must test application IRIs through parsing, algebra formatting and
-execution without hard-coding registered IRIs into the parser.
+execution without hard-coding registered IRIs into the parser. `AGG <iri>(…)` takes any
+number of arguments, including none, and planning checks the count against the
+descriptor. DISTINCT applies to the whole argument tuple and needs at least one argument.
 
 ## 7. Binding callbacks and lifecycle
 
@@ -184,6 +194,13 @@ the registry closes. Adapter methods translate Jena nodes and expression errors,
 one foreign call per batch. Jena selects native execution only for callbacks that this
 contract can represent, and other Java extensions keep falling back to ARQ. Supporting
 callbacks does not imply rewriting the JNI transport.
+
+`sparkles-binding-support` holds the part that bindings share. A binding implements
+`ForeignScalar` and `ForeignAggregate` over its transport, and the adapters turn them into
+registry entries. A scalar crossing carries a chunk of argument rows and returns one
+value or expression error per row. An aggregate crossing carries a group's pending rows
+and says whether the group ends with them, so a group of at most 1024 rows takes one
+crossing. A group whose query fails or closes early is discarded with a separate call.
 
 Python callbacks hold the GIL only while the callback runs. Node callbacks run on their
 originating environment through its supported thread-safe dispatch, never directly from
@@ -251,8 +268,8 @@ capabilities and remaining work are described by the spec status and Outcome.
   published volatility documentation. The spec links those primary sources.
 - **Implementation:** implemented in part. The Rust scalar, aggregate and property
   function registries are built on Sparkles' own expression dispatcher, aggregate
-  evaluation and planner. Dynamic registered dispatch and foreign-language callbacks
-  are not built. The implementation adds no dependency.
+  evaluation and planner. The JVM callbacks use UniFFI's callback interfaces, which the
+  binding already depended on. The implementation adds no dependency.
 
 ## Outcome
 
@@ -269,14 +286,14 @@ registration keep their existing plans. Captured writer families propagate to
 callbacks on worker threads, and a fatal failure prevents a caller from suppressing
 the error and publishing partial transaction changes.
 
-The batch interface currently receives single-row batches, and batching across rows is
-not implemented. Twenty focused regression tests and the full core suite pass. They
+The first slice called the batch interface with single rows. Twenty focused regression
+tests and the full core suite pass. They
 include short-circuit evaluation, callback counts under ORDER BY, cache isolation,
 validation of RDF terms and blank nodes, and bounded cases of transaction deadlock and
 rollback.
 
 The Rust aggregate slice adds immutable descriptors and factories, and accumulators
-owned by each group. The explicit `AGG <iri>(expr)` syntax supports one argument and
+owned by each group. The explicit `AGG <iri>(expr)` syntax
 keeps prepared syntax independent of the registrations used at execution. Factory
 creation, add, finalization and destruction share the guarded boundaries for panics,
 fatal errors, cancellation and budgets. Tests cover DISTINCT, empty groups, domain
@@ -284,7 +301,7 @@ errors, retained state and the identity of received blank nodes. The formatter w
 application aggregates with `AGG`, so they survive parsing, formatting and parsing
 again without a mutable parser registry. The built-in GeoSPARQL and `afn:` aggregate
 IRIs keep the standard `<iri>(…)` call form, which endpoints other than Jena accept in
-SERVICE requests. Execution supplies single-row batches, and there is no parallel
+SERVICE requests. There is no parallel
 partial aggregation. Twenty-four focused aggregate regression tests pass alongside the
 scalar and existing ARQ suites. The full core and formatter suites pass, and so does
 strict lint in the default, minimal and featured configurations.
@@ -333,16 +350,73 @@ claimed. For A9, the W3C SPARQL 1.0 and 1.1 query evaluation tests also run with
 empty registry installed, both eagerly and through cursors, and match the expected
 results.
 
-Dynamic registered dispatch, foreign-language callbacks, batching across rows,
-aggregates with other arities and the classification of aggregates called by direct
-IRI remain open. Quiet measurements of callback overhead also remain open. This
-implementation adds no dependency.
+### Batched calls, aggregate arities and Java dispatch
+
+Registered scalar calls are evaluated by column. The executor lifts each call that every
+row reaches out of its expression, evaluates the arguments for the batch, calls the
+function in chunks of at most 1024 rows and 1 MiB of argument terms, and evaluates the
+rest of the expression over the results. A row whose arguments are unbound or in error
+never reaches the callback. An expression error affects only its own row, and any other
+error ends the query. The engine checks cancellation and the deadline before and after
+each chunk, and it charges the lifted columns against the memory budget. A
+chunk ends early when its arguments hold an eighth of the memory that is still free, so
+that a small budget leads to smaller chunks and leaves room for their results. FILTER conditions joined by AND
+are lifted in order, so a later call sees only the rows that earlier conditions kept.
+
+Batching holds the arguments and results of a chunk at once, which takes more memory than
+single rows do. Chunks of one call also run in sequence, so a function with a batch form
+gives up the worker pool. Closures registered from Rust have no batch form and keep the
+earlier behavior.
+
+Registered aggregates take a fixed number of arguments from 0 to 128. The vendored parser
+reads `AGG <iri>()` and `AGG <iri>(e1, e2, …)`, and every algebra visitor carries the new
+form. A row reaches the accumulator in `add_row` with its arguments in order, or in
+`add_batch` with up to 1024 rows of its group. DISTINCT compares argument tuples. An
+argument in error makes the group's result unbound, as it does for one argument.
+
+The JVM binding registers Java scalar functions and aggregates through
+`SparklesFunctions`, for a dataset or for one query. A Jena function whose class or factory
+implements `SparklesPureFunction` is also called from the Sparkles engine, and every other
+Jena function still sends its query to ARQ. A Java exception ends the query with an error
+that names the exception's class and leaves out its message, and `ExprEvalException` is
+an expression error. ARQ does not know the functions of `SparklesFunctions`, so a query that
+needs ARQ and calls one is refused.
+
+A write transaction of the bindings runs on a thread of its own, where the callback
+guard is not installed. `TxnWorker` therefore checks the calling thread before it hands
+work over. Without that check, a function that began a write on its own dataset inside a
+write transaction would wait for the lock that its query holds. A JVM query inside a
+write transaction reads a snapshot of it and can call functions on the thread that has the
+transaction, whose writes Java buffers. The binding therefore refuses a function the
+transactions that were open before it was called, and the query fails. Because the query
+reads a snapshot, its failure does not abort the transaction, as with any other failed
+query in the JVM binding.
+
+Tests cover batch boundaries and row order, short-circuit positions, argument and callback
+errors, the byte ceiling, small memory budgets, cancellation, blank-node identity,
+aggregates with zero, two and three arguments, DISTINCT tuples, and Java functions in
+queries, updates and prepared plans. One Java test evaluates a registered function over
+100,000 rows and checks that it takes at most 100 crossings. Another compares a marked
+Jena function with its ARQ evaluation.
+
+Batched calls use the containment of Rust panics and their payloads that
+[Panic payloads during dispatch](#panic-payloads-during-dispatch) describes.
+
+These parts of item 25 remain open:
+
+* the classification of aggregates called by direct IRI without `AGG`
+* the Python and Node adapters, and property functions in Java
+* batches for calls in ORDER BY keys, join conditions, computed targets, and the
+  arguments of registered aggregates, which receive single rows
+* pure Jena functions in prepared plans
+* the quiet measurements of A10, without which no speedup is claimed
 
 ### Roadmap follow-ups (2026-10-12)
 
 **Foreign callbacks, dynamic dispatch, batching, arities and measurements** (item 25,
-Tier 3, [ROADMAP](../ROADMAP.md)). The last paragraph of the Outcome lists these as
-open.
+Tier 3, [ROADMAP](../ROADMAP.md)). This is the plan as written on that date. The
+[Outcome](#batched-calls-aggregate-arities-and-java-dispatch) says which parts are built
+and where the implementation differs.
 
 * **What already works for Java.** A query that calls a function registered in Jena's
   `FunctionRegistry`, a property function in its `PropertyFunctionRegistry` or a
@@ -454,8 +528,7 @@ repair. Each rejection observation is checked outside the callback dispatcher. T
 distinguish the family error from an unrelated callback panic. The 83 scalar,
 aggregate and property tests pass, as do 100 repetitions of each
 of the four destruction cases and strict Clippy on the core crate and all its targets.
-This completes only the lifecycle acceptance under item 25. Its dispatch, foreign
-callbacks, batching, aggregate arities and measurements remain open.
+This completes only the lifecycle acceptance under item 25.
 
 Acceptance requires late snapshots to work while active and nested callbacks retain
 their captured-view restrictions and reject a snapshot from the wrong family.
@@ -480,9 +553,9 @@ that could unwind again.
 
 Two cases remain outside the boundary. A destructor that panics while the callback is
 already unwinding aborts the process under Rust's own rules, and builds with
-`panic = "abort"` contain no panic. The Python, Node.js and JVM bindings register no
-application callbacks, so the engine boundary is the only one that a registered
-callback crosses.
+`panic = "abort"` contain no panic. The Python and Node.js bindings register no
+application callbacks. Those of the JVM binding are called inside the same boundary, and
+a Java exception reaches it as an error and not as a panic.
 
 `query_extensions.rs`, `query_aggregates.rs` and `query_properties.rs` raise a payload
 whose destructor panics at each of these calls and check the returned error. The

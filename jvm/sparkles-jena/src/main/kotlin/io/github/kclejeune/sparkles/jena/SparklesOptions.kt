@@ -52,6 +52,9 @@ public class SparklesOptions private constructor(b: Builder) {
     /** The shared budget for terms retained between result batches. A current batch may exceed it. */
     public val termCacheSize: Int = b.termCacheSize
 
+    /** The Java functions and aggregates that queries may call, or `null` for none. */
+    public val functions: SparklesFunctions? = b.functions
+
     /** A builder that starts from these options. */
     public fun toBuilder(): Builder = Builder()
         .unionDefaultGraph(unionDefaultGraph)
@@ -61,20 +64,21 @@ public class SparklesOptions private constructor(b: Builder) {
         .readOnly(readOnly)
         .outboundPolicy(outboundPolicy)
         .termCacheSize(termCacheSize)
+        .functions(functions)
 
     override fun equals(other: Any?): Boolean = other is SparklesOptions &&
         unionDefaultGraph == other.unionDefaultGraph && fallback == other.fallback &&
         blankNodeLabels == other.blankNodeLabels && autocommit == other.autocommit &&
         readOnly == other.readOnly && outboundPolicy == other.outboundPolicy &&
-        termCacheSize == other.termCacheSize
+        termCacheSize == other.termCacheSize && functions === other.functions
 
     override fun hashCode(): Int = Objects.hash(
-        unionDefaultGraph, fallback, blankNodeLabels, autocommit, readOnly, outboundPolicy, termCacheSize,
+        unionDefaultGraph, fallback, blankNodeLabels, autocommit, readOnly, outboundPolicy, termCacheSize, functions,
     )
 
     override fun toString(): String = "SparklesOptions(unionDefaultGraph=$unionDefaultGraph, fallback=$fallback, " +
         "blankNodeLabels=$blankNodeLabels, autocommit=$autocommit, readOnly=$readOnly, " +
-        "outboundPolicy=$outboundPolicy, termCacheSize=$termCacheSize)"
+        "outboundPolicy=$outboundPolicy, termCacheSize=$termCacheSize, functions=$functions)"
 
     /** Builds [SparklesOptions]. */
     public class Builder internal constructor() {
@@ -85,6 +89,7 @@ public class SparklesOptions private constructor(b: Builder) {
         internal var readOnly = false
         internal var outboundPolicy = SparklesOutbound.OPEN
         internal var termCacheSize = 262_144
+        internal var functions: SparklesFunctions? = null
 
         public fun unionDefaultGraph(value: Boolean): Builder = apply { unionDefaultGraph = value }
         public fun fallback(value: SparklesFallback): Builder = apply { fallback = value }
@@ -96,6 +101,7 @@ public class SparklesOptions private constructor(b: Builder) {
             require(value > 0) { "termCacheSize must be positive" }
             termCacheSize = value
         }
+        public fun functions(value: SparklesFunctions?): Builder = apply { functions = value }
 
         public fun build(): SparklesOptions = SparklesOptions(this)
     }

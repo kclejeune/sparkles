@@ -11,12 +11,15 @@ import io.github.kclejeune.sparkles.jena.BlankNodeLabels;
 import io.github.kclejeune.sparkles.jena.CommitReceipt;
 import io.github.kclejeune.sparkles.jena.DatasetGraphSparkles;
 import io.github.kclejeune.sparkles.jena.Sparkles;
+import io.github.kclejeune.sparkles.jena.SparklesAccumulator;
 import io.github.kclejeune.sparkles.jena.SparklesBulkSink;
 import io.github.kclejeune.sparkles.jena.SparklesDatasets;
 import io.github.kclejeune.sparkles.jena.SparklesError;
 import io.github.kclejeune.sparkles.jena.SparklesHelpers;
 import io.github.kclejeune.sparkles.jena.SparklesFallback;
+import io.github.kclejeune.sparkles.jena.SparklesFunctions;
 import io.github.kclejeune.sparkles.jena.SparklesOptions;
+import io.github.kclejeune.sparkles.jena.SparklesVolatility;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
@@ -38,6 +41,42 @@ import org.junit.jupiter.api.Test;
 class SparklesApiTest {
     private static Node iri(String local) {
         return NodeFactory.createURI("http://example.org/" + local);
+    }
+
+    /** Adds up the products of its arguments. */
+    private static final class Products implements SparklesAccumulator {
+        private int total;
+
+        @Override
+        public void add(List<Node> arguments) {
+            int product = 1;
+            for (Node n : arguments) product *= Integer.parseInt(n.getLiteralLexicalForm());
+            total += product;
+        }
+
+        @Override
+        public Node result() {
+            return NodeFactory.createLiteralString(Integer.toString(total));
+        }
+    }
+
+    @Test
+    void functionsAndAggregatesAreWrittenInJava() {
+        SparklesFunctions functions = SparklesFunctions.builder()
+                .function("urn:f:shout", 1, args -> NodeFactory.createLiteralString(args.get(0).getLiteralLexicalForm() + "!"))
+                .batchFunction("urn:f:first", 1, 3, SparklesVolatility.IMMUTABLE, rows -> rows.stream().map(r -> r.get(0)).toList())
+                .aggregate("urn:f:products", 2, Products::new)
+                .build();
+        SparklesOptions options = SparklesOptions.builder().functions(functions).build();
+        try (DatasetGraphSparkles ds = SparklesDatasets.memory(options);
+                QueryExec q = QueryExec.dataset(ds)
+                        .query("SELECT (<urn:f:shout>(AGG <urn:f:products>(?a, ?b)) AS ?r) (<urn:f:first>(7, 8) AS ?f)"
+                                + " { VALUES (?a ?b) { (2 3) (4 5) } }")
+                        .build()) {
+            var row = q.select().next();
+            assertEquals("26!", row.get("r").getLiteralLexicalForm());
+            assertEquals("7", row.get("f").getLiteralLexicalForm());
+        }
     }
 
     @Test

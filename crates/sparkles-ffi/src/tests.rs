@@ -2,6 +2,8 @@ use super::*;
 use crate::encode::{DEFAULT_GRAPH, Item, NONE, OP_ADD, OP_DELETE, UNION_GRAPH, write_term};
 use oxrdf::{BlankNode, Literal};
 
+mod extensions;
+
 fn opts(mode: BlankNodeMode) -> DatasetOptions {
     DatasetOptions {
         blank_node_labels: mode,
@@ -35,6 +37,7 @@ fn qopts() -> QueryOpts {
         binding_values: Vec::new(),
         no_cache: false,
         aggregate_errors: None,
+        extensions: None,
     }
 }
 

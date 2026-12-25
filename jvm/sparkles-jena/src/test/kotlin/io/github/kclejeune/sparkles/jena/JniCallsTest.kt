@@ -132,8 +132,8 @@ class JniCallsTest {
     @Test
     fun queryOptionsRequireTheCurrentAbi() {
         NativeLoader.load()
-        SparklesJni.checkAbi(8)
-        for (other in listOf(7, 9)) {
+        SparklesJni.checkAbi(9)
+        for (other in listOf(8, 10)) {
             val error = assertThrows(UnsatisfiedLinkError::class.java) { SparklesJni.checkAbi(other) }
             assertTrue(error.message.orEmpty().contains("ABI $other"))
         }
@@ -365,6 +365,7 @@ class JniCallsTest {
         bindingValues = ByteArray(0),
         noCache = true,
         aggregateErrors = null,
+        extensions = null,
     )
 
     /**

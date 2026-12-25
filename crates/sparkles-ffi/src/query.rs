@@ -71,6 +71,8 @@ pub struct QueryOpts {
     /// how aggregates treat errors: `jena`, `sparkles` or `spec` (`None`: the
     /// dataset's setting)
     pub aggregate_errors: Option<String>,
+    /// the Java functions the query may call
+    pub extensions: Option<Arc<crate::FfiExtensions>>,
 }
 
 pub(crate) fn overrides(bytes: Option<&[u8]>) -> FfiResult<crate::inference::Overrides> {
@@ -104,6 +106,11 @@ impl QueryOpts {
             .aggregate_errors
             .as_deref()
             .map(str::parse)
+            .transpose()?;
+        o.extensions = self
+            .extensions
+            .as_ref()
+            .map(|e| e.registry(labels))
             .transpose()?;
         if self.include_inferred == Some(true) {
             o.default_graph_extra = vec![INFERRED_GRAPH.to_string()];

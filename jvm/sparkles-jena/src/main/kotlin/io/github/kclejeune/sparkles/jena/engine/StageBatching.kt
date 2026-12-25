@@ -55,7 +55,7 @@ internal class StageBatching(private val dsg: DatasetGraphSparkles, private val 
         val union = Quad.isUnionGraph(name)
         val graph = if (union || name == null || Quad.isDefaultGraph(name)) null else name
         if (graph != null && !(graph.isURI && plainIri(graph.uri))) return null
-        val properties = knownOf(dsg).propertyFunctions
+        val properties = knownOf(dsg, original).propertyFunctions
         val vars = LinkedHashMap<Var, Var>()
         // The variables get names of their own, since those ARQ makes up for blank nodes and
         // scopes cannot be written in a query.

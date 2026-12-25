@@ -172,8 +172,9 @@ native cache/EXPLAIN control, standalone memory clone, schedule-preview and comm
 documents, formatter/linter/RDF/term validation utilities, geometry conversion,
 embedding regeneration and reasoning diagnostics. All 162 entries of the original
 administration mapping now have concrete JVM decisions. The newer Rust branch-relink
-operation remains an explicit binding follow-up. Java callbacks
-await P03; batched fallback BGPs, musl, mimalloc and worker-free transactions remain
+operation remains an explicit binding follow-up. Java scalar
+functions and aggregates followed with P03, and Java property functions remain open;
+batched fallback BGPs, musl, mimalloc and worker-free transactions remain
 separate extensions. The earlier throughput numbers below are a loaded-machine sanity
 check. No quiet-machine performance conclusion or JNI/allocator change follows from
 concurrent implementation tests.
@@ -587,7 +588,7 @@ alternatives have no parity claim. Typed branch relink is available, as the late
 [F09 Outcome](../F09-branches-and-merges.md#outcome) records. Earlier omissions above
 describe the original landing.
 
-Reusable plans, native foreign callbacks and per-call performance remain items 32,
+Reusable plans, Java property functions and per-call performance remain items 32,
 25 and 33. Publication and platform verification remain item 58. The optional explicit
 JPMS descriptor, allocator changes and worker-free transaction design need recorded
 scope decisions under 76 before being treated as part of a completion claim. A

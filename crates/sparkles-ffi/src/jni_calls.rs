@@ -36,7 +36,7 @@ mod typed;
 
 /// Changes when an entry point's signature or serialized wire layout changes; the Kotlin side
 /// checks it before turning these calls on.
-pub(crate) const ABI_VERSION: jint = 8;
+pub(crate) const ABI_VERSION: jint = 9;
 
 /// The message of a panic, as UniFFI reports it.
 pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> String {
@@ -883,6 +883,7 @@ mod tests {
             binding_values: vec![],
             no_cache: false,
             aggregate_errors: None,
+            extensions: None,
         }
     }
 
@@ -903,6 +904,7 @@ mod tests {
             binding_values: vec![1, 2, 3],
             no_cache: true,
             aggregate_errors: None,
+            extensions: None,
         };
         let mut buf = Vec::new();
         <QueryOpts as Lower<UniFfiTag>>::write(opts, &mut buf);

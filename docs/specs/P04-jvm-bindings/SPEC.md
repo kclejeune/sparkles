@@ -498,7 +498,11 @@ A query goes to ARQ when one of these holds:
 
 1. **A Java function.** The query calls a function IRI that Jena's `FunctionRegistry`
    for the query's context resolves and Sparkles' catalog does not list, or a `java:`
-   IRI, which ARQ loads as a class.
+   IRI, which ARQ loads as a class. A function whose class or factory implements
+   `SparklesPureFunction` is called from Sparkles instead, as
+   [P03](../P03-query-extensions.md#batched-calls-aggregate-arities-and-java-dispatch)
+   describes. The functions of `SparklesFunctions` belong to Sparkles' catalog for this
+   check, and a query that calls one and needs ARQ for another reason is refused.
 2. **A Java property function.** A triple pattern's predicate is registered in the
    context's `PropertyFunctionRegistry`, property functions are enabled, and Sparkles'
    catalog does not list the IRI.
@@ -610,6 +614,7 @@ global context, the dataset's context and the execution's own settings.
 | `Sparkles.INCLUDE_INFERRED` | the reasoner's `urn:x-sparkles:inferred` graph is merged into the default graph |
 | `Sparkles.MAX_ROWS`, `Sparkles.MAX_MEMORY_BYTES`, `Sparkles.MAX_ROWS_PRODUCED` | the budgets of [C01](../C01-observability-and-budgets.md) |
 | `Sparkles.FALLBACK` | the mode of §3.5 |
+| `Sparkles.FUNCTIONS` | the Java functions of the query ([P03](../P03-query-extensions.md)), in place of the dataset's |
 | `Sparkles.STREAMING_EXECUTION` | unset runs automatic execution, true streams every SELECT through a cursor, and false runs every query eagerly |
 | `Sparkles.STREAMING_STRICT` | with streaming, refuse plans that would have to materialize their input |
 | `ARQ.httpServiceAllowed` | `allow_service`. SERVICE is allowed unless the context says false, as in Jena. |
