@@ -478,7 +478,8 @@ attribute holds the cells as term objects, and `report` holds the JSON document 
   shipped with [F06 Phase 2](F06-snapshots-and-point-in-time.md#phase-2). This spec adds
   `branch=`, so a clone can copy any branch at any readable commit. `forkedFrom` then
   holds the branch id and seq of the copied commit. A clone copies one branch and no
-  branches of the source.
+  branches of the source. This holds for a clone made on the source's own server. An
+  archive records the two ids separately, as described under Phase 3 below.
 - **Across servers, Phase 1.** A backup repository that both servers can reach already
   moves a dataset between servers. `sparkles backup create` on the source and a restore
   into a new name with `identity: "new"` on the destination give the same result as a
@@ -495,6 +496,11 @@ attribute holds the cells as term objects, and `report` holds the JSON document 
   the index format, so it also works between versions with different formats. The
   request goes through the outbound policy and a named credential, as S3 repositories
   do. The export needs `admin` on the source dataset.
+- **Lineage of an archive.** A dataset built from an archive, whether a remote clone, an
+  upload or an offline import, has a `forkedFrom` that holds the id of the dataset that
+  owns the exported branch and the seq of the copied commit. The branch id is kept in
+  `source.branchId` of the clone's `origin.json`, and it names the branch whose commits
+  the seq counts. The two ids are equal for an archive of `main`.
 
 ## 3. Prior art and standards basis
 
@@ -1539,8 +1545,8 @@ file and releases the reserved name. The
 
 The router and command-line tests clone a chosen branch and commit between two servers
 and compare the result with an uploaded archive and with an archive imported offline.
-The copies agree on quads, stored blank-node labels, prefixes, settings, `forkedFrom`
-and the origin record. The tests also cover a source that times out, disconnects,
+The copies agree on quads, stored blank-node labels, prefixes, settings, `forkedFrom`,
+which holds the owning dataset's id, and the origin record, which holds the branch id. The tests also cover a source that times out, disconnects,
 cancels its export or refuses the credential, cancellation during the export and the
 upload, and truncated or altered archives. No failure publishes a dataset or keeps its
 name reserved.
