@@ -1463,7 +1463,7 @@ impl Checker<'_> {
                 let first = read_varint_checked(data, &mut pos)
                     .filter(|&s| s == 0)
                     .and_then(|_| read_varint_checked(data, &mut pos))
-                    .and_then(|len| data.get(pos..pos + len as usize));
+                    .and_then(|len| data.get(pos..pos.checked_add(usize::try_from(len).ok()?)?));
                 match first {
                     None => run.add(
                         Issue::error(format!("the first key of block {b} is not a valid entry"))
@@ -2912,6 +2912,62 @@ fn format6_offline_scan_checks_both_codec_mismatches_and_format5_versions() {
     );
 }
 
+#[test]
+fn a_block_offset_near_the_integer_limit_is_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut writer = crate::index::PermWriter::create(dir, Perm::Spo).unwrap();
+    writer.push([1, 2, 3, 4]).unwrap();
+    writer.finish(dir, Perm::Spo).unwrap();
+    let path = dir.join("spo.meta");
+    let meta = std::fs::read(&path).unwrap();
+    for offset in [u64::MAX, u64::MAX - 1, 1 << 63] {
+        let mut changed = meta.clone();
+        changed[64..72].copy_from_slice(&offset.to_le_bytes());
+        std::fs::write(&path, changed).unwrap();
+        for full in [false, true] {
+            let scan = scan_perm(dir, "gen", Perm::Spo, Some(1), None, full, None);
+            let issues = &scan.check.issues;
+            for expected in [
+                format!("starts at byte {offset}, expected 0"),
+                "truncated from block 0".into(),
+            ] {
+                assert!(
+                    issues.iter().any(|i| i.message.contains(&expected)),
+                    "{issues:?}"
+                );
+            }
+            assert!(scan.hash.is_none());
+        }
+    }
+}
+
+#[test]
+fn a_first_key_length_near_the_integer_limit_is_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // one block at byte 0 that holds one term
+    let off: Vec<u8> = [0u64, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(dir.join("vocab.off"), off).unwrap();
+    for len in [u64::MAX, u64::MAX - 1, 1 << 63] {
+        let mut data = vec![0];
+        crate::vocab::write_varint(&mut data, len);
+        data.extend_from_slice(b"key");
+        std::fs::write(dir.join("vocab.dat"), data).unwrap();
+        for (full, expected) in [
+            (false, "the first key of block 0 is not a valid entry"),
+            (true, "term 0 is not a valid front-coded entry"),
+        ] {
+            let scan = Checker::scan_vocabulary(dir, "gen", "vocab", Some(1), false, full);
+            let issues = &scan.run.issues;
+            assert!(
+                issues.iter().any(|i| i.message.contains(expected)),
+                "{issues:?}"
+            );
+        }
+    }
+}
+
 fn scan_perm(
     dir: &Path,
     gen_name: &str,
@@ -3019,11 +3075,13 @@ fn scan_perm(
             );
         }
         let len: u64 = m.col_len.iter().map(|&l| l as u64).sum();
-        if m.offset + len > data.len() as u64 {
-            in_file[b] = false;
-        }
+        // an end past `u64::MAX` is outside the file as well
+        in_file[b] = m
+            .offset
+            .checked_add(len)
+            .is_some_and(|e| e <= data.len() as u64);
         rows += m.rows as u64;
-        end = m.offset.max(end) + len;
+        end = m.offset.max(end).saturating_add(len);
     }
     if let Some(b) = in_file.iter().position(|ok| !ok) {
         run.add(
