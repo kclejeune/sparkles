@@ -1442,6 +1442,9 @@ thread_local! {
     /// The work of the last cold pass on this thread, which the tests of the retained
     /// coverage's bound read (roadmap item 955).
     pub(crate) static COLD_DONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether the extractions are asking this thread's pass to stop, so that a test can
+    /// tell their polls from the index's.
+    pub(crate) static EXTRACTION_POLLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Records the work of a cold pass in [`COLD_DONE`] however the pass returns.
@@ -1797,9 +1800,16 @@ impl<'s> Work<'s> {
         }
         let p = self.poll_ticks.get().saturating_add(1);
         self.poll_ticks.set(p);
-        if p.is_multiple_of(POLL_EVERY) && (self.stop)() {
-            self.halted.set(Some(Halt::Stopped));
-            return false;
+        if p.is_multiple_of(POLL_EVERY) {
+            #[cfg(test)]
+            EXTRACTION_POLLS.set(true);
+            let stopped = (self.stop)();
+            #[cfg(test)]
+            EXTRACTION_POLLS.set(false);
+            if stopped {
+                self.halted.set(Some(Halt::Stopped));
+                return false;
+            }
         }
         true
     }
