@@ -12,8 +12,6 @@ const IDLE_MS = 5000;
 const MAX_IDLE_MS = 60_000;
 /** The server lists a load once it has run this long, so a shorter one costs no request. */
 const LOAD_LISTED_MS = 1000;
-/** Between two looks for a load that is not listed yet. */
-const LOAD_SEARCH_MS = 2000;
 
 export const taskActive = (t: api.Task) => t.state === 'running' || t.state === 'queued';
 
@@ -25,6 +23,8 @@ class TaskFeed {
   /** Whether `tasks` is a list the server answered since the poller started. */
   loaded = $state(false);
   #listeners = new Set<Listener>();
+  /** The subscribers that wait for a task that is not listed yet. */
+  #searches = 0;
   #request = 0;
   #poller: Poller | null = null;
 
@@ -53,6 +53,24 @@ class TaskFeed {
     };
   }
 
+  /**
+   * Like `subscribe`, for a task that the server is about to list. The feed polls at its
+   * fast rate until this subscription ends, on the same terms as while a task runs.
+   */
+  search(fn: Listener): () => void {
+    this.#searches++;
+    // A poller that backed off could be a minute from its next run.
+    this.#poller?.wake();
+    const unsubscribe = this.subscribe(fn);
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.#searches--;
+      unsubscribe();
+    };
+  }
+
   /** Load now (a task was just started) and poll fast again. */
   refresh(): Promise<void> {
     return this.#poller?.refresh() ?? Promise.resolve();
@@ -73,7 +91,7 @@ class TaskFeed {
       return false;
     }
     for (const fn of this.#listeners) fn(this.tasks);
-    return this.tasks.some(taskActive);
+    return this.#searches > 0 || this.tasks.some(taskActive);
   }
 }
 
@@ -104,31 +122,41 @@ export function followTasks(
   });
 }
 
+/** The load that an upload waits for. */
+export type LoadRequest = {
+  /** The `X-Request-Id` that the upload sent. */
+  requestId: string;
+  dataset: string;
+  branch: string;
+  /** The branch's id, when the upload named one. */
+  branchId?: string;
+};
+
+function isLoad(t: api.Task, load: LoadRequest): boolean {
+  if (t.kind !== 'load' || !taskActive(t) || t.dataset !== load.dataset) return false;
+  const detail = t.detail as Record<string, unknown> | null | undefined;
+  return (
+    detail?.requestId === load.requestId &&
+    detail.branch === load.branch &&
+    (load.branchId === undefined || detail.branchId === load.branchId)
+  );
+}
+
 /**
- * Calls `fn` with the running task of the load that the request `requestId` waits for,
- * whenever the server reports its progress, until the returned function is called.
+ * Calls `fn` with the running task of `load` whenever the server reports its progress,
+ * until the returned function is called. Other clients can send the same request id, so
+ * several matching tasks count as none.
  */
-export function followLoad(requestId: string, fn: (t: api.Task) => void): () => void {
-  let search: ReturnType<typeof setInterval> | undefined;
+export function followLoad(load: LoadRequest, fn: (t: api.Task) => void): () => void {
   let unsubscribe: (() => void) | undefined;
   const start = setTimeout(() => {
-    // The feed can call back at once, so the search starts first.
-    search = setInterval(() => void taskFeed.refresh(), LOAD_SEARCH_MS);
-    unsubscribe = taskFeed.subscribe((list) => {
-      const task = list.find(
-        (t) =>
-          t.kind === 'load' &&
-          taskActive(t) &&
-          (t.detail as { requestId?: unknown } | undefined)?.requestId === requestId,
-      );
-      if (!task) return;
-      clearInterval(search);
-      fn(task);
+    unsubscribe = taskFeed.search((list) => {
+      const found = list.filter((t) => isLoad(t, load));
+      if (found.length === 1) fn(found[0]);
     });
   }, LOAD_LISTED_MS);
   return () => {
     clearTimeout(start);
-    clearInterval(search);
     unsubscribe?.();
   };
 }

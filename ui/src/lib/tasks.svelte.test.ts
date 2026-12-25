@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from './api';
 import { followLoad, followTasks, taskFeed } from './tasks.svelte';
 
@@ -72,48 +72,163 @@ it('does not take the tasks of a failed or stopped feed as newly finished', asyn
   expect(taskFeed.loaded).toBe(false);
 });
 
-it('follows the load of one request once the server lists it', async () => {
-  vi.useFakeTimers();
-  const load = (requestId: string, state: api.Task['state'], progress: number) =>
+describe('followLoad', () => {
+  const mine = { requestId: 'r1', dataset: 'ds', branch: 'dev', branchId: 'b1' };
+  const load = (progress: number, changes: Partial<api.Task> = {}, detail: object = {}) =>
     ({
-      id: requestId,
+      id: '1',
       dataset: 'ds',
       kind: 'load',
-      state,
+      state: 'running',
       progress,
-      detail: { requestId },
+      detail: { requestId: 'r1', branch: 'dev', branchId: 'b1', ...detail },
+      ...changes,
     }) as api.Task;
-  const list = vi
-    .spyOn(api, 'listTasks')
-    .mockResolvedValueOnce([load('other', 'running', 0.9)])
-    .mockResolvedValueOnce([task('ds', 'running'), load('mine', 'running', 0.2)])
-    .mockResolvedValueOnce([load('mine', 'running', 0.6)])
-    .mockResolvedValue([load('mine', 'done', 1)]);
-  const seen: (number | undefined)[] = [];
-  const stop = followLoad('mine', (t) => seen.push(t.progress));
-  try {
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('reports the progress of its load once the server lists it, and stops with the upload', async () => {
+    const list = vi
+      .spyOn(api, 'listTasks')
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([task('ds', 'running'), load(0.2)])
+      .mockResolvedValueOnce([load(0.6)])
+      .mockResolvedValue([load(1, { state: 'done' })]);
+    const seen: (number | undefined)[] = [];
+    const stop = followLoad(mine, (t) => seen.push(t.progress));
     await vi.advanceTimersByTimeAsync(900);
     expect(list).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(200);
-    expect(seen).toEqual([]);
-    await vi.advanceTimersByTimeAsync(6000);
+    expect(list).toHaveBeenCalledTimes(1);
+    // No task runs in the first lists, and the feed still polls every second.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(seen).toEqual([0.2]);
+    await vi.advanceTimersByTimeAsync(3000);
     expect(seen).toEqual([0.2, 0.6]);
-  } finally {
     stop();
-  }
-  const calls = list.mock.calls.length;
-  await vi.advanceTimersByTimeAsync(120_000);
-  expect(list).toHaveBeenCalledTimes(calls);
-  vi.useRealTimers();
-});
+    const calls = list.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(list).toHaveBeenCalledTimes(calls);
+  });
 
-it('makes no request for a load that ends before it could be listed', async () => {
-  vi.useFakeTimers();
-  const list = vi.spyOn(api, 'listTasks').mockResolvedValue([]);
-  const stop = followLoad('mine', () => {});
-  await vi.advanceTimersByTimeAsync(500);
-  stop();
-  await vi.advanceTimersByTimeAsync(10_000);
-  expect(list).not.toHaveBeenCalled();
-  vi.useRealTimers();
+  it('makes no request for a load that ends before it could be listed', async () => {
+    const list = vi.spyOn(api, 'listTasks').mockResolvedValue([]);
+    const stop = followLoad(mine, () => {});
+    await vi.advanceTimersByTimeAsync(500);
+    stop();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('takes only the load of its own request and destination', async () => {
+    const list = vi.spyOn(api, 'listTasks');
+    const seen = vi.fn();
+    const stop = followLoad(mine, seen);
+    for (const others of [
+      [load(0.1, {}, { requestId: 'r2' })],
+      [load(0.1, { dataset: 'other' })],
+      [load(0.1, {}, { branch: 'main' })],
+      [load(0.1, {}, { branchId: 'b2' })],
+      [load(0.1, { kind: 'compact' })],
+      [load(0.1, { state: 'done' })],
+      [load(0.1, { detail: undefined })],
+      // Two loads that both match cannot be told apart.
+      [load(0.1), load(0.7, { id: '2' })],
+    ])
+      list.mockResolvedValueOnce(others);
+    list.mockResolvedValue([load(0.1, { dataset: 'other' }), load(0.4)]);
+    await vi.advanceTimersByTimeAsync(8500);
+    expect(list).toHaveBeenCalledTimes(8);
+    expect(seen).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(seen).toHaveBeenCalledExactlyOnceWith(load(0.4));
+    stop();
+  });
+
+  it('matches by branch name when the upload named no branch id', async () => {
+    vi.spyOn(api, 'listTasks').mockResolvedValue([load(0.4)]);
+    const seen = vi.fn();
+    const stop = followLoad({ ...mine, branchId: undefined }, seen);
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(seen).toHaveBeenCalledOnce();
+    stop();
+  });
+
+  it('wakes a feed that has backed off, which backs off again afterwards', async () => {
+    const list = vi.spyOn(api, 'listTasks').mockResolvedValue([]);
+    const detach = taskFeed.subscribe(() => {});
+    await vi.advanceTimersByTimeAsync(40_000);
+    const idle = list.mock.calls.length;
+    const stop = followLoad(mine, () => {});
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(list).toHaveBeenCalledTimes(idle + 1);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(list).toHaveBeenCalledTimes(idle + 4);
+    stop();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(list.mock.calls.length).toBeLessThanOrEqual(idle + 6);
+    detach();
+  });
+
+  it('makes no request while the page is hidden', async () => {
+    const page = Object.assign(new EventTarget(), { visibilityState: 'hidden' });
+    vi.stubGlobal('document', page);
+    const show = (state: string) => {
+      page.visibilityState = state;
+      page.dispatchEvent(new Event('visibilitychange'));
+    };
+    const list = vi.spyOn(api, 'listTasks').mockResolvedValue([load(0.4)]);
+    const seen = vi.fn();
+    const stop = followLoad(mine, seen);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(list).not.toHaveBeenCalled();
+    show('visible');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(seen).toHaveBeenCalledOnce();
+    show('hidden');
+    const calls = list.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(list).toHaveBeenCalledTimes(calls);
+    stop();
+  });
+
+  it('waits for a sign-in that defers automatic requests', async () => {
+    const signIn = Promise.withResolvers<void>();
+    const list = vi.spyOn(api, 'listTasks').mockImplementationOnce(async (retry) => {
+      retry?.deferUntil(signIn.promise);
+      throw new Error('signed out');
+    });
+    list.mockResolvedValue([load(0.4)]);
+    const detach = taskFeed.subscribe(() => {});
+    const seen = vi.fn();
+    const stop = followLoad(mine, seen);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(list).toHaveBeenCalledTimes(1);
+    signIn.resolve();
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(seen).toHaveBeenCalled();
+    stop();
+    detach();
+  });
+
+  it('adds no request to one in flight and ignores its answer after the upload', async () => {
+    const answer = Promise.withResolvers<api.Task[]>();
+    const list = vi.spyOn(api, 'listTasks').mockReturnValue(answer.promise);
+    const seen = vi.fn();
+    const stop = followLoad(mine, seen);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(list).toHaveBeenCalledTimes(1);
+    stop();
+    answer.resolve([load(0.4)]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(seen).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledTimes(1);
+  });
 });

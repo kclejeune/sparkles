@@ -44,6 +44,12 @@ export type PollOptions = {
 export type Poller = {
   /** Run now (a user action changed something) and restart the backoff. */
   refresh(): Promise<void>;
+  /**
+   * Restart the backoff with an automatic run that is due now. Unlike `refresh`, it waits
+   * for a hidden page, a target off screen and a deferred retry, and it adds no run to
+   * one in progress.
+   */
+  wake(): void;
   /** Stop for good: clears the timer and the listeners. */
   stop(): void;
 };
@@ -171,6 +177,11 @@ export function poll(
       if (stopped) return Promise.resolve();
       idleDelay = idleStart;
       return running ? running.then(() => run()) : run();
+    },
+    wake() {
+      if (stopped) return;
+      idleDelay = idleStart;
+      if (!running) schedule(0);
     },
     stop() {
       stopped = true;

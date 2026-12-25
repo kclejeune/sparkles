@@ -231,7 +231,13 @@ class UploadDrafts {
     draft.controller = controller;
     draft.dragging = false;
     const requestId = newRequestId();
-    const unfollow = followLoad(requestId, (task) => {
+    const load = {
+      requestId,
+      dataset: destination.name,
+      branch: destination.branch,
+      branchId: batch.destination === 'unreviewed' ? undefined : batch.destination.branchId,
+    };
+    const unfollow = followLoad(load, (task) => {
       if (current() && !controller.signal.aborted) draft.stage = loadStage(task);
     });
     try {
