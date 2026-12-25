@@ -388,7 +388,7 @@ impl Terms {
                 Term::Literal(Literal::new_typed_literal(double_lexical(d), xsd::DOUBLE))
             }
             WireTerm::Decimal(v, scale) => Term::Literal(Literal::new_typed_literal(
-                decimal_lexical(v, scale),
+                decimal_lexical(v, scale)?,
                 xsd::DECIMAL,
             )),
             WireTerm::Triple(t) => {
@@ -555,8 +555,17 @@ fn double_lexical(d: f64) -> String {
     }
 }
 
+/// The largest scale of a decimal, in either direction. The plain lexical form has a digit
+/// for each unit of the scale, so the scale alone would size an allocation of up to 2 GiB.
+const MAX_DECIMAL_SCALE: u32 = 1000;
+
 /// The plain decimal `value × 10^-scale` (Java's `BigDecimal.toPlainString`).
-fn decimal_lexical(value: i64, scale: i32) -> String {
+fn decimal_lexical(value: i64, scale: i32) -> Res<String> {
+    if scale.unsigned_abs() > MAX_DECIMAL_SCALE {
+        return bad(format!(
+            "a decimal scale of {scale} is outside ±{MAX_DECIMAL_SCALE}"
+        ));
+    }
     let neg = value < 0;
     let digits = value.unsigned_abs().to_string();
     let mut s = if scale <= 0 {
@@ -574,7 +583,7 @@ fn decimal_lexical(value: i64, scale: i32) -> String {
     if neg {
         s.insert(0, '-');
     }
-    s
+    Ok(s)
 }
 
 // --------------------------------------------------- Thrift compact protocol ------
@@ -674,9 +683,12 @@ impl<R: Read> ThriftReader<R> {
         let ty = b & 0x0f;
         let delta = (b >> 4) as i16;
         let id = if delta == 0 {
-            self.zigzag()? as i16
+            i16::try_from(self.zigzag()?).ok()
         } else {
-            *last + delta
+            last.checked_add(delta)
+        };
+        let Some(id) = id else {
+            return bad("a field id out of range in RDF Thrift body");
         };
         *last = id;
         Ok(Some((id, ty)))
@@ -704,11 +716,7 @@ impl<R: Read> ThriftReader<R> {
             ttype::LIST | ttype::SET => {
                 let (n, et) = self.list_header()?;
                 for _ in 0..n {
-                    if et == ttype::TRUE || et == ttype::FALSE {
-                        self.byte()?;
-                    } else {
-                        self.skip(et, depth + 1)?;
-                    }
+                    self.skip_element(et, depth + 1)?;
                 }
             }
             ttype::MAP => {
@@ -716,8 +724,8 @@ impl<R: Read> ThriftReader<R> {
                 if n > 0 {
                     let kv = self.byte()?;
                     for _ in 0..n {
-                        self.skip(kv >> 4, depth + 1)?;
-                        self.skip(kv & 0x0f, depth + 1)?;
+                        self.skip_element(kv >> 4, depth + 1)?;
+                        self.skip_element(kv & 0x0f, depth + 1)?;
                     }
                 }
             }
@@ -730,6 +738,17 @@ impl<R: Read> ThriftReader<R> {
             t => return bad(format!("unknown Thrift type {t} in RDF Thrift body")),
         }
         Ok(())
+    }
+
+    /// Skip an element of a list, a set or a map. A boolean, which a struct holds in its
+    /// field header, is a byte here, so every element reads input and a container cannot
+    /// outlast the body.
+    fn skip_element(&mut self, ty: u8, depth: usize) -> Res<()> {
+        if ty == ttype::TRUE || ty == ttype::FALSE {
+            self.byte()?;
+            return Ok(());
+        }
+        self.skip(ty, depth)
     }
 
     fn list_header(&mut self) -> Res<(u64, u8)> {
@@ -2241,12 +2260,131 @@ mod tests {
         );
     }
 
+    fn decode(fmt: JenaFormat, bytes: &[u8]) -> Result<String, String> {
+        let mut out = Vec::new();
+        transcode(fmt, bytes, true, &mut out).map_err(|e| e.0)?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    /// `<urn:s> <urn:p>` and the decimal `value × 10^-scale`, as Jena's value formats
+    /// write it.
+    fn decimal_row(fmt: JenaFormat, value: i64, scale: i32) -> Vec<u8> {
+        let zigzag = |v: i64| ((v << 1) ^ (v >> 63)) as u64;
+        if fmt == JenaFormat::Protobuf {
+            let iri = |s: &str| {
+                let mut t = PbOut { b: Vec::new() };
+                t.message(1, |m| m.bytes(1, s.as_bytes()));
+                t.b
+            };
+            let mut row = PbOut { b: Vec::new() };
+            row.message(2, |t| {
+                t.bytes(1, &iri("urn:s"));
+                t.bytes(2, &iri("urn:p"));
+                t.message(3, |o| {
+                    o.message(22, |d| {
+                        d.varint(1 << 3);
+                        d.varint(zigzag(value));
+                        d.varint(2 << 3);
+                        d.varint(zigzag(scale.into()));
+                    });
+                });
+            });
+            let mut out = PbOut { b: Vec::new() };
+            out.varint(row.b.len() as u64);
+            out.b.extend(row.b);
+            return out.b;
+        }
+        let mut o = TOut::new(Vec::new());
+        o.field(2, ttype::STRUCT).unwrap();
+        o.begin();
+        for (id, iri) in [(1, "urn:s"), (2, "urn:p")] {
+            o.field(id, ttype::STRUCT).unwrap();
+            o.begin();
+            o.wrapped_string(1, iri).unwrap();
+            o.end().unwrap();
+        }
+        o.field(3, ttype::STRUCT).unwrap();
+        o.begin();
+        o.field(12, ttype::STRUCT).unwrap();
+        o.begin();
+        o.field(1, ttype::I64).unwrap();
+        o.zigzag(value).unwrap();
+        o.field(2, ttype::I32).unwrap();
+        o.zigzag(scale.into()).unwrap();
+        for _ in 0..3 {
+            o.end().unwrap();
+        }
+        // the end of the row
+        o.w.push(0);
+        o.w
+    }
+
+    /// The scale is four bytes in the body and one digit per unit in the lexical form, so
+    /// a statement of some 30 bytes could ask for a string of 2 GiB.
+    #[test]
+    fn a_decimal_scale_does_not_size_an_allocation() {
+        for fmt in [JenaFormat::Thrift, JenaFormat::Protobuf] {
+            for (scale, lexical) in [(2, "1.50"), (0, "150"), (-2, "15000")] {
+                let text = decode(fmt, &decimal_row(fmt, 150, scale)).unwrap();
+                assert!(text.contains(&format!("\"{lexical}\"")), "{text}");
+            }
+            for scale in [1000, -1000] {
+                assert!(decode(fmt, &decimal_row(fmt, 1, scale)).is_ok());
+            }
+            for scale in [100_000, -100_000, i32::MAX, i32::MIN] {
+                let e = decode(fmt, &decimal_row(fmt, 1, scale)).unwrap_err();
+                assert!(e.contains("decimal scale"), "{scale}: {e}");
+            }
+        }
+    }
+
+    /// The booleans of a skipped map are a byte each, as those of a list are. Read as
+    /// nothing, a map of 2^62 of them kept the reader busy without any input.
+    #[test]
+    fn a_skipped_thrift_map_of_booleans_reads_its_entries() {
+        let map = |n: u64, entries: usize| {
+            let mut o = TOut::new(Vec::new());
+            o.field(15, ttype::MAP).unwrap();
+            o.varint(n).unwrap();
+            o.w.push(ttype::TRUE << 4 | ttype::FALSE);
+            o.w.extend(std::iter::repeat_n(ttype::TRUE, 2 * entries));
+            // the end of the row
+            o.w.push(0);
+            o.w
+        };
+        assert_eq!(decode(JenaFormat::Thrift, &map(3, 3)).unwrap(), "");
+        for n in [1000, 1 << 62] {
+            let e = decode(JenaFormat::Thrift, &map(n, 3)).unwrap_err();
+            assert!(e.contains("truncated"), "{n}: {e}");
+        }
+    }
+
+    /// A field id is a `short`: one past it is an error and not an overflow.
+    #[test]
+    fn thrift_field_ids_out_of_range_are_errors() {
+        let long = |id: i64| {
+            let mut o = TOut::new(Vec::new());
+            o.w.push(ttype::TRUE);
+            o.zigzag(id).unwrap();
+            o.w
+        };
+        let mut past = long(i16::MAX.into());
+        past.extend([0xf0 | ttype::TRUE, 0]);
+        // 65,538 is 2, a triple, when it is truncated to 16 bits
+        let mut truncated = long(65_538);
+        truncated.push(0);
+        for bytes in [past, truncated] {
+            let e = decode(JenaFormat::Thrift, &bytes).unwrap_err();
+            assert!(e.contains("field id"), "{e}");
+        }
+    }
+
     #[test]
     fn decimals() {
-        assert_eq!(decimal_lexical(150, 2), "1.50");
-        assert_eq!(decimal_lexical(-5, 3), "-0.005");
-        assert_eq!(decimal_lexical(42, 0), "42");
-        assert_eq!(decimal_lexical(42, -2), "4200");
+        assert_eq!(decimal_lexical(150, 2).unwrap(), "1.50");
+        assert_eq!(decimal_lexical(-5, 3).unwrap(), "-0.005");
+        assert_eq!(decimal_lexical(42, 0).unwrap(), "42");
+        assert_eq!(decimal_lexical(42, -2).unwrap(), "4200");
         assert_eq!(double_lexical(3.5), "3.5E0");
         assert_eq!(double_lexical(100.0), "1.0E2");
         assert_eq!(double_lexical(-0.001), "-1.0E-3");
