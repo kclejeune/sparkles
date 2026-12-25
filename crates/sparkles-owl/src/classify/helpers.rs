@@ -240,16 +240,19 @@ impl Pool {
         }
     }
 
-    /// Gives the jobs that `make` makes to `n` waiting threads that no other job has
-    /// claimed, all of them or none. It runs `claim` once the threads are claimed and
-    /// before any of the jobs can run, and it tells whether it gave the jobs.
-    fn submit_woken(&self, n: usize, claim: impl FnOnce(), make: impl FnMut() -> Job) -> bool {
+    /// Gives `jobs` to waiting threads that no other job has claimed, all of them or none.
+    /// It runs `claim` once the threads are claimed and before any of the jobs can run,
+    /// and it tells whether it gave the jobs. It drops refused jobs, and those of a claim
+    /// that panics, without the pool's lock, since the drop of a closure may run any code.
+    fn submit_woken(&self, jobs: Vec<Job>, claim: impl FnOnce()) -> bool {
+        let n = jobs.len();
+        // declared after `jobs`, so that every early exit releases the lock first
         let mut s = self.state.lock();
         if s.idle.saturating_sub(s.jobs.len()) < n {
             return false;
         }
         claim();
-        s.jobs.extend(std::iter::repeat_with(make).take(n));
+        s.jobs.extend(jobs);
         drop(s);
         for _ in 0..n {
             self.work.notify_one();
@@ -318,9 +321,7 @@ impl<'scope> Scope<'scope, '_> {
     where
         F: FnOnce() + Send + 'scope,
     {
-        // SAFETY: the closure goes to a job at once, as `erase` requires
-        let task = unsafe { Self::erase(f) };
-        self.pool.submit(Job::new(task, &self.latch))
+        self.pool.submit(self.job(f))
     }
 
     /// Runs `n` helpers that `make` makes on kept threads that wait for work, all of them
@@ -337,24 +338,16 @@ impl<'scope> Scope<'scope, '_> {
     where
         F: FnOnce() + Send + 'scope,
     {
-        // made before the lock, so that a panic in `make` leaves the pool as it was
-        // SAFETY: each closure goes to a job or is dropped before this returns, as `erase`
-        // requires
-        let mut tasks: Vec<Task> = (0..n).map(|_| unsafe { Self::erase(make()) }).collect();
-        self.pool.submit_woken(n, claim, || {
-            let task = tasks.pop().expect("a task for each claimed thread");
-            Job::new(task, &self.latch)
-        })
-        // the tasks of a refused claim are dropped here, inside 'scope
+        // Made before the lock, so that a panic in `make` leaves the pool as it was. The
+        // jobs made by then drop, which takes them off the scope's count.
+        let jobs: Vec<Job> = (0..n).map(|_| self.job(make())).collect();
+        self.pool.submit_woken(jobs, claim)
     }
 
-    /// Erases the lifetime of a helper's closure for the pool's threads.
-    ///
-    /// # Safety
-    ///
-    /// The caller gives the closure to a [`Job`] of this scope, or drops it, before the
-    /// caller's borrow of the scope ends.
-    unsafe fn erase<F>(f: F) -> Task
+    /// Wraps a helper's closure in a job of this scope, which erases the closure's
+    /// lifetime for the pool's threads. The scope waits until the job has dropped, so any
+    /// use of the job is sound, and a job that is never dropped blocks the scope forever.
+    fn job<F>(&self, f: F) -> Job
     where
         F: FnOnce() + Send + 'scope,
     {
@@ -368,9 +361,10 @@ impl<'scope> Scope<'scope, '_> {
         //    or move it. `scope_in` neither returns nor unwinds before `Latch::wait`
         //    returns, since it catches a panic of `f`, including one in the drop of what
         //    `f` captured, and aborts if `Latch::wait` unwinds.
-        // 2. `Latch::wait` returns only once the latch's count is 0. `Job::new` adds 1 to
-        //    the count and returns the job that owns that 1, with no step between them
-        //    that can panic, and only `Job::drop` takes it off.
+        // 2. `Latch::wait` returns only once the latch's count is 0. The erased closure
+        //    goes straight to `Job::new`, which adds 1 to the count and returns the job
+        //    that owns that 1, with no step between them that can panic, and only
+        //    `Job::drop` takes it off. No closure is erased outside a job.
         // 3. `Job::drop` takes the count off only after it has dropped the closure, and
         //    `Job::run` takes the closure out and consumes it under a catch before the
         //    job drops. A panic in the closure's drop still takes the count off, through
@@ -378,16 +372,16 @@ impl<'scope> Scope<'scope, '_> {
         // 4. Every job is dropped, whatever becomes of it. A queued job stays in the
         //    pool's queue, which a waiting thread empties and whose drop drops it. A job
         //    sent to a new thread is run there, or dropped with the thread's closure
-        //    when the thread fails to start. No path forgets a job.
+        //    when the thread fails to start. A job that `spawn_woken` makes and the pool
+        //    refuses drops there. No path forgets a job, and a forgotten one would keep
+        //    its count, so that the scope would wait forever rather than return.
         // 5. After `Latch::end` takes the last count off, the job touches only the latch,
         //    which its own `Arc` keeps alive after the scope has returned.
         // 6. A helper may call `spawn` on the scope it runs in. It counts the new job
         //    while its own job still holds its count, so the count cannot reach 0 in
         //    between, and `'scope` keeps the scope's reference from outliving it.
-        // 7. The caller gives the closure to a job of this scope or drops it while it still
-        //    borrows the scope, as `spawn` and `spawn_woken` do, so a closure outside a
-        //    job never outlives 'scope either.
-        unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'scope>, Task>(task) }
+        let task = unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'scope>, Task>(task) };
+        Job::new(task, &self.latch)
     }
 
     /// The kept threads of the scope's pool that wait for work and that no helper has
@@ -850,6 +844,88 @@ mod tests {
         assert!(accepted);
         assert_eq!(ran.load(Ordering::SeqCst), 2);
         assert_eq!(pool.threads(), 3);
+    }
+
+    /// Closures that a scope wraps in jobs and never runs are dropped before the scope
+    /// returns, whether the pool refuses them, `make` panics part way or `claim` panics,
+    /// and the scope neither waits for them forever nor leaves the pool changed.
+    #[test]
+    fn helpers_that_never_run_drop_before_the_scope_returns() {
+        /// Counts its drop, which takes the pool's lock to show that nothing holds it.
+        struct Counted<'a>(&'a AtomicUsize, &'a Pool);
+        impl Drop for Counted<'_> {
+            fn drop(&mut self) {
+                let _ = self.1.threads();
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let pool = Pool::with_idle(KEEP);
+        let b = Barrier::new(2);
+        scope_in(Arc::clone(&pool), |s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    b.wait();
+                });
+            }
+        });
+        assert!(eventually(|| pool.waiting() == 2));
+
+        let ran = AtomicUsize::new(0);
+        let dropped = AtomicUsize::new(0);
+        let helper = || {
+            let counted = Counted(&dropped, &pool);
+            let ran = &ran;
+            move || {
+                let _counted = counted;
+                ran.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+
+        // the pool refuses three helpers for two waiting threads
+        let refused = scope_in(Arc::clone(&pool), |s| {
+            !s.spawn_woken(3, || unreachable!("claimed"), helper)
+        });
+        assert!(refused);
+        assert_eq!(dropped.load(Ordering::SeqCst), 3);
+
+        // `make` panics after it made one helper
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            scope_in(Arc::clone(&pool), |s| {
+                let mut made = 0;
+                s.spawn_woken(
+                    2,
+                    || unreachable!("claimed"),
+                    || {
+                        made += 1;
+                        assert!(made < 2, "make");
+                        helper()
+                    },
+                )
+            })
+        }));
+        assert!(caught.is_err());
+        assert_eq!(dropped.load(Ordering::SeqCst), 4);
+
+        // `claim` panics with both helpers made
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            scope_in(Arc::clone(&pool), |s| {
+                s.spawn_woken(2, || panic!("claim"), helper)
+            })
+        }));
+        assert!(caught.is_err());
+        assert_eq!(dropped.load(Ordering::SeqCst), 6);
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+        // both threads still wait and take the next helpers
+        assert_eq!(pool.waiting(), 2);
+        assert!(scope_in(Arc::clone(&pool), |s| s.spawn_woken(
+            2,
+            || (),
+            helper
+        )));
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped.load(Ordering::SeqCst), 8);
+        assert_eq!(pool.threads(), 2);
     }
 
     /// A gate that helpers wait at until it opens. It opens when the guard that
