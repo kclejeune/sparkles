@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'svelte/server';
 import RunningQueryProgress from './components/RunningQueryProgress.svelte';
 import {
+  followedId,
+  followQuery,
   listRunning,
   memoryUsage,
-  runningQuery,
   timeUsage,
   usage,
   type RunningQuery,
@@ -68,14 +69,53 @@ describe('requests', () => {
     await expect(listRunning('a b')).resolves.toEqual([query]);
     expect(String(fetch.mock.calls[0][0])).toMatch(/\/\$\/running\?dataset=a%20b$/);
   });
-  it('finds one query on its branch, and none once it has ended', async () => {
-    const other = { ...query, branch: 'draft', registration: 's' };
+});
+
+describe('followQuery', () => {
+  let listed: RunningQuery[];
+  beforeEach(() => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => Response.json([query, other])),
+      vi.fn(async () => Response.json(listed)),
     );
-    await expect(runningQuery('wiki', 'q-1')).resolves.toEqual(query);
-    await expect(runningQuery('wiki@draft', 'q-1')).resolves.toEqual(other);
-    await expect(runningQuery('wiki', 'q-2')).resolves.toBeUndefined();
+  });
+  const alice = { ...query, principal: 'user:alice', registration: 's' };
+
+  it('finds one query on its branch, and none once it has ended', async () => {
+    const other = { ...query, branch: 'draft', registration: 's' };
+    listed = [query, other];
+    const follow = followQuery('wiki', 'q-1');
+    await expect(follow()).resolves.toEqual(query);
+    await expect(followQuery('wiki@draft', 'q-1')()).resolves.toEqual(other);
+    await expect(followQuery('wiki', 'q-2')()).resolves.toBeUndefined();
+    listed = [other];
+    await expect(follow()).resolves.toBeUndefined();
+  });
+  it('shows none of several queries that share the id', async () => {
+    listed = [alice, query];
+    const follow = followQuery('wiki', 'q-1');
+    await expect(follow()).resolves.toBeUndefined();
+    listed = [query];
+    await expect(follow()).resolves.toEqual(query);
+  });
+  it('keeps to the execution it identified', async () => {
+    listed = [query];
+    const follow = followQuery('wiki', 'q-1');
+    await expect(follow()).resolves.toEqual(query);
+    const later = { ...query, rowsEmitted: 2400 };
+    listed = [alice, later];
+    await expect(follow()).resolves.toEqual(later);
+    listed = [alice];
+    await expect(follow()).resolves.toBeUndefined();
+  });
+  it('finds a query under the id that the server gave it', async () => {
+    // Alice's query holds the requested id, so the server assigned another to this one.
+    const reassigned = { ...query, id: 'assigned' };
+    listed = [alice, reassigned];
+    await expect(followQuery('wiki', followedId('assigned', 'q-1')!)()).resolves.toEqual(
+      reassigned,
+    );
+    expect(followedId(undefined, 'q-1')).toBe('q-1');
+    expect(followedId(undefined, undefined)).toBeUndefined();
   });
 });

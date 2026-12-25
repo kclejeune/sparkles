@@ -32,14 +32,36 @@ export function listRunning(dataset: string, signal?: AbortSignal) {
 }
 
 /**
- * The caller's query `id` on `target`, or undefined once it has ended. It reads the list,
- * since asking for one query that has just ended is a 404.
+ * The id that the server lists a read under. The server's own answer decides, since it
+ * assigns a fresh id when another running query of the scope holds the requested one.
+ * Until that answer arrives, only the requested id is known.
  */
-export async function runningQuery(target: string, id: string, signal?: AbortSignal) {
+export const followedId = (queryId: string | undefined, requestId: string | undefined) =>
+  queryId ?? requestId;
+
+/**
+ * A reader of the query `id` on `target`, which answers undefined once the query has
+ * ended. It reads the list, since asking for one query that has just ended is a 404.
+ *
+ * An id is unique only within one access scope, and an administrator sees the queries of
+ * every scope. The reader therefore answers undefined while several listed queries share
+ * the id on the branch. Once one query has matched alone, the reader keeps to that
+ * execution's registration, whatever other queries take the id later.
+ */
+export function followQuery(target: string, id: string) {
   const { name, branch } = splitTarget(target);
-  return (await listRunning(name, signal)).find(
-    (q) => q.id === id && (q.branch || MAIN) === branch,
-  );
+  let registration: string | undefined;
+  return async (signal?: AbortSignal): Promise<RunningQuery | undefined> => {
+    const matches = (await listRunning(name, signal)).filter(
+      (q) =>
+        q.id === id &&
+        (q.branch || MAIN) === branch &&
+        (registration === undefined || q.registration === registration),
+    );
+    if (matches.length !== 1) return undefined;
+    registration = matches[0].registration;
+    return matches[0];
+  };
 }
 
 /** A figure beside its limit. `ratio` is absent without a limit to draw it against. */

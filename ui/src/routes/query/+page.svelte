@@ -15,7 +15,7 @@
   import { diffGraphHref } from '$lib/diff-graph';
   import type { TimeFailure } from '$lib/timeline';
   import { poll } from '$lib/poll';
-  import { runningQuery, type RunningQuery } from '$lib/running-queries';
+  import { followedId, followQuery, type RunningQuery } from '$lib/running-queries';
   import { atLabel, normalizeAt, validAt } from '$lib/history';
   import {
     CHANGE_FILTERS,
@@ -2267,6 +2267,9 @@
         reasoningProfile,
       }),
       status: 'running',
+      // The ids of the read shown so far would follow a query that has ended.
+      requestId: undefined,
+      queryId: undefined,
       selection: k === 'UPDATE' ? undefined : keepShown?.selection,
       pendingRead: k === 'UPDATE' ? undefined : { target: dsTarget, selection },
       runningSince: started,
@@ -3540,16 +3543,18 @@
 
   // What the server reports about a read that runs for longer than a second.
   let serverProgress = $state<RunningQuery>();
+  const runningRead = $derived(outcome?.status === 'running' ? outcome : undefined);
+  const runningId = $derived(followedId(runningRead?.queryId, runningRead?.requestId));
+  const runningTarget = $derived(runningRead?.pendingRead?.target);
   $effect(() => {
-    const running = outcome?.status === 'running' ? outcome : undefined;
-    const id = running?.requestId;
-    const target = running?.pendingRead?.target;
-    if (!id || !target) return;
+    if (!runningId || !runningTarget) return;
+    // A new id starts over, so that nothing learned under the requested id remains.
+    const follow = followQuery(runningTarget, runningId);
     const controller = new AbortController();
     const poller = poll(
       async () => {
         try {
-          const q = await runningQuery(target, id, controller.signal);
+          const q = await follow(controller.signal);
           if (!controller.signal.aborted) serverProgress = q;
           return true;
         } catch {
