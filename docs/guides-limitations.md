@@ -70,7 +70,7 @@ This page consolidates the current technical and operational boundaries across a
 
 ## Libraries, server and operations
 
-- In the Rust HTTP client, untyped admin routes covering change feeds, clones, merges, search, reasoning, validation, and settings use `call_json`, and callers pace rate limits themselves.
+- In the Rust HTTP client, GraphRAG, durable jobs, history retention, change and merge requests, ontology typeahead and streamed change feeds have no typed method and use `call_json` or plain HTTP. Rate-limit retries and pacing are [opt-in](USAGE.md#rate-limits).
 - Server releases include four Linux archives covering glibc and static musl on x86_64 and arm64, one archive for Apple silicon macOS and one for Windows x64. The server falls back to bundled Mozilla root certificates. JVM musl, PyPy, free-threaded CPython and WebAssembly database builds remain unavailable.
 - Python mappings support cancellation and timeouts, and `sparkles.aio` covers all 26 `Dataset` handles plus bulk loads, patches, clones, and backups.
 - The JVM binding runs Java functions in ARQ, failed algorithm write-backs can leave partial batches, and stored queries omit list parameters.

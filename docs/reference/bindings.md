@@ -78,8 +78,9 @@ query from `ds.query_options()`. The crate also exposes custom scalar, aggregate
 property functions, transport-free `sparkles::agent_memory::AgentMemory`,
 `ds.reasoning().run` (`reasoning` feature), `sparkles_shacl::validate` and
 `sparkles_shex::validate`. `sparkles-client` supports `At::Commit(n)`, ETag
-preconditions (`WriteOptions::new().if_match`), `client.wait_for_task` and
-`client.call_json`.
+preconditions (`WriteOptions::new().if_match`) and `client.wait_for_task`. Its `Dataset`
+has typed calls for [administration](../USAGE.md#graph-store-uploads-and-the-admin-api),
+and `client.call_json` reaches the routes without one.
 
 ### Ownership, locking, and errors
 
@@ -88,8 +89,9 @@ a kebab-case `Error::code()` and canonical `sparkles::error_class::ErrorCategory
 shared across bindings (`locked`, `sparql-syntax`, `rdf-parse`, `timeout`, `cancelled`,
 `budget-exceeded`, `rejected`, `guard-missing`, `history-gone`, `precondition-failed`,
 `storage-full`, `poisoned`, `writer-busy`). `sparkles-client` retries connection errors,
-`429` and `503` with `Retry-After` three times by default and refuses credentials over
-plain non-loopback HTTP unless `allow_insecure_http()` is set. See
+`429` and `503` with `Retry-After` three times by default, paces itself to the server's
+[rate limits](../USAGE.md#rate-limits) with `ClientBuilder::rate_limit`, and refuses
+credentials over plain non-loopback HTTP unless `allow_insecure_http()` is set. See
 [Library errors](../USAGE.md#library-errors) and [Rust client](../USAGE.md#rust-client).
 
 ## Python (`sparkles`, `sparkles.aio`, and `rdflib`)

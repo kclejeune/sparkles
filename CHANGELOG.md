@@ -54,6 +54,21 @@
 - Added `sparkles analysis` with `define`, `run`, `status`, `results` and `reconcile` for
   maintained analyses in a local database or on a server.
 
+### Rust client administration and rate limits
+
+- `sparkles-client` has typed calls for change feeds, clones, branch settings, merges,
+  cherry-picks and reverts, text and entity search, text and vector indexes, reasoning,
+  SHACL and ShEx validation, the write-time guard, dataset settings, quotas and
+  compaction. The blocking client has the same calls, and `call_json` is unchanged.
+- Added `ClientBuilder::rate_limit`. A `RateLimitPolicy` retries a `429` after its
+  `Retry-After` under its own retry count and a cap on the total wait, and holds requests
+  back while the server's `RateLimit` fields say they would be refused. It is off by
+  default. With it a write is repeated after a refusal by the server's own limiter.
+- Added `Error::RateLimited` for a request that was held back and not sent. A `match` on
+  `Error` without a wildcard needs a new arm.
+- Fixed `BranchDeleteOptions::release_holds`, which panicked in debug builds because the
+  client's operation table did not list its parameter.
+
 ### Batched membership tests
 
 - `Dataset.contains_all` in Rust and Python, `containsAll` on the JVM and `hasAll` in Node

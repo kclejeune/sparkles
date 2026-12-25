@@ -8573,7 +8573,7 @@ covers RDF/JS integration, standalone parsing, indexes and backup policies.
 
 ## Rust client
 
-[Queries](#queries-and-updates) · [Graph Store](#graph-store-uploads-and-the-admin-api) · [Other servers](#other-sparql-servers) · [Retries](#credentials-retries-and-deadlines) · [Blocking](#blocking)
+[Queries](#queries-and-updates) · [Graph Store](#graph-store-uploads-and-the-admin-api) · [Other servers](#other-sparql-servers) · [Retries](#credentials-retries-and-deadlines) · [Rate limits](#rate-limits) · [Blocking](#blocking)
 
 `crates/sparkles-client` is a client library for a Sparkles server, and for any server
 that speaks the SPARQL 1.1 Protocol, such as Fuseki, QLever, Oxigraph or Wikidata. It is
@@ -8708,8 +8708,44 @@ client.wait_for_task(&task.id, std::time::Duration::from_secs(1)).await?;
 
 `Dataset` also has `commits`, `commit`, `info`, `stats`, `schema`, `backups` and the
 stored query calls, and `Client` has `server`, `whoami`, `datasets`, `create_dataset`,
-`delete_dataset`, `tasks`, `task` and `cancel_task`. `client.call_json(method, path,
-query, body)` reaches any other JSON operation of the API.
+`delete_dataset`, `tasks`, `task` and `cancel_task`.
+
+The rest of a dataset's administration is typed too, with request and response models in
+`sparkles_client::admin_types`:
+
+| Area | Methods of `Dataset` |
+|---|---|
+| Change feed and clones | `changes`, `clone_dataset` |
+| Branches and merges | `update_branch`, `update_branch_settings`, `merge`, `cherry_pick`, `revert`, each with a `preview_` and an `_async` form for the last three |
+| Search | `text_search`, `link_entities`, `recall` |
+| Text and vector indexes | `text_index`, `configure_text_index`, `vector_indexes`, `put_vector_index`, and calls that rebuild or delete an index |
+| Reasoning | `reason`, `reasoning_status`, `clear_inferences`, `explain_inference`, and the automatic, query-time and RDFS settings |
+| Validation | `shacl`, `shacl_stored`, `shex`, `shex_guard`, `write_validation`, `set_write_validation` |
+| Settings | `settings`, `settings_kind`, `put_settings`, `patch_settings`, `reset_settings`, `quota`, `compaction` |
+
+```rust
+use sparkles_client::admin_types::{ConflictReport, MergeRequest};
+use sparkles_client::{AdminOptions, ChangesOptions, TextSearchOptions};
+
+let page = ds.changes(&ChangesOptions::new().after(41).limit(100)).await?;
+let hits = ds.text_search("rust book", &TextSearchOptions::new().limit(10)).await?;
+
+match ds.merge(&MergeRequest::new("draft"), &AdminOptions::new()).await {
+    Ok(result) => println!("merged: {}", result.merged),
+    Err(error) => match ConflictReport::from_error(&error) {
+        Some(report) => println!("{:?} conflicts", report.conflicts),
+        None => return Err(error.into()),
+    },
+}
+```
+
+Each call takes an options value that carries its deadline, cancellation token and
+headers. The models keep members they do not know in `extra`, and an explicit JSON null in
+a request goes there as well. The merge calls refuse `dry_run`, whose reply has another
+shape, in favour of the previews. Vector similarity itself is part of
+[SPARQL](#build-a-vector-index), and `recall` and `link_entities` use it for entity search.
+`client.call_json(method, path, query, body)` reaches the JSON operations that have no
+typed method.
 
 ### Other SPARQL servers
 
@@ -8749,6 +8785,39 @@ follows a write redirect. These rules also apply to `PUT` and `DELETE`.
 retries. The client respects `Retry-After` and exhausted rate limits, falling
 back to exponential backoff with jitter. Each options type takes a `deadline`
 for the whole call, a `CancellationToken`, extra headers and `no_retry()`.
+
+### Rate limits
+
+By default a `429` counts against `RetryPolicy` like any other refusal.
+`ClientBuilder::rate_limit` opts into a separate `RateLimitPolicy`:
+
+```rust
+use sparkles_client::{Client, RateLimitPolicy};
+use std::time::Duration;
+
+let client = Client::builder("https://sparql.example.org")
+    .rate_limit(RateLimitPolicy {
+        max_retries: 5,                      // the defaults are 5, 60 s and true
+        max_wait: Duration::from_secs(20),
+        proactive: true,
+    })
+    .build()?;
+```
+
+A `429` is then retried after its `Retry-After`, up to `max_retries` times. `max_wait`
+caps the total time one call waits for rate limits. A longer delay returns the `429` at
+once, and a delay beyond the call's deadline returns `Error::Deadline`. Cancellation ends
+a wait, and `no_retry()` still sends a call only once.
+
+With `proactive`, the client also remembers the `RateLimit` and `RateLimit-Policy` fields
+of each method and path, shared by its clones. It holds a request until the server would
+admit it. When that takes longer than the deadline or `max_wait` allows, the call fails
+with `Error::RateLimited` before anything is sent. The server counts every client of a
+principal, so a request can still be refused and is then retried.
+
+Under the policy a write is also repeated after a refusal by the server's own limiter,
+which answers before it starts the request. Its JSON body names `limitClass`, `reason` and
+`retryAfterSeconds`. A `429` from a proxy does not permit a second write.
 
 ### Blocking
 

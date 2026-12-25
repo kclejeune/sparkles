@@ -540,7 +540,8 @@ parsers'. The machine was shared with other builds at landing, so a throughput f
 would have reflected that load rather than the client.
 
 **Not built.**
-- Proactive pacing from the `RateLimit` field (§5.5).
+- Proactive pacing from the `RateLimit` field (§5.5). It was added later and is recorded
+  below.
 - `Client::from_env` and `saved_credentials` are not covered by an integration test,
   because they read process-wide environment variables. The file format is tested.
 - The original schema, statistics, stored-query and backup methods retain their
@@ -621,6 +622,45 @@ and error responses. The client suite passed 40 tests and two doctests with defa
 features, and 37 tests and one doctest without default features. Strict Clippy passed
 for both profiles. These are correctness results and make no performance claim.
 
+### Typed operations and rate limits
+
+Both client forms gain typed methods for change feeds, clones, branch settings, merges,
+cherry-picks and reverts, text and entity search, text and vector indexes, reasoning,
+SHACL and ShEx validation, the write-time guard, settings, quotas and compaction. The
+methods take one options argument instead of a second `_with` form. `AdminOptions` carries
+the call controls of the methods without selectors.
+
+- Merges, cherry-picks and reverts have an `_async` form that sends
+  `Prefer: respond-async` and returns the task. The typed forms refuse `dry_run`, because
+  a write preview answers another document.
+- `reasoning_status` and the automatic reasoning calls return `None` when the server
+  answers `"reasoning": null`, which the OpenAPI schema does not describe.
+- SHACL reports have a hand-written model, since the description leaves them an open
+  object.
+- Validation, explanations, `link_entities` and `recall` are reads sent by POST and are
+  retried as reads.
+- The generator also handles recursive models, tuples, array references, `Default` for
+  models without required members and constructors for selected request models.
+- The new contract entry for `deleteBranch` lists `releaseHolds`. The option's method sent
+  the parameter without it, which failed a debug assertion.
+
+`ClientBuilder::rate_limit` takes a `RateLimitPolicy` in place of the planned `pace(true)`.
+It holds the retry count after a `429`, the cap on a call's total wait and the switch for
+pacing. The pacer learns which limits apply to a method and path from its last answer,
+because the client cannot derive the limit class. Sparkles' reset time says when a limit is
+full again, so the pacer computes the time of the next request from the quota and window of
+`RateLimit-Policy` and waits for the reset only when that field is absent. It counts the
+requests sent since the last answer instead of those in flight, so a long query does not
+occupy a place twice. Its tables are cleared at 1,024 entries.
+
+The limiter's `429` carries no `writeOutcome`. A client with the policy accepts its
+complete body, with the `rate` or `failures` reason, as proof that the write was not
+started. Clients without the policy keep the rule of §4.8.
+
+HTTP fixtures cover the requests and models of the new methods, retry delays, both caps,
+deadlines, cancellation, writes and pacing. The contract tests cover the new operations,
+request bodies and models. No performance claim accompanies this change.
+
 ### Scope changes
 
 **Multi-request transactions.** The non-goal in §1 and the description in §5.6 stated that Sparkles has no multi-request transactions. Interactive multi-request transactions over HTTP are now planned under [ROADMAP](../ROADMAP.md) item 465 in the Roadmap follow-ups of [C15](C15-write-previews.md).
@@ -635,11 +675,12 @@ for both profiles. These are correctness results and make no performance claim.
   `stored_queries`, `stored_query` and `put_stored_query` retain their JSON signatures.
   Their additive `*_typed` counterparts cover the first group of generated models.
   Typed snapshot and branch reads and mutations and bounded JSON diffs are also available.
-  Change feeds, clones, merges, search, reasoning, validation, settings and
+  The typed operations and rate limits above close the change feed, clone, merge, search,
+  reasoning, validation and settings routes and the pacing. GraphRAG,
   [durable jobs](C26-durable-jobs-and-delivery.md#6-api-library-and-configuration),
-  with their worker leases, publications and deliveries, still use `call_json` where no
-  typed method exists. `RateLimit` is parsed
-  (`retry.rs`) and used to wait after a `429`, but never before one. `from_env` and
+  with their worker leases, publications and deliveries,
+  history retention, change and merge requests, ontology typeahead and the event stream
+  and RDF Patch forms of the change feed have no typed method. `from_env` and
   `saved_credentials` have no integration test.
 * **Typed bodies.** The OpenAPI description now names every admin body (X03's Phase 2
   left no open object), so the types can be generated from it rather than written by
@@ -651,14 +692,6 @@ for both profiles. These are correctness results and make no performance claim.
   queries and backups first, then the change feed (`ChangeFeed`, streamed as the result
   stream is), diffs, snapshots, clones, branches and merges, `TextHits`, reasoning and
   validation status, then settings. `call_json` stays for routes without a method.
-* **Proactive pacing.** An opt-in `ClientBuilder::pace(true)`. After each response with
-  a `RateLimit` field, the client records the remaining quota and the reset time per
-  policy. When the remaining quota is below the number of requests in flight, a new
-  request waits until the reset, bounded by the request's deadline; a wait that would
-  pass the deadline fails at once with `Error::RateLimited` carrying the reset. The
-  state is per `Client` and shared by clones, under a mutex held only to read and
-  update it. Off by default, because a single client rarely shares a quota with nobody
-  and the server's `429` with `Retry-After` already works.
 * **Credential tests.** `from_env` reads `SPARKLES_URL`, `SPARKLES_TOKEN` and the
   credentials file. The test runs as its own process (`tests/env_credentials.rs` with
   `harness = false`, one process per case), so setting environment variables cannot
