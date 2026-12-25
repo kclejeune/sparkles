@@ -4,10 +4,12 @@
 //!
 //! The converter reads the markup with a small tolerant tokenizer rather than a full
 //! HTML5 parser. When the page has a `<main>` or an `<article>`, only the first such
-//! element is kept, with any others nested in it; `<nav>`, `<header>`, `<footer>`,
-//! `<aside>` and `<form>` are dropped everywhere, as are `<script>`, `<style>`,
-//! `<template>`, `<svg>` and the like. The output is deterministic, so the same page
-//! always gives the same rendition.
+//! element that is shown is kept, with any others nested in it; `<nav>`, `<header>`,
+//! `<footer>`, `<aside>` and `<form>` are dropped everywhere, as are `<script>`,
+//! `<style>`, `<template>`, `<svg>` and the like. The output is deterministic, so the
+//! same page always gives the same rendition.
+
+use std::collections::HashMap;
 
 /// Elements whose content is never text.
 const SKIP: &[&str] = &[
@@ -412,58 +414,105 @@ fn push_inline(s: &mut String, t: &str) {
     }
 }
 
+/// For each token that opens an element, the index of its end tag, or the number of tokens
+/// when it has none.
+fn end_tags(toks: &[Token]) -> Vec<usize> {
+    let mut ends = vec![toks.len(); toks.len()];
+    let mut open: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Token::Open {
+                name,
+                closed: false,
+                ..
+            } if !VOID.contains(&name.as_str()) => open.entry(name).or_default().push(i),
+            Token::Close(name) => {
+                if let Some(start) = open.get_mut(name.as_str()).and_then(Vec::pop) {
+                    ends[start] = i;
+                }
+            }
+            _ => {}
+        }
+    }
+    ends
+}
+
+/// Whether an element is marked as not shown, or as navigation.
+fn hidden(attrs: &[(String, String)]) -> bool {
+    attrs.iter().any(|(k, v)| {
+        k == "hidden" || (k == "aria-hidden" && v == "true") || (k == "role" && v == "navigation")
+    })
+}
+
+/// Whether a token opens an element that is left out with its content.
+fn dropped(t: &Token) -> bool {
+    let Token::Open {
+        name,
+        attrs,
+        closed: false,
+    } = t
+    else {
+        return false;
+    };
+    let n = name.as_str();
+    !VOID.contains(&n)
+        && (SKIP.contains(&n) || FURNITURE.contains(&n) || n == "title" || hidden(attrs))
+}
+
+/// The text of the first `<title>` that has any.
+fn title(toks: &[Token]) -> Option<String> {
+    let mut in_title = false;
+    for t in toks {
+        match t {
+            Token::Open { name, .. } if name == "title" => in_title = true,
+            Token::Close(name) if name == "title" => in_title = false,
+            Token::Text(s) if in_title => {
+                let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The tokens of the main content: those of the first `<main>` or `<article>` that is
+/// neither left out nor inside an element that is, or the whole page. One that is never
+/// closed runs to the end of the page.
+///
+/// Two kinds of element that are left out can still hold the main content. A page may omit
+/// the end tag of an element such as `<head>`, and a page may wrap its whole body in a
+/// `<form>`.
+fn content(toks: &[Token], ends: &[usize]) -> (usize, usize) {
+    let mut i = 0;
+    while i < toks.len() {
+        if let Token::Open {
+            name,
+            attrs,
+            closed: false,
+        } = &toks[i]
+        {
+            if dropped(&toks[i]) {
+                if ends[i] < toks.len() && (name != "form" || hidden(attrs)) {
+                    i = ends[i];
+                }
+            } else if name == "main" || name == "article" {
+                return (i + 1, ends[i]);
+            }
+        }
+        i += 1;
+    }
+    (0, toks.len())
+}
+
 /// Convert a page to Markdown.
 pub fn to_markdown(html: &str) -> Page {
     let toks = tokens(html);
-    let mut title = None;
-    // the title, and where the main content is
-    let mut range = (0, toks.len());
-    {
-        // the first main or article, and how many elements of its name are open. One that
-        // is never closed runs to the end of the page.
-        let mut main: Option<(&str, usize)> = None;
-        let mut in_title = false;
-        for (i, t) in toks.iter().enumerate() {
-            match t {
-                Token::Open { name, closed, .. } => {
-                    if name == "title" {
-                        in_title = true;
-                    }
-                    if (name == "main" || name == "article") && !closed {
-                        match &mut main {
-                            None => {
-                                main = Some((name, 1));
-                                range.0 = i + 1;
-                            }
-                            Some((n, open)) if n == name && *open > 0 => *open += 1,
-                            Some(_) => {}
-                        }
-                    }
-                }
-                Token::Close(name) => {
-                    if name == "title" {
-                        in_title = false;
-                    }
-                    if let Some((n, open)) = &mut main
-                        && n == name
-                        && *open > 0
-                    {
-                        *open -= 1;
-                        if *open == 0 {
-                            range.1 = i;
-                        }
-                    }
-                }
-                Token::Text(s) if in_title && title.is_none() => {
-                    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !s.is_empty() {
-                        title = Some(s);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let ends = end_tags(&toks);
+    let title = title(&toks);
+    let range = content(&toks, &ends);
     let mut w = Writer {
         out: String::new(),
         line: String::new(),
@@ -474,47 +523,18 @@ pub fn to_markdown(html: &str) -> Page {
         cell: None,
         links: Vec::new(),
     };
-    // the elements being skipped, by name, with their nesting
-    let mut skipping: Vec<String> = Vec::new();
-    for t in &toks[range.0..range.1] {
-        if let Some(top) = skipping.last().cloned() {
-            match t {
-                Token::Open { name, closed, .. }
-                    if *name == top && !closed && !VOID.contains(&name.as_str()) =>
-                {
-                    skipping.push(name.clone())
-                }
-                Token::Close(name) if *name == top => {
-                    skipping.pop();
-                }
-                _ => {}
-            }
+    let mut i = range.0;
+    while i < range.1 {
+        let t = &toks[i];
+        if dropped(t) {
+            i = ends[i] + 1;
             continue;
         }
+        i += 1;
         match t {
             Token::Text(s) => w.text(s),
-            Token::Open {
-                name,
-                attrs,
-                closed,
-            } => {
+            Token::Open { name, attrs, .. } => {
                 let n = name.as_str();
-                if (SKIP.contains(&n) || FURNITURE.contains(&n) || n == "title")
-                    && !closed
-                    && !VOID.contains(&n)
-                {
-                    skipping.push(name.clone());
-                    continue;
-                }
-                let hidden = attrs.iter().any(|(k, v)| {
-                    k == "hidden"
-                        || (k == "aria-hidden" && v == "true")
-                        || (k == "role" && v == "navigation")
-                });
-                if hidden && !closed && !VOID.contains(&n) {
-                    skipping.push(name.clone());
-                    continue;
-                }
                 match n {
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         w.end_block();
@@ -753,6 +773,38 @@ let y = 2;</code></pre>
             (
                 "<p>before</p><main><p>a</p><article>b</article><p>c</p>",
                 "a\n\nb\n\nc\n",
+            ),
+        ] {
+            assert_eq!(to_markdown(html).markdown, want, "{html}");
+        }
+    }
+
+    #[test]
+    fn main_content_is_not_taken_from_what_is_left_out() {
+        for (html, want) in [
+            ("<p>Visible</p><article hidden>Draft", "Visible\n"),
+            ("<p>Visible</p><article hidden>Draft</article>", "Visible\n"),
+            (
+                "<article hidden>Draft</article><main>Shown</main>",
+                "Shown\n",
+            ),
+            (
+                "<div hidden><article>Draft</article></div><p>Visible</p>",
+                "Visible\n",
+            ),
+            (
+                "<p>Body</p><aside><article>Related</article></aside>",
+                "Body\n",
+            ),
+            // an omitted end tag, and a form around the whole page
+            (
+                "<head><title>T</title><body><p>before</p><main>Shown</main>",
+                "Shown\n",
+            ),
+            ("<form><p>before</p><main>Shown</main></form>", "Shown\n"),
+            (
+                "<form hidden><main>Draft</main></form><p>Visible</p>",
+                "Visible\n",
             ),
         ] {
             assert_eq!(to_markdown(html).markdown, want, "{html}");
