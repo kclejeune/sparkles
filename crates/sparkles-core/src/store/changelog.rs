@@ -596,19 +596,7 @@ pub(super) fn arc_bytes_with<C: Control>(bytes: &[u8], control: &C) -> Result<Ar
     if !C::CHECKS {
         return Ok(Arc::from(bytes));
     }
-    control.check(0)?;
-    let mut owned = Arc::<[u8]>::new_uninit_slice(bytes.len());
-    let output = Arc::get_mut(&mut owned).expect("new byte storage is uniquely owned");
-    for (target, source) in output.chunks_mut(64 << 10).zip(bytes.chunks(64 << 10)) {
-        control.check(0)?;
-        for (slot, byte) in target.iter_mut().zip(source) {
-            slot.write(*byte);
-        }
-    }
-    control.check(0)?;
-    // SAFETY: all bytes of the uniquely owned exact-length allocation were
-    // initialized by the safe loop. An error drops MaybeUninit storage directly.
-    Ok(unsafe { owned.assume_init() })
+    crate::budgeted::shared_copy(bytes, |_| control.check(0))
 }
 
 /// Validate UTF-8 under `control`. Under [`Unlimited`], validates in one shot; under a
@@ -646,6 +634,8 @@ pub(super) fn arc_text_with<C: Control>(bytes: &[u8], control: &C) -> Result<Opt
         return Ok(None);
     }
     let owned = arc_bytes_with(bytes, control)?;
+    // `Arc::<str>::from(&str)` would be safe, but it needs a second UTF-8 pass and a copy
+    // that no check can interrupt, and a commit message can be large.
     // SAFETY: the payload was validated as UTF-8 and copied without changes.
     // str and [u8] have identical element alignment and length metadata, so this
     // transfers the same Arc allocation exactly once with its existing reference

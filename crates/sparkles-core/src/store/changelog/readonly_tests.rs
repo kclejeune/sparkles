@@ -726,6 +726,35 @@ fn checked_history_payload_copy_cancels_after_the_first_chunk() {
 }
 
 #[test]
+fn checked_text_copy_can_stop_at_every_chunk_of_a_large_value() {
+    let text = "é".repeat(512 << 10);
+    let chunks = text.len() / (64 << 10);
+    let mut total = 0;
+    let mut count = || {
+        total += 1;
+        Ok(())
+    };
+    let copy = arc_text_with(text.as_bytes(), &FnMutControl::new(&mut count)).unwrap();
+    assert_eq!(copy.as_deref(), Some(text.as_str()));
+    // the validation and the copy each check once per chunk
+    assert!(total >= 2 * chunks, "{total} checks for {chunks} chunks");
+    for stop in 1..=total {
+        let mut calls = 0;
+        let mut check = || {
+            calls += 1;
+            if calls == stop {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        let result = arc_text_with(text.as_bytes(), &FnMutControl::new(&mut check));
+        assert!(matches!(result, Err(Error::Cancelled)), "stop={stop}");
+        assert_eq!(calls, stop);
+    }
+}
+
+#[test]
 fn readonly_frames_match_the_shared_codec_and_cancel_inside_large_reads() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("segment.log");

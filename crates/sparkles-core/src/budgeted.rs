@@ -31,6 +31,7 @@ use crate::store::cold::{ColdBudget, Loaded};
 use serde::de::DeserializeOwned;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 /// What a reader asks of the control that bounds it.
 pub(crate) trait Control {
@@ -108,6 +109,34 @@ pub(crate) trait Control {
             requested: memory.saturating_add(1),
         })
     }
+}
+
+/// The bytes that [`shared_copy`] copies between two checks.
+const COPY_CHUNK: usize = 64 << 10;
+
+/// Copy `bytes` into a new shared buffer in 64 KiB chunks. `check` runs with the number of
+/// bytes copied so far, before the allocation, before each chunk and after the last one.
+///
+/// The buffer is zeroed before the first chunk, so that no uninitialized memory is
+/// involved. That is one extra pass over it, which `check` cannot interrupt.
+pub(crate) fn shared_copy(
+    bytes: &[u8],
+    mut check: impl FnMut(usize) -> Result<()>,
+) -> Result<Arc<[u8]>> {
+    check(0)?;
+    // `RepeatN` has an exact length, so this makes the one allocation of the `Arc`
+    let mut owned: Arc<[u8]> = std::iter::repeat_n(0, bytes.len()).collect();
+    let output = Arc::get_mut(&mut owned).expect("a new buffer is uniquely owned");
+    for (index, (target, source)) in output
+        .chunks_mut(COPY_CHUNK)
+        .zip(bytes.chunks(COPY_CHUNK))
+        .enumerate()
+    {
+        check(index * COPY_CHUNK)?;
+        target.copy_from_slice(source);
+    }
+    check(bytes.len())?;
+    Ok(owned)
 }
 
 /// A mutable accounting carrier for cold, commit, index, link, and history metadata

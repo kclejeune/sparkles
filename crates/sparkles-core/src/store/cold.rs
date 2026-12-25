@@ -367,6 +367,8 @@ impl<'a> ColdBudget<'a> {
             start = end;
         }
         self.check()?;
+        // A second `from_utf8` over all of `bytes` would be safe, but no check could
+        // interrupt it.
         // SAFETY: contiguous chunks cover every byte, each was independently
         // validated, and every split is a UTF-8 code-point boundary. No mutation
         // occurs while the returned borrow of the same bytes remains live.

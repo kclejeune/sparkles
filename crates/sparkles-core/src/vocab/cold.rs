@@ -79,20 +79,7 @@ pub(super) fn copy_with<C: BudgetControl>(key: &[u8], control: &C) -> Result<Arc
     if !C::CHECKS {
         return Ok(Arc::from(key));
     }
-    control.key_step("copy", 0)?;
-    let mut owned = Arc::<[u8]>::new_uninit_slice(key.len());
-    let output = Arc::get_mut(&mut owned).expect("a new uninitialized Arc is uniquely owned");
-    for (index, (target, source)) in output.chunks_mut(CHUNK).zip(key.chunks(CHUNK)).enumerate() {
-        control.key_step("copy", index * CHUNK)?;
-        for (target, byte) in target.iter_mut().zip(source) {
-            target.write(*byte);
-        }
-    }
-    control.key_step("copy", key.len())?;
-    // SAFETY: the Arc stayed uniquely owned, every byte of its exact-length slice
-    // was initialized by the safe chunk loop, and no reference to uninitialized
-    // contents escaped. Any earlier error drops Arc<[MaybeUninit<u8>]> directly.
-    Ok(unsafe { owned.assume_init() })
+    crate::budgeted::shared_copy(key, |copied| control.key_step("copy", copied))
 }
 
 impl Index {
