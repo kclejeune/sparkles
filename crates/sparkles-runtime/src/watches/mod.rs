@@ -6,7 +6,9 @@
 //! watch, the commits whose net changes name the entity or a member of its subtree as
 //! subject, predicate or object in the watched graph. The owner reads the matches in
 //! the UI, which is the in-app feed; every listing and every match is authorized again
-//! against the caller's live access.
+//! against the caller's live access. A match is made from the changes the owner's triple
+//! protections show, and records what they hid, so that it is shown only while no more
+//! than that is hidden (see [`http::Sight`]).
 //!
 //! Watches live in `<dataDir>/watches.json`, outside every dataset, written with the
 //! private-file pattern of the auth store. A file that a newer release wrote, or one
@@ -237,6 +239,10 @@ pub struct Match {
     /// made by the watch's owner
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
+    /// what the owner's triple protections hid in the graph when the match was made, as
+    /// [`http::Sight::view`] names it; `None` when they hid nothing there
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
 }
 
 /// A watch.
@@ -278,9 +284,9 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// The matches after `seen`.
-    pub fn unread(&self) -> usize {
-        self.matches.iter().filter(|m| m.commit > self.seen).count()
+    /// The matches that a reader with `sight` of the graph may see, oldest first.
+    pub fn shown<'a>(&'a self, sight: &'a http::Sight) -> impl Iterator<Item = &'a Match> {
+        self.matches.iter().filter(|m| sight.shows(m))
     }
 
     /// Whether match `m` is one to mail: a commit of someone else, or the owner's own
@@ -952,5 +958,8 @@ mod tests {
         };
         assert_eq!(with("mailOwn", true.into()), 3);
         assert_eq!(with("mailOwn", false.into()), 2);
+        let hid = serde_json::json!([{ "commit": 1 }, { "commit": 2, "view": "ab" }]);
+        assert_eq!(with("matches", hid), 3);
+        assert_eq!(with("matches", serde_json::json!([{ "commit": 1 }])), 2);
     }
 }

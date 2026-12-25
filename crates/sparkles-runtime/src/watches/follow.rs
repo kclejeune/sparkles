@@ -14,11 +14,18 @@
 //! and the walk matches every subtree watch whose entity it reaches within the watch's
 //! depth. The cost of a commit is its changes times the ancestors each walk visits,
 //! whatever the size of a subtree.
+//!
+//! The watches whose owners see the same of a graph share a [`View`] of it. Triple
+//! protections that decide a quad by its predicate and graph take the hidden changes and
+//! the hidden hierarchy triples out of the view, so a watch matches only what its owner
+//! could read in the change feed. An owner whose protections depend on the data has no
+//! view, as it has no change feed, and its watches match nothing.
 
+use super::http::{Sight, graph_term};
 use super::{MATCH_MEMBERS, MAX_GRAPH_EDGES, Match, Owner, Scope, Watch, now_text};
 use crate::auth::Kind;
 use crate::notify::config::WatchSettings;
-use crate::state::AppState;
+use crate::state::{AppState, Dataset};
 use sparkles::history::{At, HistoryOptions};
 use sparkles::id::Id;
 use sparkles::index::Perm;
@@ -40,7 +47,8 @@ pub const SUBCLASS: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 pub const SUBPROPERTY: &str = "http://www.w3.org/2000/01/rdf-schema#subPropertyOf";
 pub const BROADER: &str = "http://www.w3.org/2004/02/skos/core#broader";
 pub const NARROWER: &str = "http://www.w3.org/2004/02/skos/core#narrower";
-/// The hierarchy predicates, and whether the subject is the child.
+/// The hierarchy predicates, and whether the subject is the child. A predicate's place
+/// here is its bit in the masks of [`Hierarchy::parents`] and [`View::hidden`].
 const HIERARCHY: [(&str, bool); 4] = [
     (SUBCLASS, true),
     (SUBPROPERTY, true),
@@ -124,7 +132,7 @@ impl Followers {
                 f.sync(ws, version, cursor);
             }
             let before = f.cursor;
-            let out = f.run(st, &ds.store, &dataset, &name, &bounds);
+            let out = f.run(st, &ds.store, &main, &name, &bounds);
             let known: BTreeSet<String> = f.watches.iter().map(|w| w.id.clone()).collect();
             let saved = st.watches.record(
                 st,
@@ -215,6 +223,8 @@ struct W {
     id: String,
     owner: Owner,
     graph: Option<String>,
+    /// the entity's name
+    entity: u32,
     scope: Scope,
     depth: Option<u32>,
 }
@@ -251,28 +261,28 @@ impl Names {
 /// The asserted hierarchy of one watched graph, in names.
 #[derive(Default)]
 struct Hierarchy {
-    /// child → parent → how many hierarchy triples state the edge
-    parents: HashMap<u32, BTreeMap<u32, u32>>,
+    /// child → parent → the hierarchy predicates that state the edge, by bit
+    parents: HashMap<u32, BTreeMap<u32, u8>>,
     edges: usize,
     /// more than [`MAX_GRAPH_EDGES`] edges: none are kept and subtrees are not followed
     over: bool,
 }
 
 impl Hierarchy {
-    fn add(&mut self, child: u32, parent: u32) {
+    fn add(&mut self, child: u32, parent: u32, by: u8) {
         if self.over {
             return;
         }
-        let n = self
+        let m = self
             .parents
             .entry(child)
             .or_default()
             .entry(parent)
             .or_default();
-        if *n == 0 {
+        if *m == 0 {
             self.edges += 1;
         }
-        *n += 1;
+        *m |= by;
         if self.edges > MAX_GRAPH_EDGES {
             self.parents.clear();
             self.edges = 0;
@@ -280,13 +290,13 @@ impl Hierarchy {
         }
     }
 
-    fn remove(&mut self, child: u32, parent: u32) {
+    fn remove(&mut self, child: u32, parent: u32, by: u8) {
         let Some(ps) = self.parents.get_mut(&child) else {
             return;
         };
-        if let Some(n) = ps.get_mut(&parent) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(m) = ps.get_mut(&parent) {
+            *m &= !by;
+            if *m == 0 {
                 ps.remove(&parent);
                 self.edges -= 1;
             }
@@ -303,8 +313,8 @@ struct Binding {
     uid: Option<u64>,
     /// graph id → the graph's key
     graphs: HashMap<Id, Option<String>>,
-    /// hierarchy predicate id → whether its subject is the child
-    predicates: HashMap<Id, bool>,
+    /// hierarchy predicate id → its bit and whether its subject is the child
+    predicates: HashMap<Id, (u8, bool)>,
     /// store id → name, for the names that have one
     names: HashMap<Id, u32>,
     /// ids decoded once and found to be no name, at most [`UNKNOWN`]
@@ -322,13 +332,57 @@ const NAMES_FLOOR: usize = if cfg!(any(test, feature = "failpoints")) {
     1 << 16
 };
 
+/// What the owners of some watches of one graph see of it, and those watches.
+struct View {
+    graph: Option<String>,
+    sight: Sight,
+    /// the hierarchy predicates the owners do not see in the graph, by bit
+    hidden: u8,
+    /// entity name → the watches whose entity it is
+    entities: HashMap<u32, Vec<usize>>,
+    /// the watches with a subtree
+    subtrees: Vec<usize>,
+}
+
+impl View {
+    /// Whether the owners do not see the graph's quads with the predicate `p`.
+    fn hides(&self, snap: &Snapshot, p: Id) -> bool {
+        let Some(rules) = &self.sight.rules else {
+            return false;
+        };
+        match snap.term(p) {
+            Some(oxrdf::Term::NamedNode(p)) => {
+                rules.hides_quad(p.as_str(), graph_term(self.graph.as_deref()).as_ref())
+            }
+            _ => true,
+        }
+    }
+}
+
+/// The views of the watched graphs, decided for one page of commits after the page is
+/// read, since a view that the change feed refuses by then may not see the page.
+struct Views {
+    list: Vec<View>,
+    by_graph: HashMap<Option<String>, Vec<usize>>,
+    /// each watch's view, `None` for an owner who can no longer follow the graph
+    of: Vec<Option<usize>>,
+}
+
+/// The dataset and branch a follower reads, to authorize the owners on.
+struct On<'a> {
+    st: &'a AppState,
+    main: &'a Dataset,
+    branch: &'a str,
+}
+
+/// watch → the names that matched it, and whether a walk stopped at a bound
+type Hits = HashMap<usize, (BTreeSet<u32>, bool)>;
+
 pub struct Follower {
     cursor: u64,
     version: u64,
     watches: Vec<W>,
     names: Names,
-    /// per graph: entity name → the watches whose entity it is
-    entities: HashMap<Option<String>, HashMap<u32, Vec<usize>>>,
     /// graphs with a subtree watch
     graphs: BTreeMap<Option<String>, Hierarchy>,
     /// the graphs whose hierarchy must be read at the cursor
@@ -345,7 +399,6 @@ impl Follower {
             version: u64::MAX,
             watches: Vec::new(),
             names: Names::default(),
-            entities: HashMap::new(),
             graphs: BTreeMap::new(),
             load: BTreeSet::new(),
             binding: Binding::default(),
@@ -384,25 +437,17 @@ impl Follower {
     pub fn sync(&mut self, ws: Vec<Watch>, version: u64, cursor: u64) {
         self.version = version;
         self.rewind(cursor);
-        self.entities.clear();
-        let mut watches = Vec::with_capacity(ws.len());
-        for (i, w) in ws.into_iter().enumerate() {
-            let entity = self.names.intern(&w.entity);
-            self.entities
-                .entry(w.graph.clone())
-                .or_default()
-                .entry(entity)
-                .or_default()
-                .push(i);
-            watches.push(W {
+        self.watches = ws
+            .into_iter()
+            .map(|w| W {
                 id: w.id,
                 owner: w.owner,
                 graph: w.graph,
+                entity: self.names.intern(&w.entity),
                 scope: w.scope,
                 depth: w.depth,
-            });
-        }
-        self.watches = watches;
+            })
+            .collect();
         let wanted: BTreeSet<Option<String>> = self
             .watches
             .iter()
@@ -463,9 +508,9 @@ impl Follower {
                 b.graphs.insert(id, g);
             }
         }
-        for (p, child_is_subject) in HIERARCHY {
+        for (i, (p, child_is_subject)) in HIERARCHY.into_iter().enumerate() {
             if let Some(id) = snap.lookup_iri(p) {
-                b.predicates.insert(id, child_is_subject);
+                b.predicates.insert(id, (1u8 << i, child_is_subject));
             }
         }
         for (n, iri) in self.names.iris.iter().enumerate() {
@@ -502,9 +547,10 @@ impl Follower {
                 self.binding.graphs.insert(id, g);
             }
         }
-        for (p, child_is_subject) in HIERARCHY {
+        for (i, (p, child_is_subject)) in HIERARCHY.into_iter().enumerate() {
             if let Some(id) = snap.lookup_iri(p) {
-                self.binding.predicates.insert(id, child_is_subject);
+                let by = (1u8 << i, child_is_subject);
+                self.binding.predicates.insert(id, by);
             }
         }
         self.binding.missing =
@@ -551,15 +597,68 @@ impl Follower {
         Some(n)
     }
 
+    /// What the owners of the watches see of their graphs now.
+    fn views(&self, on: &On) -> Views {
+        let mut views = Views {
+            list: Vec::new(),
+            by_graph: HashMap::new(),
+            of: Vec::with_capacity(self.watches.len()),
+        };
+        // decided once per owner and graph
+        let mut known: HashMap<(String, Option<&str>), Option<usize>> = HashMap::new();
+        for (i, w) in self.watches.iter().enumerate() {
+            let graph = w.graph.as_deref();
+            let v = *known.entry((w.owner.key(), graph)).or_insert_with(|| {
+                let sight = owner_sight(on.st, &w.owner, on.main, on.branch, graph)?;
+                let same = views.by_graph.entry(w.graph.clone()).or_default();
+                if let Some(&v) = same
+                    .iter()
+                    .find(|&&v| views.list[v].sight.view == sight.view)
+                {
+                    return Some(v);
+                }
+                let term = graph_term(graph);
+                let hidden = HIERARCHY
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (p, _))| {
+                        let r = sight.rules.as_ref();
+                        r.is_some_and(|r| r.hides_quad(p, term.as_ref()))
+                    })
+                    .fold(0u8, |m, (i, _)| m | 1u8 << i);
+                same.push(views.list.len());
+                views.list.push(View {
+                    graph: w.graph.clone(),
+                    sight,
+                    hidden,
+                    entities: HashMap::new(),
+                    subtrees: Vec::new(),
+                });
+                Some(views.list.len() - 1)
+            });
+            if let Some(v) = v {
+                let view = &mut views.list[v];
+                view.entities.entry(w.entity).or_default().push(i);
+                if w.scope == Scope::Subtree {
+                    view.subtrees.push(i);
+                }
+            }
+            views.of.push(v);
+        }
+        views
+    }
+
     /// Read the branch's new commits.
-    pub fn run(
+    fn run(
         &mut self,
         st: &AppState,
         store: &Store,
-        dataset: &str,
+        main: &Dataset,
         branch: &str,
         bounds: &WatchSettings,
     ) -> Out {
+        let on = On { st, main, branch };
+        let dataset = main.name.as_str();
         let fresh = self
             .sub
             .as_ref()
@@ -586,15 +685,13 @@ impl Follower {
                         // the hierarchy can be read only at the head: the commits up
                         // to it are unverified, and matching goes on from there
                         tracing::warn!(target: "sparkles::watches", "the state at commit {} of {dataset}@{branch} is not readable, so its watches get an unverified match up to the head: {e}", self.cursor);
-                        let mut access = Access::new(st, dataset, branch);
-                        self.unverified(store, live.commit, &mut access, &mut out);
+                        self.unverified(store, live.commit, &self.views(&on), &mut out);
                         self.load_graphs(&live, true);
                         self.cursor = live.commit;
                     }
                 }
             }
         }
-        let mut access = Access::new(st, dataset, branch);
         'pages: for _ in 0..PAGES {
             if self.cursor >= store.snapshot().commit {
                 break;
@@ -609,7 +706,7 @@ impl Follower {
                     // the changes are gone: every watch may have changed
                     let head = store.snapshot();
                     tracing::warn!(target: "sparkles::watches", "the changes after commit {} of {dataset}@{branch} are not readable, so its watches get an unverified match: {e}", self.cursor);
-                    self.unverified(store, head.commit, &mut access, &mut out);
+                    self.unverified(store, head.commit, &self.views(&on), &mut out);
                     self.load_graphs(&head, true);
                     self.cursor = head.commit;
                     break;
@@ -619,21 +716,23 @@ impl Follower {
                 break;
             }
             self.bind(&page.snapshot);
+            let mut views: Option<Views> = None;
             for c in &page.commits {
                 if !c.complete {
                     // the changes of `c` are unknown, and the hierarchy can be read
                     // again only at the page's head: everything up to it is unverified
                     let at = page.snapshot.commit.max(c.seq);
-                    self.unverified(store, c.seq, &mut access, &mut out);
+                    let views = self.views(&on);
+                    self.unverified(store, c.seq, &views, &mut out);
                     if at > c.seq {
-                        self.unverified(store, at, &mut access, &mut out);
+                        self.unverified(store, at, &views, &mut out);
                     }
                     self.load_graphs(&page.snapshot, true);
                     self.bind(&page.snapshot);
                     self.cursor = at;
                     continue 'pages;
                 }
-                self.commit(store, &page.snapshot, c, bounds, &mut access, &mut out);
+                self.commit(store, &page.snapshot, c, bounds, &on, &mut views, &mut out);
                 self.cursor = c.seq;
             }
         }
@@ -647,12 +746,10 @@ impl Follower {
     }
 
     /// Commit `seq` may have changed every watch: record an unverified match.
-    fn unverified(&self, store: &Store, seq: u64, access: &mut Access, out: &mut Out) {
+    fn unverified(&self, store: &Store, seq: u64, views: &Views, out: &mut Out) {
         let (time, author) = meta(store, seq);
-        for w in &self.watches {
-            if !access.readable(&w.owner, w.graph.as_deref()) {
-                continue;
-            }
+        for (w, v) in self.watches.iter().zip(&views.of) {
+            let Some(v) = *v else { continue };
             out.found.push((
                 w.id.clone(),
                 Match {
@@ -665,19 +762,23 @@ impl Follower {
                     summary: false,
                     partial: false,
                     exact: false,
+                    view: views.list[v].sight.view.clone(),
                 },
             ));
         }
     }
 
-    /// Match one commit whose changes are listed.
+    /// Match one commit whose changes are listed. `views` are those of its page, decided
+    /// at the page's first commit that changes a watched graph.
+    #[allow(clippy::too_many_arguments)]
     fn commit(
         &mut self,
         store: &Store,
         snap: &Snapshot,
         c: &CommitDelta,
         bounds: &WatchSettings,
-        access: &mut Access,
+        on: &On,
+        views: &mut Option<Views>,
         out: &mut Out,
     ) {
         let changes: Vec<([Id; 4], bool)> = c
@@ -690,14 +791,15 @@ impl Follower {
         if changes.is_empty() {
             return;
         }
+        let views = &*views.get_or_insert_with(|| self.views(on));
         // the hierarchy changes, whose IRIs are named first so that a new child counts
-        let mut edges: Vec<(Option<String>, u32, u32, bool)> = Vec::new();
+        let mut edges: Vec<(Option<String>, u32, u32, u8, bool)> = Vec::new();
         for (q, add) in &changes {
             let g = &self.binding.graphs[&q[3]];
             if !self.graphs.contains_key(g) {
                 continue;
             }
-            let Some(&child_is_subject) = self.binding.predicates.get(&q[1]) else {
+            let Some(&(by, child_is_subject)) = self.binding.predicates.get(&q[1]) else {
                 continue;
             };
             let (c, p) = if child_is_subject {
@@ -707,38 +809,44 @@ impl Follower {
             };
             let g = g.clone();
             if let (Some(c), Some(p)) = (self.intern_id(snap, c), self.intern_id(snap, p)) {
-                edges.push((g, c, p, *add));
+                edges.push((g, c, p, by, *add));
             }
         }
-        // the names each watched graph's changes mention
-        let mut named: HashMap<Option<String>, BTreeSet<u32>> = HashMap::new();
+        // the names that the changes each view shows mention
+        let mut named: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); views.list.len()];
+        let mut hides: HashMap<(usize, Id), bool> = HashMap::new();
         for (q, _) in &changes {
-            let g = self.binding.graphs[&q[3]].clone();
-            for &t in &q[..3] {
-                if snap.term_kind(t) == TermKind::Iri
-                    && let Some(n) = self.name_of(snap, t)
-                {
-                    named.entry(g.clone()).or_default().insert(n);
+            let Some(vs) = views.by_graph.get(&self.binding.graphs[&q[3]]) else {
+                continue;
+            };
+            let mut ns: [Option<u32>; 3] = [None; 3];
+            for (n, &t) in ns.iter_mut().zip(&q[..3]) {
+                if snap.term_kind(t) == TermKind::Iri {
+                    *n = self.name_of(snap, t);
+                }
+            }
+            for &v in vs {
+                let hidden = *hides
+                    .entry((v, q[1]))
+                    .or_insert_with(|| views.list[v].hides(snap, q[1]));
+                if !hidden {
+                    named[v].extend(ns.iter().flatten());
                 }
             }
         }
-        if named.is_empty() {
-            return;
-        }
-        // watch → the names that matched it, and whether a walk stopped at a bound
-        let mut hits: HashMap<usize, (BTreeSet<u32>, bool)> = HashMap::new();
-        self.probe(&named, bounds, &mut hits);
+        let mut hits = Hits::new();
+        self.probe(views, &named, bounds, &mut hits);
         if !edges.is_empty() {
-            for (g, c, p, add) in &edges {
+            for (g, c, p, by, add) in &edges {
                 if let Some(h) = self.graphs.get_mut(g) {
                     if *add {
-                        h.add(*c, *p);
+                        h.add(*c, *p, *by);
                     } else {
-                        h.remove(*c, *p);
+                        h.remove(*c, *p, *by);
                     }
                 }
             }
-            self.probe(&named, bounds, &mut hits);
+            self.probe(views, &named, bounds, &mut hits);
         }
         if hits.is_empty() {
             return;
@@ -749,9 +857,7 @@ impl Follower {
         hits.sort_by_key(|(i, _)| *i);
         for (i, (ns, partial)) in hits {
             let w = &self.watches[i];
-            if !access.readable(&w.owner, w.graph.as_deref()) {
-                continue;
-            }
+            let Some(v) = views.of[i] else { continue };
             let count = ns.len();
             let summary = count > bounds.large_commit as usize;
             let mut members: Vec<String> = if summary {
@@ -773,30 +879,24 @@ impl Follower {
                     summary,
                     partial,
                     exact,
+                    view: views.list[v].sight.view.clone(),
                 },
             ));
         }
     }
 
-    /// Match the names `named` in each graph against the watches, in the hierarchy as
-    /// it is now.
+    /// Match the names `named` in each view against its watches, in the hierarchy the
+    /// view shows as it is now.
     fn probe(
         &self,
-        named: &HashMap<Option<String>, BTreeSet<u32>>,
+        views: &Views,
+        named: &[BTreeSet<u32>],
         bounds: &WatchSettings,
-        hits: &mut HashMap<usize, (BTreeSet<u32>, bool)>,
+        hits: &mut Hits,
     ) {
-        for (g, ns) in named {
-            let Some(entities) = self.entities.get(g) else {
-                continue;
-            };
-            let h = self.graphs.get(g).filter(|h| !h.over);
-            let subtrees: Vec<usize> = entities
-                .values()
-                .flatten()
-                .copied()
-                .filter(|&i| self.watches[i].scope == Scope::Subtree)
-                .collect();
+        for (view, ns) in views.list.iter().zip(named) {
+            let entities = &view.entities;
+            let h = self.graphs.get(&view.graph).filter(|h| !h.over);
             for &n in ns {
                 // distance 0: the entity itself, for every scope
                 if let Some(ws) = entities.get(&n) {
@@ -805,10 +905,11 @@ impl Follower {
                     }
                 }
                 let Some(h) = h else { continue };
-                if subtrees.is_empty() {
+                if view.subtrees.is_empty() {
                     continue;
                 }
-                let stopped = walk(n, h, bounds.max_ancestors as usize, |anc, depth| {
+                let max = bounds.max_ancestors as usize;
+                let stopped = walk(n, h, view.hidden, max, |anc, depth| {
                     if let Some(ws) = entities.get(&anc) {
                         for &i in ws {
                             let w = &self.watches[i];
@@ -821,7 +922,7 @@ impl Follower {
                 if stopped {
                     // the walk did not see every ancestor: any subtree watch here may
                     // have missed this IRI
-                    for &i in &subtrees {
+                    for &i in &view.subtrees {
                         if let Some(e) = hits.get_mut(&i) {
                             e.1 = true;
                         }
@@ -833,8 +934,9 @@ impl Follower {
 }
 
 /// Visit the ancestors of `start` breadth first with their distance, at most `max` of
-/// them and `8 × max` edges; a cycle is visited once. `true` when a bound stopped it.
-fn walk(start: u32, h: &Hierarchy, max: usize, mut f: impl FnMut(u32, u32)) -> bool {
+/// them and `8 × max` edges; a cycle is visited once. An edge that only the predicates
+/// `hidden` state is not there. `true` when a bound stopped it.
+fn walk(start: u32, h: &Hierarchy, hidden: u8, max: usize, mut f: impl FnMut(u32, u32)) -> bool {
     let mut seen: HashSet<u32> = HashSet::new();
     seen.insert(start);
     let mut queue: VecDeque<(u32, u32)> = VecDeque::new();
@@ -845,7 +947,10 @@ fn walk(start: u32, h: &Hierarchy, max: usize, mut f: impl FnMut(u32, u32)) -> b
         let Some(ps) = h.parents.get(&n) else {
             continue;
         };
-        for &p in ps.keys() {
+        for (&p, &by) in ps {
+            if by & !hidden == 0 {
+                continue;
+            }
             examined += 1;
             if examined > max_edges {
                 return true;
@@ -872,7 +977,7 @@ fn read_hierarchy(snap: &Snapshot, g: Option<&str>, names: &mut Names) -> Hierar
         Some(iri) => snap.lookup_iri(iri),
     };
     let Some(gid) = gid else { return h };
-    for (p, child_is_subject) in HIERARCHY {
+    for (i, (p, child_is_subject)) in HIERARCHY.into_iter().enumerate() {
         let Some(pid) = snap.lookup_iri(p) else {
             continue;
         };
@@ -887,7 +992,7 @@ fn read_hierarchy(snap: &Snapshot, g: Option<&str>, names: &mut Names) -> Hierar
             };
             let (c, pa) = if child_is_subject { (s, o) } else { (o, s) };
             let (c, pa) = (names.intern(c.as_str()), names.intern(pa.as_str()));
-            h.add(c, pa);
+            h.add(c, pa, 1u8 << i);
         };
         let r = snap.scan(Perm::Pos, &[pid.0], |c| {
             match c {
@@ -920,49 +1025,17 @@ fn meta(store: &Store, seq: u64) -> (String, Option<String>) {
     }
 }
 
-/// Whether owners may read a watched graph now, decided once per owner and graph in a
-/// run.
-pub struct Access<'a> {
-    st: &'a AppState,
-    dataset: &'a str,
-    branch: &'a str,
-    cache: HashMap<(String, Option<String>), bool>,
-}
-
-impl<'a> Access<'a> {
-    pub fn new(st: &'a AppState, dataset: &'a str, branch: &'a str) -> Self {
-        Access {
-            st,
-            dataset,
-            branch,
-            cache: HashMap::new(),
-        }
-    }
-
-    fn readable(&mut self, owner: &Owner, graph: Option<&str>) -> bool {
-        let key = (owner.key(), graph.map(str::to_string));
-        if let Some(&r) = self.cache.get(&key) {
-            return r;
-        }
-        let r = owner_reads(self.st, owner, self.dataset, self.branch, graph);
-        self.cache.insert(key, r);
-        r
-    }
-}
-
-/// Whether `owner` may read `graph` of `dataset` on `branch` under the current policy,
-/// through the history endpoint, without triple protections.
-pub fn owner_reads(
+/// What `owner` sees of `graph` of dataset `main` on `branch` under the current policy,
+/// `None` when it cannot follow the graph's changes.
+pub fn owner_sight(
     st: &AppState,
     owner: &Owner,
-    dataset: &str,
+    main: &Dataset,
     branch: &str,
     graph: Option<&str>,
-) -> bool {
-    match owner_principal(st, owner) {
-        Some(p) => super::http::reads(&p, dataset, branch, graph),
-        None => false,
-    }
+) -> Option<Sight> {
+    let p = owner_principal(st, owner)?;
+    super::http::sight(&p, main, branch, graph).ok()
 }
 
 /// The principal `owner` acts as now, `None` when it no longer exists or is not

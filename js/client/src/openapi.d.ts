@@ -4501,7 +4501,7 @@ export interface paths {
         put?: never;
         /**
          * Watch an entity
-         * @description Watches an entity, or its asserted subtree, in one graph of a branch. It needs read access to the graph through the history endpoint, and is refused with `409` and `watch-unsupported-protections` while triple protections limit what the caller reads in the dataset. The same watch made again is answered with `200`, and takes `mailOwn` when the request names it. An owner has at most 200 watches and the server at most 20,000, beyond which the answer is `409` with `watch-limit`.
+         * @description Watches an entity, or its asserted subtree, in one graph of a branch. It needs read access to the graph through the history endpoint, and matches only the changes that the caller's triple protections show. It is refused with `409` and `watch-unsupported-protections` while what the caller reads in the dataset depends on its data, as with a protection of classes or patterns. The same watch made again is answered with `200`, and takes `mailOwn` when the request names it. An owner has at most 200 watches and the server at most 20,000, beyond which the answer is `409` with `watch-limit`.
          */
         post: operations["createWatch"];
         delete?: never;
@@ -4529,7 +4529,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * List the commits a watch matched
-         * @description The commits that changed the watched entity or its subtree, newest first. A watch keeps its 200 newest matches. The caller must still read the watched graph, or the answer is `403` with `watch-access-lost`.
+         * @description The commits that changed the watched entity or its subtree, newest first. A watch keeps its 200 newest matches. A match made while the caller read more of the graph than now is left out. The caller must still read the watched graph, or the answer is `403` with `watch-access-lost`.
          */
         get: operations["listWatchMatches"];
         put?: never;

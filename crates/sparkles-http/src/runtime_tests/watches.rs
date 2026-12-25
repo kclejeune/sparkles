@@ -81,7 +81,7 @@ branches = ["dev"]
 [[users]]
 name = "pat"
 password = "{}"
-datasets = {{ pds = "read" }}
+datasets = {{ pds = "read", cds = "read" }}
 
 [roles.readers]
 datasets = {{ ds = "read" }}
@@ -99,7 +99,12 @@ verified_email_header = "X-Email"
 [[protections]]
 name = "hidden"
 dataset = "pds"
-predicates = ["urn:secret"]
+predicates = ["urn:secret", "http://www.w3.org/2004/02/skos/core#narrower"]
+
+[[protections]]
+name = "classed"
+dataset = "cds"
+classes = ["urn:Secret"]
 "#,
         h("alice-pw"),
         h("bob-pw"),
@@ -132,6 +137,7 @@ fn server() -> Srv {
     sparkles_runtime::watches::install(&st);
     st.create("ds", DbType::Persistent).unwrap();
     st.create("pds", DbType::Persistent).unwrap();
+    st.create("cds", DbType::Persistent).unwrap();
     st.set_phase(sparkles_runtime::obs::Phase::Ready);
     let app = crate::router(st.clone());
     Srv {
@@ -548,13 +554,13 @@ async fn access_decides_what_can_be_watched_and_listed() {
         )
         .await;
     assert_eq!(w["graph"], "urn:g:open");
-    // triple protections are refused
+    // protections that depend on the data are refused, as the change feed refuses them
     let (st, v) = s
         .call(
             "POST",
             "/$/watches",
             "pat",
-            json!({"dataset": "pds", "graph": G, "entity": "urn:a"}),
+            json!({"dataset": "cds", "graph": G, "entity": "urn:a"}),
         )
         .await;
     assert_eq!(st, StatusCode::CONFLICT);
@@ -596,6 +602,101 @@ async fn access_decides_what_can_be_watched_and_listed() {
     let (ws, _, _) = s.st.watches.snapshot(&s.st).unwrap();
     let g = ws.iter().find(|x| x.id == gw.id).unwrap();
     assert!(g.matches.is_empty());
+}
+
+#[tokio::test]
+async fn a_protected_owner_matches_only_the_changes_it_sees() {
+    const SKOS: &str = "http://www.w3.org/2004/02/skos/core#";
+    let mut s = server();
+    let body = |entity: &str, scope: &str| json!({"dataset": "pds", "graph": G, "entity": entity, "scope": scope});
+    let mut ids = Vec::new();
+    for user in ["pat", "alice"] {
+        for (entity, scope) in [("urn:a", "entity"), ("urn:top", "subtree")] {
+            let w = s.watch(user, body(entity, scope)).await;
+            ids.push(w["id"].as_str().unwrap().to_string());
+        }
+    }
+    let insert = |t: &str| format!("INSERT DATA {{ GRAPH <{G}> {{ {t} }} }}");
+    let mut at = Vec::new();
+    for t in [
+        // hidden: a change of a hidden predicate
+        "<urn:a> <urn:secret> \"x\"".to_string(),
+        format!("<urn:a> <{RDFS}label> \"A\""),
+        // hidden: a hierarchy triple, so that the subtree does not hold the concept yet
+        format!("<urn:top> <{SKOS}narrower> <urn:kid>"),
+        format!("<urn:kid> <{RDFS}label> \"Kid\""),
+        // the same edge stated with a predicate that pat reads
+        format!("<urn:kid> <{SKOS}broader> <urn:top>"),
+        format!("<urn:kid> <{RDFS}label> \"Kid 2\""),
+    ] {
+        s.update_in("pds", "alice", "main", &insert(&t)).await;
+        at.push(s.st.datasets()["pds"].store.snapshot().commit);
+    }
+    let m = s.matched("pat", &ids[0]).await;
+    assert_eq!(commits(&m), vec![at[1]]);
+    assert!(m[0].get("view").is_none(), "{}", m[0]);
+    let m = s.matched("pat", &ids[1]).await;
+    assert_eq!(commits(&m), vec![at[4], at[5]]);
+    // an owner without protections matches every one of them
+    assert_eq!(commits(&s.matched("alice", &ids[2]).await), at[..2]);
+    assert_eq!(commits(&s.matched("alice", &ids[3]).await), at[2..]);
+    let saved = std::fs::read_to_string(s.st.data_dir.join(FILE)).unwrap();
+    assert!(saved.contains("\"format\": 3"), "{saved}");
+}
+
+#[tokio::test]
+async fn a_match_made_with_more_shown_is_withheld() {
+    let mut s = server();
+    let w = s
+        .watch(
+            "pat",
+            json!({"dataset": "pds", "graph": G, "entity": "urn:a"}),
+        )
+        .await;
+    let id = w["id"].as_str().unwrap().to_string();
+    let pds = s.st.datasets()["pds"].clone();
+    for l in ["1", "2", "3"] {
+        s.update_in("pds", "alice", "main", &label("urn:a", l))
+            .await;
+    }
+    let head = pds.store.snapshot().commit;
+    // matches of commits made while pat had no protection, and another one
+    let made = |commit: u64, view: Option<&str>| {
+        (
+            id.clone(),
+            Match {
+                commit,
+                time: "2026-01-01T00:00:00Z".into(),
+                author: None,
+                members: vec!["urn:a".into()],
+                count: 1,
+                summary: false,
+                partial: false,
+                exact: true,
+                own: false,
+                view: view.map(str::to_string),
+            },
+        )
+    };
+    assert!(s.st.watches.record(
+        &s.st,
+        pds.store.branch_id(),
+        head - 1,
+        vec![made(head - 2, None), made(head - 1, Some("other"))],
+        &BTreeMap::new(),
+        ("pds", "main"),
+        &[id.clone()].into(),
+    ));
+    let (_, v) = s.call("GET", "/$/watches", "pat", J::Null).await;
+    assert_eq!(v["unread"], 0, "{v}");
+    assert!(v["watches"][0].get("latest").is_none(), "{v}");
+    // the follower's own match, made under pat's protection now, is listed
+    assert_eq!(commits(&s.matched("pat", &id).await), vec![head]);
+    let (_, v) = s.call("GET", "/$/watches", "pat", J::Null).await;
+    assert_eq!(
+        (&v["unread"], &v["watches"][0]["latest"]),
+        (&json!(1), &json!(head))
+    );
 }
 
 #[tokio::test]

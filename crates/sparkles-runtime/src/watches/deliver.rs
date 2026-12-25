@@ -12,7 +12,7 @@
 //! address that is no longer verified all end or shrink the delivery before anything
 //! is sent. The ordinary routes never carry these deliveries.
 
-use super::follow::{Place, locate, owner_reads};
+use super::follow::{Place, locate, owner_sight};
 use super::{Match, Owner, Watch};
 use crate::notify::config::NotifySettings;
 use crate::state::AppState;
@@ -236,12 +236,12 @@ pub fn build(
         let Place::Found(main, branch) = locate(st, &w.dataset, w.branch_id) else {
             continue;
         };
-        if !owner_reads(st, &w.owner, &main.name, &branch, w.graph.as_deref()) {
+        let Some(sight) = owner_sight(st, &w.owner, &main, &branch, w.graph.as_deref()) else {
             continue;
-        }
+        };
         let mut ms: Vec<&Match> = commits
             .iter()
-            .filter_map(|c| w.matches.iter().find(|m| m.commit == *c && w.mails(m)))
+            .filter_map(|c| w.shown(&sight).find(|m| m.commit == *c && w.mails(m)))
             .collect();
         if ms.is_empty() {
             continue;

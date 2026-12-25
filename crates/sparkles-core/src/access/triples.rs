@@ -190,6 +190,27 @@ impl TripleRules {
         })
     }
 
+    /// For [`state_independent`](Self::state_independent) rules: a key of the predicates
+    /// they hide in the graph `g` (`None`: the default graph), and `None` when they hide
+    /// nothing there. Rules with equal keys hide the same quads of the graph, whatever
+    /// they hide elsewhere.
+    pub fn graph_key(&self, g: Option<&Term>) -> Option<String> {
+        let mut hidden: Vec<Option<Vec<&str>>> = self
+            .reads()
+            .filter(|r| r.protection.covers_graph(g) && !r.read.allows(g))
+            .map(|r| {
+                r.protection.predicates.as_ref().map(|ps| {
+                    let mut ps: Vec<&str> = ps.iter().map(String::as_str).collect();
+                    ps.sort_unstable();
+                    ps
+                })
+            })
+            .collect();
+        hidden.sort();
+        hidden.dedup();
+        (!hidden.is_empty()).then(|| format!("{hidden:?}"))
+    }
+
     fn reads(&self) -> impl Iterator<Item = &Rule> {
         self.rules.iter().filter(|r| !r.read.is_all())
     }
@@ -1028,4 +1049,64 @@ fn refused(snap: &Snapshot, q: [Id; 4], pred: &str) -> Error {
         t(q[0]),
         t(q[2])
     ))
+}
+
+#[cfg(test)]
+mod graph_key_tests {
+    use super::*;
+    use crate::access::GraphRule;
+    use oxrdf::NamedNode;
+
+    fn rule(predicates: Option<&[&str]>, graphs: Option<Graphs>, read: Graphs) -> Rule {
+        Rule {
+            protection: Arc::new(Protection {
+                name: "p".into(),
+                predicates: predicates.map(|ps| ps.iter().map(|p| p.to_string()).collect()),
+                classes: None,
+                subclasses: false,
+                graphs,
+                pattern: None,
+                prefixes: BTreeMap::new(),
+                hide_inferences: false,
+            }),
+            read,
+            write: Graphs::none(),
+        }
+    }
+
+    fn rules(rules: Vec<Rule>) -> TripleRules {
+        TripleRules {
+            rules,
+            caller: Caller::default(),
+            limits: Limits::default(),
+        }
+    }
+
+    /// The key names what is hidden in the graph asked about, whatever is hidden
+    /// elsewhere or lifted there, and in whatever order the policy lists it.
+    #[test]
+    fn a_graph_key_covers_its_graph_alone() {
+        let only = |g: &str| Graphs::Only(GraphRule::new([g], &[]));
+        let g = Term::NamedNode(NamedNode::new_unchecked("urn:g"));
+        let h = Term::NamedNode(NamedNode::new_unchecked("urn:h"));
+        let ab = rule(Some(&["urn:a", "urn:b"]), None, Graphs::none());
+        let ba = rule(Some(&["urn:b", "urn:a"]), None, Graphs::none());
+        let in_h = rule(Some(&["urn:c"]), Some(only("urn:h")), Graphs::none());
+        let every = rule(None, None, only("urn:g"));
+        let base = rules(vec![ab.clone()]);
+        let key = base.graph_key(Some(&g));
+        assert!(key.is_some());
+        assert_eq!(
+            key,
+            rules(vec![in_h.clone(), ba.clone()]).graph_key(Some(&g))
+        );
+        assert_ne!(key, rules(vec![in_h.clone(), ba]).graph_key(Some(&h)));
+        assert_eq!(rules(vec![in_h]).graph_key(Some(&g)), None);
+        assert_eq!(rules(vec![every.clone()]).graph_key(Some(&g)), None);
+        assert_ne!(rules(vec![every]).graph_key(None), base.graph_key(None));
+        assert_eq!(
+            rules(vec![rule(None, None, Graphs::All)]).graph_key(None),
+            None
+        );
+    }
 }

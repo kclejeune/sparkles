@@ -4,17 +4,20 @@
 //! Every route answers only the caller's own watches, and only those whose graph the
 //! caller can read now on the watch's branch, with its token scopes and its
 //! branch-qualified grants, so a token limited to one dataset sees nothing of another.
+//! A match is listed only while the caller's triple protections hide no more of the
+//! graph than they hid when it was made ([`Sight::shows`]).
 
-use super::{NewWatch, Owner, Refusal, Scope, Watch};
+use super::{Match, NewWatch, Owner, Refusal, Scope, Watch};
 use crate::auth::{Endpoint, Principal};
 use crate::http::{ApiError, ApiResult, blocking, err_code};
-use crate::state::AppState;
+use crate::state::{AppState, Dataset};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sparkles::access::TripleRules;
 use std::sync::Arc;
 
 type St = State<Arc<AppState>>;
@@ -32,24 +35,71 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/$/watches/{id}/seen", post(seen))
 }
 
-/// Whether `p` may read `graph` (the default graph for `None`) of `dataset` on
-/// `branch` through the history endpoint, without triple protections.
-pub fn reads(p: &Principal, dataset: &str, branch: &str, graph: Option<&str>) -> bool {
+/// What a principal sees of a watched graph through the history endpoint.
+#[derive(Clone, Debug, Default)]
+pub struct Sight {
+    /// the triple protections that hide some of the graph's quads, which decide each
+    /// quad by its predicate alone
+    pub rules: Option<Arc<TripleRules>>,
+    /// a digest of what `rules` hide in the graph, `None` exactly when `rules` is
+    pub view: Option<String>,
+}
+
+impl Sight {
+    /// Whether a reader with this sight may see `m`: it hides nothing of the graph, or
+    /// just what was hidden when the match was made. A match made with more shown may
+    /// tell of a hidden change, so it is withheld.
+    pub fn shows(&self, m: &Match) -> bool {
+        self.view.is_none() || self.view == m.view
+    }
+}
+
+/// Why a principal's changes to a graph cannot be followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blind {
+    /// it does not read the graph
+    Unreadable,
+    /// the change feed refuses its view, since what the view hides depends on the state
+    /// of the data at each commit
+    Protections,
+}
+
+pub(super) fn graph_term(graph: Option<&str>) -> Option<oxrdf::Term> {
+    graph.map(|g| oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(g)))
+}
+
+/// What `p` sees of `graph` (the default graph for `None`) of dataset `main` on
+/// `branch` through the history endpoint.
+pub fn sight(
+    p: &Principal,
+    main: &Dataset,
+    branch: &str,
+    graph: Option<&str>,
+) -> Result<Sight, Blind> {
     if p.is_local() {
-        return true;
+        return Ok(Sight::default());
     }
     let on = (branch != sparkles::branch::MAIN).then_some(branch);
     let p = p.clone().on_branch(on);
-    if p.level(dataset).is_none() {
-        return false;
+    if p.level(&main.name).is_none() {
+        return Err(Blind::Unreadable);
     }
-    match p.view(dataset, Endpoint::Diff) {
-        None => true,
-        Some(v) => {
-            let term = graph.map(|g| oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(g)));
-            v.triples.is_none() && v.settled().readable(term.as_ref())
-        }
+    let Some(v) = p.view(&main.name, Endpoint::Diff) else {
+        return Ok(Sight::default());
+    };
+    let term = graph_term(graph);
+    if !v.settled().readable(term.as_ref()) {
+        return Err(Blind::Unreadable);
     }
+    // the branches of a dataset share what makes the feed refuse a view
+    main.store
+        .change_feed_admits(&v)
+        .map_err(|_| Blind::Protections)?;
+    let key = v.triples.as_ref().and_then(|t| t.graph_key(term.as_ref()));
+    Ok(Sight {
+        rules: v.triples.clone().filter(|_| key.is_some()),
+        view: key.map(|k| crate::resources::recipe::hash(k.as_bytes())),
+    })
 }
 
 fn refusal(r: Refusal) -> ApiError {
@@ -89,8 +139,8 @@ fn bad(m: impl Into<String>) -> ApiError {
     err_code(StatusCode::BAD_REQUEST, "bad-request", m)
 }
 
-/// A watch as the routes show it.
-pub fn watch_json(w: &Watch) -> Value {
+/// A watch as the routes show it to a reader with `sight` of its graph.
+pub fn watch_json(w: &Watch, sight: &Sight) -> Value {
     let mut j = json!({
         "id": w.id,
         "dataset": w.dataset,
@@ -101,7 +151,7 @@ pub fn watch_json(w: &Watch) -> Value {
         "created": w.created,
         "since": w.since,
         "seen": w.seen,
-        "unread": w.unread(),
+        "unread": w.shown(sight).filter(|m| m.commit > w.seen).count(),
         "overflow": w.overflow,
         "truncated": w.truncated,
     });
@@ -111,7 +161,7 @@ pub fn watch_json(w: &Watch) -> Value {
     if let Some(d) = w.depth {
         j["depth"] = json!(d);
     }
-    if let Some(m) = w.matches.last() {
+    if let Some(m) = w.shown(sight).last() {
         j["latest"] = json!(m.commit);
     }
     j
@@ -138,8 +188,7 @@ async fn list(
             .filter(|w| q.dataset.as_deref().is_none_or(|d| d == w.dataset))
             .filter(|w| q.entity.as_deref().is_none_or(|e| e == w.entity))
             .filter(|w| graph.is_none_or(|g| g == w.graph.as_deref()))
-            .filter(|w| reads_watch(&st, &p, w))
-            .map(watch_json)
+            .filter_map(|w| Some(watch_json(w, &watch_sight(&st, &p, w)?)))
             .collect();
         let unread: usize = out.iter().filter_map(|w| w["unread"].as_u64()).sum::<u64>() as usize;
         let owner = ws
@@ -221,27 +270,18 @@ async fn create(
         let ds = st
             .branch_dataset(&main, &branch)
             .map_err(|_| missing())?;
-        if !p.is_local()
-            && let Some(v) = pb.view(&b.dataset, Endpoint::Diff)
-        {
-            let term = graph
-                .as_deref()
-                .map(|g| oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(g)));
-            if !v.settled().readable(term.as_ref()) {
-                return Err(err_code(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "you cannot read this graph",
-                ));
-            }
-            if v.triples.is_some() {
-                return Err(err_code(
-                    StatusCode::CONFLICT,
-                    "watch-unsupported-protections",
-                    "watches are not available while triple protections limit what you read in this dataset",
-                ));
-            }
-        }
+        let sight = sight(&p, &main, &branch, graph.as_deref()).map_err(|e| match e {
+            Blind::Unreadable => err_code(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "you cannot read this graph",
+            ),
+            Blind::Protections => err_code(
+                StatusCode::CONFLICT,
+                "watch-unsupported-protections",
+                "watches are not available while what you read in this dataset depends on its data, as with a protection of classes or patterns",
+            ),
+        })?;
         let n = NewWatch {
             dataset: b.dataset,
             branch,
@@ -262,36 +302,40 @@ async fn create(
         } else {
             StatusCode::OK
         };
-        Ok((status, Json(watch_json(&w))))
+        Ok((status, Json(watch_json(&w, &sight))))
     })
     .await
 }
 
-/// The current dataset and branch names of watch `w`'s branch, which a rename may have
-/// changed since the follower last recorded them; `None` when the branch is gone.
-fn current(st: &AppState, w: &Watch) -> Option<(String, String)> {
+/// The dataset of watch `w`'s branch and the branch's name now, either of which a rename
+/// may have changed since the follower last recorded them; `None` when the branch is
+/// gone.
+fn current(st: &AppState, w: &Watch) -> Option<(Arc<Dataset>, String)> {
     match super::follow::locate(st, &w.dataset, w.branch_id) {
-        super::follow::Place::Found(d, b) => Some((d.name.clone(), b)),
+        super::follow::Place::Found(d, b) => Some((d, b)),
         _ => None,
     }
 }
 
-/// Whether `p` may read watch `w`'s graph now, on its branch's current name.
-fn reads_watch(st: &AppState, p: &Principal, w: &Watch) -> bool {
-    current(st, w).is_some_and(|(ds, b)| reads(p, &ds, &b, w.graph.as_deref()))
+/// What `p` sees of watch `w`'s graph now, on its branch's current name, `None` when it
+/// can no longer follow it.
+fn watch_sight(st: &AppState, p: &Principal, w: &Watch) -> Option<Sight> {
+    let (ds, b) = current(st, w)?;
+    sight(p, &ds, &b, w.graph.as_deref()).ok()
 }
 
-/// The caller's watch `id`, when it may still read the watch's graph.
-fn visible(st: &AppState, p: &Principal, o: &Owner, id: &str) -> ApiResult<Watch> {
+/// The caller's watch `id` with what the caller sees of its graph, when it may still
+/// follow the graph.
+fn visible(st: &AppState, p: &Principal, o: &Owner, id: &str) -> ApiResult<(Watch, Sight)> {
     let w = st.watches.get(st, o, id).map_err(refusal)?;
-    if !reads_watch(st, p, &w) {
-        return Err(err_code(
+    match watch_sight(st, p, &w) {
+        Some(s) => Ok((w, s)),
+        None => Err(err_code(
             StatusCode::FORBIDDEN,
             "watch-access-lost",
             "you can no longer read the watched graph",
-        ));
+        )),
     }
-    Ok(w)
 }
 
 async fn remove(
@@ -329,14 +373,13 @@ async fn matches(
         if !(1..=MAX_LIMIT).contains(&limit) {
             return Err(bad(format!("limit: from 1 to {MAX_LIMIT}")));
         }
-        let w = visible(&st, &p, &o, &id)?;
-        let all: Vec<&super::Match> = w
-            .matches
-            .iter()
-            .rev()
+        let (w, sight) = visible(&st, &p, &o, &id)?;
+        let mut all: Vec<&Match> = w
+            .shown(&sight)
             .filter(|m| q.after.is_none_or(|a| m.commit > a))
             .filter(|m| q.before.is_none_or(|b| m.commit < b))
             .collect();
+        all.reverse();
         let more = all.len() > limit;
         let page: Vec<Value> = all
             .into_iter()
@@ -344,11 +387,15 @@ async fn matches(
             .map(|m| {
                 let mut j = serde_json::to_value(m).unwrap_or_default();
                 j["unread"] = json!(m.commit > w.seen);
+                if let Some(o) = j.as_object_mut() {
+                    // what a protection hid is the server's own record
+                    o.remove("view");
+                }
                 j
             })
             .collect();
         Ok(Json(
-            json!({ "watch": watch_json(&w), "matches": page, "more": more }),
+            json!({ "watch": watch_json(&w, &sight), "matches": page, "more": more }),
         ))
     })
     .await
@@ -368,19 +415,15 @@ async fn seen(
 ) -> ApiResult<Json<Value>> {
     blocking(move || {
         let o = owner(&p)?;
-        let w = visible(&st, &p, &o, &id)?;
-        let head = current(&st, &w).and_then(|(ds, b)| match st.lookup(&ds) {
-            crate::state::Lookup::Open(main) => st
-                .branch_dataset(&main, &b)
-                .map(|d| d.store.snapshot().commit)
-                .ok(),
-            _ => None,
-        });
+        let (w, sight) = visible(&st, &p, &o, &id)?;
+        let head = current(&st, &w)
+            .and_then(|(ds, b)| st.branch_dataset(&ds, &b).ok())
+            .map(|d| d.store.snapshot().commit);
         if head.is_some_and(|h| b.commit > h) {
             return Err(bad("commit: above the branch's head"));
         }
         let w = st.watches.seen(&st, &o, &id, b.commit).map_err(refusal)?;
-        Ok(Json(watch_json(&w)))
+        Ok(Json(watch_json(&w, &sight)))
     })
     .await
 }

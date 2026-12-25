@@ -840,7 +840,7 @@ pub(super) fn assist(p: &mut Paths) {
             .errors(&[403, 503]);
 
         POST "/$/watches" => "createWatch", "Watch an entity"
-            .doc("Watches an entity, or its asserted subtree, in one graph of a branch. It needs read access to the graph through the history endpoint, and is refused with `409` and `watch-unsupported-protections` while triple protections limit what the caller reads in the dataset. The same watch made again is answered with `200`, and takes `mailOwn` when the request names it. An owner has at most 200 watches and the server at most 20,000, beyond which the answer is `409` with `watch-limit`.")
+            .doc("Watches an entity, or its asserted subtree, in one graph of a branch. It needs read access to the graph through the history endpoint, and matches only the changes that the caller's triple protections show. It is refused with `409` and `watch-unsupported-protections` while what the caller reads in the dataset depends on its data, as with a protection of classes or patterns. The same watch made again is answered with `200`, and takes `mailOwn` when the request names it. An owner has at most 200 watches and the server at most 20,000, beyond which the answer is `409` with `watch-limit`.")
             .json_req("WatchCreate")
             .created("The new watch.", "Watch")
             .ok("The same watch already existed.", "Watch")
@@ -852,7 +852,7 @@ pub(super) fn assist(p: &mut Paths) {
             .errors(&[404, 503]);
 
         GET "/$/watches/{id}/matches" => "listWatchMatches", "List the commits a watch matched"
-            .doc("The commits that changed the watched entity or its subtree, newest first. A watch keeps its 200 newest matches. The caller must still read the watched graph, or the answer is `403` with `watch-access-lost`.")
+            .doc("The commits that changed the watched entity or its subtree, newest first. A watch keeps its 200 newest matches. A match made while the caller read more of the graph than now is left out. The caller must still read the watched graph, or the answer is `403` with `watch-access-lost`.")
             .q_int("after", "Only commits above this one.")
             .q_int("before", "Only commits below this one, for the next page.")
             .query("limit", int_range(1, 200).default_val(50), "The most matches listed.")

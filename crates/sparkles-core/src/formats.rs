@@ -1121,7 +1121,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     server("notifications-state.json", 1),
     // watches on entities and their matched commits (`sparkles-runtime`'s `watches`):
     // format 2 adds owners of kind `cert`, and format 3 the mail of the owner's own
-    // commits
+    // commits and matches made under triple protections
     server("watches.json", 3),
     // governed vocabularies and change requests (`sparkles-runtime`'s `governance`):
     // format 2 adds `pendingForgets` and slot-bound merge intents (`targetBound`)
@@ -1462,8 +1462,9 @@ fn settings_max_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
 /// releases. `memory.json` is format 2 when it holds `scratchBranches` with `ttl` only,
 /// format 3 when `scratchBranches` holds `maxPerPrincipal` or `notifyBefore`, format 4
 /// when it holds `redaction`, and format 5 when any agent policy sets `sparqlUpdates`.
-/// `watches.json` is format 3 when a watch mails its owner's own commits, and otherwise
-/// format 2 when a client certificate owns one of them.
+/// `watches.json` is format 3 when a watch mails its owner's own commits or holds a
+/// match made under triple protections, and otherwise format 2 when a client certificate
+/// owns one of them.
 fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
     if s.name == "reasoning.json" && v.get("storage").is_none() && v.get("equality").is_none() {
         return 3;
@@ -1524,7 +1525,12 @@ fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
         let mails_own = |w: &serde_json::Value| {
             w.get("mailOwn").and_then(serde_json::Value::as_bool) == Some(true)
         };
-        if watches.iter().any(mails_own) {
+        let protected = |w: &serde_json::Value| {
+            w.get("matches")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|ms| ms.iter().any(|m| m.get("view").is_some()))
+        };
+        if watches.iter().any(|w| mails_own(w) || protected(w)) {
             return 3;
         }
         let has_cert_owner = watches

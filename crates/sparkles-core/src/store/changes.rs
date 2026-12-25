@@ -283,6 +283,19 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the change feed serves a caller with the view `access`, or the refusal
+    /// [`changes`](Self::changes) answers. A reader that applies the view to
+    /// [`commit_deltas`](Self::commit_deltas) itself asks after it has read a page, so
+    /// that a page read before the feed began to refuse the view is not used after it.
+    pub fn change_feed_admits(&self, access: &Arc<crate::access::GraphAccess>) -> Result<()> {
+        let o = ChangesOptions {
+            graphs: Some(access.clone()),
+            ..Default::default()
+        };
+        Self::check_change_feed_triple_admission(&o)?;
+        self.check_change_feed_evidence_admission(&o)
+    }
+
     /// The commits after commit `after`, each with its net changes, in order: a page of
     /// at most `o.max_commits` commits (none when `after` is the head). `after` must be
     /// readable, like every commit listed: a commit past the head is
