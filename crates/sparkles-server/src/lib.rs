@@ -404,6 +404,8 @@ fn run_command(
         ),
         Cmd::Secrets(args) => commands::secrets::run(args),
         Cmd::Notify(args) => commands::notify::run(args),
+        Cmd::Running(args) => commands::running::run(args),
+        Cmd::Tasks(args) => commands::tasks::run(args),
         Cmd::Models(args) => commands::models::run(args),
         Cmd::Dataset { cmd } => commands::dataset::run(cmd, opts),
         #[cfg(feature = "auth")]

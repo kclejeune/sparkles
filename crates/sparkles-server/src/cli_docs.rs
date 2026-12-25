@@ -51,6 +51,8 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
             "compaction",
             "describe-settings",
             "notify",
+            "running",
+            "tasks",
             "backup",
             "repo",
             "replication",

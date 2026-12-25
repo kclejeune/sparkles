@@ -89,9 +89,11 @@ const NO_STORE_COMMANDS: &[&[&str]] = &[
     &["repo"],
     &["rset"],
     &["rsparql"],
+    &["running"],
     &["rupdate"],
     &["secrets"],
     &["source"],
+    &["tasks"],
     &["uparse"],
     &["version"],
 ];
@@ -441,6 +443,12 @@ pub(crate) enum Cmd {
     /// Outbound notifications on a running server: their delivery status, and a test
     /// send to one channel
     Notify(commands::notify::NotifyArgs),
+    /// Queries that a server is running now: list them with their phase, rows, time and
+    /// memory, or cancel one
+    Running(commands::running::RunningArgs),
+    /// Background tasks of a running server: list them, follow one with its progress, or
+    /// cancel one
+    Tasks(commands::tasks::TasksArgs),
     /// The model store of local models: pull pinned snapshots from the Hugging Face
     /// Hub with verified hashes, list and verify them, or remove one
     Models(commands::models::ModelsArgs),

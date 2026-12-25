@@ -19,6 +19,7 @@ pub mod git;
 pub mod history;
 pub mod index;
 pub mod infer;
+pub mod live;
 pub mod load;
 pub mod log;
 pub mod map;
@@ -39,6 +40,7 @@ pub mod quota;
 pub mod reason;
 #[cfg(feature = "auth")]
 pub mod resources;
+pub mod running;
 pub mod schema;
 pub mod secrets;
 pub mod serve;
@@ -47,6 +49,7 @@ pub mod shacl;
 pub mod shex;
 pub mod snapshot;
 pub mod stats;
+pub mod tasks;
 #[cfg(feature = "text-cjk-dict")]
 pub mod text_dict;
 pub mod update;
