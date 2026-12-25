@@ -16,21 +16,18 @@ const SUBDIRS: [&str; 6] = [
     "testing/Shiro",
 ];
 
+/// Jena's examples, without the `..` that the load directory's own path does not have.
 fn jena() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testsuite/fuseki/jena")
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testsuite/fuseki/jena");
+    std::fs::canonicalize(dir).unwrap()
 }
 
 /// The settings and files of a dataset, to compare two readings of one description.
 fn settings(d: &DatasetPlan) -> String {
-    let file = |p: &PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
     let data: Vec<_> = d.data.iter().map(|x| (&x.path, &x.graph)).collect();
     format!(
         "text {:?} geo {:?} rdfs {:?} reasoning {:?} aggregates {:?} data {data:?}",
-        d.text,
-        d.geo,
-        d.rdfs.as_ref().map(file),
-        d.reasoning,
-        d.aggregate_errors
+        d.text, d.geo, d.rdfs, d.reasoning, d.aggregate_errors
     )
 }
 
