@@ -101,6 +101,17 @@ export const DOC_SECTIONS: readonly DocSection[] = [
         "examples/museum/memory-and-evidence.md",
       ),
     ],
+    groups: [
+      {
+        label: "Learn the Semantic Web",
+        pages: [
+          page("learn/index", "Learning path", "learn/README.md"),
+          page("learn/rdf-graphs", "RDF graphs", "learn/rdf-graphs.md"),
+          page("learn/sparql", "SPARQL", "learn/sparql.md"),
+          page("learn/ontologies-and-reasoning", "Ontologies and reasoning", "learn/ontologies-and-reasoning.md"),
+        ],
+      },
+    ],
   },
   {
     label: "Guides",
