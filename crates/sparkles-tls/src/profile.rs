@@ -14,6 +14,8 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 
+static TLS13_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+
 /// A named set of TLS parameters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Profile {
@@ -80,7 +82,7 @@ impl Profile {
     pub fn versions(self) -> &'static [&'static SupportedProtocolVersion] {
         match self {
             Profile::Legacy => rustls::ALL_VERSIONS,
-            _ => &[&rustls::version::TLS13],
+            _ => TLS13_ONLY,
         }
     }
 
