@@ -233,6 +233,8 @@ WORKFLOW_UNMAPPED = {
     "package-smoke.yml",
     "nix.yml",
     "codeql.yml",
+    # Runs on a daily schedule and manual dispatch rather than push/PR CI.
+    "windows-storage.yml",
 }
 
 

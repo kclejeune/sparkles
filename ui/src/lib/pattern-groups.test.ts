@@ -202,10 +202,10 @@ describe.skipIf(!existsSync(built))('the groups of Phase 3', async () => {
 
     describe('keeps what depends on the edge after it', () => {
       const M = q('?s ex:p ?x .', 'MINUS { ?s ex:q ?o }');
-      const id = edge(M, 'ex:p');
+      const id = () => edge(M, 'ex:p');
 
       it('into a GRAPH', () => {
-        const out = run(M, { kind: 'move', edge: id, to: 'graph', graph: '?g' });
+        const out = run(M, { kind: 'move', edge: id(), to: 'graph', graph: '?g' });
         expect(out).toBe(q('GRAPH ?g { ?s ex:p ?x . }', 'MINUS { ?s ex:q ?o }'));
         const bind = q('?s ex:p ?x .', 'BIND(STR(?x) AS ?t)', '?s ex:r ?y .');
         expect(
@@ -229,7 +229,7 @@ describe.skipIf(!existsSync(built))('the groups of Phase 3', async () => {
       });
 
       it('into an alternative', () => {
-        expect(run(M, { kind: 'alternative', edge: id, p: 'ex:r' })).toBe(
+        expect(run(M, { kind: 'alternative', edge: id(), p: 'ex:r' })).toBe(
           q('{ ?s ex:p ?x . } UNION { ?s ex:r ?x . }', 'MINUS { ?s ex:q ?o }'),
         );
       });
@@ -302,7 +302,7 @@ describe.skipIf(!existsSync(built))('the groups of Phase 3', async () => {
       });
 
       it('into an OPTIONAL', () => {
-        expect(run(M, { kind: 'optional', edge: id })).toBe(
+        expect(run(M, { kind: 'optional', edge: id() })).toBe(
           q('OPTIONAL { ?s ex:p ?x . }', 'MINUS { ?s ex:q ?o }'),
         );
         const late = q('?s ex:p ?x .', 'MINUS { ?s ex:q ?o }', '?s ex:r ?y .');

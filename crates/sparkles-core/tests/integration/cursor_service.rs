@@ -1566,11 +1566,14 @@ fn a_late_head_with_unread_variables_is_not_cached() {
 fn a_late_head_streams_before_the_head_arrives() {
     let s = store();
     let snap = s.snapshot();
+    let gate = Arc::new(Gate::default());
+    let held = gate.clone();
     let late = Endpoint::start(Arc::new(move || {
         (
             200,
             vec![
                 Part::Bytes(format!(r#"{{"results":{{"bindings":[{}"#, rows(10)).into_bytes()),
+                Part::Wait(held.clone()),
                 Part::Bytes(br#"]},"head":{"vars":["s","o"]}}"#.to_vec()),
             ],
         )
