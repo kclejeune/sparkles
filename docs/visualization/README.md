@@ -1,59 +1,58 @@
 ---
-description: Verify an answer against cited rows, compare team membership across commits and inspect an inferred class in the Sparkles browser interface.
+description: Browser workbench overview covering app shell, querying, exploration, ontology editing, status and known gaps.
 ---
 
-# Visualization and editing capabilities
+# Visualization and editing
 
-Open `/ui/` on a server built with UI assets, then select a dataset and branch in the top bar. See the [UI tour and gallery](ui-tour.md) for full screenshots.
+The browser workbench at `/ui/` ships inside a server built with UI assets. It connects
+query results, ontology reasoning, commit history and source provenance to the active
+dataset snapshot. See the [UI tour](ui-tour.md) for every screenshot.
 
-## Web UI tour
+## App shell
 
-The workbench links answers, commit history, and ontology reasoning to the active snapshot.
+Open `/ui/` and pick a dataset and branch in the top bar. Press `Ctrl+K`, `Cmd+K` or `/`
+outside inputs to search across entities, datasets, saved queries and commands:
 
-### Team membership queries
+- **`@`:** entities in the active dataset.
+- **`#`:** datasets and branches.
+- **`?`:** saved queries.
+- **`>`:** workbench commands.
 
-In **Ask**, selecting a citation highlights its backing row (Ana Lima at commit 4) beneath the executed SPARQL query. Notes about Ana’s start date appear under **Memory and documents**.
+The top bar switches between labels, prefixes and full IRIs; copying always keeps the full
+IRI.
+
+## Core workflows
+
+- **Ask and citations:** selecting a citation highlights its backing row at the read
+  commit beneath the executed SPARQL query.
+- **Commit and branch diffs:** **History** compares retained commits and flags
+  conflicting edits across branches before merge ([versioning](../storage/versioning.md#branches-and-merges)).
+- **Inferred hierarchies and proofs:** the [ontology editor](ontology-workbench.md#ontology-editor)
+  diffs asserted and inferred trees, while **Why?** in [Explore](explore-and-query.md#explore)
+  traces single triples.
+- **Source withdrawals:** **Preview withdrawal** on a source or named graph lists
+  affected facts, inferences and registered answers ([usage](../USAGE.md#withdrawing-a-source)).
 
 ![Ask query, Ana Lima and Kai Ito at commit 4, and highlighted citation.](../images/ask-answer.png)
 
-### Commit and branch comparisons
+## Guides
 
-In **Query**, **History** compares commits 2 and 4. On `reorg-2027`, Lea Brandt moves to payments; on `main`, she moves from checkout to platform. [Review conflicts](../storage/versioning.md#branches-and-merges) before merging.
+- [Explore, query, maps and history](explore-and-query.md): SPARQL editor, Pattern pane,
+  graph explorer, proofs, maps, time travel and Ask tracing.
+- [Ontology and shape workbench](ontology-workbench.md): Browse, OWL editor, review
+  tools, SKOS thesauri, visual SHACL editor and nested forms.
+- [Web UI tour and gallery](ui-tour.md): screenshot index for every workspace screen.
 
-![Query history diff for Lea’s checkout and platform rows.](../images/time-slider.png)
+## Completion status and known gaps
 
-See [history](explore-and-query.md#history-and-time-travel) for time travel and commit diffs.
+| Area | Status | Main gaps |
+|---|---|---|
+| App shell and palette | Complete | Requires a live server; no offline WebAssembly store. |
+| Query and Pattern pane | Partial | Subqueries, `BIND`, `SERVICE`, `FILTER EXISTS`, nested unions and multi-variable `VALUES` stay locked text. |
+| Explore and WebGL | Partial | No server layout cache; WebGL omits clickable badges, parallel predicates and self-loops; overlays stop at 1,500 nodes. |
+| Ontology, SKOS and SHACL | Core complete | Schema diagrams stay read-only; `skosxl:labelRelation` and multi-graph notes stay read-only; no co-edit broadcast. |
+| Embedding map | Partial | No saved Leiden colouring, `Shift+M` or restricted-caller support. |
+| History scrub and Ask | Partial | Scrub reads under current rules only; stored Ask threads drop rows and `recall` reads `main` only. |
 
-### Inferred relationships
-
-The [ontology editor](ontology-workbench.md#ontology-editor) compares asserted and inferred trees, showing why `Professor` classifies under `Teacher`. For individual triples, [inspect proofs in Explore](explore-and-query.md#explore).
-
-### Source withdrawals
-
-**Preview withdrawal** on a source or a named graph lists the facts, inferences and registered answers that would be lost, survive or stay unknown. See [Withdrawing a source](../USAGE.md#withdrawing-a-source).
-
-## Web UI
-
-The shell provides global search, term display modes, and admin views.
-
-### App shell
-
-Press `Ctrl+K`, `Cmd+K`, or `/` outside inputs to search: `@` entity, `#` dataset/branch, `?` saved query, `>` command. The top bar switches labels, prefixes, and full IRIs; copying preserves the full IRI.
-
-### Administration, validation, and schema
-
-- **Datasets:** Indexes, uploads, quotas, compaction ([deployment](../operations/README.md#deployment)).
-- **Schema / Validate:** Observed counts and [SHACL/ShEx validation](../reasoning/validation.md).
-- **Admin:** Readiness, backups, tokens, notifications, [model settings](../USAGE.md#changing-models-and-keys-at-runtime).
-
-## Configuration and usage
-
-[Edit a term](ontology-workbench.md#ontology-browser) · [Write a query](explore-and-query.md#query-page) · [Explore a map](explore-and-query.md#maps) · [Review saved facts](explore-and-query.md#ask-graphrag-and-agent-memory)
-
-## Known gaps
-
-Browser workbench features inherit server-side access control and dataset limits, with detailed constraints documented in the editing and query guides.
-
-### Web UI
-
-Actions depend on branch, grants, and graph size ([web workbench limits](../guides-limitations.md#web-workbench)).
+Actions depend on branch permissions and grants. See
+[web workbench limits](../guides-limitations.md#web-workbench) for the complete list.

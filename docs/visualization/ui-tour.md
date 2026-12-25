@@ -1,14 +1,24 @@
 ---
-description: Visual tour of the Sparkles browser interface across querying, graph exploration, reasoning, ontology editing, SHACL forms, maps, history, Ask, agent memory, and server administration.
+description: Screenshot gallery of the Sparkles browser interface across querying, exploration, reasoning, ontology editing, forms, maps, history, AI and administration.
 ---
 
 # Web UI tour and screenshot gallery
 
-The Sparkles browser interface at `/ui/` brings SPARQL querying, graph exploration, OWL and SKOS curation, SHACL validation, versioned history, Ask, and server administration into one workspace. Every workflow screen is grouped below by task with links to its detailed guide.
+Every screen of the Sparkles browser interface at `/ui/` is grouped below by workflow,
+linking to its guide for limits and controls.
 
 ## App shell and command palette
 
-The application shell adapts from desktop sidebars to a compact icon rail and a mobile navigation drawer while keeping dataset, branch, and label-display controls in the top bar. Outside inputs, `/` focuses the active page search or opens the palette. Press `Ctrl+K` or `Cmd+K` to open the command palette with `@` for entities, `#` for datasets and branches, `?` for saved queries, and `>` for commands. The top bar switches between labels, prefixes, and full IRIs, while copying always preserves the full IRI.
+The shell adapts from desktop sidebar to tablet icon rail and phone drawer. Press `/` or
+`Ctrl+K` (`Cmd+K`) to open global search; prefix filters match entities, datasets and
+branches, saved queries and commands:
+
+- **`@`:** entities.
+- **`#`:** datasets and branches.
+- **`?`:** saved queries.
+- **`>`:** commands.
+
+The top bar switches labels, prefixes and full IRIs while copying keeps the full IRI.
 
 ![Top bar search opened from a dataset page with Ctrl+K, filtering entities matching org in the results listbox.](../images/shell-search.png)
 
@@ -24,7 +34,8 @@ The application shell adapts from desktop sidebars to a compact icon rail and a 
 
 ## Query and visual patterns
 
-The Query workspace combines a SPARQL editor with synchronized visual pattern editing, execution plan inspection, faceted filtering, path views, and on-demand reasoning controls. See [Query page](explore-and-query.md#query-page) and [Querying](../querying/README.md).
+The SPARQL editor pairs with synced visual patterns, plan profiling, faceted brushing,
+path overlays and on-demand reasoning. See [Query page](explore-and-query.md#query-page).
 
 ![SPARQL query editor showing a grouped SELECT query, execution phase timings, and tabular results.](../images/query.png)
 
@@ -44,7 +55,8 @@ The Query workspace combines a SPARQL editor with synchronized visual pattern ed
 
 ## Resource explorer and graph analysis
 
-Explore opens any resource as an interactive neighbourhood graph alongside its properties, incoming links, visual lenses, graph algorithms, facets, and shortest-path overlays. See [Explore](explore-and-query.md#explore) and [Search and graph analysis](../search/README.md).
+Explore opens any resource as an interactive graph with lenses, graph algorithms, facets,
+filters, paged groups, WebGL rendering and shortest paths. See [Explore](explore-and-query.md#explore).
 
 ![Explore resource view rendering Atlas Open Data Foundation as an interactive graph beside its properties and incoming references.](../images/explore.png)
 
@@ -64,7 +76,8 @@ Explore opens any resource as an interactive neighbourhood graph alongside its p
 
 ## Reasoning and proofs
 
-Explore traces inferred types back to their asserted premises, flags inferences whose supporting commit has moved on, checks hypotheses for missing types, and previews what removing a support fact would change. See [Follow an inference](explore-and-query.md#follow-an-inference) and [Reasoning and rules](../reasoning/README.md).
+Proof panels trace inferred types to premises, flag stale proofs, check hypotheses and
+preview support removal. See [Inference proofs](explore-and-query.md#inference-proofs).
 
 ![The highlighted path from Alice Ng through Manager and Employee to Person matches the two steps in the Why proof panel.](../images/explore-why.png)
 
@@ -76,7 +89,9 @@ Explore traces inferred types back to their asserted premises, flags inferences 
 
 ## Ontology workbench
 
-The ontology editor pairs class, property, and individual hierarchies with Manchester-syntax frames, OWL 2 EL classification, DL queries, materialized property views, dry-run edit previews, bulk replacements, import closure management, metrics, and discussions. See [Ontology editor](ontology-workbench.md#ontology-editor) and [OWL 2 classification](../reasoning/owl-classification.md).
+The ontology editor pairs class, property and individual trees with Manchester frames,
+OWL 2 EL classification, DL queries, materialized property views, dry-run diffs, bulk
+edits, imports, metrics and discussions. See [Ontology editor](ontology-workbench.md#ontology-editor).
 
 ![Ontology editor showing the expanded class tree beside the Manchester-syntax frame of Professor.](../images/ontology-editor.png)
 
@@ -104,7 +119,8 @@ The ontology editor pairs class, property, and individual hierarchies with Manch
 
 ## Ontology browser and inline editing
 
-Browse presents a read-focused reference view of classes, individuals, definitions, and cross-dataset matches, with branch-aware inline editing and dry-run previews on desktop and mobile viewports. See [Ontology browser](ontology-workbench.md#ontology-browser).
+Browse offers read-focused term pages with cross-dataset matches and branch-aware inline
+editing on desktop and mobile. See [Ontology browser](ontology-workbench.md#ontology-browser).
 
 ![Browse landing page showing top classes with descriptions and live search results for mitoch.](../images/browse-landing.png)
 
@@ -122,7 +138,8 @@ Browse presents a read-focused reference view of classes, individuals, definitio
 
 ## SKOS thesaurus
 
-The thesaurus workspace manages polyhierarchical SKOS concept schemes with multilingual labels, atomic drag-and-drop moves, and SKOS integrity checks. See [Thesaurus editor](ontology-workbench.md#thesaurus-editor).
+The thesaurus workspace edits polyhierarchical SKOS schemes with multilingual labels,
+atomic moves and integrity checks. See [Thesaurus editor](ontology-workbench.md#thesaurus-editor).
 
 ![Thesaurus editor showing a polyhierarchical SKOS concept tree and multilingual preferred and alternative labels.](../images/thesaurus-editor.png)
 
@@ -132,7 +149,8 @@ The thesaurus workspace manages polyhierarchical SKOS concept schemes with multi
 
 ## SHACL shapes, forms, and validation
 
-Sparkles provides a visual SHACL shape editor, shape-driven data entry forms with branch review and nested structures, a schema browser, and dataset-wide or graph-overlay validation. See [Visual SHACL shape editor](ontology-workbench.md#visual-shacl-shape-editor) and [SHACL and ShEx](../reasoning/validation.md).
+Shape authoring, shape-driven forms, schema browsing and dataset or graph-overlay
+validation live in one workspace. See [SHACL editor](ontology-workbench.md#visual-shacl-shape-editor).
 
 ![The Employer shape shows the path from worksFor to organization beside Targets in the SHACL shape editor.](../images/shape-editor.png)
 
@@ -154,7 +172,8 @@ Sparkles provides a visual SHACL shape editor, shape-driven data entry forms wit
 
 ## Maps and embeddings
 
-Spatial queries and located graph links render on an offline MapLibre basemap with great-circle arcs, while high-dimensional embeddings project to an interactive 2D scatter map with lasso selection. See [Maps](explore-and-query.md#maps) and [Vector search and embeddings](../search/README.md#vector-search-and-embeddings).
+Spatial results plot on an offline MapLibre basemap with great-circle arcs, and vector
+indexes project to 2D scatter maps with lasso selection. See [Maps](explore-and-query.md#maps).
 
 ![GeoSPARQL query results plotted as points and features on the offline MapLibre basemap.](../images/map.png)
 
@@ -166,7 +185,8 @@ Spatial queries and located graph links render on an offline MapLibre basemap wi
 
 ## History, diffs, and branches
 
-Commit-pinned history powers row and graph comparisons across retained commits, single-commit and time-lapse diff graphs, per-entity annotation history, branch graphs, and conflict-resolving merge previews. See [History and time travel](explore-and-query.md#history-and-time-travel) and [Versions and branches](../storage/versioning.md).
+Time sliders, commit and time-lapse diff graphs, entity history, branch graphs and
+conflict-checked merge previews share retained commits. See [History](explore-and-query.md#history-and-time-travel).
 
 ![Query history marks Lea’s checkout row as removed and her platform row as added while Kai and Noor remain unchanged.](../images/time-slider.png)
 
@@ -184,7 +204,8 @@ Commit-pinned history powers row and graph comparisons across retained commits, 
 
 ## Ask, GraphRAG, and agent memory
 
-Ask answers plain-language questions with checked SPARQL queries and cited rows from either a dedicated page or a context-aware docked drawer, while GraphRAG community views and agent memory panels inspect summaries, provenance, and supersession timelines. See [Ask, GraphRAG, and agent memory](explore-and-query.md#ask-graphrag-and-agent-memory) and [AI and agents](../ai/README.md).
+Ask answers with checked SPARQL and cited rows, while GraphRAG and Memory inspect
+community summaries, quotes and supersession timelines. See [Ask and memory](explore-and-query.md#ask-graphrag-and-agent-memory).
 
 ![Ask shows the team query, Ana Lima and Kai Ito at commit 4, and a citation highlighting Ana’s row.](../images/ask-answer.png)
 
@@ -204,63 +225,29 @@ Ask answers plain-language questions with checked SPARQL queries and cited rows 
 
 ## Datasets, watches, and administration
 
-**Dataset activity** lists running queries by ID. Cancellation targets the
-selected registration even when two callers use the same ID. **Views** lists
-definitions and starts a WebSocket preview on main. The preview displays
-up to 100 rows and stops above 50,000 distinct or ordered rows. Administrators
-can create and delete views, inspect jobs and deliveries, cancel jobs and retry
-eligible failures.
-
-The reasoning panel selects data and ontology graphs, sets import policy,
-accepts JSON location mappings and refreshes imports. **RDFS on read** takes
-a dataset graph or a schema file. **Write validation** saves SHACL and ShEx
-guards together with independent sources, modes and baselines.
-
-Branch settings list required suites and gate runs. A merge preview distinguishes
-a gate refusal from a write guard report. An administrator can preview an
-override with a reason for the listed checks. The override applies to the two
-reviewed heads and expires when the candidate changes.
+Dataset controls manage running queries (**Dataset activity**, targeting the chosen
+registration even on colliding IDs), **Views** (up to 100-row WebSocket previews, halting
+above 50,000 distinct or ordered rows), durable jobs, deliveries, reasoning imports,
+**RDFS on read**, combined SHACL/ShEx write guards, branch suites and gate overrides (head-
+pinned and invalidated if the candidate changes). Demo presets load starter queries;
+watches track ontology subtrees; server settings govern models and notifications.
 
 ### Release board
 
-The release board shows what a merge would do to the dataset's stored queries before
-anyone merges it. It opens from **Release board** on the merge page, at
-`/ui/datasets/NAME/releases?source=BRANCH&target=BRANCH`, and it only reads.
+The read-only release board at `/ui/datasets/NAME/releases?source=BRANCH&target=BRANCH`
+previews a merge's impact on stored queries and vocabulary locks. Gate-pinned queries
+(evaluated with the suite's exact query text) appear separately from remaining queries,
+with one state each: **Unchanged**, **Changed** (row and statement diffs), **Blocked**
+(suite report), **Unavailable** (missing catalog version, reason or target ahead of
+source) and **Unsupported** (updates, un-defaulted parameters or nondeterministic
+queries).
 
-Each required gate suite has a table of the answers that its checks pin, and the remaining
-stored queries follow in a table of their own. Every answer has one state.
-
-- **Unchanged:** the query returns the same rows on both branches, or the target already has
-  every change.
-- **Changed:** the rows differ. Opening the state lists the added and removed rows, and
-  **Statements** lists the changed statements that name a term of one row.
-- **Blocked:** a check of the suite refuses the merge. Opening the state shows its report.
-- **Unavailable:** the answer could not be read or judged, and the board gives the reason.
-- **Unsupported:** the definition cannot be compared, as with an update, a required
-  parameter without a default or a query whose answer changes on every run.
-
-The gate judges the merged candidate, while the answers are read from the two branch heads
-over asserted data. When the target has commits that the source lacks, the board reports the
-gate verdict and leaves the other answers unavailable until the target is merged into the
-source. Otherwise the source head holds the candidate's data except the gate run records,
-which a merge leaves on their own branch. If the heads hold different run records, or the
-board cannot compare them, it says that its states compare the branch heads and not the merge
-candidate. The run records that the merge itself writes are never part of the comparison.
-
-An answer that a gate pins is read with the exact query text that the suite names. It is
-unavailable when the catalog no longer holds that version or holds another query under the
-same version number. The audience column shows the
-visibility of the stored query.
-
-**Vocabulary upgrades** compares the old and new locks of each
-[lock proposal](../API.md#source-manager) on the source branch, with the version and digest
-of every changed pin. The impact table below covers all changes of the branch, because a
-proposal records locks and loads no vocabulary. A board whose branches, suites or queries
-have changed is marked out of date and keeps describing the commits it names. Separate
-audiences and answers on a merged candidate are
+The board reads branch heads over asserted data; when the target lacks extra commits,
+source head approximates the merged candidate except for gate run records (marked if they
+differ). **Vocabulary upgrades** compares changed lock pins (version and digest) across
+all branch changes. Boards mark out of date when branches, suites or queries move.
+Separate audiences and merged-candidate evaluation are tracked in
 [item 1767](../ROADMAP-DETAILS.md#tier-3-big-bets).
-
-Dataset overview pages summarize top classes and storage controls, the **Load a demo dataset** dialog seeds sample presets with prefilled starter queries, Watches track commits touching watched ontology subtrees, and Server administration configures model allowlists and notification channels. See [Deployment and operations](../operations/README.md) and [model settings](../USAGE.md#changing-models-and-keys-at-runtime).
 
 ![Dataset overview page showing dataset statistics and storage controls.](../images/dataset.png)
 
