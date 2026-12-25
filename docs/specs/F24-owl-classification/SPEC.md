@@ -93,6 +93,29 @@ the selected graph.
 
 Python, Node.js and MCP accept kept classification selectors for entity and axiom reads. A result ID pins the classification across pages. A miss does not start a classification.
 
+Item 895 has the checks of the module tableau, and the route that users get is unchanged.
+A finished completion graph is now
+[read as a model](#the-module-tableau-and-its-checks) before a test answers that its query
+is satisfiable, and the merge, at-most and choose rules charge their temporary buffers
+before they allocate them. The work also closes an unsound case. A nominal with an at-most
+restriction over a compound class, in a module whose nominals have tree nodes as
+neighbours, could keep undecided neighbours while their number in the graph was within the
+maximum, although the model repeats those nodes without end. The search then took an
+inconsistent module for a consistent one, and the classifier reported a complete and
+consistent answer. It now decides the class at each such neighbour, and the check refuses
+the graph where that rule is turned off. A module whose choices for the new nominals pass
+the bound on steps declines. No taxonomy of
+the 206 readable ORE 2015 DL development files changed from the one before this work.
+
+The check and the charges cost time. Nine interleaved pairs on `forge` compared the build
+before this work, `e2ee1656e`, with this one on the 54 development files that reach the
+tableau and classify in under five seconds. The geometric mean of the times rose to 1.077
+of the earlier build on one thread and to 1.024 on four. Ten files were slower in every
+pair on one thread and nine on four. The largest median ratio among them is 1.44, for
+`ore_ont_12141` at 26.4 against 17.9 ms, and the largest added time is 0.57 seconds, for
+`ore_ont_9151` at 3.47 against 2.90 seconds. The cost is accepted because the check guards
+the answer in release builds, and item 1801 has its recovery.
+
 Wave D8 (`ffc36d281`: `ae022f2db`, `9bf121efe`, `f39eb7155`) closed items 1264, 1299,
 1309, 1496, 1498, 1598 and 1746 and delivered the off-writer publication path of item
 1497:
@@ -8916,6 +8939,51 @@ pairs of `skip_weaken` and their removal on any truncation, the pass over refuse
 and the depth and size limits of the guarded walk, and those of `dl_rules.rs` and
 `dl_clause.rs` cover the scan's charges and polls.
 
+**Large minimums and the integer solver.** A minimum of up to 64 becomes that many
+existential restrictions whose fillers are pairwise disjoint names, which
+`dl_norm.rs::at_least` makes. Above `MAX_MIN`, which is 64, the encoding is compact.
+`dl_norm.rs::pos_min_card_at` requires a simple role, and `at_least` makes one holder
+name with one existential restriction to the filler and records the premise that the holder
+has at least `n` neighbours. The restriction alone is weaker than the minimum, so the
+clause set without the premise is not complete, and completeness rests on the premise being
+used wherever a bound can meet it. A minimum in a positive position with no upper bound in
+the run needs no premise, because the restriction then has the same consequences between
+named classes. A run that has to record the premise and cannot do so declines the axiom.
+
+`dl_rules.rs::algebraic_card_run` collects the restrictions that hold as units in a
+context, with its known witnesses and the differences between them, and passes them to the
+solver. The solver answers that the restrictions have no solution, which gives the empty
+clause, or that a queried restriction holds in every solution, which gives a unit.
+`dl_rules.rs::resolve_conditional_holders` treats holders that are not units. It tests
+which holders are incompatible with the units and with each other, and adds the disjunction
+of their complements over the clauses they came from. Both only add consequences of the
+recorded premises, so an error of omission in them loses an answer and does not add one.
+What completeness needs of them is that every incompatible set of holders in a context is
+found. They find it within the solver's bounds. Where a bound ends a query that a compact
+minimum depends on, the run counts as over its bound and does not give a complete answer.
+A query over explicit witnesses only is a shortcut beside the ordinary rules for equal
+successors, which need no answer from it.
+
+`dl_card.rs::solve_qcr` splits the restrictions into components of roles that a
+restriction, an inclusion or a disjointness connects. In each component it takes one
+non-negative integer variable for each region, which is a set of roles with a truth value
+for each filler. A minimum, a maximum and an exact number are then linear rows over the
+regions, and a region that the known inclusions and disjointnesses exclude has no
+variable. A set of neighbours that satisfies the restrictions gives a solution by counting
+each region, and a solution gives such a set, so the two problems have the same answers.
+`dl_card.rs::solve_ilp` decides the rows with an exact rational simplex method, whose
+pivot order does not cycle, and branches on a variable with a fractional value. Its
+arithmetic does not round. The bounds of a query are 12 roles, 14 fillers, 256 regions,
+4,096 pivots and 256 branches, and a query that passes one is undecided, which is neither
+a clash nor a solution.
+
+`dl_card.rs::solve_count_plan` solves the same kind of system for one node of
+[the module tableau](#the-module-tableau-and-its-checks), with named neighbours counted
+as constants and with regions that the search has set to zero or to a positive number. It
+returns the number of each region and not only the answer. Its bounds are 32 roles, 128
+fillers, 2,048 regions, 8,192 pivots and 512 branches, and the tableau declines the test
+past them.
+
 **Measurements and the default.** The measurements are of commit 95ed2961 on a Boat worker
 with 8 vCPUs and 16 GiB, with one process at a time in a 12 GiB scope. A Boat measurement
 is approximate and decides nothing, so the timings of record wait for `atlas`. The
@@ -12902,7 +12970,8 @@ properties and `ObjectHasSelf`, irreflexive, asymmetric and disjoint simple prop
 and local datatype satisfiability checks through `dtcheck`. The tableau declines when a
 module leaves its fragment, exceeds its automaton, node, step or memory bounds, or hits
 cancellation or a deadline. [Roadmap item 1748](../../ROADMAP-DETAILS.md#tier-3-big-bets) retains the remaining
-four inputs whose Horn runs pass memory before the bounds run.
+four inputs whose Horn runs pass memory before the bounds run. [The module tableau and its checks](#the-module-tableau-and-its-checks)
+gives the conditions and the argument of each of its mechanisms.
 
 When the module does not settle the open classes, the round of
 [assigned picks](#assigned-picks) runs once if it has not, and the module of the classes
@@ -12944,6 +13013,168 @@ Unions and enumerations whose disjuncts named individuals are split across, such
 `Person ⊑ Male ⊔ Female` with one asserted `Male` and one asserted `Female` under a
 disjointness, have no consistent uniform pick, and the
 [guarded upper bounds](#guarded-upper-bounds) answer for them.
+
+#### The module tableau and its checks
+
+The tableau of `classify/bounds/tableau.rs` decides one satisfiability test at a time for a
+module in SROIQ(D). This section states what each of its mechanisms requires, why the
+mechanism is sound, when it declines and which test covers it. The argument for the whole
+calculus is the one of Horrocks, Kutz and Sattler for SROIQ. The checks below cover the
+places where the implementation departs from that calculus or takes a shortcut through it.
+They compare the implementation with a slower version of itself and with small models, and
+they are no independent proof of the calculus. The staged decision on the proof of the
+rooted rules of Tier D under
+[item 804's departures](#item-804s-departures-from-the-journals-rules) is separate from
+the tableau and is unchanged by it, and [the outcome](#outcome) keeps its history.
+
+**Fragment and absorption.** `Kb::read` takes the class, property, data and assertion
+axioms of OWL 2 DL without `HasKey`. Number and self restrictions take simple properties
+only. An inclusion `C ⊑ D` is read as the disjunction `¬C ⊔ D` in negation normal form. A
+disjunction with a negated name unfolds from that name, one with a negated nominal is
+applied at the individual, and one that says an element has no successor is applied
+through a guard on the property. Every other disjunction holds at each element. An
+absorbed inclusion has no effect at an element without its name, and the model of a
+completed graph makes a name true exactly where a label holds it, so the readings are
+equivalent there. A construct outside the fragment makes the reader decline before any
+search, and the caller keeps what it had.
+
+**Nominals and new nominals.** A node whose label holds a nominal merges into the node of
+that individual before any other rule applies to it. When a nominal has an at-most
+restriction and an unblocked tree node as a neighbour in the restriction's class, the
+NN-rule guesses how many neighbours the nominal has and makes that many new nominals,
+which are pairwise different. A new nominal is one level above the nominal that needed it,
+and the search declines past 32 levels. The rule waits for the class of the restriction in
+the neighbour's label. The model has a copy of a tree node for each path that reaches it,
+so counting the nodes of the graph does not bound the neighbours of a nominal. The choose
+rule therefore decides a compound class at every such neighbour, also when fewer nodes
+than the maximum could be in the class. A name needs no choice, because a name in no
+label is false. `new_nominals_are_made_level_by_level_up_to_the_bound` covers the levels
+and the bound, and `a_maximum_at_a_nominal_decides_every_neighbour` covers the choice.
+
+**Blocking.** A node is blocked by an earlier unblocked node that is not below a nominal.
+The rules that make new nodes do not run at a blocked node or below one, and its subtree in
+the model is a copy of the blocker's. The search has three conditions, and each one also
+accepts what the ones before it accept.
+
+| Condition | What it requires | Where it applies |
+|---|---|---|
+| Pairwise | Equal labels, self-loops and nominal edges of the two nodes, equal labels of their parents and equal incoming edges. | Every module. |
+| Core | Equal labels, self-loops and nominal edges. No maximum at the node looks back to its parent, and each minimum that the blocker's parent may satisfy is satisfied by the node's own parent. | Modules without nominals, and modules whose nominals are only reached by forward `ObjectHasValue` edges. |
+| Subset | The blocker's label holds the node's label. No restriction that only the blocker has looks back to a parent that does not satisfy it, and nothing at the node's parent reads the difference. | The same modules as for core blocking. |
+
+A nominal that is reached only by forward edges cannot tell one copy of a tree node from
+another, since no axiom reads the edge from the nominal's side. This is the condition
+`safe_forward_nominals`, and without it only pairwise blocking applies. A blocked node that
+stands for several counted children also needs a blocker of the same region, whose parent
+has the same anchors.
+
+**The check of a completion.** Before a test answers that its query is satisfiable,
+`bounds/tableau/validation.rs` reads the finished graph as the model it stands for. The
+element at a blocked node has the label, the self-loops, the nominal edges and the children
+of the blocker, and the parent and the incoming edge of the node itself. The check requires
+an earlier, unblocked and live blocker, an inherited block for each node below a blocked
+one, and then every concept of every label, each read against the labels that its
+neighbours have after all blocks are applied. Two siblings with one blocker stay two
+elements. Universal restrictions are read in both directions and through the automata of
+property chains, and guards, maxima, minima, self restrictions, nominals and data
+restrictions are read in the same way. A concept that the check cannot decide counts as a
+failure. The check does not call the conditions that chose the blockers, so an error in
+one of them shows as a concept that does not hold.
+
+A test that starts from the graph of the assertions does not read all of that graph again.
+An element is taken over from the earlier check when its node, its parent, its children and
+its nominal neighbours are the same objects under the same blocks as in that check, and so
+are the blockers whose labels they have. The two readings would then compare the same data.
+A graph with counted children is always read in full, since a plan depends on more than the
+neighbours of its node. Test builds read the elements that a release takes over as well and
+fail when one does not hold, and
+`elements_that_no_rule_changed_are_taken_over_from_the_checked_graph` covers graphs with
+and without blocked nodes.
+
+A refused completion is not a clash and gives no answer. The search narrows its condition
+from subset to core and from core to pairwise blocking, asks again for the nodes that the
+blocked nodes had left out, and goes on. The condition stays narrow for the rest of that
+test, also after a return to an earlier choice. When pairwise blocking is refused as well,
+the test declines, as it does past its bound on steps. No label, summary or snapshot is
+taken from a refused completion. The tests treat a refusal as a failure and print the node,
+the concept and the condition. `a_release_narrows_its_blocking_after_a_wrong_block` and
+`a_release_declines_when_no_blocking_condition_is_accepted` put wrong blocks into a search
+on purpose.
+
+A check of the completed graph says nothing of a test that ends with a clash under every
+choice, and nothing of a test that a shortcut avoided. The parts below have checks of
+their own for that reason.
+
+**Counted children.** For a property component that only forward edges read, one node
+stands for all the children in one region, which is a set of properties with the classes
+that hold and do not hold. The [solver of the counts](#item-896s-refinements-of-counting)
+gives each region its number. In the model the node becomes that many elements with equal
+subtrees. The parent cannot tell them apart, since every restriction over the component is
+a row of the solved system, and the children cannot either, since none reads its incoming
+edge. A named neighbour of the parent is an anchor, which the system counts as one element
+with its own label. A label that changes at the parent, at an anchor or at a child that a
+restriction observes makes the plan solve again. The check of a completion requires that
+each child still lies in its region and counts it with the plan's number. Without a
+component that can be counted, a minimum above 32 and a maximum above 31 make the reader
+decline, which `the_explicit_encoding_ends_at_its_bounds` covers on both sides of the
+bounds.
+
+**Returns to a choice.** Every concept, edge and merge carries the choices that it depends
+on. A clash returns to the latest of them and passes over the ones after it, whose other
+alternatives meet the same clash. A clash that depends on no choice refutes the query. When
+the plan of a counted component fails inside the subtree of a single child, with the parent
+and every nominal unchanged since the plan was made, the search also learns that the
+child's region is empty for that parent, and it leaves out the other plans that use the
+region. Both steps rest on complete dependencies, which no check of a model can test. The
+test build can therefore repeat each refutation from the axioms with every choice tried in
+order, without return by dependency, without learned regions and with its own bound on
+steps. A repeated search that finds a model fails the test, and one that ends at its bound
+is counted apart and is no agreement. `a_lost_dependency_is_reported_by_the_replay` removes
+a dependency on purpose.
+
+**Snapshots of the assertions.** With individuals in the module, the first test completes
+the graph of the assertions once, and later tests start from a copy of it. A test that
+finds a completion from the copy has a model. Where the copy holds a choice, a clash in the
+copy refutes nothing, and the test runs again from a graph in which only the steps without
+choices were taken. An inconsistency of the assertions alone holds for every later test,
+and the repeated search checks it from the axioms.
+
+**Labels kept from models.** Each element of a completed graph is a model of the names in
+its label, and of the absence of every other name. A kept label removes the superclasses it
+lacks from the open candidates of a class that it holds. It never proves an inclusion. No
+label is kept from a graph with a blocked node, because the label of a blocked node is not
+the label of its element.
+
+**Summaries of models.** In a module without individuals or counted components, a test of
+`C` and a test of `¬D` each leave a summary of the root's label and edges. Two roots without
+a common edge that a restriction reads, and without a complement or a disjointness between
+their labels, join into one model of `C ⊓ ¬D`. A summary whose root is read from a child is
+not used. The check of each completion covers the two models and not their union, so the
+condition on the join needs its own comparison, which the runs with and without summaries
+give. The candidates `D` of `C` are the names in the root's label of `C`, and a model of
+`¬D` holds the complement of `D`, so the two roots disagree on `D` itself in every such
+pair. `a_pseudo_model_of_a_complement_rules_out_its_own_class` records that no join
+succeeds there. What the summaries save is the repeated test of a class `D` that holds at
+every element.
+
+**Memory and steps.** A test charges its nodes, its saved states and the buffers of the
+at-most, merge and choose rules before it allocates them, and it returns the charge on
+every exit. The scans over labels, edges, pairs of neighbours and candidates for a set of
+different neighbours count steps against the call's bound, and they poll the deadline and
+the cancellation at most 32 entries apart. A stopped caller gets its own error, and a
+bound that ends a test gives no row.
+
+**What the comparisons cover.** `bounds/tableau/verification_tests.rs` runs worked modules
+under each blocking condition, with and without summaries and kept labels and with
+explicit and counted numbers, on one thread and on four. The reference uses pairwise
+blocking without any sharing between tests and tries its choices in order. Each side starts
+from a taxonomy that holds the names of the module and no inclusion.
+`verification_tests/enumerator.rs` takes every module of up to two axioms from 17 axiom
+shapes over three classes, two properties with their inverses and two individuals, with
+modules that differ only in names taken once. It draws modules of three and four axioms
+from numbered shards, which is a sample. A separate evaluator reads the interpretations of
+up to three elements, where their number permits it, and fails a row that one of them
+refutes. A failing module is made smaller and written to `.artifacts`.
 
 ### Classification with the assertions by default
 

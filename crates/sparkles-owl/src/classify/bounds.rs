@@ -5073,6 +5073,15 @@ impl Scratch<'_> {
         }
     }
 
+    /// The steps of `n` entries that a scan reads before it asks again.
+    fn scan_steps(&self, n: usize) -> Result<(), ScanStop> {
+        if self.spend_with_poll_interval(n, 32)? {
+            Ok(())
+        } else {
+            Err(ScanStop::Over)
+        }
+    }
+
     fn scan_any<T>(
         &self,
         xs: impl IntoIterator<Item = T>,

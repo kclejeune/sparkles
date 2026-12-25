@@ -268,6 +268,61 @@ impl Reserve {
     }
 }
 
+/// The blocking conditions of a search. Each one also accepts what the ones before it do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Blocking {
+    /// equal labels of the nodes, their parents and the edges between them
+    Pairwise,
+    /// equal labels of the nodes, where nothing looks back to the parent
+    Core,
+    /// a label within the blocker's label, where the added concepts need nothing more
+    Subset,
+}
+
+impl Blocking {
+    /// The condition to fall back to when a completion under this one is not valid.
+    fn narrower(self) -> Option<Self> {
+        match self {
+            Blocking::Subset => Some(Blocking::Core),
+            Blocking::Core => Some(Blocking::Pairwise),
+            Blocking::Pairwise => None,
+        }
+    }
+}
+
+/// The settings that only tests change. A build without tests has these fixed answers.
+#[cfg(not(test))]
+impl Kb {
+    #[inline(always)]
+    fn blocking(&self) -> Blocking {
+        Blocking::Subset
+    }
+    #[inline(always)]
+    fn merges_pseudo_models(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn harvests_models(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn reuses_abox(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn chronological(&self) -> bool {
+        false
+    }
+}
+
+/// Counts one use of a shortcut in a test build.
+macro_rules! tally {
+    ($kb:expr, $field:ident) => {
+        #[cfg(test)]
+        $kb.controls.tally.$field.add(1);
+    };
+}
+
 /// Execution policy for counted-proxy symbolic cardinality mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CountedMode {
@@ -501,6 +556,11 @@ struct Kb {
     /// witness seed for class tests on nominal KBs.
     complete_abox: CompleteAboxState,
     mem: Reserve,
+    #[cfg(test)]
+    controls: controls::Controls,
+    /// whether the axioms alone, before any search, state a contradiction
+    #[cfg(test)]
+    read_inconsistent: bool,
 }
 
 /// The concept dictionary is frozen immediately before dispatch. Search
@@ -578,6 +638,10 @@ struct WorkerSeed<'a> {
     data_atoms: &'a Vec<DataAtom>,
     data_atom_of: &'a HashMap<(u8, usize, u64, Rid), u32>,
     bytes: usize,
+    #[cfg(test)]
+    controls: &'a controls::Controls,
+    #[cfg(test)]
+    read_inconsistent: bool,
 }
 
 impl Kb {
@@ -641,6 +705,10 @@ impl Kb {
             data_atoms: &self.data_atoms,
             data_atom_of: &self.data_atom_of,
             bytes,
+            #[cfg(test)]
+            controls: &self.controls,
+            #[cfg(test)]
+            read_inconsistent: self.read_inconsistent,
         })
     }
 }
@@ -678,6 +746,10 @@ impl WorkerSeed<'_> {
                 used: self.bytes,
                 reserved: self.bytes,
             },
+            #[cfg(test)]
+            controls: self.controls.clone(),
+            #[cfg(test)]
+            read_inconsistent: self.read_inconsistent,
         })
     }
 }
@@ -712,6 +784,7 @@ struct NodeView<'a> {
 
 struct AboxSnapshot<'a> {
     deterministic: bool,
+    checked: &'a [BlockState],
     bytes: usize,
     nodes: Vec<NodeView<'a>>,
     nom_node: &'a [u32],
@@ -777,7 +850,9 @@ impl<'a> AboxSnapshot<'a> {
         }
         Ok(Some(Self {
             deterministic: model.deterministic,
-            bytes: snapshot_bytes::<CompleteAbox>(st, &model._live),
+            checked: &model.checked,
+            bytes: snapshot_bytes::<CompleteAbox>(st, &model._live)
+                .saturating_add(vec_bytes(&model.checked)),
             nodes,
             nom_node: &st.nom_node,
             test_root: st.test_root,
@@ -833,6 +908,7 @@ impl<'a> AboxSnapshot<'a> {
         }
         Ok(CompleteAboxState::Ready(Box::new(CompleteAbox {
             deterministic: self.deterministic,
+            checked: self.checked.to_vec(),
             _live: live,
             st: State {
                 nodes,
@@ -871,6 +947,9 @@ struct CompleteAbox {
     /// True when the ABox completed with zero nondeterministic branches and no learned
     /// anchor cuts, making UNSAT results from this state exact too.
     deterministic: bool,
+    /// The blocks under which the graph was checked as a model. Empty where a later check
+    /// takes nothing over from it.
+    checked: Vec<BlockState>,
     /// Shared live-byte cell referenced by `Rc<Node>` inside `st.nodes`.
     _live: Rc<Cell<usize>>,
 }
@@ -2074,12 +2153,22 @@ impl Kb {
             base_abox: BaseAboxState::Unbuilt,
             complete_abox: CompleteAboxState::Unbuilt,
             mem,
+            #[cfg(test)]
+            controls: controls::Controls::default(),
+            #[cfg(test)]
+            read_inconsistent: false,
         };
         kb.cons.local.index.insert(Con::Top, TOP);
         kb.cons.local.index.insert(Con::Bot, BOT);
         let read = kb.fill(module, mode, s);
         match read {
-            Ok(Some(())) => Ok(Some(kb)),
+            Ok(Some(())) => {
+                #[cfg(test)]
+                {
+                    kb.read_inconsistent = kb.inconsistent;
+                }
+                Ok(Some(kb))
+            }
             Ok(None) => {
                 kb.free(s);
                 Ok(None)
@@ -4708,6 +4797,69 @@ impl<'m> Ledger<'m> {
     }
 }
 
+/// A temporary buffer. Its capacity stays a live debit on the search's ledger until the
+/// buffer drops, and a full buffer that moves is debited for both allocations.
+struct Leased<T> {
+    vec: Vec<T>,
+    bytes: usize,
+    live: Rc<Cell<usize>>,
+}
+
+impl<T> Leased<T> {
+    fn new(mem: &Ledger<'_>) -> Self {
+        Leased {
+            vec: Vec::new(),
+            bytes: 0,
+            live: Rc::clone(&mem.nodes),
+        }
+    }
+
+    fn reserve(&mut self, more: usize, mem: &mut Ledger<'_>, s: &Scratch<'_>) -> Result<(), Error> {
+        let need = self.vec.len().saturating_add(more);
+        if need <= self.vec.capacity() {
+            return Ok(());
+        }
+        let bytes = need.saturating_mul(size_of::<T>());
+        mem.room(bytes, s)?;
+        self.live.set(self.live.get() + bytes);
+        self.vec.reserve_exact(need - self.vec.len());
+        self.live.set(self.live.get() - self.bytes);
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    fn push(&mut self, x: T, mem: &mut Ledger<'_>, s: &Scratch<'_>) -> Result<(), Error> {
+        if self.vec.len() == self.vec.capacity() {
+            self.reserve(self.vec.capacity().max(4), mem, s)?;
+        }
+        self.vec.push(x);
+        Ok(())
+    }
+
+    /// The buffer with its debit, which passes to the caller through [`Ledger::give`].
+    fn into_parts(mut self, mem: &mut Ledger<'_>) -> (Vec<T>, usize) {
+        let bytes = std::mem::take(&mut self.bytes);
+        self.live.set(self.live.get() - bytes);
+        mem.other += bytes;
+        (std::mem::take(&mut self.vec), bytes)
+    }
+}
+
+impl<T> std::ops::Deref for Leased<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.vec
+    }
+}
+
+impl<T> Drop for Leased<T> {
+    fn drop(&mut self) {
+        // The buffer goes first, so its bytes are never free while it lives.
+        self.vec = Vec::new();
+        self.live.set(self.live.get().saturating_sub(self.bytes));
+    }
+}
+
 impl Drop for Ledger<'_> {
     fn drop(&mut self) {
         if self.reserved > 0 {
@@ -5276,7 +5428,7 @@ struct State {
 }
 
 /// Candidate returned by [`Search::nn_applicable`]: `(blockable_pred, edge_dep, existing_nominal_clique)`.
-type NnCandidate = (u32, u32, Vec<(u32, u32)>);
+type NnCandidate = (u32, u32, Leased<(u32, u32)>);
 
 #[derive(Clone)]
 enum Alt {
@@ -5416,11 +5568,21 @@ struct Search<'k, 's, 'a> {
     /// Largest node skipped by the FIFO scan because it was blocked.
     /// A later dirty suffix cannot change any of those decisions.
     last_blocked_node: u32,
+    /// The blocking condition. It only narrows, also across an undo.
+    blocking: Blocking,
+    /// The nodes and the blocks of a graph that was checked as a model, which this search
+    /// started from.
+    checked: (&'k [Rc<Node>], &'k [BlockState]),
+    /// The blocks under which the check accepted the final graph.
+    accepted: Option<HeldVec<'a, BlockState>>,
 }
 
 impl<'k, 's, 'a> Search<'k, 's, 'a> {
     fn new(kb: &'k mut Kb, s: &'s Scratch<'a>, work: &'k mut usize) -> Self {
         Search {
+            blocking: kb.blocking(),
+            checked: (&[], &[]),
+            accepted: None,
             kb,
             s,
             st: State {
@@ -5928,87 +6090,77 @@ impl<'m> Search<'_, '_, 'm> {
     }
 
     /// The neighbours of `x` over `r` with the dependencies of their edges.
-    fn neighbours(&self, x: u32, r: u32) -> Vec<(u32, u32)> {
-        let node = &self.st.nodes[x as usize];
-        let mut out = Vec::new();
+    fn neighbours(&mut self, x: u32, r: u32) -> Result<Leased<(u32, u32)>, Stop> {
+        let mut out = Leased::new(&self.mem);
         if let Some(d) = self.self_dep(x, r) {
-            out.push((x, d));
+            out.push((x, d), &mut self.mem, self.s)?;
         }
-        if node.parent != u32::MAX
+        let parent = self.st.nodes[x as usize].parent;
+        if parent != u32::MAX
             && let Some(d) = self.edge_dep(x, inv(r))
         {
-            out.push((node.parent, d));
+            out.push((parent, d), &mut self.mem, self.s)?;
         }
-        for &y in &node.children {
-            if let Some(d) = self.edge_dep(y, r) {
-                out.push((y, d));
+        let node = &self.st.nodes[x as usize];
+        for part in node.children.chunks(32) {
+            self.s.scan_steps(part.len())?;
+            for &y in part {
+                if let Some(d) = self.edge_dep(y, r) {
+                    out.push((y, d), &mut self.mem, self.s)?;
+                }
             }
         }
-        for &(y, r2, d) in &node.links {
-            if r2 == r && !self.st.nodes[y as usize].pruned {
-                out.push((y, d));
+        for part in node.links.chunks(32) {
+            self.s.scan_steps(part.len())?;
+            for &(y, r2, d) in part {
+                if r2 == r && !self.st.nodes[y as usize].pruned {
+                    out.push((y, d), &mut self.mem, self.s)?;
+                }
             }
         }
-        out
+        Ok(out)
     }
 
-    fn differ_fast(&self, a: u32, b: u32) -> bool {
-        if self.st.nodes[a as usize].distinct.iter().any(|e| e.0 == b) {
-            return true;
+    /// The dependencies of what makes `a` and `b` distinct: an inequality between them, or
+    /// two of their individuals that an axiom makes different.
+    fn difference(&self, a: u32, b: u32) -> Result<Option<(u32, u32)>, ScanStop> {
+        let (na, nb) = (&self.st.nodes[a as usize], &self.st.nodes[b as usize]);
+        for &(other, d) in &na.distinct {
+            self.s.scan_step()?;
+            if other == b {
+                return Ok(Some((d, 0)));
+            }
         }
-        let a_noms = &self.st.nodes[a as usize].noms;
-        let b_noms = &self.st.nodes[b as usize].noms;
-        if a_noms.is_empty() || b_noms.is_empty() {
-            return false;
+        if nb.noms.is_empty() {
+            return Ok(None);
         }
-        for &(ia, _) in a_noms {
+        for &(ia, da) in &na.noms {
+            self.s.scan_step()?;
             let ga = &self.kb.ind_diff_groups[ia as usize];
             if ga.is_empty() {
                 continue;
             }
-            for &(ib, _) in b_noms {
-                if ia != ib && shares_sorted(ga, &self.kb.ind_diff_groups[ib as usize]) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn differ(&mut self, a: u32, b: u32) -> Result<Option<u32>, Stop> {
-        if let Some(d) = self.st.nodes[a as usize]
-            .distinct
-            .iter()
-            .find(|e| e.0 == b)
-            .map(|e| e.1)
-        {
-            return Ok(Some(d));
-        }
-        let (a_len, b_len) = (
-            self.st.nodes[a as usize].noms.len(),
-            self.st.nodes[b as usize].noms.len(),
-        );
-        if a_len == 0 || b_len == 0 {
-            return Ok(None);
-        }
-        for i in 0..a_len {
-            let (ia, da) = self.st.nodes[a as usize].noms[i];
-            if self.kb.ind_diff_groups[ia as usize].is_empty() {
-                continue;
-            }
-            for j in 0..b_len {
-                let (ib, db) = self.st.nodes[b as usize].noms[j];
+            for &(ib, db) in &nb.noms {
+                self.s.scan_step()?;
                 if ia != ib
-                    && shares_sorted(
-                        &self.kb.ind_diff_groups[ia as usize],
-                        &self.kb.ind_diff_groups[ib as usize],
-                    )
+                    && shares_sorted_polled(ga, &self.kb.ind_diff_groups[ib as usize], self.s)?
                 {
-                    return Ok(Some(self.union(da, db)?));
+                    return Ok(Some((da, db)));
                 }
             }
         }
         Ok(None)
+    }
+
+    fn differ_fast(&self, a: u32, b: u32) -> Result<bool, ScanStop> {
+        Ok(self.difference(a, b)?.is_some())
+    }
+
+    fn differ(&mut self, a: u32, b: u32) -> Result<Option<u32>, Stop> {
+        let Some((da, db)) = self.difference(a, b)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.union(da, db)?))
     }
 
     fn add(&mut self, x: u32, c: u32, dep: u32) -> Result<(), Stop> {
@@ -6480,7 +6632,8 @@ impl<'m> Search<'_, '_, 'm> {
                 }
             }
             Con::IfSome(r, target, rest) => {
-                for (y, e) in self.neighbours(x, r) {
+                let ns = self.neighbours(x, r)?;
+                for &(y, e) in ns.iter() {
                     let db = if target == TOP {
                         Some(0)
                     } else {
@@ -6526,10 +6679,12 @@ impl<'m> Search<'_, '_, 'm> {
                     let next = self.kb.all_nfa(start, f, self.s)?;
                     self.add(x, next, dep)?;
                 } else {
-                    for (y, e) in self.neighbours(x, r) {
+                    let ns = self.neighbours(x, r)?;
+                    for &(y, e) in ns.iter() {
                         let d = self.union(dep, e)?;
                         self.add(y, f, d)?;
                     }
+                    drop(ns);
                     let count = self.kb.trans_sub[r as usize].len();
                     if count > 0 {
                         let node = &self.st.nodes[x as usize];
@@ -6542,12 +6697,12 @@ impl<'m> Search<'_, '_, 'm> {
                             if !has_edges && !self.kb.reflexive[t as usize] {
                                 continue;
                             }
-                            let ns = self.neighbours(x, t);
+                            let ns = self.neighbours(x, t)?;
                             if ns.is_empty() {
                                 continue;
                             }
                             let next = self.kb.all(t, f, self.s)?;
-                            for (y, e) in ns {
+                            for &(y, e) in ns.iter() {
                                 let d = self.union(dep, e)?;
                                 self.add(y, next, d)?;
                             }
@@ -6581,12 +6736,12 @@ impl<'m> Search<'_, '_, 'm> {
                         if !has_edges && !self.kb.reflexive[s as usize] {
                             continue;
                         }
-                        let ns = self.neighbours(x, s);
+                        let ns = self.neighbours(x, s)?;
                         if ns.is_empty() {
                             continue;
                         }
                         let next = self.kb.all_nfa(q2, f, self.s)?;
-                        for (y, e) in ns {
+                        for &(y, e) in ns.iter() {
                             let d = self.union(dep, e)?;
                             self.add(y, next, d)?;
                         }
@@ -7084,7 +7239,10 @@ impl<'m> Search<'_, '_, 'm> {
         if a == b {
             return self.clash_on(a, dep);
         }
-        if self.st.nodes[a as usize].distinct.iter().any(|e| e.0 == b) {
+        if self
+            .s
+            .scan_any(&self.st.nodes[a as usize].distinct, |e| Ok(e.0 == b))?
+        {
             return Ok(());
         }
         self.insertion(a, self.st.nodes[a as usize].distinct.len(), Edit::Distinct)?
@@ -7100,16 +7258,15 @@ impl<'m> Search<'_, '_, 'm> {
         if self.st.nodes[u as usize].pruned {
             return Ok(());
         }
-        let mut to_push: Vec<u32> = Vec::new();
-        for &(c, _) in &self.st.nodes[u as usize].label {
+        // Queueing leaves the label alone, so it can be read in place.
+        for at in 0..self.st.nodes[u as usize].label.len() {
+            self.s.scan_step()?;
+            let c = self.st.nodes[u as usize].label[at].0;
             if let Con::Least(_, r, _) = self.kb.cons[c as usize]
                 && !self.kb.counted.is_counted_role(r)
             {
-                to_push.push(c);
+                self.push_least(u, c)?;
             }
-        }
-        for c in to_push {
-            self.push_least(u, c)?;
         }
         Ok(())
     }
@@ -7151,12 +7308,6 @@ impl<'m> Search<'_, '_, 'm> {
             }
         };
         let y_parent = self.st.nodes[y as usize].parent;
-        let label = self.st.nodes[y as usize].label.clone();
-        let up = self.st.nodes[y as usize].up.clone();
-        let links = self.st.nodes[y as usize].links.clone();
-        let self_roles = self.st.nodes[y as usize].self_roles.clone();
-        let distinct = self.st.nodes[y as usize].distinct.clone();
-        let y_children = self.st.nodes[y as usize].children.clone();
         {
             let y_was_nom = self.st.nodes[y as usize].is_nominal;
             let ny = self.change(y, 0)?;
@@ -7168,38 +7319,56 @@ impl<'m> Search<'_, '_, 'm> {
                 self.revisit_blocked_leasts();
             }
         }
-        let mut requeue: Vec<u32> = Vec::new();
+        // A pruned node does not change again, so what it holds is read through this
+        // reference and no part of it is copied. The reference ends with the merge, before
+        // an undo could ask for the node on its own.
+        let victim = Rc::clone(&self.st.nodes[y as usize]);
+        let mut requeue = Leased::new(&self.mem);
         if y_parent != u32::MAX && !self.st.nodes[y_parent as usize].pruned {
+            self.s
+                .scan_any(&self.st.nodes[y_parent as usize].children, |_| Ok(false))?;
             self.change(y_parent, 0)?.children.retain(|&c| c != y);
-            requeue.push(y_parent);
+            requeue.push(y_parent, &mut self.mem, self.s)?;
         }
-        for &(u, r, _) in &links {
+        for &(u, r, _) in &victim.links {
+            self.s.scan_step()?;
             if !self.st.nodes[u as usize].pruned {
                 self.remove_link_entry(u, y, inv(r))?;
-                requeue.push(u);
+                requeue.push(u, &mut self.mem, self.s)?;
             }
         }
         // Prune all blockable descendants of `y` and clean their incident `links`
-        let mut stack = y_children;
-        let had_children = !stack.is_empty();
-        while let Some(w) = stack.pop() {
+        let had_children = !victim.children.is_empty();
+        let mut stack = Leased::new(&self.mem);
+        for &c in &victim.children {
+            self.s.scan_step()?;
+            stack.push(c, &mut self.mem, self.s)?;
+        }
+        while let Some(w) = stack.vec.pop() {
             self.tick()?;
             if self.st.nodes[w as usize].pruned {
                 continue;
             }
-            let w_links = self.st.nodes[w as usize].links.clone();
-            let w_children = self.st.nodes[w as usize].children.clone();
             self.change(w, 0)?.pruned = true;
             self.invalidate_blocking(w);
-            for (u, r, _) in w_links {
+            let dead = Rc::clone(&self.st.nodes[w as usize]);
+            for &(u, r, _) in &dead.links {
+                self.s.scan_step()?;
                 if !self.st.nodes[u as usize].pruned {
                     self.remove_link_entry(u, w, inv(r))?;
-                    requeue.push(u);
+                    requeue.push(u, &mut self.mem, self.s)?;
                 }
             }
-            stack.extend_from_slice(&w_children);
+            for &c in &dead.children {
+                self.s.scan_step()?;
+                stack.push(c, &mut self.mem, self.s)?;
+            }
         }
-        for (u, d) in distinct {
+        drop(stack);
+        #[cfg(test)]
+        self.kb.controls.visit(controls::Site::Merge);
+        for &(u, d) in &victim.distinct {
+            self.s.scan_step()?;
             let u = self.rep(u);
             let d = self.union(d, dep)?;
             if u == z {
@@ -7214,37 +7383,42 @@ impl<'m> Search<'_, '_, 'm> {
                 self.set_distinct(u, z, d)?;
             }
         }
-        for (c, d) in label {
+        for &(c, d) in &victim.label {
             let d = self.union(d, dep)?;
             self.add(z, c, d)?;
         }
-        for (r, d) in self_roles {
+        for &(r, d) in &victim.self_roles {
             let d = self.union(d, dep)?;
             self.add_self(z, r, d)?;
         }
         if y_parent != u32::MAX && !self.st.nodes[y_parent as usize].pruned {
             let p = self.rep(y_parent);
             if !self.st.nodes[p as usize].pruned {
-                for (r, d) in up {
+                for &(r, d) in &victim.up {
                     let d = self.union(d, dep)?;
                     self.add_edge(p, z, r, d)?;
                 }
                 self.push_dirty(p)?;
             }
         }
-        for (u, r, d) in links {
+        for &(u, r, d) in &victim.links {
+            self.s.scan_step()?;
             let u = self.rep(u);
             if !self.st.nodes[u as usize].pruned {
                 let d = self.union(d, dep)?;
                 self.add_edge(z, u, r, d)?;
             }
         }
+        drop(victim);
         if had_children {
-            requeue.push(z);
+            requeue.push(z, &mut self.mem, self.s)?;
         }
-        requeue.sort_unstable();
-        requeue.dedup();
-        for u in requeue {
+        dl_rules::sort_polled(&mut requeue.vec, &mut |_| self.s.scan_step())?;
+        let mut previous = None;
+        for &u in requeue.iter() {
+            if previous.replace(u) == Some(u) {
+                continue;
+            }
             let u = self.rep(u);
             if self.kb.counted.active {
                 self.requeue_node_counted(u)?;
@@ -7269,47 +7443,60 @@ impl<'m> Search<'_, '_, 'm> {
         if self.st.nodes[u as usize].pruned {
             return Ok(());
         }
-        let mut comps: Vec<u32> = Vec::new();
-        for &(c, _) in &self.st.nodes[u as usize].label {
+        let mut comps = Leased::new(&self.mem);
+        let node = &self.st.nodes[u as usize];
+        for &(c, _) in &node.label {
+            self.s.scan_step()?;
             match self.kb.cons[c as usize] {
                 Con::Least(_, r, _) | Con::Most(_, r, _) if self.kb.counted.is_counted_role(r) => {
-                    comps.push(self.kb.counted.role_comp_of[(r / 2) as usize]);
+                    let comp = self.kb.counted.role_comp_of[(r / 2) as usize];
+                    comps.push(comp, &mut self.mem, self.s)?;
                 }
                 _ => {}
             }
         }
-        for p in &self.st.nodes[u as usize].count_plans {
-            comps.push(p.comp);
+        for p in &node.count_plans {
+            comps.push(p.comp, &mut self.mem, self.s)?;
         }
-        for &(_, r, _) in &self.st.nodes[u as usize].links {
+        for &(_, r, _) in &node.links {
+            self.s.scan_step()?;
             if self.kb.counted.is_counted_role(r) {
-                comps.push(self.kb.counted.role_comp_of[(r / 2) as usize]);
+                let comp = self.kb.counted.role_comp_of[(r / 2) as usize];
+                comps.push(comp, &mut self.mem, self.s)?;
             }
         }
-        comps.sort_unstable();
-        comps.dedup();
-        for comp in comps {
-            self.push_count_dirty(u, comp)?;
+        dl_rules::sort_polled(&mut comps.vec, &mut |_| self.s.scan_step())?;
+        let mut previous = None;
+        for &comp in comps.iter() {
+            if previous.replace(comp) != Some(comp) {
+                self.push_count_dirty(u, comp)?;
+            }
         }
         Ok(())
     }
 
     /// Collects a greedy maximal clique of pairwise-distinct nominal `r`-neighbours of `x`
     /// that satisfy `q`.
-    fn nominal_clique(&self, x: u32, r: u32, q: u32) -> Vec<(u32, u32)> {
-        let mut clique: Vec<(u32, u32)> = Vec::new();
-        for (y, e) in self.neighbours(x, r) {
+    fn nominal_clique(&mut self, x: u32, r: u32, q: u32) -> Result<Leased<(u32, u32)>, Stop> {
+        let mut clique = Leased::new(&self.mem);
+        let ns = self.neighbours(x, r)?;
+        for &(y, e) in ns.iter() {
             if !self.st.nodes[y as usize].is_nominal {
                 continue;
             }
             if q != TOP && !self.has(y, q) {
                 continue;
             }
-            if clique.iter().all(|&(a, _)| self.differ_fast(a, y)) {
-                clique.push((y, e));
+            #[cfg(test)]
+            self.kb.controls.visit(controls::Site::NominalClique);
+            if !self
+                .s
+                .scan_any(clique.iter(), |&(a, _)| Ok(!self.differ_fast(a, y)?))?
+            {
+                clique.push((y, e), &mut self.mem, self.s)?;
             }
         }
-        clique
+        Ok(clique)
     }
 
     fn apply_nn(&mut self, x: u32, r: u32, q: u32, m: u32, dep: u32) -> Result<(), Stop> {
@@ -7317,18 +7504,21 @@ impl<'m> Search<'_, '_, 'm> {
         if self.st.nodes[x as usize].pruned {
             return Ok(());
         }
-        let existing = self.nominal_clique(x, r, q);
+        let existing = self.nominal_clique(x, r, q)?;
         let need = (m as usize).saturating_sub(existing.len());
         let next_level = self.st.nodes[x as usize].nom_level + 1;
-        let mut fresh = Vec::with_capacity(need);
+        let mut fresh = Leased::new(&self.mem);
+        fresh.reserve(need, &mut self.mem, self.s)?;
         for _ in 0..need {
             let v = self.nom_node(next_level)?;
             self.add_edge(x, v, r, dep)?;
             self.add(v, q, dep)?;
-            fresh.push(v);
+            fresh.push(v, &mut self.mem, self.s)?;
+            #[cfg(test)]
+            self.kb.controls.visit(controls::Site::NewNominals);
         }
-        for &v in &fresh {
-            for &(a, _) in &existing {
+        for &v in fresh.iter() {
+            for &(a, _) in existing.iter() {
                 self.set_distinct(v, a, dep)?;
             }
         }
@@ -7480,6 +7670,12 @@ impl<'m> Search<'_, '_, 'm> {
         self.choose_inner(alts, base, None, 0)
     }
 
+    /// [`Search::choose`] on alternatives whose buffer is debited already.
+    fn choose_leased(&mut self, alts: Leased<Alt>, base: u32) -> Result<(), Stop> {
+        let (alts, bytes) = alts.into_parts(&mut self.mem);
+        self.choose_inner(alts, base, None, bytes)
+    }
+
     fn choose_inner(
         &mut self,
         alts: Vec<Alt>,
@@ -7500,6 +7696,7 @@ impl<'m> Search<'_, '_, 'm> {
             return Err(Stop::Clash(base));
         };
         if alts.len() == 1 {
+            drop(alts);
             if pre_admitted > 0 {
                 self.mem.give(pre_admitted);
             }
@@ -7673,7 +7870,24 @@ impl<'m> Search<'_, '_, 'm> {
     fn retreat(&mut self, mut clash: u32) -> Result<bool, Stop> {
         loop {
             self.tick()?;
-            let Some(level) = self.deps.latest(clash) else {
+            #[cfg(test)]
+            if self.kb.controls.fault == controls::Fault::DropLatestDependency
+                && let Some(level) = self.deps.latest(clash)
+            {
+                clash = self.deps.without(clash, level, &mut self.mem, self.s)?;
+            }
+            let chronological = self.kb.chronological();
+            let latest = if chronological {
+                // The newest live choice, whatever the clash says it depends on.
+                (!self.stack.is_empty()).then_some(self.stack.len() as u32)
+            } else {
+                self.deps.latest(clash)
+            };
+            #[cfg(test)]
+            if latest.map_or(0, |level| level as usize) < self.stack.len() {
+                tally!(self.kb, backjumps);
+            }
+            let Some(level) = latest else {
                 self.st.count.last_clash_node = None;
                 return Ok(false);
             };
@@ -7690,6 +7904,7 @@ impl<'m> Search<'_, '_, 'm> {
             // unsatisfiable under this interface & choice epoch independently of all siblings.
             let learned_cut: Option<(u32, u32, u64, SemanticRegionKey)> = if let Some(choice) =
                 self.stack.last()
+                && !chronological
                 && choice.next == 1
                 && let Some((src, comp, iface_sig, saved_sig, saved_nom_mut)) =
                     choice.count_support_meta
@@ -7747,6 +7962,7 @@ impl<'m> Search<'_, '_, 'm> {
             if let Some(cut_alt) = learned_cut_alt {
                 choice.alts.truncate(1);
                 choice.alts.push(cut_alt);
+                tally!(self.kb, learned_cuts);
             }
             let failed = self
                 .deps
@@ -7842,15 +8058,15 @@ impl<'m> Search<'_, '_, 'm> {
         q: u32,
         n: u64,
         d0: u32,
-    ) -> Result<Option<(Vec<u32>, u32)>, Stop> {
+    ) -> Result<Option<(Leased<u32>, u32)>, Stop> {
         let target = usize::try_from(n).unwrap_or(usize::MAX).saturating_add(1);
-        let mut counted: Vec<u32> = Vec::new();
+        let mut counted = Leased::new(&self.mem);
         let mut base = d0;
         let mut seen = 0usize;
         let push_cand = |search: &mut Self,
                          y: u32,
                          e: u32,
-                         counted: &mut Vec<u32>,
+                         counted: &mut Leased<u32>,
                          base: &mut u32|
          -> Result<bool, Stop> {
             let d = if q == TOP {
@@ -7859,14 +8075,11 @@ impl<'m> Search<'_, '_, 'm> {
                 search.dep_of(y, q)
             };
             if let Some(d) = d {
-                if counted.len() == counted.capacity() {
-                    let next_cap = counted.capacity().max(4).saturating_mul(2).min(target);
-                    search
-                        .mem
-                        .room(next_cap.saturating_mul(size_of::<u32>()), search.s)?;
-                    counted.reserve_exact(next_cap - counted.len());
+                if counted.len() == counted.vec.capacity() {
+                    let next = counted.len().max(4).saturating_mul(2).min(target);
+                    counted.reserve(next - counted.len(), &mut search.mem, search.s)?;
                 }
-                counted.push(y);
+                counted.push(y, &mut search.mem, search.s)?;
                 *base = search.union(*base, e)?;
                 *base = search.union(*base, d)?;
                 if counted.len() == target {
@@ -7967,6 +8180,13 @@ impl<'m> Search<'_, '_, 'm> {
                 return Ok(first_open);
             }
         }
+        // The model has a copy of a tree node for each path to it, so the number of nodes
+        // does not bound the neighbours of a nominal, and the `NN`-rule waits for the class
+        // in a label. A name that is in no label is false, and any other class is chosen.
+        let copies = self.st.nodes[x as usize].is_nominal
+            && !matches!(self.kb.cons[q as usize], Con::Atom(_) | Con::Nom(_));
+        #[cfg(test)]
+        let copies = copies && self.kb.controls.fault != controls::Fault::LeaveUndecided;
         let n_lk = self.st.nodes[x as usize].links.len();
         for idx in 0..n_lk {
             seen += 1;
@@ -7974,8 +8194,19 @@ impl<'m> Search<'_, '_, 'm> {
                 self.tick()?;
             }
             let (y, r2, e) = self.st.nodes[x as usize].links[idx];
-            if r2 == r && !self.st.nodes[y as usize].pruned && consider(self, y, e) {
+            if r2 != r || self.st.nodes[y as usize].pruned {
+                continue;
+            }
+            if consider(self, y, e) {
                 return Ok(first_open);
+            }
+            if copies
+                && !self.st.nodes[y as usize].is_nominal
+                && !self.has(y, q)
+                && !self.has_or_disjoint(y, not)
+                && !self.is_blocked(y)?
+            {
+                return Ok(Some((y, e)));
             }
         }
         Ok(None)
@@ -7990,15 +8221,19 @@ impl<'m> Search<'_, '_, 'm> {
         n: u64,
         r: u32,
         q: u32,
-        label: &[(u32, u32)],
     ) -> Result<Option<NnCandidate>, Stop> {
         if !self.st.nodes[x as usize].is_nominal {
             return Ok(None);
         }
         // Skip if a tighter `Most(m, r, q)` (`m < n`) already exists on `x`
-        let has_tighter = label.iter().any(|&(c2, _)| {
-            matches!(self.kb.cons[c2 as usize], Con::Most(m, r2, q2) if r2 == r && q2 == q && m < n)
-        });
+        let has_tighter = self
+            .s
+            .scan_any(&self.st.nodes[x as usize].label, |&(c2, _)| {
+                Ok(matches!(
+                    self.kb.cons[c2 as usize],
+                    Con::Most(m, r2, q2) if r2 == r && q2 == q && m < n
+                ))
+            })?;
         if has_tighter {
             return Ok(None);
         }
@@ -8024,7 +8259,7 @@ impl<'m> Search<'_, '_, 'm> {
         let Some((y, ey)) = blockable_pred else {
             return Ok(None);
         };
-        let existing = self.nominal_clique(x, r, q);
+        let existing = self.nominal_clique(x, r, q)?;
         if (existing.len() as u64) < n {
             Ok(Some((y, ey, existing)))
         } else {
@@ -8035,9 +8270,11 @@ impl<'m> Search<'_, '_, 'm> {
     /// Runs deterministic at-most merges (`alts.len() <= 1`, e.g. functional properties)
     /// on `x` without branching. Returns `true` if a merge ran.
     fn most_det(&mut self, x: u32) -> Result<bool, Stop> {
-        let label = self.st.nodes[x as usize].label.clone();
         let is_nom = self.st.nodes[x as usize].is_nominal;
-        for &(c, d0) in &label {
+        // Nothing here changes the label before a rule runs and the scan returns.
+        for at in 0..self.st.nodes[x as usize].label.len() {
+            self.s.scan_step()?;
+            let (c, d0) = self.st.nodes[x as usize].label[at];
             let Con::Most(n, r, q) = self.kb.cons[c as usize] else {
                 continue;
             };
@@ -8046,7 +8283,7 @@ impl<'m> Search<'_, '_, 'm> {
             }
             self.tick()?;
             // Per HKS 2006, prioritize the `NN`-rule over `≤`-merging at the same nominal.
-            if is_nom && self.nn_applicable(x, n, r, q, &label)?.is_some() {
+            if is_nom && self.nn_applicable(x, n, r, q)?.is_some() {
                 continue;
             }
             let Some((counted, mut base)) = self.collect_most_witnesses(x, r, q, n, d0)? else {
@@ -8062,6 +8299,8 @@ impl<'m> Search<'_, '_, 'm> {
                     if pairs.is_multiple_of(32) {
                         self.tick()?;
                     }
+                    #[cfg(test)]
+                    self.kb.controls.visit(controls::Site::Pairs);
                     if let Some(d) = self.differ(a, b)? {
                         base = self.union(base, d)?;
                         continue;
@@ -8093,9 +8332,11 @@ impl<'m> Search<'_, '_, 'm> {
     /// Applies the `choose`-rule and (on nominal nodes) the HKS `NN`-rule for `x`.
     /// Returns `true` when a rule fired.
     fn most_choose_or_nn(&mut self, x: u32) -> Result<bool, Stop> {
-        let label = self.st.nodes[x as usize].label.clone();
         let is_nom = self.st.nodes[x as usize].is_nominal;
-        for &(c, d0) in &label {
+        // Nothing here changes the label before a rule runs and the scan returns.
+        for at in 0..self.st.nodes[x as usize].label.len() {
+            self.s.scan_step()?;
+            let (c, d0) = self.st.nodes[x as usize].label[at];
             let Con::Most(n, r, q) = self.kb.cons[c as usize] else {
                 continue;
             };
@@ -8117,7 +8358,7 @@ impl<'m> Search<'_, '_, 'm> {
                     return Ok(true);
                 }
             }
-            if is_nom && let Some((y, ey, existing)) = self.nn_applicable(x, n, r, q, &label)? {
+            if is_nom && let Some((y, ey, existing)) = self.nn_applicable(x, n, r, q)? {
                 if self.st.nodes[x as usize].nom_level >= MAX_NN_LEVEL {
                     return Err(Stop::Over);
                 }
@@ -8127,7 +8368,7 @@ impl<'m> Search<'_, '_, 'm> {
                 {
                     base = self.union(base, dy)?;
                 }
-                for &(a, ea) in &existing {
+                for &(a, ea) in existing.iter() {
                     base = self.union(base, ea)?;
                     if q != TOP
                         && let Some(da) = self.dep_of(a, q)
@@ -8144,14 +8385,20 @@ impl<'m> Search<'_, '_, 'm> {
                 }
                 let lo = existing.len().max(1) as u32;
                 let hi = n.min(u64::from(u32::MAX)) as u32;
-                let alts: Vec<Alt> = (lo..=hi).map(|m| Alt::NnRule(x, r, q, m)).collect();
+                drop(existing);
+                let mut alts = Leased::new(&self.mem);
+                alts.reserve((hi - lo) as usize + 1, &mut self.mem, self.s)?;
+                for m in lo..=hi {
+                    self.s.scan_step()?;
+                    alts.push(Alt::NnRule(x, r, q, m), &mut self.mem, self.s)?;
+                }
                 let base = if self.kb.counted.active {
                     self.proxy_chain_dep(x, base)?
                 } else {
                     base
                 };
                 self.push_dirty(x)?;
-                self.choose(alts, base)?;
+                self.choose_leased(alts, base)?;
                 return Ok(true);
             }
         }
@@ -8160,8 +8407,9 @@ impl<'m> Search<'_, '_, 'm> {
 
     /// Runs the standard `≤`-merge rule on a bounded `n + 1` witness subset for `x`.
     fn most_merge(&mut self, x: u32) -> Result<bool, Stop> {
-        let label = self.st.nodes[x as usize].label.clone();
-        for &(c, d0) in &label {
+        for at in 0..self.st.nodes[x as usize].label.len() {
+            self.s.scan_step()?;
+            let (c, d0) = self.st.nodes[x as usize].label[at];
             let Con::Most(n, r, q) = self.kb.cons[c as usize] else {
                 continue;
             };
@@ -8173,7 +8421,7 @@ impl<'m> Search<'_, '_, 'm> {
                 continue;
             };
             let parent = self.st.nodes[x as usize].parent;
-            let mut alts: Vec<Alt> = Vec::new();
+            let mut alts = Leased::new(&self.mem);
             let mut pairs = 0usize;
             for (i, &a) in counted.iter().enumerate() {
                 for &b in &counted[i + 1..] {
@@ -8181,19 +8429,17 @@ impl<'m> Search<'_, '_, 'm> {
                     if pairs.is_multiple_of(32) {
                         self.tick()?;
                     }
+                    #[cfg(test)]
+                    self.kb.controls.visit(controls::Site::Pairs);
                     if let Some(d) = self.differ(a, b)? {
                         base = self.union(base, d)?;
                         continue;
                     }
-                    if alts.len() == alts.capacity() {
-                        let next_cap = alts.capacity().max(4).saturating_mul(2);
-                        self.mem
-                            .room(next_cap.saturating_mul(size_of::<Alt>()), self.s)?;
-                        alts.reserve_exact(next_cap - alts.len());
-                    }
-                    alts.push(self.merge_alt(x, parent, a, b));
+                    let alt = self.merge_alt(x, parent, a, b);
+                    alts.push(alt, &mut self.mem, self.s)?;
                 }
             }
+            drop(counted);
             let base = if self.kb.counted.active {
                 self.proxy_chain_dep(x, base)?
             } else {
@@ -8203,7 +8449,7 @@ impl<'m> Search<'_, '_, 'm> {
                 return self.clash_on(x, base).map(|()| false);
             }
             self.push_dirty(x)?;
-            self.choose(alts, base)?;
+            self.choose_leased(alts, base)?;
             return Ok(true);
         }
         Ok(false)
@@ -8254,6 +8500,8 @@ impl<'m> Search<'_, '_, 'm> {
             n: usize,
         ) -> Result<bool, Stop> {
             search.tick()?;
+            #[cfg(test)]
+            search.kb.controls.visit(controls::Site::Clique);
             if taken.len() == n {
                 return Ok(true);
             }
@@ -8261,7 +8509,14 @@ impl<'m> Search<'_, '_, 'm> {
                 return Ok(false);
             }
             for (i, &y) in with.iter().enumerate() {
-                if taken.iter().all(|&t| search.differ_fast(t, y)) {
+                // A rejected candidate makes no call that would count it.
+                if i % 32 == 31 {
+                    search.tick()?;
+                }
+                if !search
+                    .s
+                    .scan_any(taken.iter(), |&t| Ok(!search.differ_fast(t, y)?))?
+                {
                     taken.push(y);
                     if pick(search, &with[i + 1..], taken, n)? {
                         return Ok(true);
@@ -8271,7 +8526,9 @@ impl<'m> Search<'_, '_, 'm> {
             }
             Ok(false)
         }
-        pick(self, with, &mut Vec::new(), n)
+        let mut taken = Leased::new(&self.mem);
+        taken.reserve(n, &mut self.mem, self.s)?;
+        pick(self, with, &mut taken.vec, n)
     }
 
     /// Checks whether `x` has `n` pairwise-distinct safe `r`-neighbours holding `q`.
@@ -8292,28 +8549,33 @@ impl<'m> Search<'_, '_, 'm> {
         };
         let is_nom = self.st.nodes[x as usize].is_nominal;
         if !is_nom {
-            let with: Vec<u32> = self
-                .neighbours(x, r)
-                .into_iter()
-                .map(|e| e.0)
-                .filter(|&y| self.has_or_disjoint(y, q))
-                .collect();
+            let ns = self.neighbours(x, r)?;
+            let mut with = Leased::new(&self.mem);
+            for &(y, _) in ns.iter() {
+                self.s.scan_step()?;
+                if self.has_or_disjoint(y, q) {
+                    with.push(y, &mut self.mem, self.s)?;
+                }
+            }
+            drop(ns);
             let ok = self.has_distinct_clique(&with, n_usize)?;
             return Ok((ok, ok));
         }
-        let mut perm: Vec<u32> = Vec::new();
-        let mut safe: Vec<u32> = Vec::new();
-        for (y, _) in self.neighbours(x, r) {
+        let mut perm = Leased::new(&self.mem);
+        let mut safe = Leased::new(&self.mem);
+        let ns = self.neighbours(x, r)?;
+        for &(y, _) in ns.iter() {
+            self.s.scan_step()?;
             if !self.has_or_disjoint(y, q) {
                 continue;
             }
             let ny = &self.st.nodes[y as usize];
             let is_perm = y == x || ny.is_nominal || ny.parent == x;
             if is_perm {
-                perm.push(y);
-                safe.push(y);
+                perm.push(y, &mut self.mem, self.s)?;
+                safe.push(y, &mut self.mem, self.s)?;
             } else if !check_blocked || !self.is_blocked(y)? {
-                safe.push(y);
+                safe.push(y, &mut self.mem, self.s)?;
             }
         }
         if self.has_distinct_clique(&perm, n_usize)? {
@@ -8446,7 +8708,8 @@ impl<'m> Search<'_, '_, 'm> {
     /// allocation IDs.
     fn blocking_map(&mut self) -> Result<HeldVec<'m, BlockState>, Stop> {
         let n = self.st.nodes.len();
-        let use_subset = self.st.nom_node.is_empty() || self.kb.counted.safe_forward_nominals;
+        let use_subset = self.blocking >= Blocking::Subset
+            && (self.st.nom_node.is_empty() || self.kb.counted.safe_forward_nominals);
         self.s
             .grow(n.checked_mul(size_of::<BlockState>()).ok_or(Stop::Over)?)?;
         let mut blocked = HeldVec::new(self.s.meter, vec![BlockState::Unblocked; n]);
@@ -8543,7 +8806,7 @@ impl<'m> Search<'_, '_, 'm> {
     }
 
     #[cfg(test)]
-    fn blocking(&mut self) -> Result<Vec<bool>, Stop> {
+    fn blocked_flags(&mut self) -> Result<Vec<bool>, Stop> {
         self.ensure_blocking()?;
         Ok(self.blocked_cache.clone())
     }
@@ -8569,6 +8832,9 @@ impl<'m> Search<'_, '_, 'm> {
             && self.same(parent, other_parent)
         {
             return true;
+        }
+        if self.blocking < Blocking::Core {
+            return false;
         }
         if !self.st.nom_node.is_empty() && !self.kb.counted.safe_forward_nominals {
             return false;
@@ -8637,6 +8903,11 @@ impl<'m> Search<'_, '_, 'm> {
                 other.parent,
             )
         };
+        #[cfg(test)]
+        if self.kb.controls.fault == controls::Fault::AnySubsetBlocks {
+            let label = &self.st.nodes[x as usize].label;
+            return Ok(label.iter().all(|&(c, _)| self.has(t, c)));
+        }
         // Two-pointer scan verifying `L(x) ⊆ L(t)` and checking all concepts of `L(t)`.
         let mut xi = 0usize;
         let mut ti = 0usize;
@@ -8848,7 +9119,8 @@ impl<'m> Search<'_, '_, 'm> {
             self.blocked_valid_len = n;
             return Ok(());
         }
-        let use_subset = self.st.nom_node.is_empty() || self.kb.counted.safe_forward_nominals;
+        let use_subset = self.blocking >= Blocking::Subset
+            && (self.st.nom_node.is_empty() || self.kb.counted.safe_forward_nominals);
         let mut blocker_steps = 0;
         for x in from as u32..n as u32 {
             if (x - from as u32).is_multiple_of(32) {
@@ -11502,9 +11774,16 @@ impl<'m> Search<'_, '_, 'm> {
     }
 
     /// Verifies at quiescence that every unblocked live node's counted plans, rows, occupied
-    /// proxy regions, anchor reps, observers, and blockers are valid before returning SAT.
-    /// Returns `Ok(true)` if certified SAT, or `Ok(false)` if work was re-queued/fired.
+    /// proxy regions, anchor reps and observers are valid.
+    /// Returns `Ok(true)` when they are, or `Ok(false)` if work was re-queued/fired.
+    #[cfg(test)]
     fn verify_count_plan(&mut self) -> Result<bool, Stop> {
+        Ok(self.verified_count_map()?.is_some())
+    }
+
+    /// Verifies the counted plans and returns the blocking map that they were read under.
+    /// `None` when a rule fired or a plan was queued again.
+    fn verified_count_map(&mut self) -> Result<Option<HeldVec<'m, BlockState>>, Stop> {
         let block_map = self.blocking_map()?;
         let n = self.st.nodes.len();
         let mut requeued = false;
@@ -11637,7 +11916,7 @@ impl<'m> Search<'_, '_, 'm> {
                 }
             }
         }
-        Ok(!requeued && !fired)
+        Ok((!requeued && !fired).then_some(block_map))
     }
 
     fn take_count_dirty(&mut self, idx: usize) -> Result<(u32, u32), Stop> {
@@ -11769,7 +12048,7 @@ impl<'m> Search<'_, '_, 'm> {
                 continue;
             }
             // Refute disjuncts contradicted by negation, disjoint groups, or DifferentIndividuals
-            let mut open: Vec<(u8, u32)> = Vec::new();
+            let mut open = Leased::new(&self.mem);
             for &d in ds.iter() {
                 if let Some(not) = self.kb.try_not(d, self.s)?
                     && let Some(e) = self.dep_of(x, not)
@@ -11823,39 +12102,42 @@ impl<'m> Search<'_, '_, 'm> {
                     } else {
                         self.kb.disjunct_cost(d)
                     };
-                    open.push((cost, d));
+                    open.push((cost, d), &mut self.mem, self.s)?;
                 }
             }
-            open.sort_unstable();
-            let alts: Vec<Alt> = open.into_iter().map(|(_, d)| Alt::Add(x, d)).collect();
+            dl_rules::sort_polled(&mut open.vec, &mut |_| self.s.scan_step())?;
+            let mut alts = Leased::new(&self.mem);
+            alts.reserve(open.len(), &mut self.mem, self.s)?;
+            for &(_, d) in open.iter() {
+                alts.push(Alt::Add(x, d), &mut self.mem, self.s)?;
+            }
+            drop(open);
             let dep = if self.kb.counted.active {
                 self.proxy_chain_dep(x, dep)?
             } else {
                 dep
             };
-            self.choose(alts, dep)?;
+            self.choose_leased(alts, dep)?;
             return Ok(false);
         }
         if self.kb.counted.has_non_counted_roles() && !self.st.dirty.is_empty() {
             let dirty_len = self.st.dirty.len();
-            self.mem
-                .room(dirty_len.saturating_mul(size_of::<u32>()), self.s)?;
-            let mut cands: Vec<u32> = Vec::with_capacity(dirty_len);
-            for &x in &self.st.dirty {
-                if !self.st.nodes[x as usize].pruned {
-                    cands.push(x);
-                }
-            }
+            let mut cands = Leased::new(&self.mem);
+            cands.reserve(dirty_len, &mut self.mem, self.s)?;
             // Per HKS 2006: apply choose / NN before `≤`-merging, prioritizing nominal
             // nodes with lower nominal levels first.
-            cands.sort_unstable_by_key(|&x| {
+            for &x in &self.st.dirty {
+                self.s.scan_step()?;
                 let n = &self.st.nodes[x as usize];
-                (!n.is_nominal, n.nom_level, x)
-            });
-            cands.dedup();
+                if !n.pruned {
+                    cands.vec.push((!n.is_nominal, n.nom_level, x));
+                }
+            }
+            dl_rules::sort_polled_keys(&mut cands.vec, &mut |_| self.s.scan_step())?;
+            cands.vec.dedup();
             // On non-nominal nodes, merge already-confirmed `n + 1` witnesses before
             // running `choose` so redundant neighbours collapse before branching.
-            for &x in &cands {
+            for &(_, _, x) in cands.iter() {
                 if !self.st.nodes[x as usize].pruned
                     && !self.st.nodes[x as usize].is_nominal
                     && self.most_merge(x)?
@@ -11863,11 +12145,12 @@ impl<'m> Search<'_, '_, 'm> {
                     return Ok(false);
                 }
             }
-            for x in cands {
+            for &(_, _, x) in cands.iter() {
                 if !self.st.nodes[x as usize].pruned && self.most_choose_or_nn(x)? {
                     return Ok(false);
                 }
             }
+            drop(cands);
             while let Some(x) = self.pop_dirty()? {
                 if !self.st.nodes[x as usize].pruned && self.most_merge(x)? {
                     return Ok(false);
@@ -12000,29 +12283,34 @@ impl<'m> Search<'_, '_, 'm> {
             // Recheck nominal `choose`/`NN` obligations after blocking settles in case a
             // previously blocked blockable predecessor became unblocked.
             if !self.st.nom_node.is_empty() {
-                let mut nom_cands: Vec<u32> = Vec::new();
+                let mut nom_cands = Leased::new(&self.mem);
                 for (idx, node) in self.st.nodes.iter().enumerate() {
+                    self.s.scan_step()?;
                     if !node.pruned && node.is_nominal && !node.links.is_empty() {
-                        if nom_cands.len() == nom_cands.capacity() {
-                            let next_cap = nom_cands.capacity().max(4).saturating_mul(2);
-                            self.mem
-                                .room(next_cap.saturating_mul(size_of::<u32>()), self.s)?;
-                            nom_cands.reserve_exact(next_cap - nom_cands.len());
-                        }
-                        nom_cands.push(idx as u32);
+                        let key = (node.nom_level, idx as u32);
+                        nom_cands.push(key, &mut self.mem, self.s)?;
                     }
                 }
-                nom_cands.sort_unstable_by_key(|&x| (self.st.nodes[x as usize].nom_level, x));
-                for x in nom_cands {
+                dl_rules::sort_polled_keys(&mut nom_cands.vec, &mut |_| self.s.scan_step())?;
+                for &(_, x) in nom_cands.iter() {
                     if self.most_choose_or_nn(x)? {
                         return Ok(false);
                     }
                 }
             }
         }
-        if self.kb.counted.active && !self.verify_count_plan()? {
+        let map = if self.kb.counted.active {
+            let Some(map) = self.verified_count_map()? else {
+                return Ok(false);
+            };
+            map
+        } else {
+            self.blocking_map()?
+        };
+        if !self.accept_completion(&map)? {
             return Ok(false);
         }
+        self.accepted = Some(map);
         Ok(true)
     }
 
@@ -12685,6 +12973,7 @@ impl Kb {
     fn ensure_complete_abox(&mut self, work: &mut usize, s: &Scratch<'_>) -> Result<(), Error> {
         if self.individuals.is_empty()
             || self.inconsistent
+            || !self.reuses_abox()
             || !matches!(self.complete_abox, CompleteAboxState::Unbuilt)
         {
             return Ok(());
@@ -12701,7 +12990,10 @@ impl Kb {
                 let st = std::mem::take(&mut search.st);
                 let live = Rc::clone(&search.mem.nodes);
                 let branched = search.next_epoch > 0;
-                Ok(Some((st, live, branched)))
+                // A plan of counted children reads more than the neighbours of its node.
+                let counted = search.kb.counted.active;
+                let checked = search.accepted.take().filter(|_| !counted);
+                Ok(Some((st, live, branched, checked)))
             }
             Ok(Some(false)) => Ok(None),
             Ok(None) | Err(Error::Memory { .. }) => Err(None),
@@ -12710,7 +13002,7 @@ impl Kb {
         drop(search);
         *work = (*work).saturating_sub(before_work - local_work);
         match outcome {
-            Ok(Some((mut st, live, branched))) => {
+            Ok(Some((mut st, live, branched, checked))) => {
                 let forbidden = s.scan_any(&st.nodes, |n| Ok(!n.forbidden_anchor_edges.is_empty()));
                 let Some(has_forbidden) = ScanStop::finish(forbidden)? else {
                     self.complete_abox = CompleteAboxState::Unavailable;
@@ -12721,12 +13013,15 @@ impl Kb {
                     self.complete_abox = CompleteAboxState::Unavailable;
                     return Ok(());
                 }
-                let bytes = snapshot_bytes::<CompleteAbox>(&st, &live);
+                let blocks = checked.as_ref().map_or(0, |map| map.len());
+                let bytes = snapshot_bytes::<CompleteAbox>(&st, &live)
+                    .saturating_add(blocks.saturating_mul(size_of::<BlockState>()));
                 match self.mem.need(bytes, s) {
                     Ok(()) => {
                         self.complete_abox = CompleteAboxState::Ready(Box::new(CompleteAbox {
                             st,
                             deterministic: !branched && !has_forbidden,
+                            checked: checked.map_or_else(Vec::new, |map| map.to_vec()),
                             _live: live,
                         }));
                     }
@@ -12740,6 +13035,8 @@ impl Kb {
             Ok(None) => {
                 self.inconsistent = true;
                 self.complete_abox = CompleteAboxState::Unavailable;
+                #[cfg(test)]
+                controls::audit_refutation(self, &[], false, None, false, s)?;
             }
             Err(None) => {
                 self.complete_abox = CompleteAboxState::Unavailable;
@@ -12754,6 +13051,7 @@ impl Kb {
     fn ensure_base_abox(&mut self, work: &mut usize, s: &Scratch<'_>) -> Result<(), Error> {
         if self.individuals.is_empty()
             || self.inconsistent
+            || !self.reuses_abox()
             || !matches!(self.base_abox, BaseAboxState::Unbuilt)
         {
             return Ok(());
@@ -12797,6 +13095,8 @@ impl Kb {
             Ok(None) => {
                 self.inconsistent = true;
                 self.base_abox = BaseAboxState::Unavailable;
+                #[cfg(test)]
+                controls::audit_refutation(self, &[], false, None, false, s)?;
             }
             Err(None) => {
                 self.base_abox = BaseAboxState::Unavailable;
@@ -12860,6 +13160,21 @@ fn disj_groups_compatible(
 }
 
 fn pseudo_mergeable(
+    a: &PseudoSummary,
+    b: &PseudoSummary,
+    kb: &Kb,
+    s: &Scratch<'_>,
+) -> Result<bool, ScanStop> {
+    tally!(kb, merges_tried);
+    let merged = summaries_merge(a, b, kb, s)?;
+    #[cfg(test)]
+    if merged {
+        tally!(kb, merges_made);
+    }
+    Ok(merged)
+}
+
+fn summaries_merge(
     a: &PseudoSummary,
     b: &PseudoSummary,
     kb: &Kb,
@@ -12929,14 +13244,29 @@ struct PseudoCache<'m> {
     /// `Some(pm)` when `¬D` is satisfiable with pseudo-model `pm`; `None` when `¬D` is UNSAT (`⊤ ⊑ D`).
     neg: FxHashMap<u32, Option<PseudoModel<'m>>>,
     tables: Held<'m>,
+    #[cfg(test)]
+    tally: Arc<controls::Tally>,
 }
 
 impl<'m> PseudoCache<'m> {
+    /// Empty tables for the tests of `kb`.
+    #[cfg_attr(not(test), allow(unused_variables, unused_mut))]
+    fn for_kb(kb: &Kb, meter: &'m Meter<'m>) -> Self {
+        let mut cache = Self::new(meter);
+        #[cfg(test)]
+        {
+            cache.tally = Arc::clone(&kb.controls.tally);
+        }
+        cache
+    }
+
     fn new(meter: &'m Meter<'m>) -> Self {
         Self {
             pos: FxHashMap::default(),
             neg: FxHashMap::default(),
             tables: Held::new(meter),
+            #[cfg(test)]
+            tally: Arc::default(),
         }
     }
 
@@ -12944,6 +13274,8 @@ impl<'m> PseudoCache<'m> {
         if self.pos.len() >= MAX_PSEUDO_MODELS || self.pos.contains_key(&a) {
             return Ok(());
         }
+        #[cfg(test)]
+        self.tally.positive_models.add(1);
         let before = self.tables.meter.mark();
         s.hash_map_insert(&mut self.pos, a, pm)?;
         self.tables.bytes += self.tables.meter.mark() - before;
@@ -12966,6 +13298,12 @@ impl<'m> PseudoCache<'m> {
         if self.neg.len() >= MAX_PSEUDO_MODELS || self.neg.contains_key(&d) {
             return Ok(());
         }
+        #[cfg(test)]
+        if sat {
+            self.tally.negative_models.add(1);
+        } else {
+            self.tally.universal_classes.add(1);
+        }
         *self.tables.map_entry(&mut self.neg, d, s)? = pm;
         Ok(())
     }
@@ -12981,6 +13319,8 @@ struct ModelCache {
     by_atom: Vec<Vec<u32>>,
     seen: FxHashSet<u64>,
     bytes: usize,
+    #[cfg(test)]
+    tally: Arc<controls::Tally>,
 }
 
 impl ModelCache {
@@ -12991,7 +13331,19 @@ impl ModelCache {
             by_atom: Vec::new(),
             seen: FxHashSet::default(),
             bytes: 0,
+            tally: Arc::default(),
         }
+    }
+
+    /// A cache for the classes of `kb`.
+    fn for_kb(kb: &Kb, s: &Scratch<'_>) -> Result<Self, Error> {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut cache = Self::with_atoms(kb.atoms.len(), s)?;
+        #[cfg(test)]
+        {
+            cache.tally = Arc::clone(&kb.controls.tally);
+        }
+        Ok(cache)
     }
 
     fn with_atoms(n_atoms: usize, s: &Scratch<'_>) -> Result<Self, Error> {
@@ -13002,6 +13354,8 @@ impl ModelCache {
             by_atom: vec![Vec::new(); n_atoms],
             seen: FxHashSet::default(),
             bytes: base,
+            #[cfg(test)]
+            tally: Arc::default(),
         })
     }
 
@@ -13041,6 +13395,8 @@ impl ModelCache {
                 break;
             }
         }
+        #[cfg(test)]
+        self.tally.harvest_hits.add(usize::from(seen));
         Ok(Some(seen))
     }
 
@@ -13083,6 +13439,8 @@ impl ModelCache {
                 }
             }
             self.labels.push(label.into());
+            #[cfg(test)]
+            self.tally.harvested.add(1);
             Ok(())
         })();
         self.bytes += s.meter.mark() - before;
@@ -13194,6 +13552,43 @@ fn run_test_ex<'m>(
     ind_assert: Option<(u32, u32)>,
     skip_abox: bool,
     atoms: &mut Vec<u32>,
+    harvest: Option<&mut ModelCache>,
+    ind_models: Option<&mut [Vec<u32>]>,
+    pseudo_out: Option<&mut Option<PseudoModel<'m>>>,
+    work: &mut usize,
+    tests: &mut usize,
+    s: &Scratch<'m>,
+) -> Result<Option<bool>, Error> {
+    let share = kb.harvests_models();
+    let verdict = run_test_once(
+        kb,
+        root,
+        with_root,
+        ind_assert,
+        skip_abox,
+        atoms,
+        harvest.filter(|_| share),
+        ind_models.filter(|_| share),
+        pseudo_out,
+        work,
+        tests,
+        s,
+    )?;
+    #[cfg(test)]
+    if verdict == Some(false) {
+        controls::audit_refutation(kb, root, with_root, ind_assert, skip_abox, s)?;
+    }
+    Ok(verdict)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_test_once<'m>(
+    kb: &mut Kb,
+    root: &[u32],
+    with_root: bool,
+    ind_assert: Option<(u32, u32)>,
+    skip_abox: bool,
+    atoms: &mut Vec<u32>,
     mut harvest: Option<&mut ModelCache>,
     mut ind_models: Option<&mut [Vec<u32>]>,
     pseudo_out: Option<&mut Option<PseudoModel<'m>>>,
@@ -13228,6 +13623,9 @@ fn run_test_ex<'m>(
             let mut local_work = witness_cap;
             let before_work = local_work;
             let mut search = Search::new(kb, s, &mut local_work);
+            if !ca.checked.is_empty() {
+                search.checked = (&ca.st.nodes, &ca.checked);
+            }
             let verdict = match search.init_from_state(&ca.st) {
                 Ok(()) => search.run_with(root, true, None, false, true),
                 Err(Stop::Over) => Ok(None),
@@ -13467,6 +13865,7 @@ fn prepare_shared_negative(
 ) -> Result<(), Error> {
     if kb.has_nominals
         || kb.counted.active
+        || !kb.merges_pseudo_models()
         || s.limits.dl_work.is_some()
         || seed.len() < 32
         || *work < (1 << 20)
@@ -13553,16 +13952,34 @@ pub(super) fn settle_par(
     s: &Scratch<'_>,
 ) -> Result<Option<(Vec<K>, usize)>, Error> {
     let mark = s.meter.mark();
+    let Some(kb) = Kb::read(module, s)? else {
+        debug_assert_eq!(s.meter.mark(), mark);
+        return Ok(None);
+    };
+    settle_kb(kb, mark, seed, top, low, rows, candidates, work, par, s)
+}
+
+/// [`settle_par`] on a module that was read after the meter stood at `mark`.
+#[allow(clippy::too_many_arguments)]
+fn settle_kb(
+    mut kb: Kb,
+    mark: usize,
+    seed: &[&Class],
+    top: bool,
+    low: &Taxonomy,
+    rows: &Closure,
+    candidates: Option<&[Option<Vec<u32>>]>,
+    work: &mut usize,
+    par: Option<&ParallelAdmit<'_>>,
+    s: &Scratch<'_>,
+) -> Result<Option<(Vec<K>, usize)>, Error> {
     if let Some(pool) = par
         && pool.threads > 1
         && seed.len() >= 16
     {
-        // Validate fragment eligibility and (if needed) ABox consistency once before fanning out.
+        // Settle (if needed) ABox consistency once before fanning out.
         let kb_charge;
-        let Some(mut probe_kb) = Kb::read(module, s)? else {
-            debug_assert_eq!(s.meter.mark(), mark);
-            return Ok(None);
-        };
+        let mut probe_kb = kb;
         let mut init_tests = 0usize;
         let mut seed_labels: Vec<Box<[u32]>> = Vec::new();
         if !probe_kb.has_nominals && !probe_kb.individuals.is_empty() && candidates.is_none() {
@@ -13753,10 +14170,6 @@ pub(super) fn settle_par(
         );
         return Ok(Some((vec, total_tests)));
     }
-    let Some(mut kb) = Kb::read(module, s)? else {
-        debug_assert_eq!(s.meter.mark(), mark);
-        return Ok(None);
-    };
     let mut held = Held::new(s.meter);
     let ordered_seed = match order_seeds(seed, low, rows, &mut held, s) {
         Ok(v) => v,
@@ -14064,12 +14477,12 @@ fn rows_of_shard(
     }
     let mut cache_guard = CacheGuard {
         meter: s.meter,
-        cache: ModelCache::with_atoms(kb.atoms.len(), s)?,
+        cache: ModelCache::for_kb(kb, s)?,
     };
     if !seed_labels.is_empty() {
         cache_guard.cache.seed_from(seed_labels, s)?;
     }
-    let mut pseudo = PseudoCache::new(s.meter);
+    let mut pseudo = PseudoCache::for_kb(kb, s.meter);
     let mut held = Held::new(s.meter);
     let mut atoms: Vec<u32> = Vec::new();
     held.reserve_vec(&mut atoms, kb.atoms.len(), s)?;
@@ -14102,7 +14515,7 @@ fn rows_of_shard(
         }
     }
     let skip_abox = !kb.has_nominals;
-    let use_pseudo = !kb.has_nominals && !kb.counted.active;
+    let use_pseudo = !kb.has_nominals && !kb.counted.active && kb.merges_pseudo_models();
     let mut local_unsat: FxHashSet<u32> = FxHashSet::default();
     let mut local_sub: FxHashSet<(u32, u32)> = FxHashSet::default();
     let total_items = usize::from(top) + seed.len();
@@ -14626,9 +15039,9 @@ fn full_of(
     }
     let mut cache_guard = CacheGuard {
         meter: s.meter,
-        cache: ModelCache::with_atoms(kb.atoms.len(), s)?,
+        cache: ModelCache::for_kb(kb, s)?,
     };
-    let mut pseudo = PseudoCache::new(s.meter);
+    let mut pseudo = PseudoCache::for_kb(kb, s.meter);
     // Step 1: consistency check + initial model harvesting (for both classes and individuals)
     let mut buffers = Held::new(s.meter);
     let mut atoms: Vec<u32> = Vec::new();
@@ -14737,7 +15150,7 @@ fn full_of(
             let mut w_atoms: Vec<u32> = Vec::new();
             let mut w_cg = CacheGuard {
                 meter: ws.meter,
-                cache: ModelCache::with_atoms(wkb.atoms.len(), ws)?,
+                cache: ModelCache::for_kb(&wkb, ws)?,
             };
             let (mut w_ind_open, mut held) = clone_candidates(ind_open_ref, ws)?;
             held.reserve_vec(&mut w_atoms, wkb.atoms.len(), ws)?;
@@ -14943,7 +15356,7 @@ fn full_of(
         return Ok(Some(FullAnswer::Consistent(out.into_vec(), tests)));
     }
     let skip_abox = !kb.has_nominals;
-    let use_pseudo = !kb.has_nominals && !kb.counted.active;
+    let use_pseudo = !kb.has_nominals && !kb.counted.active && kb.merges_pseudo_models();
     let mut proved: Vec<u32> = Vec::new();
     buffers.reserve_vec(&mut proved, kb.atoms.len(), s)?;
     let mut open: Vec<u32> = Vec::new();
@@ -15246,12 +15659,12 @@ fn full_of_classes(
     }
     let mut cache_guard = CacheGuard {
         meter: s.meter,
-        cache: ModelCache::with_atoms(kb.atoms.len(), s)?,
+        cache: ModelCache::for_kb(kb, s)?,
     };
     if !seed_labels.is_empty() {
         cache_guard.cache.seed_from(seed_labels, s)?;
     }
-    let mut pseudo = PseudoCache::new(s.meter);
+    let mut pseudo = PseudoCache::for_kb(kb, s.meter);
     let mut buffers = Held::new(s.meter);
     let mut atoms: Vec<u32> = Vec::new();
     buffers.reserve_vec(&mut atoms, kb.atoms.len(), s)?;
@@ -15260,7 +15673,7 @@ fn full_of_classes(
     let mut open: Vec<u32> = Vec::new();
     buffers.reserve_vec(&mut open, kb.atoms.len(), s)?;
     let skip_abox = !kb.has_nominals;
-    let use_pseudo = !kb.has_nominals && !kb.counted.active;
+    let use_pseudo = !kb.has_nominals && !kb.counted.active && kb.merges_pseudo_models();
     let total_real = kb.atoms.len();
     loop {
         let idx = next_cls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -16353,11 +16766,11 @@ fn batch_of<'m>(
 
     let mut cache_guard = CacheGuard {
         meter: s.meter,
-        cache: ModelCache::with_atoms(kb.atoms.len(), s)?,
+        cache: ModelCache::for_kb(kb, s)?,
     };
-    let mut pseudo = PseudoCache::new(s.meter);
+    let mut pseudo = PseudoCache::for_kb(kb, s.meter);
     let skip_abox = !kb.has_nominals;
-    let use_pseudo = !kb.has_nominals && !kb.counted.active;
+    let use_pseudo = !kb.has_nominals && !kb.counted.active && kb.merges_pseudo_models();
     let mut atoms: Vec<u32> = Vec::new();
     let mut open: Vec<u32> = Vec::new();
     let mut proved: Vec<u32> = Vec::new();
@@ -17337,6 +17750,11 @@ fn settle_full_with_mode(
 }
 
 #[cfg(test)]
+pub(super) mod controls;
+#[cfg(test)]
 mod counted_tests;
 #[cfg(test)]
 mod tests;
+mod validation;
+#[cfg(test)]
+mod verification_tests;

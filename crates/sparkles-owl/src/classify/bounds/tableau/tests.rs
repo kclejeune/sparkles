@@ -1733,7 +1733,7 @@ fn model_cache_harvest_skips_indirectly_blocked_witness() {
         let mut work = WORK;
         let mut search = Search::new(&mut kb, s, &mut work);
         assert_eq!(search.run(&[start_atom], true, None).unwrap(), Some(true));
-        let blocked = search.blocking().expect("blocking should succeed");
+        let blocked = search.blocked_flags().expect("blocking should succeed");
         let has_blocked_incomplete = search.st.nodes.iter().enumerate().any(|(i, n)| {
             !n.pruned
                 && n.merged_into == u32::MAX
@@ -1862,12 +1862,25 @@ fn high_degree_at_most_stays_bounded_and_respects_cancellation() {
 fn failed_model_harvest_does_not_leak_search_reservation() {
     // P1-7: Refusing memory or cancelling during `ModelCache::harvest` after a satisfiable
     // search must still release `search.mem` cleanly via RAII (`Drop`).
-    let body = "
-        SubClassOf(:A :B)
-        SubClassOf(:B ObjectSomeValuesFrom(:r :C))
-        SubClassOf(:C :D)
-    ";
-    let axioms = ontology(body);
+    let mut body = String::from(
+        "SubClassOf(:A :B)
+         SubClassOf(:B ObjectSomeValuesFrom(:r :C))
+         SubClassOf(:C :D)",
+    );
+    // The meter asks for nothing below its peak. There are many long labels, so that keeping
+    // them all takes more than the search and the check of its graph held for a moment.
+    let mut add = |row: std::fmt::Arguments<'_>| {
+        std::fmt::Write::write_fmt(&mut body, row).unwrap();
+    };
+    for i in 0..500 {
+        add(format_args!(" SubClassOf(:D :D{i})"));
+    }
+    for i in 0..100 {
+        add(format_args!(
+            " SubClassOf(:B ObjectSomeValuesFrom(:r :C{i})) SubClassOf(:C{i} :D)"
+        ));
+    }
+    let axioms = ontology(&body);
     let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
 
     // Case 1: memory refusal during `harvest`'s `s.grow(add)` call.
@@ -1928,7 +1941,8 @@ fn failed_model_harvest_does_not_leak_search_reservation() {
         .intern(Con::Atom(kb2.atom_of[&class("A")]), &s2)
         .unwrap();
     let mut cache = ModelCache::new();
-    let before_live = meter2.live();
+    // The module's own dictionaries may grow in a search, and they outlive it.
+    let before_live = meter2.live() - kb2.mem.reserved;
     // Allow `search_grows` plus any blocking reservation, then reject the next grow (harvest).
     fail_at.set(calls2.get() + search_grows + 1);
     let mut work2 = WORK;
@@ -1950,7 +1964,7 @@ fn failed_model_harvest_does_not_leak_search_reservation() {
     );
     cache.free(&meter2);
     assert_eq!(
-        meter2.live(),
+        meter2.live() - kb2.mem.reserved,
         before_live,
         "search reservation leaked on harvest memory error"
     );
@@ -1986,7 +2000,7 @@ fn failed_model_harvest_does_not_leak_search_reservation() {
         .intern(Con::Atom(kb3.atom_of[&class("A")]), &s3)
         .unwrap();
     let mut cache3 = ModelCache::new();
-    let before_live3 = meter3.live();
+    let before_live3 = meter3.live() - kb3.mem.reserved;
     // Flip cancel on the last search/blocking allocation so `harvest` hits `poll` -> `Cancelled`.
     trigger_at.set(calls3.get() + search_grows);
     let mut work3 = WORK;
@@ -2008,7 +2022,7 @@ fn failed_model_harvest_does_not_leak_search_reservation() {
     );
     cache3.free(&meter3);
     assert_eq!(
-        meter3.live(),
+        meter3.live() - kb3.mem.reserved,
         before_live3,
         "search reservation leaked on harvest cancellation"
     );
@@ -2909,12 +2923,13 @@ fn nonempty_polarity_scans_charge_and_poll() {
 
 #[test]
 fn lazy_blocking_preserves_a_dirty_suffix_and_removes_stale_blockers() {
-    let axioms = ontology("Declaration(Class(:A)) Declaration(Class(:B))");
+    let axioms = ontology("Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C))");
     let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
     scratch(|s| {
         let mut kb = Kb::read(&rows, s).unwrap().unwrap();
         let a = kb.intern(Con::Atom(kb.atom_of[&class("A")]), s).unwrap();
         let b = kb.intern(Con::Atom(kb.atom_of[&class("B")]), s).unwrap();
+        let c = kb.intern(Con::Atom(kb.atom_of[&class("C")]), s).unwrap();
         let mut work = WORK;
         let mut search = Search::new(&mut kb, s, &mut work);
         let root = search.node(u32::MAX).unwrap();
@@ -2940,11 +2955,30 @@ fn lazy_blocking_preserves_a_dirty_suffix_and_removes_stale_blockers() {
         assert_eq!(full[third as usize], BlockState::Direct(second));
         assert_eq!(full[child as usize], BlockState::Indirect(second));
         assert_eq!(
-            search.blocking().unwrap(),
+            search.blocked_flags().unwrap(),
             full.iter()
                 .map(|b| *b != BlockState::Unblocked)
                 .collect::<Vec<_>>()
         );
+        // A choice unblocks a node, and its undo blocks the node again. The other alternative
+        // then changes the blocker, which the prefix must read again.
+        search
+            .choose(vec![Alt::Add(third, c), Alt::Add(second, c)], 0)
+            .unwrap();
+        assert!(!search.is_blocked(third).unwrap());
+        assert!(!search.is_blocked(child).unwrap());
+        let choice = search.stack.pop().unwrap();
+        search.undo_to(&choice);
+        assert!(search.is_blocked(third).unwrap());
+        assert!(search.is_blocked(child).unwrap());
+        search.add(second, c, 0).unwrap();
+        assert_eq!(search.blocked_dirty_from, second as usize);
+        let full = search.blocking_map().unwrap();
+        let fresh: Vec<_> = full.iter().map(|b| *b != BlockState::Unblocked).collect();
+        for x in [third, child, first, second] {
+            assert_eq!(search.is_blocked(x).unwrap(), fresh[x as usize], "{x}");
+        }
+        assert_eq!(search.blocked_flags().unwrap(), fresh);
     });
 }
 

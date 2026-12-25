@@ -1141,6 +1141,19 @@
   targets of their shape. A check of such shapes is refused only when it needs more than
   the allowance.
 
+### Checks of the SROIQ(D) tableau
+
+- **A wrong "consistent" is fixed.** With an at-most restriction over a compound class at an
+  individual that an endless chain of elements refers to, the tableau could accept a graph
+  that has no model, and the classifier then reported a consistent and complete answer. The
+  tableau now decides the class at every such neighbour.
+- **Each completed graph is read as a model before it counts.** A graph that fails the check
+  makes the search go on under a stricter blocking condition or decline. The
+  [specification](docs/specs/F24-owl-classification/SPEC.md#the-module-tableau-and-its-checks)
+  describes the conditions and the tests that compare them.
+- **The merge, at-most and choose rules charge memory before they allocate**, and their
+  scans poll the deadline and the cancellation.
+
 ### Storage formats, Core Horn, Windows and workspace hygiene
 
 - **Opt-in Format 6 and Format 7 storage formats (`W3-O1b`, Readers 18–20).** Added
