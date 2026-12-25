@@ -57,6 +57,7 @@
   import { selection } from '$lib/selection.svelte';
   import { brushEdits, composeEdits, VALUES_CAP, type Brush } from '$lib/facets';
   import type { AnyEdit } from '$lib/pattern-edits';
+  import { PlanTrace } from '$lib/plan-pattern-trace.svelte';
   import { toSparql } from '$lib/rdf';
   import { lintCounts, lintSummary } from '$lib/lint-view';
   import { lintRunner } from '$lib/lint-runner';
@@ -74,6 +75,7 @@
   import { chooseRenderer, hasWebGL2, seed, type Renderer } from '$lib/overview';
   import Icon from '$components/Icon.svelte';
   import ExplainedPlan from '$components/ExplainedPlan.svelte';
+  import PlanProfile from '$components/PlanProfile.svelte';
   import PlanView from '$components/PlanView.svelte';
   import ResultMap from '$components/ResultMap.svelte';
   import Modal from '$components/Modal.svelte';
@@ -362,17 +364,29 @@
   $effect(() => save(PLAN_PATTERN_KEY, planOnPattern));
   let planSel = $state<string | null>(null);
   let planHover = $state<string | null>(null);
+  /** the operator of the element under the pointer on the pattern, lit in the tree */
+  let planPoint = $state<string | null>(null);
   /** Where a result's plan ran: its commit, or the head, and its branch. */
   function resultHeader(o: Outcome): string {
     const c = o.result?.meta.commit;
     return `${typeof c === 'number' ? `commit ${c}` : 'the head'}${o.branch ? ` on ${o.branch}` : ''}`;
   }
   /** The plan of the active tab's outcome and the text it is of, when there is one: the
-   * explanation when the Explain view is open or there is no result's plan, since an
-   * Explain keeps the result of the run before it, and else the result's. */
+   * plan of a failed query while **Explain why** is open, the explanation when the Explain
+   * view is open or there is no result's plan, since an Explain keeps the result of the run
+   * before it, and else the result's. */
   const planSource = $derived.by(() => {
     const o = outcomes[activeId];
     if (!o) return null;
+    const failed = o.error instanceof api.ApiError ? o.error.body : undefined;
+    if (o.status === 'error' && o.whyOpen && failed?.plan && o.query)
+      return {
+        kind: 'error' as const,
+        plan: failed.plan as api.PlanNode,
+        text: o.query,
+        executed: true,
+        header: `${typeof failed.commit === 'number' ? `commit ${failed.commit}` : 'the head'}${o.branch ? ` on ${o.branch}` : ''}`,
+      };
     const explained = !!(o.explain?.plan && o.explainQuery);
     const ran = !!(o.result?.meta?.plan && o.query);
     if (explained && (o.view === 'explain' || !ran))
@@ -400,13 +414,41 @@
     void planShown;
     planSel = null;
     planHover = null;
+    planPoint = null;
   });
+  // the plan's operators and the query's text (spec U04): an operator marks its patterns in the
+  // editor and lights them on the pattern, and either of them selects the operator
+  const planTrace = new PlanTrace(
+    () => planSource,
+    () => active.query,
+  );
+  /** A plan tree is on screen, or its numbers are on the pattern. */
+  const planOpen = $derived(
+    !!planSource &&
+      (planOnPattern ||
+        planSource.kind === 'error' ||
+        // an error covers the tree of the run before it
+        (outcomes[activeId]?.status !== 'error' &&
+          ['plan', 'explain'].includes(outcomes[activeId]?.view ?? ''))),
+  );
+  const planFocus = $derived(planOpen ? (planHover ?? planPoint ?? planSel) : null);
+  /** An operator chosen in the tree: its first pattern scrolls into view in the editor. */
+  function selectOperator(id: string) {
+    planSel = id;
+    const [first] = planTrace.marks(id);
+    if (first) editor?.reveal(first);
+  }
+  /** The caret moved in the editor: the operator that evaluates that place is selected. */
+  function placeInPlan(offset: number) {
+    if (planOpen && !planTrace.stale) planSel = planTrace.at(offset);
+  }
   /** Show an operator in the plan tree it comes from, the Explain view's or the Plan tab's,
    * with it selected (the phone's sheet). */
   function showInPlan(id: string, kind = planSource?.kind) {
     planSel = id;
     const o = outcomes[activeId];
-    if (o && kind) o.view = kind === 'explain' ? 'explain' : 'plan';
+    // a failed query's tree is open already, since the numbers come from it
+    if (o && kind && kind !== 'error') o.view = kind === 'explain' ? 'explain' : 'plan';
   }
 
   /** Alt+P: open the pane and focus it, or move focus back to the editor, or close it. */
@@ -3546,6 +3588,16 @@
 >
 
 <h1 class="sr-only">Query</h1>
+{#snippet planProfile()}
+  <PlanProfile
+    trace={planTrace}
+    executed={planSource?.executed ?? false}
+    shown={planFocus}
+    selected={planSel}
+    peakBytes={planSource?.kind === 'result' ? outcome?.result?.meta.memory?.peakBytes : undefined}
+  />
+{/snippet}
+
 <div class="page" style:--editor-h="{editorH}px">
   <!-- query tabs -->
   <div class="qtabs" role="tablist" aria-label="Query tabs">
@@ -4186,6 +4238,8 @@
         onrun={(e) => runKey(e, 'editor')}
         onformat={() => void formatQuery()}
         onpattern={() => void togglePattern('editor')}
+        marks={planTrace.marks(planFocus)}
+        onplace={placeInPlan}
         {completion}
       />
     </div>
@@ -4227,12 +4281,14 @@
             onredo={() => editor?.redo()}
             onescape={() => (isPhone ? (phoneTab = 'text') : editor?.focus())}
             onclose={() => (patternOpen = false)}
-            plan={planOnPattern ? planSource?.plan : null}
+            plan={planOpen ? planSource?.plan : null}
+            planNumbers={planOnPattern}
             planText={planSource?.text ?? null}
             planExecuted={planSource?.executed ?? true}
             planHeader={planSource?.header ?? null}
             planSelected={planHover ?? planSel}
             onplanselect={(id) => (planSel = id)}
+            onplanhover={(id) => (planPoint = id)}
             onshowplan={showInPlan}
             planSwitch={planSource && planSource.text === active.query
               ? { on: planOnPattern, set: (on) => (planOnPattern = on) }
@@ -4748,6 +4804,12 @@
                 error={failedBody}
                 {prefixes}
                 open
+                select={planSel}
+                light={planPoint}
+                onselectop={selectOperator}
+                onhoverop={(id) => (planHover = id)}
+                onclearop={() => (planSel = null)}
+                profile={planProfile}
               />
             </div>
           {/if}
@@ -4814,8 +4876,11 @@
                   onPattern={planOnPattern}
                   onpattern={(on) => (planOnPattern = on)}
                   select={planSel}
-                  onselectop={(id) => (planSel = id)}
+                  light={planPoint}
+                  onselectop={selectOperator}
                   onhoverop={(id) => (planHover = id)}
+                  onclearop={() => (planSel = null)}
+                  profile={planProfile}
                 />
               </div>
             </div>
@@ -5252,8 +5317,11 @@
                 onPattern={planOnPattern}
                 onpattern={outcome.query ? (on) => (planOnPattern = on) : undefined}
                 select={planSel}
-                onselectop={(id) => (planSel = id)}
+                light={planPoint}
+                onselectop={selectOperator}
                 onhoverop={(id) => (planHover = id)}
+                onclearop={() => (planSel = null)}
+                profile={planProfile}
               />
             {:else}
               <div class="empty">The server did not return a plan for this query.</div>
@@ -5272,6 +5340,7 @@
                   planHeader={resultHeader(outcome)}
                   planSelected={planHover ?? planSel}
                   onplanselect={(id) => (planSel = id)}
+                  onplanhover={(id) => (planPoint = id)}
                   onshowplan={isPhone ? (id) => showInPlan(id, 'result') : undefined}
                   planSwitch={r.meta.plan
                     ? { on: planOnPattern, set: (on) => (planOnPattern = on) }
@@ -5289,9 +5358,11 @@
                     plan={r.meta.plan}
                     {prefixes}
                     selected={planSel}
-                    lit={planSel ? new Set([planSel]) : null}
-                    onselect={(id) => (planSel = id)}
+                    lit={planPoint ? new Set([planPoint]) : planSel ? new Set([planSel]) : null}
+                    onselect={selectOperator}
                     onhover={(id) => (planHover = id)}
+                    onclear={() => (planSel = null)}
+                    footer={planProfile}
                   />
                 </div>
               {/if}

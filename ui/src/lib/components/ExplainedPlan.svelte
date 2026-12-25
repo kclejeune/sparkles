@@ -2,7 +2,7 @@
   // The plan tree with the explanation panel beside it (C18 §6.6.6). The **Explanation**
   // switch asks `/{ds}/sparql/explain` about the plan shown, so the notes and node ids
   // agree with the tree. A failed query's plan opens with the panel (**Explain why**).
-  import { onDestroy } from 'svelte';
+  import { onDestroy, type Snippet } from 'svelte';
   import type { CursorPlan, PlanNode } from '$lib/api';
   import { errorMessage } from '$lib/api';
   import {
@@ -29,8 +29,11 @@
     onPattern = undefined,
     onpattern,
     select = null,
+    light = null,
     onselectop,
     onhoverop,
+    onclearop,
+    profile,
   }: {
     /** The dataset, with `@branch` when not on `main`. */
     ds: string;
@@ -49,10 +52,16 @@
     onpattern?: (on: boolean) => void;
     /** an operator to select, chosen on the pattern */
     select?: string | null;
+    /** an operator to light up, under the pointer on the pattern */
+    light?: string | null;
     /** an operator was selected in the tree */
     onselectop?: (id: string) => void;
     /** the operator under the pointer in the tree, or null */
     onhoverop?: (id: string | null) => void;
+    /** the selection was cleared in the tree */
+    onclearop?: () => void;
+    /** the operator's profile, under the tree */
+    profile?: Snippet;
   } = $props();
 
   let shown = $state(false);
@@ -66,9 +75,9 @@
   let nodes = $state<NodeFacts[]>([]);
   let shownNotes = $state(12);
   let selected = $state<string | null>(null);
-  // an operator chosen on the pattern is selected here too
+  // an operator chosen on the pattern or in the editor is selected here too, or cleared
   $effect.pre(() => {
-    if (select) selected = select;
+    selected = select;
   });
   let hovered = $state<string | null>(null);
   let lit = $state<Set<string> | null>(null);
@@ -130,7 +139,12 @@
       {prefixes}
       {selected}
       marks={shown ? marks : undefined}
-      {lit}
+      lit={lit ?? (light ? new Set([light]) : null)}
+      footer={profile}
+      onclear={() => {
+        selected = null;
+        onclearop?.();
+      }}
       onhover={(id) => {
         hovered = id;
         onhoverop?.(id);
@@ -174,6 +188,7 @@
       onselect={(id) => {
         selected = null;
         queueMicrotask(() => (selected = id));
+        onselectop?.(id);
       }}
       onlight={(ids) => (lit = ids ? new Set(ids) : null)}
     />

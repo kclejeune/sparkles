@@ -350,6 +350,9 @@
           : null,
       });
     } else delete wrap.dataset.overlay;
+    // the elements of an operator light up without the numbers too
+    if (lit) wrap.dataset.lit = JSON.stringify(lit);
+    else delete wrap.dataset.lit;
     const pos: Record<string, [number, number]> = {};
     cy.nodes()
       .not(':parent')
@@ -637,7 +640,7 @@
 
   // an operator chosen in the plan lights its elements, and the rest fade
   $effect(() => {
-    const on = lit && overlay ? new Set(lit) : null;
+    const on = lit ? new Set(lit) : null;
     void drawing;
     if (!cy) return;
     cy.batch(() => {

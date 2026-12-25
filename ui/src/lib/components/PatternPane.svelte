@@ -132,11 +132,13 @@
     onclose,
     debounce = 150,
     plan = null,
+    planNumbers = true,
     planText = null,
     planExecuted = true,
     planHeader = null,
     planSelected = null,
     onplanselect,
+    onplanhover,
     onshowplan,
     planSwitch = null,
     onopen,
@@ -162,8 +164,10 @@
     onescape?: () => void;
     onclose?: () => void;
     debounce?: number;
-    /** the plan to draw on the pattern (spec U04 §11), when **Plan on pattern** is on */
+    /** the plan of the query (spec U04 §11), whose operators light their elements up */
     plan?: PlanNode | CursorPlan | null;
+    /** draw the plan's numbers too: **Plan on pattern** is on */
+    planNumbers?: boolean;
     /** the query text the plan is of: the overlay shows only while the pane draws it */
     planText?: string | null;
     /** the plan ran, so it has actual rows and times */
@@ -174,6 +178,8 @@
     planSelected?: string | null;
     /** an element was chosen whose operator the plan tree should select */
     onplanselect?: (id: string) => void;
+    /** the operator of the element under the pointer or the focus, or null */
+    onplanhover?: (id: string | null) => void;
     /** show this operator in the plan tree (the phone's sheet) */
     onshowplan?: (id: string) => void;
     /** the shared **Plan on pattern** switch, shown in the header when a plan exists */
@@ -257,7 +263,7 @@
   let notDrawnOpen = $state(false);
 
   /** The plan matched with the drawing, when the pane draws the text the plan is of. */
-  const planMatch = $derived.by<Overlay | null>(() => {
+  const planLinked = $derived.by<Overlay | null>(() => {
     if (!plan || planText == null || !answer || !drawn || error || planText !== drawnText)
       return null;
     try {
@@ -266,8 +272,12 @@
       return null;
     }
   });
+  /** The match when its numbers are drawn, and not only its highlights. */
+  const planMatch = $derived(planNumbers ? planLinked : null);
   /** A plan is given but the text differs from the one that ran (A19). */
-  const planStale = $derived(!!plan && planText != null && !!drawn && planText !== drawnText);
+  const planStale = $derived(
+    planNumbers && !!plan && planText != null && !!drawn && planText !== drawnText,
+  );
 
   /** The elements an operator's subtree reads: edges, their ends, chips, classes and joins. */
   function elementsUnder(m: Overlay, opId: string): string[] {
@@ -389,11 +399,13 @@
   /** What lights up: the edges below a hovered or focused join badge, else the elements of
    * the operator selected in the plan tree. */
   const planLit = $derived.by<string[] | null>(() => {
-    const m = planMatch;
+    const m = planLinked;
     if (!m) return null;
-    const onNode = hovered
-      ? m.joins.filter((j) => j.drawnVars.some((v) => `v:${v}` === hovered))
-      : [];
+    // without the numbers there is no badge to hover
+    const onNode =
+      planMatch && hovered
+        ? m.joins.filter((j) => j.drawnVars.some((v) => `v:${v}` === hovered))
+        : [];
     // the badge `J` is on, else every join on the node under the pointer
     const active = onNode.filter((j) => j.op.id === activeJoin);
     const hoverJoins = active.length ? active : onNode;
@@ -1002,12 +1014,23 @@
     selected = el;
     selectedJoin = el && 'node' in el ? activeJoin : null;
     intent = null;
-    const m = planMatch;
+    const m = planLinked;
     if (m && el) {
       const id = opOf(m, el);
       if (id) onplanselect?.(id);
     }
   }
+
+  /** Tell the page which operator the element under the pointer or the focus stands for. */
+  function hover(id: string | null) {
+    hovered = id;
+    const m = planLinked;
+    if (!onplanhover) return;
+    const edge = id ? shown?.edges.find((x) => x.id === id) : undefined;
+    const node = id ? shown?.nodes.find((x) => x.id === id) : undefined;
+    onplanhover(m && edge ? opOf(m, { edge }) : m && node ? opOf(m, { node }) : null);
+  }
+  onDestroy(() => onplanhover?.(null));
 
   function startTapEdge() {
     closeForms();
@@ -1568,7 +1591,7 @@
             onkey={key}
             overlay={canvasOverlay}
             lit={planLit}
-            onhover={(id) => (hovered = id)}
+            onhover={hover}
             onjoin={(op) => (activeJoin = op)}
           />
           {#if selected}
@@ -1614,7 +1637,10 @@
               'edge' in row
                 ? canvasOverlay?.edges[row.edge.id]?.spoken
                 : canvasOverlay?.nodes[row.node.id]?.spoken}
-            <li class:locked={'node' in row && !!row.node.locked}>
+            <li
+              class:locked={'node' in row && !!row.node.locked}
+              class:lit={planLit?.includes('node' in row ? row.node.id : row.edge.id)}
+            >
               <span class="desc">{describe(row, shown)}{said ? `, ${said}` : ''}</span>
               {#if triple && canEdit}
                 <button class="btn sm" onclick={() => apply({ kind: 'optional', edge })}
@@ -1785,6 +1811,10 @@
     align-items: center;
     gap: 6px;
     padding: 3px 0;
+  }
+  .plist li.lit {
+    background: color-mix(in srgb, var(--spark) 18%, transparent);
+    box-shadow: inset 0 -1px 0 var(--spark);
   }
   .plist li.locked .desc {
     font-family: var(--font-mono);

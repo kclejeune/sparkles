@@ -28,6 +28,8 @@
   import { minimalChange } from '$lib/fmt-edit';
   import { editorTheme } from '$lib/editor-theme';
   import { lintView, setLintDiagnostics } from '$lib/lint-view';
+  import type { Range } from '$lib/pattern';
+  import { planMarkField, planMarks, setPlanMarks } from '$lib/plan-pattern-marks';
   import { highlightError, sparql, type CompletionData } from '$lib/sparql-lang';
 
   let {
@@ -37,6 +39,8 @@
     onrun,
     onformat,
     onpattern,
+    marks = [],
+    onplace,
     completion,
     placeholder = 'SELECT * WHERE { ?s ?p ?o } LIMIT 100',
   }: {
@@ -49,6 +53,10 @@
     onrun: (event: KeyboardEvent) => void;
     /** Format the document (Shift+Alt+F). */
     onformat?: () => void;
+    /** The ranges of `value` that the operator chosen in the plan evaluates. */
+    marks?: Range[];
+    /** The caret was moved by the pointer or the keyboard, without a selection. */
+    onplace?: (offset: number) => void;
     completion: CompletionData;
     placeholder?: string;
   } = $props();
@@ -107,6 +115,7 @@
       ]),
       sparql(completion),
       lintView(),
+      planMarks(),
       EditorView.contentAttributes.of({ 'aria-label': 'SPARQL query', spellcheck: 'false' }),
       EditorView.theme({
         '&': { fontSize: 'var(--fs)' },
@@ -117,6 +126,12 @@
       editorTheme,
       EditorView.updateListener.of((u) => {
         if (u.docChanged) onchange(u.state.doc.toString());
+        else if (
+          u.selectionSet &&
+          u.state.selection.main.empty &&
+          u.transactions.some((t) => t.isUserEvent('select'))
+        )
+          onplace?.(u.state.selection.main.head);
       }),
     ];
   }
@@ -148,6 +163,26 @@
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: v } });
     }
   });
+
+  // after the swap above, so the marks go to the document they are of
+  $effect(() => {
+    void docId;
+    void value;
+    if (!view || (!marks.length && !view.state.field(planMarkField).size)) return;
+    view.dispatch({ effects: setPlanMarks.of(marks) });
+  });
+
+  /** Scroll the line of a range into view in the editor alone: CodeMirror's own effect
+   * scrolls the page too, away from the plan the range was chosen in. */
+  export function reveal(r: Range) {
+    if (!view || r.to > view.state.doc.length) return;
+    const line = view.lineBlockAt(r.from);
+    const el = view.scrollDOM;
+    const top = line.top + view.documentPadding.top;
+    const bottom = line.bottom + view.documentPadding.top;
+    if (top < el.scrollTop) el.scrollTop = top;
+    else if (bottom > el.scrollTop + el.clientHeight) el.scrollTop = bottom - el.clientHeight;
+  }
 
   export function showError(line?: number, column?: number) {
     if (view) highlightError(view, line, column);
