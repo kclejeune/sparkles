@@ -760,8 +760,14 @@ def main(argv: list[str] | None = None) -> int:
         common.log(f"[dry-run] params_url={LDBC_PARAMS_URL}")
         common.log(f"[dry-run] interactive_templates={LDBC_INTERACTIVE_RAW}/ (21 queries) + 10 BI SPARQL queries")
         return run_action(args, sf, workdir)
-    if args.action in ("clean", "verify") and not workdir.exists():
-        return run_action(args, sf, workdir)
+    if not workdir.exists():
+        # Neither action creates the directory to lock it. A fetch can create it from here
+        # on, so clean must not look at it again, while verify only reads.
+        if args.action == "clean":
+            common.log(f"clean: {workdir} does not exist")
+            return 0
+        if args.action == "verify":
+            return run_action(args, sf, workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     try:
         # held over the download, the conversion and the run, which all share the directory

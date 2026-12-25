@@ -126,6 +126,11 @@ time.sleep(60)
 class Signals(unittest.TestCase):
     """SIGTERM and SIGHUP end the block like an exception."""
 
+    def setUp(self):
+        # a runner under nohup ignores SIGHUP, which the block would leave ignored
+        for number in scratch_server.SIGNALS:
+            self.addCleanup(signal.signal, number, signal.signal(number, signal.SIG_DFL))
+
     def handlers(self):
         return [signal.getsignal(n) for n in scratch_server.SIGNALS]
 

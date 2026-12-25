@@ -1156,6 +1156,14 @@ class LdbcRowCap(unittest.TestCase):
             self.assertEqual(ldbc_snb.main(["all", "--sf", "1", "--workdir", str(self.root)]), 0)
         self.assertEqual(busy, [True])
 
+    def test_clean_of_an_absent_directory_touches_nothing(self):
+        absent = self.root / "absent"
+        with mock.patch.object(ldbc_snb, "run_action") as action, mock.patch.object(common, "clean_workdir") as clean:
+            self.assertEqual(ldbc_snb.main(["clean", "--sf", "1", "--workdir", str(absent)]), 0)
+        action.assert_not_called()
+        clean.assert_not_called()
+        self.assertFalse(absent.exists())
+
     def test_run_refuses_another_cap_and_records_its_own(self):
         self.out = self.root / "data" / "ldbc-sf1.nt.zst"
         self.params = self.root / "data" / "ldbc-sf1.sample-params.json"
