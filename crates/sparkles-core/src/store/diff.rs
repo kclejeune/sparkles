@@ -5754,11 +5754,21 @@ mod tests {
     }
 
     fn open_diff_store(root: &std::path::Path) -> Store {
+        open_diff_store_with(root, StoreOptions::default())
+    }
+
+    /// [`open_diff_store`] whose compactions renumber the vocabulary and drop the terms no
+    /// quad uses any more, which a `partitioned` compaction does not.
+    fn open_flat_diff_store(root: &std::path::Path) -> Store {
+        open_diff_store_with(root, crate::store::flat_options())
+    }
+
+    fn open_diff_store_with(root: &std::path::Path, options: StoreOptions) -> Store {
         let store = Store::open(
             root,
             StoreOptions {
                 bulk_threshold: 100_000,
-                ..Default::default()
+                ..options
             },
         )
         .unwrap();
@@ -5775,7 +5785,7 @@ mod tests {
     #[test]
     fn streaming_diff_matches_selective_base_to_base_shifted_vocab_and_inline() {
         let dir = tempfile::tempdir().unwrap();
-        let store = open_diff_store(&dir.path().join("db"));
+        let store = open_flat_diff_store(&dir.path().join("db"));
 
         // Generation 1: mix of IRIs, inline literals (int/double/bool/decimal/date),
         // non-canonical vocab literals, blank nodes, and named graphs.
@@ -7687,7 +7697,7 @@ mod tests {
         // probing `b` and `u2_probe_mode` probing `a`) must execute controlled point lookups
         // (`contains_prepared`) with live cancellation and pre-decode memory admission.
         let dir = tempfile::tempdir().unwrap();
-        let store = open_diff_store(&dir.path().join("db"));
+        let store = open_flat_diff_store(&dir.path().join("db"));
 
         // Seed 2,500 base rows (> SEG_ROWS = 2,048) with `<urn:probe:moved_p>` in Gen 1 so
         // `sa.perm(Perm::Spo)` has a full segment workspace (~107 KiB) to decode cold.
