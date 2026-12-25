@@ -388,6 +388,35 @@ describe('the SPARQL of a source', () => {
     ]);
   });
 
+  it('leaves a derivation that crosses graphs unknown', () => {
+    const verdict = (...graphs: string[]) => {
+      const found = rows(loaded(graphs.join('\n')), sourceFactsQuery('urn:one'));
+      const row = found.find(
+        (r) => r.get('o')!.value === 'urn:chain' && r.get('g')!.value === 'urn:m',
+      )!;
+      return ['supported', 'elsewhere', 'independent'].map((v) => row.get(v)!.value).join(' ');
+    };
+    const m = (...more: string[]) =>
+      `GRAPH <urn:m> { ${cited('base', 'base', '<urn:one>')}
+        ${cited('b1', 'chain', '<urn:one>')} ${more.join(' ')} }`;
+    const b2 = cited('b2', 'chain', '<urn:a2>');
+    const a2 = cited('a2', 'rests', '<urn:base>');
+    // b2 in m, a2 in n and base in m
+    expect(verdict(m(b2), `GRAPH <urn:n> { ${a2} }`)).toBe('true false false');
+    // the step out of the graph comes later in the chain
+    const later = cited('a2', 'rests', '<urn:a3>');
+    const a3 = cited('a3', 'later', '<urn:base>');
+    expect(verdict(m(b2, later), `GRAPH <urn:n> { ${a3} }`)).toBe('true false false');
+    // the derivation of a copy in another graph crosses back
+    expect(verdict(m(a2), `GRAPH <urn:n> { ${b2} }`)).toBe('false true false');
+    // other support that stays in the graph and avoids the source still counts
+    const b3 = cited('b3', 'chain', '<urn:two>');
+    expect(verdict(m(b2, b3), `GRAPH <urn:n> { ${a2} }`)).toBe('true false true');
+    // a citation of a document in another graph is no derivation
+    const doc = `GRAPH <urn:n> { <urn:b3> prov:wasDerivedFrom <urn:three> }`;
+    expect(verdict(m(b3), doc)).toBe('true false true');
+  });
+
   it('lists the facts of a graph and the copies that remain', () => {
     const s = loaded(`
       GRAPH <urn:g1> { <urn:a> <urn:p> <urn:b>, <urn:c> }

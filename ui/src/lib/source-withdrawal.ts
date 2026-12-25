@@ -178,6 +178,14 @@ const rests = (v: string, source: string, path: string) => `?${v} ${path} ?${v}B
       ${solely(`${v}Base`, source)}
       ${live(`${v}Base`)}
     }`;
+/**
+ * A reifier whose derivation continues in a graph other than `graph`. A property path stays
+ * in one graph, so where such a derivation ends is not known.
+ */
+const leaves = (v: string, graph: string) => `?${v} prov:wasDerivedFrom* ?${v}Via .
+    { ${anywhere(`?${v}Via prov:wasDerivedFrom ?${v}Away`, `${v}Away`)} }
+    FILTER(!BOUND(?${v}AwayG) || ?${v}AwayG != ${graph})
+    { ${anywhere(`?${v}Away rdf:reifies ?${v}AwayFact`, `${v}AwayFact`)} }`;
 
 /**
  * The update that withdraws a target. A named graph is dropped. A source keeps its records:
@@ -248,7 +256,7 @@ LIMIT ${FACT_LIMIT + 1}`;
 /**
  * The current facts that cite a source, and what else supports each one. A copy in another
  * graph counts only when the withdrawal does not delete it too. `independent` tells whether
- * something that remains is not itself derived from a withdrawn fact. It is asked for each
+ * something that remains is known not to derive from a withdrawn fact. It is asked for each
  * fact, since the list of resting facts is cut.
  */
 export function sourceFactsQuery(iri: string): string {
@@ -257,11 +265,14 @@ export function sourceFactsQuery(iri: string): string {
         !EXISTS { GRAPH ?h { ?q rdf:reifies <<( ?s ?p ?o )>> . ${solely('q', source)} ${live('q')} } }
         || EXISTS { GRAPH ?h { ${otherSupport(source)} } }
       )`;
-  const independent = `${otherSupport(source)} FILTER NOT EXISTS { ${rests('k', source, 'prov:wasDerivedFrom+')} }`;
+  const independent = (graph: string) => `${otherSupport(source)}
+    FILTER NOT EXISTS { ${rests('k', source, 'prov:wasDerivedFrom+')} }
+    FILTER NOT EXISTS { ${leaves('k', graph)} }`;
   const standsAlone = `${stands}
       FILTER(
         !EXISTS { GRAPH ?h { ?x rdf:reifies <<( ?s ?p ?o )>> . ${live('x')} ${rests('x', source, 'prov:wasDerivedFrom+')} } }
-        || EXISTS { GRAPH ?h { ${independent} } }
+        && !EXISTS { GRAPH ?h { ?x rdf:reifies <<( ?s ?p ?o )>> . ${live('x')} ${leaves('x', '?h')} } }
+        || EXISTS { GRAPH ?h { ${independent('?h')} } }
       )`;
   return `${PREFIXES}SELECT DISTINCT ?g ?s ?p ?o ?supported ?elsewhere ?independent
 WHERE {
@@ -273,7 +284,7 @@ WHERE {
   }
   BIND(EXISTS { GRAPH ?g { ${otherSupport(source)} } } AS ?supported)
   BIND(${elsewhere('?g', stands)} AS ?elsewhere)
-  BIND(EXISTS { GRAPH ?g { ${independent} } } || ${elsewhere('?g', standsAlone)} AS ?independent)
+  BIND(EXISTS { GRAPH ?g { ${independent('?g')} } } || ${elsewhere('?g', standsAlone)} AS ?independent)
 }
 LIMIT ${FACT_LIMIT + 1}`;
 }
@@ -560,7 +571,7 @@ async function sourceFacts(ds: string, iri: string, removed: number, signal: Abo
       !supported && !isTrue(row.elsewhere)
         ? ['lost', 'Only this source supports it.']
         : !isTrue(row.independent)
-          ? ['unknown', 'It stays recorded, but what remains derives from a withdrawn fact.']
+          ? ['unknown', 'It stays recorded, but what remains may derive from a withdrawn fact.']
           : supported
             ? ['survives', 'Another source supports it.']
             : ['survives', 'A copy in another graph remains.'];
