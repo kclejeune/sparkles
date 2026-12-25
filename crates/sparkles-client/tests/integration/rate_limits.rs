@@ -14,11 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 type Fields = &'static [(&'static str, &'static str)];
+/// A status, its extra header fields and the body.
+type Reply = (u16, Fields, &'static str);
 
 /// Replies in order, then success for every further request.
 #[derive(Clone)]
 struct Mock {
-    replies: Arc<Mutex<VecDeque<(u16, Fields, &'static str)>>>,
+    replies: Arc<Mutex<VecDeque<Reply>>>,
     seen: Arc<Mutex<Vec<Instant>>>,
 }
 
@@ -51,7 +53,7 @@ async fn handle(State(mock): State<Mock>) -> Response {
     response.body(Body::from(body)).unwrap()
 }
 
-async fn start(replies: Vec<(u16, Fields, &'static str)>) -> (String, Mock) {
+async fn start(replies: Vec<Reply>) -> (String, Mock) {
     let mock = Mock {
         replies: Arc::new(Mutex::new(replies.into())),
         seen: Arc::default(),
@@ -190,7 +192,7 @@ async fn deadlines_cancellation_and_no_retry_end_the_wait() {
 #[tokio::test]
 async fn a_write_is_repeated_only_after_the_limiter_refused_it() {
     // A fixed reply after the retry ends the call, so the receipt does not matter.
-    const STOP: (u16, Fields, &str) = (400, &[], r#"{"error":"stop"}"#);
+    const STOP: Reply = (400, &[], r#"{"error":"stop"}"#);
     let update = "INSERT DATA { <urn:a> <urn:p> 1 }";
 
     let (base, mock) = start(vec![(429, ONE_SECOND, LIMITER), STOP]).await;
@@ -247,7 +249,7 @@ async fn a_write_is_repeated_only_after_the_limiter_refused_it() {
 #[tokio::test]
 async fn a_preauth_refusal_counts_only_for_an_operation_under_the_policy() {
     const PREAUTH: &str = r#"{"error":"too many failed authentications: retry in 1 s","limitClass":"preauth","reason":"failures","retryAfterSeconds":1}"#;
-    const STOP: (u16, Fields, &str) = (400, &[], r#"{"error":"stop"}"#);
+    const STOP: Reply = (400, &[], r#"{"error":"stop"}"#);
     let update = "INSERT DATA { <urn:a> <urn:p> 1 }";
 
     let (base, mock) = start(vec![(429, ONE_SECOND, PREAUTH), STOP]).await;
