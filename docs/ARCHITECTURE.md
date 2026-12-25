@@ -6,9 +6,9 @@ description: Sparkles crate boundaries, QLever-style columnar storage, MVCC comm
 
 Embedded applications and HTTP clients execute through the same Rust query engine against a single MVCC snapshot. The server applies caller grants before entering the engine, while concurrent writers publish new versions without blocking in-flight readers.
 
-![Embedded applications and the server use the same query engine over versioned RDF](images/architecture-overview.svg)
+![Sparkles layered architecture: HTTP/Fuseki API, CLI and Editor Tools, Embedded Bindings, and MCP Server pass through engine-enforced access views and budgets into Reasoning and Validation, Query and Update Engine, and Search Graph and AI over QLever-style columnar indexes, 64-bit term dictionary, and MVCC storage](images/architecture-layered.svg)
 
-[Full-size diagram](images/architecture-overview.svg) · [Libraries and clients](integrations/README.md) · [Features](FEATURES.md) · [HTTP API](API.md) · [Design specs](specs/README.md) · [Optimizations](internals/OPTIMIZATIONS.md) · [Benchmarks](BENCHMARKS.md)
+[Full-size diagram](images/architecture-layered.svg) · [Libraries and clients](integrations/README.md) · [Features](FEATURES.md) · [HTTP API](API.md) · [Design specs](specs/README.md) · [Optimizations](internals/OPTIMIZATIONS.md) · [Benchmarks](BENCHMARKS.md)
 
 | Layer | Primary crates | Responsibility |
 |---|---|---|
