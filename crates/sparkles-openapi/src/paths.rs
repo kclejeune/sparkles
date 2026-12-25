@@ -102,9 +102,18 @@ pub(super) fn read_receipt_header() -> J {
     )
 }
 
+/// The request header that asks a query to report its operators while it runs.
+pub(super) fn progress_header(o: Op) -> Op {
+    o.header(
+        "Sparkles-Progress",
+        boolean(),
+        "`true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`.",
+    )
+}
+
 /// The parameters of a SPARQL query beyond `query`.
 fn query_params(o: Op) -> Op {
-    o.q_bool("rdfs", "Set false to omit RDFS on read, including DESCRIBE results.").q_str("provenance","Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.").params(&[
+    progress_header(o).q_bool("rdfs", "Set false to omit RDFS on read, including DESCRIBE results.").q_str("provenance","Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.").params(&[
         "defaultGraphUri",
         "namedGraphUri",
         "format",

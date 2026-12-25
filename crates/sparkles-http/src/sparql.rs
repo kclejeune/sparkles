@@ -312,6 +312,7 @@ async fn run_query_text(
     bindings: sparkles::stored::Bindings,
 ) -> ApiResult {
     let io = io_profile(&params, &p)?;
+    let progress = running::requested(&headers)?;
     let requested = match params.get("execution") {
         None => None,
         Some("auto") => Some(sparkles::sparql::ExecutionMode::Auto),
@@ -364,6 +365,8 @@ async fn run_query_text(
         .and_then(|h| h.to_str().ok())
         .map(str::to_owned)
         .unwrap_or_else(sparkles_runtime::obs::new_request_id);
+    // set after the options of nested in-process calls were made from these
+    opts.progress = progress;
     let _cancel_on_drop = st.running.register(&p, &ds, id, _cancel_on_drop, &mut opts);
     let query_id = header::HeaderValue::from_str(_cancel_on_drop.id())
         .expect("validated request or server-generated query id");
@@ -403,7 +406,9 @@ async fn run_query_text(
     // Only the Sparkles formats carry the plan, in the answer or in the body of an error.
     // Any other answer leaves out the plan's patterns, which a plain query would
     // otherwise name for nobody (item 180).
-    opts.no_plan_patterns = sfmt != SolutionsFormat::Sparkles && !native_graph;
+    // The progress of a watched query shows its plan too.
+    opts.no_plan_patterns =
+        sfmt != SolutionsFormat::Sparkles && !native_graph && opts.progress.is_none();
     // Automatic execution streams every query from its cursor and commits the response
     // once the body is known or outgrows the response buffer.
     let execution = sparkles::sparql::choose_execution(&sparkles::sparql::Consumer {
@@ -512,6 +517,8 @@ async fn run_query_text(
     };
     #[cfg(not(test))]
     let force_pool = false;
+    // a query in place would hold the thread that its progress is read on
+    let force_pool = force_pool || opts.progress.is_some();
     let auto_req = cursor::AutoRequest {
         timeouts: stream_timeouts(&st),
         query: query.text,

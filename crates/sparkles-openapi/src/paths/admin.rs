@@ -3,7 +3,7 @@
 
 use super::{
     DELETE, GET, POST, PUT, RDF, analysis_params, binary, commit_headers, license_task, media,
-    query_results, text, write_errors, write_params,
+    progress_header, query_results, text, write_errors, write_params,
 };
 use crate::builders::*;
 use crate::{Op, Paths, op, sref};
@@ -644,9 +644,14 @@ pub(super) fn admin(p: &mut Paths) {
             .ok_inline("Active queries.", sref_array("RunningQuery"));
 
         GET "/$/running/{id}" => "getRunningQuery", "Inspect a running query"
+            .doc("One active query of the caller, or of anyone for a server administrator. A query that was sent with `Sparkles-Progress: true` also has its plan, the counts of its operators and the operators that take the most time, and stays readable for 60 seconds after its end with `state: \"ended\"`. `Accept: text/event-stream` follows such a query. A `plan` event holds the planned tree, a `progress` event every 250 ms holds the operators that changed, and an `end` event holds the outcome, every operator and the executed plan. An `error` event with code `access-changed` ends the stream of a caller who lost access. The stream waits up to 5 seconds for a query that has not arrived, and answers `409` with code `no-progress` for a query without the header.")
+            .see("live-query-progress")
             .q_str("principal", "Disambiguate an id reused by several principals.")
             .q_str("registration", "Select one registration from the list, including across scopes of one principal.")
-            .ok("The active query.", "RunningQuery")
+            .resp("200", "The query, or its events.", Some(media_content([
+                ("application/json", sref("RunningQuery")),
+                ("text/event-stream", string()),
+            ])))
             .errors(&[404, 409]);
 
         DELETE "/$/running/{id}" => "cancelRunningQuery", "Cancel a running query"
@@ -819,6 +824,7 @@ pub(super) fn queries(p: &mut Paths) {
             .q_int("version", "Run an older version.")
             .hdr_str("Sparkles-Query-Digest", "Run only the saved read with this digest. A mismatch or an update returns 412.")
             .hdr_str("Sparkles-Query-Owner", "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.");
+        o = progress_header(o);
         let ver_hdr = hdr("The version run.", int());
         if m == POST {
             o = write_params(o)

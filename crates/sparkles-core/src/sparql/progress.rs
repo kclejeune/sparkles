@@ -155,8 +155,9 @@ pub struct ProgressSnapshot {
     pub hotspots: Vec<Hotspot>,
     /// The solutions or triples handed to the consumer.
     pub rows_sent: u64,
+    /// The part of the query's memory that the operators hold.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub memory_bytes: Option<u64>,
+    pub operator_memory_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spilled_bytes: Option<u64>,
     /// The time since the query started, and once it has ended the time it took.
@@ -737,7 +738,9 @@ impl Live {
             nodes,
             hotspots,
             rows_sent: self.rows_sent,
-            memory_bytes: shown(self.nodes.iter().map(|n| n.memory).sum::<i64>().max(0) as u64),
+            operator_memory_bytes: shown(
+                self.nodes.iter().map(|n| n.memory).sum::<i64>().max(0) as u64
+            ),
             spilled_bytes: shown(self.nodes.iter().map(|n| n.spilled).sum()),
             elapsed_ms: now.saturating_duration_since(started).as_millis() as u64,
             outcome: self.outcome,

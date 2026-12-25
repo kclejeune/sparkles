@@ -146,7 +146,29 @@ fn history(put: &mut dyn FnMut(&str, J)) {
 // ---------------------------------------------------------- stored queries --
 
 fn queries(put: &mut dyn FnMut(&str, J)) {
-    put_obj! { put, "RunningQuery", "One active query.", "datasets-admin" => {
+    put_obj! { put, "OperatorProgress", "What one operator of a query has done so far.", "live-query-progress" => {
+        *"id": string() => "The operator's path in the plan, such as `0.1.2`.",
+        *"state": string_enum(&["waiting", "running", "done", "skipped"]),
+        *"rows": int() => "The rows it has produced.",
+        *"batches": int() => "The batches it has handed to its parent.",
+        "startedMs": num() => "When it was first asked for a row, since the query started.",
+        *"selfMs": num() => "The time spent in the operator itself.",
+        *"totalMs": num() => "The time spent in the operator and those below it.",
+        "cpuMs": num() => "The processor time of the thread that ran the operator itself.",
+        "memoryBytes": int() => "The query memory it holds.",
+        "memoryPeakBytes": int(),
+        "spilledBytes": int() => "The bytes it wrote to spill files.",
+        "fraction": num() => "How much of its index range a scan has read, from 0 to 1.",
+        "overEstimate": num() => "How many times its estimate its rows are, once that is 10.",
+    }};
+    put_obj! { put, "QueryHotspot", "An operator that takes a large part of a query's time.", "live-query-progress" => {
+        *"id": string(),
+        *"operator": string(),
+        *"selfMs": num(),
+        *"share": num() => "Its part of the time of all operators so far, from 0 to 1.",
+        *"hot": boolean() => "Whether the share is over one half.",
+    }};
+    put_obj! { put, "RunningQuery", "One active query. The members from `plan` on belong to a query that was sent with `Sparkles-Progress: true` and are absent from the list.", "datasets-admin" => {
         *"id": string() => "The query ID. The server assigns a fresh ID for anonymous requests and concurrent reuse of X-Request-Id in one access scope.",
         *"registration": string() => "A server-issued identifier for this particular execution.",
         *"principal": string(),
@@ -154,12 +176,19 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         *"branch": string(),
         *"startedAt": string(),
         *"elapsedMs": int(),
-        *"state": string_enum(&["running", "cancelling"]),
+        *"state": string_enum(&["running", "cancelling", "ended"]) => "`ended` for a query with progress, for 60 seconds after its end.",
         *"phase": string_enum(&["planning", "executing", "sorting", "aggregating", "streaming"]) => "What the query is doing now.",
         *"rowsEmitted": int() => "Solutions, or triples of a graph query, that the executor has handed to the response so far.",
         *"memoryBytes": int() => "Bytes charged to the budget of the whole query, including the graph view that its access policy prepared, at its last resource check.",
         "memoryLimitBytes": int() => "The query's memory budget. Absent when it has none.",
         "timeoutMs": int() => "The query's timeout. Absent when it has none. It counts from the start of execution and excludes time spent waiting for the client, so elapsedMs can exceed it.",
+        "plan": sref("CursorPlan") => "The planned tree while the query runs, and the executed one afterwards.",
+        "nodes": sref_array("OperatorProgress") => "The operators, each before those below it.",
+        "hotspots": sref_array("QueryHotspot") => "At most five operators, the one with the most time of its own first.",
+        "rowsSent": int() => "The solutions or triples handed to the response.",
+        "operatorMemoryBytes": int() => "The part of the query memory that the operators hold.",
+        "spilledBytes": int(),
+        "outcome": string_enum(&["ok", "cancelled", "timeout", "budget", "error"]) => "How the query ended.",
     }};
     let version = obj_schema! {
         *"version": int(),

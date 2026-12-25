@@ -39,6 +39,7 @@ mod oidc;
 mod ontology;
 mod overview;
 mod paths;
+mod progress;
 mod proxy;
 #[cfg(feature = "reasoning")]
 mod read_receipt;

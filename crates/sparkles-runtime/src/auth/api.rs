@@ -44,6 +44,7 @@ pub fn cors_layer(st: &AppState, expose: Vec<HeaderName>) -> CorsLayer {
             header::HeaderName::from_static("sparkles-commit-message"),
             header::HeaderName::from_static("sparkles-write-source"),
             header::HeaderName::from_static("sparkles-dry-run"),
+            header::HeaderName::from_static("sparkles-progress"),
             // the owner of a private stored query an admin runs
             header::HeaderName::from_static(crate::http::queries::SPARKLES_QUERY_OWNER),
             // the Streamable HTTP transport of `/$/mcp`

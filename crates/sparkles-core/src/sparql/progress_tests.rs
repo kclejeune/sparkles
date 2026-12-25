@@ -343,7 +343,7 @@ fn spilled_bytes_and_memory_belong_to_the_operator_that_used_them() {
         assert!(other.memory_peak_bytes.unwrap_or(0) < peak, "{other:#?}");
     }
     // an ended query holds nothing
-    assert_eq!(s.memory_bytes, Some(0));
+    assert_eq!(s.operator_memory_bytes, Some(0));
 }
 
 #[test]
@@ -402,7 +402,7 @@ fn a_view_that_hides_graphs_hides_the_counters() {
     assert_eq!(drain(&mut execution).unwrap(), 500);
     let s = progress.snapshot();
     assert_eq!(s.nodes[0].rows, 500);
-    assert_eq!((s.memory_bytes, s.spilled_bytes), (None, None));
+    assert_eq!((s.operator_memory_bytes, s.spilled_bytes), (None, None));
     for n in &s.nodes {
         assert_eq!(
             (n.cpu_ms, n.memory_bytes, n.memory_peak_bytes),
