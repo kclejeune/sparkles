@@ -1109,8 +1109,8 @@ fn a_transfer_ends_at_every_wait_and_publishes_nothing() {
 
     // The transfer needs the writer lock, which another write holds.
     let writer = store.write();
+    let control = Control::none();
     std::thread::scope(|scope| {
-        let control = Control::none();
         let running = scope.spawn(|| (transfer(&control), transfer(&late())));
         until("the transfer", || store.writers_waiting() > 0);
         control.cancel.cancel();
