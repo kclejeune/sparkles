@@ -653,3 +653,86 @@ fn touched_inverse_readers_keep_prior_violations_and_refuse_partial_reports() {
         matches!(err.downcast_ref::<Error>(), Some(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ValidationWork)
     );
 }
+
+/// A union data graph whose shape is violated at `<urn:root>` in every state, so that a
+/// report says whether a change selected that node.
+const UNION_SHAPES: &str = r#"
+    @prefix sh: <http://www.w3.org/ns/shacl#> .
+    <urn:S> a sh:NodeShape ; sh:targetNode <urn:root> ;
+      sh:property [ sh:path <urn:p> ; sh:minCount 2 ] .
+"#;
+
+fn union_reading(rule: sparkles_core::access::GraphRule) -> ValidateOptions {
+    use sparkles_core::access::{GraphAccess, Graphs};
+    ValidateOptions {
+        data_graph: Some("urn:x-arq:UnionGraph".into()),
+        graphs: Some(std::sync::Arc::new(GraphAccess::graphs(
+            Graphs::Only(rule),
+            Graphs::none(),
+        ))),
+        parallel: false,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn unreadable_graphs_count_against_the_discovery_allowance() {
+    use sparkles_core::access::GraphRule;
+    use sparkles_core::error::{BudgetKind, Error};
+    use sparkles_shacl::incremental::{shapes_for_class_bounded, shapes_for_node_bounded};
+    use std::fmt::Write as _;
+    let mut data = String::new();
+    for i in 0..300 {
+        writeln!(data, "<urn:s> <urn:q> <urn:o> <urn:g{i}> .").unwrap();
+    }
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::NQuads,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let shapes = Shapes::parse(UNION_SHAPES, RdfFormat::Turtle, None).unwrap();
+    let root: Term = NamedNode::new("urn:root").unwrap().into();
+    let opts = union_reading(GraphRule::new(["default"], &[]));
+    let check = |opts: &ValidateOptions, work| {
+        validate_affected(
+            &snap,
+            &snap,
+            &shapes,
+            &[],
+            std::slice::from_ref(&root),
+            opts,
+            AffectedLimits {
+                work,
+                ..Default::default()
+            },
+        )
+    };
+    let select = |work| shapes_for_node_bounded(&snap, &shapes, &root, &opts, work);
+    let class = |work| shapes_for_class_bounded(&snap, &shapes, &root, &opts, work);
+    for error in [
+        check(&opts, 200).unwrap_err(),
+        select(200).unwrap_err(),
+        class(200).unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ValidationWork
+            ),
+            "{error:#}"
+        );
+    }
+    assert_eq!(check(&opts, 10_000).unwrap().results.len(), 1);
+    assert_eq!(select(10_000).unwrap().len(), 1);
+    assert!(class(10_000).unwrap().is_empty());
+    // without grants no graph is listed, so the same allowance is enough
+    let open = ValidateOptions {
+        graphs: None,
+        ..opts.clone()
+    };
+    assert_eq!(check(&open, 200).unwrap().results.len(), 1);
+}

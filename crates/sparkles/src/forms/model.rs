@@ -816,26 +816,30 @@ impl Forms {
                 })
             })?;
         }
+        // the allowance of the check's later discovery
+        let max_work = opts
+            .max_memory_bytes
+            .map_or(100_000, |bytes| (bytes / 128).min(100_000));
         let node_shapes = if shapes.is_empty() {
             Vec::new()
         } else if let Some(c) = &new_class {
-            sparkles_shacl::shapes_for_class(
+            sparkles_shacl::incremental::shapes_for_class_bounded(
                 read.snap(),
                 &shapes,
                 &Term::NamedNode(c.clone()),
                 &vopts,
+                max_work,
             )
             .map_err(crate::handles::from_anyhow)?
         } else {
             // A target expression or filter may read the data, so applicability has the
-            // same allowance as the check's later discovery.
+            // same allowance.
             sparkles_shacl::incremental::shapes_for_node_bounded(
                 read.snap(),
                 &shapes,
                 &focus,
                 &vopts,
-                opts.max_memory_bytes
-                    .map_or(100_000, |bytes| (bytes / 128).min(100_000)),
+                max_work,
             )
             .map_err(crate::handles::from_anyhow)?
         };

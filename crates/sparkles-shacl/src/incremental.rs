@@ -31,7 +31,9 @@ pub(crate) mod analysis_control;
 pub(crate) mod bounded;
 mod query_reads;
 mod targets;
-pub use affected::{AffectedLimits, shapes_for_node_bounded, validate_affected};
+pub use affected::{
+    AffectedLimits, shapes_for_class_bounded, shapes_for_node_bounded, validate_affected,
+};
 
 use crate::data::DataGraph;
 use crate::nodeexpr::{Expr, ExprId};

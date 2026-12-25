@@ -63,8 +63,12 @@ impl<'a> Work<'a> {
     }
 
     pub(crate) fn charge(&mut self) -> Result<()> {
+        self.charge_units(1)
+    }
+
+    pub(super) fn charge_units(&mut self, units: u64) -> Result<()> {
         self.check()?;
-        let requested = self.used.saturating_add(1);
+        let requested = self.used.saturating_add(units);
         if requested > self.limit {
             return Err(Error::BudgetExceeded(Budget {
                 kind: BudgetKind::ValidationWork,

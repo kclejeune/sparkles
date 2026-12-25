@@ -88,6 +88,26 @@ pub fn graph_id(snap: &Snapshot, iri: &str) -> Option<Id> {
     snap.lookup_iri(iri)
 }
 
+/// Whether `access` reads the graph id `g`, which need not name a graph with quads in
+/// `snap`. `charge` takes one unit for the graph and one for each 128 bytes of a name that
+/// is rebuilt from the base vocabulary, before either is held.
+pub fn graph_readable(
+    snap: &Snapshot,
+    access: &crate::access::GraphAccess,
+    g: Id,
+    check: impl Fn() -> Result<()>,
+    charge: impl Fn(u64) -> Result<()>,
+) -> Result<bool> {
+    charge(1)?;
+    access.readable_id_controlled(
+        snap,
+        g,
+        |old, new| charge(new.saturating_sub(old).div_ceil(128) as u64),
+        |_| Ok(()),
+        &check,
+    )
+}
+
 /// The data graph: a snapshot and the graphs of it that are validated.
 pub struct DataGraph {
     pub snap: Arc<Snapshot>,
@@ -164,19 +184,20 @@ impl DataGraph {
 
     /// Leave out the graphs that `access` does not read. It decides on the graph ids of the
     /// snapshot, so a graph named by a blank node, which no IRI excludes, is covered too.
-    /// The policy must be bound to the snapshot.
+    /// The policy must be bound to the snapshot. A union of all graphs keeps the ids of the
+    /// graphs left out, so `charge` takes the units of [`graph_readable`] for every graph,
+    /// and one for each graph already excluded, before an id is kept.
     pub fn restrict(
         &mut self,
         access: &crate::access::GraphAccess,
         check: impl Fn() -> Result<()>,
+        charge: impl Fn(u64) -> Result<()>,
     ) -> Result<()> {
         if access.reads_all() {
             return Ok(());
         }
         let snap = self.snap.clone();
-        let readable = |g: Id| -> Result<bool> {
-            access.readable_id_controlled(&snap, g, |_, _| Ok(()), |_| Ok(()), &check)
-        };
+        let readable = |g: Id| graph_readable(&snap, access, g, &check, &charge);
         let sel = match &self.sel {
             GraphSel::Set(gs) => {
                 let mut kept = Vec::new();
@@ -189,7 +210,10 @@ impl DataGraph {
             }
             all => {
                 let mut hidden = match all {
-                    GraphSel::AllExcept(gs) => gs.clone(),
+                    GraphSel::AllExcept(gs) => {
+                        charge(gs.len() as u64)?;
+                        gs.clone()
+                    }
                     _ => Vec::new(),
                 };
                 if !readable(Id::DEFAULT_GRAPH)? {
@@ -597,7 +621,7 @@ ex:g2 { ex:a ex:p 4 . }
         let subjects = |graph: Option<&str>, extra: &[&str], read: Graphs| {
             let mut g = data(&snap, graph, extra);
             let access = GraphAccess::graphs(read, Graphs::none());
-            g.restrict(&access, || Ok(())).unwrap();
+            g.restrict(&access, || Ok(()), |_| Ok(())).unwrap();
             let mut found = g.subjects(p, int(2)).unwrap();
             found.sort_unstable();
             (found, g.is_single_graph())
@@ -624,9 +648,34 @@ ex:g2 { ex:a ex:p 4 . }
         let access = GraphAccess::graphs(only(&[g1]), Graphs::none());
         let mut g = data(&snap, union, &[]);
         assert!(
-            g.restrict(&access, || Err(Error::invalid("stopped")))
+            g.restrict(&access, || Err(Error::invalid("stopped")), |_| Ok(()))
                 .is_err()
         );
+        // the default graph and both named graphs are charged, and a refusal keeps nothing
+        let used = std::cell::Cell::new(0);
+        g.restrict(
+            &access,
+            || Ok(()),
+            |units| {
+                used.set(used.get() + units);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(used.get() >= 3, "{}", used.get());
+        let mut g = data(&snap, union, &[]);
+        let left = std::cell::Cell::new(2u64);
+        let refused = g.restrict(
+            &access,
+            || Ok(()),
+            |units| {
+                let rest = left.get().checked_sub(units);
+                left.set(rest.ok_or_else(|| Error::invalid("spent"))?);
+                Ok(())
+            },
+        );
+        assert!(refused.is_err());
+        assert_eq!(g.sel, GraphSel::All);
     }
 
     #[test]

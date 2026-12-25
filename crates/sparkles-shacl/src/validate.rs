@@ -303,7 +303,17 @@ pub fn shapes_for_class(
     class: &Term,
     opts: &ValidateOptions,
 ) -> Result<Vec<ShapeId>> {
-    let (mut data, ids) = DataGraph::selected(snap, opts, shapes, || Ok(()))?;
+    let selected = DataGraph::selected(snap, opts, shapes, || Ok(()))?;
+    shapes_for_class_in(selected, shapes, class, opts)
+}
+
+/// [`shapes_for_class`] in a data graph that is already selected.
+pub(crate) fn shapes_for_class_in(
+    (mut data, ids): (DataGraph, Vec<Id>),
+    shapes: &Shapes,
+    class: &Term,
+    opts: &ValidateOptions,
+) -> Result<Vec<ShapeId>> {
     let cls = data.resolve(class, shapes.bnodes_in_store);
     let engine = Engine::new(shapes, &data, ids, opts)?;
     let mut out = Vec::new();

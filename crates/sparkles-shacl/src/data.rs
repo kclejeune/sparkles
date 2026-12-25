@@ -97,6 +97,18 @@ impl DataGraph {
         shapes: &Shapes,
         check: impl Fn() -> sparkles_core::Result<()>,
     ) -> Result<(DataGraph, Vec<Id>)> {
+        Self::selected_charged(snap, opts, shapes, check, |_| Ok(()))
+    }
+
+    /// [`DataGraph::selected`], with the graphs that the grants are decided for charged as
+    /// [`restrict`](validation::DataGraph::restrict) describes.
+    pub fn selected_charged(
+        snap: &Arc<Snapshot>,
+        opts: &crate::ValidateOptions,
+        shapes: &Shapes,
+        check: impl Fn() -> sparkles_core::Result<()>,
+        charge: impl Fn(u64) -> sparkles_core::Result<()>,
+    ) -> Result<(DataGraph, Vec<Id>)> {
         let (mut data, ids) = Self::new_checked(
             snap.clone(),
             opts.data_graph.as_deref(),
@@ -106,7 +118,7 @@ impl DataGraph {
             &check,
         )?;
         if let Some(access) = &opts.graphs {
-            data.graph.restrict(access, &check)?;
+            data.graph.restrict(access, &check, charge)?;
         }
         Ok((data, ids))
     }

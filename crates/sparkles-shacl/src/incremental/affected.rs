@@ -11,6 +11,7 @@ use rustc_hash::FxHashSet;
 use sparkles_core::error::{Budget, BudgetKind, Error};
 use sparkles_core::id::Id;
 use sparkles_core::store::Snapshot;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// Discovery allowances shared across shapes, snapshots, paths and fallback targets.
@@ -19,7 +20,8 @@ pub struct AffectedLimits {
     /// Distinct actual target nodes in addition to directly touched nodes.
     pub additional_focus: usize,
     /// Scanned rows, structural/copy work and retained discovery entries.
-    /// Analyzer lexical copies charge each 128-byte chunk before allocation.
+    /// Analyzer lexical copies charge each 128-byte chunk before allocation. Grants that
+    /// limit the graphs charge each graph they are decided for, in each snapshot.
     pub work: u64,
 }
 
@@ -46,7 +48,7 @@ pub fn shapes_for_node_bounded(
     let normalized = deadline_options(opts, std::time::Instant::now());
     let opts = &normalized;
     let mut work = Work::new(opts, max_work);
-    let (mut data, ids) = DataGraph::selected(snap, opts, shapes, || work.check())?;
+    let (mut data, ids) = select(snap, opts, shapes, &mut work)?;
     let focus = crate::validate::resolve_focus(&mut data, node, shapes);
     let targets = Targets::new(&data, Engine::new(shapes, &data, ids, opts)?, &work);
     let mut out = Vec::new();
@@ -60,6 +62,38 @@ pub fn shapes_for_node_bounded(
         }
     }
     Ok(out)
+}
+
+/// The shapes that would target a new instance of `class`, as
+/// [`shapes_for_class`](crate::shapes_for_class) finds them, with the graphs that the
+/// grants of `opts` are decided for counted against `max_work`.
+pub fn shapes_for_class_bounded(
+    snap: &Arc<Snapshot>,
+    shapes: &Shapes,
+    class: &Term,
+    opts: &ValidateOptions,
+    max_work: u64,
+) -> anyhow::Result<Vec<crate::shapes::ShapeId>> {
+    let opts = &deadline_options(opts, std::time::Instant::now());
+    let selected = select(snap, opts, shapes, &mut Work::new(opts, max_work))?;
+    crate::validate::shapes_for_class_in(selected, shapes, class, opts)
+}
+
+/// The data graph of `opts`, whose grants are decided within the allowance.
+fn select(
+    snap: &Arc<Snapshot>,
+    opts: &ValidateOptions,
+    shapes: &Shapes,
+    work: &mut Work<'_>,
+) -> anyhow::Result<(DataGraph, Vec<Id>)> {
+    let work = RefCell::new(work);
+    DataGraph::selected_charged(
+        snap,
+        opts,
+        shapes,
+        || work.borrow().check(),
+        |units| work.borrow_mut().charge_units(units),
+    )
 }
 
 fn deadline_options(opts: &ValidateOptions, start: std::time::Instant) -> ValidateOptions {
@@ -117,8 +151,8 @@ pub fn validate_affected(
     if let Some(e) = failure {
         return Err(e.into());
     }
-    let (mut post, ids) = DataGraph::selected(after, opts, shapes, || work.check())?;
-    let (pre, pre_ids) = DataGraph::selected(before, opts, shapes, || work.check())?;
+    let (mut post, ids) = select(after, opts, shapes, &mut work)?;
+    let (pre, pre_ids) = select(before, opts, shapes, &mut work)?;
     let mut triples = bounded::Delta::default();
     for quad in changes {
         work.charge()?;
