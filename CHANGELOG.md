@@ -96,6 +96,18 @@
 - Added `Snapshot::contains_all` and `Snapshot::contains_all_checked` to the Rust engine
   for batches of term ids. The second takes a check that can stop the call.
 
+### Write previews in the console and the remote CLI
+
+- Added **Preview** to the Query page's updates and to the **Upload data** panel. It shows
+  the changes, inferences and shape results of the write, and **Commit** makes it only
+  while the branch is still at the previewed head.
+- The **Upload data** panel accepts an RDF Patch (`.rdfp` or `.trp`).
+- `sparkles load --dry-run` and `sparkles patch --dry-run` work with `--server`. They send
+  nothing to a server that does not advertise previews of the write.
+- RDF Patches now evaluate `If-Match` and `If-None-Match`, and SPARQL updates evaluate
+  `If-None-Match`. A stored update checks `If-Match` together with `ifHead`. Every
+  conditional write also refuses a branch that was renamed or replaced before it commits.
+
 ### Demo datasets
 
 - Added **Load a demo dataset** to the web console's Datasets page. It loads one of four

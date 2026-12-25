@@ -91,10 +91,10 @@ See [serve options](../USAGE.md#serve-options) for `--max-snapshots`, `--max-bra
 
 | Command | Purpose | Key flags and defaults | Lock / ownership |
 |---|---|---|---|
-| `load` | Bulk load RDF, CSV or TSV (`--create` for new local store). | `--loc PATH` or `--server URL --dataset NAME`, `--graph`, `--base`, `--key`, `--no-validate`, `--quiet`. | Write lock or HTTP upload. |
+| `load` | Bulk load RDF, CSV or TSV (`--create` for new local store). | `--loc PATH` or `--server URL --dataset NAME`, `--graph`, `--base`, `--key`, `--no-validate`, `--dry-run`, `--quiet`. | Write lock or HTTP upload. |
 | `query` | Run SELECT, ASK, CONSTRUCT or DESCRIBE. | `--loc`, `--data`, or `--server --dataset`; `--results text\|json\|csv\|tsv\|xml\|sparkles`, `--memory-mb`, `--at`, `--live`. | Local lock on `--loc` only. |
 | `update` | Execute SPARQL Update script or inline text. | `--loc` or `--server --dataset`, `--file`, `--dry-run`, `--message`. | Write lock or HTTP update. |
-| `patch` | Apply RDF Patch files, one commit per file. | `--loc` or `--server --dataset`. | Write lock or HTTP patch. |
+| `patch` | Apply RDF Patch files, one commit per file. | `--loc` or `--server --dataset`, `--dry-run`. | Write lock or HTTP patch. |
 | `dump` | Export database or graph in any RDF syntax. | `--loc` or `--server --dataset`, `--format nq`, `--compress`, `--at`. | Local lock or HTTP. |
 | `queries` | Stored SPARQL queries (`list`, `get`, `versions`, `put`, `delete`, `run`). | `--loc` or `--server --dataset`. | `list`/`get`/`versions` read-only; others lock or HTTP. |
 | `views` | Manage incremental materialized views. | `--loc` or `--server --dataset`. | Local lock or HTTP. |
@@ -200,7 +200,7 @@ separate usage errors, negative findings, conflicts and failures.
 | `fmt --check`, `lint` | `1`, `2` | `1` for changes or findings; `2` on tool error. |
 | `merge`, `revert`, `cherry-pick` | `2` | Branch conflicts prevented completion. |
 | `merge` | `1` | A required gate suite refused the merge or its dry run. The verdict is on stdout. |
-| Local `update --dry-run` | `0`, `1` | `0` admitted/no-change; `1` refusal (stdout) or error (stderr). |
+| `update`, `load` and `patch` with `--dry-run` | `0`, `1` | `0` admitted/no-change; `1` refusal (stdout) or error (stderr). |
 | Local `update`/`load` guard refusal | `3` | Validation guard rejected commit; findings on stderr. |
 | Remote `update`, `load`, `patch` refusal | `1` | Server refused write; HTTP status on stderr. |
 | `memory` | `3`, `75` | `3` partial; `75` server unreachable. |

@@ -240,9 +240,21 @@ a candidate receipt. A false value accompanies the unchanged head receipt. Read
 `outcome` for the admission result. `--commit-digests` conflicts with `--dry-run`. Remote update previews require
 the server's preview-only update representation.
 
-`load --dry-run`, `patch --dry-run` and `infer --dry-run` print a JSON report for
-an existing local database. A patch preview takes one file. Inference previews
-use graph storage and cannot fetch or refresh imports. A read-only server
+`load --dry-run`, `patch --dry-run` and `infer --dry-run` print a JSON report. A patch
+preview takes one file. Inference previews need an existing local database, use graph
+storage and cannot fetch or refresh imports. `load` and `patch` also preview against a
+server:
+
+```sh
+sparkles load --server http://localhost:3030 --dataset ds --dry-run people.ttl
+sparkles patch --server http://localhost:3030 --dataset ds --dry-run change.rdfp
+```
+
+The command first reads the server's API description and sends no data to a server that
+does not advertise previews of that write. Several files are previewed together only when
+the server accepts them as one atomic upload. Otherwise preview one file at a time. The
+status is 0 for `commit` and `no-change`, and 1 for a refusal, whose report is still
+printed. A patch that aborts itself has no preview and exits with 1. A read-only server
 accepts write previews only with `--allow-dry-runs`. The
 [bulk estimate](API.md#write-previews) sizes an upload before it runs.
 
@@ -1631,7 +1643,7 @@ of a nonzero status depends on the command.
 | `compare` | `1`, `2` | Different RDF graphs use `1`. A comparison error uses `2`. |
 | `fmt --check`, `lint` | `1`, `2` | A formatting change or lint finding uses `1`. A tool error uses `2`. |
 | `merge`, `revert`, `cherry-pick` | `2` | Conflicts prevent the operation from completing. |
-| Local `update --dry-run` | `0`, `1` | An admitted or no-change update uses `0`. A refusal uses `1` with the preview on standard output. An operational error uses `1` with diagnostics on standard error. |
+| `update`, `load` and `patch` with `--dry-run` | `0`, `1` | An admitted or no-change write uses `0`. A refusal uses `1` with the preview on standard output. An operational error uses `1` with diagnostics on standard error. |
 | Local `update` or `load` rejected by the validation guard | `3` | The guard refused the write. See the findings on standard error. |
 | Remote `update`, `load`, or `patch` rejected by the server | `1` | The HTTP refusal is a command error. See the returned status and message on standard error. |
 | `memory` | `3`, `75` | A partial operation uses `3`. An unreachable server uses `75`. |
@@ -4633,7 +4645,8 @@ heads, so it shows the reasoning consequences alongside proposed facts.
 
 **Consequences** on the merge page and **Review consequences** in an editor's write preview
 open one drawer over the pending write. The editors are the ontology, thesaurus and shapes
-workbenches and the entity page. The drawer leaves the page or dialog behind it usable,
+workbenches and the entity page. **Preview** opens the same drawer for an update on the
+Query page and for the files in a dataset's **Upload data** panel. The drawer leaves the page or dialog behind it usable,
 Escape closes it and returns the focus to the button that opened it, and it has four tabs.
 
 - **Facts** lists the asserted additions and removals as N-Quads statements with their
@@ -4668,6 +4681,24 @@ the drawer checks every ten seconds, and its contents stay listed under the warn
 it is refreshed. A capped list gives the number listed and the total. An editor computes
 inferences in a separate dry run, so a comparison that exceeds the reasoning budget leaves
 the edit's own preview and its **Commit** button as they were.
+
+### Preview an update or an upload
+
+**Preview** beside **Run update** on the Query page runs the editor's update as a dry run
+on the selected branch and lists its first 200 changes. **Commit update** makes the write,
+and **Cancel** closes the drawer without one. **Preview** in the **Upload data** panel does
+the same for the queued files with their target graph and table options.
+
+A commit is conditional on the head that the preview read. If another write lands first,
+the server refuses it and nothing changes, so the preview has to be made again. **Commit**
+also stays disabled after the update text, the files or their options change, until
+**Refresh the preview** runs the new input. A write that would change nothing or be refused
+shows its reason and cannot be committed.
+
+The **Upload data** panel also takes an RDF Patch in Jena's text form (`.rdfp`) or Thrift
+form (`.trp`). A patch is applied by itself in one commit and names its own graphs, so the
+panel accepts neither other files nor a target graph beside it. Previews of files and
+patches need a server that confirms conditional uploads.
 
 For scripts, compare two retained states with
 `sparkles infer --loc DB --diff main..feature --format json`. Use

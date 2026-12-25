@@ -61,7 +61,7 @@ follow Jena by default, which matters when porting a query from another engine.
 
 | Task | What Sparkles provides |
 |---|---|
-| Preview a change | [Dry runs](USAGE.md#previewing-a-write) report what an update, load, patch or inference run would do. A [reviewed update](API.md#reviewed-updates-and-uploads) can require that the branch head has not moved. |
+| Preview a change | [Dry runs](USAGE.md#previewing-a-write) report what an update, load, patch or inference run would do, and the web console [commits a previewed write](USAGE.md#preview-an-update-or-an-upload). A [reviewed update](API.md#reviewed-updates-and-uploads) can require that the branch head has not moved. |
 | Measure the effect of an edit | [Query comparison](API.md#comparing-a-query-between-two-states) runs one query at two revisions and lists the rows added and removed. |
 | Keep a result current | [Incremental views](querying/incremental-views.md) maintain table queries. Live queries stream changes over SSE or WebSocket and resume from the last complete answer. |
 | Run Jena ARQ queries | [ARQ extensions](querying/README.md#jena-arq-extensions) include `LATERAL`, path ranges and composite datatypes. [`DESCRIBE`](API.md#describe) has three modes and accepts stored queries or library callbacks. |

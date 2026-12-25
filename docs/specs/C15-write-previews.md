@@ -842,7 +842,11 @@ A preview can validate a selected focus against the SHACL guard before rollback,
 without changing the overall guard decision.
 The preview-only representation advertises Apply in `Accept-Post`. Apply
 requires one canonical branch tag for the preview's head and refuses dry-run
-controls. Raw, form and stored updates keep their existing behavior.
+controls. Raw, form and stored updates, RDF Patches and every Graph Store write take
+the general `If-Match` values. Their successful write also checks the requested branch
+name through publication and reports the branch that served it, as Apply does. An RDF
+Patch composes the tag with `expect` and `prev`, and a stored update composes it with
+`ifHead`.
 
 The writer compares the owner, serving branch and head with the transaction base.
 A conditional upload retains the dataset target of its existing tag check.
@@ -866,6 +870,24 @@ The server holds no transaction between requests. The client keeps the exact
 reviewed text. The condition does not freeze external inputs or configuration
 changes that leave the RDF head unchanged.
 
+### Previews in the console and the remote CLI
+
+The query editor's updates, the files of the upload panel and an RDF Patch upload open
+the consequence drawer with **Commit** and **Cancel**. The drawer holds a commit to the
+previewed input and head. An update is previewed and applied with the reviewed
+representations above. Files and patches are previewed with `dryRun=true` and written
+with `If-Match`, and only on a server that lists `uploadBranchIfMatch`. A patch also
+sends `expect`, which servers without `If-Match` on patches enforce.
+
+`sparkles load --dry-run` and `sparkles patch --dry-run` preview against a server after
+its OpenAPI document advertises the dry-run parameter for that write. Several files need
+the server's atomic multipart upload, since separate previews would each describe the
+same head.
+
+The console lists per-graph counts only through the listed changes, not as a separate
+table. A patch that ends in `TA` has no preview, because it never reaches the commit
+boundary that a dry run reports.
+
 ### Scope changes
 
 **Interactive multi-request HTTP transactions.** The non-goal in §1 and the rejected alternative in §8 left Sparkles with one request per transaction and no held transaction. Interactive multi-request transactions over HTTP are now planned under [ROADMAP](../ROADMAP.md) item 465 in this spec's Roadmap follow-ups. A dry run stays a preview and is not a held transaction.
@@ -873,9 +895,9 @@ changes that leave the RDF head unchanged.
 ### Roadmap follow-ups (2026-10-12)
 
 **Local dry-run flags, previews in the UI, read-only servers and costly bulk previews**
-(item 49, Tier 5, [ROADMAP](../ROADMAP.md)).
+(item 49). This is the plan as written. The sections above record how it landed.
 
-* **What is missing today.** `sparkles update --dry-run` is available for existing
+* **What was missing.** `sparkles update --dry-run` is available for existing
   local databases. The remaining CLI work covers local `load`, `patch` and `infer`
   and safe admission of remote previews. The UI uses `dryRun` in the tabular import in
   `IngestPanel.svelte`, which shows the count of triples a CSV would add, and the merge
