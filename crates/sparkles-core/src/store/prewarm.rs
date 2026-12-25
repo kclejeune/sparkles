@@ -333,10 +333,9 @@ fn resident_ranges(path: &Path, budget: &mut u64) -> Result<Vec<[u64; 2]>> {
     if meta.uid() != unsafe { libc::geteuid() } {
         return Ok(Vec::new());
     }
-    // SAFETY: the mapping's bytes are never dereferenced (only its base address and
-    // length are passed to `mincore`), and Sparkles never mutates published generation
-    // files in place (assuming no external modification or truncation while mapped).
-    let map = unsafe { memmap2::Mmap::map(&f)? };
+    // `page_files` leaves out the generation files that change in place, and the mapping's
+    // bytes are never read. Only its base address and length go to `mincore`.
+    let map = sparkles_io::mapping::map_published(&f)?;
     let len = map.len();
     if len == 0 {
         return Ok(Vec::new());

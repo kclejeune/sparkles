@@ -2,6 +2,7 @@
 
 use crate::codec::Codec;
 use crate::jena_formats::JenaFormat;
+use crate::mapping::map_published;
 use crate::{Error, FromIoError, Result};
 use memmap2::Mmap;
 use oxrdf::{GraphName, NamedNode, Quad};
@@ -993,10 +994,9 @@ fn load_bytes<'a, E: FromIoError>(src: &'a SourceRef<'a>) -> std::result::Result
             } else if f.metadata().map_err(Error::from)?.len() == 0 {
                 Ok(Loaded::Vec(Vec::new()))
             } else {
-                // SAFETY: read-only mapping of an input file for the duration of the parse;
-                // assumes neither this process nor an external process modifies or truncates
-                // the file while mapped.
-                Ok(Loaded::Map(unsafe { Mmap::map(&f).map_err(Error::from)? }))
+                // The user supplies this input file and must leave it unchanged until the
+                // parse ends, which is when the mapping goes away.
+                Ok(Loaded::Map(map_published(&f).map_err(Error::from)?))
             }
         }
     }
@@ -1026,13 +1026,9 @@ fn buffer_stream<'a, E: FromIoError>(
     drop(head);
     std::io::copy(&mut decoded, &mut spill).map_err(E::from_io_error)?;
     spill.flush().map_err(Error::from)?;
-    // SAFETY: `spill` is a private temporary file (unlinked on Unix when supported;
-    // exclusive delete-on-close on Windows) written and flushed by this process before
-    // mapping with no further writes while mapped; relies on the no-external-mutation
-    // assumption while the mapping is live.
-    Ok(Loaded::Map(unsafe {
-        Mmap::map(&spill).map_err(Error::from)?
-    }))
+    // `spill` is a private temporary file, unlinked on Unix when supported and exclusive
+    // with delete-on-close on Windows. It is flushed here and never written again.
+    Ok(Loaded::Map(map_published(&spill).map_err(Error::from)?))
 }
 
 /// Receives parsed quads; one sink per parallel chunk.

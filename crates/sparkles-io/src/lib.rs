@@ -4,6 +4,8 @@
 pub mod codec;
 pub mod io;
 pub mod jena_formats;
+#[doc(hidden)]
+pub mod mapping;
 pub mod nesting;
 pub mod syntaxes;
 pub mod trix;

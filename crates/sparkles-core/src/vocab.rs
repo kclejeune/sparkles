@@ -460,10 +460,10 @@ impl Bytes {
         if random {
             return Ok(Bytes::Map(Arc::new(crate::index::map_random(&f)?)));
         }
-        // SAFETY: Sparkles publishes index and vocabulary generation files once and never
-        // modifies them in place; this read-only mapping assumes no external process
-        // modifies or truncates the file while mapped.
-        Ok(Bytes::Map(Arc::new(unsafe { Mmap::map(&f)? })))
+        // Sparkles publishes index and vocabulary generation files once and never modifies
+        // them in place.
+        let map = sparkles_io::mapping::map_published(&f)?;
+        Ok(Bytes::Map(Arc::new(map)))
     }
 
     /// Ask for bytes `[start, end)` to be read ahead (a mapped file only).

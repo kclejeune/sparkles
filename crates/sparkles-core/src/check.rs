@@ -830,10 +830,8 @@ fn map(path: &Path) -> std::io::Result<Option<memmap2::Mmap>> {
     if f.metadata()?.len() == 0 {
         return Ok(None);
     }
-    // SAFETY: read-only mapping of a published generation file that Sparkles never
-    // modifies in place; assumes no external process modifies or truncates the file
-    // while mapped.
-    Ok(Some(unsafe { memmap2::Mmap::map(&f)? }))
+    // A published generation file, which Sparkles never modifies in place.
+    Ok(Some(sparkles_io::mapping::map_published(&f)?))
 }
 
 impl Checker<'_> {

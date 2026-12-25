@@ -154,10 +154,9 @@ impl EnvSwitch {
 
 /// Map a whole file read-only for random access (see [`io_hints`]).
 pub(crate) fn map_random(f: &File) -> std::io::Result<Mmap> {
-    // SAFETY: Sparkles publishes index and vocabulary generation files once and never
-    // modifies them in place; this read-only mapping assumes no external process modifies
-    // or truncates the file while mapped.
-    let m = unsafe { Mmap::map(f)? };
+    // Sparkles publishes index and vocabulary generation files once and never modifies
+    // them in place.
+    let m = sparkles_io::mapping::map_published(f)?;
     #[cfg(unix)]
     if io_hints() {
         // a hint only: a kernel that refuses it reads as before
