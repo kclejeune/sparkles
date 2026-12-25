@@ -27,7 +27,7 @@ mod value;
 
 pub use ast::Mode;
 pub use error::{Code, CypherError, Diagnostic, Notification, Result};
-pub use names::FactsCache;
+pub use names::{FactsCache, Role};
 pub use output::Format;
 pub use row::{Batch, Node, Path, Relationship, Scalar, Value};
 pub use run::{Answer, Cursor, Explained, Options, Prepared, prepare};

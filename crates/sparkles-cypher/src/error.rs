@@ -192,4 +192,7 @@ pub struct Notification {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<Pos>,
+    /// what the name of an `unknown-name` stands for
+    #[serde(skip)]
+    pub role: Option<crate::names::Role>,
 }

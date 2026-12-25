@@ -294,6 +294,7 @@ impl Prepared {
             severity: "INFORMATION",
             message: format!("{name} has several values for some nodes. {text} returns the least."),
             position: Some(pos),
+            role: None,
         };
         if !notes
             .iter()
@@ -488,6 +489,12 @@ impl Cursor {
     pub fn finish_plan(&mut self) -> Result<PlanInfo> {
         self.ahead = None;
         Ok(self.inner.finish_plan()?)
+    }
+
+    /// The query as SPARQL text and as an algebra expression, within the request's
+    /// memory limit.
+    pub fn texts(&self) -> Result<(String, String)> {
+        self.prepared.texts(&mut Meter::new(self.budget())?)
     }
 
     /// What the query did so far. The rows are those of the batches, and the peak of

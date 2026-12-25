@@ -619,11 +619,23 @@ impl Compiler<'_> {
     }
 
     fn note(&mut self, code: &'static str, severity: &'static str, message: String, pos: Pos) {
+        self.note_on(code, severity, message, pos, None);
+    }
+
+    fn note_on(
+        &mut self,
+        code: &'static str,
+        severity: &'static str,
+        message: String,
+        pos: Pos,
+        role: Option<Role>,
+    ) {
         let n = Notification {
             code,
             severity,
             message,
             position: Some(pos),
+            role,
         };
         if !self
             .notes
@@ -670,11 +682,12 @@ impl Compiler<'_> {
         });
         let known = found.filter(|i| !self.names.unused(role, i));
         if known.is_none() {
-            self.note(
+            self.note_on(
                 "unknown-name",
                 "WARNING",
                 format!("no {} '{}' is in the data", role.noun(), name.text),
                 name.pos,
+                Some(role),
             );
         }
         Ok(known)
