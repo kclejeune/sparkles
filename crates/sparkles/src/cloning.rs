@@ -432,12 +432,11 @@ pub fn sweep_cli_leftovers(dst: &Path) {
 fn process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        let Ok(pid) = libc::pid_t::try_from(pid) else {
+        use rustix::process::{Pid, test_kill_process};
+        let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
             return true;
         };
-        // SAFETY: signal 0 only checks that the process exists
-        let r = unsafe { libc::kill(pid, 0) };
-        r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        test_kill_process(pid) != Err(rustix::io::Errno::SRCH)
     }
     #[cfg(not(unix))]
     {

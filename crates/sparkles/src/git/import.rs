@@ -2019,13 +2019,9 @@ fn read_ready(
 const READS_PER_TURN: usize = 16;
 
 #[cfg(unix)]
-fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
-    // SAFETY: `fd` is an open descriptor this process owns; `F_GETFL` only reads its flags.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    // SAFETY: `fd` is an open descriptor this process owns; `F_SETFL` sets `O_NONBLOCK` on it.
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+fn set_nonblocking(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(fd)?;
+    rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)?;
     Ok(())
 }
 
@@ -2043,9 +2039,15 @@ fn wait_bounded<S: OutputSink + 'static>(
     deadline: Option<Instant>,
     stop: Option<&AtomicBool>,
 ) -> std::io::Result<Waited> {
-    use std::os::fd::AsRawFd;
-    set_nonblocking(stdout.as_raw_fd())?;
-    set_nonblocking(stderr.as_raw_fd())?;
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::os::fd::AsFd;
+    // A short timeout lets the loop notice the child's exit and the deadline.
+    const POLL_TURN: Timespec = Timespec {
+        tv_sec: 0,
+        tv_nsec: 10_000_000,
+    };
+    set_nonblocking(stdout.as_fd())?;
+    set_nonblocking(stderr.as_fd())?;
     let (mut out, mut err) = (Some(stdout), Some(stderr));
     let mut stderr_sink = ByteLimitSink::new(MAX_STDERR_BYTES);
     let mut w = Waited {
@@ -2109,26 +2111,19 @@ fn wait_bounded<S: OutputSink + 'static>(
             }
             None => {}
         }
-        let mut fds: Vec<libc::pollfd> = [
-            out.as_ref().map(|r| r.as_raw_fd()),
-            err.as_ref().map(|r| r.as_raw_fd()),
+        let mut fds: Vec<PollFd<'_>> = [
+            out.as_ref().map(|r| r.as_fd()),
+            err.as_ref().map(|r| r.as_fd()),
         ]
         .into_iter()
         .flatten()
-        .map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        })
+        .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN))
         .collect();
         if fds.is_empty() {
             std::thread::sleep(Duration::from_millis(2));
         } else {
-            // SAFETY: `fds` is a live array of `fds.len()` initialized entries. A short
-            // timeout lets the loop notice the child's exit and the deadline.
-            unsafe {
-                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 10);
-            }
+            // The reads of the next turn find what is ready, also after an interrupt.
+            let _ = poll(&mut fds, Some(&POLL_TURN));
         }
     }
     // dropping the outputs closes them, so a writer outside the group gets EPIPE
@@ -2318,7 +2313,7 @@ fn wait_bounded<S: OutputSink + 'static>(
 /// The process group of a child started with `process_group(0)`.
 struct ProcessGroup {
     #[cfg(unix)]
-    pid: libc::pid_t,
+    pid: Option<rustix::process::Pid>,
     /// Set once the child is reaped, after which its id is never signalled.
     reaped: std::cell::Cell<bool>,
 }
@@ -2327,7 +2322,9 @@ impl ProcessGroup {
     fn of(_child: &std::process::Child) -> ProcessGroup {
         ProcessGroup {
             #[cfg(unix)]
-            pid: libc::pid_t::try_from(_child.id()).unwrap_or(0),
+            pid: i32::try_from(_child.id())
+                .ok()
+                .and_then(rustix::process::Pid::from_raw),
             reaped: std::cell::Cell::new(false),
         }
     }
@@ -2335,29 +2332,17 @@ impl ProcessGroup {
     /// Whether the child has exited, leaving it unreaped.
     #[cfg(unix)]
     fn exited(&self, _child: &mut std::process::Child) -> std::io::Result<bool> {
-        if self.pid <= 0 {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        let Some(pid) = self.pid else {
             return Ok(true);
-        }
-        // SAFETY: `libc::siginfo_t` is a plain C struct valid when zero-initialized.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `&mut info` is valid writable storage for `waitid`, and `WNOWAIT` leaves
-        // the child waitable so `Child::wait` still reaps it.
-        let r = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                self.pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
         };
-        if r != 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                return Ok(false);
-            }
-            return Err(e);
+        // NOWAIT leaves the child waitable, so `Child::wait` still reaps it.
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        match waitid(WaitId::Pid(pid), options) {
+            Ok(status) => Ok(status.is_some()),
+            Err(rustix::io::Errno::INTR) => Ok(false),
+            Err(e) => Err(e.into()),
         }
-        Ok(info.si_signo != 0)
     }
 
     #[cfg(not(unix))]
@@ -2375,11 +2360,9 @@ impl ProcessGroup {
             return;
         }
         #[cfg(unix)]
-        if self.pid > 0 {
-            // SAFETY: the group leader is our unreaped child, so `-pid` names its group.
-            unsafe {
-                libc::kill(-self.pid, libc::SIGKILL);
-            }
+        if let Some(pid) = self.pid {
+            // The group leader is our unreaped child, so its id names its group.
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
             return;
         }
         let _ = child.kill();
@@ -3994,9 +3977,9 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
+        let pid = rustix::process::Pid::from_raw(pid).unwrap();
         let gone = (0..100).any(|_| {
-            // SAFETY: signal 0 only probes whether `pid` exists without delivering a signal.
-            let dead = unsafe { libc::kill(pid, 0) } != 0;
+            let dead = rustix::process::test_kill_process(pid).is_err();
             if !dead {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -4567,81 +4550,32 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn send_fd(sock: &std::os::unix::net::UnixStream, fd: std::os::fd::RawFd) {
-        use std::os::fd::AsRawFd;
-        let mut byte = [1u8; 1];
-        let mut iov = libc::iovec {
-            iov_base: byte.as_mut_ptr().cast(),
-            iov_len: 1,
-        };
-        #[repr(C)]
-        union CmsgBuf {
-            _align: libc::cmsghdr,
-            bytes: [u8; 64],
-        }
-        let mut cbuf = CmsgBuf { bytes: [0; 64] };
-        // SAFETY: zeroed msghdr with valid iovec and aligned control buffer for one RawFd.
-        unsafe {
-            let space = libc::CMSG_SPACE(std::mem::size_of::<std::os::fd::RawFd>() as _) as usize;
-            assert!(space <= cbuf.bytes.len());
-            let mut msg: libc::msghdr = std::mem::zeroed();
-            msg.msg_iov = &mut iov;
-            msg.msg_iovlen = 1 as _;
-            msg.msg_control = cbuf.bytes.as_mut_ptr().cast();
-            msg.msg_controllen = space as _;
-            let cmsg = libc::CMSG_FIRSTHDR(&msg);
-            assert!(!cmsg.is_null());
-            (*cmsg).cmsg_level = libc::SOL_SOCKET;
-            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<std::os::fd::RawFd>() as _) as _;
-            std::ptr::copy_nonoverlapping(
-                &fd as *const std::os::fd::RawFd as *const u8,
-                libc::CMSG_DATA(cmsg),
-                std::mem::size_of::<std::os::fd::RawFd>(),
-            );
-            let n = libc::sendmsg(sock.as_raw_fd(), &msg, 0);
-            assert_eq!(n, 1, "sendmsg failed: {}", std::io::Error::last_os_error());
-        }
+    fn send_fd(sock: &std::os::unix::net::UnixStream, fd: std::os::fd::BorrowedFd<'_>) {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        let fds = [fd];
+        let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+        let iov = [std::io::IoSlice::new(&[1])];
+        let n = sendmsg(sock, &iov, &mut control, SendFlags::empty()).expect("sendmsg failed");
+        assert_eq!(n, 1);
     }
 
     #[cfg(unix)]
-    fn recv_fd(sock: &std::os::unix::net::UnixStream) -> std::os::fd::RawFd {
-        use std::os::fd::AsRawFd;
+    fn recv_fd(sock: &std::os::unix::net::UnixStream) -> std::os::fd::OwnedFd {
+        use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
         let mut byte = [0u8; 1];
-        let mut iov = libc::iovec {
-            iov_base: byte.as_mut_ptr().cast(),
-            iov_len: 1,
-        };
-        #[repr(C)]
-        union CmsgBuf {
-            _align: libc::cmsghdr,
-            bytes: [u8; 64],
-        }
-        let mut cbuf = CmsgBuf { bytes: [0; 64] };
-        // SAFETY: zeroed msghdr with valid iovec and aligned control buffer for one RawFd.
-        unsafe {
-            let space = libc::CMSG_SPACE(std::mem::size_of::<std::os::fd::RawFd>() as _) as usize;
-            assert!(space <= cbuf.bytes.len());
-            let mut msg: libc::msghdr = std::mem::zeroed();
-            msg.msg_iov = &mut iov;
-            msg.msg_iovlen = 1 as _;
-            msg.msg_control = cbuf.bytes.as_mut_ptr().cast();
-            msg.msg_controllen = space as _;
-            let n = libc::recvmsg(sock.as_raw_fd(), &mut msg, 0);
-            assert_eq!(n, 1, "recvmsg failed: {}", std::io::Error::last_os_error());
-            let cmsg = libc::CMSG_FIRSTHDR(&msg);
-            assert!(!cmsg.is_null());
-            assert_eq!((*cmsg).cmsg_level, libc::SOL_SOCKET);
-            assert_eq!((*cmsg).cmsg_type, libc::SCM_RIGHTS);
-            let mut fd: std::os::fd::RawFd = -1;
-            std::ptr::copy_nonoverlapping(
-                libc::CMSG_DATA(cmsg),
-                &mut fd as *mut std::os::fd::RawFd as *mut u8,
-                std::mem::size_of::<std::os::fd::RawFd>(),
-            );
-            assert!(fd >= 0);
-            fd
-        }
+        let mut iov = [std::io::IoSliceMut::new(&mut byte)];
+        let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let received =
+            recvmsg(sock, &mut iov, &mut control, RecvFlags::empty()).expect("recvmsg failed");
+        assert_eq!(received.bytes, 1);
+        let fd = control.drain().find_map(|message| match message {
+            RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
+            _ => None,
+        });
+        fd.expect("the message carries a descriptor")
     }
 
     /// Reaps a helper process owned by the outer test even if an assertion unwinds.
@@ -4711,21 +4645,19 @@ mod tests {
         };
         match std::env::var(ROLE).as_deref() {
             Ok("child") => {
+                use std::os::fd::AsFd;
                 // Hand this command's stdout pipe fd to the outer-owned helper and exit.
                 let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
                 fs::write(dir.join("child.pid"), std::process::id().to_string()).unwrap();
                 let mut sock = std::os::unix::net::UnixStream::connect(dir.join("sock")).unwrap();
-                send_fd(&sock, 1);
+                send_fd(&sock, std::io::stdout().as_fd());
                 let mut ack = [0u8; 1];
                 sock.read_exact(&mut ack).unwrap();
                 std::process::exit(0);
             }
             Ok("helper") => {
                 let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
-                // SAFETY: setsid takes no arguments and only changes this process.
-                unsafe {
-                    libc::setsid();
-                }
+                let _ = rustix::process::setsid();
                 let listener = std::os::unix::net::UnixListener::bind(dir.join("sock")).unwrap();
                 fs::write(dir.join("helper.pid"), std::process::id().to_string()).unwrap();
                 let (mut sock, _) = listener.accept().unwrap();
@@ -4736,9 +4668,7 @@ mod tests {
                 let until = Instant::now() + Duration::from_secs(20);
                 // Rust ignores SIGPIPE, so a write to the closed pipe fails with EPIPE.
                 loop {
-                    // SAFETY: writes one byte from a live buffer to the received pipe fd.
-                    let n = unsafe { libc::write(pipe_fd, b"x".as_ptr().cast(), 1) };
-                    if n < 0 || Instant::now() >= until {
+                    if rustix::io::write(&pipe_fd, b"x").is_err() || Instant::now() >= until {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(20));
@@ -4750,10 +4680,7 @@ mod tests {
                     &dir.join("release"),
                     until.saturating_duration_since(Instant::now()),
                 );
-                // SAFETY: pipe_fd is an owned descriptor received via SCM_RIGHTS.
-                unsafe {
-                    libc::close(pipe_fd);
-                }
+                drop(pipe_fd);
                 fs::write(dir.join("done"), "").unwrap();
                 std::process::exit(0);
             }
@@ -4806,8 +4733,8 @@ mod tests {
                     .is_none(),
                 "run {i}: helper already exited before release"
             );
-            // SAFETY: getpgid only reads the process table.
-            let group = unsafe { libc::getpgid(helper) };
+            let group = rustix::process::getpgid(rustix::process::Pid::from_raw(helper))
+                .map_or(-1, rustix::process::Pid::as_raw_pid);
             assert!(
                 !dir.join("done").exists() && group == helper && helper != child,
                 "run {i}: helper {helper} in group {group}, child {child}"
@@ -5526,9 +5453,10 @@ mod tests {
         };
         match std::env::var(ROLE).as_deref() {
             Ok("child") => {
+                use std::os::fd::AsFd;
                 let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
                 let mut sock = std::os::unix::net::UnixStream::connect(dir.join("sock")).unwrap();
-                send_fd(&sock, 1);
+                send_fd(&sock, std::io::stdout().as_fd());
                 let mut ack = [0u8; 1];
                 sock.read_exact(&mut ack).unwrap();
                 fs::write(dir.join("child.exited"), "").unwrap();
@@ -5536,10 +5464,7 @@ mod tests {
             }
             Ok("helper") => {
                 let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
-                // SAFETY: setsid takes no arguments and only changes this process.
-                unsafe {
-                    libc::setsid();
-                }
+                let _ = rustix::process::setsid();
                 let listener = std::os::unix::net::UnixListener::bind(dir.join("sock")).unwrap();
                 fs::write(dir.join("helper.ready"), "").unwrap();
                 let (mut sock, _) = listener.accept().unwrap();
@@ -5549,9 +5474,7 @@ mod tests {
                 drop(listener);
                 let until = Instant::now() + Duration::from_secs(20);
                 loop {
-                    // SAFETY: writes one byte to the received pipe fd until EPIPE.
-                    let n = unsafe { libc::write(pipe_fd, b"x".as_ptr().cast(), 1) };
-                    if n < 0 || Instant::now() >= until {
+                    if rustix::io::write(&pipe_fd, b"x").is_err() || Instant::now() >= until {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(20));
@@ -5560,10 +5483,7 @@ mod tests {
                     &dir.join("release"),
                     until.saturating_duration_since(Instant::now()),
                 );
-                // SAFETY: pipe_fd is an owned descriptor received via SCM_RIGHTS.
-                unsafe {
-                    libc::close(pipe_fd);
-                }
+                drop(pipe_fd);
                 std::process::exit(0);
             }
             _ => {}
@@ -6267,11 +6187,8 @@ mod tests {
         .1;
         if std::env::var(ROLE).as_deref() == Ok("helper") {
             let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
-            // SAFETY: setsid and alarm take no pointers and only affect this helper process.
-            unsafe {
-                libc::setsid();
-                libc::alarm(30);
-            }
+            let _ = rustix::process::setsid();
+            nix::unistd::alarm::set(30);
             let listener = std::os::unix::net::UnixListener::bind(dir.join("sock")).unwrap();
             fs::write(dir.join("helper.pid"), std::process::id().to_string()).unwrap();
             // Block waiting for a peer that never connects (bounded by alarm as a safety net).
@@ -6291,7 +6208,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let helper_pid = helper_child.id() as libc::pid_t;
+        let helper_pid = rustix::process::Pid::from_child(&helper_child);
         let guard = OwnedHelper {
             child: Some(helper_child),
             release: dir.path().join("release"),
@@ -6328,12 +6245,10 @@ mod tests {
             "OwnedHelper drop took too long: {:?}",
             started.elapsed()
         );
-        // SAFETY: signal 0 only probes whether the reaped helper PID still exists.
-        let alive = unsafe { libc::kill(helper_pid, 0) };
-        assert_eq!(alive, -1, "helper PID {helper_pid} survived guard drop");
         assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
+            rustix::process::test_kill_process(helper_pid),
+            Err(rustix::io::Errno::SRCH),
+            "helper PID {helper_pid} survived guard drop"
         );
     }
 

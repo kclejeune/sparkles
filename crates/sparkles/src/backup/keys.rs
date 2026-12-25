@@ -93,8 +93,7 @@ fn read_private(
                 unavailable(label, "key file must not be group/world accessible")
             );
         }
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        if !owner_allowed(meta.uid(), unsafe { libc::geteuid() }) {
+        if !owner_allowed(meta.uid(), rustix::process::geteuid().as_raw()) {
             bail!(
                 "{}",
                 unavailable(
@@ -112,14 +111,8 @@ fn read_private(
     };
     #[cfg(target_os = "macos")]
     let opened = {
-        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
-        let mut path = [0_u8; libc::PATH_MAX as usize];
-        // SAFETY: F_GETPATH writes a NUL-terminated path of at most PATH_MAX
-        // bytes for this still-open descriptor. Validate the result before use.
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
-            return Err(unavailable(label, "cannot validate opened key file"));
-        }
-        let path = std::ffi::CStr::from_bytes_until_nul(&path)
+        use std::os::unix::ffi::OsStrExt;
+        let path = rustix::fs::getpath(&file)
             .map_err(|_| unavailable(label, "cannot validate opened key file"))?;
         std::fs::canonicalize(std::ffi::OsStr::from_bytes(path.to_bytes()))
             .map_err(|_| unavailable(label, "cannot validate opened key file"))?
@@ -264,12 +257,11 @@ impl Process {
     }
     fn kill_group(&mut self) {
         #[cfg(unix)]
-        if self.group > 0 {
-            // SAFETY: `self.group > 0` is our unreaped child's process group id; `kill`
-            // takes no pointers and sends `SIGKILL` to that process group.
-            unsafe {
-                libc::kill(-self.group, libc::SIGKILL);
-            }
+        if self.group > 0
+            && let Some(group) = rustix::process::Pid::from_raw(self.group)
+        {
+            // The group is our unreaped child's, so its id still names it.
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
             // The process may be reaped by the next await. Never signal this PID
             // again after relinquishing that identity fence.
             self.group = 0;
@@ -317,25 +309,15 @@ impl Drop for Process {
 // Darwin siginfo_t contains raw pointers and is not Send. Keep it entirely
 // outside the async state so only a primitive exit observation crosses awaits.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-fn provider_has_exited(pid: libc::pid_t) -> std::io::Result<bool> {
-    // SAFETY: `libc::siginfo_t` is a plain C struct valid when zero-initialized.
-    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-    // SAFETY: `waitid` writes child status into the valid writable `&mut info` storage;
-    // `WNOWAIT` retains the child's identity until its group has been killed.
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-        )
-    };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: successful waitid initialized the child-status fields. Zeroed
-    // storage also covers platforms that leave it untouched when no exit exists.
-    Ok(unsafe { info.si_pid() } > 0)
+fn provider_has_exited(pid: i32) -> std::io::Result<bool> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let pid = Pid::from_raw(pid).ok_or(rustix::io::Errno::INVAL)?;
+    // NOWAIT retains the child's identity until its group has been killed.
+    let status = waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+    )?;
+    Ok(status.is_some())
 }
 
 async fn command(
@@ -833,6 +815,10 @@ mod tests {
             .contains("timed out")
         );
     }
+    /// Whether `pid` exists, as signal 0 reports it without delivering a signal.
+    fn probe(pid: i32) -> rustix::io::Result<()> {
+        rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap())
+    }
     // A missing /proc entry is not a process oracle on macOS. Require a native
     // state query, or an independently confirmed ESRCH when the process is absent.
     fn process_stopped(pid: &str) -> bool {
@@ -845,14 +831,12 @@ mod tests {
             assert!(state.status.success(), "native process query failed");
             return state_text.starts_with('Z');
         }
-        let pid: libc::pid_t = pid.parse().unwrap();
-        // SAFETY: signal zero only inspects existence and never sends a signal.
-        if unsafe { libc::kill(pid, 0) } == 0 {
+        let Err(error) = probe(pid.parse().unwrap()) else {
             return false;
-        }
+        };
         assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH),
+            error,
+            rustix::io::Errno::SRCH,
             "process absence must be confirmed"
         );
         true
@@ -944,7 +928,7 @@ printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
             pidfile.to_str().unwrap().into(),
         ];
         let task = tokio::spawn(async move { command(&argv, 30, &Ctl::default(), "test").await });
-        let pid: libc::pid_t = tokio::time::timeout(Duration::from_secs(3), async {
+        let pid: i32 = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if let Ok(text) = std::fs::read_to_string(&pidfile)
                     && let Ok(pid) = text.parse()
@@ -959,8 +943,7 @@ printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         tokio::time::timeout(Duration::from_secs(3), async {
-            // SAFETY: signal 0 only probes whether `pid` exists without delivering a signal.
-            while unsafe { libc::kill(pid, 0) } == 0 {
+            while probe(pid).is_ok() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -983,7 +966,7 @@ printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
             "provider".into(),
             pidfile.to_str().unwrap().into(),
         ];
-        let pid: libc::pid_t = runtime.block_on(async {
+        let pid: i32 = runtime.block_on(async {
             tokio::spawn(async move { command(&argv, 30, &Ctl::default(), "test").await });
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
@@ -1000,8 +983,7 @@ printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         });
         drop(runtime);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        // SAFETY: signal 0 only probes whether `pid` exists without delivering a signal.
-        while unsafe { libc::kill(pid, 0) } == 0 {
+        while probe(pid).is_ok() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "provider survived runtime shutdown as a zombie"
@@ -1021,16 +1003,14 @@ printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let pid = child.id().unwrap() as libc::pid_t;
+        let pid = child.id().unwrap() as i32;
         let process = Process {
             child: Some(child),
             group: pid,
             fail_reaper_spawn: true,
         };
         drop(process);
-        // SAFETY: signal 0 only probes whether `pid` exists without delivering a signal.
-        let rc = unsafe { libc::kill(pid, 0) };
-        assert_eq!(rc, -1, "fallback must reap the owned provider");
+        assert!(probe(pid).is_err(), "fallback must reap the owned provider");
     }
 
     #[tokio::test]
@@ -1072,10 +1052,8 @@ printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
                 .is_err()
         );
         let mut pids = pids.split_whitespace();
-        let provider: libc::pid_t = pids.next().unwrap().parse().unwrap();
-        // SAFETY: signal 0 only probes whether `provider` exists without delivering a signal.
-        let rc = unsafe { libc::kill(provider, 0) };
-        assert_eq!(rc, -1, "provider must be reaped");
+        let provider: i32 = pids.next().unwrap().parse().unwrap();
+        assert!(probe(provider).is_err(), "provider must be reaped");
         let descendants: Vec<_> = pids.collect();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {

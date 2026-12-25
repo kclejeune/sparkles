@@ -1391,8 +1391,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         // Root bypasses POSIX directory write permission checks.
-        // SAFETY: `geteuid` has no preconditions and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
+        if rustix::process::geteuid().is_root() {
             return;
         }
 
@@ -4248,8 +4247,7 @@ mod tests {
 
         // Unreadable competing `.replaced-*` directory must also stay scoped to `/doomed`.
         #[cfg(unix)]
-        // SAFETY: `geteuid` has no preconditions and cannot fail.
-        if unsafe { libc::geteuid() } != 0 {
+        if !rustix::process::geteuid().is_root() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&replaced, std::fs::Permissions::from_mode(0o000)).unwrap();
             let opened = Catalog::open(dir.path(), Default::default());
@@ -4749,8 +4747,7 @@ mod tests {
 
         // Case 3: unreadable swap marker must stay isolated to `/doomed` while `/healthy` opens.
         #[cfg(unix)]
-        // SAFETY: `geteuid` has no preconditions and cannot fail.
-        if unsafe { libc::geteuid() } != 0 {
+        if !rustix::process::geteuid().is_root() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&swap_marker, std::fs::Permissions::from_mode(0o000)).unwrap();
             let opened = Catalog::open(dir.path(), Default::default());
@@ -5758,8 +5755,7 @@ mod tests {
     fn unreadable_identity_is_retried_at_both_original_and_staged_paths() {
         use std::os::unix::fs::PermissionsExt;
 
-        // SAFETY: `geteuid` has no preconditions and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
+        if rustix::process::geteuid().is_root() {
             return;
         }
 
@@ -5799,8 +5795,7 @@ mod tests {
     fn incomplete_byte_counts_are_reported_for_inaccessible_directories() {
         use std::os::unix::fs::PermissionsExt;
 
-        // SAFETY: `geteuid` has no preconditions and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
+        if rustix::process::geteuid().is_root() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

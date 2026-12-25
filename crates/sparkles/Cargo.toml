@@ -80,7 +80,7 @@ windows-sys.workspace = true
 
 # getrusage in the benchmarks, and alarm in the import tests
 [target.'cfg(unix)'.dev-dependencies]
-nix.workspace = true
+nix = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 # The tests use the test hooks of the `failpoints` feature, such as `Store::set_clock`,
