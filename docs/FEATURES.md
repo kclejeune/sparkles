@@ -144,6 +144,8 @@ dataset beyond loopback.
 | Task | What Sparkles provides |
 |---|---|
 | Restrict access | [Grants](server/README.md#access-control-and-security) apply per dataset, graph, branch, endpoint or triple. |
+| Sign in with a smart card | [Client certificates](API.md#client-certificates) from CAC, PIV and YubiKey hardware name principals, with key usage, policy and CRL checks. |
+| Protect traffic | [TLS profiles](USAGE.md#tls-profiles) default to TLS 1.3 with hybrid post-quantum key exchange and include a CNSA 2.0 profile. |
 | Offer fixed operations | [Stored queries and updates](USAGE.md#stored-queries) take typed parameters. [GraphQL](USAGE.md#graphql) supports queries and optional mutations. |
 | Protect a branch | [Gate suites](API.md#required-gate-suites) must pass before a merge. A suite can combine SHACL shapes with SPARQL and lint checks. HTTP, MCP, the [CLI](USAGE.md#merge-gates), the bindings and [C](USAGE.md#merge-gates-from-c) manage it. |
 | Track source vocabularies | The [resource catalog](server/README.md#resource-catalog) records downloads, versions and redistribution licences, and proposes version updates. |

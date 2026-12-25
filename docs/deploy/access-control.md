@@ -27,9 +27,10 @@ sparkles serve --host 0.0.0.0 --port 3030 \
   --auth-config /etc/sparkles/auth.toml
 ```
 
-Sparkles supports HTTP Basic, scoped bearer tokens, OIDC JWTs, Cloudflare Access headers
-and trusted proxy headers over hot-reloading TLS
-([principals](../API.md#principals-and-credentials), [TLS](../USAGE.md#tls)).
+Sparkles supports HTTP Basic, scoped bearer tokens, OIDC JWTs, Cloudflare Access headers,
+trusted proxy headers and [client certificates](../API.md#client-certificates) over
+hot-reloading TLS ([principals](../API.md#principals-and-credentials),
+[TLS](../USAGE.md#tls)).
 
 ## Grant evaluation
 

@@ -33,6 +33,28 @@
 - In Rust, `QueryOptions::telemetry` takes a `QueryTelemetry` that another thread can read
   while the query runs.
 
+### Client certificates and post-quantum TLS
+
+- **Breaking:** the HTTPS listener, the CLI, the Rust client and replication now use TLS 1.3
+  with AES-256-GCM only. `--tls-profile legacy` brings TLS 1.2 back for an old peer.
+- **Breaking:** client certificates with RSA keys below 3072 bits are refused, including
+  those of replication peers. `--tls-client-min-rsa-bits 2048` admits them.
+- Added `--tls-profile` with hybrid post-quantum, pure ML-KEM, CNSA 2.0, classical and
+  legacy sets. The default prefers X25519MLKEM768 and falls back to P-384. SecP384r1MLKEM1024
+  and SLH-DSA are not available in the TLS library.
+- Added the `[tls]` table, which makes a verified client certificate a `cert` principal. It
+  reads the subject, common name, email, UPN, Kerberos principal, FASC-N, EDIPI, serial
+  number, DNS name or URI, and can require extended key usages and certificate policies.
+- Added `--tls-client-auth`, and `--tls-client-crl` for CRL files and directories that are
+  read again when they change. A certificate without a current CRL is refused unless
+  `--tls-client-crl-mode best-effort` is set.
+- The CLI and the MCP bridge can present a client certificate from a file, or from a CAC, a
+  PIV card or a YubiKey through a PKCS#11 module, with `--tls-identity`,
+  `--tls-pkcs11-module` and `--tls-pkcs11-uri`.
+- Added OpenID Connect front-channel logout at `/$/auth/oidc/frontchannel-logout`.
+- `whoami` can answer the principal kind `cert` and the method `mtls`. Earlier versions of
+  the server cannot read a token store that holds a token minted by a certificate.
+
 ### GraphQL mutations
 
 - **Generated GraphQL mutations.** A GraphQL configuration with `mutations` has `createT`,

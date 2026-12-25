@@ -2329,6 +2329,38 @@ paths or raw error messages. Authentication refusals and hidden-object checks re
 their existing access-log behavior. Events use the configured tracing output and
 filters; they do not add a separate durable audit journal.
 
+### Client certificates, TLS profiles and front-channel logout
+
+This part of item 63 adds the `sparkles-tls` profiles, client certificate principals, CRLs,
+PKCS#11 client keys and front-channel logout. Five points differ from the plan.
+
+* The mode is the flag `--tls-client-auth` rather than `tls.client_auth` in the auth
+  configuration. The verifier belongs to the listener, which also serves replication peers
+  without an auth configuration.
+* The principal is `cert:<name>`, where `tls.principal` selects the name, rather than
+  `cert:<subject>`. Smart card subjects change when a card is reissued, while an EDIPI or a
+  UPN does not.
+* `[[tls.client_users]]` maps that name to a configured user's grants. The principal stays
+  a `cert`, so logs and token owners show how the caller signed in. A certificate without a
+  mapping goes through `[external]`.
+* The auth configuration can require extended key usages and certificate policies, which
+  rustls does not check. The policy check covers the certificate and the CA certificates
+  that the client sends. It does not follow policy mappings.
+* The answer of the front-channel logout route does not reveal whether the `sid` exists. It
+  still carries the server-wide `X-Frame-Options: DENY`, which browsers ignore beside
+  `frame-ancestors`.
+
+CRLs fail closed by default. A CRL set that fails to load leaves the earlier one in force
+until its `nextUpdate`. Verified certificates are checked again at most every 60 seconds, so
+revocation reaches open connections and streams. TLS sessions are not resumed when client
+certificates are in use, because a resumed session would skip the check.
+
+The default profile is TLS 1.3 only for the listener, the CLI, the Rust client and
+replication. Earlier versions also accepted TLS 1.2, which `--tls-profile legacy` restores.
+Existing replication peers with RSA-2048 certificates need `--tls-client-min-rsa-bits
+2048`. A token store that holds a token minted by a certificate cannot be read by an earlier
+version of the server.
+
 ### Scope changes
 
 **Local user and role management.** The non-goal in §1.2 excluded managing users through the API, so that config users stayed in the file. Local user and role management through the API and the UI is now planned under [ROADMAP](../ROADMAP.md) item 466 in this spec's Roadmap follow-ups.
@@ -2337,24 +2369,15 @@ filters; they do not add a separate durable audit journal.
 
 Item 62's [dataset administration audit](#dataset-administration-audit) is available.
 
-**Mutual TLS, OCSP, opaque-token introspection, front-channel logout and Cloudflare
-group lookup** (item 63, Tier 6, [ROADMAP](../ROADMAP.md)).
+**OCSP, opaque-token introspection and Cloudflare group lookup** (item 63, Tier 6,
+[ROADMAP](../ROADMAP.md)). Mutual TLS and front-channel logout from the same item are
+[available](#client-certificates-tls-profiles-and-front-channel-logout).
 
-* **What is missing today.** `tls.rs` builds its rustls configuration with
-  `with_no_client_auth()`, so no client certificate is requested. The server does not
-  staple OCSP responses. An access token on the API must be a JWT: the OIDC provider's
-  tokens are checked for signature, issuer, expiry and an audience in
-  `oidc.api_audience` (`auth/config.rs`; with an empty list no access token is
-  accepted), and opaque tokens cannot be checked. Only back-channel logout exists. A
-  Cloudflare Access principal gets the groups in the assertion only.
-* **Mutual TLS.** `--tls-client-ca FILE` and `tls.client_auth = "optional" |
-  "required"` in the auth config. rustls verifies the chain against that CA set (with
-  CRLs from `--tls-client-crl`); the handshake does no authorization. A verified
-  certificate becomes a principal `cert:<subject>` mapped to a user by a
-  `[[tls.client_users]]` table matching the subject DN or a SAN (DNS, email or URI), with
-  that user's grants. With `optional`, a request without a certificate falls through to
-  the other schemes. The certificate's identity is never combined with another scheme's
-  in one request. Reload on SIGHUP with the certificate pair, as today.
+* **What is missing today.** The server does not staple OCSP responses. An access token on
+  the API must be a JWT: the OIDC provider's tokens are checked for signature, issuer,
+  expiry and an audience in `oidc.api_audience` (`auth/config.rs`; with an empty list no
+  access token is accepted), and opaque tokens cannot be checked. A Cloudflare Access
+  principal gets the groups in the assertion only.
 * **OCSP stapling.** rustls serves a stapled response given to it, so the server fetches
   one from the responder named in the certificate's AIA extension at start and before
   half its validity has passed, through the outbound policy, and keeps the last good
@@ -2370,16 +2393,20 @@ group lookup** (item 63, Tier 6, [ROADMAP](../ROADMAP.md)).
   60), so a revoked token stops working within that time. Inactive answers are cached
   for 10 seconds to bound the cost of a flood of bad tokens, which the existing failed
   login rate limit also covers.
-* **Front-channel logout.** `GET /$/auth/oidc/frontchannel-logout?iss=…&sid=…`, per
-  OpenID Connect Front-Channel Logout 1.0, ends the sessions with that `sid` as
-  back-channel logout does, answers a page with no content that the provider embeds in
-  an iframe, and sets `Cache-Control: no-store`. The CSP's `frame-ancestors` allows the
-  provider's origin for this route only.
 * **Cloudflare group lookup.** With `cloudflare_access.identity_groups = true`, the
   server fetches the user's identity from the team domain's `get-identity` endpoint
   with the request's `CF_Authorization` cookie, caches it for the assertion's lifetime,
   and takes the groups from it. The fetch goes through the outbound policy; on failure
   the principal keeps the assertion's groups and the server logs a warning.
+* **TLS profile for other outbound requests.** `SERVICE`, `LOAD`, webhooks and the
+  identity provider keep TLS 1.2 available and prefer X25519MLKEM768. A deployment that
+  must refuse classical key exchange everywhere needs a setting for them.
+* **Algorithms the TLS library lacks.** rustls with aws-lc-rs has no SecP384r1MLKEM1024
+  group and no SLH-DSA signatures. SecP384r1MLKEM1024 would become the first choice of
+  `hybrid`, since it alone pairs a hybrid with ML-KEM-1024.
+* **PKCS#11 acceptance.** The URI parser, the signature encoding and the errors of a
+  missing module have unit tests. A handshake through a software token such as SoftHSM
+  needs a CI fixture, and CAC, PIV and YubiKey hardware needs a recorded manual run.
 
 #### Security and audit workstream
 

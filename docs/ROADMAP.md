@@ -128,17 +128,11 @@ combining newly scoped operational work with items promoted from later tiers.
   GraphQL Playground UI, reasoning-aware Ask and facets, Mappings UI, schema
   diagram validation overlays, Leiden embedding-map coloring and
   restricted-caller projections (1778, 233, 120, 140, 142).
-- **Security, authentication and tiered operations:** deliver a default TLS 1.3
-  profile preferring hybrid post-quantum key exchange (X25519MLKEM768 and
-  SecP384r1MLKEM1024) with AES-256-GCM, SHA-384+ and non-deprecated classical
-  interoperability fallbacks, plus a selectable strict CNSA 2.0 profile using
-  pure ML-KEM-1024 key establishment and ML-DSA-87 signatures, with no
-  NSA-deprecated defaults or recommendations. Add native CAC, PIV and YubiKey
-  X.509 principal mapping, policy OID and EKU enforcement, CRL revocation and
-  opt-in CLI PKCS#11 URI support (63). Finish the encryption phases
-  beyond repository key wrapping with CNSA 2.0-aligned defaults (65), and wire
-  X17 tiered-segment server configuration, transfer scheduling and S3 storage
-  integration (1764).
+- **Security, authentication and tiered operations:** finish the
+  client-certificate work with a PKCS#11 fixture in CI and acceptance on CAC, PIV
+  and YubiKey hardware (63). Finish the encryption phases beyond repository key
+  wrapping with CNSA 2.0-aligned defaults (65), and wire X17 tiered-segment
+  server configuration, transfer scheduling and S3 storage integration (1764).
 
 [Pre-0.1.0 expanded release queue](ROADMAP-DETAILS.md#pre-010-expanded-release-queue)
 

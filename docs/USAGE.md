@@ -164,8 +164,9 @@ sparkles serve --host 0.0.0.0 --port 443 --auth-config /etc/sparkles/auth.toml \
 
 `--tls-cert` is a PEM file with the server's certificate first and its intermediates
 after it. `--tls-key` is its PEM private key (PKCS#8, PKCS#1 or SEC1). The server checks
-that the key fits the certificate before it binds. It speaks TLS 1.2 and 1.3 through
-rustls, and clients choose HTTP/2 or HTTP/1.1 through ALPN. Plain HTTP on the same port
+that the key fits the certificate before it binds. It speaks TLS 1.3 with AES-256-GCM and
+a post-quantum key exchange by default, and [TLS profiles](#tls-profiles) select other
+cryptography. Clients choose HTTP/2 or HTTP/1.1 through ALPN. Plain HTTP on the same port
 gets no answer.
 
 The server reads both files again on SIGHUP and when either file changes, which it
@@ -179,6 +180,143 @@ Over TLS, the server sets `X-Forwarded-Proto: https` on requests that do not car
 header, so session cookies get `Secure` and the `__Host-` prefix, and origin checks see
 `https`. The `--metrics-addr` listener and `--unix-socket` stay plain HTTP, and
 `--tls-cert` cannot be combined with `--unix-socket`.
+
+#### TLS profiles
+
+`--tls-profile` (or `SPARKLES_TLS_PROFILE`) names the protocol versions, key exchange and
+certificate signatures. It applies to the HTTPS listener, to the CLI and the MCP bridge
+when they connect to a server, and to replication. `rsparql` and `rupdate` use it for any
+endpoint, so an endpoint of another vendor that has only TLS 1.2 needs `legacy`.
+
+| Profile | Protocol | Key exchange, most preferred first |
+|---|---|---|
+| `hybrid` (default) | TLS 1.3 | X25519MLKEM768, SecP256r1MLKEM768, ML-KEM-1024, then P-384 for a peer without post-quantum support |
+| `hybrid-only` | TLS 1.3 | X25519MLKEM768, SecP256r1MLKEM768, ML-KEM-1024 |
+| `post-quantum` | TLS 1.3 | ML-KEM-1024, ML-KEM-768 |
+| `cnsa2` | TLS 1.3 | ML-KEM-1024, with ML-DSA-87 certificates only |
+| `classical` | TLS 1.3 | P-384, X25519, P-256 |
+| `legacy` | TLS 1.2 and 1.3 | Every group and cipher suite that rustls enables |
+
+Every profile but `legacy` offers `TLS_AES_256_GCM_SHA384` as its only cipher suite.
+`legacy` exists for a peer that has no TLS 1.3. It also admits AES-128, so it is not
+suitable for a new deployment. TLS 1.0, TLS 1.1, SHA-1 signatures and RSA key transport
+are not implemented and no option enables them.
+
+The default suits a server that must reach current browsers and libraries while it
+protects recorded traffic against a later quantum computer. `hybrid-only` and
+`post-quantum` refuse a peer that has no post-quantum key exchange. `post-quantum`
+changes the key exchange alone and still accepts elliptic-curve and RSA certificates.
+
+`cnsa2` is the only profile limited to the algorithms of the NSA's Commercial National
+Security Algorithm Suite 2.0, which are ML-KEM-1024, ML-DSA-87, AES-256 and SHA-384. The
+hybrid groups use ML-KEM-768, which is below that suite's level. With `cnsa2`, the
+certificates of the server, its clients and their CAs all need ML-DSA-87 keys, so
+certificates of public CAs and the keys on current smart cards do not work with it. The
+profile selects algorithms. It does not make a build a validated FIPS module.
+
+ML-DSA-44, ML-DSA-65 and ML-DSA-87 (FIPS 204) certificates work with every profile except
+`cnsa2`, which takes ML-DSA-87 alone. The TLS library implements neither the
+SecP384r1MLKEM1024 hybrid nor SLH-DSA (FIPS 205), so no profile has them.
+
+The profile does not apply to requests that leave for other services, such as `SERVICE`,
+`LOAD`, webhooks and the identity provider. Those prefer X25519MLKEM768 and accept
+TLS 1.2, because the operator of the remote service chooses what it supports.
+
+#### Client certificates
+
+`--tls-client-ca` asks each TLS client for a certificate and verifies it against a PEM
+bundle of CAs. Smart cards such as a CAC, a PIV card or a YubiKey work this way, and so do
+[replication peers](#replication).
+
+```sh
+sparkles serve --host 0.0.0.0 --port 443 --auth-config /etc/sparkles/auth.toml \
+  --tls-cert /etc/sparkles/fullchain.pem --tls-key /etc/sparkles/key.pem \
+  --tls-client-ca /etc/sparkles/client-cas.pem --tls-client-auth optional \
+  --tls-client-crl /var/lib/sparkles-crl --loc wiki=db/wiki
+```
+
+The handshake only verifies the certificate. The `[tls]` table of the auth configuration
+decides [which principal it names](API.md#client-certificates) and which key usages and
+certificate policies it needs. Without that table, a certificate gives access to nothing
+except the replication routes of a listed peer.
+
+With `--tls-client-auth optional`, a client without a certificate can still use a
+password, a token or a session. With `required`, the handshake fails without a verified
+certificate, and that includes health checks and metrics scrapes on the same port.
+
+`--tls-client-crl` names a CRL in PEM or DER, or a directory of `.crl`, `.pem` and `.der`
+files, and can be repeated. The server reads CRLs from disk only. A timer or cron job has
+to download them, and should replace each file by renaming a complete one over it. Changed
+files are read within a minute and on SIGHUP. A set that does not load is logged, and the
+server keeps the CRLs it has until they expire.
+
+A certificate that a CRL lists is always refused. `--tls-client-crl-mode` decides what
+happens without a current CRL:
+
+* `require`, the default, fails closed. Every certificate below the trust anchor needs an
+  unexpired CRL of its issuer, so an expired CRL locks its holders out.
+* `best-effort` accepts the certificate when the CRL is missing or expired.
+
+Revocation also ends the access of connections that are already open, within about a
+minute of the new CRL being read. OCSP is not supported.
+
+RSA keys in a client's chain need 3072 bits by default. Some older smart cards hold RSA
+keys of 2048 bits, which `--tls-client-min-rsa-bits 2048` admits. Reissuing those cards
+with P-384 or RSA-3072 keys is the better course, since 2048 bits is below the CNSA
+minimum. The CA bundle is read once at startup, so a change to it needs a restart.
+
+#### Connecting with a client certificate
+
+Every command that takes `--server`, along with `sparkles auth` and the MCP bridge, can
+present a client certificate. `--tls-identity FILE` reads a certificate chain and its
+private key from one PEM file:
+
+```sh
+sparkles query --server https://sparql.example.org --dataset wiki \
+  --tls-identity ~/.config/sparkles/client.pem 'ASK {}'
+```
+
+A key on a smart card is used through its PKCS#11 module, and it never leaves the card:
+
+```sh
+# a CAC or PIV card, through OpenSC
+sparkles auth status --server https://sparql.example.org \
+  --tls-pkcs11-module /usr/lib/x86_64-linux-gnu/opensc-pkcs11.so
+
+# a YubiKey's PIV authentication slot (9a), through Yubico's module
+sparkles query --server https://sparql.example.org --dataset wiki \
+  --tls-pkcs11-module /usr/local/lib/libykcs11.so \
+  --tls-pkcs11-uri 'pkcs11:id=%01;type=private' 'ASK {}'
+```
+
+`--tls-pkcs11-uri` is an RFC 7512 URI that chooses the token and the certificate. It can
+be left out when one token is present with one certificate. Otherwise the error
+lists the candidates. The attributes `token`, `manufacturer`, `model`, `serial`,
+`slot-id`, `object`, `id` and `type` select, and the query takes `module-path`,
+`pin-source` and `pin-value`. Any other attribute is an error.
+
+| Flag | Environment variable |
+|---|---|
+| `--tls-profile` | `SPARKLES_TLS_PROFILE` |
+| `--tls-identity` | `SPARKLES_TLS_IDENTITY` |
+| `--tls-pkcs11-module` | `SPARKLES_TLS_PKCS11_MODULE` |
+| `--tls-pkcs11-uri` | `SPARKLES_TLS_PKCS11_URI` |
+| none | `SPARKLES_TLS_PKCS11_PIN` |
+
+The command asks for the PIN on the terminal. Without a terminal, the PIN comes from
+`SPARKLES_TLS_PKCS11_PIN` or from the file that `pin-source` names. A `pin-value` in the
+URI works but is visible in the process list. A wrong PIN is not tried again, because a
+card locks after a few failures.
+
+Only the holder's own certificate is sent from a card, without the CA that issued it. The
+server's `--tls-client-ca` bundle therefore has to contain the issuing CAs, and not just
+their root.
+
+The module is loaded when a command first connects, so neither the build nor a machine
+without a card needs any PKCS#11 library. The module's path must be absolute, and the module
+runs as code inside the process, so it must come from a trusted source. RSA, P-256 and
+P-384 keys on a card are supported on Unix. The `pkcs11` Cargo feature is on by default in
+the `sparkles` binary and off in the Rust client crate.
 
 ### Endpoints and operations
 
@@ -511,6 +649,12 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 | `--allow-open-network` | off | Serve without `--auth-config` on a non-loopback address, and log a warning. Also `SPARKLES_ALLOW_OPEN_NETWORK=1`. |
 | `--public-host NAME` | | Register a public host name. Repeat for each name. The [host check](#network-exposure) returns `421` for unrecognized names. |
 | `--tls-cert FILE`, `--tls-key FILE` | | Serve HTTPS with this PEM certificate chain and key (see [TLS](#tls)). Both are re-read on SIGHUP and when they change. |
+| `--tls-profile PROFILE` | `hybrid` | The [TLS profile](#tls-profiles) of the listener, the CLI and replication. |
+| `--tls-client-ca FILE` | | Verify client certificates against this PEM bundle (see [Client certificates](#client-certificates)). |
+| `--tls-client-auth MODE` | `optional` | `required` refuses a TLS client without a verified certificate. |
+| `--tls-client-crl PATH` | | Check client certificates against this CRL file or directory. Repeat for more. |
+| `--tls-client-crl-mode MODE` | `require` | `best-effort` accepts a certificate whose issuer has no current CRL. |
+| `--tls-client-min-rsa-bits N` | `3072` | The smallest RSA key in a client's chain, at least 2048. |
 | `--cors-origin ORIGIN` | none | Allow this browser origin. Repeat for additional origins and review the [access implications](#network-exposure). |
 
 #### Deadlines and execution
@@ -2635,7 +2779,9 @@ sparkles serve --port 3031 --data /srv/replica \
 
 A primary serving static mutual TLS peers passes `--tls-cert`, `--tls-key`,
 `--tls-client-ca`, and `--peer-roster-file` with entries mapping `node_id`, `role`, and
-leaf `leaf_spki_sha256`. The peer roster reloads on `SIGHUP` and file modification, and
+leaf `leaf_spki_sha256`. The [client certificate](#client-certificates) options for CRLs
+and key sizes apply to peers too, so a peer whose certificate or CA has an RSA-2048 key
+needs `--tls-client-min-rsa-bits 2048` or a new certificate. The peer roster reloads on `SIGHUP` and file modification, and
 followers re-read `token_file` on every request so bearer credentials rotate without a
 restart.
 

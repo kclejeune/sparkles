@@ -36,7 +36,10 @@ transaction boundaries).
 
 Credentials refuse plain non-loopback HTTP unless `--insecure-http` is passed.
 The rule covers credentials in the URL of `rsparql --service` and `rupdate --service`,
-which are sent as `--user` sends them.
+which are sent as `--user` sends them. HTTPS connections to a server take a
+[TLS profile](../USAGE.md#tls-profiles) and a
+[client certificate](../USAGE.md#connecting-with-a-client-certificate) through
+`--tls-profile`, `--tls-identity`, `--tls-pkcs11-module` and `--tls-pkcs11-uri`.
 
 ## Global options
 

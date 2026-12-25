@@ -6714,7 +6714,7 @@ branch's protection answers `409 change-requests-required`.
 `PUT /$/vocabularies/{ds}/{id}` governs a branch or changes a vocabulary. Its body names
 the `branch`, an optional `title`, the `graphs` as IRIs, the `editors`, `reviewers` and
 `approvers`, and `requiredApprovals` from 1 to 10, which defaults to 1. A member is
-`user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME`, `role:NAME` or `local`. An approver
+`user:NAME`, `oidc:NAME`, `proxy:NAME`, `cert:NAME`, `group:NAME`, `role:NAME` or `local`. An approver
 also holds the reviewer role. The route needs `admin` on the whole release branch, and
 the branch must be protected, which `409 branch-not-protected` reports otherwise. A branch
 has at most one vocabulary, and a vocabulary keeps its branch. A change of the roles or of
@@ -13575,7 +13575,10 @@ Each request resolves to one principal. The first applicable source wins:
    `proxy.trusted`. An entry there is a CIDR, or `unix` for `--unix-socket`. From any
    other peer the headers are ignored and counted in
    `sparkles_auth_untrusted_proxy_headers_total`.
-5. **Anonymous**, with the grants of `[anonymous]` (none by default).
+5. **The client certificate** of the TLS connection, when the `[tls]` table is set (see
+   [Client certificates](#client-certificates)). A certificate that fails the table's
+   rules is refused, never treated as anonymous.
+6. **Anonymous**, with the grants of `[anonymous]` (none by default).
 
 | Principal | Log name | From |
 |---|---|---|
@@ -13583,7 +13586,80 @@ Each request resolves to one principal. The first applicable source wins:
 | token | `token:tok_…`, `token:cfg-NAME` | minted tokens, and static `[[tokens]]` |
 | oidc | `oidc:alice@example.org` | a web UI login through the OIDC provider, or the provider's access token |
 | proxy | `proxy:dave` | trusted headers of a forward-auth proxy, or a Cloudflare Access assertion |
+| cert | `cert:1234567890` | a verified TLS client certificate |
 | anonymous | `anonymous` | nothing else applied |
+
+### Client certificates
+
+A server started with [`--tls-client-ca`](USAGE.md#client-certificates) verifies the
+certificates of its TLS clients. The `[tls]` table turns a verified certificate into a
+principal. This example admits DoD Common Access Cards by their ID number and asks for a
+key that was made for smart card logon:
+
+```toml
+[tls]
+principal = ["edipi", "upn"]
+required_ekus = ["smartcard-logon"]
+required_policies = ["2.16.840.1.101.2.1.11.42"]  # an example: take the issuer's own
+
+[[tls.client_users]]
+name = "1234567890"
+user = "bob"
+```
+
+`principal` lists the parts of the certificate that can name its holder. The server tries
+them in order and uses the first one that the certificate has.
+
+| Name | Part of the certificate |
+|---|---|
+| `subject` | The whole subject, in RFC 4514 form |
+| `cn` | The subject's common name |
+| `email` | A subject alternative `rfc822Name` |
+| `upn` | Microsoft's user principal name, `1.3.6.1.4.1.311.20.2.3` |
+| `pkinit` | The Kerberos principal of `id-pkinit-san`, `1.3.6.1.5.2.2` |
+| `fasc-n` | The 32 digits of a PIV card's FASC-N, `2.16.840.1.101.3.6.6` |
+| `edipi` | The ten-digit DoD ID number |
+| `serial-number` | The subject's `serialNumber` attribute, which differs from the certificate's serial number |
+| `dns`, `uri` | A subject alternative DNS name or URI |
+
+A certificate with two different values for the chosen part is refused, because either
+could be meant. So is one whose value is malformed, empty or has control characters.
+Later entries of `principal` are not tried after such a refusal. The names come from every
+CA in the bundle alike, so the bundle must hold only CAs that never give one name to two
+people.
+
+The certificate must always list the extended key usage `client-auth`
+(`id-kp-clientAuth`). `required_ekus` adds others that must all be listed, as object
+identifiers or as `smartcard-logon`, `pkinit-client-auth` or `piv-card-auth`.
+`anyExtendedKeyUsage` satisfies none of them.
+
+`required_policies` lists certificate policy object identifiers. The certificate must
+assert at least one, and each CA certificate that the client sends on its path must assert
+the same policy or `anyPolicy`. Policy mappings are not followed. An issuer that has
+separate policies for hardware and software keys documents them in its certificate policy,
+and listing only the hardware ones refuses certificates whose keys could be exported. The
+server cannot see where a key is stored, so this protection is as good as the issuer's
+practice.
+
+The principal is `cert:NAME`. `[external]` admits it and gives it roles by name, as it
+does for provider and proxy identities. A `[[tls.client_users]]` entry gives the named
+certificate the grants of a configured user instead, although its log name stays
+`cert:NAME`. Certificates carry no groups.
+
+A certificate never combines with another credential. An `Authorization` header, a
+session or a proxy's identity takes precedence over it. A certificate that the table
+refuses gives `403`, or `401` once it has expired or been revoked, for every request
+without one of those credentials, including a password sign-in. A client that has another
+way to sign in should not present such a certificate. A certificate in the replication
+peer roster stands for that peer and names no other principal.
+
+A browser presents a certificate by itself, so its unsafe requests need the CSRF token of
+`whoami`, as with a session. Programs that send no browser headers need no token.
+
+A certificate can mint API tokens. Such a token never outlasts the certificate that
+minted it, and it follows the grants of `cert:NAME`. Revoking a certificate through a CRL
+does not revoke its tokens, so `DELETE /$/auth/tokens` has to follow it when a card is
+lost.
 
 ### Permissions
 
@@ -14027,12 +14103,12 @@ grants and does not establish whether a branch exists or allows direct edits.
 type Whoami = {
   branch: string;
   authEnabled: boolean;
-  principal: { kind: "local" | "anonymous" | "user" | "token" | "oidc" | "proxy";
+  principal: { kind: "local" | "anonymous" | "user" | "token" | "oidc" | "proxy" | "cert";
                name?: string; displayName?: string; groups?: string[];
                owner?: string /* tokens: e.g. "oidc:alice@example.org" */ };
-  method: "none" | "basic" | "bearer" | "session" | "proxy";
-  expires?: string;       // the credential's expiry (tokens, sessions)
-  csrfToken?: string;     // session and proxy principals
+  method: "none" | "basic" | "bearer" | "session" | "proxy" | "mtls";
+  expires?: string;       // the credential's expiry (tokens, sessions, certificates)
+  csrfToken?: string;     // session, proxy and certificate principals
   tokenId?: string;       // token principals
   server: ("metrics" | "federate" | "server-admin")[];
   datasets: Record<string, "read" | "write" | "admin">;   // existing datasets only
@@ -14091,6 +14167,15 @@ routes return `404`. `token` is listed only when `session.token_login` is on.
   because they belong to the account rather than the session. Sessions opened by an
   older version of the server recorded no `sid` or `sub`, so the provider cannot end
   them.
+* `GET /$/auth/oidc/frontchannel-logout?iss=…&sid=…` is the target of OpenID Connect
+  Front-Channel Logout 1.0, for a provider without back-channel logout. The provider's
+  logout page embeds it in a frame. Register
+  `{public_url}/$/auth/oidc/frontchannel-logout` at the provider and turn on its option to
+  send the session, since a request without `iss` and `sid` gets `400`. The session the
+  provider opened under that `sid` ends. The answer is an empty `200` with
+  `Cache-Control: no-store`, whether or not such a session existed, and only the
+  provider's origin may embed it. Back-channel logout is more reliable, because
+  front-channel logout depends on the browser loading the frame.
 
 A session lasts `session.ttl` (12 h by default) after the login. With
 `session.idle_timeout`, it also ends once it has not been used for that long, and each
@@ -14167,15 +14252,6 @@ audience = "<the AUD tag of the Access application>"   # a string or a list
 ```
 
 The assertion must be signed with RS256 by a key of `{team_domain}/cdn-cgi/access/certs`,
-* `GET /$/auth/oidc/frontchannel-logout?iss=…&sid=…` is the target of OpenID Connect
-  Front-Channel Logout 1.0, for a provider without back-channel logout. The provider's
-  logout page embeds it in a frame. Register
-  `{public_url}/$/auth/oidc/frontchannel-logout` at the provider and turn on its option to
-  send the session, since a request without `iss` and `sid` gets `400`. The session the
-  provider opened under that `sid` ends. The answer is an empty `200` with
-  `Cache-Control: no-store`, whether or not such a session existed, and only the
-  provider's origin may embed it. Back-channel logout is more reliable, because
-  front-channel logout depends on the browser loading the frame.
 name `team_domain` as `iss` and one of `audience` in `aud`, and be unexpired. A user's
 assertion names the account by `email`, and the principal is `proxy:{email}`. The edge
 attaches the assertion to every request of the browser, so the CSRF rules of proxy
@@ -14230,7 +14306,7 @@ yet fetched its token, the next poll gets a new secret for the token minted at a
 That token keeps its id, scope and expiry, and the audit log records `token_reissued`.
 Loopback codes of the browser flow live in memory and last two minutes.
 
-Approval needs a web UI session or proxy identity. Bearer and Basic callers get
+Approval needs a web UI session, a proxy identity or a client certificate. Bearer and Basic callers get
 `403 this action requires signing in to the web UI`.
 
 ### Configuration
@@ -14312,6 +14388,14 @@ groups_separator = ","
 name_from = "user"                           # or "email"
 logout_url = "https://auth.example.org/logout"
 # verified_email_header = "Remote-Email"     # an address the proxy verified, for watches
+
+# [tls]                                      # client certificates as principals
+# principal = ["edipi", "upn", "email"]      # the first one the certificate has
+# required_ekus = ["smartcard-logon"]        # besides client-auth, which is always needed
+# required_policies = ["1.2.3.4"]            # one of these certificate policies
+# [[tls.client_users]]
+# name = "1234567890"
+# user = "bob"
 
 # [cloudflare_access]                        # instead of the cloudflare-access preset
 # team_domain = "https://example.cloudflareaccess.com"

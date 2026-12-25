@@ -278,7 +278,9 @@ sequenceDiagram
 ```
 
 Replicas bootstrap from verified captures or backups and require either a whole-dataset
-`replication` [grant](../server/README.md#replication-grants) or an mTLS peer entry.
+`replication` [grant](../server/README.md#replication-grants) or an mTLS peer entry. Both
+sides use the same [TLS profile](../USAGE.md#tls-profiles) options, TLS 1.3 by default, and
+[CRLs and key size limits](../USAGE.md#client-certificates) apply to peer certificates.
 [Replication status](../API.md#replication) reports lag and last contact, and
 `/$/health/replica` succeeds when any replica is ready. **Admin > Replication** exposes
 pause, resume, reseed, promote and demote; retargeting a primary uses
