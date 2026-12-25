@@ -1,4 +1,6 @@
 <script lang="ts">
+  import ShapeDiagram from '$components/ShapeDiagram.svelte';
+  import { shaclDiagram, shapeBadges } from '$lib/shape-diagram';
   import ValidationQueue from '$components/ValidationQueue.svelte';
   import { findingText } from '$lib/validation-queue';
   import { beforeNavigate, goto } from '$app/navigation';
@@ -457,6 +459,8 @@
     }
   }
   let textOpen = $state(false);
+  let diagramOpen = $state(false);
+  const diagram = $derived(diagramOpen ? shaclDiagram(model, prefixes) : null);
   let transferOpen = $state(false);
   let transfer = $state(false);
   async function useText() {
@@ -542,6 +546,16 @@
       active: () => !!source,
       run: () => {
         textOpen = !textOpen;
+      },
+    },
+    {
+      id: 'shapes.diagram',
+      label: 'Toggle shape diagram',
+      icon: 'graph',
+      keywords: ['diagram', 'graph', 'shacl', 'show', 'hide', 'view'],
+      active: () => !!source,
+      run: () => {
+        diagramOpen = !diagramOpen;
       },
     },
     {
@@ -759,6 +773,9 @@
           disabled={!canSubmit || source.draft.dirty || !session.undone.length || access.restricted}
           onclick={() => revert(true)}>Redo commit</button
         >
+        <button class="btn" aria-pressed={diagramOpen} onclick={() => (diagramOpen = !diagramOpen)}
+          >Diagram</button
+        >
         <button class="btn" onclick={() => (textOpen = !textOpen)}>View Turtle</button>
       </div>
       <div class="panes">
@@ -825,6 +842,28 @@
           </div>
         </main>
       </div>
+      {#if diagram}
+        {@const marks = shapeBadges(validation?.results ?? [], diagram)}
+        <section class="panel source" aria-label="Shape diagram">
+          <div class="panel-head"><h2>Shape diagram</h2></div>
+          <div class="panel-body">
+            <ShapeDiagram
+              {diagram}
+              {selected}
+              badges={marks.badges}
+              unplaced={marks.unplaced}
+              onselect={(key) => {
+                const t = terms.get(key);
+                if (t) choose(t);
+              }}
+            />
+            <p class="help">
+              The diagram follows the draft. Selecting a shape opens its definition, and a badge
+              counts the sample results of a shape.
+            </p>
+          </div>
+        </section>
+      {/if}
       {#if textOpen}<section class="panel source">
           <div class="panel-head">
             <h2>Complete draft as Turtle</h2>

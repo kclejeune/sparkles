@@ -102,6 +102,8 @@ This page consolidates the current technical and operational boundaries across a
 - The embedding map lacks saved Leiden colouring, `Shift+M`, and restricted-caller support.
 - The validation overlay covers up to 1,500 drawn nodes and requires unrestricted access.
 - The [data quality history](API.md#data-quality-history) requires unrestricted access, starts anew in clones, is not recorded on replication followers, and follows up to 50,000 results one by one.
+- The validation overlay revalidates up to 1,500 drawn nodes, requires unrestricted access, and omits quality timelines.
+- The schema diagram compares counts and datatypes with the direct instances of a class, and leaves other constraints uncompared. Its validation results need a SHACL guard, and results on blank nodes are counted without a class. The ShEx schema diagram reads ShExC and not ShExJ.
 - Query helpers honor the selected reasoning mode and profile, while Ask checks and facets continue to read materialized inferences.
 
 ## Roadmap

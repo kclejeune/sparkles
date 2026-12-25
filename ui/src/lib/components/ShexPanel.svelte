@@ -19,7 +19,9 @@
     topClasses,
   } from '$lib/shex';
   import { load, save } from '$lib/storage';
+  import { shexDiagram } from '$lib/shexc';
   import Icon from './Icon.svelte';
+  import ShapeDiagram from './ShapeDiagram.svelte';
   import ShexResults from './ShexResults.svelte';
   import TurtleEditor from './TurtleEditor.svelte';
 
@@ -191,6 +193,17 @@
     conforms = matches ? (report?.conforms ?? null) : null;
   });
   const ready = $derived(schema.trim() !== '' && map.trim() !== '');
+
+  let diagramOpen = $state(false);
+  let diagramShape = $state<string | null>(null);
+  const diagram = $derived.by(() => {
+    if (!diagramOpen) return null;
+    try {
+      return { shapes: shexDiagram(schema, prefixes) };
+    } catch (e) {
+      return { problem: api.errorMessage(e) };
+    }
+  });
 </script>
 
 <div class="panel-body shex">
@@ -203,6 +216,18 @@
     }}
     label="ShEx schema"
   />
+  <details class="disclosure" bind:open={diagramOpen}>
+    <summary>Schema diagram</summary>
+    {#if diagram?.shapes}
+      <ShapeDiagram
+        diagram={diagram.shapes}
+        selected={diagramShape}
+        onselect={(id) => (diagramShape = id)}
+      />
+    {:else if diagram}
+      <p role="status">The schema cannot be drawn. {diagram.problem}</p>
+    {/if}
+  </details>
   <label class="field">
     <span class="faint">Shape map</span>
     <textarea

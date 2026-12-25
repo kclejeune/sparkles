@@ -56,8 +56,13 @@ pinned revisions and branch grants.
 - **Classification and justification:** runs the native classifier or an
   operator-installed DL adapter and displays checked supports within byte and timeout
   limits ([API](../API.md#ontology-review-and-refactoring)).
-- **Schema diagram and IRI policies:** displays declared relationships and observed counts
-  at one revision (read-only). Vocabularies with an IRI policy require **Reserve IRI**
+- **Schema diagram:** displays declared relationships and observed counts at one revision
+  (read-only). Its **Validation overlay** has two sources. **Declared constraints** compares
+  the write-time SHACL or ShEx shapes with the observed values of each class, marks a class
+  outside a bound with `⚠`, and lists every constraint of the focal class, such as "max 1
+  declared, 2 observed". **Validation results** validates the commit against the write-time
+  SHACL shapes and counts the results on the instances of each class.
+- **IRI policies:** Vocabularies with an IRI policy require **Reserve IRI**
   before preview; reservations on `main` remain after cancellation. **Compare axiom
   history** inspects blank-node changes across adjacent commits.
 
@@ -95,6 +100,13 @@ shapes graph (Core targets, SHACL 1.2 lists, logical constraints and recursive p
 to 64 levels). It keeps 30 undo/redo states, pins up to 50 changed triples in **Preview
 commit**, validates up to 100 targets (5 s deadline) and caps at 5,000 triples and 2 MiB,
 preserving unrecognized RDF in **Additional RDF**.
+
+**Diagram** draws the draft as a graph of shapes, property constraints and the classes they
+name, with links for targets, nested shapes and `sh:and`, `sh:or`, `sh:xone` and `sh:not`.
+Selecting a shape opens its definition, and a badge counts the sample results that a shape
+with an IRI raised. A drawing shows up to 120 nodes around the selection, and the list below it
+has all of them. **Schema diagram** in the dataset page's ShEx validator draws a ShExC schema
+in the same way.
 
 ![Visual SHACL Employer shape showing worksFor path and Targets](../images/shape-editor.png)
 

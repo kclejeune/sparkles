@@ -113,6 +113,14 @@
   as in a request to a `SERVICE` endpoint. The text let the filter read variables that
   the later elements bind.
 
+### Shape and schema diagrams
+
+- The Workbench's schema diagram has a validation overlay. It compares the constraints of the
+  write-time SHACL or ShEx shapes with the observed values of each class, or counts the results
+  of a SHACL validation of the commit by class.
+- Added a diagram of shapes and constraints to the SHACL shape editor, with badges for sample
+  results, and a diagram of a ShExC schema to the dataset page's ShEx validator.
+
 ### Mappings page
 
 - Added a **Mappings** page to the web console's Workbench. It lists, creates, edits and

@@ -5,7 +5,7 @@
 > **Phases:** Each guard records the results that a commit introduced and resolved, and
 > the Quality card draws them (Phase 1). Past commits are backfilled, and older results
 > are searched for (Phase 2). The [Workbench diagram](../visualization/ontology-workbench.md#ontology-review)
-> combines declared relationships with observed counts (Phase 3). The validation overlay
+> combines declared relationships with observed counts, declared constraints and validation results (Phase 3). The validation overlay
 > badges results on graph nodes and reads them from the record at the head (Phase 4).
 > Items 1767 and 1787 hold the follow-ups.
 >
@@ -652,6 +652,26 @@ record takes them for the previous ones. Store each source under a name of its o
 the configuration refers to, remove the old one after the configuration is durable, and
 check the digest of SHACL shapes when they are loaded. The name of the file is part of the
 on-disk format, so the change needs a new `validation.json` version.
+
+### The overlay on the schema diagram
+
+The Workbench diagram has the two overlays that §2.2 and item 120 ask for, and they stay
+apart. **Declared constraints** reads `GET /$/schema/{ds}/constraints` and the class profiles
+at the diagram's commit. It covers a SHACL guard and a ShEx guard, because the constraints
+layer does. A class gets a warning badge with the number of constraints its direct instances
+break, an edge shows the declared multiplicity with `⚠` or `✓`, and a table gives the text of
+§2.2, such as "max 1 declared, 2 observed". A class profile counts values and datatypes only,
+so a constraint with a class, a node kind, a value set or another component is never shown as
+agreeing. **Validation results** runs `POST /{ds}/shacl?shapes=guard&at=commit:N` when it is
+chosen, looks up the classes of the first 2,000 results' focus nodes with a query at the same
+commit, and counts a result for each class. Attribution by the source shape was rejected,
+because a shape without an IRI has no name that the report and the constraints layer share.
+
+The shape editor and the ShEx validator draw shapes themselves through
+`ui/src/lib/shape-diagram.ts`. The ShExC reader in `ui/src/lib/shexc.ts` exists for that drawing
+only. It refuses a text that it cannot read in full, with the line, so a drawing never shows a
+part of a schema as the whole. The Mermaid export, the filters and the literal-valued
+predicates inside a class of §2.2 are not built, and acceptance A9 is open under item 31.
 
 ### Phase 4 (2026-10-23)
 
