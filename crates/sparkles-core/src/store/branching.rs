@@ -7895,8 +7895,10 @@ mod source_tests {
 
         for controlled in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let main =
-                Arc::new(Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap());
+            // only the streaming build of a flat index counts merged rows
+            let main = Arc::new(
+                Store::open(&dir.path().join("db"), crate::store::flat_options()).unwrap(),
+            );
             crate::sparql::update::update(
                 &main,
                 "INSERT DATA { <urn:s> <urn:p> \"seed\" }",
