@@ -2471,6 +2471,12 @@ impl QueryExecution {
             Self::Eager(r) | Self::Ask(r) => r.result().read_warning(),
         }
     }
+    /// Whether the reasoner's decision was about a materialization whose run inferred
+    /// nothing. The query keeps this as it keeps [`read_warning`](Self::read_warning).
+    #[doc(hidden)]
+    pub fn read_empty_run(&self) -> bool {
+        self.ctx().read_empty_run
+    }
     fn ctx(&self) -> &super::ctx::Ctx {
         match self {
             Self::Select(c) => &c.ctx,

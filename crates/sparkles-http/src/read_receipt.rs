@@ -121,12 +121,15 @@ impl Read<'_> {
         if !wanted && (executed.is_some() || self.historical) && self.stale_read().is_none() {
             return Inferences(None);
         }
+        let record = match executed {
+            Some(_) => None,
+            None => self.record(),
+        };
         let mut stored = if self.historical {
             self.past()
         } else if let Some(applied) = executed {
             self.executed(applied)
         } else {
-            let record = self.ds.dataset.reasoning().record();
             Stored::recorded(self.ds, record.as_ref(), self.commit)
         };
         if !wanted && stored.freshness == ReasoningFreshness::Fresh {
@@ -138,9 +141,11 @@ impl Read<'_> {
             // An overlay of a run that inferred nothing still counts, since a later run
             // could infer more. A caller whose protections hide triples is not told of such
             // a run, which would set it apart from a run whose inferences are all hidden.
-            let empty_run =
-                overlay && access.is_none_or(|a| !a.hides_triples()) && self.empty_run();
-            if !empty_run {
+            let empty_run = match executed {
+                Some(_) => self.execution.read_empty_run(),
+                None => record.is_some_and(|r| r.inferred == 0 && self.wrote(&r)),
+            };
+            if !overlay || !empty_run || access.is_some_and(GraphAccess::hides_triples) {
                 return Inferences(None);
             }
         }
@@ -158,12 +163,15 @@ impl Read<'_> {
         record.commit.map_or(!self.historical, |c| c <= self.commit)
     }
 
-    /// Whether the run that wrote the inferences of the read's commit inferred nothing. A
-    /// record that is being replaced tells nothing of that run.
-    fn empty_run(&self) -> bool {
-        self.ds
-            .try_with_reasoning(|r| r.is_some_and(|r| r.inferred == 0 && self.wrote(r)))
-            .unwrap_or(false)
+    /// The dataset's record, for inferences on which the executor decided nothing. A query
+    /// with a reasoner does not wait for a publisher, and a record that one holds counts as
+    /// none, so the freshness is unknown.
+    fn record(&self) -> Option<ReasoningRecord> {
+        if self.opts.reasoning.is_some() {
+            self.ds.try_with_reasoning(|r| r.cloned()).flatten()
+        } else {
+            self.ds.dataset.reasoning().record()
+        }
     }
 
     /// The executor's finding when it read a materialization that is not known to be fresh.

@@ -106,6 +106,8 @@ pub struct MaterializedRead {
     pub decision: Materialization,
     pub warnings: Vec<String>,
     pub warning: Option<ReadWarning>,
+    /// the run that wrote the materialization inferred nothing
+    pub empty_run: bool,
     /// the profile that automatic selection resolved to, when the provider selects one
     pub profile: Option<String>,
 }
@@ -416,6 +418,7 @@ pub trait ReasoningProvider: Send + Sync {
                 decision,
                 warnings,
                 warning: None,
+                empty_run: false,
                 profile: None,
             })
     }
@@ -528,6 +531,12 @@ pub trait ReasoningSession: Send {
     #[doc(hidden)]
     fn read_warning(&self) -> Option<ReadWarning> {
         None
+    }
+    /// Whether the run that wrote the materialization of this session's decision inferred
+    /// nothing, so that its graph has no quads.
+    #[doc(hidden)]
+    fn read_empty_run(&self) -> bool {
+        false
     }
     /// The profile selected for this query, when the provider selects one per query.
     fn profile(&self) -> Option<String> {
@@ -1149,6 +1158,7 @@ fn apply_derive(
     // estimates (spec F17 §4.3 as built)
     if execute && let Some(read) = reads_all.clone() {
         ctx.read_warning = read.warning;
+        ctx.read_empty_run = read.empty_run;
         let materialization = read.decision;
         for w in read.warnings {
             ctx.warn(super::ctx::PlanWarning {
@@ -1189,6 +1199,7 @@ fn apply_derive(
     // ---- under `auto`, whether the materialized inferences answer (spec F17 §4.1, §4.2)
     let materialization = if auto {
         ctx.read_warning = session.read_warning();
+        ctx.read_empty_run = session.read_empty_run();
         session.materialization()
     } else {
         Materialization::NotRead

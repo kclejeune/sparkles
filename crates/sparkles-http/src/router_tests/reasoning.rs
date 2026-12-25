@@ -2712,6 +2712,113 @@ async fn streaming_auto_omits_the_followed_replacements_count() {
     check_live_reload("streaming").await;
 }
 
+/// The answer of `read` while a publisher waits for the record from the executor's
+/// decision on. It fails when the read waits too.
+async fn beside_a_publisher<T>(
+    ds: &sparkles_runtime::state::Dataset,
+    read: impl Future<Output = T>,
+) -> T {
+    let (release, wait) = std::sync::mpsc::channel();
+    let (done, released) = std::sync::mpsc::channel();
+    READ_CHANGES
+        .lock()
+        .insert((ds.open_id, true), ReadChange::Publish(wait, done));
+    let answer = read.await;
+    let _ = release.send(());
+    assert!(released.recv().unwrap(), "the read waited");
+    answer
+}
+
+/// The evidence and freshness in the receipt of an `auto` query, and its
+/// `Sparkles-Inferences` header, which a read without a receipt has too.
+async fn auto_evidence(
+    app: &Router,
+    execution: &str,
+    receipt: bool,
+    query: &'static str,
+) -> (Option<(String, String)>, Option<String>) {
+    let uri =
+        format!("/t/sparql?receipt={receipt}&nocache=true&execution={execution}&reasoning=auto");
+    let request = Request::post(uri)
+        .header(header::CONTENT_TYPE, "application/sparql-query")
+        .header(header::ACCEPT, "application/sparql-results+json")
+        .body(Body::from(query))
+        .unwrap();
+    let (response, headers) = send_h(app, request).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let text = |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_owned());
+    let evidence = text("sparkles-read-receipt").map(|json| {
+        let receipt: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let member = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
+        (
+            member(&receipt["evidenceSource"]),
+            member(&receipt["effectiveReasoning"]["freshness"]),
+        )
+    });
+    assert_eq!(evidence.is_some(), receipt);
+    (evidence, text("sparkles-inferences"))
+}
+
+/// The executor derives and decides nothing on the inferred graph that the query names, so
+/// its freshness comes from the record, or is unknown while a publisher holds that.
+#[tokio::test]
+async fn a_deriving_auto_read_of_the_inferred_graph_does_not_wait() {
+    const QUERY: &str = "ASK { ?s a <http://ex.org/B>
+        GRAPH <urn:x-sparkles:inferred> { ?s a <http://ex.org/B> } }";
+    for execution in ["auto", "streaming"] {
+        for receipt in [true, false] {
+            let (_dir, ds, app) = warning_fixture();
+            ds.dataset.set_query_reasoning(None).unwrap();
+            let expect =
+                |freshness: &str| receipt.then(|| ("mixed".to_owned(), freshness.to_owned()));
+            let (evidence, header) = auto_evidence(&app, execution, receipt, QUERY).await;
+            assert_eq!(evidence, expect("stale"));
+            assert_eq!(header.as_deref(), Some("stale; commits-since=1"));
+            let read = auto_evidence(&app, execution, receipt, QUERY);
+            let (evidence, header) = beside_a_publisher(&ds, read).await;
+            assert_eq!(evidence, expect("unknown"));
+            assert_eq!(header.as_deref(), Some("unknown"));
+        }
+    }
+}
+
+/// The executor found a stale run that inferred nothing. No quad shows it, and the read
+/// says so without the record.
+#[tokio::test]
+async fn a_publisher_does_not_hide_a_stale_empty_run() {
+    const QUERY: &str = "ASK { ?s a <http://ex.org/C> }";
+    for execution in ["auto", "streaming"] {
+        for receipt in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = open(dir.path(), None, false);
+            let ds = state.create("t", DbType::Persistent).unwrap();
+            load(&state, "t", "ex:x a ex:C .");
+            let request = sparkles::reasoning::ReasonRequest {
+                profile: sparkles_reasoner::Profile::RdfsSimple,
+                ..Default::default()
+            };
+            let record = ds.dataset.reasoning().run(&request).unwrap().record;
+            assert_eq!(record.inferred, 0);
+            ds.dataset
+                .set_query_reasoning(Some(sparkles::reasoning::QuerySetting {
+                    stale: Some("allow".into()),
+                    ..Default::default()
+                }))
+                .unwrap();
+            load(&state, "t", "ex:y a ex:C .");
+            let app = router(state);
+            let expected = receipt.then(|| ("materialized".to_owned(), "stale".to_owned()));
+            let (evidence, header) = auto_evidence(&app, execution, receipt, QUERY).await;
+            assert_eq!(evidence, expected);
+            assert_eq!(header.as_deref(), Some("stale; commits-since=1"));
+            let read = auto_evidence(&app, execution, receipt, QUERY);
+            let (evidence, header) = beside_a_publisher(&ds, read).await;
+            assert_eq!(evidence, expected);
+            assert_eq!(header.as_deref(), Some("stale"));
+        }
+    }
+}
+
 /// An `auto` read states what its executor decided. It looks nothing up that a publisher
 /// of the record could hold.
 #[tokio::test]
@@ -2728,14 +2835,7 @@ async fn auto_headers_do_not_wait_for_a_publisher() {
             }
             let before = (!fresh).then_some("stale; commits-since=1");
             assert_eq!(auto_warning(&app, execution).await.as_deref(), before);
-            let (release, wait) = std::sync::mpsc::channel();
-            let (done, released) = std::sync::mpsc::channel();
-            READ_CHANGES
-                .lock()
-                .insert((ds.open_id, true), ReadChange::Publish(wait, done));
-            let retained = auto_warning(&app, execution).await;
-            let _ = release.send(());
-            assert!(released.recv().unwrap(), "the {execution} read waited");
+            let retained = beside_a_publisher(&ds, auto_warning(&app, execution)).await;
             assert_eq!(retained.as_deref(), (!fresh).then_some("stale"));
         }
     }

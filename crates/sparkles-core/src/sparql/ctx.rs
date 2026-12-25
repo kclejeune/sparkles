@@ -1344,6 +1344,9 @@ pub struct Ctx {
     pub(super) description: Option<Box<super::reasoning::Description>>,
     /// The warning seen by this query, even if its dataset changes before delivery.
     pub(super) read_warning: Option<super::reasoning::ReadWarning>,
+    /// The materialization that this query's reasoner decided on is of a run that inferred
+    /// nothing.
+    pub(super) read_empty_run: bool,
     /// The snapshot holds facts with query-local terms, which query-time reasoning
     /// derived (spec F17). A pattern constant the store does not have may then match.
     pub local_facts: bool,
@@ -2050,6 +2053,7 @@ impl Ctx {
             reasoning: None,
             description: None,
             read_warning: None,
+            read_empty_run: false,
             local_facts: false,
             reasoning_memory: Vec::new(),
             extension_families: Vec::new(),

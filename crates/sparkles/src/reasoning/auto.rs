@@ -35,6 +35,14 @@ pub struct AutoReasoner {
     stale_allow: bool,
 }
 
+/// What [`AutoReasoner`] decided about the materialized inferences for one snapshot.
+struct Decision {
+    materialization: Materialization,
+    warning: Option<ReadWarning>,
+    /// the run that wrote the snapshot's inferences inferred nothing
+    empty_run: bool,
+}
+
 impl AutoReasoner {
     /// `auto` over `inner`, the dataset's query-time reasoner, for `dataset`, whose
     /// materialization record and freshness decide what the inferred graph can answer.
@@ -53,8 +61,14 @@ impl AutoReasoner {
 
     /// Whether the materialized inferences can answer the query that `req` starts (spec
     /// F17 §4.1 and §4.2).
-    fn materialization(&self, req: &SessionRead) -> Result<(Materialization, Option<ReadWarning>)> {
-        let derive = |reason: String| Ok((Materialization::Derive { reason }, None));
+    fn materialization(&self, req: &SessionRead) -> Result<Decision> {
+        let derive = |reason: String| {
+            Ok(Decision {
+                materialization: Materialization::Derive { reason },
+                warning: None,
+                empty_run: false,
+            })
+        };
         // The reason reaches the caller in the plan, so these checks come before the
         // record, of which a caller who may not read the inferences learns nothing.
         // Bounded proofs can be missing even for a fresh input union. A
@@ -104,7 +118,9 @@ impl AutoReasoner {
             return derive("the derived layer is unavailable for this snapshot".into());
         }
         let f = checked_snapshot_freshness(&record, self.dataset.store(), &req.snap, &*req.stop)?;
-        Ok(match f.stale {
+        // a run that finished after the snapshot's commit did not write what the read sees
+        let empty_run = record.inferred == 0 && record.commit.is_none_or(|c| c <= req.snap.commit);
+        let (materialization, warning) = match f.stale {
             Some(false) => (Materialization::Fresh, None),
             Some(true) | None => {
                 let mut reason = if f.stale.is_some() {
@@ -127,6 +143,11 @@ impl AutoReasoner {
                     (Materialization::Derive { reason }, None)
                 }
             }
+        };
+        Ok(Decision {
+            materialization,
+            warning,
+            empty_run,
         })
     }
 }
@@ -158,15 +179,16 @@ impl ReasoningProvider for AutoReasoner {
         if self.inner.has_backward_rules() {
             return Ok(None);
         }
-        let (m, warning) = self.materialization(&SessionRead::from(req))?;
+        let decided = self.materialization(&SessionRead::from(req))?;
         Ok(matches!(
-            m,
+            decided.materialization,
             Materialization::Fresh | Materialization::StaleRead { .. }
         )
         .then_some(MaterializedRead {
-            decision: m,
+            decision: decided.materialization,
             warnings: Vec::new(),
-            warning,
+            warning: decided.warning,
+            empty_run: decided.empty_run,
             profile: None,
         }))
     }
@@ -216,13 +238,9 @@ impl ReasoningProvider for AutoReasoner {
     }
 
     fn start(&self, req: SessionRequest) -> Result<Box<dyn ReasoningSession>> {
-        let (materialization, warning) = self.materialization(&SessionRead::from(&req))?;
+        let decided = self.materialization(&SessionRead::from(&req))?;
         let inner = self.inner.start(req)?;
-        Ok(Box::new(AutoSession {
-            inner,
-            materialization,
-            warning,
-        }))
+        Ok(Box::new(AutoSession { inner, decided }))
     }
 }
 
@@ -230,8 +248,7 @@ impl ReasoningProvider for AutoReasoner {
 /// the materialized inferences.
 struct AutoSession {
     inner: Box<dyn ReasoningSession>,
-    materialization: Materialization,
-    warning: Option<ReadWarning>,
+    decided: Decision,
 }
 
 impl ReasoningSession for AutoSession {
@@ -261,11 +278,15 @@ impl ReasoningSession for AutoSession {
     }
 
     fn read_warning(&self) -> Option<ReadWarning> {
-        self.warning
+        self.decided.warning
+    }
+
+    fn read_empty_run(&self) -> bool {
+        self.decided.empty_run
     }
 
     fn materialization(&self) -> Materialization {
-        self.materialization.clone()
+        self.decided.materialization.clone()
     }
 }
 
@@ -742,18 +763,19 @@ impl ReasoningProvider for AutoProfileProvider {
         if qr.has_backward_rules() {
             return Ok(None);
         }
-        let (mat, warning) =
+        let decided =
             AutoReasoner::new(qr, self.dataset.clone(), self.stale_allow).materialization(&req)?;
         if !matches!(
-            mat,
+            decided.materialization,
             Materialization::Fresh | Materialization::StaleRead { .. }
         ) {
             return Ok(None);
         }
         Ok(Some(MaterializedRead {
-            decision: mat,
+            decision: decided.materialization,
             warnings: decision.warnings,
-            warning,
+            warning: decided.warning,
+            empty_run: decided.empty_run,
             profile: Some(decision.resolved_profile.name().to_string()),
         }))
     }
@@ -821,11 +843,10 @@ impl ReasoningProvider for AutoProfileProvider {
         let inner: Box<dyn ReasoningSession> =
             if self.allow_materialized && decision.resolved_profile != Profile::OwlQl {
                 let auto = AutoReasoner::new(qr, self.dataset.clone(), self.stale_allow);
-                let (materialization, warning) = auto.materialization(&req)?;
+                let decided = auto.materialization(&req)?;
                 Box::new(AutoSession {
                     inner: auto.inner.start_read(req)?,
-                    materialization,
-                    warning,
+                    decided,
                 })
             } else {
                 qr.start_read(req)?
@@ -876,6 +897,10 @@ impl ReasoningSession for RoutedSession {
         self.inner.read_warning()
     }
 
+    fn read_empty_run(&self) -> bool {
+        self.inner.read_empty_run()
+    }
+
     fn materialization(&self) -> Materialization {
         self.inner.materialization()
     }
@@ -912,7 +937,11 @@ mod tests {
                 no_cache: true,
             };
             let auto = AutoReasoner::new(reasoner, ds.clone(), true);
-            match auto.materialization(&SessionRead::from(&req)).unwrap().0 {
+            match auto
+                .materialization(&SessionRead::from(&req))
+                .unwrap()
+                .materialization
+            {
                 Materialization::Derive { reason } | Materialization::StaleRead { reason } => {
                     reason
                 }
