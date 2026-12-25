@@ -1,38 +1,70 @@
-"""Optional Arrow export. Each bound value uses lossless RDF term syntax."""
+"""Optional Arrow export. `src/results/arrow.rs` chooses each column's type and fills the
+buffers, and this module wraps them in pyarrow arrays without copying."""
 
 from __future__ import annotations
 
 from importlib import import_module
 from typing import Any, Iterator
 
+# name, type name, time zone and metadata
+_Field = tuple[str, str, "str | None", list[tuple[str, str]]]
 
-def stream(source: Any, names: list[str], requested_schema: Any) -> Any:
+
+def stream(source: Any, fields: list[_Field], requested_schema: Any) -> Any:
     pa = import_module("pyarrow")
-    schema = pa.schema([(name, pa.large_string()) for name in names])
+    types = {
+        "null": pa.null(),
+        "bool": pa.bool_(),
+        "int64": pa.int64(),
+        "float32": pa.float32(),
+        "float64": pa.float64(),
+        # the engine's decimals have 18 fractional digits
+        "decimal": pa.decimal128(38, 18),
+        "date32": pa.date32(),
+        "utf8": pa.string(),
+        "large_utf8": pa.large_string(),
+        "dictionary": pa.dictionary(pa.int32(), pa.string()),
+    }
 
-    def column_array(column: Any, length: int) -> Any:
+    def field_type(name: str, zone: str | None) -> Any:
+        return pa.timestamp("us", tz=zone) if name == "timestamp" else types[name]
+
+    schema = pa.schema(
+        [
+            pa.field(name, field_type(kind, zone), metadata=dict(metadata) or None)
+            for name, kind, zone, metadata in fields
+        ]
+    )
+
+    def column_array(column: Any, type_: Any, length: int) -> Any:
+        if type_ == pa.null():
+            return pa.nulls(length)
         owner = pa.foreign_buffer(column.address, column.size, base=column)
-        offsets, data = column.offsets, column.data
-        return pa.Array.from_buffers(
-            pa.large_string(),
-            length,
-            [owner.slice(0, offsets), owner.slice(offsets, data - offsets), owner.slice(data)],
-        )
+        buffers = [owner.slice(start, size) for start, size in column.buffers]
+        if not pa.types.is_dictionary(type_):
+            return pa.Array.from_buffers(type_, length, buffers)
+        indices = pa.Array.from_buffers(type_.index_type, length, buffers[:2])
+        # each batch has a dictionary of its own terms, so the stream stays bounded
+        values = pa.Array.from_buffers(type_.value_type, column.dictionary, [None, *buffers[2:]])
+        return pa.DictionaryArray.from_arrays(indices, values)
 
     def batches() -> Iterator[Any]:
         while batch := source.pull():
-            length, buffers = batch
-            if not names:
+            length, columns = batch
+            if not fields:
                 yield pa.RecordBatch.from_struct_array(
                     pa.Array.from_buffers(pa.struct([]), length, [None], children=[])
                 )
             else:
                 yield pa.RecordBatch.from_arrays(
-                    [column_array(column, length) for column in buffers],
+                    [
+                        column_array(column, type_, length)
+                        for column, type_ in zip(columns, schema.types)
+                    ],
                     schema=schema,
                 )
             # Drop the generator's references before admitting another frame.
-            del buffers, batch
+            del columns, batch
 
     # PyArrow owns the capsule, callbacks and buffers, including outstanding
     # arrays after close. Conversion runs on demand with Python attached.

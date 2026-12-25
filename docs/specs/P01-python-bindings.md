@@ -1517,6 +1517,36 @@ completed full 26-handle `sparkles.aio` parity by adding the final nine async ha
 (`graph`, `forms`, `agent_memory`, `evidence`, `ontology`, `jobs`, `gate`, `views`, and
 `graphql`, `2506b0004`).
 
+### Typed Arrow export
+
+`QuerySolutions` exports its remaining rows through the Arrow PyCapsule interface.
+`src/results/arrow.rs` chooses the schema and fills the buffers, and `_arrow.py` wraps
+them in pyarrow arrays without copying them. [Arrow export](../USAGE.md#arrow-export) has
+the type mapping.
+
+* **The schema comes from the rows.** An Arrow stream declares its schema before its first
+  batch, and SPARQL gives a variable no type. The result holds all its rows as ids, so a
+  pass over each column chooses the type. The id alone classifies IRIs, blank nodes and
+  inline literals. Other literals are decoded a page of 1,024 rows at a time under the
+  query's memory budget, and once more when their batch is built. The pass over a column
+  stops when the column can only hold terms.
+* **Native columns keep values.** A column needs one datatype and exact values to be
+  native. Demanding canonical lexical forms as well would turn a column of prices such as
+  `1.50` into text, so a native column drops the lexical form and says so in the
+  `sparkles.lexical` metadata.
+* **Everything else stays a term.** A mixed column holds N-Triples terms in a dictionary.
+  A struct or union of kind, value, datatype and language was not chosen, because the
+  terms are already lossless and more libraries read a dictionary of strings.
+* **Dictionaries belong to a batch.** Each batch has the dictionary of its own distinct
+  terms, so the stream needs no memory for the terms of earlier batches.
+* **The N-Triples encoding stays.** `arrow("ntriples")` gives the plain `large_string`
+  columns, whose schema does not depend on the data.
+
+`tests/test_arrow.py` covers the mapping, consumption, budgets and cancellation, IPC and
+Parquet round trips, and reads by pyarrow, DuckDB and Polars. These tests skip when a
+library is missing. The pinned test requirements do not include the three libraries, which
+[ROADMAP](../ROADMAP.md) item 465 covers with the measurements against row iteration.
+
 ### Scope changes
 
 **Python client for a remote server.** The non-goal in §1 left a Python client for a remote server to existing SPARQL libraries. A client in the Python package with the same API as the embedded store is now planned under [ROADMAP](../ROADMAP.md) item 468 in this spec's Roadmap follow-ups.

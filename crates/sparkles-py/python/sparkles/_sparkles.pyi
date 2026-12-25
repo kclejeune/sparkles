@@ -246,6 +246,13 @@ class _RdflibNodes:
     def clear(self) -> None: ...
 
 @final
+class ArrowSolutions:
+    """The solutions of a SELECT query for libraries that read the Arrow PyCapsule
+    interface. Opening the stream consumes the solutions and needs pyarrow."""
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any: ...
+
+@final
 class QuerySolutions:
     """The solutions of a SELECT query."""
 
@@ -253,7 +260,11 @@ class QuerySolutions:
     def variables(self) -> builtins.list[Variable]: ...
     def __iter__(self) -> QuerySolutions: ...
     def __next__(self) -> QuerySolution: ...
-    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any: ...
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        """The remaining solutions as typed Arrow batches, as `arrow()` exports them."""
+    def arrow(self, encoding: typing.Literal["typed", "ntriples"] = "typed") -> ArrowSolutions:
+        """An Arrow stream producer of the remaining solutions. `typed` gives native columns
+        and dictionaries, and `ntriples` gives large strings in N-Triples syntax."""
     def serialize(self, output: _Output | None = None, format: str = "json") -> bytes | None:
         """Write the solutions as SPARQL results (json, xml, csv or tsv); consumes them."""
 

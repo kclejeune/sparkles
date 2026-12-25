@@ -378,7 +378,7 @@ struct SolBatch {
     /// `rows * width` ids, row by row
     ids: Vec<Id>,
     /// the row of `decoded` of each distinct bound id of `ids`; an id missing here is
-    /// unbound
+    /// unbound, or an inline id of a column in [`SolState::inline`]
     index: FxHashMap<Id, usize>,
     /// the term of each distinct bound id, one per row, charged to the result's budget
     decoded: OwnedRows,
@@ -467,6 +467,9 @@ struct SolState {
     batch: Option<Arc<SolBatch>>,
     next: usize,
     cache: Arc<TermCache>,
+    /// The columns whose inline ids a batch leaves undecoded, because the typed Arrow
+    /// export reads their values from the ids. Columns past its end are decoded.
+    inline: Vec<bool>,
 }
 
 impl SolState {
@@ -535,6 +538,7 @@ impl PyQuerySolutions {
                 batch: None,
                 next: 0,
                 cache: Arc::new(TermCache(Mutex::new(CachedTerms::default()))),
+                inline: Vec::new(),
             }),
         }
     }
@@ -630,42 +634,21 @@ impl PyQuerySolutions {
             .transpose()
     }
 
-    /// Consume the remaining solutions as Arrow large strings in RDF term syntax.
+    /// Export the remaining solutions as typed Arrow batches (see `arrow`).
     #[pyo3(signature = (requested_schema=None))]
     fn __arrow_c_stream__<'py>(
-        slf: Bound<'py, Self>,
+        &self,
+        py: Python<'py>,
         requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let py = slf.py();
-        py.import("pyarrow")?; // Fail before transferring the source.
-        let module = py.import("sparkles._arrow")?;
-        let vars = slf.borrow().vars.names().to_vec();
-        // Transfer the iterator once. Only the reader can advance the result.
-        let source = {
-            let this = slf.borrow();
-            let mut st = this.state.lock().unwrap();
-            if st.result.is_none() {
-                return Err(invalid(py, "the solutions were already consumed"));
-            }
-            let state = SolState {
-                result: st.result.take(),
-                row: st.row,
-                batch: st.batch.take(),
-                next: st.next,
-                cache: st.cache.clone(),
-            };
-            let budget = state.result.as_ref().unwrap().output_budget();
-            arrow::ArrowSource::new(
-                PyQuerySolutions {
-                    vars: this.vars.clone(),
-                    state: Mutex::new(state),
-                },
-                budget,
-            )
-        };
-        module
-            .getattr("stream")?
-            .call1((source, vars, requested_schema))
+        arrow::stream(self, py, arrow::Encoding::Typed, requested_schema)
+    }
+
+    /// The remaining solutions as an Arrow stream producer in `encoding`: `typed` or
+    /// `ntriples`. The solutions are consumed when a library opens the stream.
+    #[pyo3(signature = (encoding = "typed"))]
+    fn arrow(slf: Py<Self>, encoding: &str) -> PyResult<arrow::ArrowSolutions> {
+        arrow::ArrowSolutions::new(slf, encoding)
     }
 
     /// Write the solutions as SPARQL results in `format` (`json`, `xml`, `csv` or `tsv`,
@@ -753,10 +736,10 @@ fn fill_solutions(st: &mut SolState, rowwise: bool) -> sparkles::Result<()> {
             budget.check()?;
         }
         // the table's columns are walked in place, with no list of them to admit
-        for column in table.columns() {
+        for (c, column) in table.columns().enumerate() {
             let id = column[row];
             ids.push(id);
-            if id.is_undef() {
+            if id.is_undef() || (id.is_inline() && st.inline.get(c) == Some(&true)) {
                 continue;
             }
             if index.contains_key(&id) {
@@ -1269,6 +1252,7 @@ impl PyUpdateStats {
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyQuadIterator>()?;
     m.add_class::<PyQuerySolutions>()?;
+    m.add_class::<arrow::ArrowSolutions>()?;
     m.add_class::<PyQuerySolution>()?;
     m.add_class::<PyQueryTriples>()?;
     m.add_class::<PyUpdateStats>()?;
@@ -1371,6 +1355,7 @@ mod tests {
             batch: None,
             next: 0,
             cache: Arc::new(TermCache(Mutex::new(CachedTerms::default()))),
+            inline: Vec::new(),
         }
     }
 

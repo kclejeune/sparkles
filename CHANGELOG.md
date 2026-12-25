@@ -200,6 +200,12 @@
   handoff before root-alternate rebuilds, parallel Horn continuation rebasing with frozen
   context accounting, and in-place ranked witness compaction with reserve-only buffer
   charging.
+- **Typed Arrow export in Python.** The Arrow stream of `QuerySolutions` now has native
+  integer, floating-point, decimal, boolean, date, timestamp and string columns,
+  dictionary-encoded IRIs, and dictionary-encoded N-Triples terms for every column that
+  has no exact native type. It gave `large_string` columns of N-Triples text before, which
+  `QuerySolutions.arrow("ntriples")` still does.
+  [Arrow export](docs/USAGE.md#arrow-export)
 - **Windows portability, residency unload and CI.** Fixed Windows delete-lock handling,
   retired-generation directory reclamation, pager/compaction/bulk retry semantics,
   caller-visible disk reserve checks and branch residency unload races, and wired the

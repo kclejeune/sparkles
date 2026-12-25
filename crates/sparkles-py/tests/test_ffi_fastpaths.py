@@ -532,7 +532,7 @@ def test_arrow_stream_owns_remaining_rows() -> None:
     ds = wide_dataset(2050)
     result = ds.select("SELECT ?s ?o ?missing WHERE { ?s <http://ex.org/p> ?o }")
     next(result)
-    reader = pa.RecordBatchReader.from_stream(result)
+    reader = pa.RecordBatchReader.from_stream(result.arrow("ntriples"))
     assert list(result) == []
     first = reader.read_next_batch()
     assert first.num_rows + reader.read_all().num_rows == 2049
@@ -568,7 +568,9 @@ def test_arrow_repeated_terms_are_charged_until_final_buffer_release() -> None:
     query = "SELECT ?o WHERE { ?s ?p ?o }"
 
     def stream(mib: int):
-        return pa.RecordBatchReader.from_stream(ds.select(query, max_memory_bytes=mib << 20))
+        return pa.RecordBatchReader.from_stream(
+            ds.select(query, max_memory_bytes=mib << 20).arrow("ntriples")
+        )
 
     # The source and decoded term fit easily. The expanded frame cannot.
     with stream(2) as reader, pytest.raises(pa.ArrowException, match="BudgetExceededError"):
@@ -601,10 +603,11 @@ def test_arrow_oversized_row_survives_early_stream_disposal() -> None:
     binds = " ".join(f"BIND(?o AS ?v{i})" for i in range(17))
     names = " ".join(f"?v{i}" for i in range(17))
     query = f"SELECT {names} WHERE {{ ?s ?p ?o {binds} }}"
-    with pa.RecordBatchReader.from_stream(ds.select(query, max_memory_bytes=3 << 20)) as reader:
+    limited = ds.select(query, max_memory_bytes=3 << 20).arrow("ntriples")
+    with pa.RecordBatchReader.from_stream(limited) as reader:
         with pytest.raises(pa.ArrowException, match="BudgetExceededError"):
             reader.read_next_batch()
-    reader = pa.RecordBatchReader.from_stream(ds.select(query))
+    reader = pa.RecordBatchReader.from_stream(ds.select(query).arrow("ntriples"))
     batch = reader.read_next_batch()
     assert batch.num_rows == 1
     reader.close()

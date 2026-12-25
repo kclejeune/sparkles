@@ -152,6 +152,8 @@ Applications iterate row-by-row over the Python, Node.js, or JVM bindings and co
 
 **Pursue after cursor buffer credit consolidation (item 1306).** Lossless Arrow C Data Interface streams and IPC directly unlock high-throughput DuckDB and Polars interoperability without introducing a second query language, provided cursor buffer lifetimes and memory limits are governed by the unified X14 credit contract first.
 
+The Python package has a typed export with checked scalar conversions, dictionaries scoped to a batch and budgeted buffers that outlive the cursor ([P01](P01-python-bindings.md#typed-arrow-export)). The measurements below, IPC and the other bindings remain open.
+
 ### Adoption gate and narrowing criteria
 
 Establish explicit byte limits and buffer lifetimes across language bindings under item 1306 before implementing Arrow batches. Adopt only if DuckDB and Polars round-trip nullable RDF term references, scoped recursive dictionaries, and checked scalar conversions losslessly, exported batches safely outlive closed cursors within configured byte caps, and measured copy and cancellation costs beat existing batched native iterators on large query results. If copy or dictionary-encoding overhead fails to improve over batched native iterators on 100k–1M row queries, narrow the scope to Arrow IPC file export alongside Parquet rather than live C-stream cursors.

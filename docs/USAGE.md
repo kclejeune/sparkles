@@ -7585,7 +7585,7 @@ runtime, which has its own statuses, and the reasoner's `reasoning-budget` and
 
 ## Python
 
-[HTTP datasets](#python-http-datasets) · [Async cursors](#async-datasets-and-cursors) · [Loading](#datasets-loading-and-queries) · [Terms](#terms) · [Transactions](#quads-and-transactions) · [Catalog](#catalog-and-administration-handles) · [History](#history-snapshots-and-clones) · [Indexes](#search-indexes-and-write-time-validation) · [Query builder](#query-builder) · [rdflib](#rdflib) · [Errors](#errors-and-threads)
+[HTTP datasets](#python-http-datasets) · [Async cursors](#async-datasets-and-cursors) · [Loading](#datasets-loading-and-queries) · [Arrow](#arrow-export) · [Terms](#terms) · [Transactions](#quads-and-transactions) · [Catalog](#catalog-and-administration-handles) · [History](#history-snapshots-and-clones) · [Indexes](#search-indexes-and-write-time-validation) · [Query builder](#query-builder) · [rdflib](#rdflib) · [Errors](#errors-and-threads)
 
 The `sparkles` Python package embeds the same engine. It is built from
 `crates/sparkles-py` with PyO3 and maturin into an abi3 wheel, which works on CPython
@@ -7853,6 +7853,63 @@ from a file object also stops for its `cancel` token and `timeout`.
 
 A signal handler that returns lets the load go on. It may read the dataset and write other
 datasets, but a write to the dataset that is loading raises `ConflictError` at once.
+
+### Arrow export
+
+`QuerySolutions` implements the Arrow PyCapsule interface, so libraries that read Arrow
+streams take the result of `select` without a Python object for each cell. The export
+needs `pyarrow`, which the wheel does not install.
+
+```python
+import duckdb
+import polars as pl
+import pyarrow as pa
+
+frame = pl.DataFrame(ds.select(query))                       # Polars
+reader = pa.RecordBatchReader.from_stream(ds.select(query))  # pyarrow
+duckdb.sql("SELECT class, avg(age) FROM reader GROUP BY class")   # DuckDB reads the reader
+text = pa.table(ds.select(query).arrow("ntriples"))          # every cell as N-Triples text
+```
+
+Opening the stream consumes the solutions that have not been iterated. DuckDB can open an
+object more than once, so it takes a `pyarrow` reader or table rather than the solutions.
+
+A column gets a native type when all its bound cells have the same datatype and the type
+holds each value exactly. Unbound cells are null.
+
+| Bound cells of the column | Arrow type | `sparkles.term` |
+|---|---|---|
+| `xsd:integer` and the types derived from it, within 64 bits | `int64` | `literal` |
+| `xsd:double` | `float64` | `literal` |
+| `xsd:float` | `float32` | `literal` |
+| `xsd:decimal`, up to 38 digits with 18 after the point | `decimal128(38, 18)` | `literal` |
+| `xsd:boolean` | `bool` | `literal` |
+| `xsd:date` without a time zone | `date32` | `literal` |
+| `xsd:dateTime` or `xsd:dateTimeStamp`, all with the same UTC offset or all without one | `timestamp[us]`, with that offset as its time zone | `literal` |
+| `xsd:string` | `string` | `literal` |
+| IRIs | `dictionary<int32, string>` of the IRIs without angle brackets | `iri` |
+| None | `null` | `unbound` |
+| Anything else | `dictionary<int32, string>` of N-Triples terms | `term` |
+
+The last row covers blank nodes, triple terms, language-tagged strings, other datatypes,
+invalid or out-of-range values, and columns that mix kinds, datatypes or UTC offsets. A
+term such as `"chat"@fr` keeps its syntax, so nothing about it is lost.
+
+Field metadata records what a native column leaves out. `sparkles.term` has the value in
+the table and `sparkles.datatype` has the datatype IRI. `sparkles.lexical` is `canonical`
+when the terms can be made again from the values. It is `normalized` when some cell was
+written another way, as `"01"^^xsd:integer` or `"1.0"^^xsd:decimal` is, and then only the
+value is kept.
+
+The types depend on the rows, so the same query can give another schema after an update.
+`arrow("ntriples")` gives every column as `large_string` in N-Triples syntax with a schema
+that depends only on the projection. It keeps each lexical form as it is stored.
+
+The typed export reads the remaining rows once before the first batch to choose the types.
+It decodes literals that the engine does not store inline a second time for that. Each
+batch has at most 1,024 rows and its own dictionaries, and `Table.unify_dictionaries`
+merges those of a table. The query's memory budget covers each batch until its last buffer
+is released.
 
 ### Terms
 
