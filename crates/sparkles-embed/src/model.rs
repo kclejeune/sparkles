@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Read};
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use candle_core::{DType, Device, Tensor};
@@ -70,20 +70,56 @@ struct Stored {
     shape: Vec<u64>,
 }
 
+/// The longest header that the safetensors format allows, in bytes.
+const MAX_HEADER: u64 = 100_000_000;
+
 /// The number of elements in the tensors of the safetensors file `path`, read from its
-/// header. Candle has checked the header when it mapped the file.
+/// header. The file is opened apart from Candle's mapping, so nothing that Candle checked
+/// is taken for granted here.
 fn stored_elements(path: &Path) -> Result<u64> {
     let bad = |e: &dyn std::fmt::Display| Error::Model(format!("{}: {e}", path.display()));
-    let mut file = BufReader::new(File::open(path).map_err(|e| bad(&e))?);
+    let mut file = File::open(path).map_err(|e| bad(&e))?;
+    let size = file.metadata().map_err(|e| bad(&e))?.len();
     let mut len = [0; 8];
     file.read_exact(&mut len).map_err(|e| bad(&e))?;
-    let header: Header =
-        serde_json::from_reader(file.take(u64::from_le_bytes(len))).map_err(|e| bad(&e))?;
-    Ok(header
+    let len = u64::from_le_bytes(len);
+    if len > MAX_HEADER {
+        return Err(bad(&format!(
+            "its header of {len} bytes is over the limit of {MAX_HEADER}"
+        )));
+    }
+    if len > size.saturating_sub(8) {
+        return Err(bad(&format!(
+            "its header of {len} bytes runs past the end of the file"
+        )));
+    }
+    let mut header = vec![0; len as usize];
+    file.read_exact(&mut header).map_err(|e| bad(&e))?;
+    // refuses anything but white space after the object
+    let header: Header = serde_json::from_slice(&header).map_err(|e| bad(&e))?;
+    header
         .tensors
         .values()
-        .map(|t| t.shape.iter().product::<u64>())
-        .sum())
+        .try_fold(0u64, |sum, tensor| {
+            let elements = tensor
+                .shape
+                .iter()
+                .try_fold(1u64, |n, &dim| n.checked_mul(dim))?;
+            sum.checked_add(elements)
+        })
+        .ok_or_else(|| bad(&"its tensor sizes overflow"))
+}
+
+/// The bytes that the tensors of `files` take in memory at `element` bytes each.
+fn memory_bytes(files: &[PathBuf], element: u64) -> Result<u64> {
+    let mut total = 0u64;
+    for file in files {
+        total = stored_elements(file)?
+            .checked_mul(element)
+            .and_then(|bytes| total.checked_add(bytes))
+            .ok_or_else(|| Error::Model("the size of the weights overflows".into()))?;
+    }
+    Ok(total)
 }
 
 impl Loaded {
@@ -115,10 +151,7 @@ impl Loaded {
         // them once without in-place mutation.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&cfg.weights, dtype, &device) }
             .map_err(cerr)?;
-        let mut weight_bytes = 0;
-        for file in &cfg.weights {
-            weight_bytes += stored_elements(file)? * dtype.size_in_bytes() as u64;
-        }
+        let weight_bytes = memory_bytes(&cfg.weights, dtype.size_in_bytes() as u64)?;
         let parse = |what: &str, e: serde_json::Error| {
             Error::Snapshot(format!("config.json for {what}: {e}"))
         };
@@ -263,7 +296,67 @@ mod tests {
         file.extend_from_slice(&[0xff; 28]);
         std::fs::write(&path, &file).unwrap();
         assert_eq!(stored_elements(&path).unwrap(), 7);
-        std::fs::write(&path, &file[..40]).unwrap();
-        assert!(matches!(stored_elements(&path), Err(Error::Model(_))));
+        let files = [path.clone(), path];
+        assert_eq!(memory_bytes(&files, 2).unwrap(), 28);
+    }
+
+    /// A file of `header` under the length `declared`, or its own.
+    fn weights(path: &Path, declared: Option<u64>, header: &str) {
+        let len = declared.unwrap_or(header.len() as u64);
+        let mut file = len.to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        std::fs::write(path, file).unwrap();
+    }
+
+    fn refused<T: std::fmt::Debug>(result: Result<T>, why: &str) {
+        match result {
+            Err(Error::Model(e)) => assert!(e.contains(why), "{e}"),
+            other => panic!("expected `{why}`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_header_lengths_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        std::fs::write(&path, [0; 7]).unwrap();
+        refused(stored_elements(&path), "model.safetensors");
+        weights(&path, Some(3), "{}");
+        refused(stored_elements(&path), "past the end of the file");
+        weights(&path, Some(u64::MAX), "{}");
+        refused(stored_elements(&path), "over the limit");
+        // sparse, and long enough to hold the header it declares
+        weights(&path, Some(MAX_HEADER + 1), "{}");
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_len(8 + MAX_HEADER + 1).unwrap();
+        refused(stored_elements(&path), "over the limit");
+        // too short for the object, and long enough to take in bytes after it
+        weights(&path, Some(1), "{}");
+        refused(stored_elements(&path), "EOF");
+        weights(&path, None, "{}x");
+        refused(stored_elements(&path), "trailing characters");
+        weights(&path, None, "{}  ");
+        assert_eq!(stored_elements(&path).unwrap(), 0);
+    }
+
+    #[test]
+    fn overflowing_tensor_sizes_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        let max = u64::MAX;
+        weights(&path, None, &format!(r#"{{"a":{{"shape":[{max},2]}}}}"#));
+        refused(stored_elements(&path), "overflow");
+        weights(
+            &path,
+            None,
+            &format!(r#"{{"a":{{"shape":[{max}]}},"b":{{"shape":[1]}}}}"#),
+        );
+        refused(stored_elements(&path), "overflow");
+        weights(&path, None, &format!(r#"{{"a":{{"shape":[{max}]}}}}"#));
+        assert_eq!(stored_elements(&path).unwrap(), max);
+        let files = [path.clone(), path];
+        assert_eq!(memory_bytes(&files[..1], 1).unwrap(), max);
+        refused(memory_bytes(&files[..1], 2), "overflows");
+        refused(memory_bytes(&files, 1), "overflows");
     }
 }
