@@ -920,20 +920,23 @@ fn setup(ctx: &Ctx, opts: &DescribeOptions, explicit: bool) -> Result<Setup> {
     })
 }
 
-/// The IRIs and blank nodes of the solutions `t`, column by column, that `seen` does
-/// not hold yet, which it then holds.
+/// The IRIs and blank nodes of the solutions `t`, row by row and by column within a row,
+/// that `seen` does not hold yet, which it then holds. The order does not depend on how
+/// the solutions are cut into batches, so a description that a limit ends early holds
+/// the same resources whether it is streamed or not.
 fn resources(ctx: &Ctx, t: &Table, seen: &mut FxHashSet<Id>) -> Vec<Id> {
     let mut resources: Vec<Id> = Vec::new();
-    for col in &t.cols {
-        for id in col {
+    for row in 0..t.len() {
+        for col in &t.cols {
+            let id = col[row];
             if !id.is_undef()
                 // A class supplied only by the schema can still have incoming
                 // instances in a symmetric description.
                 && (ctx.description.is_some() || ctx.rdfs.is_some() || id.tag() != Tag::Local)
-                && matches!(ctx.kind(*id), TermKind::Iri | TermKind::BNode)
-                && seen.insert(*id)
+                && matches!(ctx.kind(id), TermKind::Iri | TermKind::BNode)
+                && seen.insert(id)
             {
-                resources.push(*id);
+                resources.push(id);
             }
         }
     }

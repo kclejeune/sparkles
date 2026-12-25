@@ -554,3 +554,29 @@ fn the_prefixes_a_callbacks_text_is_parsed_with_are_admitted() {
         });
     }
 }
+
+/// A limit ends the description at the same resource whatever the batches are, also when a
+/// row binds several, for a callback and for the built-in modes.
+#[test]
+fn a_limit_keeps_the_same_resources_eagerly_and_streamed() {
+    let store = store();
+    let q = "DESCRIBE ?x ?y WHERE { VALUES (?x ?y) { (<urn:a> <urn:b>) (<urn:c> <urn:p>) } }";
+    let mut opts = options(|_, _| Ok("CONSTRUCT { ?resource a <urn:Seen> } WHERE {}".into()));
+    let mut asked = Vec::new();
+    for limit in 1..=4 {
+        opts.describe.max_triples = Some(limit);
+        let got = eager(&store, q, &opts).unwrap();
+        assert_eq!(got.len(), limit as usize);
+        assert_eq!(streamed(&store, q, &opts).unwrap(), got, "{limit}");
+        asked.push(got);
+    }
+    // the second resource is the other one of the first row
+    assert!(asked[0].iter().all(|t| t.contains("urn:a")));
+    assert!(asked[1].iter().any(|t| t.contains("urn:b")), "{asked:?}");
+    for limit in 1..=3 {
+        let mut opts = QueryOptions::default();
+        opts.describe.max_triples = Some(limit);
+        let got = eager(&store, q, &opts).unwrap();
+        assert_eq!(streamed(&store, q, &opts).unwrap(), got, "{limit}");
+    }
+}
