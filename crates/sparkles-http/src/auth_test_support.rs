@@ -707,6 +707,10 @@ pub fn audit_records(buf: &Buf) -> Vec<J> {
 /// Run `run` under a JSON tracing subscriber and return its result with captured
 /// `sparkles::audit` records.
 pub fn capture_audit<T>(run: impl FnOnce() -> T) -> (T, Vec<J>) {
+    // While a single dispatcher exists, tracing computes the interest of a callsite first
+    // hit on another thread from that thread's default (none, in parallel tests) and
+    // caches it for everyone; a second live dispatcher turns that shortcut off.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let buf = Buf::default();
     let subscriber = tracing_subscriber::fmt()
         .json()
