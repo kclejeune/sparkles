@@ -172,24 +172,26 @@ id = "5b0e6a5c-2f0f-4c37-9d3a-3c8a4c7f7d10"
 bucket = "segments"
 prefix = "prod"
 region = "eu-west-1"
-credentials = { source = "file", path = "/absent/keys.json" }
+credentials = { source = "file", path = KEYS }
 "#;
+
+    /// `text` with the path of a credentials file in `dir`, which need not exist.
+    fn with_keys(text: &str, dir: &Path) -> String {
+        let keys = dir.join("keys.json").display().to_string();
+        text.replace("KEYS", &format!("{keys:?}"))
+    }
 
     #[test]
     fn reads_the_file_and_opens_the_cache_without_a_request() {
         let dir = tempfile::tempdir().unwrap();
-        let keys = dir.path().join("keys.json");
+        let config = SegmentTierConfig::parse(&with_keys(FILE, dir.path())).unwrap();
+        assert_eq!(config.max_transfers, 1);
+        assert!(config.backend().is_err(), "the credentials file is missing");
         std::fs::write(
-            &keys,
+            dir.path().join("keys.json"),
             r#"{"accessKeyId":"test-access","secretAccessKey":"test-secret"}"#,
         )
         .unwrap();
-        let mut config = SegmentTierConfig::parse(FILE).unwrap();
-        assert_eq!(config.max_transfers, 1);
-        assert!(config.backend().is_err(), "the credentials file is missing");
-        config.backend.credentials = Some(CredentialsToml::File {
-            path: keys.display().to_string(),
-        });
         assert_eq!(config.backend().unwrap().location(), "s3://segments/prod");
         let tier = config.open(dir.path()).unwrap();
         let status = tier.status().unwrap();
@@ -201,6 +203,7 @@ credentials = { source = "file", path = "/absent/keys.json" }
 
     #[test]
     fn refuses_unknown_and_impossible_settings() {
+        let dir = tempfile::tempdir().unwrap();
         for (from, to) in [
             ("version = 1", "version = 2"),
             ("cache_mb = 64", "cache_mb = 0"),
@@ -209,7 +212,7 @@ credentials = { source = "file", path = "/absent/keys.json" }
             ("type = \"s3\"", "type = \"gcs\""),
             ("bucket = \"segments\"\n", ""),
             (
-                "{ source = \"file\", path = \"/absent/keys.json\" }",
+                "{ source = \"file\", path = KEYS }",
                 "{ source = \"named\", name = \"minio\" }",
             ),
             (
@@ -217,13 +220,14 @@ credentials = { source = "file", path = "/absent/keys.json" }
                 "00000000-0000-0000-0000-000000000000",
             ),
             ("bucket = \"segments\"", "bucket = \"a/b\""),
-            ("/absent/keys.json", "keys.json"),
+            ("path = KEYS", "path = \"keys.json\""),
             ("prefix = \"prod\"", "prefix = \"a/../b\""),
             ("region = \"eu-west-1\"", "region = \"eu.west\""),
             ("region = \"eu-west-1\"", "endpoint = \"minio:9000\""),
         ] {
             let text = FILE.replacen(from, to, 1);
             assert_ne!(text, FILE);
+            let text = with_keys(&text, dir.path());
             assert!(SegmentTierConfig::parse(&text).is_err(), "{to}");
         }
     }

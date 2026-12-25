@@ -1100,9 +1100,10 @@ mod tests {
             tier,
         ];
         // Credentials are read at the start, so a dry run does not need them.
+        let keys = root.path().join("keys.json").display().to_string();
         write(
             id,
-            "credentials = { source = \"file\", path = \"/absent/keys.json\" }",
+            &format!("credentials = {{ source = \"file\", path = {keys:?} }}"),
         );
         let p = plan(&args).unwrap();
         assert_eq!(p["references"]["segmentTierConfig"], tier);
