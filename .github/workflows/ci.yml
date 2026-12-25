@@ -1,6 +1,6 @@
 # The main checks on every push to main and every pull request (docs/DEVELOPMENT.md,
 # "Continuous integration"). The jobs run in parallel, so a push waits for the longest
-# chain, which is the test build followed by one test shard. They run on standard
+# chain, which is the longest test build followed by one of its test shards. They run on standard
 # GitHub-hosted runners unless the repository variables SPARKLES_RUNNER_LARGE (the
 # compile-heavy jobs) and SPARKLES_RUNNER (the test shards, the doctests and the checks)
 # name another runner label. Fork pull requests always use GitHub's runners.
@@ -17,10 +17,11 @@
 #                Rust build
 #   clippy       Clippy with warnings as errors on the workspace, the formatter's
 #                WebAssembly build and the three binding crates
-#   build        the workspace's tests built once into nextest archives
+#   build-*      the workspace's tests built into nextest archives, in three parts that
+#                scripts/ci-test-archive.sh names: core, owl and rest
 #   windows-storage  storage, catalog and backup tests on Windows
 #   doctests     the workspace's doctests, which nextest does not run
-#   test         the archive's tests in shards, with the W3C SPARQL and RDF, SHACL,
+#   test-*       each part's tests in shards, with the W3C SPARQL and RDF, SHACL,
 #                ShEx and JSON-LD suites fetched at pinned commits
 #   jena-clients Apache Jena's own HTTP clients against the debug server binary
 #   features     an opt-in manual compatibility matrix with the server defaults off
@@ -96,13 +97,10 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   RUST_BACKTRACE: "1"
   NEXTEST_VERSION: "0.9.146"
-  # The test binaries with the slowest tests, which run in two shards of their own, and the
-  # `timing` group of .config/nextest.toml, which runs alone. These three shards use a small
-  # archive of HEAVY_1, HEAVY_2 and TIMING_BINARIES. The other tests are split by count
-  # over the remaining shards. Each regular expression must match a binary, or nextest
-  # refuses the filter. A new test in the timing group needs its binary in TIMING_BINARIES.
-  HEAVY_1: binary_id(/^(sparkles-core::(spill_join|power_loss|w3c|geo_join)|sparkles-fmt::w3c_turtle)$/)
-  HEAVY_2: binary_id(/^(sparkles-core::query_cursor|sparkles-reasoner::(explain_demand|demand)|sparkles-fmt::turtle_stream)$/)
+  # The `timing` group of .config/nextest.toml, which runs alone in a job of its own from a
+  # small archive of TIMING_BINARIES. Each regular expression must match a binary, or
+  # nextest refuses the filter. A new test in the timing group needs its binary in
+  # TIMING_BINARIES, which must be in the `rest` part.
   TIMING: test(planning_at_the_limit_stops_at_the_timeout)
   TIMING_BINARIES: binary_id(=sparkles::nesting)
 
@@ -118,24 +116,10 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      rust: ${{ github.event_name == 'workflow_dispatch' || steps.base.outputs.accepted == 'true' || steps.filter.outputs.rust == 'true' }}
+      # The filter's own answer, so that the result job can tell a missing one from false.
+      rust: ${{ github.event_name == 'workflow_dispatch' || steps.base.outputs.accepted == 'true' || steps.filter.outputs.rust }}
       base: ${{ steps.base.outputs.base }}
-      shards: ${{ steps.shards.outputs.shards }}
     steps:
-      # The two heavy shards, the timing shard and SPARKLES_TEST_SLICES shards (default
-      # six) that split the other tests by count.
-      - name: Test shards
-        id: shards
-        env:
-          SLICES: ${{ vars.SPARKLES_TEST_SLICES || '6' }}
-        run: |
-          case "$SLICES" in
-            [1-9] | 1[0-6]) ;;
-            *) echo "SPARKLES_TEST_SLICES must be a number from 1 to 16, not '$SLICES'" >&2; exit 1 ;;
-          esac
-          shards='"heavy-1","heavy-2","timing"'
-          for i in $(seq 1 "$SLICES"); do shards="$shards,\"$i/$SLICES\""; done
-          echo "shards=[$shards]" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v5
       - name: Base of a push to main
         id: base
@@ -346,23 +330,23 @@ jobs:
         if: ${{ always() }}
         run: df -h "$GITHUB_WORKSPACE"
 
-  # The tests are built once and archived, and the shards run the archives. The heavy and
-  # timing shards get a second, small archive with only their binaries, so they skip most
-  # of the download and extraction. The doctests run in a job of their own, so the shards
-  # do not wait for them.
-  build:
-    name: Build tests
+  # The tests are built once and archived, and the shards run the archives. Three jobs build
+  # disjoint parts of the workspace at the same time, since the unit tests of sparkles-core
+  # and of sparkles-owl each compile for minutes as one crate. A part's shards start as soon
+  # as its archive is ready. The doctests run in a job of their own, so the shards do not
+  # wait for them.
+  build-rest:
+    name: Build tests (rest)
+    env: { PART: rest }
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     timeout-minutes: 60
     # SPARKLES_RUNNER_LARGE for same-repository events, GitHub's runner otherwise
-    runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
-    steps:
+    runs-on: &runner-large ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    steps: &build-steps
       - uses: actions/checkout@v5
-      # The build's target, the uncompressed archive, the final archives and the swap file
-      # take about 40 GB. When the runner has less than 60 GiB free, unused preinstalled
-      # toolchains are removed in the background during the setup steps. The test shards
-      # use about 30 GB and the doctests about 15 GB.
+      # When the runner has less than 60 GiB free, unused preinstalled toolchains are removed
+      # in the background during the setup steps.
       - name: Free disk space
         run: &free-disk scripts/ci-free-disk.sh start 60
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -373,8 +357,8 @@ jobs:
       # a file on a device-mapper snapshot can hang the VM. The test build sets 2. Splitting
       # the server across `sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`,
       # `sparkles-http`, `sparkles-mcp`, `sparkles-assist` and `sparkles-server` broke up the monolithic
-      # compile, though the `--lib` pass still compiles ordinary upstream libraries alongside
-      # library `cfg(test)` harnesses so `sparkles-runtime`, `sparkles-http`, `sparkles-mcp` and `sparkles-assist`
+      # compile, though ordinary upstream libraries still compile alongside the libraries'
+      # `cfg(test)` harnesses, so `sparkles-runtime`, `sparkles-http`, `sparkles-mcp` and `sparkles-assist`
       # compiles can overlap.
       # A large swap lets overlapping compiles thrash for the whole job limit instead of
       # ending sooner with an out-of-memory kill and its log, while the archive step's RSS
@@ -391,7 +375,7 @@ jobs:
         with:
           cache-bin: false
           env-vars: *rust-cache-env
-          shared-key: tests
+          shared-key: tests-${{ env.PART }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: UI placeholder
         run: *ui-placeholder
@@ -399,8 +383,8 @@ jobs:
         id: mbx-store
         with:
           path: *mbx-store
-          key: mbx-store-tests-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-tests-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
+          key: mbx-store-tests-${{ env.PART }}-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-tests-${{ env.PART }}-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add every test binary
       # to the saved store
       - uses: jdx/mr-boxington-action@v1.7.3
@@ -411,45 +395,28 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
-      # The test binaries are about 18 GB and share most of their code, which zstd finds
-      # with a long window. nextest 0.9.146 cannot write one, so it writes its fastest level
-      # and a second pass recompresses at level 1 with a 128 MB window (--long=27, the
-      # largest nextest reads). That pass takes about a quarter of the time of level 6 and
-      # gives a 2.7 GB archive instead of 2.3 GB. The server's build script writes a
-      # placeholder ui/build, which debug builds read from disk at run time, so the shards
-      # get it next to the archive. The Jena clients job gets the server binary alone.
+      # The test binaries share most of their code, which zstd finds with a long window.
+      # nextest 0.9.146 cannot write one, so it writes its fastest level and a second pass
+      # recompresses at level 1 with a 128 MB window (--long=27, the largest nextest reads).
+      # The server's build script writes a placeholder ui/build, which debug builds read from
+      # disk at run time, so the shards get it next to the archive. The Jena clients job gets
+      # the server binary alone.
       - name: Disk space before test archive
         run: &free-disk-wait scripts/ci-free-disk.sh wait
-      # One managed-target lease (scripts/cargo-sparkles-task) covers both archive
-      # commands and the copy of the server binary. Without it Boxington collects the
-      # target after the first command, and the next rebuilds the workspace.
-      #
-      # The server implementation is split across `sparkles-runtime` (core runtime state,
-      # auth, replication, backup, settings and observability), `sparkles-http` (HTTP router,
-      # middleware, SPARQL/GSP/Fuseki endpoints and handlers), `sparkles-mcp` (MCP protocol,
-      # tool adapters and memory CLI), `sparkles-assist` (ingest, GraphRAG, Ask and Explain),
-      # `sparkles-openapi`, `sparkles-lsp`, and `sparkles-server` (CLI, UI and the thin `sparkles` binary). Running
-      # `mbx nextest archive --locked --workspace` directly avoids an artificial barrier
-      # before integration tests so Cargo can overlap small (~300-500 MiB) integration
-      # test compiles with the long `sparkles-core` unit-test tail. A sampler prints
-      # memory, swap, load and the largest compilers every 30 seconds, and the commands
-      # stop at 52 minutes so a stall fails inside the step, lists its processes and
-      # preserves its log within the 60-minute job limit.
-      - name: Build the test archives
+      # One managed-target lease (scripts/cargo-sparkles-task) covers every command of the
+      # script. Without it Boxington collects the target after the first command, and the
+      # next rebuilds the workspace. A sampler prints memory, swap, load and the largest
+      # compilers every 30 seconds, and the commands stop at 52 minutes so a stall fails
+      # inside the step, lists its processes and preserves its log within the 60-minute job
+      # limit.
+      - name: Build the test archive
         run: |
           scripts/ci-memory.sh 30 &
           sampler=$!
           trap 'kill "$sampler" 2> /dev/null || true' EXIT
-          mkdir -p "$RUNNER_TEMP/archive" "$RUNNER_TEMP/heavy" "$RUNNER_TEMP/server"
-          # shellcheck disable=SC2016 # the inner shell expands the variables
-          PATH="$PWD/scripts:$PATH" timeout --kill-after=1m 52m mbx sparkles-task -- bash -euo pipefail -c '
-            echo "full archive from $(date -u +%H:%M:%S)"
-            mbx nextest archive --locked --workspace --zstd-level -7 --archive-file "$RUNNER_TEMP/raw.tar.zst"
-            echo "heavy archive from $(date -u +%H:%M:%S)"
-            mbx nextest archive --locked --workspace -E "$HEAVY_1 | $HEAVY_2 | $TIMING_BINARIES" --zstd-level 3 \
-              --archive-file "$RUNNER_TEMP/heavy/tests.tar.zst"
-            tar --zstd -cf "$RUNNER_TEMP/server/sparkles.tar.zst" target/debug/sparkles
-          ' || {
+          out=$RUNNER_TEMP/$PART
+          PATH="$PWD/scripts:$PATH" timeout --kill-after=1m 52m \
+            mbx sparkles-task -- scripts/ci-test-archive.sh "$PART" "$out" || {
             # The processes left at a failure or at the limit, for a stall that is not memory
             status=$?
             echo "the archive commands ended with status $status at $(date -u +%H:%M:%S)"
@@ -457,14 +424,15 @@ jobs:
             exit "$status"
           }
           echo "recompression from $(date -u +%H:%M:%S)"
-          zstd -q -d -c "$RUNNER_TEMP/raw.tar.zst" | zstd -q -1 -T0 --long=27 -o "$RUNNER_TEMP/archive/tests.tar.zst"
+          zstd -q -d -c "$out/raw.tar.zst" | zstd -q -1 -T0 --long=27 -o "$out/tests/tests.tar.zst"
           echo "recompression done at $(date -u +%H:%M:%S)"
-          rm "$RUNNER_TEMP/raw.tar.zst"
-          tar -cf "$RUNNER_TEMP/archive/ui-build.tar" ui/build
-          cp "$RUNNER_TEMP/archive/ui-build.tar" "$RUNNER_TEMP/heavy/"
-          echo "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/archive/build-workspace"
-          cp "$RUNNER_TEMP/archive/build-workspace" "$RUNNER_TEMP/heavy/"
-          ls -l "$RUNNER_TEMP"/archive/* "$RUNNER_TEMP"/heavy/* "$RUNNER_TEMP"/server/*
+          rm "$out/raw.tar.zst"
+          for dir in "$out/tests" "$out/timing"; do
+            [ -d "$dir" ] || continue
+            tar -cf "$dir/ui-build.tar" ui/build
+            echo "$GITHUB_WORKSPACE" > "$dir/build-workspace"
+          done
+          ls -l "$out"/*
       - name: Collect the mbx store to its size limit
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         run: |
@@ -485,20 +453,22 @@ jobs:
       # The archives are zstd already.
       - uses: actions/upload-artifact@v4
         with:
-          name: nextest-archive
-          path: ${{ runner.temp }}/archive
+          name: nextest-archive-${{ env.PART }}
+          path: ${{ runner.temp }}/${{ env.PART }}/tests
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@v4
+        if: env.PART == 'rest'
         with:
-          name: nextest-archive-heavy
-          path: ${{ runner.temp }}/heavy
+          name: nextest-archive-timing
+          path: ${{ runner.temp }}/rest/timing
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@v4
+        if: env.PART == 'rest'
         with:
           name: server-debug
-          path: ${{ runner.temp }}/server
+          path: ${{ runner.temp }}/rest/server
           retention-days: 1
           compression-level: 0
       - name: Disk and memory on build failure
@@ -506,6 +476,24 @@ jobs:
         run: |
           df -h
           free -h
+
+  build-core:
+    name: Build tests (core)
+    env: { PART: core }
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    timeout-minutes: 60
+    runs-on: *runner-large
+    steps: *build-steps
+
+  build-owl:
+    name: Build tests (owl)
+    env: { PART: owl }
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    timeout-minutes: 60
+    runs-on: *runner-large
+    steps: *build-steps
 
   windows-storage:
     name: Windows storage
@@ -568,14 +556,14 @@ jobs:
         with:
           cache-bin: false
           env-vars: *rust-cache-env
-          shared-key: tests
+          shared-key: tests-rest
           save-if: false
       - uses: actions/cache/restore@v4
         id: mbx-store
         with:
           path: *mbx-store
-          key: mbx-store-tests-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-tests-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
+          key: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add every test binary
       # to the saved store
       - uses: jdx/mr-boxington-action@v1.7.3
@@ -600,21 +588,20 @@ jobs:
   # openapi::tests::checked_in_copy_is_current, which fails when docs/openapi.json is out
   # of date.
   #
-  # heavy-1 and heavy-2 run the binaries in HEAVY_1 and HEAVY_2. The numbered shards split
-  # every other test by count. The tests of the `timing` group need the machine to
-  # themselves, and one of them runs for about two minutes on a runner, which would stall
-  # the shard it fell into, so they run in the timing shard. The filters together select
-  # every test exactly once, as long as HEAVY_1 and HEAVY_2 share no binary.
-  test:
-    name: Test (${{ matrix.shard }})
-    needs: [changes, build]
+  # Each part's shards split its tests by count. The tests of the `timing` group need the
+  # machine to themselves, and one of them runs for about two minutes on a runner, which
+  # would stall the shard it fell into, so they run in the timing job.
+  test-rest:
+    name: Test (rest ${{ matrix.shard }})
+    needs: build-rest
+    env: { PART: rest }
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
+        shard: ["1/3", "2/3", "3/3"]
     runs-on: *runner
-    steps:
+    steps: &test-steps
       - uses: actions/checkout@v5
       # The same removal as in the test build, when the runner has less than 60 GiB free
       - name: Free disk space
@@ -624,7 +611,7 @@ jobs:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ (startsWith(matrix.shard, 'heavy-') || matrix.shard == 'timing') && 'nextest-archive-heavy' || 'nextest-archive' }}
+          name: nextest-archive-${{ env.PART }}
           path: ${{ runner.temp }}
       # shallow sparse checkouts of Apache Jena's and Oxigraph's test directories, about
       # 35 MB, which take a few seconds
@@ -654,14 +641,13 @@ jobs:
             echo "CI_WORKSPACE_LINK=$build_workspace" >> "$GITHUB_ENV"
           fi
           tar -xf "$RUNNER_TEMP/ui-build.tar"
-          # A timing test outside TIMING_BINARIES runs in a numbered or heavy shard instead.
-          timing="($TIMING_BINARIES) & ($TIMING)"
-          case "$SHARD" in
-            timing) select=(-E "$timing") ;;
-            heavy-1) select=(-E "($HEAVY_1) & not ($timing)") ;;
-            heavy-2) select=(-E "($HEAVY_2) & not ($timing)") ;;
-            *) select=(-E "not ($timing) & not ($HEAVY_1) & not ($HEAVY_2)" --partition "slice:$SHARD") ;;
-          esac
+          if [ "$PART" = timing ]; then
+            select=(-E "$TIMING")
+          elif [ "$PART" = rest ]; then
+            select=(-E "not (($TIMING_BINARIES) & ($TIMING))" --partition "slice:$SHARD")
+          else
+            select=(--partition "slice:$SHARD")
+          fi
           cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst" \
             --workspace-remap . --extract-to . --profile ci "${select[@]}"
       - name: Summarize tests that passed on retry
@@ -684,13 +670,48 @@ jobs:
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: junit-${{ matrix.shard == 'timing' && 'timing' || strategy.job-index }}
+          name: junit-${{ env.PART }}-${{ strategy.job-index }}
           path: target/nextest/ci/junit.xml
           retention-days: 7
           if-no-files-found: ignore
       - name: Remove the checkout link
         if: ${{ always() && env.CI_WORKSPACE_LINK != '' }}
         run: sudo rm -f "$CI_WORKSPACE_LINK" || true
+
+  test-core:
+    name: Test (core ${{ matrix.shard }})
+    needs: build-core
+    env: { PART: core }
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
+    runs-on: *runner
+    steps: *test-steps
+
+  test-owl:
+    name: Test (owl ${{ matrix.shard }})
+    needs: build-owl
+    env: { PART: owl }
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
+    runs-on: *runner
+    steps: *test-steps
+
+  test-timing:
+    name: Test (timing)
+    needs: build-rest
+    env: { PART: timing }
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        shard: [timing]
+    runs-on: *runner
+    steps: *test-steps
 
   # The split server crates' unit and integration tests (`sparkles-openapi`, `sparkles-lsp`,
   # `sparkles-runtime`, `sparkles-http`, `sparkles-server`, and `sparkles-mcp` + `sparkles-assist` when MCP
@@ -729,7 +750,7 @@ jobs:
         with:
           cache-bin: false
           env-vars: *rust-cache-env
-          shared-key: tests
+          shared-key: tests-rest
           save-if: false
       - name: UI placeholder
         run: *ui-placeholder
@@ -737,8 +758,8 @@ jobs:
         id: mbx-store
         with:
           path: *mbx-store
-          key: mbx-store-tests-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-tests-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
+          key: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add every test binary
       # to the saved store
       - uses: jdx/mr-boxington-action@v1.7.3
@@ -767,7 +788,7 @@ jobs:
   # on GitHub's runner.
   jena-clients:
     name: Jena clients
-    needs: build
+    needs: build-rest
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     env:
@@ -852,14 +873,35 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then ulimit -c 0; fi
           mbx test --locked --workspace --doc
 
+  # GitHub counts a skipped job as a success. This job fails the run when a job that had to
+  # run was skipped, failed or was cancelled.
+  result:
+    name: CI result
+    needs: [changes, checks, clippy, build-core, build-owl, build-rest, windows-storage, doctests, test-core, test-owl, test-rest, test-timing, jena-clients]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci-result.py
+          sparse-checkout-cone-mode: false
+      - name: Check every job's result
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-result.py
+
   # Each push to main saves new caches under keys that end in the commit's SHA or a lock
   # hash, and the earlier entries would stay until GitHub's 10 GB repository limit evicts
   # them, in an order that has removed the test build's caches. After the jobs that save,
   # this job keeps the newest entry of each family and deletes the others.
   prune-caches:
     name: Prune superseded caches
-    needs: [clippy, build, windows-storage, other-platforms]
-    if: ${{ always() && github.ref == 'refs/heads/main' && (needs.clippy.result != 'skipped' || needs.build.result != 'skipped' || needs.other-platforms.result != 'skipped') }}
+    needs: [clippy, build-core, build-owl, build-rest, windows-storage, other-platforms]
+    if: ${{ always() && github.ref == 'refs/heads/main' && (needs.clippy.result != 'skipped' || needs.build-rest.result != 'skipped' || needs.other-platforms.result != 'skipped') }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     permissions:
