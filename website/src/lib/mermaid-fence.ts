@@ -78,6 +78,11 @@ const summaries = new Map([
   ["Liveness and readiness probes", "Liveness and readiness routes separate startup from traffic routing alongside metrics, traces, audit logs and alerts."],
   ["Available RAM or cgroup cap", "Memory profiles reserve up to a quarter of available RAM for caches and bound query pools and disk spill."],
   ["Preserve previous copy", "Safe upgrades verify a restore, check formats, migrate with a preserved copy and roll back if checks fail."],
+  ["Agent claim and quote", "Agent claims pass schema checks into per-source graphs with PROV-O reifiers, and later replacements invalidate the prior reifier without losing history."],
+  ["Patch branch + dry-run merge", "Advisories reach affected services through transitive dependencies and package aliases, while patches stage on branches and audit against a pinned snapshot."],
+  ["Audience named graphs (RDF 1.2 claims + quotes)", "Redacted documents produce RDF 1.2 claims in audience-scoped graphs, and engine-enforced grants filter local retrieval and GraphRAG answers."],
+  ["Ontology edit (.ofn or workbench)", "Ontology edits pass strict OWL 2 classification and SHACL metadata checks before a gate suite allows a release merge."],
+  ["Outage coordinate (WKT)", "A single query maps an outage coordinate through the Hilbert R-tree to the nearest substation and computes the shortest weighted feeder route to reserve power."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.
