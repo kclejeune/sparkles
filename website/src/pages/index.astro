@@ -115,62 +115,23 @@ const personaPaths = [
   },
 ];
 
-const flagshipSteps = [
+const reasoningHighlights = [
   {
-    title: "Merged facts and policy",
-    body: "Load service dependencies, live telemetry aliases, and OWL deployment rules into one versioned graph linked by shared global identifiers.",
+    icon: "ph:graph",
+    title: "Modeling and inference",
+    body: "Encode taxonomies, equivalences, and rules as OWL 2 axioms so queries read derived facts alongside asserted data.",
   },
   {
-    title: "Derived approval with a proof",
-    body: "Materialize inferences to discover that refund-worker reaches a PII store through an alias, and trace the exact derivation tree.",
+    icon: "ph:list-checks",
+    title: "Step-by-step proofs",
+    body: "Trace any inferred triple back to its source axioms and graphs, and catch disjointness contradictions before changes ship.",
   },
   {
-    title: "Contradiction catch and cited memory",
-    body: "Flag an agent's conflicting auto-deploy assertion before deployment runs, and anchor every remembered claim to its commit and source.",
+    icon: "ph:git-branch",
+    title: "Versioned branches and checks",
+    body: "Stage schema and data edits on zero-copy branches, inspect entailment diffs, and gate merges with SHACL and ShEx validation.",
   },
 ];
-
-const flagshipSnippets = {
-  policy: `PREFIX ops:  <https://ops.example/>
-PREFIX owl:  <http://www.w3.org/2002/07/owl#>
-PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-
-ops:refund-worker    ops:dependsOn ops:payments-gateway .
-ops:payments-gateway owl:sameAs    ops:billing-api .
-ops:billing-api      ops:dependsOn ops:ledger-db .
-ops:ledger-db        a             ops:PiiStore .
-
-ops:dependsOn a owl:ObjectProperty , owl:TransitiveProperty .
-ops:PiiStore rdfs:subClassOf ops:SensitiveStore .
-[ a owl:Restriction ;
-  owl:onProperty ops:dependsOn ;
-  owl:someValuesFrom ops:SensitiveStore ] rdfs:subClassOf ops:RequiresHumanApproval .
-ops:AutoDeployEligible a owl:Class ; owl:disjointWith ops:RequiresHumanApproval .`,
-  proof: `# Proof trace from the local quick start (commit 4 after load, infer, alias update, infer):
-# sparkles infer --loc ./ops --why 'ops:refund-worker a ops:RequiresHumanApproval'
-derivation 1 of 1 (depth 4, from commit 4):
-  ops:refund-worker a ops:RequiresHumanApproval    derived by cax-sco (owl-rl, OWL 2 RL cax-sco)
-    _:b0 rdfs:subClassOf ops:RequiresHumanApproval    asserted in graph default
-    ops:refund-worker a _:b0    derived by cls-svf1 (owl-rl, OWL 2 RL cls-svf1)
-      _:b0 owl:someValuesFrom ops:SensitiveStore    asserted in graph default
-      _:b0 owl:onProperty ops:dependsOn    asserted in graph default
-      ops:ledger-db a ops:SensitiveStore    derived by cax-sco (owl-rl, OWL 2 RL cax-sco)
-        ops:PiiStore rdfs:subClassOf ops:SensitiveStore    asserted in graph default
-        ops:ledger-db a ops:PiiStore    asserted in graph default
-      ops:refund-worker ops:dependsOn ops:ledger-db    derived by prp-trp (owl-rl, OWL 2 RL prp-trp)
-        ops:dependsOn a owl:TransitiveProperty    asserted in graph default
-        ops:refund-worker ops:dependsOn ops:billing-api    derived by eq-rep-o (owl-rl, OWL 2 RL eq-rep-o)
-          ops:payments-gateway owl:sameAs ops:billing-api    asserted in graph default
-          ops:refund-worker ops:dependsOn ops:payments-gateway    asserted in graph default
-        ops:billing-api ops:dependsOn ops:ledger-db    asserted in graph default`,
-  conflict: `sparkles update --loc ./ops \\
-  'PREFIX ops: <https://ops.example/> INSERT DATA { ops:refund-worker a ops:AutoDeployEligible }'
-sparkles infer run --loc ./ops --profile owl-rl --check
-
-# Output (exits with status 1):
-# cax-dw         ops:refund-worker is an instance of the disjoint classes ops:AutoDeployEligible and ops:RequiresHumanApproval (uses inferences)
-# violations-found: 1 finding (19 checks; this is not a full OWL consistency check)`,
-};
 
 interface ShowcaseShot {
   readonly image: ImageMetadata;
@@ -551,55 +512,36 @@ const conformance = [
         </div>
       </section>
 
-      {/* ---- Flagship scenario: software operations and agent memory ---- */}
+      {/* ---- Provable reasoning over versioned graphs ---- */}
       <section aria-labelledby="scenario-heading" class="border-b border-border">
-        <div class="mx-auto grid max-w-6xl gap-8 px-4 py-12 sm:px-6 sm:py-16 lg:grid-cols-[0.95fr_1.15fr] lg:items-center">
-          <div>
-            <h2 id="scenario-heading" class="sp-h2">Provable reasoning over versioned graphs</h2>
-            <p class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground">
-              A knowledge graph links facts across sources with shared global identifiers.
-              Deterministic OWL reasoning derives implied facts with inspectable proofs and
-              catches contradictions, while versioned branches isolate changes and preserve
-              the commit history behind an answer.
-            </p>
-            <p class="mt-3 text-[0.875rem] leading-relaxed text-muted-foreground">
-              In this software operations and agent-memory example, an assistant checks
-              whether <code>refund-worker</code> is safe to auto-deploy, using a service
-              catalog, a live telemetry alias mapping <code>payments-gateway</code> to{" "}
-              <code>billing-api</code>, and OWL policy rules for PII databases.
-            </p>
-            <ol class="mt-6 grid gap-4">
-              {flagshipSteps.map((step, idx) => (
-                <li class="flex gap-3.5">
-                  <span class="font-mono text-xs font-semibold leading-6 text-brand">0{idx + 1}</span>
-                  <div>
-                    <h3 class="text-[0.9375rem] font-semibold leading-6 text-foreground">{step.title}</h3>
-                    <p class="mt-1 text-[0.8125rem] leading-relaxed text-muted-foreground">{step.body}</p>
-                  </div>
-                </li>
-              ))}
-            </ol>
-            <div class="mt-6 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
-              <a href={href("/learn/")} class="sp-link">Learn the Semantic Web →</a>
-              <a href={href("/ai/#agent-memory")} class="sp-link">Agent memory →</a>
+        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
+          <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+            <div class="max-w-2xl">
+              <h2 id="scenario-heading" class="sp-h2">Provable reasoning over versioned graphs</h2>
+              <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
+                Link facts across sources with shared global identifiers so queries, OWL 2
+                inference, and shape validation run over one versioned graph.
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
               <a href={href("/use-cases/")} class="sp-link">Use cases →</a>
+              <a href={href("/learn/")} class="sp-link">Introduction to the Semantic Web →</a>
             </div>
           </div>
 
-          <div class="sp-terminal min-w-0 rounded-xl border border-border bg-card shadow-lg">
-            <div class="flex items-center gap-1.5 border-b border-border px-4 py-2.5" aria-hidden="true">
-              <span class="size-2.5 rounded-full bg-border-strong"></span>
-              <span class="size-2.5 rounded-full bg-border-strong"></span>
-              <span class="size-2.5 rounded-full bg-border-strong"></span>
-            </div>
-            <div class="sp-snippets p-3 sm:p-4">
-              <Tabs syncKey="sparkles-flagship">
-                <TabItem label="Graph & policy"><a class="sp-link text-xs" href={href("/getting-started/#local-quick-start")}>Run this example locally →</a><Code code={flagshipSnippets.policy} lang="turtle" /></TabItem>
-                <TabItem label="Proof trace"><a class="sp-link text-xs" href={href("/learn/ontologies-and-reasoning/#derived-facts-and-proofs")}>Full derivation walkthrough →</a><Code code={flagshipSnippets.proof} lang="text" /></TabItem>
-                <TabItem label="Contradiction"><a class="sp-link text-xs" href={href("/learn/ontologies-and-reasoning/#contradiction-checks")}>Contradiction checks walkthrough →</a><Code code={flagshipSnippets.conflict} lang="sh" /></TabItem>
-              </Tabs>
-            </div>
-          </div>
+          <ul class="mt-6 grid gap-4 md:grid-cols-3">
+            {reasoningHighlights.map((item) => (
+              <li class="rounded-xl border border-border bg-card p-5">
+                <div class="flex items-center gap-2.5">
+                  <span class="flex size-7 shrink-0 items-center justify-center rounded-lg bg-brand/10 text-brand">
+                    <Icon name={item.icon} class="size-4" />
+                  </span>
+                  <h3 class="text-[0.9375rem] font-semibold leading-snug text-foreground">{item.title}</h3>
+                </div>
+                <p class="mt-2.5 text-[0.8125rem] leading-relaxed text-muted-foreground">{item.body}</p>
+              </li>
+            ))}
+          </ul>
         </div>
       </section>
 

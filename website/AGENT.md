@@ -102,7 +102,7 @@ List installable items: `npx @cloudflare/nimbus-docs list`.
 
 The manifest drives both the sidebar and the seven top-level header destinations (`Get started`, `Learn`, `Guides`, `Deploy`, `Reference`, `Benchmarks`, `Compare`). `DESTINATIONS` maps each header link directly to its top-level section in reading order, and the sidebar mirrors those same seven sections. The first five sections each open with a landing page, and `docs/contributing/documentation-map.md` names the pages each section owns. The header matches the exact route of every descendant and reserves the current page marker for the destination itself. Keep existing IDs when regrouping. Benchmarks places the comparison rules before five workload groups and the operator instructions last.
 
-The homepage uses the quickstart snippets and the operations scenario for its CLI and server examples. The homepage takes its comparative figures from the overview charts, and its WatDiv figure is the all-templates row in `benchmarks/watdiv/RESULTS.md`. Review the selection, units, cohort and answer checks when changing that report.
+The homepage uses the quickstart snippets for its CLI, HTTP, MCP, and language binding examples. The homepage takes its comparative figures from the overview charts, and its WatDiv figure is the all-templates row in `benchmarks/watdiv/RESULTS.md`. Review the selection, units, cohort and answer checks when changing that report.
 
 Joined workloads have separate edit links and omit the single-file timestamp. The loader includes chart summaries and values in Markdown and agent exports. For each new Mermaid diagram, add a short accessible description in `src/lib/mermaid-fence.ts`. The original source remains readable without scripts.
 
