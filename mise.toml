@@ -168,6 +168,7 @@ ffi = [
   "crates/sparkles-ffi/Cargo.lock",
   "crates/sparkles-ffi/src/**",
   "crates/sparkles-ffi/examples/**",
+  "crates/sparkles-ffi/include/**",
 ]
 node-addon = [
   "crates/sparkles-node/*.toml",

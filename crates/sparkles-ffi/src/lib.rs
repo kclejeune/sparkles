@@ -24,6 +24,7 @@ pub use patch::PatchReport;
 mod advanced;
 mod backups;
 mod branches;
+mod c_api;
 mod catalog;
 mod documents;
 mod evidence;

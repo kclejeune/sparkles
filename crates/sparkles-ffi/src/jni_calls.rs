@@ -446,13 +446,20 @@ unsafe fn throw(env: Env, kind: jint, payload: &[u8]) {
 }
 
 /// The message of a panic, as UniFFI reports it.
-fn panic_message(panic: &(dyn Any + Send)) -> String {
+pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> String {
     if let Some(s) = panic.downcast_ref::<&'static str>() {
         (*s).to_string()
     } else if let Some(s) = panic.downcast_ref::<String>() {
         s.clone()
     } else {
         "Unknown panic!".to_string()
+    }
+}
+
+/// Drop a panic's payload, whose destructor may panic too, as a foreign callback's can.
+pub(crate) fn discard_panic(panic: Box<dyn Any + Send>) {
+    if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
+        std::mem::forget(nested);
     }
 }
 
@@ -471,10 +478,7 @@ fn call<R>(env: Env, failed: R, f: impl FnOnce() -> FfiResult<R>) -> R {
         }
         Err(panic) => {
             let message = panic_message(panic.as_ref());
-            // A foreign callback may panic with a payload whose destructor also panics.
-            if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
-                std::mem::forget(nested);
-            }
+            discard_panic(panic);
             // SAFETY: `call` is invoked only from JNI entry points (or the mock JNI harness)
             // with the active call's valid `JNIEnv`.
             unsafe { throw(env, FAILURE_PANIC, message.as_bytes()) };
