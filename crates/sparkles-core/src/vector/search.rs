@@ -2644,23 +2644,7 @@ impl Ctx<'_> {
                 if use_quant && let Some(qt) = quant {
                     qt.prefetch(x);
                 } else {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        let r = nodes[x as usize] as usize;
-                        let row = seg.row(r);
-                        let p = row.as_ptr().cast::<i8>();
-                        let bytes = row.len() * 4;
-                        let mut o = 0;
-                        while o < bytes {
-                            // SAFETY: prefetch is a non-faulting hint inside `row`.
-                            unsafe {
-                                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
-                                    p.add(o),
-                                )
-                            };
-                            o += 64;
-                        }
-                    }
+                    super::prefetch_l1(seg.row(nodes[x as usize] as usize));
                 }
             }
         };

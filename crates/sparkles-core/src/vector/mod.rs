@@ -393,6 +393,24 @@ pub(crate) fn graph_dist(m: Metric, a: &[f32], a_norm: f32, b: &[f32], b_norm: f
     if d.is_nan() { f32::INFINITY } else { d }
 }
 
+/// Hints to the CPU to load every cache line of `row` into L1. It does nothing on
+/// processors other than x86-64.
+#[inline]
+pub(crate) fn prefetch_l1<T>(row: &[T]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let p = row.as_ptr().cast::<i8>();
+        for o in (0..std::mem::size_of_val(row)).step_by(64) {
+            // SAFETY: SSE is part of the x86-64 baseline, `o` is below the size of `row`,
+            // and a prefetch is a hint that never faults.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(p.add(o)) };
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = row;
+}
+
 /// Dot products and squared distances for the HNSW graph, where only the order matters.
 ///
 /// The [`dot`] that scores results keeps eight lanes summed in a fixed order, so a score

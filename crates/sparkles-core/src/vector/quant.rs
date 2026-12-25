@@ -454,26 +454,10 @@ impl Sq8Table {
     /// Prefetch node `x`'s quantized codes and parameters into L1 cache.
     #[inline]
     pub(crate) fn prefetch(&self, x: u32) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            let idx = x as usize;
-            if idx < self.params.len() {
-                let p_param = self.params[idx].as_ptr().cast::<i8>();
-                // SAFETY: prefetch is a non-faulting hint; address is inside `self.params`.
-                unsafe { _mm_prefetch::<_MM_HINT_T0>(p_param) };
-                let row = self.row(x);
-                let p = row.as_ptr().cast::<i8>();
-                let mut o = 0;
-                while o < row.len() {
-                    // SAFETY: prefetch is a non-faulting hint; address is inside `row`.
-                    unsafe { _mm_prefetch::<_MM_HINT_T0>(p.add(o)) };
-                    o += 64;
-                }
-            }
+        if let Some(params) = self.params.get(x as usize) {
+            super::prefetch_l1(params);
+            super::prefetch_l1(self.row(x));
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = x;
     }
 }
 
@@ -845,23 +829,9 @@ impl F16Table {
 
     #[inline]
     pub(crate) fn prefetch(&self, x: u32) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            if (x as usize) < self.nodes {
-                let row = self.row(x);
-                let p = row.as_ptr().cast::<i8>();
-                let bytes = std::mem::size_of_val(row);
-                let mut o = 0;
-                while o < bytes {
-                    // SAFETY: prefetch is a non-faulting hint inside `row`.
-                    unsafe { _mm_prefetch::<_MM_HINT_T0>(p.add(o)) };
-                    o += 64;
-                }
-            }
+        if (x as usize) < self.nodes {
+            super::prefetch_l1(self.row(x));
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = x;
     }
 }
 

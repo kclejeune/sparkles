@@ -619,22 +619,9 @@ impl PqTable {
     /// Prefetch node `x`'s `m` PQ code bytes into L1 cache.
     #[inline]
     pub(crate) fn prefetch(&self, x: u32) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            if (x as usize) < self.nodes {
-                let row = self.row(x);
-                let p = row.as_ptr().cast::<i8>();
-                let mut o = 0;
-                while o < row.len() {
-                    // SAFETY: prefetch is a non-faulting hint inside `row`.
-                    unsafe { _mm_prefetch::<_MM_HINT_T0>(p.add(o)) };
-                    o += 64;
-                }
-            }
+        if (x as usize) < self.nodes {
+            super::prefetch_l1(self.row(x));
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = x;
     }
 
     /// Flat ADC top-`rerank_k` candidate selection (useful for direct recall evaluation).
