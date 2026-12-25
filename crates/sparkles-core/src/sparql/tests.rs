@@ -2384,6 +2384,89 @@ fn planning_a_predicate_pattern_decodes_no_block() {
     assert_eq!(snap.cache.misses(), before, "planning decoded a block");
 }
 
+/// Counting every triple, or the triples of each predicate, needs no term of the
+/// vocabulary, so planning looks none up: on a cold file that read is the whole wait.
+#[test]
+fn planning_a_count_of_all_triples_looks_up_no_term() {
+    let s = store();
+    let snap = s.snapshot();
+    let misses = snap.cache.misses();
+    let run = |text: &str| {
+        crate::sparql::query(snap.clone(), text, &QueryOptions::default())
+            .unwrap()
+            .test_application_rows()
+            .len()
+    };
+    assert_eq!(run("SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }"), 1);
+    assert_eq!(
+        run("SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p"),
+        6
+    );
+    assert!(snap.generation.charsets.get().is_none());
+    assert_eq!(snap.cache.misses(), misses, "a count decoded a block");
+    // a constant predicate still finds the class predicate for its star items
+    run("SELECT ?s WHERE { ?s <http://xmlns.com/foaf/0.1/name> ?n }");
+    assert!(snap.generation.charsets.get().is_some());
+}
+
+/// The counts that answer without reading the index follow commits, a compaction and a
+/// reopen.
+#[test]
+fn counts_from_metadata_stay_exact_across_commits_and_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let all = "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }";
+    let classes = "SELECT ?c (COUNT(?s) AS ?n) WHERE { ?s a ?c } GROUP BY ?c ORDER BY ?c";
+    let check = |s: &Store, total: usize, persons: usize| {
+        let rows = q(s, "SELECT * WHERE { ?s ?p ?o }")
+            .test_application_rows()
+            .len();
+        assert_eq!(rows, total);
+        assert_eq!(count(s, all), total.to_string());
+        let of_classes = count(s, classes);
+        assert!(
+            of_classes.contains(&format!("Person {persons}")),
+            "{of_classes}"
+        );
+    };
+    let update = |s: &Store, text: &str| {
+        crate::sparql::update::update(s, text, &QueryOptions::default()).unwrap();
+    };
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    s.load(&[Source::from_bytes(
+        DATA.as_bytes().to_vec(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    check(&s, 18, 3);
+    s.compact().unwrap();
+    check(&s, 18, 3);
+    update(
+        &s,
+        "INSERT DATA { <urn:a> a <http://xmlns.com/foaf/0.1/Person> . <urn:a> <urn:p> 1, 2 }",
+    );
+    check(&s, 21, 4);
+    update(
+        &s,
+        "DELETE DATA { <http://ex.org/bob> a <http://xmlns.com/foaf/0.1/Person> }",
+    );
+    check(&s, 20, 3);
+    drop(s);
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    check(&s, 20, 3);
+    s.compact().unwrap();
+    drop(s);
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let misses = s.snapshot().cache.misses();
+    assert_eq!(count(&s, all), "20");
+    assert_eq!(
+        s.snapshot().cache.misses(),
+        misses,
+        "the count read a block"
+    );
+    check(&s, 20, 3);
+}
+
 /// Regression tests for two rows the engine dropped that SPARQL 1.1 produces (roadmap
 /// items 433 and 434). The F13 differential generator found both. Each expectation is
 /// derived from the algebra in the comments and matches Apache Jena's reference engine.

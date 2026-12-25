@@ -5852,7 +5852,14 @@ impl<'a> Planner<'a> {
         }
         if self.ctx.opt.characteristic_sets {
             use super::charsets::Term;
-            let rdf_type = super::charsets::rdf_type(self.ctx);
+            // Only a pattern with a constant predicate makes a star item. Finding the id
+            // of rdf:type reads the vocabulary, a stall on a cold file that a query such
+            // as `SELECT (COUNT(*) AS ?n) { ?s ?p ?o }` has no use for.
+            let rdf_type = triples
+                .iter()
+                .any(|t| matches!(t.t[1], PT::C(_)))
+                .then(|| super::charsets::rdf_type(self.ctx))
+                .flatten();
             let incoming = super::charsets::incoming(self.ctx);
             let term = |x: PT| match x {
                 PT::V(v) => Term::V(v),
@@ -10263,15 +10270,17 @@ fn group_counts_exact(
     {
         return None;
     }
-    let rdf_type = ctx
-        .snap
-        .lookup_iri(oxrdf::vocab::rdf::TYPE.as_str())
-        .map(|t| t.0);
-    let classes = spec.perm == Perm::Pos
+    // The id of rdf:type is looked up only for a scan of the shape that counts classes,
+    // since the lookup reads the vocabulary and may wait for the disk.
+    let rdf_type = (spec.perm == Perm::Pos
         && spec.cols.first() == Some(&(1, key))
         && spec.cols[1..].iter().all(|&(c, _)| c == 2)
-        && rdf_type.is_some_and(|t| spec.prefix == [t])
-        && (spec.dedup || !spec.graph.multi());
+        && spec.prefix.len() == 1
+        && (spec.dedup || !spec.graph.multi()))
+    .then(|| ctx.snap.lookup_iri(oxrdf::vocab::rdf::TYPE.as_str()))
+    .flatten()
+    .map(|t| t.0);
+    let classes = rdf_type.is_some_and(|t| spec.prefix == [t]);
     let predicates = matches!(spec.perm, Perm::Pso | Perm::Pos)
         && spec.prefix.is_empty()
         && spec.cols.first() == Some(&(0, key))
