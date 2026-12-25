@@ -2,23 +2,18 @@
 //! fails key construction rather than silently claiming protected memory. macOS
 //! requires an explicitly established process-wide hard core-dump limit of zero.
 use crate::{BackupError, Code, Result};
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+use memmap2::MmapMut;
 use zeroize::{Zeroize, Zeroizing};
 
+/// A key in its own locked page, which is not written after construction. Dropping it
+/// zeroizes the whole page before the page is unlocked and unmapped.
 pub(crate) struct LockedKey {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    page: std::ptr::NonNull<u8>,
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    length: usize,
+    page: MmapMut,
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     used: usize,
 }
-// SAFETY: the anonymous mapping is immutable after construction and remains owned until the
-// last shared reference drops; `Drop` has exclusive access and zeroizes before unmapping.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-unsafe impl Send for LockedKey {}
-// SAFETY: `&LockedKey` exposes only read-only access to the immutable anonymous mapping.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-unsafe impl Sync for LockedKey {}
 impl LockedKey {
     pub fn new(mut bytes: Zeroizing<[u8; 32]>) -> Result<Self> {
         Self::allocate(bytes.as_mut())
@@ -36,60 +31,20 @@ impl LockedKey {
                     "macOS protected repository keys require zero soft and hard core-dump limits",
                 ));
             }
-            // SAFETY: `sysconf(_SC_PAGESIZE)` has no pointer arguments or preconditions.
-            let length = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if length < 1 || bytes.is_empty() || bytes.len() > length as usize {
+            let length = rustix::param::page_size();
+            if bytes.is_empty() || bytes.len() > length {
                 return Err(unavailable());
             }
-            let length = length as usize;
-            // SAFETY: requests a fresh anonymous private mapping of `length` (one page) bytes;
-            // checked against `MAP_FAILED` and unmapped on every error path below.
-            let mapping = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    length,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            if mapping == libc::MAP_FAILED {
+            let mut page = MmapMut::map_anon(length).map_err(|_| unavailable())?;
+            page.lock().map_err(|_| unavailable())?;
+            if advise_key_page(&page).is_err() {
+                let _ = page.unlock();
                 return Err(unavailable());
             }
-            // SAFETY: `mapping` is a live anonymous mapping of `length` bytes owned here.
-            let locked = unsafe { libc::mlock(mapping, length) } == 0;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            // SAFETY: `mapping` is a live page-aligned anonymous mapping of `length` bytes.
-            let excluded =
-                locked && unsafe { libc::madvise(mapping, length, libc::MADV_DONTDUMP) } == 0;
-            // Darwin's advice zeroes still-wired pages when the mapping is deleted.
-            // Core exclusion comes from the verified process limits, not this advice.
-            #[cfg(target_os = "macos")]
-            // SAFETY: `mapping` is a live page-aligned anonymous mapping of `length` bytes.
-            let excluded = locked
-                && unsafe { libc::madvise(mapping, length, libc::MADV_ZERO_WIRED_PAGES) } == 0;
-            if !excluded {
-                if locked {
-                    // SAFETY: `mapping` was locked for `length` bytes above and is exclusively owned here.
-                    unsafe { libc::munlock(mapping, length) };
-                }
-                // SAFETY: `mapping` was mapped for `length` bytes above and is exclusively owned here.
-                unsafe { libc::munmap(mapping, length) };
-                return Err(unavailable());
-            }
-            // SAFETY: `mapping` is a freshly allocated writable page with `bytes.len() <= length`,
-            // non-overlapping with `bytes`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.cast::<u8>(), bytes.len())
-            };
             let used = bytes.len();
+            page[..used].copy_from_slice(bytes);
             bytes.zeroize();
-            Ok(Self {
-                page: std::ptr::NonNull::new(mapping.cast()).expect("non-null mmap"),
-                length,
-                used,
-            })
+            Ok(Self { page, used })
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         {
@@ -102,9 +57,7 @@ impl AsRef<[u8]> for LockedKey {
     fn as_ref(&self) -> &[u8] {
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         {
-            // SAFETY: construction allocated used initialized bytes; the mapping
-            // lives for self and cannot be mutated through shared references.
-            unsafe { std::slice::from_raw_parts(self.page.as_ptr(), self.used) }
+            &self.page[..self.used]
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         {
@@ -115,26 +68,50 @@ impl AsRef<[u8]> for LockedKey {
 impl Drop for LockedKey {
     fn drop(&mut self) {
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-        // SAFETY: exclusive owner, dedicated mapping. Zeroize uses volatile writes;
-        // neither munlock nor unmap can affect any other live key's page.
-        unsafe {
-            std::slice::from_raw_parts_mut(self.page.as_ptr(), self.length).zeroize();
-            libc::munlock(self.page.as_ptr().cast(), self.length);
-            libc::munmap(self.page.as_ptr().cast(), self.length);
+        {
+            // Zeroize uses volatile writes. The page is dedicated, so unlocking it here
+            // and unmapping it when the field drops cannot affect another live key.
+            self.page[..].zeroize();
+            let _ = self.page.unlock();
         }
     }
 }
+/// Excludes a key page from core dumps.
+#[cfg(target_os = "linux")]
+fn advise_key_page(page: &MmapMut) -> std::io::Result<()> {
+    page.advise(memmap2::Advice::DontDump)
+}
+/// Excludes a key page from core dumps. `memmap2` offers this advice on Linux only.
+#[cfg(target_os = "android")]
+fn advise_key_page(page: &MmapMut) -> std::io::Result<()> {
+    // SAFETY: the range is a live page-aligned anonymous mapping borrowed for the call, and
+    // this advice changes neither its contents nor its protection.
+    let rc = unsafe {
+        libc::madvise(
+            page.as_ptr().cast_mut().cast(),
+            page.len(),
+            libc::MADV_DONTDUMP,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+/// Darwin's advice zeroes still-wired pages when the mapping is deleted. Core exclusion
+/// comes from the verified process limits, not this advice.
+#[cfg(target_os = "macos")]
+fn advise_key_page(page: &MmapMut) -> std::io::Result<()> {
+    page.advise(memmap2::Advice::ZeroWiredPages)
+}
+
+/// Whether both core-dump limits are zero. A nonzero hard ceiling could allow cores to be
+/// re-enabled.
 #[cfg(target_os = "macos")]
 pub(crate) fn core_dumps_disabled() -> bool {
-    let mut limits = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-    // SAFETY: getrlimit initializes this structure on success, which is checked
-    // before assume_init. A nonzero hard ceiling could allow cores to be re-enabled.
-    if unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    // SAFETY: `getrlimit` returned 0 above, initializing `limits`.
-    let limits = unsafe { limits.assume_init() };
-    limits.rlim_cur == 0 && limits.rlim_max == 0
+    let limits = rustix::process::getrlimit(rustix::process::Resource::Core);
+    limits.current == Some(0) && limits.maximum == Some(0)
 }
 
 fn unavailable() -> BackupError {
@@ -147,14 +124,10 @@ fn unavailable() -> BackupError {
 #[cfg(all(test, target_os = "macos", feature = "encryption"))]
 mod macos_tests {
     use super::*;
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
-    fn limits() -> libc::rlimit {
-        let mut limits = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-        // SAFETY: a successful getrlimit initializes the structure.
-        let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) };
-        assert_eq!(rc, 0);
-        // SAFETY: `getrlimit` returned 0 above, initializing `limits`.
-        unsafe { limits.assume_init() }
+    fn limits() -> Rlimit {
+        getrlimit(Resource::Core)
     }
 
     // Process policy cannot be restored after lowering its hard limit. Each case
@@ -165,20 +138,19 @@ mod macos_tests {
         if let Ok(mode) = std::env::var(MODE) {
             if mode == "unprepared" {
                 let mut before = limits();
-                before.rlim_cur = 0;
-                assert_ne!(before.rlim_max, 0);
-                // SAFETY: only this child changes its own soft limit.
-                let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &before) };
-                assert_eq!(rc, 0);
+                before.current = Some(0);
+                assert_ne!(before.maximum, Some(0));
+                // only this child changes its own soft limit
+                setrlimit(Resource::Core, before).unwrap();
                 assert!(!core_dumps_disabled());
                 assert!(LockedKey::new(Zeroizing::new([3; 32])).is_err());
-                assert_eq!(limits().rlim_max, before.rlim_max);
+                assert_eq!(limits().maximum, before.maximum);
                 return;
             }
             crate::crypto::prepare_key_memory_for_process().unwrap();
             let prepared = limits();
-            assert_eq!(prepared.rlim_cur, 0);
-            assert_eq!(prepared.rlim_max, 0);
+            assert_eq!(prepared.current, Some(0));
+            assert_eq!(prepared.maximum, Some(0));
             assert!(core_dumps_disabled());
             // Preparation is idempotent.
             crate::crypto::prepare_key_memory_for_process().unwrap();
@@ -187,19 +159,18 @@ mod macos_tests {
             assert_ne!(first.as_ref().as_ptr(), second.as_ref().as_ptr());
             drop(first);
             assert_eq!(second.as_ref(), &[5; 32]);
-            let raised = libc::rlimit {
-                rlim_cur: 1,
-                rlim_max: 0,
+            let raised = Rlimit {
+                current: Some(1),
+                maximum: Some(0),
             };
-            // SAFETY: this invalid request must fail; it cannot raise the hard ceiling.
-            let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raised) };
-            assert_ne!(rc, 0);
+            // this invalid request must fail, since it cannot raise the hard ceiling
+            assert!(setrlimit(Resource::Core, raised).is_err());
             assert!(core_dumps_disabled());
             return;
         }
         let before = limits();
         let mut modes = vec!["prepared"];
-        if before.rlim_max != 0 {
+        if before.maximum != Some(0) {
             modes.push("unprepared");
         }
         for mode in modes {
@@ -219,9 +190,7 @@ mod macos_tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        let after = limits();
-        assert_eq!(before.rlim_cur, after.rlim_cur);
-        assert_eq!(before.rlim_max, after.rlim_max);
+        assert_eq!(before, limits());
     }
 }
 
@@ -233,7 +202,7 @@ mod tests {
     fn keys_use_independent_pages_and_one_drop_does_not_unlock_another() {
         let a = LockedKey::new(Zeroizing::new([1; 32])).unwrap();
         let b = LockedKey::new(Zeroizing::new([2; 32])).unwrap();
-        assert_ne!(a.page, b.page);
+        assert_ne!(a.page.as_ptr(), b.page.as_ptr());
         drop(a);
         assert_eq!(b.as_ref(), &[2; 32]);
         let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
@@ -275,5 +244,51 @@ mod tests {
             .unwrap();
         assert!(flags.split_whitespace().any(|flag| flag == "lo"));
         assert!(flags.split_whitespace().any(|flag| flag == "dd"));
+    }
+
+    #[test]
+    fn keys_that_do_not_fit_one_page_are_refused() {
+        let page = rustix::param::page_size();
+        assert!(LockedKey::from_bytes(Zeroizing::new(Vec::new())).is_err());
+        assert!(LockedKey::from_bytes(Zeroizing::new(vec![1; page + 1])).is_err());
+        let full = LockedKey::from_bytes(Zeroizing::new(vec![1; page])).unwrap();
+        assert_eq!(full.as_ref(), vec![1u8; page]);
+    }
+
+    // The lock limit belongs to the process, so a child lowers its own.
+    #[test]
+    fn a_low_lock_limit_refuses_locked_keys_and_seals_from_the_heap() {
+        use crate::seal::{KeyMemory, SecretSealer};
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        const CHILD: &str = "SPARKLES_KEY_LOCK_LIMIT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut limits = getrlimit(Resource::Memlock);
+            limits.current = Some(0);
+            setrlimit(Resource::Memlock, limits).unwrap();
+            // a process with CAP_IPC_LOCK, such as root's, is not bound by the limit
+            if MmapMut::map_anon(1).unwrap().lock().is_ok() {
+                eprintln!("skipped: this process may lock memory past its limit");
+                return;
+            }
+            assert!(LockedKey::new(Zeroizing::new([3; 32])).is_err());
+            let sealer = SecretSealer::from_key(Zeroizing::new([3; 32]));
+            assert_eq!(sealer.key_memory(), KeyMemory::Heap);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "seal::memory::tests::a_low_lock_limit_refuses_locked_keys_and_seals_from_the_heap",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
