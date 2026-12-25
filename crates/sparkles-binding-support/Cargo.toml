@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 sparkles = { workspace = true, features = ["zstd", "brotli", "inline-scans"] }
 oxrdf.workspace = true
+oxrdfio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
@@ -18,7 +19,7 @@ tempfile.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
-oxrdfio.workspace = true
+sparkles = { workspace = true, features = ["backup"] }
 
 [lints]
 workspace = true

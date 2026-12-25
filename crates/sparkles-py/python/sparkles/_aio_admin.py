@@ -1541,6 +1541,135 @@ class Jobs(_HandleBase):
             write=True,
         )
 
+    async def claim(
+        self,
+        definitions: Sequence[str] | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Lease one eligible run of a ``quads`` definition, or return None."""
+        return await self._call(
+            lambda ds: ds.jobs.claim(definitions),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def renew(
+        self,
+        run: str,
+        token: str,
+        *,
+        extend_ms: int | None = None,
+        expected_version: int | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Extend the lease of a claimed run."""
+        return await self._call(
+            lambda ds: ds.jobs.renew(
+                run,
+                token,
+                extend_ms=extend_ms,
+                expected_version=expected_version,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def publish(
+        self,
+        run: str,
+        token: str,
+        operation: str,
+        *,
+        insert: Sequence[str] | None = None,
+        delete: Sequence[str] | None = None,
+        checkpoint: str | None = None,
+        message: str | None = None,
+        deliveries: Sequence[Mapping[str, Any]] | None = None,
+        expected_version: int | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Commit a run's N-Quads, checkpoint and deliveries as one operation."""
+        return await self._call(
+            lambda ds: ds.jobs.publish(
+                run,
+                token,
+                operation,
+                insert=insert,
+                delete=delete,
+                checkpoint=checkpoint,
+                message=message,
+                deliveries=deliveries,
+                expected_version=expected_version,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def fail(
+        self,
+        run: str,
+        token: str,
+        reason: str,
+        *,
+        transient: bool = False,
+        retry_after_ms: int | None = None,
+        expected_version: int | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """End a leased attempt with a redacted reason."""
+        return await self._call(
+            lambda ds: ds.jobs.fail(
+                run,
+                token,
+                reason,
+                transient=transient,
+                retry_after_ms=retry_after_ms,
+                expected_version=expected_version,
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def resume(
+        self,
+        runs: Sequence[str] | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Resume selected runs that a restore paused, or report the recovery."""
+        return await self._call(
+            lambda ds: ds.jobs.resume(runs),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def resolve_delivery(
+        self,
+        id: str,
+        *,
+        discard: bool,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Retry or discard a paused or dead-lettered delivery."""
+        return await self._call(
+            lambda ds: ds.jobs.resolve_delivery(id, discard=discard),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
     async def deliveries(
         self,
         after: str | None = None,

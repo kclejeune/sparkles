@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
@@ -57,6 +58,61 @@ class ServicesTest {
                 while (rows.hasNext()) values.add(rows.next().get("s").uri)
                 assertEquals(listOf("urn:a", "urn:b", "urn:b"), values)
             }
+        }
+    }
+
+    @Test fun jobWorkersLeasePublishFailAndResolve(@TempDir dir: Path) {
+        SparklesDatasets.open(dir.resolve("jobs")).use { ds ->
+            val jobs = ds.jobs()
+            jobs.configure(JSON.parse("""{"format":1,"profile":2,"enabled":true,
+                "definitions":{"collect":{"kind":"quads","graphs":["urn:g"],"concurrency":4}},
+                "destinations":{"sink":{"channel":"webhook","definitions":["collect"],
+                    "recipient":"urn:x-sparkles:principal:recipient"}}}"""))
+            fun refused(code: String, call: () -> Unit) {
+                val e = assertThrows(SparklesTransactionException::class.java) { call() }
+                assertEquals(code, e.code)
+            }
+            assertNull(jobs.claim())
+            val run = jobs.submit("collect", JSON.parse("""{"page":1}"""), "one").getString("run")
+            val lease = jobs.claim(listOf("collect"))!!
+            assertEquals(run, lease.getString("run"))
+            assertEquals(1, lease.getObj("payload").getInt("page"))
+            val token = lease.getString("token")
+            val version = lease.getNumber("version").toLong()
+            val renewed = jobs.renew(run, token, extendMs = 5000, expectedVersion = version)
+            assertEquals(version + 1, renewed.getNumber("version").toLong())
+            refused("precondition-failed") { jobs.renew(run, token, expectedVersion = version) }
+            refused("lease-lost") { jobs.renew(run, "wrong") }
+
+            val operation = UUID.randomUUID().toString()
+            val insert = listOf("<urn:s> <urn:p> \"v\" <urn:g> .")
+            val deliveries = JSON.parseAny("""[{"destination":"sink","eventType":"collector.changed",
+                "schemaVersion":1,"payload":{"page":1}}]""").asArray
+            assertThrows(SparklesInvalidException::class.java) {
+                jobs.publish(run, token, operation, insert = listOf("not a quad"))
+            }
+            val receipt = jobs.publish(
+                run, token, operation, insert, checkpoint = "page=2", deliveries = deliveries)
+            assertFalse(receipt.getBoolean("replayed"))
+            val again = jobs.publish(
+                run, token, operation, insert, checkpoint = "page=2", deliveries = deliveries)
+            assertTrue(again.getBoolean("replayed"))
+            refused("publication-conflict") { jobs.publish(run, token, operation) }
+            assertEquals("page=2", jobs.get(run)!!.getString("checkpoint"))
+            val delivery = jobs.deliveries().get(0).asObject.getString("id")
+            refused("conflict") { jobs.resolveDelivery(delivery, discard = true) }
+
+            jobs.submit("collect", JSON.parse("{}"), "two")
+            val second = jobs.claim()!!
+            val failed = jobs.fail(
+                second.getString("run"), second.getString("token"), "source unavailable",
+                transient = true, retryAfterMs = 60_000)
+            assertEquals("retry-wait", failed.getString("state"))
+            refused("lease-lost") {
+                jobs.fail(second.getString("run"), second.getString("token"), "again")
+            }
+            assertTrue(jobs.resume().get("recovery").isNull)
+            refused("conflict") { jobs.resume(listOf(second.getString("run"))) }
         }
     }
 

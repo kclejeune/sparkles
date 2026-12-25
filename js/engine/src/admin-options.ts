@@ -106,6 +106,7 @@ const keys: Record<string, readonly string[]> = {
   'mappings.run': [...mapping, 'version', 'replace'],
   runMapping: [...mapping, 'kind', 'graph'],
   'jobs.submit': ['checkpoint', 'inputs', 'message'],
+  'jobs.renew': ['extendMs', 'expectedVersion'],
   'queries.update': ['version'],
   'queries.put': ['author', 'message', 'ifVersion'],
   'queries.delete': ['ifVersion'],

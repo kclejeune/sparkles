@@ -28,6 +28,8 @@ private fun args(vararg fields: Pair<String, Any?>): JsonObject = JsonObject().a
     }
 }
 
+private fun strings(values: List<String>): JsonArray = JsonArray().also { a -> values.forEach { a.add(it) } }
+
 public class SparklesJobs internal constructor(private val owner: DatasetGraphSparkles) {
     public fun settings(): JsonObject = owner.operation("jobs.settings", false, args()).asObject
     public fun configure(settings: JsonObject): JsonObject =
@@ -46,6 +48,44 @@ public class SparklesJobs internal constructor(private val owner: DatasetGraphSp
     public fun cancel(run: String): JsonObject = owner.operation("jobs.cancel", true, args("run" to run)).asObject
     public fun retry(run: String, idempotencyKey: String): JsonObject =
         owner.operation("jobs.retry", true, args("run" to run, "idempotencyKey" to idempotencyKey)).asObject
+    /** Lease one eligible run of a `quads` definition, or return null. The result holds the bearer token. */
+    @JvmOverloads public fun claim(definitions: List<String> = emptyList()): JsonObject? =
+        owner.operation("jobs.claim", true, args("definitions" to strings(definitions)))
+            .takeUnless { it.isNull }?.asObject
+    @JvmOverloads public fun renew(
+        run: String, token: String, extendMs: Long? = null, expectedVersion: Long? = null,
+    ): JsonObject = owner.operation("jobs.renew", true, args(
+        "run" to run, "token" to token, "extendMs" to extendMs, "expectedVersion" to expectedVersion,
+    )).asObject
+    /**
+     * Commit a run's N-Quads lines, checkpoint and outbox deliveries. Repeating the call with
+     * the same [operation] UUID returns the original receipt.
+     */
+    @JvmOverloads public fun publish(
+        run: String, token: String, operation: String,
+        insert: List<String> = emptyList(), delete: List<String> = emptyList(),
+        checkpoint: String? = null, message: String? = null, deliveries: JsonArray? = null,
+        expectedVersion: Long? = null,
+    ): JsonObject = owner.operation("jobs.publish", true, args(
+        "run" to run, "token" to token, "operation" to operation,
+        "insert" to strings(insert), "delete" to strings(delete),
+        "checkpoint" to checkpoint, "message" to message, "deliveries" to deliveries,
+        "expectedVersion" to expectedVersion,
+    )).asObject
+    /** End a leased attempt with a redacted [reason]. A transient failure may be retried. */
+    @JvmOverloads public fun fail(
+        run: String, token: String, reason: String, transient: Boolean = false,
+        retryAfterMs: Long? = null, expectedVersion: Long? = null,
+    ): JsonObject = owner.operation("jobs.fail", true, args(
+        "run" to run, "token" to token, "reason" to reason, "transient" to transient,
+        "retryAfterMs" to retryAfterMs, "expectedVersion" to expectedVersion,
+    )).asObject
+    /** Resume selected runs that a restore paused, or report the recovery. */
+    @JvmOverloads public fun resume(runs: List<String> = emptyList()): JsonObject =
+        owner.operation("jobs.resume", true, args("runs" to strings(runs))).asObject
+    /** Retry or discard a paused or dead-lettered delivery. */
+    public fun resolveDelivery(id: String, discard: Boolean): JsonObject =
+        owner.operation("jobs.resolveDelivery", true, args("id" to id, "discard" to discard)).asObject
     @JvmOverloads public fun deliveries(after: String? = null, limit: Int = 100): JsonArray =
         owner.operation("jobs.deliveries", false, args("after" to after, "limit" to limit)).asArray
     public fun recurring(): JsonArray = owner.operation("jobs.recurring", false, args()).asArray

@@ -96,6 +96,102 @@ impl PyJobs {
             json!({"run":run,"idempotencyKey":idempotency_key}),
         )
     }
+    /// Lease one eligible run of a `quads` definition, or return `None`.
+    #[pyo3(signature=(definitions=None))]
+    fn claim<'py>(
+        &self,
+        py: Python<'py>,
+        definitions: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(py, "jobs.claim", json!({"definitions":definitions}))
+    }
+    #[pyo3(signature=(run,token,*,extend_ms=None,expected_version=None))]
+    fn renew<'py>(
+        &self,
+        py: Python<'py>,
+        run: &str,
+        token: &str,
+        extend_ms: Option<u64>,
+        expected_version: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(
+            py,
+            "jobs.renew",
+            json!({"run":run,"token":token,"extendMs":extend_ms,"expectedVersion":expected_version}),
+        )
+    }
+    /// Commit a run's result with its checkpoint and outbox deliveries.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(run,token,operation,*,insert=None,delete=None,checkpoint=None,message=None,deliveries=None,expected_version=None))]
+    fn publish<'py>(
+        &self,
+        py: Python<'py>,
+        run: &str,
+        token: &str,
+        operation: &str,
+        insert: Option<Vec<String>>,
+        delete: Option<Vec<String>>,
+        checkpoint: Option<&str>,
+        message: Option<&str>,
+        deliveries: Option<&Bound<'py, PyAny>>,
+        expected_version: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let deliveries = deliveries
+            .map(|v| admin::from_py::<Value>(v, "deliveries"))
+            .transpose()?;
+        self.call(
+            py,
+            "jobs.publish",
+            json!({
+                "run":run, "token":token, "operation":operation, "insert":insert, "delete":delete,
+                "checkpoint":checkpoint, "message":message, "deliveries":deliveries,
+                "expectedVersion":expected_version
+            }),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(run,token,reason,*,transient=false,retry_after_ms=None,expected_version=None))]
+    fn fail<'py>(
+        &self,
+        py: Python<'py>,
+        run: &str,
+        token: &str,
+        reason: &str,
+        transient: bool,
+        retry_after_ms: Option<u64>,
+        expected_version: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(
+            py,
+            "jobs.fail",
+            json!({
+                "run":run, "token":token, "reason":reason, "transient":transient,
+                "retryAfterMs":retry_after_ms, "expectedVersion":expected_version
+            }),
+        )
+    }
+    /// Resume selected runs that a restore paused, or report the recovery.
+    #[pyo3(signature=(runs=None))]
+    fn resume<'py>(
+        &self,
+        py: Python<'py>,
+        runs: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(py, "jobs.resume", json!({"runs":runs}))
+    }
+    #[pyo3(signature=(id,*,discard))]
+    fn resolve_delivery<'py>(
+        &self,
+        py: Python<'py>,
+        id: &str,
+        discard: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(
+            py,
+            "jobs.resolveDelivery",
+            json!({"id":id,"discard":discard}),
+        )
+    }
     #[pyo3(signature=(after=None,limit=None))]
     fn deliveries<'py>(
         &self,

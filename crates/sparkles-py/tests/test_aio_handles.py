@@ -11,7 +11,16 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from sparkles import FEATURES, CancelToken, CancelledError, Dataset, QueryTimeoutError, aio
+from sparkles import (
+    FEATURES,
+    CancelToken,
+    CancelledError,
+    ConflictError,
+    Dataset,
+    NotFoundError,
+    QueryTimeoutError,
+    aio,
+)
 
 PACK = Path(__file__).resolve().parents[3] / "testsuite/memory/demo21-core.json"
 
@@ -204,6 +213,45 @@ def test_aio_jobs_handle() -> None:
             assert isinstance(recurring, list)
             deliveries = await ds.jobs.deliveries()
             assert isinstance(deliveries, list)
+        await assert_no_owned_threads()
+
+    asyncio.run(run())
+
+
+def test_aio_job_worker_operations() -> None:
+    async def run() -> None:
+        async with aio.Dataset() as ds:
+            await ds.jobs.configure(
+                {
+                    "format": 1,
+                    "profile": 1,
+                    "enabled": True,
+                    "definitions": {"collect": {"kind": "quads", "graphs": ["urn:g"]}},
+                }
+            )
+            assert await ds.jobs.claim() is None
+            await ds.jobs.submit("collect", {"page": 1}, "one")
+            lease = await ds.jobs.claim(["collect"])
+            renewed = await ds.jobs.renew(lease["run"], lease["token"], extend_ms=5000)
+            assert renewed["version"] == lease["version"] + 1
+            receipt = await ds.jobs.publish(
+                lease["run"],
+                lease["token"],
+                str(uuid.uuid4()),
+                insert=["<urn:s> <urn:p> <urn:o> <urn:g> ."],
+                expected_version=renewed["version"],
+            )
+            assert receipt["inserted"] == 1
+            await ds.jobs.submit("collect", {"page": 2}, "two")
+            lease = await ds.jobs.claim()
+            failed = await ds.jobs.fail(lease["run"], lease["token"], "bad input")
+            assert failed["state"] == "failed"
+            with pytest.raises(ConflictError) as lost:
+                await ds.jobs.renew(lease["run"], lease["token"])
+            assert lost.value.code == "lease-lost"
+            assert (await ds.jobs.resume())["recovery"] is None
+            with pytest.raises(NotFoundError):
+                await ds.jobs.resolve_delivery(str(uuid.uuid4()), discard=True)
         await assert_no_owned_threads()
 
     asyncio.run(run())

@@ -118,7 +118,9 @@ fn meta_with(v: Value, key: &str, extra_u64: bool) -> Value {
     if matches!(
         key,
         "definition" | "config" | "variables" | "data" | "default" | "settings"
-    ) {
+    ) || (key == "payload" && !extra_u64)
+    {
+        // a job's payload is the application's own, unlike the payload of an evidence view
         return v;
     }
     let is_u64 =
@@ -254,6 +256,17 @@ mod kept_metadata_tests {
         assert_eq!(encoded["result"]["classifiedCommit"], u64::MAX.to_string());
         assert_eq!(encoded["staleCommit"], u64::MAX.to_string());
         assert_eq!(encoded["page"]["offset"], 2);
+    }
+
+    #[test]
+    fn job_payloads_keep_their_own_types() {
+        let payload = json!({"limit": "10", "commit": 5, "page": {"seq": 1}});
+        let encoded = meta(json!({"version": 3, "payload": payload}), "");
+        assert_eq!(encoded["version"], "3");
+        assert_eq!(encoded["payload"], payload);
+        // an evidence view's payload is typed metadata
+        let encoded = evidence_meta(json!({"payload": {"commit": 5}}));
+        assert_eq!(encoded["payload"]["commit"], "5");
     }
 
     #[test]

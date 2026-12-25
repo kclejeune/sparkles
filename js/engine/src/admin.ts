@@ -18,6 +18,60 @@ import {
   describeOptions,
 } from '@sparkles-rdf/common';
 export type Configuration = Record<string, unknown>;
+/** A claimed job run and its lease. The bearer token is returned only here. */
+export interface JobLease {
+  run: string;
+  attempt: string;
+  number: number;
+  generation: number;
+  version: bigint;
+  token: string;
+  leaseExpiresMs: number;
+  definition: string;
+  kind: string;
+  kindVersion: number;
+  payload: unknown;
+  checkpoint?: string;
+  inputs: { branchId: string; seq: bigint }[];
+  graphs: string[];
+}
+/** The result of a `quads` run. */
+export interface JobPublication {
+  /** A UUID that the worker keeps across retries of this publication. */
+  operation: string;
+  /** N-Quads lines, one quad each, in the definition's graphs. */
+  insert?: string[];
+  delete?: string[];
+  checkpoint?: string;
+  message?: string;
+  deliveries?: {
+    destination: string;
+    eventType: string;
+    schemaVersion: number;
+    payload: unknown;
+    stream?: string;
+  }[];
+  expectedVersion?: number | bigint;
+}
+/** The receipt of a publication. */
+export interface JobPublished {
+  run: string;
+  publication: string;
+  commit: bigint;
+  committed: boolean;
+  version: bigint;
+  inserted: bigint;
+  deleted: bigint;
+  replayed: boolean;
+}
+export interface JobFailure {
+  /** A diagnostic that the worker has redacted. */
+  reason: string;
+  /** Whether another attempt may succeed. */
+  transient?: boolean;
+  retryAfterMs?: number;
+  expectedVersion?: number | bigint;
+}
 export type InferenceProfile = 'auto' | 'rdfs' | 'rdfs-simple' | 'owl-rl' | 'owl-ql' | 'rules';
 /** The dataset's query-time reasoning setting in its HTTP JSON form. */
 export interface InferencePolicy {
@@ -1835,6 +1889,74 @@ export class Administration {
         call<Configuration>('jobs.cancel', { run }, o, true),
       retry: (run: string, idempotencyKey: string, o?: OperationOptions) =>
         call<Configuration>('jobs.retry', { run, idempotencyKey }, o, true),
+      /** Lease one eligible run of a `quads` definition, or resolve to `null`. */
+      claim: (definitions: string[] = [], o?: OperationOptions) =>
+        call<JobLease | null>('jobs.claim', { definitions }, o, true),
+      renew: (
+        run: string,
+        token: string,
+        o?: OperationOptions & { extendMs?: number; expectedVersion?: number | bigint },
+      ) =>
+        call<{ run: string; version: bigint; leaseExpiresMs: number }>(
+          'jobs.renew',
+          {
+            run,
+            token,
+            extendMs: o?.extendMs === undefined ? undefined : unsigned(o.extendMs, 'extendMs'),
+            expectedVersion: jobVersion(o?.expectedVersion),
+          },
+          o,
+          true,
+        ),
+      /**
+       * Commit a run's N-Quads lines, checkpoint and outbox deliveries. Repeating the call
+       * with the same operation UUID returns the original receipt.
+       */
+      publish: (run: string, token: string, publication: JobPublication, o?: OperationOptions) =>
+        call<JobPublished>(
+          'jobs.publish',
+          {
+            operation: publication.operation,
+            insert: publication.insert,
+            delete: publication.delete,
+            checkpoint: publication.checkpoint,
+            message: publication.message,
+            deliveries: publication.deliveries,
+            expectedVersion: jobVersion(publication.expectedVersion),
+            run,
+            token,
+          },
+          o,
+          true,
+        ),
+      fail: (run: string, token: string, failure: JobFailure, o?: OperationOptions) =>
+        call<Configuration>(
+          'jobs.fail',
+          {
+            reason: failure.reason,
+            transient: failure.transient,
+            retryAfterMs:
+              failure.retryAfterMs === undefined
+                ? undefined
+                : unsigned(failure.retryAfterMs, 'retryAfterMs'),
+            expectedVersion: jobVersion(failure.expectedVersion),
+            run,
+            token,
+          },
+          o,
+          true,
+        ),
+      /** Resume selected runs that a restore paused, or report the recovery. */
+      resume: (runs: string[] = [], o?: OperationOptions) =>
+        call<{ recovery: Configuration | null; resumed: string[] }>(
+          'jobs.resume',
+          { runs },
+          o,
+          true,
+        ),
+      /** Retry or discard a paused or dead-lettered delivery. */
+      resolveDelivery: (id: string, decision: { discard: boolean }, o?: OperationOptions) =>
+        call<Configuration>('jobs.resolveDelivery', { id, discard: decision.discard }, o, true),
       deliveries: (page: { after?: string; limit?: number } = {}, o?: OperationOptions) =>
         call<Configuration[]>('jobs.deliveries', page, o, false),
       recurring: (o?: OperationOptions) => call<Configuration[]>('jobs.recurring', {}, o, false),
@@ -2482,6 +2604,9 @@ const numbers = new Set([
 ]);
 const evidenceCounts = new Set([...counts, 'revision', 'number', 'start', 'end']);
 
+function jobVersion(value: number | bigint | undefined): string | undefined {
+  return value === undefined ? undefined : unsigned(value, 'expectedVersion');
+}
 function evAt(value: unknown): string {
   if (typeof value === 'string') return value;
   return 'commit:' + evU64(value, 'at');
@@ -2576,6 +2701,8 @@ function decodeAdmin(v: any, key: string, countKeys: Set<string>): any {
     ['definition', 'config', 'variables', 'data', 'default', 'settings', 'bindings'].includes(key)
   )
     return v;
+  // A job's payload is the application's own JSON. An evidence payload is typed metadata.
+  if (key === 'payload' && countKeys === counts) return v;
   if (typeof v === 'string' && /^\d+$/.test(v)) {
     if (countKeys.has(key)) return BigInt(v);
     if (numbers.has(key)) return Number(v);

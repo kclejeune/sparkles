@@ -2375,3 +2375,49 @@ mod boundaries {
         }
     }
 }
+
+#[test]
+fn job_worker_operations_keep_their_error_codes_and_need_a_writable_dataset() {
+    let call = |ds: &FfiDataset, op: &str, args: serde_json::Value| {
+        ds.dataset_operation(
+            op.into(),
+            serde_json::to_vec(&args).unwrap(),
+            FfiOperation::new(None),
+        )
+        .map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+    };
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Transaction));
+    call(
+        &ds,
+        "jobs.configure",
+        serde_json::json!({"settings": {"format": 1, "profile": 1, "enabled": true,
+            "definitions": {"collect": {"kind": "quads", "graphs": ["urn:g"]}}}}),
+    )
+    .unwrap();
+    call(
+        &ds,
+        "jobs.submit",
+        serde_json::json!({"definition": "collect", "payload": {}, "idempotencyKey": "k"}),
+    )
+    .unwrap();
+    let lease = call(&ds, "jobs.claim", serde_json::json!({})).unwrap();
+    let FfiError::Engine { kind, code, .. } = call(
+        &ds,
+        "jobs.renew",
+        serde_json::json!({"run": lease["run"], "token": "wrong"}),
+    )
+    .unwrap_err();
+    assert_eq!(kind, ErrorKind::Conflict);
+    assert_eq!(code.as_deref(), Some("lease-lost"));
+
+    let read_only = FfiDataset::memory(DatasetOptions {
+        read_only: true,
+        ..opts(BlankNodeMode::Transaction)
+    });
+    assert_eq!(
+        call(&read_only, "jobs.claim", serde_json::json!({}))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotPermitted
+    );
+}

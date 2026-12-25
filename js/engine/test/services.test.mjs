@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Dataset, factory as f } from '../dist/index.js';
+import { randomUUID } from 'node:crypto';
+import { ConflictError, Dataset, InvalidInputError, factory as f } from '../dist/index.js';
 
 test('views preserve counts and closing wakes a pending live read', async () => {
   const ds = Dataset.memory();
@@ -62,6 +63,89 @@ test('durable jobs, gate settings and explicit named updates', async () => {
     assert.deepEqual((await ds.gate.runs('main')).runs, []);
     await ds.queries.put('add', { kind: 'update', query: 'INSERT DATA { <urn:a> <urn:p> 1 }' });
     assert.equal(Number((await ds.queries.update('add')).inserted), 1);
+  } finally {
+    await ds.close();
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test('job workers lease, publish, fail and resolve deliveries', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'sparkles-jobs-'));
+  const ds = await Dataset.open(join(folder, 'db'));
+  const code = (expected) => (e) => e instanceof ConflictError && e.details.code === expected;
+  try {
+    await ds.jobs.configure({
+      format: 1,
+      profile: 2,
+      enabled: true,
+      definitions: { collect: { kind: 'quads', graphs: ['urn:g'], concurrency: 4 } },
+      destinations: {
+        sink: {
+          channel: 'webhook',
+          recipient: 'urn:x-sparkles:principal:recipient',
+          definitions: ['collect'],
+        },
+      },
+    });
+    assert.equal(await ds.jobs.claim(), null);
+    // The payload keeps its own types, whatever its field names are.
+    const payload = { limit: '10', commit: 5, version: '7', page: { seq: 1 } };
+    const { run } = await ds.jobs.submit('collect', payload, 'one');
+    const lease = await ds.jobs.claim(['collect']);
+    assert.equal(lease.run, run);
+    assert.deepEqual(lease.payload, payload);
+    assert.equal(typeof lease.version, 'bigint');
+    const renewed = await ds.jobs.renew(run, lease.token, {
+      extendMs: 5000,
+      expectedVersion: lease.version,
+    });
+    assert.equal(renewed.version, lease.version + 1n);
+    await assert.rejects(
+      ds.jobs.renew(run, lease.token, { expectedVersion: lease.version }),
+      code('precondition-failed'),
+    );
+    await assert.rejects(ds.jobs.renew(run, 'wrong'), code('lease-lost'));
+    const publication = {
+      operation: randomUUID(),
+      insert: ['<urn:s> <urn:p> "v" <urn:g> .'],
+      checkpoint: 'page=2',
+      deliveries: [
+        { destination: 'sink', eventType: 'collector.changed', schemaVersion: 1, payload },
+      ],
+    };
+    await assert.rejects(
+      ds.jobs.publish(run, lease.token, { ...publication, insert: ['not a quad'] }),
+      InvalidInputError,
+    );
+    const receipt = await ds.jobs.publish(run, lease.token, publication);
+    assert.equal(receipt.replayed, false);
+    assert.equal(receipt.inserted, 1n);
+    const again = await ds.jobs.publish(run, lease.token, publication);
+    assert.equal(again.replayed, true);
+    assert.equal(again.commit, receipt.commit);
+    await assert.rejects(
+      ds.jobs.publish(run, lease.token, { operation: publication.operation }),
+      code('publication-conflict'),
+    );
+    assert.equal((await ds.jobs.get(run)).checkpoint, 'page=2');
+    const [delivery] = await ds.jobs.deliveries();
+    await assert.rejects(ds.jobs.resolveDelivery(delivery.id, { discard: true }), code('conflict'));
+
+    await ds.jobs.submit('collect', {}, 'two');
+    const second = await ds.jobs.claim();
+    const failed = await ds.jobs.fail(second.run, second.token, {
+      reason: 'source unavailable',
+      transient: true,
+      retryAfterMs: 60_000,
+      expectedVersion: second.version,
+    });
+    assert.equal(failed.state, 'retry-wait');
+    await assert.rejects(
+      ds.jobs.fail(second.run, second.token, { reason: 'again' }),
+      code('lease-lost'),
+    );
+    assert.deepEqual(await ds.jobs.resume(), { recovery: null, resumed: [] });
+    await assert.rejects(ds.jobs.resume([second.run]), code('conflict'));
   } finally {
     await ds.close();
     await rm(folder, { recursive: true, force: true });

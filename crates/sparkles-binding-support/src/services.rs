@@ -96,6 +96,52 @@ fn number(a: &Value, key: &str) -> Result<Option<u64>> {
     }
 }
 
+/// A list argument that may be absent.
+fn list<T: DeserializeOwned>(a: &Value, key: &str) -> Result<Vec<T>> {
+    Ok(decode::<Option<Vec<T>>>(&a[key])?.unwrap_or_default())
+}
+
+/// Parse the N-Quads lines of a publication, one quad each, as the HTTP route does.
+fn quads(a: &Value, field: &str) -> Result<Vec<oxrdf::Quad>> {
+    list::<String>(a, field)?
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let text = format!("{line}\n");
+            let mut quads = oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::NQuads)
+                .for_slice(text.as_bytes());
+            match (quads.next(), quads.next()) {
+                (Some(Ok(quad)), None) => Ok(quad),
+                (Some(Err(e)), _) => Err(Error::invalid(format!("{field}[{i}]: {e}"))),
+                _ => Err(Error::invalid(format!("{field}[{i}]: expected one quad"))),
+            }
+        })
+        .collect()
+}
+
+/// Lease one run of a `quads` definition. The other kinds publish typed results through
+/// workers of their own, so a claim that names a reserved definition is refused, as the
+/// HTTP route refuses it, and a claim that names none passes over them.
+fn claim(
+    jobs: &jobs::Jobs,
+    definitions: &[String],
+    caller: &jobs::Caller,
+) -> Result<Option<jobs::Claimed>> {
+    let settings = jobs.settings()?.settings;
+    for name in definitions {
+        if settings
+            .definitions
+            .get(name)
+            .is_some_and(|d| matches!(d.kind.as_str(), jobs::KIND_GIT_IMPORT | jobs::KIND_ANALYSIS))
+        {
+            return Err(Error::NotPermitted(format!(
+                "definition {name:?} is reserved for a dedicated worker"
+            )));
+        }
+    }
+    jobs.claim_kind_with_fence(definitions, caller, jobs::KIND_QUADS, |_, _| Ok(Some(())))
+}
+
 pub fn run(ds: &Dataset, op: &str, a: &Value, ctl: &Control) -> Result<Value> {
     run_with_cancellation(ds, op, a, ctl, None)
 }
@@ -174,7 +220,54 @@ pub fn run_with_cancellation(
             &caller,
             number(a, "cursor")?
         )?),
-        "jobs.get" => json!(jobs.get(decode(&a["run"])?, &caller)?),
+        "jobs.get" => {
+            let id = decode(&a["run"])?;
+            let Some(view) = jobs.get(id, &caller)? else {
+                return Ok(Value::Null);
+            };
+            let mut run = json!(view);
+            if view.kind == jobs::KIND_ANALYSIS {
+                // access can change between the two reads, so the run is hidden as over HTTP
+                let Some(status) = jobs.analysis_status(id, &caller)? else {
+                    return Ok(Value::Null);
+                };
+                run["analysis"] = json!(status);
+            }
+            run
+        }
+        "jobs.claim" => json!(claim(&jobs, &list(a, "definitions")?, &caller)?),
+        "jobs.renew" => json!(jobs.renew(
+            decode(&a["run"])?,
+            text("token")?,
+            number(a, "extendMs")?,
+            number(a, "expectedVersion")?,
+            &caller
+        )?),
+        "jobs.publish" => {
+            let mut p = jobs::Publication::new(decode(&a["operation"])?);
+            p.expected_version = number(a, "expectedVersion")?;
+            p.insert = quads(a, "insert")?;
+            p.delete = quads(a, "delete")?;
+            p.checkpoint = decode(&a["checkpoint"])?;
+            p.message = decode(&a["message"])?;
+            p.deliveries = list(a, "deliveries")?;
+            json!(jobs.publish(decode(&a["run"])?, text("token")?, &p, &caller)?)
+        }
+        "jobs.fail" => {
+            let failure = jobs::Failure {
+                transient: decode::<Option<bool>>(&a["transient"])?.unwrap_or(false),
+                reason: decode::<Option<String>>(&a["reason"])?.unwrap_or_default(),
+                retry_after_ms: number(a, "retryAfterMs")?,
+            };
+            json!(jobs.fail(
+                decode(&a["run"])?,
+                text("token")?,
+                &failure,
+                number(a, "expectedVersion")?,
+                &caller
+            )?)
+        }
+        "jobs.resume" => json!(jobs.resume(&list(a, "runs")?, &caller)?),
         "jobs.cancel" => json!(jobs.cancel(decode(&a["run"])?, &caller)?),
         "jobs.retry" => json!(jobs.retry(decode(&a["run"])?, text("idempotencyKey")?, &caller)?),
         "jobs.deliveries" => json!(jobs.deliveries(
@@ -182,6 +275,9 @@ pub fn run_with_cancellation(
             decode::<Option<usize>>(&a["limit"])?.unwrap_or(100),
             &caller
         )?),
+        "jobs.resolveDelivery" => {
+            json!(jobs.resolve_delivery(decode(&a["id"])?, decode(&a["discard"])?, &caller)?)
+        }
         "jobs.recurring" => json!(jobs.recurring(&caller)?),
         "jobs.putRecurring" => {
             json!(jobs.put_recurring(name()?, &decode(&a["definition"])?, &caller)?)
@@ -349,5 +445,312 @@ mod tests {
         primary.store(true, Ordering::Relaxed);
         assert!(matches!(write.check(), Err(Error::Cancelled)));
         drop(bridge);
+    }
+
+    fn call(ds: &Dataset, op: &str, a: Value) -> Result<Value> {
+        run(ds, op, &a, &Control::none())
+    }
+
+    #[track_caller]
+    fn code(result: Result<Value>) -> String {
+        result.unwrap_err().code().to_string()
+    }
+
+    const OP: &str = "7b0c8f0e-4d0f-4a57-9f3e-0d6f0f4f8a01";
+    const OTHER: &str = "7b0c8f0e-4d0f-4a57-9f3e-0d6f0f4f8a02";
+
+    fn configured(ds: &Dataset) {
+        call(
+            ds,
+            "jobs.configure",
+            json!({"settings": {
+                "format": 1, "profile": 2, "enabled": true,
+                "definitions": {"collect": {"kind": "quads", "graphs": ["urn:g"], "concurrency": 4}},
+                "destinations": {"sink": {
+                    "channel": "webhook",
+                    "recipient": "urn:x-sparkles:principal:recipient",
+                    "definitions": ["collect"]
+                }}
+            }}),
+        )
+        .unwrap();
+    }
+
+    fn submitted(ds: &Dataset, key: &str) -> Value {
+        call(
+            ds,
+            "jobs.submit",
+            json!({"definition": "collect", "payload": {"page": 1}, "idempotencyKey": key}),
+        )
+        .unwrap()["run"]
+            .clone()
+    }
+
+    #[test]
+    fn job_operations_that_change_state_need_a_writable_dataset() {
+        for op in [
+            "jobs.claim",
+            "jobs.renew",
+            "jobs.publish",
+            "jobs.fail",
+            "jobs.resume",
+            "jobs.resolveDelivery",
+        ] {
+            assert!(writes(op), "{op}");
+        }
+        assert!(!writes("jobs.get"));
+    }
+
+    #[test]
+    fn a_worker_claims_renews_publishes_and_replays() {
+        let ds = Dataset::memory();
+        configured(&ds);
+        assert!(call(&ds, "jobs.claim", json!({})).unwrap().is_null());
+        let id = submitted(&ds, "k");
+        let c = call(&ds, "jobs.claim", json!({"definitions": ["collect"]})).unwrap();
+        assert_eq!(c["run"], id);
+        assert_eq!(c["payload"], json!({"page": 1}));
+        let (run, token) = (&c["run"], &c["token"]);
+        // a 64-bit argument may arrive as a decimal string
+        let renewed = call(
+            &ds,
+            "jobs.renew",
+            json!({"run": run, "token": token, "extendMs": 5000,
+                   "expectedVersion": c["version"].to_string()}),
+        )
+        .unwrap();
+        assert_eq!(
+            renewed["version"].as_u64().unwrap(),
+            c["version"].as_u64().unwrap() + 1
+        );
+        assert!(matches!(
+            call(
+                &ds,
+                "jobs.renew",
+                json!({"run": run, "token": token, "expectedVersion": c["version"]}),
+            ),
+            Err(Error::PreconditionFailed(_))
+        ));
+        assert_eq!(
+            code(call(
+                &ds,
+                "jobs.renew",
+                json!({"run": run, "token": "wrong"})
+            )),
+            "lease-lost"
+        );
+        let publication = |op: &str, value: &str| {
+            json!({"run": run, "token": token, "operation": op, "checkpoint": "page=2",
+                   "insert": [format!("<urn:s> <urn:p> \"{value}\" <urn:g> .")]})
+        };
+        let first = call(&ds, "jobs.publish", publication(OP, "v")).unwrap();
+        assert_eq!(first["replayed"], false);
+        assert!(
+            ds.ask("ASK { GRAPH <urn:g> { <urn:s> <urn:p> 'v' } }")
+                .unwrap()
+        );
+        let again = call(&ds, "jobs.publish", publication(OP, "v")).unwrap();
+        assert_eq!(again["replayed"], true);
+        assert_eq!(again["commit"], first["commit"]);
+        assert_eq!(
+            code(call(&ds, "jobs.publish", publication(OP, "other"))),
+            "publication-conflict"
+        );
+        assert_eq!(
+            code(call(&ds, "jobs.publish", publication(OTHER, "late"))),
+            "lease-lost"
+        );
+        let view = call(&ds, "jobs.get", json!({"run": run})).unwrap();
+        assert_eq!(view["state"], "succeeded");
+        assert_eq!(view["checkpoint"], "page=2");
+        assert!(view.get("analysis").is_none());
+        assert!(!view.to_string().contains(token.as_str().unwrap()));
+    }
+
+    #[test]
+    fn a_refused_publication_writes_nothing_and_keeps_the_lease() {
+        let ds = Dataset::memory();
+        configured(&ds);
+        submitted(&ds, "k");
+        let c = call(&ds, "jobs.claim", json!({})).unwrap();
+        let publish = |insert: Value| {
+            call(
+                &ds,
+                "jobs.publish",
+                json!({"run": c["run"], "token": c["token"], "operation": OP, "insert": insert}),
+            )
+        };
+        let good = "<urn:s> <urn:p> <urn:o> <urn:g> .";
+        for (insert, message) in [
+            (json!([good, "not a quad"]), "insert[1]"),
+            (json!([""]), "insert[0]: expected one quad"),
+            (
+                json!([format!("{good}\n{good}")]),
+                "insert[0]: expected one quad",
+            ),
+        ] {
+            let e = publish(insert).unwrap_err();
+            assert_eq!(e.code(), "invalid");
+            assert!(e.to_string().contains(message), "{e}");
+        }
+        // a quad outside the definition's graphs
+        assert!(publish(json!(["<urn:s> <urn:p> <urn:o> <urn:other> ."])).is_err());
+        assert_eq!(ds.len(), 0);
+        publish(json!([good])).unwrap();
+        assert_eq!(ds.len(), 1);
+    }
+
+    #[test]
+    fn a_failure_is_typed_and_ends_the_lease() {
+        let ds = Dataset::memory();
+        configured(&ds);
+        submitted(&ds, "transient");
+        let c = call(&ds, "jobs.claim", json!({})).unwrap();
+        let args = json!({"run": c["run"], "token": c["token"], "transient": true,
+                          "reason": "source unavailable", "retryAfterMs": 60_000});
+        let view = call(&ds, "jobs.fail", args.clone()).unwrap();
+        assert_eq!(view["state"], "retry-wait");
+        assert_eq!(code(call(&ds, "jobs.fail", args)), "lease-lost");
+        assert!(call(&ds, "jobs.claim", json!({})).unwrap().is_null());
+
+        submitted(&ds, "permanent");
+        let c = call(&ds, "jobs.claim", json!({})).unwrap();
+        let view = call(
+            &ds,
+            "jobs.fail",
+            json!({"run": c["run"], "token": c["token"], "reason": "bad input"}),
+        )
+        .unwrap();
+        assert_eq!(view["state"], "failed");
+    }
+
+    #[test]
+    fn dead_lettered_deliveries_are_resolved_once() {
+        let ds = Dataset::memory();
+        configured(&ds);
+        submitted(&ds, "k");
+        let c = call(&ds, "jobs.claim", json!({})).unwrap();
+        let event = json!({"destination": "sink", "eventType": "collector.changed",
+                           "schemaVersion": 1, "payload": {"page": 1}});
+        call(
+            &ds,
+            "jobs.publish",
+            json!({"run": c["run"], "token": c["token"], "operation": OP,
+                   "deliveries": [event.clone(), event]}),
+        )
+        .unwrap();
+        let admin = jobs::Caller::admin(oxrdf::NamedNode::new_unchecked(
+            "urn:x-sparkles:principal:embedded",
+        ));
+        let dead_letter = || {
+            let claim = ds.jobs().claim_delivery(&admin).unwrap().unwrap();
+            ds.jobs()
+                .finish_delivery(&claim, &admin, jobs::DeliveryOutcome::PermanentFailure)
+                .unwrap()
+                .id
+        };
+        let resolve = |id: &dyn std::fmt::Display, discard: Value| {
+            call(
+                &ds,
+                "jobs.resolveDelivery",
+                json!({"id": id.to_string(), "discard": discard}),
+            )
+        };
+        let (first, second) = (dead_letter(), dead_letter());
+        assert_eq!(resolve(&first, json!(true)).unwrap()["state"], "discarded");
+        assert_eq!(resolve(&second, json!(false)).unwrap()["state"], "pending");
+        // neither is paused or dead-lettered any more
+        assert_eq!(code(resolve(&first, json!(true))), "conflict");
+        assert_eq!(code(resolve(&second, json!(true))), "conflict");
+        assert_eq!(code(resolve(&OTHER, json!(true))), "not-found");
+        // the decision is required, so an omitted one never sends or discards
+        assert_eq!(code(resolve(&second, Value::Null)), "invalid");
+    }
+
+    #[test]
+    fn restored_work_is_resumed_by_selection() {
+        use sparkles::backup::{CreateOptions, RepoConfig, RepoType, RestoreRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let cat = sparkles::Catalog::open(dir.path().join("data"), Default::default()).unwrap();
+        let repos = cat.repositories().unwrap();
+        repos
+            .add(RepoConfig {
+                name: "local".into(),
+                kind: RepoType::Fs,
+                path: Some(dir.path().join("repo").display().to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let repo = repos.open("local").unwrap();
+        let ds = cat.create("src", &Default::default()).unwrap();
+        configured(&ds);
+        let none = call(&ds, "jobs.resume", json!({})).unwrap();
+        assert_eq!(none, json!({"recovery": null, "resumed": []}));
+        let runs = [submitted(&ds, "a"), submitted(&ds, "b")];
+        assert_eq!(
+            code(call(&ds, "jobs.resume", json!({"runs": [runs[0]]}))),
+            "conflict"
+        );
+        ds.backups(&repo)
+            .create_with(
+                &CreateOptions {
+                    name: "b".into(),
+                    ..Default::default()
+                },
+                &Default::default(),
+            )
+            .unwrap();
+        let request = RestoreRequest {
+            target: Some("copy".into()),
+            ..Default::default()
+        };
+        let copy = cat
+            .restore(&repo, "b", &request, &Default::default())
+            .unwrap();
+        copy.jobs().recover().unwrap();
+        assert!(call(&copy, "jobs.claim", json!({})).unwrap().is_null());
+        let status = call(&copy, "jobs.resume", json!({"runs": [runs[1]]})).unwrap();
+        assert_eq!(status["resumed"], json!([runs[1]]));
+        assert_eq!(status["recovery"]["paused"], 1);
+        assert_eq!(
+            call(&copy, "jobs.claim", json!({})).unwrap()["run"],
+            runs[1]
+        );
+        assert!(call(&copy, "jobs.claim", json!({})).unwrap().is_null());
+    }
+
+    #[test]
+    fn analyses_are_inspected_but_not_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update("INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } }")
+            .unwrap();
+        let owner = "urn:x-sparkles:principal:embedded";
+        let mut settings = jobs::Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        settings.definitions.insert(
+            "facts".into(),
+            jobs::Definition::analysis(owner.into(), vec!["urn:g".into()]),
+        );
+        ds.jobs().configure(&settings).unwrap();
+        let run = call(
+            &ds,
+            "jobs.submit",
+            json!({"definition": "facts", "payload": {"executor": {"kind": "count"}},
+                   "idempotencyKey": "k"}),
+        )
+        .unwrap()["run"]
+            .clone();
+        assert_eq!(
+            code(call(&ds, "jobs.claim", json!({"definitions": ["facts"]}))),
+            "not-permitted"
+        );
+        assert!(call(&ds, "jobs.claim", json!({})).unwrap().is_null());
+        let view = call(&ds, "jobs.get", json!({"run": run})).unwrap();
+        assert_eq!(view["state"], "queued");
+        assert_eq!(view["analysis"]["manifest"]["run"], run);
+        assert!(view["analysis"]["assessment"].is_null());
     }
 }

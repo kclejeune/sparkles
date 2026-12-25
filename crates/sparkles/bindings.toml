@@ -547,24 +547,24 @@ jvm = "DatasetGraphSparkles.jobs().submit"
 node = "Dataset.jobs.submit"
 
 ["jobs.claim"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.claim"
+jvm = "DatasetGraphSparkles.jobs().claim"
+node = "Dataset.jobs.claim"
 
 ["jobs.renew"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.renew"
+jvm = "DatasetGraphSparkles.jobs().renew"
+node = "Dataset.jobs.renew"
 
 ["jobs.publish"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.publish"
+jvm = "DatasetGraphSparkles.jobs().publish"
+node = "Dataset.jobs.publish"
 
 ["jobs.fail"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.fail"
+jvm = "DatasetGraphSparkles.jobs().fail"
+node = "Dataset.jobs.fail"
 
 ["jobs.cancel"]
 python = "Dataset.jobs.cancel"
@@ -587,9 +587,9 @@ jvm = "DatasetGraphSparkles.jobs().list"
 node = "Dataset.jobs.list"
 
 ["jobs.resume"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.resume"
+jvm = "DatasetGraphSparkles.jobs().resume"
+node = "Dataset.jobs.resume"
 
 ["jobs.deliveries"]
 python = "Dataset.jobs.deliveries"
@@ -597,9 +597,9 @@ jvm = "DatasetGraphSparkles.jobs().deliveries"
 node = "Dataset.jobs.deliveries"
 
 ["jobs.resolve_delivery"]
-python = "planned: job handles in the bindings under roadmap item 901"
-jvm = "planned: job handles in the bindings under roadmap item 901"
-node = "planned: job handles in the bindings under roadmap item 901"
+python = "Dataset.jobs.resolve_delivery"
+jvm = "DatasetGraphSparkles.jobs().resolveDelivery"
+node = "Dataset.jobs.resolveDelivery"
 
 ["jobs.recurring"]
 python = "Dataset.jobs.recurring"

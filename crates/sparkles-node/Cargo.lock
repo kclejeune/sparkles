@@ -3143,6 +3143,7 @@ version = "0.1.0"
 dependencies = [
  "nix",
  "oxrdf",
+ "oxrdfio",
  "serde",
  "serde_json",
  "sparkles",
