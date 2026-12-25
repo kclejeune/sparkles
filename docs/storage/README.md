@@ -7,9 +7,9 @@ description: Compressed columnar permutation indexes, MVCC write-ahead log and g
 RDF workloads mix large analytical scans with small transactional edits that must stay
 durable on crash. Sparkles keeps immutable, compressed base generations beneath a WAL-backed
 delta overlay so reads stay lock-free and writes acknowledge only after durability sync.
-Durable commits are complete. Storage, loading, and compaction are core complete. Format 5
-is the default, Format 6 and Unix-only Format 7 are opt-in, and server tiering remains
-open. NFS and read-only mounts are unsupported. FSST is off by default, and live indexes,
+Durable commits are complete. Storage, loading, and compaction are core complete. New
+persistent datasets build Format 6, Format 5 stays selectable, Unix-only Format 7 is
+opt-in, and server tiering remains open. NFS and read-only mounts are unsupported. FSST is off by default, and live indexes,
 vocabulary, and WAL stay unencrypted on disk
 ([feature index](../FEATURES.md#storage-and-history),
 [limits](../architecture-limitations.md#storage-and-durability)).
@@ -23,14 +23,41 @@ torn WAL tails and refuses mid-log corruption.
 ## Storage and indexes
 
 Sparkles exposes seven logical quad orders with a front-coded vocabulary and per-generation
-statistics. Format 5 stores all seven orders as compressed columns by default; two opt-in
-formats trade reader compatibility for layout efficiency.
+statistics. The first index build of a new persistent dataset writes Format 6 on every
+platform. The other layouts are selected explicitly.
 
-| Format | Opt-in setting | Reader floor | Layout and tradeoff |
+| Format | Setting | Reader floor | Layout and tradeoff |
 |---|---|---|---|
-| Format 5 (default) | None | Standard | Stores all seven quad orders physically as compressed columns. |
-| Format 6 (experimental) | `SPARKLES_FORMAT6_DEFAULT_GSPO=1` | Reader 19 (`default-gspo-v1`) | Omits physical GSPO on default-graph-only bases by projecting SPO, cutting disk use. |
+| Format 6 (default) | None, or `SPARKLES_INDEX_FORMAT=6` | Reader 15, or 17 with `stats.bin` | Splits the vocabulary and all seven physical quad orders into partitions, so a partial compaction can add new terms. |
+| Format 5 | `SPARKLES_INDEX_FORMAT=5` | Reader 5, or 17 with `stats.bin` | Stores one file set per quad order and one vocabulary. In-memory datasets and empty first generations always use it. |
+| Format 6 with virtual GSPO (experimental) | `SPARKLES_FORMAT6_DEFAULT_GSPO=1` | Reader 19 (`default-gspo-v1`) | Omits physical GSPO on default-graph-only bases by projecting SPO, cutting disk use. |
 | Format 7 (Unix only) | `SPARKLES_FORMAT7_LSM=1` | Reader 20 (`delta-runs-v1`) | Uses partitioned builds, mutable canonical deltas, and linked immutable runs. |
+
+The setting applies when a dataset builds its first index, by a bulk load, a compaction,
+an archive import or a rebuilt clone of an in-memory dataset. Library callers set the same
+choice for one store with `BuildOptions::index_format`. A dataset that already holds an
+index keeps its format, so existing Format 5 datasets are not converted, and a rebuilt
+clone keeps the format of its source. `CompactOptions::format6` converts a Format 5
+dataset explicitly. A compaction limited to less than 128 MiB writes Format 5, because a
+partitioned build needs at least that much. An older build that does not know Reader 15
+refuses a dataset once its first Format 6 generation is published.
+
+Format 6 has three costs that Format 5 does not have. A compaction under a build-memory
+limit rebuilds the whole index, and a server applies such a limit by default through its
+memory pool. A bulk load into a dataset with data holds the writer lock for the whole
+rebuild instead of staging the build beside other writers. A full compaction sorts through
+the bulk builder instead of streaming the previous generation. Deployments that depend on
+these paths can select Format 5 before the first load.
+[Item 1774](../ROADMAP-DETAILS.md#performance-follow-ups) tracks them.
+
+Format 7 is not the Unix default, for these reasons, which
+[item 1773](../ROADMAP-DETAILS.md#performance-follow-ups) tracks.
+
+- A build-memory limit disables its run flushes, so a server with a memory pool rebuilds the whole index at each compaction.
+- `SPARKLES_FORMAT7_LSM` changes the writer and the delta representation of the whole process, including Format 5 and in-memory datasets, so one dataset cannot select Format 7.
+- In-memory compactions with a grant below 128 MiB are refused under the Format 7 writer.
+- Staged bulk loads do not apply, and generations with runs cannot move to a segment tier.
+- Continuous integration covers the writer through dedicated tests only, and no quiet Intel timing has been recorded.
 
 A virtual Format 6 base stays virtual across default-only partial compaction; the first
 named-graph write stays in the delta until a full rebuild writes physical GSPO. Format 7

@@ -129,6 +129,19 @@
 - The prefix rows of an RDF Patch, and the prefixes of a conditional Graph Store `PUT`, are
   published together with the write's commit.
 
+### Format 6 index default
+
+- New persistent datasets build their first index in Format 6, with partitioned
+  vocabularies and quad orders. Builds that do not know dataset Reader 15 refuse such a
+  dataset. Existing Format 5 datasets stay readable and keep their format.
+- Added `SPARKLES_INDEX_FORMAT` and `BuildOptions::index_format`, which select Format 5
+  or 6 for a new dataset. Format 7 remains opt-in on Unix.
+- An ordinary compaction of a Format 6 dataset now stays in Format 6. It previously wrote
+  Format 5 unless the caller asked for Format 6 again.
+- Compactions of Format 6 datasets on a server with a memory pool rebuild the whole index,
+  and bulk loads into a populated Format 6 dataset block other writers until they finish.
+  [Storage guide](docs/storage/README.md#storage-and-indexes)
+
 ### Demo datasets
 
 - Added **Load a demo dataset** to the web console's Datasets page. It loads one of four

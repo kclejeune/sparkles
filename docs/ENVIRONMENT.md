@@ -45,12 +45,13 @@ and the container health check.
 
 ## Storage, query execution, search, and reasoning
 
-These variables tune SPARQL planning, full-text dictionaries, spatial projections, and
-the query thread pool.
+These variables select the index format and tune SPARQL planning, full-text
+dictionaries, spatial projections, and the query thread pool.
 
 | Variable | Default | Valid values | Subsystem | Purpose |
 |---|---|---|---|---|
 | `SPARKLES_DISABLE_OPTIMIZATIONS` | Unset, with all default optimizations enabled | `all` or comma-separated names from `Optimizations::NAMES` | `crates/sparkles-core/src/sparql/ctx.rs` | Disables named SPARQL planner and executor fast paths process-wide. Unknown names log a warning. |
+| `SPARKLES_INDEX_FORMAT` | `6` | `5` or `6` | `crates/sparkles-core/src/builder.rs` | Selects the index format of the first index build of a new persistent dataset. Datasets with an index keep their format, and other values log a warning. |
 | `SPARKLES_GEO_CRS` | Unset, using built-in CRSs only | Path to a JSON CRS definition file | `crates/sparkles-server/src/lib.rs` | Loads custom projected GeoSPARQL coordinate reference systems mapping IRIs to proj4 definitions. |
 | `SPARKLES_TEXT_DICTS` | `<data>/text-dicts` on `serve`, or `data/text-dicts` in `sparkles-text` | Non-empty directory path | `crates/sparkles-text/src/dict.rs`, `crates/sparkles-server/src/lib.rs` | Locates installed `.sdict` dictionaries and user dictionary sidecars for `ja-dict`, `zh-dict`, and `ko-dict`. |
 | `RAYON_NUM_THREADS` | System parallelism, or hybrid performance-core reserve on `serve` | Positive integer | `crates/sparkles-server/src/lib.rs` | Sizes Rayon's global query thread pool and overrides hybrid CPU automatic sizing on `serve`. |

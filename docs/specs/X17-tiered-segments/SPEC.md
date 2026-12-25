@@ -67,7 +67,7 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 The Format 6 library path accepts a `SegmentTier` through
 `StoreOptions::segment_tier`. The caller supplies a private cache directory, a
 byte limit and a `SegmentBackend` that provides conditional creation, immutable
-object versions and retention. Format 5 remains the default writer. A successful
+object versions and retention. Format 6 is the default writer of new datasets. A successful
 Format 6 compaction attempts transfer after publishing the local generation and
 releasing its writer and publication guards. A failed transfer leaves the affected
 range local. `Store::tier_current` retries the durable head, including after a

@@ -59,7 +59,7 @@ confirmations, unified executor timing and demand reasoning latency.
 ### Wave E. Competitive benchmarks and scale optimization
 
 Storage and query scale work includes memory-mapped binary planner statistics
-(`stats.bin`, Reader 17), opt-in Format 6 partitioned vocabularies (Reader 15),
+(`stats.bin`, Reader 17), default Format 6 partitioned vocabularies (Reader 15),
 `bp128-columns` (Reader 18), Format 6 virtual GSPO `default-gspo-v1` (Reader
 19), Unix-only opt-in Format 7 LSM runs and single-copy delta `delta-runs-v1`
 (Reader 20), and library-level tiered hot/cold segments (Reader 16) with lazy
@@ -68,7 +68,7 @@ open and idle unload.
 Remaining Wave E exit work consists of quiet Intel timing confirmations across
 `E1` (`700`, `996`, `40`, `88`, `91`, `1246`, `600`, `448`, `170` and core
 benchmark cells), `E5` (`1472`), `E9` (`1605`, `1690`, `1621`, `736`), `E11`
-(`1490`, `847`, `1097` and Format 6 timing gates) and `E12` (X15 query screens
+(`1490`, `847`, `1097` and the Format 6 default in `1772`) and `E12` (X15 query screens
 including large predicates and short WatDiv `F`/`C` queries).
 [Wave E workstreams and targets](ROADMAP-DETAILS.md#wave-e-competitive-benchmarks-and-scale-optimization)
 

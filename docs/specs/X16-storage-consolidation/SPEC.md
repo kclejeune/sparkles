@@ -1225,8 +1225,7 @@ bytes are reserved across spill, storage and backup writers (`86f59057e`, `c2fdd
 
 - **Format 6 partitioned vocabularies (Reader 15, `1f2f6da42`).** Opt-in Format 6 splits
   the vocabulary into sorted key-range partitions with per-range generation segments and
-  partial compaction without full rebuilds when new terms arrive, while Format 5 stays the
-  default writer pending quiet Intel timing confirmations. Direct Format 6 full builds
+  partial compaction without full rebuilds when new terms arrive. Direct Format 6 full builds
   also share cgroup-aware CPU budgets, parallel stdin parsing, 16-byte narrow sort keys
   for default-graph builds and shared validated block directories (`1360aa82d`,
   `f2849a5e7`, `96f87c633`, `b1c167dee`).
@@ -1249,3 +1248,20 @@ bytes are reserved across spill, storage and backup writers (`86f59057e`, `c2fdd
   backups, archive import and replication negotiate Reader 20 and `delta-runs-v1`, while
   mixed-graph folds, cold or tier-bound seeds and budget overflows fall back to full
   rebuilds.
+
+### Format 6 as the default writer
+
+The first index build of a new persistent dataset writes plain Format 6, with physical GSPO,
+on every platform. `BuildOptions::index_format` and `SPARKLES_INDEX_FORMAT` select Format 5
+or 6. The choice applies only while the base index is empty, and a later build keeps the
+format of the generation it replaces. The empty first generation and in-memory generations
+stay Format 5, so the first partitioned build raises the dataset's reader floor before
+`CURRENT` moves, as an explicit conversion does. The on-disk format itself is unchanged.
+
+Format 7 was considered as the Unix default and not chosen. An audit of the source found no
+durability defect, but a build-memory limit disables its run flushes, its writer switch and
+delta representation are process-wide, small private in-memory compactions are refused, and
+its generations with runs do not tier. Item 1773 lists the blockers. Format 6 carries the
+same partial-compaction limit and has neither staged loads nor streaming full compactions,
+which item 1774 tracks. No quiet Intel timing backs the change, and item 1772 requires one
+on `forge` before the release.

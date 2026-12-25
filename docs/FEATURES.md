@@ -91,9 +91,10 @@ query uses full-text search.
 | Limit disk use | [Storage quotas](storage/README.md#dataset-storage-quotas) apply to a dataset and all its branches together. |
 | Run ROBOT-style pipelines | [Command chains](reasoning/owl-classification.md#dl-query-and-robot-commands) read files, local stores or server datasets and can publish the result as one conditional edit. |
 
-Some storage formats are opt-in, including
-[partitioned vocabularies](specs/X16-storage-consolidation/README.md) and
-[log-structured delta runs](storage/README.md#storage-and-indexes).
+New datasets store their indexes with
+[partitioned vocabularies](storage/README.md#storage-and-indexes) (Format 6), and
+`SPARKLES_INDEX_FORMAT=5` selects the flat layout. Virtual GSPO and log-structured delta
+runs (Format 7, Unix only) are opt-in.
 [Hot and cold segments](specs/X17-tiered-segments/README.md) are available through the library only.
 
 ## Search and graph analysis
