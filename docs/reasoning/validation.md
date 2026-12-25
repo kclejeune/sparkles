@@ -117,6 +117,13 @@ Grandfathering baselines existing violations so unrelated writes commit cleanly 
 
 Shape forms edit nested blank nodes, SHACL 1.2 lists, and alternatives atomically ([nested forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)); Explore badges violations and previews dry-run fixes ([validation overlay](../USAGE.md#the-validation-overlay)).
 
+Each guard also records the results that every validated commit introduced and resolved
+([data quality history](../API.md#data-quality-history)). The
+[Quality card](../USAGE.md#the-quality-card) of the dataset page draws the counts over the
+commits and names the commits that introduced the current results. A backfill validates
+past commits, and a search finds the introducing commit of a result older than the record.
+Setting `record` to `false` in the configuration keeps no history.
+
 ![Explore showing SHACL violation badges, severity legend, and guarded fix preview](../images/validation-overlay.png)
 
 ## Gate suite validation

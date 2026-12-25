@@ -1,17 +1,21 @@
 # U07: A data-quality timeline and a schema diagram
 
-> **Status:** Phase 4 and the read-only Workbench diagram are available.
+> **Status:** Implemented.
 >
-> **Phases:** The validation overlay badges results on graph nodes and offers the
-> related triples and fix previews. The [Workbench diagram](../visualization/ontology-workbench.md#ontology-review)
-> combines declared relationships with observed counts. The per-commit timeline,
-> backfill and introducing-commit search remain planned.
+> **Phases:** Each guard records the results that a commit introduced and resolved, and
+> the Quality card draws them (Phase 1). Past commits are backfilled, and older results
+> are searched for (Phase 2). The [Workbench diagram](../visualization/ontology-workbench.md#ontology-review)
+> combines declared relationships with observed counts (Phase 3). The validation overlay
+> badges results on graph nodes and reads them from the record at the head (Phase 4).
+> Item 1767 holds the follow-ups.
 >
-> **User docs:** [Validation overlay](../USAGE.md#the-validation-overlay) and
+> **User docs:** [Data quality history](../API.md#data-quality-history),
+> [Quality card](../USAGE.md#the-quality-card),
+> [validation overlay](../USAGE.md#the-validation-overlay) and
 > [features](../visualization/README.md#web-ui).
 >
 > This is the design as written before implementation. The [Outcome](#outcome) records
-> what shipped and the remaining work.
+> what shipped, where it departs from the design and the remaining work.
 
 This design was written from the W3C SHACL Recommendation (validation reports and
 results), the ShEx 2.1 specification and the ShapeMap specification (result shape maps),
@@ -512,7 +516,7 @@ capabilities and remaining work are described by the spec status and Outcome.
     class diagrams;
   - the Sparkles code (`WriteValidationPanel`, the write-time guard, class profiles) and
     specs C02, C10, F06, F09, G02 and U01.
-- **Implementation:** not built. No new dependency is planned. The diagram uses
+- **Implementation:** Sparkles' own code without a new dependency. The diagram uses
   Cytoscape.js (MIT) and cytoscape-fcose (MIT), which the UI already ships, and the
   timeline is drawn as SVG.
 - **Rejected** (spec §9):
@@ -524,10 +528,85 @@ capabilities and remaining work are described by the spec status and Outcome.
 ## Outcome
 
 [Workbench Review](U12-ontology-workbench/SPEC.md#outcome) delivers a read-only
-diagram of declared relationships and observed instance counts at one commit.
-[Roadmap](../ROADMAP.md) item 31 retains per-commit history and backfill. Phase 4
-shipped on 2026-10-23 under item 106. Item 120 moved the overlay into U10's badge channel
-on the same day, and it still holds the read of the Phase 1 record.
+diagram of declared relationships and observed instance counts at one commit. Phase 4
+shipped on 2026-10-23 under item 106, and item 120 moved the overlay into U10's badge
+channel on the same day. Phases 1 and 2 shipped on 2026-12-24 under item 31, together with
+the overlay's read of the record, which completed item 120.
+
+### Phases 1 and 2 (2026-12-24)
+
+`sparkles_core::guard::quality` holds the record and `guard::introduced` the search of
+§4.3. Both are independent of the shape language. The SHACL and ShEx guards give the
+record what a write changed: an incremental validation compares the affected focus nodes
+before and after the write, which it validates anyway, and a full validation gives the
+whole state, which is compared with the state in memory. `sparkles-http` serves the four
+routes of §3.2, and the dataset page has the card of §2.1.
+
+The Rust tests cover A1, A2 and A5 to A7 on the routes. The property tests of
+incremental validation, for SHACL and for ShEx, also compare the record's head with a full
+validation after every write. `ui/tests/e2e/quality.spec.ts` covers A3, A4, A6 and A7 in a
+browser against a real server, and `ui/tests/mock/quality.spec.ts` the error states.
+
+**Memory and cost.** Recording keeps the results of the head in memory, which the guard did
+not do before. The bound is 50,000 results or 32 MiB for each guard, and larger states are
+recorded as counts. Incremental writes add the grouping and hashing of the results they
+already have and one appended line. In strict mode a full validation adds a comparison with
+the state in memory. The write-path cost has not been measured, and item 1767 holds the
+measurement. `record: false` avoids the cost.
+
+**Departures from the design.**
+
+1. **One file for each language.** Combined guards validate independently and can be
+   configured one at a time, so each language has its own `validation-log-{shacl,shex}.jsonl`.
+   A backfill writes `validation-backfill-{shacl,shex}.jsonl` beside it, so replacing one
+   backfill by another never rewrites the record of live commits.
+2. **Lines are not synced.** §4.1 planned to sync a line with its commit. The line is
+   appended after the commit is durable and before it is acknowledged, without a sync of
+   its own. A crash can lose the last lines. The record then does not have the head, and
+   the next validated write is validated in full and compared with the last recorded state.
+   The record never names a commit that was lost, because opening it drops lines later than
+   the head.
+3. **A versioned header.** The first line gives format 1. A record in a later format is
+   neither read nor overwritten, and the guard then records nothing.
+4. **Commits outside the guard's graphs** have no entry. The next entry or a compaction
+   notes the last commit the state holds for.
+5. **Changed details.** A ShEx association can stay nonconformant with another failure. Its
+   key and introducing commit stay the same, and an update line replaces its details, so
+   the overlay shows the current failure.
+6. **Anonymous shapes.** A blank node label differs between parses, so the key
+   leaves the label of an anonymous source shape or constraint out. The shape with the
+   target, the component and the path stand for it. Two anonymous shapes that these do not
+   tell apart share keys, and a key carries the number of its results.
+7. **Trimming.** The record keeps the last 10,000 commits and is rewritten when it passes
+   20,000 lines or 32 MiB. It does not follow the retention window, because entries are
+   useful after their commits can no longer be read.
+8. **Clones start a new record.** §3.1 copied the file into clones, but a clone's commit
+   numbers start again and the copied ones would name other commits. Backups and
+   persistent branches copy it. A build without this feature refuses to restore a backup
+   that holds the new files, and refuses a configuration with `record: false`.
+9. **Restricted callers** are refused on every route, also when they can read the guard's
+   data graphs, as `/{ds}/shacl` refuses them.
+10. **`keys=true`** limits a page to 1,000 entries, since each can hold 2,000 keys.
+11. **A backfill never crosses into the record.** It ends before the first recorded commit.
+    When it reaches the commit directly before it, results of the record's first state get
+    their introducing commits from the backfill.
+12. **Followers.** A replication follower does not validate the commits it applies, so it
+    records nothing. Its card is empty, and a backfill is forwarded to the primary.
+13. **The slider's cursor.** The dataset page has no time slider. It reads past states with
+    `at=`, and the chart marks that commit.
+14. **Setup.** The setup form offers **Validate past commits after saving**, because a
+    backfill needs the guard's configuration.
+
+The first validated write after an upgrade runs a full validation once for each guard,
+because the record needs the results of the head and not only their counts.
+
+### Roadmap follow-ups
+
+**Data-quality history follow-ups (item 1767).** Measure the write-path cost of recording
+under strict and grandfather baselines on an Intel host with small and large result sets.
+Record on replication followers, carry the record into clones with their renumbered
+commits, and read the history through the Python, Node.js and JVM bindings, which now reach
+it through the HTTP routes only.
 
 ### Phase 4 (2026-10-23)
 
@@ -574,8 +653,10 @@ cost does not grow with the dataset.
    The overlay keeps drawing the badges itself, because they show the worst severity's
    mark and open the results, which the channel's count pills cannot. The badge channel
    holds one lens, so the validation lens and the inferred-edge badges replace each other.
-2. **No read of the Phase 1 record.** Phase 1 is not built, so the overlay always
-   validates, and `focus=` on `GET /$/validation/{ds}/results` waits for item 120.
+2. **The Phase 1 record.** The overlay first always validated. Item 120 added `focus=` to
+   `/$/validation/{ds}/results`, and the overlay sends its batches there as a form when its
+   source is the guard and the canvas is at the head. It validates when the answer is a
+   `404` or leaves results out.
 3. **A named source takes a form body.** §11.3 asks for an empty body with `shapes` or
    `schema`. A form body is accepted too, and its fields are parameters, because 500 IRIs
    in a query string can pass the URL limits of proxies. Any other body is still a `400`.

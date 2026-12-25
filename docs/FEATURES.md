@@ -131,6 +131,8 @@ says which axioms were handled and whether the result is complete for the whole 
 Strict mode rejects an incomplete result. The [optimization guide](reasoning/optimizations.md#horn-bounds-and-module-fallback-for-dl)
 explains how classification stays within its memory budget.
 
+A write guard keeps a [data quality history](reasoning/validation.md#write-time-validation) that names the commit that introduced each result.
+
 ## Server and security
 
 Existing SPARQL and Graph Store clients can use the [HTTP server](server/README.md#server-and-protocols)

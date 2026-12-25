@@ -4675,6 +4675,32 @@ For scripts, compare two retained states with
 minimal supports. [Entailment diffs](API.md#entailment-diffs) and
 [minimal justifications](API.md#minimal-justifications) document the HTTP and library forms.
 
+## The Quality card
+
+The dataset page shows a **Quality** card when the dataset's write-time guard keeps its
+[data quality history](API.md#data-quality-history). It draws the number of violations,
+warnings and infos after each recorded commit, or of nonconformant associations for a ShEx
+guard, each on its own scale. The axis counts commits, or time when every commit's time is
+known. A shaded stretch marks commits without recorded results, such as those written with
+validation bypassed. The card shows the last 500 recorded commits, and **Range** widens it
+to 10,000. On a page that shows an earlier commit, a dashed line marks that commit and the
+results are those of that commit.
+
+Hovering a commit shows who made it and what it changed. The arrow keys move between
+commits when the chart has the focus, and **Table** lists the same values as rows. A `▲`
+marks a commit that introduced more than 10 results, or more than a tenth of the results
+after it. The five latest of these are listed under the chart.
+
+The table below the chart groups the current results by shape, constraint and path and
+names the commits that introduced them. **diff** opens the History panel with that commit's
+changes. A shape opens into its results, whose focus nodes link to Explore. Results that
+were there before the record are counted as older, and **Find** searches the readable
+commits for the ones that introduced them. **Backfill** validates past commits, all of them
+or one in 10 or 100, and adds them to the chart. It needs admin rights on the dataset. The
+form that sets up a guard offers the same with **Validate past commits after saving**.
+
+The card is hidden from a caller whose grants cover only some graphs of the dataset.
+
 ## The validation overlay
 
 Explore can badge the SHACL and ShEx results of the nodes it draws. When the dataset has a
@@ -4685,7 +4711,10 @@ choice is remembered in the browser. `Shift+3` turns it on again after it was tu
 When the caller's grants cover only some graphs of the dataset, the menu does not offer
 the lens and says that validation needs access to every graph. The overlay validates only the drawn nodes, in requests of up
 to 500 nodes with one in flight, so its cost follows the picture and not the dataset. It
-validates the first 1,500 drawn nodes.
+validates the first 1,500 drawn nodes. With the guard as its source and the graph at the
+head, the overlay reads the nodes' results from the guard's
+[data quality history](API.md#data-quality-history) and validates nothing. It validates the
+nodes when the history does not have the head.
 
 While the lens is on, the **Shapes** picker under the menu's channels chooses where the
 shapes come from. The write-time guard is the default, and a ShEx guard validates with

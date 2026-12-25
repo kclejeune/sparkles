@@ -183,6 +183,22 @@
   TypeScript client types, and the web UI's shared receipt reader and read states. No
   route returns a receipt yet (item 1771).
 
+### Data quality history
+
+- **A record of validation results per commit (items 31 and 120).** SHACL and ShEx write
+  guards record the results that each validated commit introduced and resolved, and
+  `GET /$/validation/{ds}/timeline` and `/results` read them with the introducing commits.
+  `POST …/backfill` validates past commits as a task, and `POST …/introduced` finds the
+  commit that introduced an older result. The dataset page has a Quality card, and
+  Explore's validation overlay reads the head from the record through `focus=` instead of
+  validating.
+- **Compatibility.** The record is on by default and `"record": false` turns it off. The
+  first validated write after the upgrade runs one full validation. Older builds refuse to
+  restore backups that hold the new `validation-log-*.jsonl` and
+  `validation-backfill-*.jsonl` files, and refuse a configuration with `record: false`.
+  `sparkles_shacl::guard::ValidationConfig` and `sparkles_shex::guard::ShexValidationConfig`
+  have a new public field `record`.
+
 ### Storage formats, Core Horn, Windows and workspace hygiene
 
 - **Opt-in Format 6 and Format 7 storage formats (`W3-O1b`, Readers 18–20).** Added

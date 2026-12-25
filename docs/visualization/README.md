@@ -54,5 +54,5 @@ IRI.
 | Embedding map | Partial | No saved Leiden colouring, `Shift+M` or restricted-caller support. |
 | History scrub and Ask | Partial | Scrub reads under current rules only; stored Ask threads drop rows and `recall` reads `main` only. |
 
-Actions depend on branch permissions and grants. See
+The dataset page includes the [Quality card](../USAGE.md#the-quality-card) of validation results over commits. Actions depend on branch permissions and grants. See
 [web workbench limits](../guides-limitations.md#web-workbench) for the complete list.
