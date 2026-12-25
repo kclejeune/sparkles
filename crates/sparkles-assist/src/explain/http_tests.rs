@@ -82,6 +82,16 @@ async fn explain_json(app: &Router, body: Value) -> (StatusCode, Value) {
     (s, serde_json::from_str(&t).unwrap_or(Value::Null))
 }
 
+/// Write the assistant settings of `org`.
+async fn assistant(app: &Router, settings: &Value) {
+    let r = Request::put("/$/settings/org/assistant")
+        .header("content-type", "application/json")
+        .body(Body::from(settings.to_string()))
+        .unwrap();
+    let (s, t) = send(app, r).await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+}
+
 fn events(text: &str) -> Vec<(String, Value)> {
     text.split("\n\n")
         .filter_map(|block| {
@@ -299,12 +309,7 @@ async fn describe_does_not_override_the_dataset_policy() {
         ),
     ] {
         if let Some(s) = &settings {
-            let r = Request::put("/$/settings/org/assistant")
-                .header("content-type", "application/json")
-                .body(Body::from(s.to_string()))
-                .unwrap();
-            let (s, t) = send(&app, r).await;
-            assert_eq!(s, StatusCode::OK, "{t}");
+            assistant(&app, s).await;
         }
         let mut body = json!({ "query": "SELECT ?n WHERE { ?p <http://example.org/name> ?n }" });
         if let Some(d) = describe {
@@ -526,8 +531,10 @@ async fn a47_explain_query_with_notes_and_a_run() {
 }
 
 /// A57: `useServerModel` without the `serverModels` grant is refused before any
-/// provider is called. With it, the model writes the description, every sentence cites
-/// a node, and the tokens are charged to the caller.
+/// provider is called. With it, in a dataset that has enabled the assistant and its
+/// `explain` role, the model writes the description, every sentence cites a node, and the
+/// tokens are charged to the caller. In any other dataset the caller gets the template
+/// and the reason (§3.5).
 #[tokio::test(flavor = "multi_thread")]
 async fn a57_server_models_need_the_grant() {
     let mock = MockModel::start(|_, _| {
@@ -540,8 +547,34 @@ async fn a57_server_models_need_the_grant() {
             ),
         )
     });
-    let (st, _) = app(Some(&mock.url()), 100);
+    let (st, app) = app(Some(&mock.url()), 100);
     let q = "PREFIX ex: <http://example.org/> SELECT ?n WHERE { ?p ex:team ex:t2 ; ex:name ?n } LIMIT 5";
+    let me = principal("agent-7", true, None).id();
+    for settings in [
+        None,
+        Some(json!({ "enabled": false, "explain": true })),
+        Some(json!({ "enabled": true, "explain": false })),
+    ] {
+        if let Some(s) = &settings {
+            assistant(&app, s).await;
+        }
+        let st2 = st.clone();
+        let v = tokio::task::spawn_blocking(move || {
+            tool(
+                &st2,
+                principal("agent-7", true, None),
+                json!({ "query": q, "notes": true, "useServerModel": true }),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(v["source"], "template", "{settings:?}: {v:#}");
+        assert_eq!(v["fallback"]["code"], "no-assistant", "{settings:?}: {v:#}");
+        assert!(mock.requests().is_empty(), "{settings:?}");
+        assert_eq!(st.asks.tokens_today("org", Some(&me)), 0);
+    }
+    assistant(&app, &json!({ "enabled": true, "explain": true })).await;
     let st2 = st.clone();
     let e = tokio::task::spawn_blocking(move || {
         tool(
@@ -574,7 +607,6 @@ async fn a57_server_models_need_the_grant() {
         }
     }
     assert_eq!(mock.requests().len(), 1);
-    let me = principal("agent-7", true, None).id();
     assert!(st.asks.tokens_today("org", Some(&me)) > 0);
 }
 

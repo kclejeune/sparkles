@@ -6651,7 +6651,7 @@ Scripts and agents get the same explanation from `POST /{ds}/sparql/explain`, de
 in [API.md](API.md#explaining-a-query), and from the MCP tool `explain_query` with
 `notes: true`. `profile: "run"` runs the query read-only and explains the executed plan.
 The MCP tool calls the server's models only with `useServerModel: true`, which needs a
-grant with `server_models = true`.
+grant with `server_models = true` and a dataset with these settings.
 
 ## Community reports (GraphRAG)
 

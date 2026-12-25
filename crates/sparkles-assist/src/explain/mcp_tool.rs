@@ -70,8 +70,14 @@ pub fn explain_notes(
     })
 }
 
+/// Whether the dataset lets the `explain` role send its queries to a provider (C18 §3.5).
+fn enabled(settings: &crate::assistant::AssistantSettings) -> bool {
+    settings.enabled && settings.explain
+}
+
 /// The `explain` role's prose for `built`, charged to the calling principal, or
-/// `None` when the server has no model providers.
+/// `None` when the server has no model providers. A dataset that has not enabled the
+/// assistant and its `explain` role calls none, whatever the caller may do.
 pub fn explain_with_model(
     server: &McpServer,
     call: &Call,
@@ -85,6 +91,20 @@ pub fn explain_with_model(
     let models = st.models()?;
     let models: &crate::models::Models = &models;
     let settings = crate::assistant::settings(st, ds);
+    let refused = |code, message: &str| {
+        Some(model::Written {
+            checked: None,
+            pair: None,
+            steps: Vec::new(),
+            failed: Some((code, message.into())),
+        })
+    };
+    if !enabled(&settings) {
+        return refused(
+            "no-assistant",
+            "this dataset has not enabled the assistant's explanations",
+        );
+    }
     let me = call.principal.id();
     // a daily cap that is used up refuses the call before it is made (§3.5)
     let over = |used: u64, cap: Option<u64>| cap.is_some_and(|c| used >= c);
@@ -95,15 +115,10 @@ pub fn explain_with_model(
         st.asks.tokens_today(&ds.name, Some(&me)),
         settings.budget.per_principal_per_day,
     ) {
-        return Some(model::Written {
-            checked: None,
-            pair: None,
-            steps: Vec::new(),
-            failed: Some((
-                "budget-exceeded",
-                "this dataset's model budget for today is used up".into(),
-            )),
-        });
+        return refused(
+            "budget-exceeded",
+            "this dataset's model budget for today is used up",
+        );
     }
     let lists = crate::assistant::lists(models, &settings);
     let pairs = lists.get(&Role::Explain).cloned().unwrap_or_default();
@@ -248,10 +263,7 @@ pub fn sparql_explain(
         let settings = crate::assistant::settings(st, &ds);
         // the dataset decides whether its queries reach a provider (§3.5), and the request
         // can only turn the role off
-        let describe = settings.enabled
-            && settings.explain
-            && b.describe.unwrap_or(true)
-            && st.models().is_some();
+        let describe = enabled(&settings) && b.describe.unwrap_or(true) && st.models().is_some();
         let w = if describe {
             explain_with_model(server, call, &ds, &b.query, &built, stop.as_ref(), started)
         } else {

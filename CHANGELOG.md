@@ -93,7 +93,8 @@
 - **Access control.** GraphQL drafts leave out the write guard's shapes for a caller that
   may not read all its shapes graphs, an unreadable input graph of the ontology routes
   gives the warning of a missing one, and `describe: true` on `/{ds}/sparql/explain` no
-  longer calls a model provider for a dataset that has not enabled it.
+  longer calls a model provider for a dataset that has not enabled it. The same holds for
+  `useServerModel: true` of the MCP tool `explain_query`.
 - **Input limits.** JSONPath filters in mappings nest at most 64 levels, and long `||` and
   `&&` chains no longer use stack in proportion to their length.
 - **Stored data.** Retention deletes a session graph only while it is as it was judged,
