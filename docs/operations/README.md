@@ -39,8 +39,8 @@ flowchart TD
 
 ### Startup and shutdown
 
-`/$/ping` answers as soon as the process listens, so use it for liveness. `/$/ready` answers
-`200` once the datasets are open, so use it to route traffic. On a server with authentication,
+`/$/ping` answers as soon as the process listens, so use it for liveness. `/$/ready` answers `200`
+once the server is ready for traffic, so use it for routing. On a server with authentication,
 asking about one dataset needs access to it.
 
 ```sh
@@ -50,12 +50,18 @@ curl -sS -i 'http://127.0.0.1:3030/$/ready/books'
 
 | Response from `/$/ready/books` | Meaning |
 |---|---|
-| `200` with `"ready": true` | The dataset accepts requests. |
-| `503` | The dataset is `opening` or `failed`, or the server is shutting down. |
+| `200` | The server is ready, and `books` is open or idle. An idle dataset opens on its first request. |
+| `503` | The server or `books` is not ready. The body gives the server's `status` and the dataset's `state`. |
 | `404` | The dataset is unknown, or the caller has no grant on it. |
 
-`/$/ready` without a name covers every dataset, so one failed dataset makes the server unready.
-Set `--ready-ignore-failed` to keep serving the others, or `--require-all-datasets` to stop startup
+A `503` can have a cause outside `books`. The server is not ready while startup is incomplete, during
+shutdown, or when any dataset failed to open. `books` itself is not ready while it is opening, after it
+failed to open, or while it is a replica that is paused, has not reached its primary or exceeds its lag limit.
+`/$/ready` without a name checks every dataset and replica.
+
+A dataset that fails to open does not stop the others from serving requests. It only makes the
+server report that it is not ready. `--ready-ignore-failed` removes that effect, although the failed
+dataset still answers `503` on its own readiness route. `--require-all-datasets` stops startup instead
 when any dataset fails.
 
 To shut down, drain traffic, send SIGTERM or SIGINT and wait for the process to exit. After

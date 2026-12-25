@@ -208,7 +208,7 @@ Each health check has one purpose:
 |---|---|
 | `/$/ping` | Liveness, and startup checks that only wait for the process. A server that is opening large datasets, or has one that failed to open, still answers. |
 | `/$/ready` | Deciding whether traffic reaches the server, and waiting before a script sends its first query. |
-| `/$/ready/{ds}` | Routers and monitors that depend on one dataset. It answers `503` until that dataset is ready. |
+| `/$/ready/{ds}` | Routers and monitors that depend on one dataset. It also needs the server to be ready, so another dataset that failed to open makes it answer `503` unless `--ready-ignore-failed` is set. |
 
 `/$/ready` returns `503` once shutdown starts on SIGINT or SIGTERM. After `--shutdown-grace`
 seconds the server cancels outstanding requests. A write already committing finishes its
@@ -513,7 +513,7 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--query-memory-mb N` | host-scaled, capped at `8192` (`small`: `1024`) | Budget for the estimated memory of a query's intermediate results; `0` means unlimited. |
+| `--query-memory-mb N` | host-scaled, capped at `8192` (`small`: capped at `1024`) | Budget for the estimated memory of a query's intermediate results; `0` means unlimited. |
 | `--classify-memory-mb N` | `--query-memory-mb` | Maximum memory in MiB for each durable `classify` job (`1..=17592186044415`), admitted through the shared query memory pool. |
 | `--max-ontology-triples N` | `5000000` | Maximum number of triples in an ontology terminology read; larger reads return `507` with code `ontology-size`, and `0` allows only an empty terminology. |
 | `--total-query-memory-mb N` | Half the memory left after caches, up to 2048 MiB on `small` | Set the shared [query and update pool](#memory-and-caches) in MiB. Zero disables admission against the pool. |
@@ -744,15 +744,23 @@ client disconnects.
 
 These requests run on the receiving thread:
 
-- A query whose previous run with the same text took under 10 ms.
-- The first run of a query text on an idle server, when no other request is in flight and none
-  has ended in the last 10 ms. This saves about 1.8 ms.
+- A query whose previous run of the same kind took under 10 ms and returned a complete
+  answer.
+- The first run of a query on an idle server, when no other request is in flight and none
+  has ended in the last 10 ms. The query must have a timeout, and its text must not contain
+  `SERVICE` or a Unicode escape. This saves about 1.8 ms.
 - An update of up to 64 KiB that uses only `INSERT DATA` and `DELETE DATA`, on a dataset without
   write-time validation, when no other write holds the dataset.
 
-Everything else runs on the pool, including any query whose text contains `SERVICE`. A query
-text whose last run was slow or failed stays on the pool until one of its runs is quick again.
-The server remembers up to 4,096 query texts and clears the whole record when another arrives.
+Other queries and updates run on the pool. Queries that read a past state with `at`, request
+`execution=streaming` or call a graph algorithm always do. A query with another kind of
+`SERVICE` call starts on the pool, and its later runs can move to the receiving thread once
+one is quick.
+
+The server keeps this history separately for each combination of dataset, branch, query text,
+bindings, inference settings, response format and `send` limit. A slow, failed or incomplete
+run sends the next run of that combination to the pool. The server remembers up to 4,096
+combinations and clears the whole record when another arrives.
 
 ### Threads on hybrid processors
 
@@ -796,23 +804,29 @@ others.
 | History cache | Materialized past states | `--history-cache-mb` |
 | Derived-table cache | Tables from demand reasoning | `--derived-table-cache-mb` |
 
-`/$/server/memory` shows how much of each cache every dataset holds.
+`/$/server/memory` shows the size and use of each cache. It breaks down the block, result and
+SERVICE caches by dataset, and reports the history and derived-table caches for the whole
+server.
 `POST /$/cache/clear/{ds}` empties the result and SERVICE entries of one dataset.
 
 #### Choosing a memory profile
 
 Use `--memory-profile small` on a host with little memory. Flags on the command line override
-the values of either profile, and `serve` logs the resolved values at startup.
+the values of either profile, and `serve` logs the resolved values at startup. The cache and
+query sizes below are upper limits, and the automatic values can be lower on a small host.
 
-| Default | `default` profile | `small` profile |
+| Automatic value | `default` profile | `small` profile |
 |---|---:|---:|
 | Block cache | 1024 MiB | 256 MiB |
 | Result cache | 256 MiB | 64 MiB |
 | SERVICE cache | 64 MiB | 16 MiB |
 | History cache | 512 MiB | 128 MiB |
 | Derived-table cache | 256 MiB | 64 MiB |
-| Memory of one query | host-scaled, at most 8192 MiB | 1024 MiB |
+| Memory of one query | at most 8192 MiB | at most 1024 MiB |
 | Automatic query pool | half the memory left after caches | the same, at most 2048 MiB |
+
+The automatic budget for one query also cannot exceed the query pool. With the pool turned
+off, it cannot exceed half the available memory.
 
 The block cache matters most when the working set is larger than it. The 10.5M-triple
 benchmark touched about 378 MiB of blocks and ran at the same speed with 256 MiB as with
@@ -889,9 +903,16 @@ with a grant of at most 16 MiB, which cannot exceed the pool or the request's li
 explicit cache sizes use up the available memory, the pool has zero capacity and refuses
 every query that needs memory. `--total-query-memory-mb 0` turns the pool off.
 
-A SERVICE call from a query to its own server counts as a separate request. It can wait while
-its caller holds memory and then answer `503`. [API.md](API.md#query-memory-pool) describes the
-mechanism.
+A SERVICE call to this server's own query endpoint runs in process when its IRI names the
+endpoint exactly. It uses the caller's principal, memory grant and deadline, so it does not
+wait for a grant of its own. An exact IRI starts with the configured public base URL, or
+with the scheme, address and port of the bound listener. `localhost`, `127.0.0.1` and
+`[::1]` also match when the listener accepts loopback connections.
+
+Any other name stays an ordinary HTTP request, even if it resolves to this server. So does an
+IRI with a query string or a branch. Such a request is admitted separately and can wait for
+the pool while its caller holds memory, then answer `503`. [API.md](API.md#query-memory-pool)
+describes the pool.
 
 #### Disk spill
 
@@ -2941,7 +2962,7 @@ warnings.
 | `layout` | `CURRENT` resolves to a generation. Dataset and commit metadata agree on identity and the prefixes parse. |
 | `generation` | `meta.json` and `stats.json` agree on quad count. The build supports the index format. |
 | `vocabulary` | Keys decode in strictly increasing order. Sizes, permutation IDs, sparse entries and FSST tables agree. |
-| `delta-vocabulary` | Update terms are unique and well formed. The report names the framed or legacy format and remaining preallocation. |
+| `delta-vocabulary` | Update terms are unique and well formed. The report gives the preallocated space that remains. |
 | `perm.spo` … `perm.gspo` | Blocks fit the file, decode to the recorded counts and have the expected boundary keys. IDs are valid and keys strictly increase. |
 | `permutations` | All seven indexes agree on row count and the order-independent hash of their quads. |
 | `wal` | Records, checksums, term IDs and commit sequence agree with the generation. The reader recognizes the log version. |
@@ -2961,9 +2982,9 @@ warnings.
   `vocab.idx` must match the offset and first key of each indexed block.
   Both open and check reject a mismatch. Version 2 also verifies the digest
   of all index entries. Version 1 remains readable.
-- The log reports version 0 for a headerless log and 1 for a version 1
-  header. An unsupported header is an error. Trailing zero padding after a
-  commit is [reserved space](#log-space-and-commit-durability).
+- The log check reports the version in the log's header record. A log without a
+  header, from an early build, or with an unsupported version is an error. Trailing
+  zero padding after a commit is [reserved space](#log-space-and-commit-durability).
 - A torn vocabulary tail or damaged final transaction can produce a warning.
   Opening the store can truncate a final transaction with missing terms or
   no records. The catalog can catch up from the log. Losing history before
@@ -3089,22 +3110,27 @@ when the database directory is missing between the two renames. An offline resto
 checks that its lock belongs to the current database directory before it publishes, and
 refuses a stale lock with `dataset-busy`, leaving both directories intact.
 
-The only migration step rewrites a legacy update vocabulary (`delta.vocab`) in the framed
-format, which the first write to it would also do. A server opens such a database
-without the step.
+This build registers no format upgrade steps. `sparkles migrate` can therefore check a
+database and finish an interrupted migration, but it cannot convert an unsupported format.
 
 A server that finds a dataset in a version it does not read leaves that dataset closed,
-logs why and serves the others. The cause can be a newer index or log, a `dataset.json`
-that needs a later reader, or a settings file such as `describe.json`, `rdfs.json` or
-`assistant.json` with a newer `format`.
+logs why and serves the others. The cause can be an index, log or `dataset.json`
+version outside the supported range, a settings file such as `describe.json`, `rdfs.json`
+or `assistant.json` with a newer `format`, or an interrupted migration.
 
 The dataset stays registered. `GET /$/server` lists it under `refusedDatasets`, and the
 server reports itself `degraded` and not ready ([API.md](API.md#startup)). A caller sees
 the refused datasets it may read. Only a server administrator gets the full reason, which
 names paths.
 
-To keep the data, stop the server and run `sparkles migrate`. The next start opens the
-dataset. It cannot be renamed through the API while it is closed.
+To keep the data, stop the server and run `sparkles migrate --check` to find the cause. A
+refused dataset cannot be renamed through the API while it is closed.
+
+| Cause | Recovery |
+|---|---|
+| Interrupted migration | Run `sparkles migrate` without `--check`. The next start opens the dataset if its formats are supported. |
+| Format newer than this build reads | Open the database with the build that wrote it or a later compatible one. |
+| Format older than this build reads | Run `sparkles dump` with a build that reads the database, then `sparkles load` into a fresh database with this build. |
 
 To discard the data, send `DELETE /$/datasets/{ds}` once startup is over, which removes
 the directory and frees the name. The delete answers `503` during startup and shutdown. It
@@ -8649,20 +8675,18 @@ Compose rebuilds the image and replaces the container, and the volume keeps the 
 Sparkles is experimental, and its on-disk format may change between commits without a
 migration path, so take a backup before upgrading.
 
-A build refuses a database whose `dataset.json` asks for a later reader (`minimumReader`),
-so it never misreads files it does not know.
+Each build reads a range of dataset versions. The `minimumReader` field in `dataset.json`
+names the oldest reader that can open the database, and this build accepts 5 to 20. It
+refuses a higher value because the database needs a newer build. It refuses a lower value,
+or a file without the field, because the database predates the supported formats.
 
-| `minimumReader` | Required by |
-|---:|---|
-| 4 | The framed update vocabulary |
-| 5 | A write-ahead log with a header record |
-| 6 | Graphs that a profile manages through `managed.json` |
-| 7 | Durable source holds in `holds.json` |
+Opening a supported database for writing records the build in `writtenBy` and keeps
+`minimumReader` as it is. Enabling a feature that needs a later reader raises the value,
+such as 6 for graphs managed through `managed.json` and 7 for durable source holds in
+`holds.json`. Builds that do not read the new value then refuse the database.
 
-A database that an earlier build wrote opens unchanged. When a newer build opens it for
-writing, it records itself in `writtenBy` and raises `minimumReader` to 5, after which
-builds that read only up to reader 4 refuse it. To go back to such a build, dump the
-database with `sparkles dump` and load the dump with the older build.
+To move a refused database to this build, or to return to an older build, dump it with
+`sparkles dump` from a build that reads it and load the dump with the target build.
 [Upgrading databases](#upgrading-databases) describes the supported versions and
 `sparkles migrate`.
 
@@ -8773,7 +8797,7 @@ The probes need no credentials and follow the model of
   that is still opening datasets or is degraded. The startup probe runs every 5 seconds.
 - The readiness probe uses `/$/ready`, so the Service sends requests only once the
   datasets are open. A dataset that failed to open keeps the server unready. Add
-  `--ready-ignore-failed` to `server.extraArgs` to serve the other datasets anyway.
+  `--ready-ignore-failed` to `server.extraArgs` to keep routing requests to the others.
 
 `terminationGracePeriodSeconds` (40) must be longer than `server.shutdownGrace` (20), so
 that requests in flight can finish after SIGTERM. The chart refuses values where it is
